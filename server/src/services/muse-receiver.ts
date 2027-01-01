@@ -1,6 +1,6 @@
 import {
   isReturningMuseReceiver, MUSE_CONTACT_PERSISTENCE_LAG_MS as PERSISTENCE_LAG_MS,
-  notifyMuseContactVerification, notifyWaitingMuseRuns,
+  canWaitForMuseDispatch, isReturningMuseOffer, notifyMuseContactVerification, notifyWaitingMuseRuns, observeMuseBindingSettlement,
 } from "../modules/external-agents/index.js";
 import { recordMuseHandoff } from "./muse-handoff-timing.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -10,6 +10,7 @@ import { assertMuseCurrentAuthority, inspectMuseConnectionCredential, museIdenti
 import { canConfigureAgentConnection } from "../modules/agent-lifecycle/index.js";
 import { HttpError } from "../errors.js";
 const instances=new WeakMap<Db,ReturnType<typeof createReceiver>>();
+const RETURN_DISPATCH_WINDOW_MS = 2_000;
 export function museReceiver(db:Db) {let receiver=instances.get(db);if(!receiver){receiver=createReceiver(db);instances.set(db,receiver);}return receiver;}
 function createReceiver(db:Db) {
   const replicaId=randomUUID();
@@ -87,12 +88,18 @@ function createReceiver(db:Db) {
     let persistedContactAt: number | undefined;
     let contacted: typeof bindings.$inferSelect | undefined;
     type SignalResult = { version: 1; signal: { reference: string } | null } | { expired: typeof bindings.$inferSelect };
-    const result = await db.transaction<SignalResult>(async tx => {
-      // Reconnecting creates a new binding ID. Read the exact current generation
-      // once, under its lock, and use this connection throughout the poll.
+    const deadline = performance.now() + RETURN_DISPATCH_WINDOW_MS;
+    let observation: ReturnType<typeof observeMuseBindingSettlement> | undefined;
+    const read = (prior?: typeof bindings.$inferSelect) => db.transaction<SignalResult>(async tx => {
       const [current] = await tx.select().from(bindings).where(and(eq(bindings.id, bindingId),
-        isNull(bindings.revokedAt))).for("update");
+        isNull(bindings.revokedAt))).for("update", { skipLocked: !!prior });
+      if (prior && !current) {
+        const [busy] = await tx.select({ id: bindings.id }).from(bindings).where(and(eq(bindings.id, bindingId), isNull(bindings.revokedAt)));
+        if (busy) return idle;
+      }
       if (!current?.pairedAt) throw unavailable();
+      if (prior && (prior.generation !== current.generation || prior.companyId !== current.companyId ||
+          prior.agentId !== current.agentId || prior.operatorId !== current.operatorId || prior.grantId !== current.grantId)) return idle;
       if (current.qualificationExpiresAt && current.qualificationExpiresAt <= new Date()) {
         return { expired: current };
       }
@@ -101,7 +108,9 @@ function createReceiver(db:Db) {
       try {
         const credential=await inspectMuseConnectionCredential(tx,current,expectedResource);
         if(credential.state==="pending") {
-          await assertMuseCurrentAuthority(tx,current,true,true);contacted=current;return idle;
+          await assertMuseCurrentAuthority(tx,current,true,true);
+          if (!prior) contacted = current;
+          return idle;
         }
         if(credential.state!=="active")throw unavailable();
         hasActiveCredential = true;
@@ -124,15 +133,17 @@ function createReceiver(db:Db) {
       if(disabled&&!await hasMuseStopControlAccess(tx,current))return idle;
       const stopOnly = disabled || (agent.status === "paused" && !canConfigureAgentConnection(agent));
       // A stop-only check must not make a parked queue eligible via a later flush.
-      if (!stopOnly) contacted = current;
+      const ready = !stopOnly && agent.status !== "paused" && agent.lifecycleState === "ready" && agent.noLifecycleHolds;
+      if (!prior && !stopOnly) contacted = current;
       const returning = isReturningMuseReceiver(current, Date.now());
-      if(!stopOnly&&(!current.receiverContactAt||returning)) {
+      let waitingRunId: string | undefined;
+      if(!prior&&!stopOnly&&(!current.receiverContactAt||returning)) {
         const now=Date.now(),at=new Date(now),bucketAt=new Date(Math.floor(now/PERSISTENCE_LAG_MS)*PERSISTENCE_LAG_MS);
         const bucket={companyId:current.companyId,bindingId:current.id,bindingGeneration:current.generation,replicaId,
           bucketAt,firstAt:at,lastAt:at,contacts:1,gapsAtMostSevenSeconds:0,maxGapMs:0,timestamps:[at.toISOString()],incomplete:false};
         if(current.pairedAt&&!current.verifiedReplyAt&&!current.challengeHash)
           await notifyMuseContactVerification(tx,{companyId:current.companyId,bindingId:current.id,generation:current.generation},"contact-persist");
-        if (returning) await notifyWaitingMuseRuns(tx, current);
+        if (returning) waitingRunId = await notifyWaitingMuseRuns(tx, current);
         await upsertBucket(tx,bucket);
         await tx.update(bindings).set({receiverContactAt:at}).where(and(eq(bindings.id,current.id),eq(bindings.generation,current.generation)));
         persistedContactAt=now;
@@ -170,7 +181,14 @@ function createReceiver(db:Db) {
                 and encode(sha256(convert_to(${mailbox.references}->>'nonce','UTF8')),'hex') = ${current.challengeHash})
               or ${mailbox.kind} not in ('assignment','readiness_challenge'))`)))
         .orderBy(desc(mailbox.id)).limit(1);
-      if (!item) return idle;
+      if (!item) {
+        if (waitingRunId && ready && performance.now() < deadline && await canWaitForMuseDispatch(tx, current, waitingRunId)) {
+          observation = observeMuseBindingSettlement(db, current.companyId, current.id);
+        }
+        return idle;
+      }
+      if (prior && item.item.kind !== "authority_revoked" && (!ready || current.status !== "ready" ||
+          !current.verifiedReplyAt || !current.receiverContactAt || returning || !await isReturningMuseOffer(tx, current, item.item))) return idle;
       const rearm = !item.item.signalNotifiedAt || item.item.signalNotifiedAt.getTime() <= now - 30_000;
       const attempt = item.item.signalAttempt + (rearm ? 1 : 0);
       if (rearm) await tx.update(mailbox).set({ signalAttempt: attempt, signalNotifiedAt: new Date(now) }).where(eq(mailbox.id, item.item.id));
@@ -181,6 +199,20 @@ function createReceiver(db:Db) {
       const reference = "sha256:" + createHash("sha256").update(`${current.id}:${current.generation}:${item.item.sourceEventId}:${attempt}`).digest("hex");
       return { version: 1 as const, signal: { reference } };
     });
+    let result: SignalResult;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      result = await read();
+      if (observation && contacted) {
+        await Promise.race([observation.settled, new Promise<void>(resolve => {
+          timer = setTimeout(resolve, Math.max(0, deadline - performance.now()));
+        })]);
+        result = await read(contacted);
+      }
+    } finally {
+      if (timer) clearTimeout(timer);
+      observation?.unsubscribe();
+    }
     if ("expired" in result) {
       // Release the binding lock before entering the normal revocation guard.
       const { expired } = result;

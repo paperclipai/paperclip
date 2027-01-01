@@ -129,6 +129,8 @@ Check the original run and the read counts. Use Stop in chat to cancel unwanted 
 
 Paperclip cannot restart a suspended detector. A public check alone cannot accept work. If Muse goes offline after a run starts, its existing offer can still expire. Check the original run and any pending effects before retrying. Paperclip does not replay an expired offer on the next check.
 
+When a verified detector returns after a gap, Paperclip records contact before the queue can start waiting work. If the mailbox is quiet and work is queued for an available agent, that same request can wait up to two seconds for normal dispatch. Paperclip checks access and the offer again before returning a signal. If dispatch takes longer, a later check can still find the offer until its original deadline. This does not change the detector schedule.
+
 Approve Paperclip's hostname through Muse's permission UI. Read the permission scope shown by Muse. Its standing approval may cover a parent domain and all its subdomains. Paperclip cannot grant this permission on Muse's behalf.
 
 The authenticated `status` command separates the verified background reply from current readiness. `backgroundReplyVerified` records that the worker answered the challenge. It stays true during a detector gap. `detectorContact` describes the last saved public check. It is `missing` before the first check, `recent` through 90 seconds and `overdue` after that. Calling `status` cannot refresh detector contact. If checks are overdue, inspect the existing detector in Muse and leave queued work in place. Check status again after contact resumes. Do not repeat the challenge.
