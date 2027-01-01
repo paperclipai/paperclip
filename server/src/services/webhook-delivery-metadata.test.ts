@@ -37,8 +37,10 @@ describe("collectFireWebhookMetadata", () => {
   it("returns an empty object for non-object payloads", () => {
     expect(collectFireWebhookMetadata(null)).toEqual({});
     expect(collectFireWebhookMetadata(undefined)).toEqual({});
-    expect(collectFireWebhookMetadata([1, 2])).toEqual({});
-    expect(collectFireWebhookMetadata("webhook")).toEqual({});
+    // Runtime guard covers non-object inputs; the casts keep the layer typecheck
+    // strict while still exercising those guard branches.
+    expect(collectFireWebhookMetadata([1, 2] as unknown as Record<string, unknown>)).toEqual({});
+    expect(collectFireWebhookMetadata("webhook" as unknown as Record<string, unknown>)).toEqual({});
     expect(collectFireWebhookMetadata({})).toEqual({});
   });
 });
