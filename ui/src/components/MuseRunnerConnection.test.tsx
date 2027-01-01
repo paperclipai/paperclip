@@ -326,11 +326,37 @@ describe("Muse connection settings", () => {
     expect(button("Replace connection")).toBeUndefined();
   });
 
-  it("closes the confirmation on refresh when a reported client changes without a revision", async () => {
+  it("explains why a refresh invalidated the review even if the original client returns", async () => {
     await reviewRepair();
     connection.mockResolvedValue({ ...live, binding: { ...live.binding!, clientVersion: "10" } });
     await act(async () => queryClient.invalidateQueries({ queryKey: ["muse-binding"] }));
     await vi.waitFor(() => expect(button("Replace connection")).toBeUndefined());
+    expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain("Muse status changed");
+    connection.mockResolvedValue(live);
+    await act(async () => queryClient.invalidateQueries({ queryKey: ["muse-binding"] }));
+    expect(button("Replace connection")).toBeUndefined();
+    await act(async () => button("Back").click());
+    await vi.waitFor(() => expect(document.activeElement).toBe(button("Repair connection")));
+    await act(async () => button("Repair connection").click());
+    expect(button("Replace connection")).toBeDefined();
+    await act(async () => button("Cancel").click());
+    expect(pair).not.toHaveBeenCalled();
+  });
+
+  it("keeps the review open for new questions but invalidates it for uncertain operations", async () => {
+    const panel = await reviewRepair();
+    const pending = { ...live, binding: { ...live.binding!, pendingInputs: 1 } };
+    connection.mockResolvedValue(pending);
+    await act(async () => queryClient.invalidateQueries({ queryKey: ["muse-binding"] }));
+    await vi.waitFor(() => expect(host.textContent).toContain("Pending answers1"));
+    expect(button("Replace connection")).toBeDefined();
+    connection.mockResolvedValue({ ...pending, binding: { ...pending.binding, uncertainOperations: 1 } });
+    await act(async () => queryClient.invalidateQueries({ queryKey: ["muse-binding"] }));
+    await vi.waitFor(() => expect(panel.textContent).toContain("Muse status changed"));
+    expect(button("Replace connection")).toBeUndefined();
+    await act(async () => button("Back").click());
+    await act(async () => button("Repair connection").click());
+    expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain("1 uncertain operation");
     expect(pair).not.toHaveBeenCalled();
   });
 
