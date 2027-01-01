@@ -33,5 +33,8 @@ it("accepts a monitor call that names the pull requests it waits on", async () =
   expect((await call(bridge, 3, {
     idempotencyKey: "path", monitor: { ...monitor, targets: [{ forge: "github", repo: "acme/../admin?x=1", pr: 7 }] },
   })).isError).toBe(true);
+  expect((await call(bridge, 4, {
+    idempotencyKey: "many", monitor: { ...monitor, targets: Array.from({ length: 21 }, (_, i) => ({ ...targets[0], pr: i + 1 })) },
+  })).isError).toBe(true);
   expect(calls).toEqual([{ idempotencyKey: "pr", monitor: { ...monitor, targets } }]);
 });

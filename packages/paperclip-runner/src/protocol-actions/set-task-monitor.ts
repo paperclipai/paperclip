@@ -1,5 +1,6 @@
 /** Production monitor tool; timers and wake delivery belong to Paperclip. */
 const notesMaxLength = 500;
+const targetsMaxItems = 20;
 const description = 'Schedule, replace, or clear a one-shot task monitor. Supply {"idempotencyKey":"check-ci","monitor":{"nextCheckAt":"<future UTC timestamp>","notes":"Check pending CI."}}. Put nextCheckAt, notes, and all optional scheduling fields inside monitor; use monitor: null to clear. Omit taskId for your current task; other tasks must also be assigned to you and in progress or review. A schema rejection changes nothing: correct the arguments and retry. A successful receipt reports the persisted monitor; a replay reports its current state without re-arming it. After scheduling your current task, end the turn with paperclip_finish: yielded and continuation.kind monitor. Paperclip will wake you with issue_monitor_due; do not sleep, poll, mark done, or use call_api for this wait.';
 
 export const setTaskMonitorInputSchema = {
@@ -24,7 +25,8 @@ export const setTaskMonitorInputSchema = {
         recoveryPolicy: { type: ["string", "null"], enum: ["wake_owner", "create_recovery_issue", "escalate_to_board", null] },
         targets: {
           type: "array",
-          description: "Optional PRs this check waits on; an unchanged check is skipped.",
+          maxItems: targetsMaxItems,
+          description: `Optional PRs this check waits on; an unchanged check is skipped. Maximum ${targetsMaxItems}.`,
           items: {
             type: "object",
             additionalProperties: false,

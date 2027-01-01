@@ -72,6 +72,7 @@ import {
   resolveScheduledMonitorDeferralUpdate,
 } from "./issue-monitor-deferral.js";
 import {
+  MONITOR_DIRECT_TARGET_READ_MS,
   decideMonitorGate,
   fingerprintMonitorTargets,
   monitorGateTargets,
@@ -844,7 +845,9 @@ export function createHeartbeatScheduling(
       const prefetched = input.prefetchedTargetRead;
       const read: MonitorTargetRead = prefetched && prefetched.targetKeys === monitorTargetKeys(targets)
         ? await prefetched.read
-        : await fingerprintMonitorTargets(monitorFingerprintProvider, targets);
+        : await fingerprintMonitorTargets(
+          monitorFingerprintProvider, targets, AbortSignal.timeout(MONITOR_DIRECT_TARGET_READ_MS),
+        );
       if (!read.ok) {
         changeGate = `forge_error: ${read.error}`;
         logger.warn({ issueId: claimed.id, error: read.error }, "issue monitor change gate could not read targets; waking agent");

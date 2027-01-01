@@ -8,7 +8,7 @@ import {
   type IssueMonitorTestDb,
 } from "./helpers/issue-monitor-scheduler-fixture.js";
 import { heartbeatService } from "../services/heartbeat.ts";
-import { MAX_MONITOR_CONSECUTIVE_SKIPS, monitorTargetKey } from "../services/heartbeat/issue-monitor-change-gate.ts";
+import { MAX_MONITOR_CONSECUTIVE_SKIPS, MONITOR_DIRECT_TARGET_READ_MS, monitorTargetKey } from "../services/heartbeat/issue-monitor-change-gate.ts";
 import { normalizeIssueExecutionPolicy, parseIssueExecutionState } from "../services/issue-execution-policy.ts";
 
 vi.mock("../services/company-skills.js", async importOriginal => {
@@ -146,6 +146,21 @@ describeIssueMonitorDatabase("issue monitor change gate", () => {
 
     expect(await heartbeat.triggerIssueMonitor(issueId, { now: tickAt, actorType: "user", actorId: "local-board" }))
       .toMatchObject({ outcome: "triggered" });
+  });
+
+  it("wakes the agent from a human check-now request when the forge does not answer in time", async () => {
+    const { issueId } = await seedGatedFixture();
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    const timeout = vi.spyOn(AbortSignal, "timeout")
+      .mockImplementation(ms => realTimeout(ms === MONITOR_DIRECT_TARGET_READ_MS ? 10 : ms));
+    try {
+      const heartbeat = heartbeatService(db, { monitorFingerprintProvider: provider(() => new Promise(() => {})) });
+
+      expect(await heartbeat.triggerIssueMonitor(issueId, { now: tickAt, actorType: "user", actorId: "local-board" }))
+        .toMatchObject({ outcome: "triggered" });
+    } finally {
+      timeout.mockRestore();
+    }
   });
 
   it("dispatches a monitor without targets as before, without reading any forge", async () => {

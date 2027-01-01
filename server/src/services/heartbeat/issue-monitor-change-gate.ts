@@ -38,6 +38,7 @@ export const MIN_MONITOR_RECHECK_INTERVAL_MS = 60_000;
 export const MAX_MONITOR_BACKOFF_INTERVAL_MS = 60 * 60_000;
 export const MONITOR_TARGET_READ_CONCURRENCY = 4;
 export const MONITOR_TARGET_READ_STAGE_MS = 30_000;
+export const MONITOR_DIRECT_TARGET_READ_MS = 5_000;
 
 export function monitorTargetKey(target: IssueExecutionMonitorTarget): string {
   return `${target.forge}|${target.repo}|${target.pr}`;

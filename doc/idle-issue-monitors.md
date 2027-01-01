@@ -98,7 +98,8 @@ The agent still wakes:
 - after 24 consecutive skips (`skip_limit`),
 - when a forge read fails or does not finish in time.
 
-"Check now" is never gated. Monitors without targets behave as before.
+"Check now" is never gated, and waits at most 5 seconds for the forge before it
+wakes the agent. Monitors without targets behave as before.
 
 ### Stop condition and backoff
 
