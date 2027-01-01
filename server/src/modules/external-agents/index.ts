@@ -14,7 +14,7 @@ export { museOfferGuidance, museOfferStateSql, type MuseOfferState } from "./mus
 export { expiredAcceptedAssignmentSql, expiredPickupProvider, unacceptedExpirySql } from "./pickup-expiry.js";
 export {
   excludeWaitingMuseRuns, isReturningMuseReceiver, museDetectorCheckOverdue, museDispatchMustWait, museQueueWaitsByAgent, type MuseQueueWait,
-  MUSE_CONTACT_PERSISTENCE_LAG_MS, notifyWaitingMuseRuns, canWaitForMuseDispatch, isReturningMuseOffer,
+  MUSE_CONTACT_PERSISTENCE_LAG_MS, notifyWaitingMuseRuns, canWaitForMuseDispatch,
 } from "./muse-dispatch.js";
 export {
   withExternalAdmissionGuard,

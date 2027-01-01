@@ -1,11 +1,11 @@
 import { agents, externalAgentHolds as holds, heartbeatRuns, museAgentBindings as bindings,
-  museMailboxItems, museRunnerAssignments as assignments, nativeRunFinalizations as owners, type Db } from "@paperclipai/db";
+  museMailboxItems, museRunnerAssignments as assignments, type Db } from "@paperclipai/db";
 import { aiConnectionRouterBindingSchema } from "@paperclipai/shared";
 import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, notExists, or, sql } from "drizzle-orm";
 import { inUuidArray, isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
 import { notifyQueuedRunDispatch } from "../../services/run-dispatch-notifications.js";
 import { externalOverlapSubqueriesSql, type ExternalAdmissionTransaction } from "./admission.js";
-import { assignmentStopFieldsSql, assignmentStopRequested } from "./dot-assignment-fencing.js";
+import { assignmentStopFieldsSql } from "./dot-assignment-fencing.js";
 import { museOfferStateSql } from "./muse-offer-delivery.js";
 
 export const MUSE_CONTACT_PERSISTENCE_LAG_MS = 30_000;
@@ -108,45 +108,39 @@ export async function notifyWaitingMuseRuns(tx: Pick<Db, "select">, binding: Bin
     eq(heartbeatRuns.status, "queued"), isNull(heartbeatRuns.startedAt),
   )).limit(1);
   if (waiting) await notifyQueuedRunDispatch(tx, { companyId: binding.companyId });
-  return waiting?.id;
+  return !!waiting;
 }
 
-export async function canWaitForMuseDispatch(tx: ExternalAdmissionTransaction, b: Binding, runId: string) {
-  const [row] = await tx.execute<{
-    busy: boolean; stop: typeof heartbeatRuns.$inferSelect.resultJson;
-  }>(sql`select (busy."hasHold" or busy."hasMuse" or busy."hasClaimed" or busy."hasDirectWrite"
-    or busy."dotBindingId" is not null) as busy, ${assignmentStopFieldsSql} as stop
-    from ${heartbeatRuns} cross join (select ${externalOverlapSubqueriesSql(b.companyId, b.agentId)}) busy
-    where ${heartbeatRuns.id} = ${runId} and ${heartbeatRuns.companyId} = ${b.companyId}
-      and ${heartbeatRuns.agentId} = ${b.agentId} and ${heartbeatRuns.status} = 'queued'
-      and ${heartbeatRuns.startedAt} is null`);
-  return !!row && !row.busy && !assignmentStopRequested(row.stop);
+export async function canWaitForMuseDispatch(tx: ExternalAdmissionTransaction, b: Binding) {
+  const [row] = await tx.execute<{ waiting: boolean }>(sql`select exists (
+    select 1 from ${heartbeatRuns}
+    where ${heartbeatRuns.companyId} = ${b.companyId} and ${heartbeatRuns.agentId} = ${b.agentId}
+      and ${heartbeatRuns.status} = 'queued' and ${heartbeatRuns.startedAt} is null
+      and not exists (select 1 from jsonb_each(${assignmentStopFieldsSql}) flag
+        where flag.value not in ('null', 'false', '0', '""'))
+  ) as waiting from (select ${externalOverlapSubqueriesSql(b.companyId, b.agentId)}) busy
+    where not (busy."hasHold" or busy."hasMuse" or busy."hasClaimed" or busy."hasDirectWrite")
+      and busy."dotBindingId" is null`);
+  return !!row?.waiting;
 }
 
-export async function isReturningMuseOffer(tx: ExternalAdmissionTransaction, b: Binding, item: typeof museMailboxItems.$inferSelect) {
-  if ((item.kind !== "assignment" && item.kind !== "follow_up") || !item.assignmentId ||
-      item.references.assignmentId !== item.assignmentId) return false;
+export async function hasUnreadMuseOffer(tx: ExternalAdmissionTransaction, b: Binding, item: typeof museMailboxItems.$inferSelect,
+  expected: Pick<typeof assignments.$inferSelect, "id" | "runId" | "revision">) {
   const blocked = tx.select({ id: holds.id }).from(holds).where(and(
     eq(holds.companyId, b.companyId), eq(holds.agentId, b.agentId), isNull(holds.releasedAt),
     or(eq(holds.workerUnknown, true), eq(holds.nativeEffectsUnknown, true))));
   const now = new Date();
-  const [offer] = await tx.select({ runId: assignments.runId, revision: assignments.revision, stop: assignmentStopFieldsSql,
-    phase: heartbeatRuns.nativePhase, ref: museMailboxItems.references })
+  const [offer] = await tx.select({ ref: museMailboxItems.references })
     .from(assignments)
     .innerJoin(museMailboxItems, and(eq(museMailboxItems.companyId, b.companyId), eq(museMailboxItems.bindingId, b.id),
       eq(museMailboxItems.bindingGeneration, b.generation), eq(museMailboxItems.assignmentId, assignments.id),
       sql`${museMailboxItems.kind} = 'assignment'`, gt(museMailboxItems.id, b.workerCursor),
       item.kind === "assignment" ? eq(museMailboxItems.id, item.id) : undefined))
-    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, assignments.runId), eq(heartbeatRuns.companyId, b.companyId),
-      eq(heartbeatRuns.agentId, b.agentId), eq(heartbeatRuns.status, "running"),
-      eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.nativeSessionId, textAsUuid(assignments.normalizedSessionId))))
-    .innerJoin(owners, and(eq(owners.runId, assignments.runId), eq(owners.companyId, b.companyId),
-      eq(owners.controllerGeneration, assignments.controllerGeneration), gt(owners.leaseExpiresAt, now)))
-    .where(and(eq(assignments.id, item.assignmentId), eq(assignments.companyId, b.companyId), eq(assignments.agentId, b.agentId),
+    .where(and(eq(assignments.id, expected.id), eq(assignments.companyId, b.companyId), eq(assignments.agentId, b.agentId),
+      eq(assignments.runId, expected.runId), eq(assignments.revision, expected.revision),
       eq(assignments.bindingId, b.id), eq(assignments.bindingGeneration, b.generation), eq(assignments.status, "offered"),
       isNull(assignments.nativeAcceptedAt), eq(museOfferStateSql(now), "waiting"), notExists(blocked)))
     .orderBy(asc(museMailboxItems.id)).limit(1);
-  return !!offer && !assignmentStopRequested(offer.stop) && !["terminal_failure", "turn_stopping", "turn_stopped"].includes(offer.phase ?? "") &&
-    !offer.ref.offerHeld && !offer.ref.offerPresented && offer.ref.assignmentId === item.assignmentId &&
-    offer.runId === offer.ref.runId && offer.revision === offer.ref.revision;
+  return !!offer && !offer.ref.offerHeld && offer.ref.assignmentId === expected.id &&
+    expected.runId === offer.ref.runId && expected.revision === offer.ref.revision;
 }

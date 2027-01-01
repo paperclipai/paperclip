@@ -32,6 +32,7 @@ import { inspectMuseConnectionCredential, assertMuseSubjectCredential } from "..
 import { sql } from "drizzle-orm";
 import { museIdentity, museCredentialHash } from "../services/muse-identity.js";
 import * as museIdentityModule from "../services/muse-identity.js";
+import * as settlementModule from "../modules/external-agents/muse-terminal-settlement.js";
 import { museTransportRoutes, museBoardRoutes } from "../routes/muse.js";
 import { projectRoutes } from "../routes/projects.js";
 import { activityRoutes } from "../routes/activity.js";
@@ -99,7 +100,7 @@ describe("personal Muse control plane",()=>{
     const f = await oauthFixture(true);
     const companyId = f.company.id, agentId = f.agent.id, bindingId = f.binding.id;
     await f.broker.inspect(f.subject, { version: 1, query: "identify", clientVersion });
-    await db.update(agents).set({ status: "idle", defaultResponsibleUserId: f.operatorId }).where(eq(agents.id, agentId));
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, agentId));
     await db.update(bindings).set({ receiverContactAt: new Date(Date.now() - 686_000) }).where(eq(bindings.id, bindingId));
     const [issue] = await db.insert(issues).values({ companyId, assigneeAgentId: agentId, responsibleUserId: f.operatorId,
       createdByUserId: f.operatorId, title: "Returning detector", status: "todo" }).returning();
@@ -149,24 +150,39 @@ describe("personal Muse control plane",()=>{
     }
   });
 
-  it.each(["correction", "presented", "held", "Stop", "stopping", "unresolved", "expired", "paused", "revoked", "delayed"])(
+  it.each(["correction", "presented", "held", "Stop", "stopping", "unresolved", "expired", "paused", "revoked", "delayed",
+    "lost checkout", "hidden task", "concurrent", "other run stopped", "binding revoked"])(
     "rechecks a returning detector after dispatch commits (%s)", async change => {
       const f = await oauthFixture(true);
       const companyId = f.company.id, agentId = f.agent.id, bindingId = f.binding.id;
       const scope = { companyId, bindingId, bindingGeneration: f.binding.generation };
       await db.update(bindings).set({ clientVersion: "11", receiverContactAt: new Date(Date.now() - 341_000) })
         .where(eq(bindings.id, bindingId));
+      if (change === "other run stopped") await db.insert(heartbeatRuns).values({
+        companyId, agentId, status: "queued", resultJson: { operatorInterrupted: true } });
       const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "queued" }).returning();
       let dispatched!: () => void;
       const committed = new Promise<void>(resolve => { dispatched = resolve; });
       const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.queuedRunDispatch, (event, hints) => {
         if (event === "settled" && hints?.has(JSON.stringify({ companyId }))) dispatched();
       });
+      const subscribe = settlementModule.observeMuseBindingSettlement;
+      const release = vi.fn();
+      const observe = vi.spyOn(settlementModule, "observeMuseBindingSettlement").mockImplementation((...args) => {
+        const listener = subscribe(...args);
+        return { settled: listener.settled, unsubscribe() { listener.unsubscribe(); release(); } };
+      });
       try {
         const poll = museReceiver(db).signal(bindingId, oauthResource);
         await Promise.race([committed, poll.then(() => { throw new Error("Receiver returned before queue notification"); })]);
+        if (change === "concurrent") {
+          expect(await museReceiver(db).signal(bindingId, oauthResource)).toEqual({ version: 1, signal: null });
+          expect(release).not.toHaveBeenCalled();
+        }
         const runId = run.id, nativeSessionId = randomUUID();
-        const [issue] = await db.insert(issues).values({ companyId, title: "Returning", assigneeAgentId: agentId }).returning();
+        const [issue] = await db.insert(issues).values({ companyId, title: "Returning", assigneeAgentId: agentId,
+          status: "in_progress", executionRunId: change === "lost checkout" ? null : runId,
+          hiddenAt: change === "hidden task" ? new Date() : null }).returning();
         const event = randomUUID();
         if (change === "correction") await db.transaction(tx => notifyExternalAgentSettlement(tx, { companyId, bindingId: randomUUID() }));
         if (change === "delayed") expect(await poll).toEqual({ version: 1, signal: null });
@@ -190,20 +206,24 @@ describe("personal Muse control plane",()=>{
           if (change === "unresolved") await tx.insert(externalAgentHolds).values({
             ...scope, runId, agentId, assignmentId, provider: "muse", workerUnknown: false, nativeEffectsUnknown: true });
           if (change === "paused") await tx.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+          if (change === "binding revoked") await tx.update(bindings).set({ revokedAt: new Date() }).where(eq(bindings.id, bindingId));
           if (change === "revoked") await tx.update(mcpOauthGrants).set({ revokedAt: new Date() }).where(eq(mcpOauthGrants.id, f.binding.grantId!));
         });
         const expected = { version: 1, signal: { reference: "sha256:" + createHash("sha256")
           .update(`${bindingId}:${scope.bindingGeneration}:${event}:1`).digest("hex") } };
-        if (change === "revoked") await expect(poll).rejects.toMatchObject({ status: 410 });
-        else if (change === "correction") expect(await poll).toEqual(expected);
+        const signaled = change === "correction" || change === "concurrent" || change === "other run stopped";
+        if (change === "revoked" || change === "binding revoked") await expect(poll).rejects.toMatchObject({ status: 410 });
+        else if (signaled) expect(await poll).toEqual(expected);
         else expect(await poll).toEqual({ version: 1, signal: null });
+        expect(observe).toHaveBeenCalledTimes(1);
+        expect(release).toHaveBeenCalledTimes(1);
+        if (change === "delayed" || signaled) expect(await museReceiver(db).signal(bindingId, oauthResource)).toEqual(expected);
         const items = await db.select().from(mailbox).where(eq(mailbox.bindingId, bindingId)).orderBy(mailbox.id);
-        expect(items.map(i => i.signalAttempt)).toEqual([0, change === "correction" ? 1 : 0]);
-        if (change === "delayed" || change === "correction") expect(await museReceiver(db).signal(bindingId, oauthResource)).toEqual(expected);
-      } finally { unsubscribe(); }
+        expect(items.map(i => i.signalAttempt)).toEqual([0, signaled || change === "delayed" ? 1 : 0]);
+      } finally { observe.mockRestore(); unsubscribe(); }
     });
 
-  it.each(["idle", "review", "stopped"])("skips a second authority read on an %s detector return", async state => {
+  it.each(["idle", "review", "stopped"])("skips a second authority read on detector return (%s)", async state => {
     const f = await oauthFixture(true);
     const companyId = f.company.id, agentId = f.agent.id, bindingId = f.binding.id;
     await db.update(bindings).set({ receiverContactAt: new Date(Date.now() - 341_000) }).where(eq(bindings.id, bindingId));
