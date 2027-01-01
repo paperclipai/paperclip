@@ -75,6 +75,14 @@ vi.mock("@/hooks/useRecentTasks", () => ({
 }));
 vi.mock("@/hooks/useRecentTaskOpenWarmup", () => ({ useRecentTaskOpenWarmup: () => {} }));
 vi.mock("@/hooks/useIssueNavigationPrefetch", () => ({ useIssueNavigationPrefetch: () => ({}) }));
+vi.mock("@/plugins/slots", () => ({
+  PluginSlotOutlet: () => null,
+}));
+
+vi.mock("@/plugins/launchers", () => ({
+  PluginLauncherOutlet: () => null,
+}));
+
 vi.mock("./SidebarCompanyMenu", () => ({ SidebarCompanyMenu: () => null }));
 
 let currentPath = "";
