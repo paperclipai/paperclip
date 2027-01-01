@@ -42,15 +42,34 @@ describe("issueActiveRun", () => {
     expect(excludeSettledIssueRuns(stopping, [stale], [{ runId: stopping.id, status: "cancelled" }]).liveRuns).toEqual([]);
   });
 
-  it("keeps a Muse claim over stale pickup advice regardless of which query finishes first", () => {
+  it.each([
+    ["muse_offer_held", "muse_offer_presented"],
+    ["muse_offer_held", "muse_claimed"],
+    ["muse_offer_held", "muse_offer_expiring"],
+    ["muse_claimed", "muse_offer_expiring"],
+    ["muse_claimed", "muse_offer_presented"],
+    ["muse_offer_expiring", "muse_offer_presented"],
+    ["muse_offer_expiring", "muse_receiver_wait"],
+    ["muse_offer_expiring", null],
+    ["muse_offer_presented", "muse_receiver_wait"],
+    ["muse_offer_presented", null],
+  ])("keeps %s over %s for one Muse offer in either refresh order", (cause, previous) => {
     const issue = makeIssue({ status: "in_progress", executionRunId: "run-1" });
-    const claimed = { id: "run-1", status: "running", execution: { phase: "waiting_for_provider", cause: "muse_claimed" } } as LiveRunForIssue;
-    for (const cause of ["muse_offer_presented", "muse_receiver_wait", null]) {
-      const stale = { ...claimed, execution: { phase: "waiting_for_provider", cause } } as LiveRunForIssue;
-      expect(resolveIssueActiveRun(issue, claimed, [stale])).toBe(claimed);
-      expect(resolveIssueActiveRun(issue, stale, [claimed])).toBe(claimed);
-      expect(excludeSettledIssueRuns(claimed, [stale], []).liveRuns[0]?.execution).toBe(claimed.execution);
-    }
+    const wait = (value: string | null) => ({ id: "run-1", status: "running", execution: {
+      phase: "waiting_for_provider", cause: value, lastConfirmedActivityAt: "2026-12-01T03:29:00.000Z",
+    } }) as LiveRunForIssue;
+    const current = wait(cause);
+    const stale = wait(previous);
+    expect(resolveIssueActiveRun(issue, current, [stale])).toBe(current);
+    expect(resolveIssueActiveRun(issue, stale, [current])).toBe(current);
+    expect(excludeSettledIssueRuns(current, [stale], []).liveRuns[0]?.execution).toBe(current.execution);
+    expect(excludeSettledIssueRuns(stale, [current], []).liveRuns[0]).toBe(current);
+  });
+
+  it("lets a later offer, progress, Stop or settlement supersede a cached Muse claim", () => {
+    const issue = makeIssue({ status: "in_progress", executionRunId: "run-1" });
+    const claimed = { id: "run-1", status: "running", execution: { phase: "waiting_for_provider", cause: "muse_claimed",
+      lastConfirmedActivityAt: "2026-12-01T03:29:00.000Z" } } as LiveRunForIssue;
     const laterOffer = { ...claimed, execution: { phase: "waiting_for_provider", cause: "muse_offer_presented",
       lastConfirmedActivityAt: "2026-12-01T03:30:00.000Z" } } as LiveRunForIssue;
     expect(resolveIssueActiveRun(issue, claimed, [laterOffer])).toBe(laterOffer);
@@ -61,6 +80,15 @@ describe("issueActiveRun", () => {
       expect(excludeSettledIssueRuns(claimed, [newer], []).liveRuns[0]).toBe(newer);
     }
     expect(excludeSettledIssueRuns(claimed, [claimed], [{ runId: claimed.id, status: "cancelled" }]).liveRuns).toEqual([]);
+  });
+
+  it("uses the live detector reading through silence and recovery", () => {
+    const issue = makeIssue({ status: "in_progress", executionRunId: "run-1" });
+    const execution = { phase: "waiting_for_provider", lastConfirmedActivityAt: "2026-12-01T03:29:00.000Z" };
+    const silent = { id: "run-1", status: "running", execution: { ...execution, cause: "muse_receiver_wait" } } as LiveRunForIssue;
+    const fresh = { ...silent, execution: { ...execution, cause: null } } as LiveRunForIssue;
+    expect(resolveIssueActiveRun(issue, silent, [fresh])).toBe(fresh);
+    expect(resolveIssueActiveRun(issue, fresh, [silent])).toBe(silent);
   });
 
   it("selects the task's replacement run instead of the cached predecessor", () => {

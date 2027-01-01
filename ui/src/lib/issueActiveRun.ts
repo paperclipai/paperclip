@@ -1,6 +1,7 @@
 import type { Issue } from "@paperclipai/shared";
 import type { ActiveRunForIssue, LiveRunForIssue } from "../api/heartbeats";
 import { isTerminalRunStatus } from "./heartbeat-run-cache";
+import { preferMuseExecution } from "./muse-offer";
 
 export function issueRunQueueOrder(run: Pick<ActiveRunForIssue, "status" | "execution">) {
   if (run.status === "running") return 0;
@@ -9,13 +10,7 @@ export function issueRunQueueOrder(run: Pick<ActiveRunForIssue, "status" | "exec
 
 function preferActiveExecution(run: ActiveRunForIssue, live: LiveRunForIssue) {
   if (run.id !== live.id || isTerminalRunStatus(live.status)) return false;
-  const cause = run.execution?.cause;
-  if (cause === "duet_stopping" || cause === "muse_stopping") return true;
-  if (live.execution?.phase !== "waiting_for_provider"
-    || run.execution?.lastConfirmedActivityAt !== live.execution.lastConfirmedActivityAt) return false;
-  const prior = live.execution.cause;
-  return (cause === "muse_claimed" && prior === "muse_offer_presented")
-    || ((cause === "muse_claimed" || cause === "muse_offer_presented") && (!prior || prior === "muse_receiver_wait"));
+  return run.execution?.cause === "duet_stopping" || preferMuseExecution(run.execution, live.execution);
 }
 
 export function excludeSettledIssueRuns(
