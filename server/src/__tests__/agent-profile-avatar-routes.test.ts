@@ -7,10 +7,20 @@ import type { StorageService } from "../storage/types.js";
 import type { AuthorizationDecision } from "../services/authorization.js";
 
 const mockDecide = vi.fn();
+const mockGetById = vi.fn();
+const mockCanActorReadPrivateAgent = vi.fn();
 const mockSetAgentProfileAvatar = vi.fn();
 
 vi.mock("../services/access.js", () => ({
   accessService: () => ({ decide: mockDecide }),
+}));
+
+vi.mock("../services/agents.js", () => ({
+  agentService: () => ({ getById: mockGetById }),
+}));
+
+vi.mock("../services/agent-privacy.js", () => ({
+  canActorReadPrivateAgent: (...args: unknown[]) => mockCanActorReadPrivateAgent(...args),
 }));
 
 vi.mock("../services/agent-profile-avatar.js", () => ({
@@ -50,6 +60,14 @@ describe("PUT /api/companies/:companyId/agents/:agentId/avatar", () => {
 
   beforeEach(() => {
     mockDecide.mockReset();
+    mockGetById.mockReset();
+    mockGetById.mockResolvedValue({
+      id: targetAgentId,
+      companyId,
+      visibility: "open",
+    });
+    mockCanActorReadPrivateAgent.mockReset();
+    mockCanActorReadPrivateAgent.mockResolvedValue(true);
     mockSetAgentProfileAvatar.mockReset();
     mockSetAgentProfileAvatar.mockResolvedValue({
       agentId: targetAgentId,
@@ -263,6 +281,59 @@ describe("PUT /api/companies/:companyId/agents/:agentId/avatar", () => {
     ).put(path).send({ imageBase64 }).expect(403);
 
     await request(appFor({ type: "none" })).put(path).send({ imageBase64 }).expect(401);
+
+    expect(mockDecide).not.toHaveBeenCalled();
+    expect(mockSetAgentProfileAvatar).not.toHaveBeenCalled();
+  });
+
+  it("returns 404 before checking configuration grants when target is an unreadable private agent", async () => {
+    mockGetById.mockResolvedValue({
+      id: targetAgentId,
+      companyId,
+      visibility: "private",
+    });
+    mockCanActorReadPrivateAgent.mockResolvedValue(false);
+
+    const agentActor: Request["actor"] = {
+      type: "agent",
+      agentId: editorAgentId,
+      companyId,
+      source: "agent_jwt",
+    };
+    const boardActor: Request["actor"] = {
+      type: "board",
+      source: "session",
+      userId,
+      companyIds: [companyId],
+      memberships: [{ companyId, status: "active", membershipRole: "member" }],
+    };
+
+    await request(appFor(agentActor)).put(path).send({ imageBase64 }).expect(404);
+    await request(appFor(agentActor)).put(path).send({ imageBase64: null }).expect(404);
+    await request(appFor(boardActor)).put(path).send({ imageBase64 }).expect(404);
+
+    expect(mockCanActorReadPrivateAgent).toHaveBeenCalledTimes(3);
+    expect(mockDecide).not.toHaveBeenCalled();
+    expect(mockSetAgentProfileAvatar).not.toHaveBeenCalled();
+  });
+
+  it("returns 404 when the target agent is missing or belongs to another company", async () => {
+    const actor: Request["actor"] = {
+      type: "agent",
+      agentId: editorAgentId,
+      companyId,
+      source: "agent_jwt",
+    };
+
+    mockGetById.mockResolvedValueOnce(null);
+    await request(appFor(actor)).put(path).send({ imageBase64 }).expect(404);
+
+    mockGetById.mockResolvedValueOnce({
+      id: targetAgentId,
+      companyId: otherCompanyId,
+      visibility: "open",
+    });
+    await request(appFor(actor)).put(path).send({ imageBase64 }).expect(404);
 
     expect(mockDecide).not.toHaveBeenCalled();
     expect(mockSetAgentProfileAvatar).not.toHaveBeenCalled();
