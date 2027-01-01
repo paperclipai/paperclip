@@ -339,6 +339,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     standingChecksResult,
     issueRedactionValuesResult,
     projectChatRoomResult,
+    connectionCardResult,
   ] = await Promise.allSettled([
     summaryPromise,
     ancestorsPromise,
@@ -478,6 +479,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     issueRef && issueContext?.conversationProjectId
       ? loadProjectChatRoomContext(db, { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id })
       : Promise.resolve(null),
+    issueRef ? issueHasConnectionCard(db, issueRef.id) : Promise.resolve(false),
   ]);
   if (summary.status === "rejected") throw summary.reason;
   if (ancestors.status === "rejected") throw ancestors.reason;
@@ -773,7 +775,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const connectionGuidance = connectionGuidanceFor(wakeNeedsConnectionGuidance({
     hasIssue: Boolean(issueRef),
     wakeInteractionKind: readNonEmptyString(context.interactionKind),
-    issueHasConnectionCard: issueRef ? await issueHasConnectionCard(db, issueRef.id) : false,
+    issueHasConnectionCard: unwrapSettled(connectionCardResult),
     texts: [issueRef?.title, issueRef?.description, ...safeWakeComments.map((comment) => comment.body)],
   }));
   if (connectionGuidance) context.paperclipConnectionGuidance = connectionGuidance;
