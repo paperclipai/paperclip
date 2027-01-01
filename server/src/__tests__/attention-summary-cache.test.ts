@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AttentionSummary } from "@paperclipai/shared";
+import type { AttentionSummary, AttentionTaskIndex } from "@paperclipai/shared";
 import {
   idleWorkSnapshot,
   startTaskDrain,
@@ -12,6 +12,7 @@ import {
   DEFAULT_ATTENTION_SUMMARY_SWR_WINDOW_MS,
   invalidateAttentionSummaryCache,
   readAttentionSummaryWithSwr,
+  readAttentionTaskIndexWithSwr,
 } from "../services/attention-summary-cache.js";
 
 function makeSummary(totalCount: number, nextSnoozeAt: string | null = null): AttentionSummary {
@@ -531,5 +532,77 @@ describe("attention summary SWR cache", () => {
     } finally {
       process.off("unhandledRejection", onUnhandled);
     }
+  });
+
+  it("shares in-flight and cached taskIndex payloads with summary while upgrading summary-only cache entries cleanly", async () => {
+    const fakeDb = {};
+    const companyId = "company-swr-task-index";
+    let nowMs = 8_000_000;
+
+    // 1. If a caller populated the cache with a plain summary (no taskIds), readAttentionTaskIndexWithSwr
+    // must bypass the summary-only entry and load full taskIds instead of returning an empty taskIds list.
+    const summaryOnlyLoader = vi.fn(async () => makeSummary(2));
+    const plainSummary = await readAttentionSummaryWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      now: () => nowMs,
+      loadColdSummary: summaryOnlyLoader,
+    });
+    expect(plainSummary.totalCount).toBe(2);
+    expect("taskIds" in plainSummary).toBe(false);
+
+    const taskIndexGate = deferred<AttentionTaskIndex>();
+    const taskIndexLoader = vi.fn(async () => taskIndexGate.promise);
+    const upgradedIndexPromise = readAttentionTaskIndexWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      now: () => nowMs + 50,
+      loadColdTaskIndex: taskIndexLoader,
+    });
+    const coalescedSummaryPromise = readAttentionSummaryWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      loaderIncludesTaskIds: true,
+      now: () => nowMs + 60,
+      loadColdSummary: taskIndexLoader,
+    });
+    // Wait until plainSummary is invalidated so summary also joins the in-flight taskIndex load
+    invalidateAttentionSummaryCache(fakeDb, companyId);
+    const burstGate = deferred<AttentionTaskIndex>();
+    const burstLoader = vi.fn(async () => burstGate.promise);
+    const [pSummary, pIndex] = [
+      readAttentionSummaryWithSwr({
+        db: fakeDb,
+        companyId,
+        options: { userId: "user-1" },
+        loaderIncludesTaskIds: true,
+        now: () => nowMs + 100,
+        loadColdSummary: burstLoader,
+      }),
+      readAttentionTaskIndexWithSwr({
+        db: fakeDb,
+        companyId,
+        options: { userId: "user-1" },
+        now: () => nowMs + 100,
+        loadColdTaskIndex: burstLoader,
+      }),
+    ];
+    expect(burstLoader).toHaveBeenCalledTimes(1);
+
+    taskIndexGate.resolve({ ...makeSummary(2), taskIds: ["task-1", "task-2"] });
+    const upgradedIndex = await upgradedIndexPromise;
+    await coalescedSummaryPromise;
+    expect(taskIndexLoader).toHaveBeenCalledTimes(1);
+    expect(upgradedIndex.taskIds).toEqual(["task-1", "task-2"]);
+
+    burstGate.resolve({ ...makeSummary(3), taskIds: ["task-a", "task-b", "task-c"] });
+    const [resolvedSummary, resolvedIndex] = await Promise.all([pSummary, pIndex]);
+    expect("taskIds" in resolvedSummary).toBe(false);
+    expect(resolvedSummary.totalCount).toBe(3);
+    expect(resolvedIndex.totalCount).toBe(3);
+    expect(resolvedIndex.taskIds).toEqual(["task-a", "task-b", "task-c"]);
   });
 });

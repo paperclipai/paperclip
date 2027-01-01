@@ -188,6 +188,7 @@ import {
 import {
   invalidateAttentionSummaryCache,
   readAttentionSummaryWithSwr,
+  readAttentionTaskIndexWithSwr,
   type AttentionSummaryCacheStore,
 } from "./attention-summary-cache.js";
 
@@ -2767,25 +2768,37 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         },
       ),
     summary: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor" | "timing" | "excludeSources"> = {}): Promise<AttentionSummary> => {
-      const loadColdSummary = async ({ background }: { background: boolean }): Promise<AttentionSummary> => {
-        const { items: _items, nextCursor: _cursor, ...summary } = await list(companyId, {
+      const loadColdTaskIndex = async ({ background }: { background: boolean }): Promise<AttentionTaskIndex> => {
+        const { items, nextCursor: _cursor, ...summary } = await list(companyId, {
           ...options,
           timing: background ? undefined : options.timing,
           all: true,
           allowUnscopedAll: true,
-          countsOnly: true,
+          summaryOnly: true,
         });
-        return summary;
+        const taskIds = [
+          ...new Set(
+            items.flatMap((item) =>
+              item.relatedIssue
+                ? [item.relatedIssue.id]
+                : item.subject.kind === "issue"
+                  ? [item.subject.id]
+                  : [],
+            ),
+          ),
+        ];
+        return { ...summary, taskIds };
       };
       const runWithCache = () =>
         readAttentionSummaryWithSwr({
           db: rootDb,
           companyId,
           options,
+          loaderIncludesTaskIds: true,
           now: serviceOptions.now,
           onStoreCreate: installAttentionSummaryMutationHooks,
           onForegroundLoad: (clearCauses) => options.timing?.noteCleared(clearCauses),
-          loadColdSummary,
+          loadColdSummary: loadColdTaskIndex,
         });
       const timing = options.timing;
       if (!timing) {
@@ -2801,6 +2814,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         async (setRootAttrs) => {
           const summary = await runWithCache();
           setRootAttrs({
+            "attention.read.mode": "summary",
             "attention.read.total_count": summary.totalCount,
             "attention.read.item_count": summary.totalCount,
           });
@@ -2809,11 +2823,58 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       );
     },
     taskIndex: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor" | "timing" | "excludeSources"> = {}): Promise<AttentionTaskIndex> => {
-      const { items, nextCursor: _cursor, ...summary } = await list(companyId, {
-        ...options, all: true, allowUnscopedAll: true, summaryOnly: true,
-      });
-      return { ...summary, taskIds: [...new Set(items.flatMap(item => item.relatedIssue
-        ? [item.relatedIssue.id] : item.subject.kind === "issue" ? [item.subject.id] : []))] };
+      const loadColdTaskIndex = async ({ background }: { background: boolean }): Promise<AttentionTaskIndex> => {
+        const { items, nextCursor: _cursor, ...summary } = await list(companyId, {
+          ...options,
+          timing: background ? undefined : options.timing,
+          all: true,
+          allowUnscopedAll: true,
+          summaryOnly: true,
+        });
+        const taskIds = [
+          ...new Set(
+            items.flatMap((item) =>
+              item.relatedIssue
+                ? [item.relatedIssue.id]
+                : item.subject.kind === "issue"
+                  ? [item.subject.id]
+                  : [],
+            ),
+          ),
+        ];
+        return { ...summary, taskIds };
+      };
+      const runWithCache = () =>
+        readAttentionTaskIndexWithSwr({
+          db: rootDb,
+          companyId,
+          options,
+          now: serviceOptions.now,
+          onStoreCreate: installAttentionSummaryMutationHooks,
+          onForegroundLoad: (clearCauses) => options.timing?.noteCleared(clearCauses),
+          loadColdTaskIndex,
+        });
+      const timing = options.timing;
+      if (!timing) {
+        return runWithCache();
+      }
+      return timing.run(
+        {
+          "attention.read.mode": "task_index",
+          "attention.read.view": "all",
+          "attention.read.all": true,
+          "attention.read.include_queues": false,
+        },
+        async (setRootAttrs) => {
+          const taskIndex = await runWithCache();
+          setRootAttrs({
+            "attention.read.mode": "task_index",
+            "attention.read.total_count": taskIndex.totalCount,
+            "attention.read.item_count": taskIndex.totalCount,
+          });
+          return taskIndex;
+        },
+      );
     },
 
     /**
