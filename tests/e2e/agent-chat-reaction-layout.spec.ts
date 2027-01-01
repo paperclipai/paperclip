@@ -51,7 +51,7 @@ for (const viewport of VIEWPORTS) {
 
     const userCommentId = "11111111-1111-4111-8111-111111111111";
     const agentCommentId = "22222222-2222-4222-8222-222222222222";
-    const attachedTurnRunId = "run-attached-turn-1";
+    const attachedTurnRunId = "55555555-5555-4555-8555-555555555555";
     const attachedAgentCommentId = "33333333-3333-4333-8333-333333333333";
     const followUpCommentId = "44444444-4444-4444-8444-444444444444";
 
@@ -106,6 +106,7 @@ for (const viewport of VIEWPORTS) {
       status: "succeeded",
       invocationSource: "assignment",
       adapterType: "claude_local",
+      runtimeMode: "legacy",
       startedAt: isoAt(6),
       finishedAt: isoAt(9),
       createdAt: isoAt(6),
@@ -114,6 +115,7 @@ for (const viewport of VIEWPORTS) {
       resultJson: null,
       hasStoredOutput: true,
       hasLog: true,
+      logRef: `${attachedTurnRunId}.ndjson`,
       logBytes: new TextEncoder().encode(settledRunLogContent).byteLength,
       workPreview: [{ at: isoAt(7), name: "Read", kind: "tool" as const }],
       contextSnapshot: { issueId: chat.id },
@@ -156,6 +158,7 @@ for (const viewport of VIEWPORTS) {
         issueId: chat.id,
         authorAgentId: agent.id,
         authorUserId: null,
+        createdByRunId: attachedTurnRunId,
         runId: attachedTurnRunId,
         body: "Attached-turn response whose summary row and expanded tools should not shift.",
         createdAt: isoAt(9),
