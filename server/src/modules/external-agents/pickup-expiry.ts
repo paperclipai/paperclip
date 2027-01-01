@@ -1,6 +1,6 @@
-import { dotRunnerAssignments as dot, museRunnerAssignments as muse, nativeRunFinalizations as finalization } from "@paperclipai/db";
+import { dotMailboxItems as receipt, dotRunnerAssignments as dot, heartbeatRuns as run, museRunnerAssignments as muse, nativeRunFinalizations as finalization } from "@paperclipai/db";
 import type { ExecutionProjection } from "@paperclipai/shared";
-import { sql } from "drizzle-orm";
+import { sql, type SQLWrapper } from "drizzle-orm";
 
 // Runner uses the same expiry code before and after acceptance. Only inspect
 // the indexed journal for these terminal failures, in the coordinator read.
@@ -17,6 +17,22 @@ export function unacceptedExpirySql() {
     when ${finalization.failureDetail}->>'originalFailureCode' = 'dot_assignment_expired' then (${singleDotOffer})
     when ${finalization.failureDetail}->>'originalFailureCode' = 'muse_assignment_expired' then (${singleMuseOffer})
     else false end`;
+}
+
+export function expiredAcceptedAssignmentSql(coordinator: Record<"phase" | "issueId" | "resultId" | "failureDetail", SQLWrapper>) {
+  return sql<"claude_duet" | null>`case when ${run.driverKind} = 'claude_duet_mcp'
+    and ${run.status} = 'failed' and ${run.errorCode} = 'native_provider_terminal_failed'
+    and ${coordinator.issueId} = ${run.nativeIssueId} and ${coordinator.phase} = 'terminal_failure'
+    and ${coordinator.resultId} is null and coalesce(${coordinator.failureDetail}->>'successorRunId', '') = ''
+    and ${coordinator.failureDetail}->>'originalFailureCode' = 'dot_assignment_expired'
+    then (select 'claude_duet' from ${dot}
+      left join ${receipt} on ${receipt.assignmentId} = ${dot.id} and ${receipt.companyId} = ${dot.companyId}
+        and ${receipt.bindingId} = ${dot.bindingId} and ${receipt.bindingGeneration} = ${dot.bindingGeneration}
+        and ${receipt.kind} = 'authority_revoked' and ${receipt.references}->'externalStopConfirmed' = 'true'::jsonb
+      where ${dot.companyId} = ${run.companyId} and ${dot.runId} = ${run.id}
+      having count(*) = 1 and count(${receipt.id}) = 0 and bool_and(${dot.agentId} = ${run.agentId}
+        and ${dot.status} = 'fenced' and ${dot.acceptedAt} is not null and ${dot.settledAt} is null))
+    end`;
 }
 
 export function expiredPickupProvider(driver: string | null, code: unknown): ExecutionProjection["pickupExpiredFor"] {

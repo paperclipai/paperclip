@@ -119,6 +119,7 @@ type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
   nativeResumeAt?: Date | null;
   /** When the native coordinator saved this run's terminal failure, if it did. */
   nativeFailedAt?: Date | null;
+  expiredAcceptedAssignment?: TaskInterruptionPresentation["expiredAcceptedAssignment"] | null;
   /** When native recovery of this run's provider failure last moved, while that recovery is still undecided. */
   providerRecoveryAt?: Date | null;
   /** A succeeded native run whose accepted result ran out of finalization retries; Retry applies it again. */
@@ -338,6 +339,8 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
     return { intentId: input.wait?.id ?? null, responsibility: "user", state: "waiting_for_user", userAction: "question",
       canRetry: presentation?.canRetry === true && presentation.retryAction !== "move_forward" && !input.wait && !input.retryWait,
       nextRetryAt: null, sourceRunIds: input.run ? [input.run.id] : [], observedRunId: input.run?.id ?? null };
+  if (presentation?.state === "failed" && input.run?.expiredAcceptedAssignment)
+    presentation.expiredAcceptedAssignment = input.run.expiredAcceptedAssignment;
   if (!presentation?.canRetry || input.run?.errorCode !== NATIVE_SESSION_CLEANUP_QUARANTINED || !input.cleanupSettling)
     return presentation;
   return { ...presentation, canRetry: false };
