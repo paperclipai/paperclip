@@ -171,6 +171,15 @@ describe("chat share thread", () => {
     expect(view.querySelectorAll("[role=checkbox]")).toHaveLength(0);
   });
 
+  it("keeps a message mounted when selection starts and ends", () => {
+    const view = mount(true);
+    const first = view.querySelector("p");
+    click(view.querySelectorAll('button[aria-label="Share message"]')[1]);
+    expect(view.querySelector("p")).toBe(first);
+    click([...view.querySelectorAll("button")].find((button) => button.textContent === "Cancel"));
+    expect(view.querySelector("p")).toBe(first);
+  });
+
   it("answers row membership without scanning the thread, at a long chat's size", () => {
     const many: TaskChatItem[] = Array.from({ length: 800 }, (_, index) => ({
       id: `${String(index).padStart(8, "0")}-1111-4111-8111-111111111111`,
