@@ -44,7 +44,7 @@ describeEmbeddedPostgres("blocked inbox query scope and parity", () => {
   beforeAll(async () => {
     if (externalUrl) await applyPendingMigrations(externalUrl);
     else tempDb = await startEmbeddedPostgresTestDatabase("paperclip-blocked-inbox-scope-");
-    db = createDb(externalUrl ?? tempDb!.connectionString, { maxConnections: 6 });
+    db = createDb(externalUrl ?? tempDb!.connectionString, { maxConnections: 1 });
   }, 20_000);
 
   afterEach(async () => {
@@ -416,6 +416,7 @@ describeEmbeddedPostgres("blocked inbox query scope and parity", () => {
   });
 
   it("eliminates TOAST reads, N+1 handoff/blocker loops, and O(N) bind parameters in count({ attention: 'blocked' }) across spread-out 36KB wakes and large JSONB rows", async () => {
+    await db.execute(sql`VACUUM issues`);
     const { companyId, agentId } = await seedCompany();
     const toastBlob36k = Array.from(
       { length: 4_500 },
@@ -635,6 +636,8 @@ describeEmbeddedPostgres("blocked inbox query scope and parity", () => {
         jsonb_build_object('blob', ${toastState12k}::text, 'seq', g)
       FROM generate_series(1, 1500) AS g
     `);
+
+    await db.execute(sql`SELECT pg_stat_force_next_flush()`);
 
     // Dedicated single-connection client so every measured query and `pg_stat_force_next_flush()`
     // execute on the exact same backend connection (without VACUUM, matching live dirty pages).
