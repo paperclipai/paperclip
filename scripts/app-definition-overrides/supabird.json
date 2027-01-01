@@ -1,0 +1,162 @@
+{
+  "schemaVersion": 1,
+  "slug": "supabird",
+  "name": "SupaBird",
+  "description": "Find post ideas, write social media posts in your own style, and draft, schedule and review posts for X, LinkedIn, Threads, Bluesky, Instagram and TikTok.",
+  "categories": [
+    "content",
+    "communication"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/supabird.svg"
+  },
+  "urlPatterns": [
+    "https://api.supabird.io/mcp"
+  ],
+  "docsUrl": "https://github.com/Farid18baku/supabird-mcp",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "supabird-default-v1",
+    "version": 1,
+    "text": "Use SupaBird when a task needs social media post ideas, drafts, a posting schedule or post results. Call list_social_sets and get_connected_socials first, so that you use the correct brand and networks. Save new posts as drafts with save_draft unless the user asks you to schedule them. Show the exact text, networks and time and get the user's approval before you schedule, cross-post, or reply. If a schedule or reply call times out, check get_scheduled_posts or check_job_status before you try again, so that you do not post twice."
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with SupaBird",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "whenToUse": "Use browser sign-in for SupaBird's hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://api.supabird.io/mcp",
+        "scopesHint": [
+          "mcp"
+        ]
+      },
+      "guidanceMd": "Sign in to SupaBird and approve access. The connection acts as the SupaBird account that signs in and can use that account's social sets, drafts, scheduled posts and reports. New connections start write and destructive actions on Ask first; read actions are usable right away.",
+      "warnings": [
+        "A SupaBird account with a paid plan or an active free trial. Some read and write actions also spend the account's SupaBird credits.",
+        "schedule_post, schedule_saved_post, cross_post, reply_to_comment, reply_to_discover_post, update_comment and set_comment_rules can make changes that other people see on the connected social accounts. New connections start these actions on Ask first."
+      ],
+      "consoleLinks": {
+        "docs": "https://github.com/Farid18baku/supabird-mcp"
+      },
+      "riskTier": "S4",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read, draft, and schedule",
+        "description": "Read drafts, scheduled posts, posting slots, reports and public posts, write drafts and ideas, and schedule, cross-post or cancel posts. Write and destructive actions start on Ask first."
+      }
+    }
+  ],
+  "reviewedTools": {
+    "reviewedAt": "2027-01-02",
+    "sourceUrl": "https://github.com/Farid18baku/supabird-mcp",
+    "read": [
+      "search_tweets",
+      "filter_posts",
+      "ping_supabird",
+      "list_social_sets",
+      "get_image_upload",
+      "find_skills",
+      "get_skill",
+      "check_ideas_status",
+      "check_job_status",
+      "get_scheduled_posts",
+      "get_drafts",
+      "get_saved_ideas",
+      "get_content_machine_feed",
+      "get_content_machine_searches",
+      "get_discover_feed",
+      "get_comments",
+      "find_editing_styles",
+      "get_editing_style",
+      "get_connected_socials",
+      "get_published_urls",
+      "get_daily_performance_report",
+      "get_overview_analytics",
+      "get_daily_tasks",
+      "get_posting_slots",
+      "get_article",
+      "search_community_tweets",
+      "get_community_info",
+      "get_community_members",
+      "get_community_moderators",
+      "get_community_tweets",
+      "get_list_followers",
+      "get_list_members",
+      "get_list_tweets",
+      "get_list_timeline",
+      "get_space_detail",
+      "get_trends",
+      "get_tweet_quotes",
+      "get_tweet_replies",
+      "get_tweet_replies_v2",
+      "get_tweet_retweeters",
+      "get_tweet_thread_context",
+      "get_tweets_by_ids",
+      "batch_get_users_by_ids",
+      "check_follow_relationship",
+      "get_user_followers",
+      "get_user_followers_ids",
+      "get_user_followings",
+      "get_user_info",
+      "get_user_last_tweets",
+      "get_user_mentions",
+      "search_users",
+      "get_user_timeline",
+      "get_user_verified_followers",
+      "get_user_about"
+    ],
+    "write": [
+      "create_image_upload",
+      "create_video_upload",
+      "dismiss_update_notice",
+      "generate_ideas",
+      "generate_ideas_from_posts",
+      "generate_posts_from_video",
+      "save_content_machine_post",
+      "create_content_machine_search",
+      "update_content_machine_search",
+      "find_more_content_machine_posts",
+      "skip_content_machine_post",
+      "write_from_content_machine_post",
+      "create_discover_search",
+      "find_more_discover_posts",
+      "update_discover_search",
+      "update_discover_post",
+      "save_draft",
+      "edit_post",
+      "save_editing_style",
+      "update_editing_style",
+      "complete_daily_task",
+      "add_posting_slot",
+      "write_in_my_style",
+      "write_in_supabird_style",
+      "write_like_my_creators",
+      "write_like_creator",
+      "learn_creator_style"
+    ],
+    "destructive": [
+      "schedule_post",
+      "unschedule_post",
+      "delete_content_machine_search",
+      "delete_discover_search",
+      "reply_to_discover_post",
+      "reply_to_comment",
+      "update_comment",
+      "set_comment_rules",
+      "schedule_saved_post",
+      "remove_editing_style",
+      "cross_post",
+      "remove_posting_slot",
+      "update_posting_slot"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  }
+}

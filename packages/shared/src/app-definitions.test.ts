@@ -351,7 +351,7 @@ describe("AppDefinition catalog", () => {
         "google-workspace-search",
       ]),
     );
-    expect(SELF_SERVE_MCP_CANDIDATES).toHaveLength(68);
+    expect(SELF_SERVE_MCP_CANDIDATES).toHaveLength(69);
     expect(BLOCKED_MCP_PROVIDERS.map((entry) => entry.slug)).toEqual([
       "g2",
       "vercel",
@@ -589,15 +589,15 @@ describe("AppDefinition catalog", () => {
     expect(channel("slackbot")?.guidanceMd).toContain("reactions");
     expect(channel("slackbot")?.guidanceMd).toContain("direct messages");
   });
-  it("keeps a complete, unique, dated evidence ledger for all 72 researched MCP providers", () => {
+  it("keeps a complete, unique, dated evidence ledger for all 73 researched MCP providers", () => {
     // Ledger-wide date reflects the last full re-verification (2026-08-26);
     // later provider additions carry their own research evidence, but
     // bumping the shared date would overstate freshness for the other providers.
     expect(SELF_SERVE_MCP_RESEARCH.verifiedAt).toBe("2026-08-26");
-    expect(SELF_SERVE_MCP_RESEARCH.entries).toHaveLength(72);
+    expect(SELF_SERVE_MCP_RESEARCH.entries).toHaveLength(73);
     expect(
       new Set(SELF_SERVE_MCP_RESEARCH.entries.map((entry) => entry.slug)),
-    ).toHaveProperty("size", 72);
+    ).toHaveProperty("size", 73);
     for (const entry of SELF_SERVE_MCP_RESEARCH.entries) {
       expect(new URL(entry.docsUrl).protocol).toBe("https:");
       expect(new URL(entry.serverUrl).protocol).toBe("https:");
@@ -934,6 +934,7 @@ describe("AppDefinition catalog", () => {
           app.slug === "higgsfield" ||
           app.slug === "greptile" ||
           app.slug === "x" ||
+          app.slug === "supabird" ||
           (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
         ) {
           expect(recommendedDefaultsForApp(app, method.key)).toEqual({
@@ -1037,7 +1038,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(337);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(338);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1536,6 +1537,42 @@ describe("AppDefinition catalog", () => {
     expect(kitful.reviewedTools?.unlisted).toBe("write");
     expect(kitful.reviewedTools?.quarantineNewEntries).toBe(true);
     expect(recommendedDefaultsForApp(kitful, "mcp-oauth")).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: ["write", "destructive"],
+    });
+  });
+  it("connects SupaBird's hosted server with browser sign-in and reviewed publishing actions", () => {
+    const supabird = APP_DEFINITIONS.find((app) => app.slug === "supabird")!;
+    expect(supabird).toMatchObject({
+      name: "SupaBird",
+      categories: ["content", "communication"],
+      urlPatterns: ["https://api.supabird.io/mcp"],
+      branding: { logoUrl: "/brands/apps/supabird.svg" },
+      redirectConstraints: "https-or-loopback-http",
+      agentInstructions: { id: "supabird-default-v1" },
+    });
+    expect(APP_STORE_DEFINITIONS.some((app) => app.slug === "supabird")).toBe(true);
+    expect(getAppDefinitionForUrl("https://api.supabird.io/mcp")?.slug).toBe("supabird");
+    expect(supabird.methods).toHaveLength(1);
+    expect(supabird.methods[0]).toMatchObject({
+      key: "mcp-oauth",
+      label: "Sign in with SupaBird",
+      transport: "mcp_remote",
+      auth: "oauth",
+      ownershipModes: ["dcr"],
+      riskTier: "S4",
+      defaults: { serverUrl: "https://api.supabird.io/mcp", scopesHint: ["mcp"] },
+      capabilityProfile: { key: "write", description: expect.stringContaining("Ask first") },
+    });
+    expect(supabird.reviewedTools?.read).toHaveLength(54);
+    expect(supabird.reviewedTools?.write).toHaveLength(27);
+    expect(supabird.reviewedTools?.destructive).toEqual(
+      expect.arrayContaining(["schedule_post", "cross_post", "reply_to_comment", "unschedule_post"]),
+    );
+    expect(supabird.reviewedTools?.destructive).toHaveLength(13);
+    expect(supabird.reviewedTools?.unlisted).toBe("write");
+    expect(supabird.reviewedTools?.quarantineNewEntries).toBe(true);
+    expect(recommendedDefaultsForApp(supabird, "mcp-oauth")).toEqual({
       access: "all_agents",
       askFirstRiskLevels: ["write", "destructive"],
     });

@@ -1903,6 +1903,12 @@
       "localAsset": "/brands/apps/supabase.svg"
     },
     {
+      "slug": "supabird",
+      "provider": "SupaBird",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/supabird.svg"
+    },
+    {
       "slug": "superagent",
       "provider": "Superagent",
       "catalogVisible": true,
