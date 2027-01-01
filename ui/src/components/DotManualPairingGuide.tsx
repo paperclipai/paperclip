@@ -1,6 +1,6 @@
 import type { DotVerification } from "../lib/dot-setup-prompt";
 import { CopyText } from "./CopyText";
-import { DotVerificationPrompt } from "./DotVerificationPrompt";
+import { DotConnectionPrompt } from "./DotConnectionPrompt";
 
 export function DotManualPairingGuide({ resourceUrl, connected, verification }: {
   resourceUrl: string; connected: boolean; verification?: DotVerification;
@@ -31,7 +31,7 @@ export function DotManualPairingGuide({ resourceUrl, connected, verification }: 
           : "After you allow access, return here for the verification prompt."}
         {verification && " Otherwise, send this prompt to verify task updates."}
       </p>
-      {connected && verification && <DotVerificationPrompt key={`${verification.bindingId}:${verification.generation}`} target={verification} className="mt-3" />}
+      {connected && verification && <DotConnectionPrompt purpose="verify" key={`${verification.bindingId}:${verification.generation}`} target={verification} className="mt-3" />}
     </details>
   );
 }

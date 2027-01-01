@@ -15,12 +15,13 @@ import { useCompany } from "@/context/CompanyContext";
 import { queryKeys } from "@/lib/queryKeys";
 import { buildAgentOnboardingPrompt } from "@/lib/agent-onboarding-prompt";
 import { dotConnectionQuery } from "@/lib/dot-connection-query";
-import { buildDotSetupPrompt, dotTestExpired, dotVerificationTarget } from "@/lib/dot-setup-prompt";
+import { buildDotSetupPrompt, dotSubscriptionRenewalTarget, dotTestExpired, dotVerificationTarget } from "@/lib/dot-setup-prompt";
 import { GrokBotSetup } from "./GrokBotSetup";
 import { DuetSetup } from "./DuetSetup";
 import { MuseFreshSetup } from "./MuseFreshSetup";
 import { MuseRepairDialog } from "../MuseRepairDialog";
 import { AnimatedDialogContent } from "../AnimatedDialogContent";
+import { useQueryView } from "../QueryView";
 import { Dialog } from "../ui/dialog";
 import { ExternalAgentInviteContent, type DotConnectionState, type ExternalAgentPreset } from "./ExternalAgentInviteContent";
 
@@ -114,6 +115,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
   const options = dotConnectionQuery(companyId, preset === "dot" ? invitation?.agent.id : undefined, "invitation", dotUserId);
   const key = options.queryKey;
   const state = useQuery(options);
+  const dotConnectionView = useQueryView(state);
   const generate = useMutation({
     mutationFn: async (kind: ExternalAgentPreset) => {
       if (kind === "dot") {
@@ -216,8 +218,12 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
     }, Math.max(0, Date.parse(pairing.expiresAt) - Date.now()));
     return () => window.clearTimeout(timer);
   }, [pairing]);
-  const verification = dotIdentityReady && state.isSuccess && state.isFetchedAfterMount && !pair.isPending
+  const canCopyConnectionPrompt = dotIdentityReady && state.isSuccess && state.isFetchedAfterMount
+    && dotConnectionView.kind === "ready" && !pair.isPending;
+  const verification = canCopyConnectionPrompt
     ? dotVerificationTarget(state.data, companyId, invitation?.agent.id, dotUserId ?? undefined) : undefined;
+  const renewal = canCopyConnectionPrompt
+    ? dotSubscriptionRenewalTarget(state.data, companyId, invitation?.agent.id, dotUserId ?? undefined) : undefined;
   const connectionUnavailable = state.data?.enabled === false || verification === "reconnect"
     || (binding?.connected === false && (binding.status === "ready" || binding.status === "connected"));
   const checksReady = binding?.connected && binding.status === "ready" && binding.subscriptionVerified;
@@ -301,6 +307,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
         dotApprovalPending={preset === "dot" && pendingApproval && !invitation?.approvalId}
         dotAccountPending={preset === "dot" && !dotIdentityReady}
         dotVerification={verification === "reconnect" ? undefined : verification}
+        dotRenewal={renewal}
         dotReconnectAgentId={verification === "reconnect" ? invitation?.agent.id : undefined}
         onSelect={kind => { if (kind === "dot" && dotDisabledReason) return; setPreset(kind); if (kind !== "muse" && kind !== "grok_bot" && kind !== "claude_duet" && (kind === "dot" ? !invitation : !genericPrompt)) generate.mutate(kind); }}
         onBack={backFromInvite} onClose={preset ? () => {

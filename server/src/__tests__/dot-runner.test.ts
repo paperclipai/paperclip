@@ -18,6 +18,9 @@ import { createPublicMcpTransfers } from "../services/public-mcp/file-transfers.
 import { issueService } from "../services/issues.js";
 import { documentService } from "../services/documents.js";
 import { issueRoutes } from "../routes/issues.js";
+import { dotRunnerRoutes } from "../routes/dot-runner.js";
+import { publicMcpIngressRoutes } from "../routes/public-mcp.js";
+import { createPublicMcpExecutor } from "../services/public-mcp/capabilities.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
@@ -1218,6 +1221,99 @@ describe("durable Dot Runner integration", () => {
       await f.events.unsubscribe(f.principal, f.subscription); await f.events.stop();
     }
   }, 30000);
+
+  it("offers the current idle operator renewal and delivers one task after a signed resubscription", async () => {
+    const { f, heartbeat, issueId, assignment, assignmentId, call, status, work, close } =
+      await startExternalChatAssignment("openai_dot", async f => {
+        const { db, agent, company, snapshot, userId } = f;
+        await db.update(agents).set({ status: "idle", lifecycleState: "ready" }).where(eq(agents.id, agent.id));
+        const [original] = await db.update(mcpEventSubscriptions).set({ expiresAt: new Date(Date.now() - 1000) })
+          .where(eq(mcpEventSubscriptions.bindingId, snapshot.bindingId)).returning({ id: mcpEventSubscriptions.id });
+        const board = express();
+        const otherOperator = randomUUID();
+        let viewer = userId;
+        board.use((req, _res, next) => {
+          req.actor = { type: "board", source: "session", userId: viewer, companyIds: [company.id] };
+          next();
+        });
+        board.use("/api", dotRunnerRoutes(db, f.oauth.config.resource));
+        const readBoard = async () => (await request(board)
+          .get(`/api/companies/${company.id}/agents/${agent.id}/dot-binding`)
+          .expect(200).expect("Cache-Control", "no-store")).body;
+        const expired = await readBoard();
+        expect(expired).toMatchObject({ enabled: true, canConfigureConnection: true, agentStatus: "idle", agentLifecycleState: "ready",
+          binding: { id: snapshot.bindingId, companyId: company.id, agentId: agent.id, generation: snapshot.bindingGeneration,
+            connected: true, status: "ready", subscriptionExpired: true, subscriptionVerified: false, assignment: null,
+            subscriptionRenewalOperatorId: userId } });
+        viewer = otherOperator;
+        expect((await readBoard()).binding).not.toHaveProperty("subscriptionRenewalOperatorId");
+        viewer = userId;
+        await db.update(agents).set({ status: "running" }).where(eq(agents.id, agent.id));
+        expect((await readBoard()).binding).not.toHaveProperty("subscriptionRenewalOperatorId");
+        await db.update(agents).set({ status: "idle" }).where(eq(agents.id, agent.id));
+        await db.update(mcpOauthGrants).set({ revokedAt: new Date() }).where(eq(mcpOauthGrants.id, f.principal.grant.id));
+        try {
+          expect((await readBoard()).binding).not.toHaveProperty("subscriptionRenewalOperatorId");
+        } finally {
+          await db.update(mcpOauthGrants).set({ revokedAt: null }).where(eq(mcpOauthGrants.id, f.principal.grant.id));
+        }
+
+        const readTool = grokTestClient(f);
+        expect(await readTool("paperclip_dot_capabilities", {})).toMatchObject({
+          provider: "openai_dot", companyId: company.id, agentId: agent.id, responsibleUser: { id: userId },
+          ready: false, assignment: null,
+        });
+        const inbox = await readTool("paperclip_dot_inbox", { after: 0 });
+        expect(inbox).toMatchObject({ bindingId: snapshot.bindingId, generation: snapshot.bindingGeneration });
+        expect(inbox).not.toHaveProperty("pendingOffer");
+        const eventApp = express();
+        eventApp.use(express.json());
+        eventApp.use(publicMcpIngressRoutes(f.oauth, createPublicMcpExecutor(db, f.oauth, async () => {
+          throw new Error("Personal API dispatch forbidden");
+        }), f.events, createDotRunnerMcpTools(db)));
+        const verifications = f.verifications();
+        const renewed = await request(eventApp).post("/mcp/runner")
+          .set("Authorization", `Bearer ${f.tokens.access_token}`).set("Accept", "application/json, text/event-stream")
+          .set("Mcp-Protocol-Version", "2026-07-28").set("Mcp-Method", "events/subscribe")
+          .send({ jsonrpc: "2.0", id: randomUUID(), method: "events/subscribe", params: {
+            ...f.subscription, _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} },
+          } }).expect(200);
+        expect(renewed.body.result).toMatchObject({ id: original!.id, refreshBefore: expect.any(String) });
+        expect(f.verifications()).toBe(verifications + 1);
+        expect(await readTool("paperclip_dot_capabilities", {})).toMatchObject({ ready: true, assignment: null });
+        const ready = await readBoard();
+        expect(ready.binding).toMatchObject({ id: snapshot.bindingId, generation: snapshot.bindingGeneration, subscriptionVerified: true, subscriptionExpired: false });
+        expect(ready.binding).not.toHaveProperty("subscriptionRenewalOperatorId");
+        expect(await db.select({ id: issues.id }).from(issues).where(eq(issues.companyId, company.id))).toEqual([]);
+        expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agent.id))).toEqual([]);
+        return "Read this task and report that event delivery works.";
+      }, "task");
+    try {
+      const reportId = randomUUID();
+      const report = await call("paperclip_dot_tool", { assignmentId, requestId: reportId, name: "paperclip_finish", arguments: {
+        reportedWorkDisposition: "completed", summary: "Event delivery works.",
+        completionClaim: {
+          contractRevision: work.completionContract.revision, objectiveSatisfied: true,
+          criteria: work.completionContract.criterionIds.map((criterionId: string) => ({ criterionId, status: "passed", evidenceRefs: [] })),
+          remainingWork: [],
+        }, evidence: [], verification: [],
+      } });
+      const completed = report.status === "pending" ? await vi.waitFor(async () => {
+        const receipt = await status(reportId);
+        expect(receipt.status).toBe("completed");
+        return receipt;
+      }, { timeout: 10_000 }) : report;
+      expect(completed).toMatchObject({ status: "completed", isError: false });
+      await call("paperclip_dot_finish", { assignmentId, requestId: randomUUID(), result: completed.result.completionReport });
+      await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
+      expect(f.received.filter(event => event.data?.kind === "assignment")).toHaveLength(1);
+      expect(await db.select({ id: issues.id }).from(issues).where(eq(issues.companyId, f.company.id))).toEqual([{ id: issueId }]);
+      expect(await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
+        .where(eq(heartbeatRuns.agentId, f.agent.id))).toEqual([{ status: "succeeded" }]);
+      expect(await db.select({ id: dotRunnerAssignments.id }).from(dotRunnerAssignments)
+        .where(eq(dotRunnerAssignments.bindingId, f.snapshot.bindingId))).toEqual([{ id: assignmentId }]);
+    } finally { await close(); }
+  }, 70_000);
 
   it("marks expired or unpaired Dot runs as non-retryable configuration_incomplete instead of looping", async () => {
     const f = await fixture();

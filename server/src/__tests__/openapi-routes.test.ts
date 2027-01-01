@@ -1629,6 +1629,8 @@ describe("openapi routes", () => {
     const state = spec.paths[base].get.responses["200"].content["application/json"].schema;
     expect(state.properties.binding.properties.setupVerification).toMatchObject({ type: "string", enum: ["available", "operator_required", "reconnect"] });
     expect(state.properties.binding.required).not.toContain("setupVerification");
+    expect(state.properties.binding.properties.subscriptionRenewalOperatorId).toMatchObject({ type: "string" });
+    expect(state.properties.binding.required).not.toContain("subscriptionRenewalOperatorId");
     expect(spec.paths[base].post.requestBody.content["application/json"].schema.properties.replaceBindingId).toMatchObject({ type: "string", format: "uuid" });
     expect(spec.paths[base + "/event-test"].post.requestBody.content["application/json"].schema.properties.bindingId).toMatchObject({ type: "string", format: "uuid" });
     const disconnect = spec.paths[base].delete;

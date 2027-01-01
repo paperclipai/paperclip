@@ -6,9 +6,10 @@ import { useAccountIdentity } from "../api/companies-query";
 import { dotInvitationsApi, type DotConnection, type DotPairing } from "../api/dotInvitations";
 import { Button } from "./ui/button";
 import { dotConnectionQuery } from "../lib/dot-connection-query";
-import { buildDotSetupPrompt, dotChatPrompt, dotReconnect, dotSubscriptionRenewal, dotTestExpired, dotVerificationTarget } from "../lib/dot-setup-prompt";
+import { buildDotSetupPrompt, dotChatPrompt, dotExpiredSubscriptionHelp, dotReconnect, dotSubscriptionRenewal, dotSubscriptionRenewalTarget, dotTestExpired, dotVerificationTarget } from "../lib/dot-setup-prompt";
 import { AgentSetupPrompt } from "./AgentSetupPrompt";
 import { DotManualPairingGuide } from "./DotManualPairingGuide";
+import { DotConnectionPrompt } from "./DotConnectionPrompt";
 import { QueryErrorState, useQueryView } from "./QueryView";
 
 function idleChatBinding(connection: DotConnection | undefined, userId: string) {
@@ -76,6 +77,8 @@ export function DotRunnerConnection({ companyId, agentId }: {
   const userId = identity.current && identity.userId;
   const verification = userId && state.isFetchedAfterMount && !updatesPaused && !revoke.isPending && !pair.isPending
     ? dotVerificationTarget(state.data, companyId, agentId, userId) : undefined;
+  const renewal = userId && state.isFetchedAfterMount && state.isSuccess && !updatesPaused && !revoke.isPending && !pair.isPending
+    ? dotSubscriptionRenewalTarget(state.data, companyId, agentId, userId) : undefined;
   const reconnect = verification === "reconnect";
   const chat = userId && !updatesPaused && !revoke.isPending && !pair.isPending && idleChatBinding(state.data, userId);
   return <div className="space-y-3">
@@ -85,7 +88,10 @@ export function DotRunnerConnection({ companyId, agentId }: {
     {b && updatesPaused && <p role="status" className="text-sm text-muted-foreground">Connection updates paused. Refresh to check the latest status.</p>}
     {reconnect ? <p role="alert" className="text-sm text-destructive">{dotReconnect}</p>
       : b && !updatesPaused && <p className="text-sm">Connection: {b.subscriptionExpired ? "paired" : b.status}. Event subscription: {b.subscriptionVerified ? "verified" : b.subscriptionExpired ? "expired" : "required"}.</p>}
-    {b?.subscriptionExpired && !updatesPaused && <p role="status" className="text-sm text-muted-foreground">Dot cannot start new work. Event subscriptions last up to 24 hours. {dotSubscriptionRenewal}</p>}
+    {b?.subscriptionExpired && !updatesPaused && <p role="status" className="text-sm text-muted-foreground">
+      Dot cannot start new work. Event subscriptions last up to 24 hours. {renewal ? "Send the renewal prompt to your connected Dot." : dotExpiredSubscriptionHelp}
+    </p>}
+    {renewal && <DotConnectionPrompt purpose="renew" key={JSON.stringify(renewal)} target={renewal} />}
     {b?.assignment && <p className="text-sm">Assignment: {b.assignment.status === "offered" ? "waiting for Dot to accept" : "accepted by Dot"}.</p>}
     {b?.assignment?.attentionRequired && <p className="text-sm text-destructive" role="alert">Dot has not reported useful activity for 15 minutes. Inspect the Dot before assigning replacement work; Paperclip cannot confirm its external stop.</p>}
     {pairing && resourceUrl && setupPrompt && <div className="space-y-2">
