@@ -1,7 +1,7 @@
 import { useQueryView } from "@/components/QueryView";
 import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { GOOGLE_WORKSPACE_DEFAULT_SELECTION, GOOGLE_WORKSPACE_SERVICE_GROUPS, googleWorkspaceDraftRequestedScopes, googleWorkspaceSelectionForScopes, type GoogleWorkspaceServiceSelection, type ToolConnection } from "@paperclipai/shared";
+import { GOOGLE_WORKSPACE_DEFAULT_SELECTION, GOOGLE_WORKSPACE_SERVICE_GROUPS, googleWorkspaceDraftRequestedScopes, googleWorkspaceSelectionForScopes, isGoogleWorkspaceUnifiedSlug, type GoogleWorkspaceServiceSelection, type ToolConnection } from "@paperclipai/shared";
 import { toolsApi } from "@/api/tools";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -41,7 +41,7 @@ export function GoogleWorkspaceServiceFields({ value, onChange }: {
 }
 
 export function isGoogleWorkspaceConnection(connection: Pick<ToolConnection, "config">): boolean {
-  return connection.config?.sourceTemplateKey === "google-workspace";
+  return isGoogleWorkspaceUnifiedSlug(connection.config?.sourceTemplateKey);
 }
 
 export function useGoogleWorkspaceServiceGate(): {

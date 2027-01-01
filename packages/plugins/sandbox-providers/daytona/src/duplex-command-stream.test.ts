@@ -647,4 +647,22 @@ describe("createDaytonaDuplexChannelSessionOpener", () => {
     expect(typeof session.kill).toBe("function");
     expect(typeof session.close).toBe("function");
   });
+
+  it("preserves order and isolates mutated caller buffers for many pre-listener chunks", async () => {
+    const process = createFakeProcess();
+    const session = await openDaytonaDuplexChannelSession(process, GATEWAY);
+    const scratch = new Uint8Array(16);
+    const expectedParts: string[] = [];
+    for (let i = 0; i < 64; i += 1) {
+      const text = `chunk-${String(i).padStart(3, "0")}\n`;
+      const encoded = new TextEncoder().encode(text);
+      scratch.set(encoded, 0);
+      process.createOptions?.onData(scratch.subarray(0, encoded.length));
+      scratch.fill(0x78);
+      expectedParts.push(text);
+    }
+    const received: Buffer[] = [];
+    session.onData((chunk) => received.push(Buffer.from(chunk)));
+    expect(Buffer.concat(received).toString("utf8")).toBe(expectedParts.join(""));
+  });
 });

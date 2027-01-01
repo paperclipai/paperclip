@@ -124,6 +124,30 @@ describe("evaluateExecutionAllowlist", () => {
     });
   });
 
+  describe("isHostExecutionTargetDeniedByPolicy backstop", () => {
+    it("refuses a host (non-remote) execution target when local execution is denied", async () => {
+      const { isHostExecutionTargetDeniedByPolicy } = await import("./execution-allowlist.js");
+      expect(isHostExecutionTargetDeniedByPolicy({ policy: { managedSandboxOnly: true }, controllerOnly: false, executionTargetKind: null })).toBe(true);
+      expect(isHostExecutionTargetDeniedByPolicy({ policy: { managedSandboxOnly: true }, controllerOnly: false, executionTargetKind: "local" })).toBe(true);
+    });
+
+    it("allows a remote (sandbox/ssh) execution target under the policy", async () => {
+      const { isHostExecutionTargetDeniedByPolicy } = await import("./execution-allowlist.js");
+      expect(isHostExecutionTargetDeniedByPolicy({ policy: { managedSandboxOnly: true }, controllerOnly: false, executionTargetKind: "remote" })).toBe(false);
+    });
+
+    it("exempts controller-only runs (Dot / provider-API placements)", async () => {
+      const { isHostExecutionTargetDeniedByPolicy } = await import("./execution-allowlist.js");
+      expect(isHostExecutionTargetDeniedByPolicy({ policy: { managedSandboxOnly: true }, controllerOnly: true, executionTargetKind: null })).toBe(false);
+    });
+
+    it("does not affect host execution when the policy is off (self-hosted local stays allowed)", async () => {
+      const { isHostExecutionTargetDeniedByPolicy } = await import("./execution-allowlist.js");
+      expect(isHostExecutionTargetDeniedByPolicy({ policy: { managedSandboxOnly: false }, controllerOnly: false, executionTargetKind: null })).toBe(false);
+      expect(isHostExecutionTargetDeniedByPolicy({ policy: {}, controllerOnly: false, executionTargetKind: null })).toBe(false);
+    });
+  });
+
   describe("isLocalExecutionDenied helper", () => {
     it("reflects the policy", async () => {
       const { isLocalExecutionDenied } = await import("./execution-allowlist.js");

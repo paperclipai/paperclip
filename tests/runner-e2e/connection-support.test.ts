@@ -144,6 +144,29 @@ describe("live connection coverage", () => {
 });
 
 describe("target and selected credential boundaries", () => {
+  it("keeps a redacted operation and transport cause without replaying a failed write", async () => {
+    const fetch = vi.fn().mockRejectedValue(new Error(
+      "apiRequestContext.fetch: socket hang up\nCall log: https://qa.test.paperclip.app/?token=private",
+    ));
+    const api = new ConnectionApi({ fetch } as any, "https://qa.test.paperclip.app");
+    const error = await api.patch("/api/agents/01ac2592-7024-4f2f-9b0b-2a8b20bd8900/permissions?private=value",
+      { private: "request body" }).catch(error => error);
+    expect(error).toMatchObject({ message: "api_request_failed", requestDiagnostic: {
+      method: "PATCH", operation: "/api/agents/:id/permissions", cause: "connection_reset", attempt: 1,
+    } });
+    expect(JSON.stringify(error)).not.toMatch(/01ac2592|private|paperclip\.app|request body|Call log/);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("records an unknown operation for routes outside the diagnostic allowlist", async () => {
+    const fetch = vi.fn().mockRejectedValue(new Error("unclassified transport failure"));
+    const api = new ConnectionApi({ fetch } as any, "https://qa.test.paperclip.app");
+    await expect(api.post("/api/unlisted/private-id?token=secret", {})).rejects.toMatchObject({
+      message: "api_request_failed",
+      requestDiagnostic: { method: "POST", operation: "unknown", cause: "unknown", attempt: 1 },
+    });
+  });
+
   it("passes a bounded GET timeout and preserves the default for other readers", async () => {
     const fetch = vi.fn(async () => ({ ok: () => true, json: async () => ({ passed: true }) }));
     const api = new ConnectionApi({ fetch } as any, "https://qa.test.paperclip.app");

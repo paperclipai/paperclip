@@ -4,7 +4,7 @@ import { freshSessionRetryContext } from "./fresh-session-retry-context.js";
 const consumed = {
   wakeCommentId: "c2", wakeCommentIds: ["c1", "c2"], commentId: "c2", commentIds: ["c1", "c2"], latestCommentId: "c2",
   explicitUserContinuation: true, resumeIntent: true, followUpRequested: true, paperclipWake: {}, paperclipWakeComment: {},
-  paperclipTaskMarkdown: "task", paperclipTurnContext: {},
+  paperclipTaskMarkdown: "task", paperclipGrokChatOfferMarkdown: "consumed offer", paperclipTurnContext: {},
 };
 
 describe("freshSessionRetryContext", () => {

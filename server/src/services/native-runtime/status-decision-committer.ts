@@ -8,8 +8,8 @@ import { agentInteractionDeliveryDenial, agentWakeInteractionTexts, INTERACTION_
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { lockCurrentNativeWorkAssessmentEvidence } from "./work-assessments.js";
 import { nativeBlockerUserId } from "./native-blocker-owner.js";
-import { evaluateBlockerAgentHandoff } from "./blocker-owner-handoff.js";
 import { hasNativeWorkspaceFinalizationOwner } from "./native-workspace-finalization-recovery-state.js";
+import { isNativeWorkspaceFinalizationDeferral } from "./native-workspace-finalization-state.js";
 import { tryLockNativeWorkspaceFinalization } from "./native-workspace-finalization-ownership.js";
 import { lockCurrentNativeCompletionContract } from "./completion-contracts.js";
 import { isNativeRunnerOwnershipHeld } from "./native-runner-ownership.js";
@@ -24,6 +24,8 @@ import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js"
 import { scheduledIssueMonitorWait } from "../issue-monitors.js";
 import { onboardingFirstTaskCompletionAllowed } from "../onboarding-first-task-admission.js";
 import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } from "./native-deliverable-feedback.js";
+import { assertNativeResultSchemaSatisfied } from "./native-task-metadata.js";
+import { computeMaterializedIssueSchemaBlocks } from "../issue-structured-fields.js";
 import { hasPublishedGitHubReview, readInheritedGitHubReviewWait } from "../chat-channels/github/review-wait.js";
 import { lockNativeGovernanceSources, pendingNativeGovernance } from "./native-governance.js";
 import { findSupersededExternalReviewRequests, supersedeExternalReviewRequestsInTransaction } from "./superseded-external-review-requests.js";
@@ -36,7 +38,7 @@ import { isConversation } from "../agent-conversations.js";
 import { hasPendingNativeChildCompletion, type NativeChildCompletionRecipient } from "./native-child-completion-delivery.js";
 import { and, asc, desc, eq, inArray, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import type { CreateIssueThreadInteraction } from "@paperclipai/shared";
+import type { CreateIssueThreadInteraction, SchemaBlock } from "@paperclipai/shared";
 import {
   agentWakeupRequests,
   agents,
@@ -61,6 +63,7 @@ import {
   type NativeStatusDecision,
   type NativeStatusEffect,
 } from "./status-arbiter.js";
+import { RETIRED_CASE_HANDOFF_CONTINUATION_CODE } from "./native-session-resume.js";
 import { nativeSha256 } from "./canonical.js";
 import { getNativeReviewAssignment, type NativeReviewAssignmentContext } from "./native-review-participant.js";
 import {
@@ -658,7 +661,7 @@ async function materializeDecisionEffect(input: {
         idempotencyKey: `native-attention:${input.decisionId}`,
         sourceRunId: input.runId,
         title: "Native attention request",
-        summary: "The native runner requires a board response.",
+        summary: "The native runner requires a user response.",
         continuationPolicy: "wake_assignee",
         payload: {
           version: 1,
@@ -1127,11 +1130,7 @@ async function materializeDecisionEffect(input: {
       .where(
         and(
           eq(agentWakeupRequests.companyId, input.companyId),
-          inArray(agentWakeupRequests.status, [
-            "queued",
-            "deferred_issue_execution",
-            "claimed",
-          ]),
+          sql`${agentWakeupRequests.status} IN ('queued', 'deferred_issue_execution', 'claimed')`,
           sql`coalesce(
           ${agentWakeupRequests.payload} ->> 'issueId',
           ${agentWakeupRequests.payload} ->> 'taskId',
@@ -1181,6 +1180,16 @@ async function materializeDecisionEffect(input: {
           ),
         );
     }
+    const [existingRun] = await input.tx
+      .select({ resultJson: heartbeatRuns.resultJson })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.id, input.runId),
+          eq(heartbeatRuns.companyId, input.companyId),
+        ),
+      )
+      .for("update");
     await notifyExternalAgentSettlement(input.tx, { companyId: input.companyId, runId: input.runId });
     await notifyInstructionCollection(input.tx, { companyId: input.companyId, runId: input.runId });
     await notifyCancelledWorkspacePreservation(input.tx, { companyId: input.companyId, runId: input.runId });
@@ -1190,6 +1199,21 @@ async function materializeDecisionEffect(input: {
       .update(heartbeatRuns)
       .set({
         status: "cancelled",
+        // Stamp the cancellation with attribution, like every other
+        // run-cancellation write. Without an errorCode and a resultJson
+        // marker the terminalised run is indistinguishable from agent
+        // stranding, and recovery can re-wake an agent that a status
+        // decision deliberately stopped.
+        errorCode: "native_cancelled_continuations",
+        error: "Cancelled by native status decision (cancel_continuations)",
+        resultJson: {
+          ...(existingRun?.resultJson ?? {}),
+          stopReason: "cancelled",
+          cancelledByActorType: "system",
+          cancelledByActorId: "native-status-committer",
+          cancelledWakeRequestIds: wakeRows.map((row) => row.id),
+          cancelledInteractionIds: interactionRows.map((row) => row.id),
+        },
         finishedAt: new Date(),
         updatedAt: new Date(),
       })
@@ -1201,6 +1225,25 @@ async function materializeDecisionEffect(input: {
       )
       .returning();
     if (!run) throw new Error("native_continuation_cancellation_run_missing");
+    await persistActivity(input.tx, {
+      companyId: input.companyId,
+      actorType: "system",
+      actorId: "native-status-committer",
+      action: "heartbeat.cancelled",
+      entityType: "heartbeat_run",
+      entityId: run.id,
+      agentId: run.agentId,
+      runId: run.id,
+      issueId: input.issue.id,
+      details: {
+        source: "native_status_decision",
+        decisionId: input.decisionId,
+        stopReason: "cancelled",
+        errorCode: "native_cancelled_continuations",
+        cancelledWakeRequestIds: wakeRows.map((row) => row.id),
+        cancelledInteractionIds: interactionRows.map((row) => row.id),
+      },
+    });
     input.terminalRunsToEmit?.push(run);
     return {
       effectKind: effect.kind,
@@ -1684,6 +1727,33 @@ async function materializeDecisionEffect(input: {
   return assertNeverEffect(effect);
 }
 
+/**
+ * Reset `ask`/`planning` work mode back to `standard` only when the
+ * mode-bearing turn genuinely finishes (task done or entering completion
+ * review) without an internal continuation or retry. Passive waits (such as
+ * `native_plan_accepted_waiting_for_continuation`, `governed_gate_pending`,
+ * `board_response_waiting`, `external_chat_response_waiting`, and
+ * `scheduled_monitor_waiting`) and preserved/superseded runs keep their mode.
+ */
+export function shouldResetIssueWorkModeAfterDecision(
+  workMode: string | null | undefined,
+  decision: Pick<NativeStatusDecision, "statusAction" | "reasonCode" | "effects">,
+): boolean {
+  if (workMode !== "ask" && workMode !== "planning") return false;
+  const continuesTurn = decision.effects.some(
+    (effect) =>
+      effect.kind === "enqueue_continuation" ||
+      effect.kind === "schedule_retry" ||
+      effect.kind === "record_recovery" ||
+      effect.kind === "record_finalization_error",
+  );
+  if (continuesTurn) return false;
+  return (
+    decision.statusAction === "done" ||
+    decision.reasonCode === COMPLETION_REVIEW_STAGE_REASON
+  );
+}
+
 export async function commitNativeStatusDecision(input: {
   db: Db;
   companyId: string;
@@ -1730,7 +1800,7 @@ export async function commitNativeStatusDecision(input: {
   if ((reasonCode.startsWith("native_provider_overloaded") || reasonCode === "native_run_failed_continuation_exhausted"
       || reasonCode === NATIVE_TOOL_RECEIPT_LIMIT_CODE || reasonCode === NATIVE_ENVIRONMENT_BLOCKER_CODE
       || reasonCode === NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE || reasonCode === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE
-      || reasonCode === NATIVE_AGENT_BLOCKER_HANDOFF_CODE) && !input.requireProviderFailureOwner) {
+      || reasonCode === NATIVE_AGENT_BLOCKER_HANDOFF_CODE || reasonCode === RETIRED_CASE_HANDOFF_CONTINUATION_CODE) && !input.requireProviderFailureOwner) {
     throw new Error("native_provider_failure_owner_required");
   }
   let verifiedMergedPullRequests: ReadonlySet<string> | undefined;
@@ -1786,15 +1856,28 @@ export async function commitNativeStatusDecision(input: {
     const [originRun] = await tx.select({
       agentId: heartbeatRuns.agentId,
       responsibleUserId: heartbeatRuns.responsibleUserId,
-      driverKind: heartbeatRuns.driverKind,
-      contextSnapshot: heartbeatRuns.contextSnapshot,
-      runnerProfileJson: heartbeatRuns.runnerProfileJson,
     }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
     if (input.requireReassessmentSource) {
       const expected = input.requireReassessmentSource;
       const now = Date.now();
+      const pendingDecision = coordinator.phase !== "committed" && coordinator.decisionId
+        ? await tx.select({ reasonCode: statusDecisions.reasonCode })
+            .from(statusDecisions)
+            .where(and(
+              eq(statusDecisions.id, coordinator.decisionId),
+              eq(statusDecisions.companyId, input.companyId),
+              eq(statusDecisions.issueId, input.issueId),
+            ))
+            .limit(1)
+            .then((rows) => rows[0] ?? null)
+        : null;
       if (coordinator.phase === "terminal_failure" || coordinator.phase !== expected.phase ||
+          isNativeWorkspaceFinalizationDeferral({
+            coordinatorPhase: coordinator.phase,
+            failureCode: coordinator.failureCode,
+            decisionReasonCode: pendingDecision?.reasonCode,
+          }) ||
           coordinator.resultId !== expected.resultId || coordinator.assessmentId !== expected.assessmentId ||
           coordinator.decisionId !== expected.decisionId ||
           (coordinator.nextAttemptAt !== null && coordinator.nextAttemptAt.getTime() > now) ||
@@ -1920,30 +2003,6 @@ export async function commitNativeStatusDecision(input: {
         throw error;
       }
     }
-    if (input.decision.handoffAgentId) {
-      try {
-        const handoff = await evaluateBlockerAgentHandoff(tx as unknown as Db, {
-          companyId: input.companyId,
-          issue,
-          runId: input.runId,
-          actorAgentId: originRun?.agentId ?? null,
-          responsibleUserId: originRun?.responsibleUserId ?? null,
-          driverKind: originRun?.driverKind ?? null,
-          contextSnapshot: originRun?.contextSnapshot,
-          runnerProfileJson: originRun?.runnerProfileJson,
-          targetAgentId: input.decision.handoffAgentId,
-          unblockAction: input.decision.unblockDescriptor?.action ?? "",
-          requireTaskOwner: true,
-          lockSources: true,
-        });
-        if (!handoff.allowed) throw new NativeStatusRaceError();
-      } catch (error) {
-        if (error instanceof NativeStatusRaceError || record(error).code === "55P03" || record(record(error).cause).code === "55P03") {
-          throw new NativeStatusRaceError();
-        }
-        throw error;
-      }
-    }
     // Recheck under the issue lock, retaining run/proposal/document proof until
     // commit. A newer decision cannot race an earlier first-task Done assessment.
     if (input.decision.statusAction === "done" && !await onboardingFirstTaskCompletionAllowed(tx as unknown as Db, {
@@ -1961,7 +2020,12 @@ export async function commitNativeStatusDecision(input: {
         completionReviewStageEntry(issue, originRun?.agentId ?? "").kind !== "none") {
       throw new NativeStatusRaceError();
     }
-    if (input.decision.statusAction === "done") {
+    let validatedResultSchemaBlock: SchemaBlock | null = null;
+    const enteringConfiguredReviewWithSchema =
+      input.decision.reasonCode === COMPLETION_REVIEW_STAGE_REASON &&
+      Boolean(issue.resultSchemaRef) &&
+      !isConversation(issue);
+    if (input.decision.statusAction === "done" || enteringConfiguredReviewWithSchema) {
       try {
         const [saved] = await tx.select({ context: heartbeatRuns.contextSnapshot, receipts: heartbeatRuns.resultJson,
           envelope: nativeRunResults.resultJson }).from(heartbeatRuns)
@@ -1972,12 +2036,27 @@ export async function commitNativeStatusDecision(input: {
             eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.runtimeMode, "native")))
           .limit(1).for("share", { of: [heartbeatRuns, nativeRunResults], noWait: true });
         if (!saved) throw new NativeStatusRaceError();
-        const continuation = record(saved.context?.executionContinuation);
-        const objective = typeof continuation.objective === "string" ? continuation.objective
-          : [issue.title, issue.description].filter(Boolean).join("\n");
-        await validateNativeDeliverableEvidence(tx as unknown as Db, { companyId: input.companyId, issueId: input.issueId,
-          runId: input.runId, objective, semanticToolReceipts: saved.receipts?.semanticToolReceipts, lockSources: true,
-          authoritativeDone: true, verifiedMergedPullRequests }, record(saved.envelope).result);
+        if (input.decision.statusAction === "done") {
+          const continuation = record(saved.context?.executionContinuation);
+          const objective = typeof continuation.objective === "string" ? continuation.objective
+            : [issue.title, issue.description].filter(Boolean).join("\n");
+          await validateNativeDeliverableEvidence(tx as unknown as Db, { companyId: input.companyId, issueId: input.issueId,
+            runId: input.runId, objective, semanticToolReceipts: saved.receipts?.semanticToolReceipts, lockSources: true,
+            authoritativeDone: true, verifiedMergedPullRequests,
+            onResultSchemaBlock: (block) => { validatedResultSchemaBlock = block; } }, record(saved.envelope).result);
+        } else if (enteringConfiguredReviewWithSchema) {
+          validatedResultSchemaBlock = await assertNativeResultSchemaSatisfied(
+            tx as unknown as Db,
+            {
+              companyId: input.companyId,
+              issueId: input.issueId,
+              runId: input.runId,
+              lockSources: true,
+            },
+            record(saved.envelope).result,
+            (message) => new NativeDeliverableEvidenceError(message),
+          );
+        }
       } catch (error) {
         if (error instanceof NativeDeliverableEvidenceError || record(error).code === "55P03" ||
             record(record(error).cause).code === "55P03") throw new NativeStatusRaceError();
@@ -2443,6 +2522,11 @@ export async function commitNativeStatusDecision(input: {
       );
     }
 
+    const shouldResetWorkMode = shouldResetIssueWorkModeAfterDecision(
+      issue.workMode,
+      input.decision,
+    );
+
     let updated: typeof issues.$inferSelect;
     if (input.decision.statusAction === "preserve") {
       updated = (await tx
@@ -2464,19 +2548,26 @@ export async function commitNativeStatusDecision(input: {
       const reviewStage = input.decision.reasonCode === COMPLETION_REVIEW_STAGE_REASON
         ? completionReviewStageEntry(issue, originRun?.agentId ?? "") : null;
       if (reviewStage && reviewStage.kind !== "starts") throw new NativeStatusRaceError();
+      const materializedSchemaBlocks =
+        validatedResultSchemaBlock !== null
+          ? computeMaterializedIssueSchemaBlocks({
+              existingSchemaBlocks: issue.schemaBlocks,
+              existingSourceTrust: issue.sourceTrust,
+              blocksToMaterialize: [validatedResultSchemaBlock],
+            })
+          : null;
       const projected = await issueService(tx as unknown as Db).update(
         input.issueId,
         {
           ...(reviewStage?.kind === "starts" ? reviewStage.patch : {}),
+          ...(materializedSchemaBlocks !== null
+            ? { schemaBlocks: materializedSchemaBlocks }
+            : {}),
+          ...(shouldResetWorkMode ? { workMode: "standard" as const } : {}),
           status: input.decision.toStatus,
           statusVersion: input.priorStatusVersion + 1,
           lastStatusDecisionId: decisionRow.id,
           unblockDescriptor: input.decision.unblockDescriptor,
-          // A blocker naming another agent hands it the task, so its blocker
-          // wake is delivered. Only the reporting assignee can hand it off.
-          ...(input.decision.handoffAgentId && !issue.assigneeUserId &&
-            originRun?.agentId && issue.assigneeAgentId === originRun.agentId
-            ? { assigneeAgentId: input.decision.handoffAgentId } : {}),
           actorAgentId: originRun?.agentId ?? null,
           actorUserId: null,
         },
@@ -2698,25 +2789,35 @@ export async function commitNativeStatusDecision(input: {
       }
     }
 
-    for (const [index, effect] of materialized.entries()) {
-      await tx
-        .insert(statusDecisionEffects)
-        .values({
-          companyId: input.companyId,
-          issueId: input.issueId,
-          decisionId: decisionRow.id,
-          ordinal: index + 1,
-          effectKind: effect.effectKind,
-          targetType: effect.targetType,
-          targetId: effect.targetId,
-          idempotencyKey: `native-status:${decisionRow.id}:${index + 1}`,
-          payload: effect.payload,
-          deliveryState: effect.deliveryState ?? "delivered",
-          attemptCount: 1,
-          deliveredAt: effect.deliveryState === "skipped" ? null : new Date(),
-          lastError: effect.deliveryState === "skipped" ? INTERACTION_DELIVERY_DENIED : null,
-        })
-        .onConflictDoNothing();
+    if (materialized.length > 0) {
+      const deliveredAt = new Date();
+      const batchSize = 500;
+      for (let offset = 0; offset < materialized.length; offset += batchSize) {
+        const chunk = materialized.slice(offset, offset + batchSize);
+        await tx
+          .insert(statusDecisionEffects)
+          .values(
+            chunk.map((effect, chunkIndex) => {
+              const ordinal = offset + chunkIndex + 1;
+              return {
+                companyId: input.companyId,
+                issueId: input.issueId,
+                decisionId: decisionRow.id,
+                ordinal,
+                effectKind: effect.effectKind,
+                targetType: effect.targetType,
+                targetId: effect.targetId,
+                idempotencyKey: `native-status:${decisionRow.id}:${ordinal}`,
+                payload: effect.payload,
+                deliveryState: effect.deliveryState ?? "delivered",
+                attemptCount: 1,
+                deliveredAt: effect.deliveryState === "skipped" ? null : deliveredAt,
+                lastError: effect.deliveryState === "skipped" ? INTERACTION_DELIVERY_DENIED : null,
+              };
+            }),
+          )
+          .onConflictDoNothing();
+      }
     }
     const shadowOnly = input.decision.effects.some(
       (effect) => effect.kind === "record_shadow_decision",
@@ -2763,8 +2864,50 @@ export async function commitNativeStatusDecision(input: {
         toStatus: input.decision.toStatus,
         reasonCode,
         effectCount: materialized.length,
+        ...(updated.assigneeAgentId !== issue.assigneeAgentId
+          ? {
+              previousAssigneeAgentId: issue.assigneeAgentId,
+              assigneeAgentId: updated.assigneeAgentId,
+            }
+          : {}),
+        ...(updated.assigneeUserId !== issue.assigneeUserId
+          ? {
+              previousAssigneeUserId: issue.assigneeUserId,
+              assigneeUserId: updated.assigneeUserId,
+            }
+          : {}),
+        ...(updated.assigneeAgentId !== issue.assigneeAgentId ||
+        updated.assigneeUserId !== issue.assigneeUserId
+          ? {
+              changes: {
+                ...(updated.assigneeAgentId !== issue.assigneeAgentId
+                  ? {
+                      assigneeAgentId: {
+                        from: issue.assigneeAgentId,
+                        to: updated.assigneeAgentId,
+                      },
+                    }
+                  : {}),
+                ...(updated.assigneeUserId !== issue.assigneeUserId
+                  ? {
+                      assigneeUserId: {
+                        from: issue.assigneeUserId,
+                        to: updated.assigneeUserId,
+                      },
+                    }
+                  : {}),
+              },
+            }
+          : {}),
       },
     });
+    // A superseding assessment only links decision history for this chat. The
+    // linked-task panels read task handoffs, questions and human decisions.
+    if (issue.conversationAgentId && input.decision.statusAction === "preserve" &&
+        reasonCode === "prior_status_terminal_preserved" && materialized.length === 1 &&
+        materialized[0]?.effectKind === "append_superseding_assessment") {
+      publication.payload.chatTaskPanelsUnchanged = true;
+    }
     publications.push(publication);
     return {
       decision: { ...decisionRow, applicationState },
@@ -2790,8 +2933,9 @@ export async function commitNativeStatusDecision(input: {
   });
 
   for (const publication of publications) publishActivity(publication);
-  for (const terminalRun of terminalRunsToEmit)
-    await emitAgentTaskRun(input.db, terminalRun);
+  if (terminalRunsToEmit.length > 0) {
+    await Promise.all(terminalRunsToEmit.map((terminalRun) => emitAgentTaskRun(input.db, terminalRun)));
+  }
   if (completedTask && !committed.replayed)
     void emitAgentTaskCompleted(input.db, completedTask);
   return committed;

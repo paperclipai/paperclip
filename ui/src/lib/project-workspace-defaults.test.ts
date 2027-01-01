@@ -6,17 +6,7 @@ import {
 } from "./project-workspace-defaults";
 
 describe("project workspace defaults", () => {
-  it("prefers the execution policy default workspace over the primary workspace", () => {
-    expect(defaultProjectWorkspaceIdForProject({
-      executionWorkspacePolicy: { defaultProjectWorkspaceId: "workspace-policy" },
-      workspaces: [
-        { id: "workspace-primary", isPrimary: true },
-        { id: "workspace-secondary", isPrimary: false },
-      ],
-    })).toBe("workspace-policy");
-  });
-
-  it("falls back to the primary workspace, then the first workspace", () => {
+  it("uses the primary workspace, then the first workspace", () => {
     expect(defaultProjectWorkspaceIdForProject({
       executionWorkspacePolicy: null,
       workspaces: [

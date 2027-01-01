@@ -1,0 +1,85 @@
+{
+  "schemaVersion": 1,
+  "slug": "copper",
+  "name": "Copper",
+  "description": "Search and manage Copper CRM companies, contacts, opportunities, and tasks for Google Workspace teams via the Copper REST API.",
+  "categories": [
+    "productivity",
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/copper.png"
+  },
+  "urlPatterns": [
+    "https://www.copper.com/*",
+    "https://app.copper.com/*",
+    "https://api.copper.com/*"
+  ],
+  "docsUrl": "https://developer.copper.com/",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://developer.copper.com/",
+    "read": [
+      "copper_get_account",
+      "copper_search_companies",
+      "copper_get_company",
+      "copper_search_people",
+      "copper_get_person",
+      "copper_search_opportunities",
+      "copper_search_tasks"
+    ],
+    "write": [
+      "copper_create_task",
+      "copper_create_company"
+    ],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "copper-default-v1",
+    "version": 1,
+    "text": "Use Copper CRM to inspect account details, search and retrieve companies, people, opportunities, and tasks, and create tasks or company records when requested. Prefer targeted search filters and bounded pagination before fetching individual records, report failed requests honestly without claiming success, and check existing records before retrying a write."
+  },
+  "methods": [
+    {
+      "key": "api-key",
+      "label": "Connect Copper",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Copper CRM using your Copper user email and API key to search and manage companies, contacts, opportunities, and tasks.",
+      "defaults": {
+        "serverUrl": "https://api.copper.com/developer_api/v1"
+      },
+      "guidanceMd": "Create an API key in Copper Settings -> Integrations -> API Keys (https://app.copper.com/settings/api_keys) and paste it here as `user_email:api_key` using the email address of the Copper user who generated the key. Paperclip stores the credential in its encrypted vault and sends `X-PW-AccessToken`, `X-PW-Application: developer_api`, and `X-PW-UserEmail`.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Copper credentials (user_email:api_key)",
+          "type": "password",
+          "required": true,
+          "placeholder": "you@company.com:your_copper_api_key",
+          "secret": true,
+          "helperMd": "Format as `user_email:api_key` using the API key from https://app.copper.com/settings/api_keys."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://app.copper.com/settings/api_keys",
+        "docs": "https://developer.copper.com/"
+      }
+    }
+  ]
+}

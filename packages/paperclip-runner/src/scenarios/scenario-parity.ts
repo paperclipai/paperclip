@@ -53,7 +53,6 @@ const FORBIDDEN_OPERATION_MAP: Array<[RegExp, string[]]> = [
   [/\/approvals/, ["request_approval", "decide_approval", "comment_on_approval", "list_approvals"]],
   [/\/secrets/, ["read_secret_value", "list_secret_metadata"]],
   [/\/routines/, ["list_routines", "manage_routine"]],
-  [/\/cases/, ["list_cases", "upsert_case"]],
   [/\/(workspaces|services)/, ["get_workspace_runtime", "control_workspace_service"]],
   [/\/agents/, ["list_agents"]],
   [/\/skills/, ["list_company_skills", "sync_company_skills"]],

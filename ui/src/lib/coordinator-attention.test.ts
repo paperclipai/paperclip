@@ -130,14 +130,15 @@ describe("who a card is for (PAP-775)", () => {
     expect(coordinatorAssigneeTarget("unassigned", "scott")).toEqual({ view: "unassigned", forUserId: null });
   });
 
-  it("opens on All assignees for board members, Assigned to you for viewers, and honors kept choices they can open", () => {
+  it("opens on Assigned to you without a kept choice, and honors kept choices the person can open", () => {
     expect(coordinatorAssigneeNeedsEveryone("all")).toBe(true);
     expect(coordinatorAssigneeNeedsEveryone("user:dotta")).toBe(true);
     expect(coordinatorAssigneeNeedsEveryone("me")).toBe(false);
     expect(coordinatorAssigneeNeedsEveryone("unassigned")).toBe(false);
     expect(coordinatorAssigneeNeedsEveryone("company")).toBe(false);
 
-    expect(openingCoordinatorAssignee(null, true)).toBe("all");
+    expect(openingCoordinatorAssignee(null, true)).toBe("me");
+    expect(openingCoordinatorAssignee("all", true)).toBe("all");
     expect(openingCoordinatorAssignee(null, false)).toBe("me");
     expect(openingCoordinatorAssignee("me", true)).toBe("me");
     expect(openingCoordinatorAssignee("user:dotta", true)).toBe("user:dotta");

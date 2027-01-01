@@ -96,6 +96,37 @@ async function flush(): Promise<void> {
 }
 
 describe("runSetupTokenLogin", () => {
+  it("accepts a code#state paste when the authorization URL uses the claude 2.1.333+ opaque query format", async () => {
+    const opaqueOutput = PROMPT_OUTPUT.replace(
+      VALID_URL,
+      "https://claude.ai/oauth/authorize?IQ2RDWoHouqywHRo76dCv-ms1Qxya8PGzuNNvHH1OX8o",
+    );
+    const fake = createFakeDriver({ chunks: [opaqueOutput] });
+    let stream!: (chunk: string) => void;
+    const start = fake.driver.start.bind(fake.driver);
+    fake.driver.start = (command, onData) => { stream = onData; return start(command, onData); };
+    const write = fake.driver.write.bind(fake.driver);
+    fake.driver.write = input => {
+      write(input);
+      if (input === CODE_SUBMISSION_TERMINATOR) {
+        stream(SUCCESS_OUTPUT);
+        fake.resolveExit(0);
+      }
+    };
+    const onCredential = vi.fn(async () => {});
+    const pasted = `${BROWSER_CODE}#opaque-state-value`;
+    const result = await runSetupTokenLogin(fake.driver, {
+      onPrompt: () => {},
+      provideCode: async () => pasted,
+      onCredential,
+      codeSubmitSettleMs: 0,
+      timeoutMs: 1000,
+    });
+    expect(result).toMatchObject({ outcome: "success", codeSubmitted: true, credentialDelivered: true });
+    expect(fake.writes).toContain(pasted);
+    expect(onCredential).toHaveBeenCalledOnce();
+  });
+
   it("reports a rejected OAuth code immediately even while the CLI waits for Enter to retry", async () => {
     const fake = createFakeDriver({ chunks: [PROMPT_OUTPUT] });
     let stream!: (chunk: string) => void;
@@ -119,6 +150,40 @@ describe("runSetupTokenLogin", () => {
     expect(onCredential).not.toHaveBeenCalled();
     expect(fake.stops.count).toBe(1);
     expect(JSON.stringify({ result, logs: log.mock.calls })).not.toContain(BROWSER_CODE);
+  });
+
+  it("rejects a code from a different sign-in tab without sending it to the CLI", async () => {
+    const fake = createFakeDriver({ chunks: [PROMPT_OUTPUT] });
+    const result = await runSetupTokenLogin(fake.driver, {
+      onPrompt: () => {}, provideCode: async () => BROWSER_CODE + "#older-tab",
+      timeoutMs: 1000,
+    });
+    expect(result).toMatchObject({ outcome: "failure", failureReason: "code_state_mismatch" });
+    expect(fake.writes).toEqual([]);
+  });
+
+  it("delimits the paste so Return still submits when the terminal reads both writes together", async () => {
+    const fake = createFakeDriver({ chunks: ["\x1b[?200", "4h" + PROMPT_OUTPUT] });
+    const code = BROWSER_CODE + "#0123456789abcdef";
+    const done = runSetupTokenLogin(fake.driver, {
+      onPrompt: () => {}, provideCode: async () => code, timeoutMs: 1000, codeSubmitSettleMs: 0,
+    });
+    await flush();
+    expect(fake.writes.join("")).toBe(`\x1b[200~${code}\x1b[201~\r`);
+    fake.resolveExit(0);
+    await done;
+  });
+
+  it("ends a stalled exchange after sending a code from the matching tab", async () => {
+    const fake = createFakeDriver({ chunks: [PROMPT_OUTPUT] });
+    const code = BROWSER_CODE + "#0123456789abcdef";
+    const result = await runSetupTokenLogin(fake.driver, {
+      onPrompt: () => {}, provideCode: async () => code, codeSubmitSettleMs: 0,
+      timeoutMs: 1000, codeExchangeTimeoutMs: 15,
+    });
+    expect(fake.writes).toEqual([code, CODE_SUBMISSION_TERMINATOR]);
+    expect(result).toMatchObject({ outcome: "timeout", failureReason: "exchange_timeout", credentialDelivered: false });
+    expect(fake.stops.count).toBe(1);
   });
 
   it("sends one login URL through onPrompt", async () => {

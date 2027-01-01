@@ -25,10 +25,10 @@ Agent access: [companion](../agent-access-map/execution-environments.md).
 ### `environment-settings`
 
 Open Settings → Environments, then create/edit a supported target.
-The canonical URL is `/company/settings/instance/environments`. Enable
-`enableEnvironments` first; keep `enableManagedSandboxOnly` off to inspect local
-targets. The catalog is instance-scoped and mutation requires a local operator
-or instance administrator.
+The canonical URL is `/company/settings/instance/environments`. Keep
+`enableManagedSandboxOnly` off to inspect local targets. The catalog is
+instance-scoped and mutation requires a local operator or instance
+administrator.
 
 ### `remote-execution`
 

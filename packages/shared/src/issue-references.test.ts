@@ -77,4 +77,12 @@ describe("issue references", () => {
 
     expect(extractIssueReferenceIdentifiers(markdown)).toEqual(["PAP-1", "PAP-5"]);
   });
+
+  it("scans long alphanumeric runs in linear time without quadratic backtracking", () => {
+    const longPrefix = `PAP${"A".repeat(19)}-42`;
+    const start = performance.now();
+    const payload = `${"A".repeat(120_000)} ${longPrefix}`;
+    expect(extractIssueReferenceIdentifiers(payload)).toEqual([longPrefix]);
+    expect(performance.now() - start).toBeLessThan(250);
+  });
 });

@@ -4,10 +4,95 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { expect, it, vi } from "vitest";
 import type { IssueComment } from "@paperclipai/shared";
-import { useIssueHistoryWindow } from "./useIssueHistoryWindow";
+import { useIssueHistoryWindow, useWindowSessionBoundary } from "./useIssueHistoryWindow";
 import { queryKeys } from "@/lib/queryKeys";
-const api = vi.hoisted(() => ({ recentComments: vi.fn(), listComments: vi.fn() }));
+import { createConnectivityStore } from "@/lib/connectivity";
+import { createAppQueryClient } from "@/lib/query-client";
+import { chatCommentPositions } from "@/lib/chat-session-order";
+const api = vi.hoisted(() => ({ recentComments: vi.fn(), listComments: vi.fn(), getComment: vi.fn() }));
 vi.mock("@/api/issues", () => ({ issuesApi: api }));
+
+it.each([16, 19, 36, 39])("restores an excluded session divider after reload with %i queued inputs", async count => {
+  const connectivity = createConnectivityStore({ browserOnline: true });
+  const client = createAppQueryClient({ connectivity });
+  const root = createRoot(document.createElement("div"));
+  const message = (id: string, ms: number) => ({
+    id, companyId: "company", issueId: "chat", authorType: "user" as const, authorUserId: "user", authorAgentId: null,
+    body: id, presentation: null, metadata: null, createdAt: new Date(ms), updatedAt: new Date(ms),
+  });
+  const reset = { ...message("reset", 1), conversationSessionGeneration: 1, conversationSessionStartedAt: new Date(60) };
+  const reply = { ...message("answer", 50), authorType: "agent" as const, authorUserId: null, authorAgentId: "agent",
+    replyToCommentId: count < 20 ? null : "prior" };
+  const recent = [reply, ...Array.from({ length: count }, (_, i) => message("q" + i, i + 5)).reverse()];
+  const next = { ...message("reset2", 3), conversationSessionGeneration: 2, conversationSessionStartedAt: new Date(80) };
+  const second = { ...reply, id: "answer2", createdAt: new Date(70), replyToCommentId: "b" };
+  api.listComments.mockReset().mockImplementation(async (_id, options) => options.view === "session_starts"
+    ? [reset]
+    : Array.from({ length: 50 }, (_, i) => message("older" + i, 1)));
+  api.getComment.mockReset().mockResolvedValueOnce(reset).mockResolvedValueOnce({
+    ...reset, id: "older", conversationSessionStartedAt: new Date(1),
+  });
+  let rows: IssueComment[] = [];
+  function Probe({ boundary, comments }: { boundary: string; comments: IssueComment[] }) {
+    rows = useWindowSessionBoundary(comments, boundary).comments;
+    return null;
+  }
+  const render = (boundary: string, comments: IssueComment[]) => act(async () => {
+    root.render(<QueryClientProvider client={client}><Probe boundary={boundary} comments={comments} /></QueryClientProvider>);
+  });
+  try {
+    if (count === 16 || count === 36) {
+      if (count === 16) {
+        api.getComment.mockReset().mockResolvedValueOnce({ ...next, conversationSessionStartedAt: null }).mockResolvedValue(next);
+        await render(next.id, [second, ...recent, message("b", 2)]);
+        await vi.waitFor(() => expect(api.getComment).toHaveBeenCalledTimes(1));
+        await act(async () => client.invalidateQueries({ queryKey: queryKeys.issues.comments("chat") }));
+        await vi.waitFor(() => expect(rows.map(row => row.id)).toContain("reset"));
+        expect(api.getComment).toHaveBeenCalledTimes(2);
+        return;
+      }
+      await render(next.id, [second, ...recent, { ...next, conversationSessionStartedAt: null }, message("b", 2)]);
+      await vi.waitFor(() => expect(client.isFetching()).toBe(0));
+      expect(api.listComments).not.toHaveBeenCalled();
+      await render(next.id, [second, ...recent, next, message("b", 2)]);
+      await vi.waitFor(() => expect(rows.map(row => row.id)).toContain("reset"));
+      expect(rows).toHaveLength(count + 5);
+      for (const view of ["conversation", "minichat"] as const) {
+        const times = chatCommentPositions(rows, view);
+        const order = [...times].sort(([, a], [, b]) => a.ms - b.ms || a.order - b.order);
+        expect(order.slice(0, 6).map(([id]) => id)).toEqual(["answer", "reset", "b", "answer2", "reset2", "q0"]);
+      }
+      expect(api.listComments).toHaveBeenCalledTimes(1);
+      expect(api.listComments).toHaveBeenCalledWith("chat", {
+        view: "session_starts", order: "desc", after: next.id, limit: 1,
+      }, expect.objectContaining({ fresh: true }));
+      await render(next.id, [second, ...recent, next, message("b", 2), message("prior", 0)]);
+      expect(rows.filter(row => row.id === "reset")).toHaveLength(1);
+      expect(api.listComments).toHaveBeenCalledTimes(1);
+      expect(api.getComment).not.toHaveBeenCalled();
+      return;
+    }
+    await render("reset", recent);
+    await vi.waitFor(() => expect(rows.map(row => row.id)).toContain("reset"));
+    expect(recent).toHaveLength(count + 1);
+    await render("reset", [...recent, message("prior", 0)]);
+    expect(rows.filter(row => row.id === "reset")).toHaveLength(1);
+    await render("reset", [...recent, reset]);
+    expect(rows.filter(row => row.id === "reset")).toHaveLength(1);
+    await render("older", [{ ...reply, replyToCommentId: "prior" }, message("prior", 2)]);
+    expect(api.getComment).toHaveBeenCalledTimes(1);
+    await render("older", recent);
+    await vi.waitFor(() => expect(api.getComment).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(client.isFetching()).toBe(0));
+    expect(rows).toEqual(recent);
+  } finally {
+    await act(async () => root.unmount());
+    client.clear();
+    connectivity.dispose();
+    api.getComment.mockReset();
+    api.listComments.mockReset();
+  }
+});
 
 it.each([true, false])("retains a burst larger than the preview window (initially empty: %s)", async (empty) => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });

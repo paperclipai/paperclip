@@ -299,7 +299,7 @@ export async function setupFirstTaskFixtures(input: {
   const create = page.getByRole("button", { name: /Build a new organization/ });
   if (await create.count()) await create.first().click();
   await page
-    .getByPlaceholder("e.g. Northwind Labs")
+    .getByRole("textbox", { name: "Name", exact: true })
     .fill(`First task ${nonce}`);
   await page.getByRole("button", { name: "Continue", exact: true }).click();
   await expect(page.locator("#onboarding-agent-name")).toBeVisible();

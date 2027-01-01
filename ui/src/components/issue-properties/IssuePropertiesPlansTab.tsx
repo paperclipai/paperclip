@@ -1,20 +1,32 @@
-import { useState } from "react";
+import type { ComponentProps } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { Issue, IssueThreadInteraction } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
-import { queryKeys } from "@/lib/queryKeys";
+import type { DocumentRevisionActorMaps } from "@/components/DocumentRevisionControls";
 import { IssuePlanDecompositionsSection } from "@/components/IssuePlanDecompositionsSection";
-import { MarkdownBody } from "@/components/MarkdownBody";
-import { DocumentAnnotationsCountChip, IssueDocumentAnnotations } from "@/components/IssueDocumentAnnotations";
+import { TaskDocumentPanel } from "@/components/task-side-panel/TaskDocumentPanel";
 import { useIssuePlanDocument } from "@/hooks/useIssuePlanDocument";
-import { useLocation } from "@/lib/router";
+import { queryKeys } from "@/lib/queryKeys";
 
 interface IssuePropertiesPlansTabProps {
   issue: Issue;
   /** Retained for host parity with the other tabs; the Plans tab no longer
    * renders its own approval control (PAP-418). */
   inline?: boolean;
+  agentMap?: DocumentRevisionActorMaps["agentMap"];
+  userProfileMap?: DocumentRevisionActorMaps["userProfileMap"];
+  /** Ignore the center page URL hash when rendered inside an embedded right-panel task view. */
+  isolateUrl?: boolean;
+  /** Local annotation hash to focus a thread/comment without reading or mutating the center URL. */
+  locationHash?: string;
+  /** Owning task route pathname for copying annotation links when embedded in a right panel. */
+  annotationLinkPathname?: string;
+  mentions?: TaskDocumentPanelProps["mentions"];
+  documents?: TaskDocumentPanelProps["documents"];
+  onOpenDocument?: TaskDocumentPanelProps["onOpenDocument"];
 }
+
+type TaskDocumentPanelProps = ComponentProps<typeof TaskDocumentPanel>;
 
 function hasPendingPlanConfirmation(interactions: IssueThreadInteraction[] | undefined): boolean {
   return (interactions ?? []).some(
@@ -35,10 +47,19 @@ function hasPendingPlanConfirmation(interactions: IssueThreadInteraction[] | und
  * PlanEntry/todo streaming is a flagged protocol dependency (demonstrated in
  * the /dev/task-chat-lab harness).
  */
-export function IssuePropertiesPlansTab({ issue }: IssuePropertiesPlansTabProps) {
+export function IssuePropertiesPlansTab({
+  issue,
+  agentMap,
+  userProfileMap,
+  isolateUrl = false,
+  locationHash,
+  annotationLinkPathname,
+  mentions,
+  documents,
+  onOpenDocument,
+}: IssuePropertiesPlansTabProps) {
   const { data: planDocument, isLoading: planDocumentLoading } = useIssuePlanDocument(issue.id);
-  const location = useLocation();
-  const [annotationPanelOpen, setAnnotationPanelOpen] = useState(false);
+
   const { data } = useQuery({
     queryKey: queryKeys.issues.acceptedPlanDecompositions(issue.id),
     queryFn: () => issuesApi.listAcceptedPlanDecompositions(issue.id),
@@ -78,39 +99,22 @@ export function IssuePropertiesPlansTab({ issue }: IssuePropertiesPlansTabProps)
           and its accepted-revision history, so there is no second surface to
           approve from. */}
       {planDocument ? (
-        <section data-testid="issue-plan-document" className="space-y-2">
-          <div className="flex items-center gap-1 text-xs text-muted-foreground">
-            {`Revision ${planDocument.latestRevisionNumber ?? 1} · updated ${new Date(planDocument.updatedAt).toLocaleString([], {
-              month: "short",
-              day: "numeric",
-              hour: "numeric",
-              minute: "2-digit",
-            })}`}
-            <DocumentAnnotationsCountChip
-              issueId={issue.id}
-              docKey="plan"
-              panelOpen={annotationPanelOpen}
-              onToggle={() => setAnnotationPanelOpen((open) => !open)}
-            />
-          </div>
-          <IssueDocumentAnnotations
+        <section data-testid="issue-plan-document" className="space-y-3">
+          <TaskDocumentPanel
+            companyId={issue.companyId}
             issueId={issue.id}
-            doc={{
-              key: "plan",
-              latestRevisionId: planDocument.latestRevisionId,
-              latestRevisionNumber: planDocument.latestRevisionNumber,
-            }}
-            bodyMarkdown={planDocument.body}
-            draftDirty={false}
-            draftConflicted={false}
-            historicalPreview={false}
-            locationHash={location.hash}
-            panelOpen={annotationPanelOpen}
-            onPanelOpenChange={setAnnotationPanelOpen}
-            panelPlacement="popover"
-          >
-            <MarkdownBody>{planDocument.body}</MarkdownBody>
-          </IssueDocumentAnnotations>
+            documentKey="plan"
+            initialDocument={planDocument}
+            agentMap={agentMap}
+            userProfileMap={userProfileMap}
+            isolateUrl={isolateUrl}
+            locationHash={locationHash}
+            annotationLinkPathname={annotationLinkPathname}
+            mentions={mentions}
+            documents={documents}
+            onOpenDocument={onOpenDocument}
+            defaultMode={pendingPlanConfirmation ? "suggesting" : "editing"}
+          />
         </section>
       ) : null}
       {hasPlans ? (

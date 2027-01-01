@@ -21,10 +21,9 @@ import { assignedToolName, createAssignedMcpTools } from "../services/native-run
 import { resolveNativeRuntimeMcpSnapshot } from "../services/native-runtime/runtime-context.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { initializeRunIdentity } from "../services/run-identity.js";
-import type { PaperclipCloudConnector } from "../services/paperclip-cloud-connector.js";
+import type { PaperclipCloudConnector } from "../services/oauth-broker-types.js";
+import { pluginOAuthBrokerId } from "../services/oauth-broker-plugin.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-
-vi.mock("../services/google-sign-in-availability.js", () => ({ paperclipGoogleSignInAvailable: () => true }));
 
 vi.mock("../services/google-workspace-rest-dispatch.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/google-workspace-rest-dispatch.js")>();
@@ -218,6 +217,7 @@ const support = await getEmbeddedPostgresTestSupport();
       provider: "google" as const, profile: "workspace.all" as const,
     });
     const connector = {
+      brokerId: pluginOAuthBrokerId("paperclip.cloud-connectors"),
       getCapabilities: vi.fn(async () => ["workspace.all"]),
       startAuthorization: vi.fn(async ({ returnState }: { returnState: string }) => ({
         authorizationUrl: `https://accounts.google.com/o/oauth2/v2/auth?state=${encodeURIComponent(returnState)}`,

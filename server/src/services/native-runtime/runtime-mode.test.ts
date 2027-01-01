@@ -59,7 +59,7 @@ describe("resolveNativeRuntimeMode", () => {
     expect(resolveNativeRuntimeMode({ ...eligible, enabled: false,
       adapterConfig: { provider: "acpx", acpxAgent: "copilot", model: "gpt-5.6-luna" },
     })).toMatchObject({ kind: "native", profile: { backend: "acpx_runtime" } });
-    for (const acpxAgent of ["grok", "cursor", "codex"]) {
+    for (const acpxAgent of ["cursor", "codex"]) {
       expect(() => resolveNativeRuntimeMode({ ...eligible, enabled: false,
         adapterConfig: { provider: "acpx", acpxAgent, model: "gpt-5.6-luna" },
       })).toThrow(expect.objectContaining({ code: "paperclip_runner_rollout_disabled" }));
@@ -95,20 +95,48 @@ describe("resolveNativeRuntimeMode", () => {
     })).toMatchObject({ kind: "native", profile: { backend: "grok_bot_mcp" } });
   });
 
+  it("requires a paired and enabled Claude Duet for new work while retaining admitted identity", () => {
+    const adapterConfig = {
+      provider: "claude_duet", externalBindingId: "00000000-0000-4000-8000-000000000001", allowUnmeteredProvider: true,
+    };
+    const input = { ...eligible, adapterConfig, target: { kind: "remote" } };
+    for (const gates of [{}, { enabled: false, duetEnabled: true }, { grokEnabled: true, dotEnabled: true }]) {
+      expect(() => resolveNativeRuntimeMode({ ...input, ...gates })).toThrow(expect.objectContaining({ code: "paperclip_runner_duet_disabled" }));
+    }
+    for (const invalid of [{ externalBindingId: null }, { externalBindingId: "unpaired" }, { allowUnmeteredProvider: false },
+      { lifecycleMode: "warm" }, { dotWorkspaceAccess: true }, { dotAttachmentAccess: true }, { command: "claude" }, { model: "claude" }]) {
+      expect(() => resolveNativeRuntimeMode({ ...input, duetEnabled: true, adapterConfig: { ...adapterConfig, ...invalid } }))
+        .toThrow(expect.objectContaining({ code: "paperclip_runner_duet_config_invalid" }));
+    }
+    const expected = { kind: "native", profile: { backend: "claude_duet_mcp" } };
+    expect(resolveNativeRuntimeMode({ ...input, duetEnabled: true })).toMatchObject(expected);
+    expect(resolveHeartbeatNativeRuntimeMode({ ...eligible, enabled: false, persisted: {
+      runtimeMode: "native", runtimeModeReason: "eligible_opt_in", runtimeModeResolvedAt: new Date(), driverKind: "claude_duet_mcp",
+    } })).toMatchObject(expected);
+  });
+
   it("admits OpenCode without the experimental flag", () => {
     expect(resolveNativeRuntimeMode({ ...eligible, enabled: false,
       adapterConfig: { provider: "opencode", model: "openrouter/anthropic/claude-sonnet-4.6" },
     })).toMatchObject({ kind: "native", profile: { backend: "opencode_server" } });
   });
 
-  it("still rejects Grok while the rollout flag is disabled", () => {
-    expect(() => resolveNativeRuntimeMode({
+  it.each(["local", "remote"])("admits fresh Grok Build runs on %s targets without the generic rollout flag", (kind) => {
+    const input = {
       ...eligible,
       enabled: false,
-      adapterConfig: { provider: "acpx", acpxAgent: "grok", model: "openrouter/deepseek/deepseek-v4-flash-0731" },
-    })).toThrow(expect.objectContaining({
-      code: "paperclip_runner_rollout_disabled",
-    }));
+      adapterConfig: { provider: "acpx", acpxAgent: "grok", model: "grok-4.7" },
+      target: { kind },
+    };
+    expect(resolveNativeRuntimeMode(input)).toMatchObject({
+      kind: "native", profile: { backend: "acpx_runtime" },
+    });
+    expect(resolveHeartbeatNativeRuntimeMode({
+      ...input,
+      persisted: { runtimeMode: null, runtimeModeReason: null, runtimeModeResolvedAt: null },
+    })).toMatchObject({
+      kind: "native", profile: { backend: "acpx_runtime" },
+    });
   });
 
   it("admits Pi without the generic rollout flag", () => {
@@ -275,7 +303,7 @@ describe("resolveNativeRuntimeMode", () => {
 
   it("keeps a persisted experimental run native while the flag rejects a fresh start", () => {
     const disabled = { ...eligible, enabled: false,
-      adapterConfig: { provider: "acpx", acpxAgent: "grok", model: "openrouter/deepseek/deepseek-v4-flash-0731" },
+      adapterConfig: { provider: "acpx", acpxAgent: "codex", model: "gpt-5.6-sol" },
     };
     expect(resolveHeartbeatNativeRuntimeMode({
       ...disabled,
@@ -526,7 +554,7 @@ describe("resolveHeartbeatNativeRuntimeMode", () => {
 
   it("admits native Claude without enabling other ACPX providers", () => {
     expect(resolveNativeRuntimeMode({ ...eligible, enabled: false, adapterConfig: { provider: "acpx", acpxAgent: "claude" } })).toMatchObject({ kind: "native", profile: { backend: "acpx_runtime" } });
-    expect(() => resolveNativeRuntimeMode({ ...eligible, enabled: false, adapterConfig: { provider: "acpx", acpxAgent: "grok" } })).toThrow(expect.objectContaining({ code: "paperclip_runner_rollout_disabled" }));
+    expect(() => resolveNativeRuntimeMode({ ...eligible, enabled: false, adapterConfig: { provider: "acpx", acpxAgent: "cursor", model: "caller-model" } })).toThrow(expect.objectContaining({ code: "paperclip_runner_rollout_disabled" }));
   });
 });
 

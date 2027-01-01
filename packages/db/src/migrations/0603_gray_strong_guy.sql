@@ -1,0 +1,1 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "issues_company_project_visible_updated_idx" ON "issues" USING btree ("company_id","project_id","updated_at" DESC NULLS FIRST,"id" DESC NULLS FIRST) WHERE "issues"."hidden_at" IS NULL AND "issues"."conversation_agent_id" IS NULL AND "issues"."project_id" IS NOT NULL;

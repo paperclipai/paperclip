@@ -15,6 +15,7 @@ import {
 } from "./sandbox-managed-runtime.js";
 import { captureDirectorySnapshot, type DirectorySnapshot } from "./workspace-restore-merge.js";
 import type { RuntimeProgressSink } from "./runtime-progress.js";
+import { pointWorktreesToRun } from "./worktree-run-paths.js";
 
 // The fixed heavy-directory excludes every referenced project drops,
 // regardless of its ignore resolution. A `git`-resolved project additionally
@@ -165,10 +166,23 @@ export async function prepareRemoteManagedRuntime(input: {
     }
   };
   let privateRuntimeDir: string | null = null;
-  const cleanupPrivateRuntime = async () => {
-    if (!privateRuntimeDir) return;
-    await runSshCommand(input.spec, `rm -rf -- ${shellQuote(privateRuntimeDir)}`, { timeoutMs: 15_000 });
-    privateRuntimeDir = null;
+  let privateRuntimeCleanupPromise: Promise<void> | null = null;
+  const cleanupPrivateRuntime = () => {
+    if (!privateRuntimeDir) return Promise.resolve();
+    if (privateRuntimeCleanupPromise) return privateRuntimeCleanupPromise;
+    const target = privateRuntimeDir;
+    return (privateRuntimeCleanupPromise = (async () => {
+      try {
+        await runSshCommand(
+          input.spec,
+          `chmod -R u+w -- ${shellQuote(target)} 2>/dev/null || true; rm -rf -- ${shellQuote(target)}`,
+          { timeoutMs: 15_000 },
+        );
+        privateRuntimeDir = null;
+      } finally {
+        privateRuntimeCleanupPromise = null;
+      }
+    })());
   };
 
   const preparedWorkspace = syncWorkspace
@@ -193,6 +207,10 @@ export async function prepareRemoteManagedRuntime(input: {
           : [".paperclip-runtime", ...(preparedWorkspace.excludedPaths ?? []), ...(input.workspaceFileMode === "all" ? input.workspaceExclude ?? [] : [])],
       })
     : null;
+  if (baselineSnapshot && !preparedWorkspace?.gitBacked) {
+    await pointWorktreesToRun({ localDir: input.workspaceLocalDir, runDir: workspaceRemoteDir, entries: baselineSnapshot.entries, onNotice: input.onProgress,
+      run: (command) => runSshCommand(input.spec, command, { timeoutMs: 15_000 }) });
+  }
   const repositoryBaselines: Array<{ path: string; baselineSnapshot: DirectorySnapshot }> = [];
   for (const repository of projectRepositories) {
     repositoryBaselines.push({
@@ -315,7 +333,15 @@ export async function prepareRemoteManagedRuntime(input: {
       }); } catch (error) { failure ??= error; }
     }
     if (!input.retainRuntime) {
-      try { await cleanupPrivateRuntime(); } catch (error) { failure ??= error; }
+      try {
+        await cleanupPrivateRuntime();
+      } catch (error) {
+        if (failure) {
+          // Preserve earlier workspace/asset failure
+        } else {
+          console.warn("Failed to clean up remote private runtime directory:", error);
+        }
+      }
       await removeRemoteRunDir();
     }
     if (failure) throw failure;

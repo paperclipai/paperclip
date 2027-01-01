@@ -134,6 +134,13 @@ describe("chat question forms", () => {
     expect(modal.children[0]).toMatchObject({ type: "text", content: "Your answers will be shared in this Slack conversation." });
   });
 
+  it("keeps a closed Slack question on its native choice buttons", () => {
+    const current = interaction();
+    current.payload.questions = [current.payload.questions[0]!];
+    current.payload.questionSet!.questions = [{ ...current.payload.questionSet!.questions[0]!, customAnswer: { enabled: false } }];
+    expect(createChatQuestionFormDraft(current, { nativeProvider: "slack" })).toBeNull();
+  });
+
   it.each([100, 101, 128])("keeps all %i custom-choice options reachable", count => {
     const current = interaction();
     const options = Array.from({ length: count }, (_, index) => ({ id: `choice-${index}`, label: `Choice ${index}` }));
@@ -240,6 +247,107 @@ describe("chat question forms", () => {
       else expect(draft?.fields).toHaveLength(5);
     },
   );
+
+  it("enables Discord Q05 customAnswer/allowOther and Q06 textValidation.pattern modals with 45-char labels", () => {
+    const customV1 = interaction();
+    customV1.payload.questions = [
+      {
+        id: "db",
+        prompt: "Which database?",
+        selectionMode: "single",
+        allowOther: true,
+        required: true,
+        options: [
+          { id: "pg", label: "PostgreSQL" },
+          { id: "sqlite", label: "SQLite" },
+        ],
+      },
+    ];
+    customV1.payload.questionSet = {
+      schema: "paperclip.question_set.v1",
+      title: "Database choice",
+      questions: [
+        {
+          id: "db",
+          prompt: "Which database?",
+          required: true,
+          answerMode: "single_select",
+          options: [
+            { id: "pg", label: "PostgreSQL" },
+            { id: "sqlite", label: "SQLite" },
+          ],
+          customAnswer: {
+            enabled: true,
+            label: "A very long custom answer label that definitely exceeds Discord's forty-five character limit",
+          },
+        },
+      ],
+    };
+    const customV1Draft = createChatQuestionFormDraft(customV1, {
+      nativeProvider: "discord",
+    });
+    expect(customV1Draft?.fields).toHaveLength(1);
+    expect(customV1Draft?.fields[0]?.kind).toBe("text");
+    const customV1Modal = buildChatQuestionFormModal(
+      customV1,
+      customV1Draft!.submitActionId,
+      parseChatQuestionFormSubmitTokenPayload(
+        chatQuestionFormActionRecords(customV1Draft!, {
+          companyId: customV1.companyId,
+          endpointId: "endpoint",
+          conversationId: "conversation",
+          publicationId: "publication",
+        })[1]!.payload,
+      )!,
+    )!;
+    const wire = modalToDiscordPayload(
+      customV1Modal,
+      "11111111-1111-4111-8111-111111111111",
+    ) as { components: Array<{ label: string }> };
+    expect(wire.components[0]!.label.length).toBeLessThanOrEqual(45);
+
+    const legacyAllowOther = interaction();
+    legacyAllowOther.payload.questionSet = undefined;
+    legacyAllowOther.payload.questions = [
+      {
+        id: "db",
+        prompt: "Which database?",
+        selectionMode: "single",
+        allowOther: true,
+        required: true,
+        options: [
+          { id: "pg", label: "PostgreSQL" },
+          { id: "sqlite", label: "SQLite" },
+        ],
+      },
+    ];
+    expect(
+      createChatQuestionFormDraft(legacyAllowOther, {
+        nativeProvider: "discord",
+      })?.fields[0]?.kind,
+    ).toBe("text");
+
+    const regexText = interaction();
+    regexText.payload.questions = [regexText.payload.questions[1]!];
+    regexText.payload.questionSet = {
+      schema: "paperclip.question_set.v1",
+      title: "Release version",
+      questions: [
+        {
+          id: regexText.payload.questions[0]!.id,
+          prompt: "Release tag",
+          required: true,
+          answerMode: "text",
+          textValidation: { pattern: "^v\\d+\\.\\d+\\.\\d+$" },
+        },
+      ],
+    };
+    expect(
+      createChatQuestionFormDraft(regexText, {
+        nativeProvider: "discord",
+      })?.fields[0]?.kind,
+    ).toBe("text");
+  });
 
   function invalidFormFixture() {
     const current = interaction();

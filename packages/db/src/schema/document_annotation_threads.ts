@@ -2,7 +2,10 @@ import type {
   DocumentAnnotationAnchorConfidence,
   DocumentAnnotationAnchorSelector,
   DocumentAnnotationAnchorState,
+  DocumentAnnotationThreadKind,
   DocumentAnnotationThreadStatus,
+  DocumentSuggestionOutcome,
+  DocumentSuggestionPatch,
 } from "@paperclipai/shared";
 import { sql } from "drizzle-orm";
 import { check, index, integer, jsonb, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
@@ -24,6 +27,9 @@ export const documentAnnotationThreads = pgTable(
     caseId: uuid("case_id").references(() => cases.id, { onDelete: "cascade" }),
     documentId: uuid("document_id").notNull().references(() => documents.id, { onDelete: "cascade" }),
     documentKey: text("document_key").notNull(),
+    kind: text("kind").$type<DocumentAnnotationThreadKind>().notNull().default("comment"),
+    suggestion: jsonb("suggestion").$type<DocumentSuggestionPatch>(),
+    suggestionOutcome: text("suggestion_outcome").$type<DocumentSuggestionOutcome>(),
     status: text("status").$type<DocumentAnnotationThreadStatus>().notNull().default("open"),
     anchorState: text("anchor_state").$type<DocumentAnnotationAnchorState>().notNull().default("active"),
     originalRevisionId: uuid("original_revision_id").references(() => documentRevisions.id, { onDelete: "set null" }),

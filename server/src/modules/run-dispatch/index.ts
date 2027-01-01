@@ -1,4 +1,4 @@
-import type { Db } from "@paperclipai/db";
+import type { Db, heartbeatRuns } from "@paperclipai/db";
 import { createPostgresRunDispatchAdapter } from "./adapters/postgres.js";
 import {
   createCancelStaleQueuedRun,
@@ -14,8 +14,11 @@ export {
   WORKSPACE_BUSY_RETRY_REASON,
   AI_CONNECTION_BUSY_RETRY_REASON,
   AI_CONNECTION_POOL_WAIT_RETRY_REASON,
+  PROVIDER_LIMIT_WAIT_RETRY_REASON,
   RUNNER_REVISION_WAIT_RETRY_REASON,
   STORAGE_UNAVAILABLE_WAIT_RETRY_REASON,
+  RUNTIME_UPDATE_WAIT_RETRY_REASON,
+  RUNTIME_CAPACITY_WAIT_RETRY_REASON,
   AGENT_DIRECTORY_BUSY_RETRY_REASON,
   PREPARATION_WAIT_RETRY_REASONS,
   isPreparationWaitRetryReason,
@@ -27,6 +30,7 @@ export {
   wakeChatConversationsConflict,
   RESOLVED_INTERACTION_CONTINUATION_STATUSES,
   isNonAssigneeWorkspaceBusyRetry,
+  wasAdmittedAsNonAssignee,
   WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS,
   WORKSPACE_BUSY_WAIT_KEY,
   readWorkspaceBusyWait,
@@ -65,6 +69,10 @@ export type RunDispatchDeps = {
   /** Overrides the Postgres adapter; a test builds its module against a fake instead. */
   adapter?: ScheduledRetryReader & RunDispatchWriter;
 };
+
+export function canClaimLockedAssignment(tx: Db, run: typeof heartbeatRuns.$inferSelect) {
+  return createPostgresRunDispatchAdapter(tx).canClaimLockedAssignment(run);
+}
 
 /**
  * Composes the run-dispatch module: the Postgres adapter and its semantic

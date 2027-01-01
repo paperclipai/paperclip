@@ -1,9 +1,10 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { randomUUID } from "node:crypto";
-import { and, eq, lt, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, lt, sql } from "drizzle-orm";
 import { agents, budgetReservations, companies, companyPromptInjectionPrevention,
-  promptInjectionInvocations, companySecrets, heartbeatRuns, runIdentityContexts, issues, projects, costEvents, type Db } from "@paperclipai/db";
-import { PROMPT_INJECTION_DEFAULT_MODEL, PROMPT_INJECTION_POLICY_VERSION, decisionProviderForConnection,
+  connectionGrantMembers, connectionGrants, promptInjectionInvocations, companySecrets, heartbeatRuns,
+  runIdentityContexts, issues, projects, costEvents, toolConnections, type Db } from "@paperclipai/db";
+import { PROMPT_INJECTION_DEFAULT_MODEL, PROMPT_INJECTION_POLICY_VERSION, aiConnectionMetadataSchema, decisionProviderForConnection,
   updatePromptInjectionPreventionSchema, centsToUnits, unitsToCents,
   type PromptInjectionPreventionSettings, type UpdatePromptInjectionPrevention, type PromptInjectionModelOutcome,
   type PromptInjectionFallbackReason, type PromptInjectionTestResult, type DecisionUsage } from "@paperclipai/shared";
@@ -61,8 +62,75 @@ export function promptInjectionPreventionService(db: Db, options: {
   }
   async function choices(companyId: string, userId: string) {
     const connections = aiConnectionService(db);
-    if (!(await connections.membership(companyId, userId))) throw forbidden();
-    return (await connections.list(companyId, userId)).filter(row => row.ownership === "shared" && decisionProviderForConnection(row) === "openrouter");
+    const [membershipResult, rowsResult] = await Promise.allSettled([
+      connections.membership(companyId, userId),
+      connections.list(companyId, userId),
+    ]);
+    if (membershipResult.status === "rejected") throw membershipResult.reason;
+    if (!membershipResult.value) throw forbidden();
+    if (rowsResult.status === "rejected") throw rowsResult.reason;
+    return rowsResult.value.filter(row => row.ownership === "shared" && decisionProviderForConnection(row) === "openrouter");
+  }
+  async function resolveModelsConnection(companyId: string, userId: string, connectionId: string) {
+    const connections = aiConnectionService(db);
+    const [membershipResult, rowsResult] = await Promise.allSettled([
+      connections.membership(companyId, userId),
+      db
+        .select({ connection: toolConnections, grant: connectionGrants })
+        .from(toolConnections)
+        .innerJoin(
+          connectionGrants,
+          and(
+            eq(connectionGrants.companyId, toolConnections.companyId),
+            eq(connectionGrants.connectionId, toolConnections.id),
+          ),
+        )
+        .where(
+          and(
+            eq(toolConnections.companyId, companyId),
+            eq(toolConnections.id, connectionId),
+            eq(toolConnections.connectionPurpose, "ai"),
+            eq(connectionGrants.kind, "organization"),
+          ),
+        )
+        .orderBy(asc(connectionGrants.id)),
+    ]);
+    if (membershipResult.status === "rejected") throw membershipResult.reason;
+    if (!membershipResult.value) throw forbidden();
+    if (rowsResult.status === "rejected") throw rowsResult.reason;
+    const candidates = rowsResult.value.filter(({ connection }) => {
+      const metadata = aiConnectionMetadataSchema.safeParse(connection.config.ai);
+      return metadata.success && decisionProviderForConnection(metadata.data) === "openrouter";
+    });
+    if (candidates.length === 0) throw forbidden();
+    const grantIds = candidates.map(({ grant }) => grant.id);
+    const audience = await db
+      .select({
+        grantId: connectionGrantMembers.grantId,
+        subjectType: connectionGrantMembers.subjectType,
+        subjectId: connectionGrantMembers.subjectId,
+      })
+      .from(connectionGrantMembers)
+      .where(
+        and(
+          eq(connectionGrantMembers.companyId, companyId),
+          inArray(connectionGrantMembers.grantId, grantIds),
+        ),
+      );
+    const matched = candidates.find(({ grant }) => {
+      const grantAudience = audience.filter((member) => member.grantId === grant.id);
+      return (
+        grantAudience.length === 0 ||
+        grantAudience.some((member) => member.subjectType === "user" && member.subjectId === userId)
+      );
+    });
+    if (!matched) throw forbidden();
+    return connections.selectPromptInjectionPrevention({
+      companyId,
+      userId,
+      connectionId: matched.connection.id,
+      grantId: matched.grant.id,
+    });
   }
   async function configure(companyId: string, userId: string, input: UpdatePromptInjectionPrevention) {
     const data = updatePromptInjectionPreventionSchema.parse(input);
@@ -76,11 +144,18 @@ export function promptInjectionPreventionService(db: Db, options: {
     });
     return settings(companyId);
   }
-  async function resolve(context: PromptInjectionContext, executor = db, lockAdmission = false) {
+  async function resolve(context: PromptInjectionContext, executor = db, lockAdmission = false,
+    completeContext?: () => Promise<PromptInjectionContext>) {
     const configQuery = executor.select().from(companyPromptInjectionPrevention).where(eq(companyPromptInjectionPrevention.companyId, context.companyId));
     const [config] = await (lockAdmission ? configQuery.for("share") : configQuery);
     if (!config?.connectionId || !config.grantId) throw new PromptInjectionUnavailable("not_configured");
     if (!config.enabled) throw new PromptInjectionUnavailable("disabled");
+    // Identity that needs its own reads is resolved only once prevention applies.
+    if (completeContext) {
+      const completed = await completeContext();
+      if (completed.companyId !== context.companyId) throw forbidden();
+      context = completed;
+    }
     const userId = context.responsibleUserId, agentId = context.agentId ?? null, runId = context.runId ?? null;
     const identityContextId = context.identityContextId ?? null, issueId = context.issueId ?? null;
     const [admissionAgent] = lockAdmission && agentId ? await executor.select({ status: agents.status }).from(agents).where(and(
@@ -108,7 +183,7 @@ export function promptInjectionPreventionService(db: Db, options: {
     const connection = await aiConnectionService(executor).selectPromptInjectionPrevention({ companyId: context.companyId,
       connectionId: config.connectionId, grantId: config.grantId, userId, agentId,
       sponsoredBackground: context.source === "gateway" && !userId });
-    return { config, connection, userId, agentId, runId, identityContextId, issueId, projectId, admissionAgent, actorType: context.actorType, actorId: context.actorId };
+    return { config, connection, userId, agentId, runId, identityContextId, issueId, projectId, admissionAgent, actorType: context.actorType, actorId: context.actorId, context };
   }
   async function settle(invocation: typeof promptInjectionInvocations.$inferSelect, outcome: PromptInjectionProviderOutcome) {
     await withBudgetSpan("budget.accounting.settlement", () => withOperationAccountingTransaction(db, invocation.companyId, async (tx, publications) => {
@@ -180,11 +255,17 @@ export function promptInjectionPreventionService(db: Db, options: {
       ));
     }), { "budget.accounting.owner": "classifier" });
   }
-  async function classify(context: PromptInjectionContext, content: string, signal?: AbortSignal): Promise<PromptInjectionModelOutcome & { usage?: DecisionUsage }> {
+  /**
+   * `completeContext`, when given, supplies the full context only after the
+   * company's prevention setting is found configured and enabled, so a caller
+   * can defer identity reads that a disabled setting never uses.
+   */
+  async function classify(context: PromptInjectionContext, content: string, signal?: AbortSignal,
+    options: { completeContext?: () => Promise<PromptInjectionContext> } = {}): Promise<PromptInjectionModelOutcome & { usage?: DecisionUsage }> {
     signal?.throwIfAborted();
     const prompt = promptInjectionInput(content, { name: context.toolName, type: context.toolType });
     let selected: Awaited<ReturnType<typeof resolve>>;
-    try { selected = await resolve(context); }
+    try { selected = await resolve(context, db, false, options.completeContext); context = selected.context; }
     catch (error) { const reason = unavailableReason(error); if (reason) return { status: "unavailable", reason }; throw error; }
     if (!promptInjectionRequestFits(prompt, selected.config.model)) return { status: "unavailable", reason: "input_too_large" };
     const secretId = selected.connection.grant.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")?.secretId;
@@ -293,5 +374,5 @@ export function promptInjectionPreventionService(db: Db, options: {
     }
     return { passed: samples.length === 2 && samples.every(s => s.passed), samples };
   }
-  return { settings, choices, configure, classify, test, recoverInterrupted, linkToolInvocation };
+  return { settings, choices, resolveModelsConnection, configure, classify, test, recoverInterrupted, linkToolInvocation };
 }

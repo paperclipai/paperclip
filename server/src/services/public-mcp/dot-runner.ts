@@ -7,6 +7,7 @@ import type { McpPrincipal } from "./oauth.js";
 type DotBridgeDriver = Pick<DotHarnessDriver, "identity" | "inbox" | "command" | "revoke">;
 
 export interface PublicMcpToolExtension {
+  resolveAgentTool?(principal: McpPrincipal, name: string): Promise<((args: unknown) => Promise<Record<string, unknown>>) | null>;
   listTools(principal: McpPrincipal): Promise<Array<{
     name: string; description: string; inputSchema: Record<string, unknown>;
     annotations: { readOnlyHint: boolean; destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean };

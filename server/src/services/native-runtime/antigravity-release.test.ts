@@ -51,7 +51,7 @@ describe("Antigravity executor admission", () => {
 
   it("takes the general qualified path without a candidate grant, including pluginTask and remote targets", () => {
     expect(antigravityReleasePending()).toBe(false);
-    expect(QUALIFIED_ACPX_PROFILES.antigravity.agentProfileVersion).toBe(2);
+    expect(QUALIFIED_ACPX_PROFILES.antigravity.agentProfileVersion).toBe(3);
     vi.stubEnv(ANTIGRAVITY_CANDIDATE_ADMISSION_ENV, undefined);
     const execution = antigravityExecution();
     expect(admissible(execution)).not.toThrow();

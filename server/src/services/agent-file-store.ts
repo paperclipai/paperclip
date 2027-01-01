@@ -16,7 +16,7 @@ import { authorizeInstructionCommit, authorizeInstructionRead } from "./agent-in
 import { assertInstructionPathSafe, instructionPath, instructionBytes, materializeInstructionBytes, readInstructionBytes, MAX_INSTRUCTION_BYTES } from "./agent-instruction-files.js";
 import { agentInstructionsBundleMode, deriveBundleState, resolveManagedInstructionsRoot } from "./agent-instructions.js";
 import type { AuthorizationActor } from "./authorization.js";
-import { agentFileProjectionCurrent, durableAgentFilesEnabled, invalidateAgentFileProjection, persistDurableAgentFiles, restoreDurableAgentFiles, uploadAgentFilesBeforeCommit, withAgentFilesRestoredBeforeLock, type PreparedAgentFileObjects } from "./agent-file-durability.js";
+import { agentFileProjectionCurrent, durableAgentFilesEnabled, invalidateAgentFileProjection, notifyManagedAgentInstructionsChanged, persistDurableAgentFiles, restoreDurableAgentFiles, uploadAgentFilesBeforeCommit, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead, type PreparedAgentFileObjects } from "./agent-file-durability.js";
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type Agent = typeof agents.$inferSelect;
@@ -65,6 +65,12 @@ export function agentFileTokenFromHash(h: string): string {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
+const AGENT_FILES_MIGRATION_REQUIRED = "AGENT_FILES_MIGRATION_REQUIRED";
+/** Legacy files that were never migrated are not on this server's filesystem. */
+export function isAgentFilesMigrationRequired(error: unknown): boolean {
+  return error instanceof HttpError && (error.details as { code?: unknown } | undefined)?.code === AGENT_FILES_MIGRATION_REQUIRED;
+}
+
 /** Call under the agent row lock. Restore shared authority first; legacy local
  * adoption is allowed only on the server that actually owns the old directory. */
 export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
@@ -74,7 +80,7 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
   const storedRoot = agent.adapterConfig.instructionsRootPath;
   if (durableAgentFilesEnabled() && typeof storedRoot === "string"
     && (path.resolve(storedRoot) !== root || !await readInstructionBytes(root, deriveBundleState(agent).entryFile))) {
-    throw new HttpError(503, "Migrate managed agent files on their current server before replacing its filesystem", { code: "AGENT_FILES_MIGRATION_REQUIRED" });
+    throw new HttpError(503, "Migrate managed agent files on their current server before replacing its filesystem", { code: AGENT_FILES_MIGRATION_REQUIRED });
   }
   const markerRoot = path.join(path.dirname(root), "file-sync");
   const marker = "adopted.json";
@@ -195,7 +201,7 @@ export function agentFileStore(db: Db) {
   async function locked<T>(companyId: string, agentId: string, actor: AuthorizationActor, write: boolean,
     fn: (tx: Tx, agent: Agent, root: string, bound: AuthorizationActor, onRollback: (restore: () => Promise<void>) => void) => Promise<T>, texts: string[] = [],
     prepared?: PreparedAgentFileObjects) {
-    return withAgentFilesRestoredBeforeLock(() => db.transaction(async tx => {
+    const committed = await withAgentFilesRestoredBeforeLock(() => db.transaction(async tx => {
       if (write) await assertAgentInteraction(tx, { companyId, actorAgentId: actor.type === "agent" ? actor.agentId : null,
         operation: "configure", targetAgentId: agentId, lockAgentIds: texts.flatMap(extractAgentMentionIds), lock: "update" });
       const [agent] = await tx.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId))).for("update");
@@ -213,6 +219,10 @@ export function agentFileStore(db: Db) {
         throw error;
       }
     }));
+    if (write) {
+      notifyManagedAgentInstructionsChanged(companyId, agentId);
+    }
+    return committed;
   }
   async function audit(tx: Tx, agent: Agent, actor: AuthorizationActor, details: Record<string, unknown>) {
     const origin = currentPluginInteractionOrigin();
@@ -260,10 +270,21 @@ export function agentFileStore(db: Db) {
     download: async (companyId: string, agentId: string, relative: string, actor: AuthorizationActor) => {
       const opened: { file: Awaited<ReturnType<typeof openAgentFile>> } = { file: null };
       try {
-        const file = await locked(companyId, agentId, actor, false, async (_tx, _agent, root) => {
-          opened.file = await openAgentFile(root, instructionPath(relative));
-          return opened.file;
-        });
+        const normalizedRelative = instructionPath(relative);
+        const file = await withSharedAgentFileProjectionRead(
+          db,
+          { companyId, id: agentId },
+          (agent) => (agentInstructionsBundleMode(agent) !== "external" ? resolveManagedInstructionsRoot(agent) : null),
+          async (tx, agent, root) => {
+            await authorizeInstructionRead(tx, actor, agent);
+            opened.file = await openAgentFile(root, normalizedRelative);
+            return opened.file;
+          },
+          () => locked(companyId, agentId, actor, false, async (_tx, _agent, root) => {
+            opened.file = await openAgentFile(root, normalizedRelative);
+            return opened.file;
+          }),
+        );
         // Transfer outside the database lock. The open descriptor pins the file
         // across concurrent atomic replacements; end bounds concurrent growth.
         if (!file) return null;
@@ -432,7 +453,7 @@ export function agentFileStore(db: Db) {
         }
         assertDirectorySize(total, finalEntries.size);
         const entryBefore = changed.includes(entryPath) ? await readInstructionBytes(root, entryPath) : null;
-        await mergeDirectoryWithBaseline({ ...input, baseline: applyBaseline, targetDir: root,
+        await mergeDirectoryWithBaseline({ ...input, baseline: applyBaseline, targetDir: root, checkRepositories: false,
           ...(input.checkpoint ? { snapshots: { source: incoming, current } } : {}) });
         // A run that changed the saved instruction entry saved it: name the entry
         // and its resulting bytes so instruction history can show this save.

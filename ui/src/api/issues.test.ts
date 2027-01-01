@@ -350,3 +350,74 @@ describe("interaction resolution replay", () => {
     expect(mockApi.get).not.toHaveBeenCalled();
   });
 });
+
+describe("issuesApi.updateKvLabels", () => {
+  beforeEach(() => {
+    mockApi.patch.mockReset();
+    mockApi.patch.mockResolvedValue({
+      id: "issue-1",
+      kvLabels: { role: "reviewer" },
+      cursor: "cur-1",
+    });
+  });
+
+  it("encodes the issue id and normalizes delete -> unset and ifMatch -> if", async () => {
+    const result = await issuesApi.updateKvLabels("PAP-412/special?id", {
+      set: { role: "reviewer" },
+      delete: ["env"],
+      ifMatch: { role: "worker", env: "staging" },
+    });
+
+    expect(mockApi.patch).toHaveBeenCalledWith(
+      "/issues/PAP-412%2Fspecial%3Fid/kv-labels",
+      {
+        set: { role: "reviewer" },
+        unset: ["env"],
+        if: { role: "worker", env: "staging" },
+      },
+    );
+    expect(result).toEqual({
+      id: "issue-1",
+      kvLabels: { role: "reviewer" },
+      cursor: "cur-1",
+    });
+  });
+
+  it("forwards canonical unset and if fields directly when provided", async () => {
+    await issuesApi.updateKvLabels("issue-1", {
+      unset: ["step"],
+      if: { step: "fix" },
+    });
+
+    expect(mockApi.patch).toHaveBeenCalledWith("/issues/issue-1/kv-labels", {
+      unset: ["step"],
+      if: { step: "fix" },
+    });
+  });
+
+  it("forwards view=index when listAll is called with projection index", async () => {
+    mockApi.get.mockResolvedValueOnce([]);
+    const controller = new AbortController();
+
+    await issuesApi.listAll(
+      "company-1",
+      {
+        projectId: "project-1",
+        includeRoutineExecutions: true,
+        includeAgentCreatedTasks: true,
+        projection: "index",
+      },
+      { signal: controller.signal },
+    );
+
+    expect(mockApi.get).toHaveBeenCalledTimes(1);
+    const [url, options] = mockApi.get.mock.calls[0]!;
+    expect(url).toContain("/companies/company-1/issues?");
+    const params = new URLSearchParams(String(url).split("?")[1]);
+    expect(params.get("view")).toBe("index");
+    expect(params.get("projectId")).toBe("project-1");
+    expect(params.get("includeRoutineExecutions")).toBe("true");
+    expect(params.get("includeAgentCreatedTasks")).toBe("true");
+    expect(options).toEqual({ signal: controller.signal });
+  });
+});

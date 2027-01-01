@@ -100,7 +100,7 @@ function uiFixture() {
     } }) }),
     getByRole: (_role: string, options: { name: string }) => ({ first: () => ({ visible: o.goals.some(row => row.title === options.name
       && current.endsWith(`/goals/${row.id}`) && (row.level === "company" ? headingVisible.root : headingVisible.child)) }) }),
-    getByTestId: () => ({ visible: current.endsWith("/chats/ceo") }),
+    getByTestId: () => ({ first: () => ({ visible: current.endsWith("/chats/ceo") }) }),
   };
   const ctx = { observationDeadlineAt: Date.now() + 390_000, scenario: { id: o.scenarioId, query }, issue: () => ({ conversationState: "waiting" }),
     input: { fixtures: { company: { id: "acorn", issuePrefix: "ACORN" } }, api: { baseURL: o.origin, get, patch: vi.fn() }, page, evidence: vi.fn() } } as unknown as ChatCatalogContext;

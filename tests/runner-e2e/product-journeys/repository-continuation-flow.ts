@@ -61,7 +61,7 @@ export async function runRepositoryContinuation(context: JourneyContext, session
         .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) || String(a.id).localeCompare(String(b.id)));
       const state = { currentIssue, taskRuns, comments, interactions, attachments: [] };
       await retain("repository-latest-task.json", state);
-      validateAgentTaskState(context, created.issueId, state, 2);
+      validateAgentTaskState(context, created.issueId, state, 2, [], options.deadlineAt);
       if (currentIssue.projectId !== project.id) throw new JourneyError("failed", "repository_project_binding_mismatch");
       return state;
     };

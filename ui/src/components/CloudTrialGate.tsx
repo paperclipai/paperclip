@@ -1,94 +1,162 @@
-import { useEffect, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import type { CloudTrialInferenceStatus } from "@paperclipai/shared";
-import { cloudInferenceApi } from "@/api/cloud-inference";
-import { instanceSettingsApi } from "@/api/instanceSettings";
-import { CloudTrialExhaustedModal } from "@/components/CloudTrialExhaustedModal";
+import { useEffect, useRef, useState } from "react";
+import type { PluginTrialGateOverlayProps } from "@paperclipai/plugin-sdk/ui";
 import { useCompany } from "@/context/CompanyContext";
-import { queryKeys } from "@/lib/queryKeys";
+import { useCloudTrialStatus } from "@/hooks/useCloudTrialStatus";
+import {
+  getCloudTrialGateReason,
+  subscribeCloudTrialConnectModal,
+  type CloudTrialInferenceStatusCompat,
+} from "@/lib/cloud-trial-gate";
+import { PluginSlotMount, usePluginSlots, type ResolvedPluginSlot } from "@/plugins/slots";
+
+function getSlotKey(slot: ResolvedPluginSlot): string {
+  return `${slot.pluginId}:${slot.pluginVersion}:${slot.id}`;
+}
 
 /**
- * Global shell controller that watches the selected company's Cloud starter
- * inference status and requires connecting a model provider when needed.
+ * Global shell controller that watches the selected company's starter-trial
+ * inference status and mounts registered `trialGateOverlay` plugin UI slots
+ * whenever a trial gate activates (`exhausted` or `work_requires_model`) or
+ * the user clicks a "Connect a model" CTA after dismissing it.
+ *
+ * Mounts each slot inside `PluginSlotMount`'s ErrorBoundary with
+ * `fallback={null}`, rendering nothing when no plugin registers the slot,
+ * discovery fails, or a slot throws.
  */
 export function CloudTrialGate() {
-  const { selectedCompanyId } = useCompany();
-  const [dismissedAfterMigration, setDismissedAfterMigration] = useState(false);
-  // Keep the modal mounted on its "Subscription connected" confirmation screen
-  // after migration flips `status` to "migrated" and empties `trialAgentIds`,
-  // until the user explicitly clicks "Continue to workspace".
+  const { selectedCompanyId, selectedCompany } = useCompany();
+  // Dismissible overlay: users may close it, leaving LLM actions blocked until
+  // they connect a model provider. Clicking "Connect a model" or triggering a
+  // new gate condition (e.g., creating another held task) re-opens it.
+  const [modalOpen, setModalOpen] = useState(false);
+  // Keep the overlay mounted on its confirmation screen after migration flips
+  // `status` to "migrated" and empties `trialAgentIds`, until the user closes it.
   const [holdingMigrationSuccess, setHoldingMigrationSuccess] = useState(false);
-  const [migrationComplete, setMigrationComplete] = useState(false);
-  const [lastExhaustedStatus, setLastExhaustedStatus] = useState<CloudTrialInferenceStatus | null>(null);
+  const [lastGatedStatus, setLastGatedStatus] = useState<CloudTrialInferenceStatusCompat | null>(null);
+  const lastTriggerKeyRef = useRef<string | null>(null);
 
-  const experimental = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: instanceSettingsApi.getExperimental,
+  const { status, gateReason, heldIssueIds, llmBlocked } = useCloudTrialStatus(selectedCompanyId);
+  const { slots, isLoading, hasDiscoveryFailure, errorMessage } = usePluginSlots({
+    slotTypes: ["trialGateOverlay"],
+    companyId: selectedCompanyId,
+    enabled: Boolean(selectedCompanyId),
   });
 
-  const enabled = experimental.data?.enableCloudTrialInference === true;
+  const isGated = Boolean(selectedCompanyId) && llmBlocked && Boolean(status);
+  const triggerKey = isGated
+    ? `${gateReason ?? "exhausted"}:${heldIssueIds.join(",")}:${status?.blockedRun?.runId ?? ""}`
+    : null;
 
-  const statusQuery = useQuery({
-    queryKey: queryKeys.cloudInference.status(selectedCompanyId ?? "__none__"),
-    queryFn: () => cloudInferenceApi.getStatus(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId) && enabled,
-    staleTime: 15_000,
-  });
-
-  const status = statusQuery.data;
-  const isExhaustedWithTrialAgents =
-    Boolean(selectedCompanyId) &&
-    enabled &&
-    status?.status === "exhausted" &&
-    status.trialAgentIds.length > 0;
+  const prevCompanyIdRef = useRef<string | null>(selectedCompanyId);
 
   useEffect(() => {
-    if (isExhaustedWithTrialAgents && status) {
-      setLastExhaustedStatus(status);
-    }
-  }, [isExhaustedWithTrialAgents, status]);
-
-  useEffect(() => {
-    setDismissedAfterMigration(false);
+    if (prevCompanyIdRef.current === selectedCompanyId) return;
+    prevCompanyIdRef.current = selectedCompanyId;
+    setModalOpen(false);
     setHoldingMigrationSuccess(false);
-    setMigrationComplete(false);
-    setLastExhaustedStatus(null);
+    setLastGatedStatus(null);
+    lastTriggerKeyRef.current = null;
   }, [selectedCompanyId]);
 
-  const modalStatus = isExhaustedWithTrialAgents ? status : lastExhaustedStatus;
+  useEffect(() => {
+    if (isGated && status) {
+      setLastGatedStatus(status);
+      if (triggerKey && triggerKey !== lastTriggerKeyRef.current) {
+        lastTriggerKeyRef.current = triggerKey;
+        setModalOpen(true);
+      }
+    } else if (!holdingMigrationSuccess) {
+      lastTriggerKeyRef.current = null;
+      setModalOpen(false);
+    }
+  }, [isGated, status, triggerKey, holdingMigrationSuccess]);
+
+  useEffect(() => {
+    return subscribeCloudTrialConnectModal(() => {
+      if (status || lastGatedStatus) {
+        setModalOpen(true);
+      }
+    });
+  }, [status, lastGatedStatus]);
+
+  const sessionKey = selectedCompanyId ?? "";
+  const latchedRef = useRef<{
+    sessionKey: string;
+    slots: ResolvedPluginSlot[];
+  } | null>(null);
+  if (latchedRef.current && latchedRef.current.sessionKey !== sessionKey) {
+    latchedRef.current = null;
+  }
+
+  const hasDiscoveryError = Boolean(errorMessage || hasDiscoveryFailure);
+  const isDiscoverySuccess = !isLoading && !hasDiscoveryError;
+
+  if (selectedCompanyId) {
+    if (isDiscoverySuccess) {
+      latchedRef.current = { sessionKey, slots };
+    } else if (!latchedRef.current) {
+      return null;
+    }
+  }
+
+  const modalStatus = isGated ? status : lastGatedStatus ?? status;
   const shouldShowModal =
     Boolean(selectedCompanyId) &&
     Boolean(modalStatus) &&
-    !dismissedAfterMigration &&
-    (isExhaustedWithTrialAgents || holdingMigrationSuccess);
+    (modalOpen || holdingMigrationSuccess);
 
-  if (!selectedCompanyId || !modalStatus || !shouldShowModal) {
+  if (!selectedCompanyId || !modalStatus || !shouldShowModal || !latchedRef.current) {
     return null;
   }
 
+  const activeSlots = latchedRef.current.slots;
+  if (activeSlots.length === 0) {
+    return null;
+  }
+
+  const handleClose = () => {
+    setHoldingMigrationSuccess(false);
+    setModalOpen(false);
+  };
+
+  const handleMigrationStart = () => {
+    // Lock the overlay open BEFORE POST /migrate fires so the server's
+    // WebSocket `cloud_trial.status.updated` event cannot unmount the
+    // dialog before the confirmation screen renders.
+    setHoldingMigrationSuccess(true);
+  };
+
+  const handleMigrated = () => {
+    setHoldingMigrationSuccess(true);
+  };
+
+  const trialGateOverlay: PluginTrialGateOverlayProps = {
+    companyId: selectedCompanyId,
+    open: shouldShowModal,
+    reason: gateReason ?? getCloudTrialGateReason(modalStatus),
+    canMigrate: modalStatus.canMigrate !== false,
+    onClose: handleClose,
+    onMigrationStart: handleMigrationStart,
+    onMigrated: handleMigrated,
+  };
+
   return (
-    <CloudTrialExhaustedModal
-      open={shouldShowModal}
-      companyId={selectedCompanyId}
-      status={modalStatus}
-      required={!migrationComplete && modalStatus.canMigrate !== false}
-      onOpenChange={(open) => {
-        if (!open) {
-          setHoldingMigrationSuccess(false);
-          setMigrationComplete(false);
-          setDismissedAfterMigration(true);
-        }
-      }}
-      onMigrationStart={() => {
-        // Lock the modal open BEFORE POST /migrate fires so the server's
-        // WebSocket `cloud_trial.status.updated` event cannot unmount the
-        // dialog before the confirmation screen renders.
-        setHoldingMigrationSuccess(true);
-      }}
-      onMigrated={() => {
-        setHoldingMigrationSuccess(true);
-        setMigrationComplete(true);
-      }}
-    />
+    <>
+      {activeSlots.map((slot) => {
+        const slotKey = getSlotKey(slot);
+        return (
+          <PluginSlotMount
+            key={slotKey}
+            slot={slot}
+            context={{
+              companyId: selectedCompanyId,
+              companyPrefix: selectedCompany?.issuePrefix ?? null,
+            }}
+            componentProps={{ trialGateOverlay }}
+            fallback={null}
+          />
+        );
+      })}
+    </>
   );
 }

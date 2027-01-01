@@ -1,4 +1,5 @@
-import defaultInputs from "./source-sdk-public-inputs.json" with { type: "json" };
+import registry from "./source-sdk-public-inputs.json" with { type: "json" };
+import { committedSdkPublicInputs } from "./source-sdk-public-inputs.mjs";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { lstat, readFile, readdir, realpath } from "node:fs/promises";
@@ -14,9 +15,10 @@ interface PublicSource {
   root: string; parser: { parse(text: string, options: unknown): any }; constructors: Record<string, unknown>; factories: Record<string, unknown>;
   inputs: SdkPublicInputs; identity: { inputs: number; manifestSha256: string; lockSha256: string; compilerPackageSha256: string; parserPackageSha256: string; parserEntrySha256: string; zodPackageSha256: string; zodEntrySha256: string; zodTypeGraphSha256: string };
 }
+export const committedSdkInputs = (): SdkPublicInputs => committedSdkPublicInputs(path.resolve(import.meta.dirname, "../.."), registry);
 const verified = new WeakSet<PublicSource>();
 const matches = async (file: string, expected: string) => { if (hash(await readFile(file)) !== expected) throw new Error("SDK public source proof unavailable"); };
-export async function verifySdkProofPackages(root: string, inputs: SdkPublicInputs = defaultInputs) {
+export async function verifySdkProofPackages(root: string, inputs: SdkPublicInputs = registry) {
   await matches(path.join(root, "node_modules/typescript/package.json"), inputs.compilerPackageSha256);
   const parserRoot = path.join(root, "node_modules/.pnpm/@babel+parser@7.29.8/node_modules/@babel/parser");
   await matches(path.join(parserRoot, "package.json"), inputs.parserPackageSha256); await matches(path.join(parserRoot, "lib/index.js"), inputs.parserEntrySha256);
@@ -29,7 +31,7 @@ export async function verifySdkProofPackages(root: string, inputs: SdkPublicInpu
   return { parserRoot, require, zodPackage };
 }
 export async function verifySdkPublicSource(root: string, expectations?: SdkPublicInputs): Promise<PublicSource> {
-  const supplied = expectations ?? defaultInputs;
+  const supplied = expectations ?? committedSdkInputs();
   const inputs: SdkPublicInputs = Object.freeze({ ...supplied, inputs: Object.freeze({ ...supplied.inputs }), zodTypeFiles: Object.freeze({ ...supplied.zodTypeFiles }) });
   if (await realpath(root) !== root) throw new Error("SDK public source proof unavailable");
   for (const [file, expected] of Object.entries(inputs.inputs)) {

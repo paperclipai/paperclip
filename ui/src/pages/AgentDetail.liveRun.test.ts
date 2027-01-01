@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { HeartbeatRun } from "@paperclipai/shared";
-import { getRunSnapshotIssueId, resolveLatestRunNavigation, type LatestRunIssue } from "./AgentDetail";
+import { getRunSnapshotIssueId } from "@/lib/heartbeat-runs";
+import { resolveLatestRunNavigation, type LatestRunIssue } from "./AgentDetail";
 
 const AGENT_ID = "agent-1";
 

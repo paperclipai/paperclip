@@ -13,6 +13,7 @@ export const AGENT_RUN_ENVIRONMENT_MARKERS = [
 const RUNNER_DAEMON_EXECUTABLE = "paperclip-runnerd";
 const MAX_ANCESTRY_DEPTH = 64;
 const COMMAND_TIMEOUT_MS = 5_000;
+const PROCESS_SCAN_BATCH = 16;
 
 export type LocalPeerClassification = "operator" | "agent_run" | "unsupported";
 
@@ -181,6 +182,16 @@ async function linuxProcessInfo(pid: number): Promise<LocalProcessInfo | null> {
   };
 }
 
+async function readProcessSockets(pid: string): Promise<{ hidden: boolean; links: (string | null)[] }> {
+  try {
+    const fds = await readdir(`/proc/${pid}/fd`);
+    return { hidden: false, links: await Promise.all(fds.map((fd) => readlink(`/proc/${pid}/fd/${fd}`).catch(() => null))) };
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    return { hidden: (code === "EACCES" || code === "EPERM") && await ownedByServerUser(pid), links: [] };
+  }
+}
+
 const linuxInspector: LocalProcessInspector = {
   async findPeerPids(sockets) {
     const tables = await readProcNetTables();
@@ -192,16 +203,16 @@ const linuxInspector: LocalProcessInspector = {
     if (wanted.size) {
       const others = (await readdir("/proc").catch(() => [] as string[]))
         .filter((entry) => /^\d+$/.test(entry) && Number(entry) !== process.pid);
-      for (const pid of [String(process.pid), ...others]) {
-        if (owners.size === wanted.size) break;
-        const fds = await readdir(`/proc/${pid}/fd`).catch(async (error: NodeJS.ErrnoException) => {
-          if ((error.code === "EACCES" || error.code === "EPERM") && await ownedByServerUser(pid)) hidden.push(Number(pid));
-          return [] as string[];
+      const pids = [String(process.pid), ...others];
+      for (let start = 0; start < pids.length && owners.size < wanted.size; start += PROCESS_SCAN_BATCH) {
+        const batch = pids.slice(start, start + PROCESS_SCAN_BATCH);
+        const scanned = await Promise.all(batch.map(readProcessSockets));
+        scanned.forEach((process, index) => {
+          if (process.hidden) hidden.push(Number(batch[index]));
+          for (const link of process.links) {
+            if (link && wanted.has(link) && !owners.has(link)) owners.set(link, Number(batch[index]));
+          }
         });
-        for (const fd of fds) {
-          const link = await readlink(`/proc/${pid}/fd/${fd}`).catch(() => null);
-          if (link && wanted.has(link) && !owners.has(link)) owners.set(link, Number(pid));
-        }
       }
     }
     const unowned = found.some((entry) => entry && !owners.has(`socket:[${entry.inode}]`));

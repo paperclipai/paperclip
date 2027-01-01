@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
@@ -8,6 +8,8 @@ import {
   DurablePrpControlPlane,
   decodeDurablePrpCheckpoint,
   durableRecoveryInternals,
+  inspectUnclaimedBootstrapCheckpoint,
+  inspectUnclaimedBootstrapState,
   type DurablePrpCheckpoint,
   type DurablePrpControlPlaneStore,
 } from "./durable-prp-control-plane.js";
@@ -184,4 +186,275 @@ it.each([1, 2, 3, 4, 5])("produces the same records as a full serialisation acro
     expect(entries(cached), `seed ${seed}, step ${step}`).toEqual(entries(fresh));
   }
   expect(state.commands.length + state.committedEvents.length).toBeGreaterThan(0);
+});
+
+it("keeps incremental flushCheckpoint byte-identical to full capture across streaming, usage, eviction, replay, command updates, compaction, and retry", async () => {
+  const root = temporaryRoot();
+  const options = {
+    stateDirectory: resolve(root, "control-plane"),
+    identity,
+    expectedRunnerVersion: runnerVersion,
+    expectedRunnerDigest: runnerDigest,
+  };
+  const core = new DurablePrpControlPlane(options);
+  const working = core.store as DurablePrpControlPlaneStore & {
+    commit(candidate: CoreState, checkpointRequired?: boolean): void;
+  };
+  const persisted: DurablePrpCheckpoint[] = [];
+  let failNext = false;
+  try {
+    working.commit({
+      ...working.state,
+      runAttachTemplate: { instructions: "a".repeat(16_384), tools: [{ name: "t1" }] },
+      commands: Array.from({ length: 50 }, (_, index) => command(index + 1)),
+      committedEvents: Array.from({ length: 64 }, (_, index) => event(index + 1, index % 3 === 0 ? "item.delta" : "item.completed")),
+      ackedSourceSeq: 64,
+    });
+    core.setCheckpointPersistence(async checkpoint => {
+      if (failNext) {
+        failNext = false;
+        throw new Error("simulated_write_failure");
+      }
+      persisted.push(checkpoint);
+    });
+    await core.flushCheckpoint();
+
+    let sourceSeq = 64;
+    const assertMatchesFresh = (checkpoint: DurablePrpCheckpoint, prev?: DurablePrpCheckpoint, expectReset = false) => {
+      const fresh = durableRecoveryInternals.captureCheckpoint(working.state, runnerVersion, runnerDigest);
+      expect(entries(checkpoint)).toEqual(entries(fresh));
+      expect(checkpoint.recoveryEvidence).toEqual(fresh.recoveryEvidence);
+      expect(checkpoint.predecessor).toEqual(fresh.predecessor);
+      expect(checkpoint.workCommandIds).toEqual(fresh.workCommandIds);
+      expect(checkpoint.runId).toBe(fresh.runId);
+      expect(checkpoint.reset).toBe(expectReset);
+      if (expectReset || !prev) {
+        expect([...checkpoint.changedRecords]).toEqual(entries(fresh));
+        expect(checkpoint.removedRecords).toEqual([]);
+      } else {
+        const expectedChanged = new Map<string, string>();
+        for (const [k, v] of fresh.records) if (prev.records.get(k) !== v) expectedChanged.set(k, v);
+        const expectedRemoved: string[] = [];
+        for (const k of prev.records.keys()) if (!fresh.records.has(k)) expectedRemoved.push(k);
+        expect([...checkpoint.changedRecords].sort(([a], [b]) => a.localeCompare(b)))
+          .toEqual([...expectedChanged].sort(([a], [b]) => a.localeCompare(b)));
+        expect([...checkpoint.removedRecords].sort()).toEqual(expectedRemoved.sort());
+      }
+    };
+
+    assertMatchesFresh(persisted.at(-1)!, undefined, true);
+
+    const stringifySpy = vi.spyOn(JSON, "stringify");
+    const parseSpy = vi.spyOn(JSON, "parse");
+    for (let i = 0; i < 10; i += 1) {
+      sourceSeq += 1;
+      const state = working.state;
+      working.commit({
+        ...state,
+        ackedSourceSeq: sourceSeq,
+        committedEvents: [...state.committedEvents.slice(1), event(sourceSeq, "item.delta")],
+      }, false);
+    }
+    sourceSeq += 1;
+    working.commit({
+      ...working.state,
+      ackedSourceSeq: sourceSeq,
+      committedEvents: [...working.state.committedEvents.slice(1), event(sourceSeq, "usage.reported")],
+    }, false);
+    sourceSeq += 1;
+    working.commit({
+      ...working.state,
+      ackedSourceSeq: sourceSeq,
+      committedEvents: [...working.state.committedEvents.slice(1), event(sourceSeq, "item.completed")],
+    }, true);
+    await core.flushCheckpoint();
+
+    const headerStringifies = stringifySpy.mock.calls.filter(([value]) =>
+      value !== null && typeof value === "object" && "schema" in value
+      && (value as { schema?: unknown }).schema === "paperclip.runner.controller-checkpoint.v2");
+    const headerParses = parseSpy.mock.calls.filter(([text]) =>
+      typeof text === "string" && text.includes("paperclip.runner.controller-checkpoint.v2"));
+    expect(headerStringifies).toHaveLength(0);
+    expect(headerParses).toHaveLength(0);
+    stringifySpy.mockRestore();
+    parseSpy.mockRestore();
+
+    assertMatchesFresh(persisted.at(-1)!, persisted.at(-2)!, false);
+
+    const earlierSnapshot = persisted[0]!;
+    const earlierEntries = entries(earlierSnapshot);
+
+    for (let step = 0; step < 450; step += 1) {
+      sourceSeq += 1;
+      const eventType = step % 15 === 0 ? "usage.reported" : step % 3 === 0 ? "item.delta" : "item.completed";
+      const state = working.state;
+      working.commit({
+        ...state,
+        ackedSourceSeq: sourceSeq,
+        committedEvents: [...state.committedEvents.slice(1), event(sourceSeq, eventType)],
+      }, eventType === "item.completed");
+      if (eventType === "item.completed") {
+        await core.flushCheckpoint();
+      }
+    }
+    expect(persisted.length).toBeGreaterThan(260);
+    assertMatchesFresh(persisted.at(-1)!, persisted.at(-2)!, false);
+    expect(entries(earlierSnapshot)).toEqual(earlierEntries);
+
+    const replayTargetIndex = working.state.committedEvents.findIndex(entry => entry.eventType === "item.completed");
+    expect(replayTargetIndex).toBeGreaterThanOrEqual(0);
+    const replayTarget = working.state.committedEvents[replayTargetIndex]!;
+    working.commit({
+      ...working.state,
+      replayDeliveries: working.state.replayDeliveries + 1,
+      committedEvents: working.state.committedEvents.map((entry, idx) =>
+        idx === replayTargetIndex ? { ...replayTarget, deliveryCount: replayTarget.deliveryCount + 1 } : entry),
+    }, true);
+    await core.flushCheckpoint();
+    assertMatchesFresh(persisted.at(-1)!, persisted.at(-2)!, false);
+
+    const usageReplayIndex = working.state.committedEvents.findLastIndex(entry => entry.eventType === "usage.reported");
+    expect(usageReplayIndex).toBeGreaterThanOrEqual(0);
+    const usageReplayTarget = working.state.committedEvents[usageReplayIndex]!;
+    working.commit({
+      ...working.state,
+      replayDeliveries: working.state.replayDeliveries + 1,
+      committedEvents: working.state.committedEvents.map((entry, idx) =>
+        idx === usageReplayIndex ? { ...usageReplayTarget, deliveryCount: usageReplayTarget.deliveryCount + 1 } : entry),
+    }, true);
+    await core.flushCheckpoint();
+    assertMatchesFresh(persisted.at(-1)!, persisted.at(-2)!, false);
+
+    core.queueCommand("session.snapshot", { step: "after-compaction" }, "cmd-after-compaction");
+    await core.flushCheckpoint();
+    assertMatchesFresh(persisted.at(-1)!, persisted.at(-2)!, false);
+
+    failNext = true;
+    sourceSeq += 1;
+    working.commit({
+      ...working.state,
+      ackedSourceSeq: sourceSeq,
+      committedEvents: [...working.state.committedEvents.slice(1), event(sourceSeq, "item.completed")],
+    }, true);
+    await expect(core.flushCheckpoint()).rejects.toThrow("simulated_write_failure");
+
+    sourceSeq += 1;
+    working.commit({
+      ...working.state,
+      ackedSourceSeq: sourceSeq,
+      committedEvents: [...working.state.committedEvents.slice(1), event(sourceSeq, "item.completed")],
+    }, true);
+    await core.flushCheckpoint();
+    assertMatchesFresh(persisted.at(-1)!, persisted.at(-2)!, true);
+  } finally {
+    await core.stop();
+  }
+});
+
+it("splits runAttachTemplate out of header so header updates stay inline and do not rewrite the template", async () => {
+  const root = temporaryRoot();
+  const options = {
+    stateDirectory: resolve(root, "control-plane"),
+    identity,
+    expectedRunnerVersion: runnerVersion,
+    expectedRunnerDigest: runnerDigest,
+  };
+  const core = new DurablePrpControlPlane(options);
+  const working = core.store as DurablePrpControlPlaneStore & {
+    commit(candidate: CoreState, checkpointRequired?: boolean): void;
+  };
+  const saved: DurablePrpCheckpoint[] = [];
+  core.setCheckpointPersistence(async checkpoint => { saved.push(checkpoint); });
+  let restored: DurablePrpControlPlane | undefined;
+  try {
+    const largeTemplate = {
+      provider: { kind: "codex", instructions: "prompt-line\n".repeat(15_000) },
+      authorizedTools: { search: { description: "tool-schema ".repeat(500) } },
+    };
+    core.persistRunAttachTemplate(largeTemplate);
+    core.queueCommand("run.prepare", largeTemplate, "cmd-prepare");
+    core.queueCommand("session.open", { reuse: "same_session" }, "cmd-open");
+    await core.flushCheckpoint();
+
+    const initial = saved.at(-1)!;
+    expect(initial.records.has("run-attach-template")).toBe(true);
+    expect(Buffer.byteLength(initial.records.get("header")!, "utf8")).toBeLessThan(2_048);
+
+    const stringifySpy = vi.spyOn(JSON, "stringify");
+    working.commit({
+      ...working.state,
+      connectionCount: 1,
+      lastLeaseId: "lease-1",
+      lastLeaseExpiresAt: "2099-01-01T00:00:00.000Z",
+      commandDeliveryCounts: { "cmd-prepare": 1 },
+    }, true);
+    await core.flushCheckpoint();
+
+    const templateStringifies = stringifySpy.mock.calls.filter(([value]) => value === working.state.runAttachTemplate);
+    stringifySpy.mockRestore();
+    expect(templateStringifies).toHaveLength(0);
+
+    const delta = saved.at(-1)!;
+    expect(delta.reset).toBe(false);
+    expect([...delta.changedRecords.keys()]).toEqual(["header"]);
+    expect(Buffer.byteLength(delta.changedRecords.get("header")!, "utf8")).toBeLessThan(2_048);
+
+    const truncated = new Map(delta.records);
+    truncated.delete("run-attach-template");
+    expect(() => decodeDurablePrpCheckpoint(truncated)).toThrow("native_runner_checkpoint_incomplete");
+
+    await core.stop();
+    rmSync(options.stateDirectory, { recursive: true });
+    decodeDurablePrpCheckpoint(new Map(delta.records)).restoreSessionDirectory(root);
+    restored = new DurablePrpControlPlane(options);
+    expect(restored.store.state.runAttachTemplate).toEqual(largeTemplate);
+  } finally {
+    await restored?.stop();
+    await core.stop();
+  }
+});
+
+it("decodes previous-release inline runAttachTemplate headers and preserves unclaimed bootstrap fingerprints across upgrade", async () => {
+  const root = temporaryRoot();
+  const core = new DurablePrpControlPlane({
+    stateDirectory: resolve(root, "control-plane"),
+    identity,
+    expectedRunnerVersion: runnerVersion,
+    expectedRunnerDigest: runnerDigest,
+  });
+  let checkpoint!: DurablePrpCheckpoint;
+  core.setCheckpointPersistence(async value => { checkpoint = value; });
+  try {
+    const template = { provider: { provider: "codex", command: "fixture" }, authorizedTools: {} };
+    core.persistRunAttachTemplate(template);
+    core.queueCommand("run.prepare", template);
+    core.queueCommand("session.open", { reuse: "same_session" });
+    await core.flushCheckpoint();
+
+    const legacyRecords = new Map(checkpoint.records);
+    legacyRecords.delete("run-attach-template");
+    const legacyHeader = JSON.parse(legacyRecords.get("header")!) as {
+      hasRunAttachTemplatePart?: boolean;
+      state: Record<string, unknown>;
+    };
+    delete legacyHeader.hasRunAttachTemplatePart;
+    legacyHeader.state.runAttachTemplate = template;
+    legacyRecords.set("header", JSON.stringify(legacyHeader));
+
+    expect(legacyRecords.size).toBe(4);
+    const decoded = decodeDurablePrpCheckpoint(legacyRecords);
+    expect(decoded.records.has("run-attach-template")).toBe(true);
+
+    const projection = resolve(root, "projection");
+    decoded.restoreSessionDirectory(projection);
+    const localJson = readFileSync(resolve(projection, "control-plane", "control-plane-state.json"), "utf8");
+    const legacyProof = inspectUnclaimedBootstrapCheckpoint(legacyRecords, identity);
+    const newProof = inspectUnclaimedBootstrapCheckpoint(checkpoint.records, identity);
+    const localProof = inspectUnclaimedBootstrapState(localJson, identity, { version: runnerVersion, digest: runnerDigest });
+    expect(legacyProof).not.toBeNull();
+    expect(legacyProof).toEqual(newProof);
+    expect(localProof).toEqual(newProof);
+  } finally {
+    await core.stop();
+  }
 });

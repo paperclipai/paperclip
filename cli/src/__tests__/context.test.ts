@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Command } from "commander";
+import { registerContextCommands } from "../commands/client/context.js";
 import { describe, expect, it } from "vitest";
 import {
   defaultClientContext,
@@ -16,6 +18,14 @@ function createTempContextPath(): string {
 }
 
 describe("client context store", () => {
+  it.each(["user", "board"])("stores a compatible profile for --persona %s", (persona) => {
+    const contextPath = createTempContextPath();
+    const program = new Command();
+    registerContextCommands(program);
+    program.parse(["context", "set", "--context", contextPath, "--persona", persona, "--json"], { from: "user" });
+    expect(readContext(contextPath).profiles.default.persona).toBe("board");
+  });
+
   it("returns default context when file does not exist", () => {
     const contextPath = createTempContextPath();
     const context = readContext(contextPath);

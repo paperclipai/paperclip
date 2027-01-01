@@ -129,4 +129,42 @@ describe("incremental managed file checkpoints", () => {
     expect(await fs.readFile(path.join(root, "first", "files", "note"), "utf8")).toBe("one");
     expect(await fs.readFile(path.join(root, "second", "files", "note"), "utf8")).toBe("two");
   });
+  it("rejects a forged remote inline manifest that claims a modified file without a payload", async () => {
+    await fs.writeFile(path.join(live(), "note"), "expected");
+    const first = await captureAgentFiles(live());
+    const forgedTarget = {
+      kind: "remote" as const,
+      transport: "sandbox" as const,
+      environmentId: "env-forged",
+      leaseId: "lease-forged",
+      remoteCwd: root,
+      runner: {
+        execute: vi.fn(async () => ({
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          stdout: JSON.stringify({
+            stats: { hashedBytes: 0, copiedBytes: 0, copiedFiles: 0, scannedEntries: 1 },
+            inlineManifest: true,
+            manifest: {
+              version: 1,
+              entries: [["note", { kind: "file", size: 8, mode: 0o100644, hash: "0".repeat(64), stamp: "1:1:8:33188:1:1" }]],
+              totalBytes: 8,
+            },
+          }),
+          stderr: "",
+          pid: null,
+          startedAt: new Date().toISOString(),
+        })),
+      },
+    };
+    await expect(captureAgentFileCheckpoint({
+      runId: "forged-inline",
+      localRoot: live(),
+      executionRoot: live(),
+      previous: first.manifest,
+      target: forgedTarget,
+    })).rejects.toThrow("payload mismatch");
+    expect(forgedTarget.runner.execute).toHaveBeenCalledTimes(1);
+  });
 });

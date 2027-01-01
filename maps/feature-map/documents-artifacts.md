@@ -55,7 +55,7 @@ Upload files** or drop files anywhere in that panel. On mobile, open
 
 ### `artifact-library`
 
-Open `/artifacts` and its grouping, search, and media controls.
+Open Library at `/artifacts` and its grouping, search, and type filters. It lists agent documents and files, pull requests, previews, and files that people uploaded, from tasks and chats the person can read. A pull request opens in a new tab.
 
 ## Driving it with Playwright and the Paperclip CLI
 

@@ -3,12 +3,18 @@ import { agents, companies, createDb, issues, issueComments, toolApplications,
   toolConnections, chatEndpoints, chatEndpointResources, chatConversations,
   chatExternalPrincipals, chatIdentityLinks, companyMemberships, chatDeliveries,
   chatMessageLinks, type Db } from "@paperclipai/db";
-export async function seedBoundChatAuthorization(db: Db) {
+export async function seedBoundChatAuthorization(
+  db: Db,
+  options?: { issuePrefix?: string; providerAccountId?: string; userId?: string },
+) {
   const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(),
     otherIssueId = randomUUID(), runId = randomUUID(), endpointId = randomUUID(),
     resourceId = randomUUID(), conversationId = randomUUID(), principalId = randomUUID(),
     commentId = randomUUID(), deliveryId = randomUUID();
-  const provider = "slack", userId = "prepared-chat-user";
+  const provider = "slack";
+  const issuePrefix = options?.issuePrefix ?? "RCB";
+  const providerAccountId = options?.providerAccountId ?? "guild-1";
+  const userId = options?.userId ?? "prepared-chat-user";
   const binding = { companyId, agentId, issueId, runId };
   const context = { source: "chat:slack", paperclipHarnessCheckedOut: true,
     wakeCommentIds: [commentId] };
@@ -17,7 +23,7 @@ export async function seedBoundChatAuthorization(db: Db) {
     .values({
       id: companyId,
       name: "Reviewed chat",
-      issuePrefix: "RCB",
+      issuePrefix,
       issueCounter: 1,
     });
   await db
@@ -37,7 +43,7 @@ export async function seedBoundChatAuthorization(db: Db) {
       companyId,
       title: "Reviewed conversation",
       issueNumber: 1,
-      identifier: "RCB-1",
+      identifier: `${issuePrefix}-1`,
       status: "in_review",
       workMode: "standard",
       assigneeAgentId: agentId,
@@ -47,7 +53,7 @@ export async function seedBoundChatAuthorization(db: Db) {
     companyId,
     title: "Unrelated conversation",
     issueNumber: 2,
-    identifier: "RCB-2",
+    identifier: `${issuePrefix}-2`,
     status: "in_review",
     assigneeAgentId: agentId,
   });
@@ -86,7 +92,7 @@ export async function seedBoundChatAuthorization(db: Db) {
       publicId: randomUUID(),
       assignedAgentId: agentId,
       status: "active",
-      providerAccountId: "guild-1",
+      providerAccountId,
       allowUnlinkedPeople: false,
     });
   await db
@@ -120,7 +126,7 @@ export async function seedBoundChatAuthorization(db: Db) {
       id: principalId,
       companyId,
       provider,
-      providerAccountId: "guild-1",
+      providerAccountId,
       externalId: "user-1",
       kind: "user",
     });

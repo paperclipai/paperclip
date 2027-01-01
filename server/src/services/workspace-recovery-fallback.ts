@@ -17,10 +17,10 @@ import { getStorageService } from "../storage/index.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { isPendingCleanupInFlight } from "./environment-cleanup-state.js";
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
 import { resolveEnvironmentExecutionTarget } from "./environment-execution-target.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
 import { hasStopOnlyCleanup, prepareHistoricalSandboxStopVerification, prepareSandboxStopAndRetain, restoreSandboxStopAfterFailedRestart, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
@@ -276,12 +276,12 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
   const pending = await db.transaction(async tx => {
     const [fresh] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
       eq(environmentLeases.id, lease.id))).for("update");
-    if (!fresh || fresh.metadata?.pendingCleanupInFlight === true) return null;
+    if (!fresh || isPendingCleanupInFlight(fresh.metadata)) return null;
     const prepared = hasStopOnlyCleanup(fresh) ? fresh : fresh.status === "released"
       ? await prepareHistoricalSandboxStopVerification(tx as unknown as Db, fresh)
       : await prepareSandboxStopAndRetain(tx as unknown as Db, fresh);
     if (!prepared) return null;
-    const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} ||
+    const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`(${environmentLeases.metadata} - 'pendingCleanupController') ||
       ${JSON.stringify({ pendingCleanupAttemptId: input.ownership.token, pendingCleanupInFlight: true,
         pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000 })}::jsonb` }).where(eq(environmentLeases.id, lease.id)).returning();
     return claimed ?? null;
@@ -374,7 +374,6 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionContinuation);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
-    await notifyStatusCardIssueChange(tx, input.companyId);
     await notifyRoutineExecutionStatus(tx, issue.id, input.companyId);
     const publication = await persistActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "system",
       actorId: "workspace-recovery", action: "issue.workspace_recovery_continued_from_last_saved", entityType: "issue",
@@ -502,7 +501,6 @@ export async function settleSiblingRecoveredHold(db: Db, input: Source) {
         blockedOwnerNotifiedAt: null, updatedAt: now }).where(eq(issues.id, issue.id));
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
-      await notifyStatusCardIssueChange(tx, input.companyId);
       await notifyRoutineExecutionStatus(tx, issue.id, input.companyId);
     }
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionContinuation);

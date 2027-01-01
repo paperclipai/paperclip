@@ -4,6 +4,7 @@ import { runnerMatrix, runnerProfiles } from "./catalog.js";
 import { CHAT_NATIVE_TIMEOUT_POLICY } from "./chat-native-timeout-policy.js";
 import { chatFeatureProfile } from "./chat-feature-cases.js";
 import type { RunnerProfileFixture } from "./types.js";
+import { buildPaperclipServerEnvironment, buildRunnerE2EProcessEnvironment } from "./harness-env.js";
 import { setupLiveFixtures } from "./live-fixtures.js";
 import type { RunnerApi } from "./api.js";
 import { missingTeamAccountEnvironment } from "./chat-catalog-domains/external-team-configure.js";
@@ -16,7 +17,7 @@ it("pins the new controller identity and rejects model/provider/credential subst
 });
 it("changes the complete chat matrix without relabeling the existing global qualification model", () => {
   const cells = runnerMatrix.filter(cell => cell.suite.id === "chat-features" && cell.profile.id === "runner-opencode");
-  expect(cells.length).toBe(244);
+  expect(cells.length).toBe(231);
   expect(cells.every(cell => cell.profile.model === CHAT_OPENCODE_MODEL && reviewedChatProfile(cell.profile))).toBe(true);
   expect(runnerProfiles.find(row => row.id === "runner-opencode")!.model).not.toBe(CHAT_OPENCODE_MODEL);
   const cell = cells[0]!;
@@ -74,4 +75,13 @@ it("posts the reviewed routing configuration through the ordinary agent fixture 
     expect(config.env.OPENROUTER_API_KEY).toEqual({type:"secret_ref",secretId:"encrypted-account",version:"latest"});
     expect(JSON.parse(config.env.OPENCODE_CONFIG_CONTENT as string)).toEqual({provider:{openrouter:{models:{"deepseek/deepseek-v4.1-flash-1017":{options:{provider:{sort:"throughput"}}}}}}});
   } finally { await fixtures.teardown(); }
+});
+
+it("excludes OpenInference only for the DeepSeek chat cells and never from the ambient environment", () => {
+  const key = "PAPERCLIP_RUNNER_OPENROUTER_IGNORED_HOSTS";
+  const chat = runnerMatrix.find(cell => cell.suite.id === "chat-features" && cell.profile.id === "runner-opencode")!;
+  const other = runnerMatrix.find(cell => cell.suite.id !== "chat-features" && cell.profile.id === "runner-opencode")!;
+  const server = (cell: typeof chat) => buildPaperclipServerEnvironment(buildRunnerE2EProcessEnvironment({ [key]: "ambient" }, [cell]));
+  expect(server(chat)[key]).toBe("open-inference");
+  expect(server(other)).not.toHaveProperty(key);
 });

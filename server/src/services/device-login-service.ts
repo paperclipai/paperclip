@@ -44,6 +44,8 @@ import {
   type LoginCommandKey,
 } from "./login-command.js";
 import type { LoginPtyWorkerManagerLike } from "./setup-token-transport-binding.js";
+import { aiProviderForAdapterType } from "@paperclipai/shared";
+import { emitConnectionError } from "./connector-telemetry.js";
 
 // The login-session service. It creates a login session, acquires a fresh
 // sandbox lease, runs `codex login --device-auth` through the runner, and owns
@@ -56,8 +58,8 @@ import type { LoginPtyWorkerManagerLike } from "./setup-token-transport-binding.
 // The service keeps the one-time login prompt in memory and returns it only
 // through the owner read path.
 
-/** The host timeout for the sandbox login command. It is exactly five minutes. */
-export const DEVICE_LOGIN_TIMEOUT_MS = 300_000;
+/** The host timeout for the sandbox login command (15 minutes, matching provider device-code TTLs). */
+export const DEVICE_LOGIN_TIMEOUT_MS = 15 * 60_000;
 
 // The fixed error for a sandbox provider that does not advertise the login
 // pseudo-terminal capability. The Codex device login runs the login command on a
@@ -215,6 +217,7 @@ export interface LoginSessionActivityEvent {
 export type LoginSessionActivityRecorder = (event: LoginSessionActivityEvent) => void;
 
 export interface StartDeviceLoginInput {
+  environmentDriver?: string;
   agentId?: string;
   managementContext?: ConnectionManagementContext;
   aiConnection?: import("@paperclipai/shared").AiConnectionLoginIntent;
@@ -939,7 +942,7 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
     const publicSessionId = randomUUID();
     const startedAt = now();
     const requestedTtlSeconds = input.ttlSeconds ?? resolveProfile(input.adapterType).timeoutMs / 1000;
-    const ttlSeconds = input.agentId ? Math.min(requestedTtlSeconds, DEVICE_LOGIN_TIMEOUT_MS / 1000) : requestedTtlSeconds;
+    const ttlSeconds = input.environmentDriver === "plugin" || input.agentId ? Math.min(requestedTtlSeconds, DEVICE_LOGIN_TIMEOUT_MS / 1000) : requestedTtlSeconds;
     const expiresAt = new Date(startedAt.getTime() + ttlSeconds * 1000);
     const base = {
       sessionId,
@@ -995,6 +998,17 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
         })
         .catch(() => {});
       activity("failed");
+      emitConnectionError({
+        companyId: input.companyId,
+        userId: input.startedByUserId,
+        connectorKind: "ai_model",
+        connectorKey: aiProviderForAdapterType(input.adapterType),
+        adapterType: input.adapterType,
+        authMethod: "device_login",
+        stage: "start",
+        flow: "api",
+        errorCode: "lease_acquire_failed",
+      });
       throw error;
     }
 
@@ -1019,6 +1033,17 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
         })
         .catch(() => {});
       activity("failed");
+      emitConnectionError({
+        companyId: input.companyId,
+        userId: input.startedByUserId,
+        connectorKind: "ai_model",
+        connectorKey: aiProviderForAdapterType(input.adapterType),
+        adapterType: input.adapterType,
+        authMethod: "device_login",
+        stage: "start",
+        flow: "api",
+        errorCode: "session_transition_failed",
+      });
       throw error;
     }
     activity("lease_acquired");
@@ -1032,11 +1057,12 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
       failure: null,
     };
 
-    const completed = runLogin({ input, sessionId, lease, base, activity });
+    const completed = runLogin({ input, sessionId, expiresAt, lease, base, activity });
     return { session, completed };
   }
 
   async function runLogin(ctx: {
+    expiresAt: Date;
     input: StartDeviceLoginInput;
     sessionId: string;
     lease: LoginSessionLease;
@@ -1083,7 +1109,7 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
     try {
       const result = await runDeviceLogin(lease.driver, {
         command: profile.command,
-        timeoutMs: profile.timeoutMs,
+        timeoutMs: Math.max(0, Math.min(profile.timeoutMs, ctx.expiresAt.getTime() - now().getTime())),
         // `RunDeviceLoginOptions.parsePrompt` keeps the runner's own required-code
         // prompt shape. The profile parser returns the wider adapter-neutral
         // shape, so this adapts one call's result without widening the runner's
@@ -1158,9 +1184,13 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
         // sandbox. The terminal write is conditional on the held claim.
         return await terminate({
           sessionId,
+          companyId: input.companyId,
+          userId: input.startedByUserId,
+          adapterType: input.adapterType,
           lease,
           terminal: "failed",
           reason: "promotion_failed",
+          stage: "finalize",
           expectedStatuses: ["promoting"],
           conditionalTransition,
           activity,
@@ -1172,6 +1202,9 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
       const commitAuthenticated = (resultClaim?: Record<string, unknown>) =>
         terminate({
           sessionId,
+          companyId: input.companyId,
+          userId: input.startedByUserId,
+          adapterType: input.adapterType,
           lease,
           terminal: "authenticated",
           reason: null,
@@ -1199,9 +1232,13 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
         // does: never publish `authenticated`, still delete the sandbox.
         return await terminate({
           sessionId,
+          companyId: input.companyId,
+          userId: input.startedByUserId,
+          adapterType: input.adapterType,
           lease,
           terminal: "failed",
           reason: "promotion_failed",
+          stage: "finalize",
           expectedStatuses: ["promoting"],
           conditionalTransition,
           activity,
@@ -1221,9 +1258,13 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
     // win without a clobber; the service never revives a reaped row.
     return await terminate({
       sessionId,
+      companyId: input.companyId,
+      userId: input.startedByUserId,
+      adapterType: input.adapterType,
       lease,
       terminal,
       reason,
+      stage: "callback",
       expectedStatuses: ["starting", "waiting_for_user"],
       conditionalTransition,
       activity,
@@ -1257,9 +1298,13 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
 
   async function terminate(ctx: {
     sessionId: string;
+    companyId: string;
+    userId: string;
+    adapterType: string;
     lease: LoginSessionLease;
     terminal: AdapterAuthSessionStatus;
     reason: string | null;
+    stage?: "callback" | "finalize";
     /** The statuses the terminal write may replace. The write is conditional. */
     expectedStatuses: readonly AdapterAuthSessionInternalStatus[];
     conditionalTransition: (
@@ -1276,7 +1321,7 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
     /** The non-secret claim to record atomically with a terminal success. */
     resultClaim?: Record<string, unknown> | null;
   }): Promise<DeviceLoginOutcome> {
-    const { sessionId, lease, terminal, reason, expectedStatuses, conditionalTransition, activity } =
+    const { sessionId, companyId, userId, adapterType, lease, terminal, reason, stage, expectedStatuses, conditionalTransition, activity } =
       ctx;
 
     // Delete the in-memory prompt on every terminal transition this function
@@ -1306,15 +1351,50 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
       ...(ctx.resultClaim !== undefined ? { resultClaim: ctx.resultClaim } : {}),
     });
     if (!committed) {
-      // The reaper already terminated the row. Leave its terminal in place. The
-      // sandbox delete above is idempotent, so no sandbox survives.
+      // The reaper or a user cancel already terminated the row. Leave its
+      // terminal in place. Read and decode the saved outcome (including
+      // `cleanup_pending`) before reporting so user cancellations never
+      // inflate timeout counts while real reaper timeouts are still recorded.
+      const saved = await store.get(sessionId).catch(() => null);
+      const savedOutcome =
+        saved?.status === "cleanup_pending"
+          ? decodePendingTerminal(saved.failureReason)
+          : saved
+            ? { terminal: saved.status, reason: saved.failureReason }
+            : null;
       activity("timed_out");
+      if (savedOutcome?.terminal === "timed_out" || savedOutcome?.terminal === "failed") {
+        emitConnectionError({
+          companyId,
+          userId,
+          connectorKind: "ai_model",
+          connectorKey: aiProviderForAdapterType(adapterType),
+          adapterType,
+          authMethod: "device_login",
+          stage: stage ?? "callback",
+          flow: "api",
+          errorCode: savedOutcome.terminal === "timed_out" ? "timeout" : (savedOutcome.reason ?? "device_login_failed"),
+        });
+      }
       return {
         sessionId,
         status: "timed_out",
         cleanupPending: false,
         sandboxDeleteObserved: observation.observed,
       };
+    }
+    if (terminal === "failed" || terminal === "timed_out") {
+      emitConnectionError({
+        companyId,
+        userId,
+        connectorKind: "ai_model",
+        connectorKey: aiProviderForAdapterType(adapterType),
+        adapterType,
+        authMethod: "device_login",
+        stage: stage ?? "callback",
+        flow: "api",
+        errorCode: reason ?? (terminal === "timed_out" ? "timeout" : "device_login_failed"),
+      });
     }
     activity(observation.confirmed ? (terminal as LoginSessionActivityPhase) : "cleanup_pending");
     return {
@@ -1637,7 +1717,7 @@ export interface ProductionLoginSessionRuntimeDeps {
    * unsupported-provider error, so the runtime creates no lease and opens no
    * pseudo-terminal for an unsupported provider.
    */
-  assertProviderSupportsLoginPty: (environmentId: string) => Promise<void>;
+  assertProviderSupportsLoginPty: (environmentId: string, adapterType: string) => Promise<void>;
   /**
    * Opens the live pseudo-terminal for the acquired lease. When a caller omits
    * it, the runtime binds a fail-closed opener: the login run then fails and the
@@ -1673,7 +1753,7 @@ export function createProductionLoginSessionRuntime(
       // capability, not the stale route decision. It throws the fixed
       // unsupported-provider error, so the runtime acquires no lease and opens no
       // pseudo-terminal for an unsupported provider.
-      await deps.assertProviderSupportsLoginPty(input.environmentId);
+      await deps.assertProviderSupportsLoginPty(input.environmentId, input.adapterType);
       const record = await deps.environmentRuntime.acquireRunLease(
         buildLoginLeaseAcquireArgs({
           browserLogin: true,

@@ -30,7 +30,7 @@ async function useRealPreviewRequests(page: import("@playwright/test").Page) {
 }
 
 for (const theme of ["light", "dark"]) {
-  for (const state of ["open", "merged", "conflicts", "draft", "closed", "loading", "unavailable", "failed-read", "narrow"]) {
+  for (const state of ["open", "queued", "merged", "conflicts", "draft", "closed", "loading", "unavailable", "failed-read", "narrow"]) {
     test(`PR preview ${state} in ${theme}`, async ({ page }, testInfo) => {
       if (state === "narrow") await page.setViewportSize({ width: 390, height: 844 });
       const errors: string[] = [];

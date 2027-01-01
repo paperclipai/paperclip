@@ -6,7 +6,7 @@ import type { McpPrincipal } from "../services/public-mcp/oauth.js";
 const captureExceptionMock = vi.hoisted(() => vi.fn());
 const trackErrorHandlerCrashMock = vi.hoisted(() => vi.fn());
 
-vi.mock("../sentry.js", () => ({ captureException: captureExceptionMock }));
+vi.mock("../error-reporter.js", () => ({ reportServerError: captureExceptionMock }));
 vi.mock("../telemetry.js", () => ({ getTelemetryClient: () => ({}) }));
 vi.mock("@paperclipai/shared/telemetry", () => ({
   trackErrorHandlerCrash: trackErrorHandlerCrashMock,

@@ -50,7 +50,9 @@ export async function startTimelineVerifier(ctx: ChatCatalogContext, taskId: str
       const exitCode = await new Promise<number>((resolve, reject) => execFile(process.execPath, ["-e", script, bytes.toString("base64")], { timeout: 10000, maxBuffer: 65536 }, error => { if (!error) resolve(0); else if (typeof error.code === "number") resolve(error.code); else reject(error); }));
       await checkout(current.runId, current.agentId);
       const receipt = { taskId, runId: current.runId, filename: "launch.html", sha256: createHash("sha256").update(bytes).digest("hex"), exitCode, checkedAt: new Date().toISOString(), command: "node accessible-heading-and-email-label-check" };
-      receipts.push(receipt); reply(m.id, { content: [{ type: "text", text: JSON.stringify(receipt) }], isError: exitCode !== 0 });
+      // A page that fails the check is a result, not a broken tool. Paperclip shows an agent only the code of a tool's own
+      // error, so reporting the failed check as one would hide the exit code this task asks the agent to record.
+      receipts.push(receipt); reply(m.id, { content: [{ type: "text", text: JSON.stringify(receipt) }], isError: false });
     } catch { if (!res.headersSent) res.writeHead(502); res.end(); }
   });
   let port: number;

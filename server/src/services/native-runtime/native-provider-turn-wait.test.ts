@@ -90,17 +90,49 @@ describe.skipIf(!support.supported)("native provider-turn wait control-plane hoo
     message: "turn completed", payload: { prpEvent: { eventType: "turn.completed", turnId: "turn-1",
       payload: { status: "completed", error: null, ...(awaiting ? { awaitingProviderTurn: true } : {}) } } } });
 
-  it("restores the wait clock from the first awaited terminal and has none for a previous release's run", async () => {
+  const prpTurnStarted = (f: Awaited<ReturnType<typeof seed>>, turnId = "provider-1") => appendHeartbeatRunEvent(db, {
+    companyId: f.companyId, runId: f.runId, agentId: f.agentId, eventType: "turn.started", stream: "system", level: "info",
+    message: "turn started", payload: { prpEvent: { eventType: "turn.started", turnId,
+      payload: { status: "inProgress", origin: "provider" } } } });
+
+  it("restores the wait clock from the current awaited terminal, clears it when a turn starts, and has none for a previous release's run", async () => {
     const f = await seed();
     await prpTerminal(f, false);
     expect(await nativeProviderTurnWaitStartedAt(db, f)).toBeNull();
     await prpTerminal(f, true);
     const first = await nativeProviderTurnWaitStartedAt(db, f);
     expect(first).toEqual(expect.any(Number));
+    await prpTurnStarted(f, "provider-1");
+    expect(await nativeProviderTurnWaitStartedAt(db, f)).toBeNull();
+    expect((await nativeProviderTurnWaitOptions(db, f)).startedAtMs).toBeNull();
     await new Promise(resolve => setTimeout(resolve, 20));
     await prpTerminal(f, true);
-    expect(await nativeProviderTurnWaitStartedAt(db, f)).toBe(first);
-    expect((await nativeProviderTurnWaitOptions(db, f)).startedAtMs).toBe(first);
+    const second = await nativeProviderTurnWaitStartedAt(db, f);
+    expect(second).toEqual(expect.any(Number));
+    expect(second!).toBeGreaterThan(first!);
+    expect((await nativeProviderTurnWaitOptions(db, f)).startedAtMs).toBe(second);
+    await prpTerminal(f, false);
+    expect(await nativeProviderTurnWaitStartedAt(db, f)).toBeNull();
+  });
+
+  it("restores the wait clock from the latest workflow report after the awaited terminal", async () => {
+    const f = await seed();
+    const report = (workflow: boolean) => appendHeartbeatRunEvent(db, {
+      companyId: f.companyId, runId: f.runId, agentId: f.agentId, eventType: "delegation.updated", stream: "system", level: "info",
+      message: "delegation updated", payload: { prpEvent: { eventType: "delegation.updated",
+        payload: { schema: "paperclip.delegation.v1", ...(workflow ? { workflow: { name: "review" } } : {}) } } } });
+    const pause = () => new Promise(resolve => setTimeout(resolve, 20));
+    await report(true);
+    await pause();
+    await prpTerminal(f, true);
+    const terminal = await nativeProviderTurnWaitStartedAt(db, f);
+    await pause();
+    await report(false);
+    expect(await nativeProviderTurnWaitStartedAt(db, f)).toBe(terminal);
+    await report(true);
+    expect(await nativeProviderTurnWaitStartedAt(db, f)).toBeGreaterThan(terminal!);
+    await prpTurnStarted(f);
+    expect(await nativeProviderTurnWaitStartedAt(db, f)).toBeNull();
   });
 
   it("counts only a person's queued comment made during this run", async () => {

@@ -1,0 +1,99 @@
+{
+  "schemaVersion": 1,
+  "slug": "suno",
+  "name": "Suno",
+  "description": "Generate songs, stems, covers, and lyrics, and search or manage your Suno music library through Suno's official hosted MCP server.",
+  "categories": [
+    "content",
+    "ai"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/suno.svg",
+    "darkLogoUrl": "/brands/apps/suno-dark.svg"
+  },
+  "urlPatterns": [
+    "https://api.suno.com/mcp",
+    "https://api.suno.com/*",
+    "https://suno.com/*"
+  ],
+  "docsUrl": "https://suno.com",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "suno-default-v1",
+    "version": 1,
+    "text": "When using Suno, check the user's existing library and credit balance before generating new audio. Confirm style tags, lyrics, and instrumental preferences before spending credits on generation, extension, stem separation, or remastering, and include track IDs and playback or download links in your response."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-19",
+    "sourceUrl": "https://api.suno.com/.well-known/oauth-protected-resource/mcp",
+    "read": [
+      "account-usage",
+      "get_credits",
+      "get_profile",
+      "get_track",
+      "library-list",
+      "library-search",
+      "list_playlists",
+      "list_tracks",
+      "search_library"
+    ],
+    "write": [
+      "generate_music",
+      "suno_concat",
+      "suno_cover",
+      "suno_describe",
+      "suno_extend",
+      "suno_generate",
+      "suno_generate_from_description",
+      "suno_lyrics",
+      "suno_remaster",
+      "suno_stems"
+    ],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with Suno",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Use browser sign-in for Suno's official hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://api.suno.com/mcp",
+        "discoveryUrl": "https://api.suno.com/.well-known/oauth-protected-resource/mcp",
+        "scopesHint": [
+          "api:v0",
+          "credits:spend",
+          "download",
+          "library:read",
+          "library:search",
+          "library:write",
+          "offline_access",
+          "profile:read"
+        ]
+      },
+      "guidanceMd": "Sign in to Suno and approve access. Paperclip registers its own OAuth client automatically, so you do not need to create an API key. Generated tracks are saved to your Suno library and draw from your Suno plan credits.",
+      "warnings": [
+        "A Suno account (Free or paid) is required. Audio generation, covers, stems, and remastering consume credits from your Suno plan."
+      ],
+      "consoleLinks": {
+        "docs": "https://suno.com"
+      },
+      "riskTier": "S3",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Search and download from your Suno library, check account usage, and generate or edit tracks using your Suno credits."
+      }
+    }
+  ]
+}

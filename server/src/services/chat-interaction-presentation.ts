@@ -17,7 +17,7 @@ export function chatInteractionPresentation(interaction: IssueThreadInteraction,
           if (options.compactChoices && option.label.length <= 60 && (option.description?.length ?? 0) <= 75) continue;
           context.push(`- ${option.label}${recommended ? " (recommended)" : ""}${option.description ? `: ${option.description}` : ""}`);
         }
-        if (!options.compactChoices && !options.nativeCustomAnswer && (source?.customAnswer || (question.allowOther && question.options.some(item => !item.freeText)))) {
+        if (!options.compactChoices && !options.nativeCustomAnswer && (source?.customAnswer?.enabled || (question.allowOther && question.options.some(item => !item.freeText)))) {
           context.push("You can also provide your own answer.");
         }
       }
@@ -50,6 +50,12 @@ export function chatInteractionPresentation(interaction: IssueThreadInteraction,
       }
       return { title: payload.prompt, body: context.join("\n\n") };
     }
+    case "request_decision_view": {
+      const { payload } = interaction;
+      context.push(payload.prompt);
+      context.push("Open the interactive review in Paperclip to inspect details, make tweaks, and submit your decision.");
+      return { title: interaction.title ?? payload.prompt, body: context.join("\n\n") };
+    }
     case "suggest_tasks": {
       for (const task of interaction.payload.tasks.filter(item => !item.hiddenInPreview)) {
         if (options.compactChoices && task.title.length <= 60 && (task.description?.length ?? 0) <= 75) continue;
@@ -67,6 +73,11 @@ export function chatInteractionPresentation(interaction: IssueThreadInteraction,
       const { payload } = interaction;
       context.push(payload.cadenceLabel);
       return { title: interaction.title ?? `Repeat "${payload.title}"?`, body: context.join("\n\n") };
+    }
+    case "recommend_routine_template": {
+      const { payload } = interaction;
+      context.push(payload.reason, payload.cadenceLabel);
+      return { title: interaction.title ?? `Install "${payload.recommendedTitle}"?`, body: context.join("\n\n") };
     }
     case "propose_responsibility_bar": {
       const { payload } = interaction;

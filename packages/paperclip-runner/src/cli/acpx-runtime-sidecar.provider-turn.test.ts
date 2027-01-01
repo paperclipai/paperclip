@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -365,8 +365,32 @@ describe("ACPX sidecar provider-started Claude turns", () => {
     } finally { await superseded.cleanup(); }
   }, 20_000);
 
+  it("reports a workflow between turns only while a provider-started turn is offered or armed", async () => {
+    const event = { eventType: "delegation.updated", itemId: "workflow-1", payload: { schema: "paperclip.delegation.v1",
+      delegationId: "workflow-1", action: "spawn", status: "running", children: [], workflow: { name: "review", description: null,
+        startedAtMs: 1, phases: [], agents: { total: 0, running: 0, completed: 0, failed: 0 }, totalTokens: 0, toolCalls: 0 } } };
+    const workflow = [{ gate: "report-armed", event }, { gate: "report-invalid", event: { ...event, payload: { ...event.payload, children: "none" } } },
+      { gate: "report-disarmed", event }];
+    const { sidecar, send, observed, release, cleanup } = await open({ turns: [{ state: { live: 1 }, workflow }] });
+    const reports = (frame: Record<string, unknown>) => frame.eventType === "runtime.rich_event";
+    try {
+      await send("turn.start", { turnId: "turn-1", message: "Start a workflow." });
+      await sidecar.next(frame => frame.eventType === "runtime.turn_terminal" && frame.turnId === "turn-1");
+      expect(await send("session.provider_turn", { turnId: "turn-1", armed: true })).toEqual({ armed: true });
+      release("report-armed");
+      expect(await sidecar.next(reports)).toMatchObject({ runId: "provider-run", turnId: null, payload: event });
+      release("report-invalid");
+      await expect.poll(() => observed()["report-invalid"], { timeout: 5_000 }).toBe(true);
+      expect(await send("session.provider_turn", { turnId: "turn-1", armed: false })).toEqual({ armed: false });
+      release("report-disarmed");
+      await expect.poll(() => observed()["report-disarmed"], { timeout: 5_000 }).toBe(true);
+      await send("session.snapshot", {});
+      expect(sidecar.pending(reports)).toBe(0);
+    } finally { await cleanup(); }
+  }, 20_000);
+
   it("leaves non-Claude agents without a provider-turn listener", async () => {
-    const { sidecar, send, observed, cleanup } = await open({ agent: "codex", turns: [{ state: { live: 1 }, cycle: completedCycle }] });
+    const { sidecar, root, send, observed, cleanup } = await open({ agent: "codex", turns: [{ state: { live: 1 }, cycle: completedCycle }] });
     try {
       await send("turn.start", { turnId: "turn-1", message: "Start." });
       const terminal = await sidecar.next(frame => frame.eventType === "runtime.turn_terminal");
@@ -374,6 +398,8 @@ describe("ACPX sidecar provider-started Claude turns", () => {
       await expect.poll(() => observed().offered, { timeout: 5_000 }).toBe(true);
       expect(observed().listenerRegistered).toBeUndefined();
       expect(sidecar.pending(frame => frame.eventType === "runtime.turn_started")).toBe(0);
+      await sidecar.close();
+      expect(readdirSync(root).filter(name => name.startsWith("observed.") && name.endsWith(".tmp"))).toEqual([]);
     } finally { await cleanup(); }
   }, 20_000);
 });

@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from "vitest";
 import type { Agent } from "@paperclipai/shared";
-import { buildAgentUpdatePatch, type AgentConfigOverlay } from "./agent-config-patch";
+import { buildAgentUpdatePatch, buildEffectiveAdapterConfig, personalRunnerFormValues, type AgentConfigOverlay } from "./agent-config-patch";
 
 function makeAgent(): Agent {
   return {
@@ -59,6 +59,42 @@ function makeOverlay(patch?: Partial<AgentConfigOverlay>): AgentConfigOverlay {
 }
 
 describe("buildAgentUpdatePatch", () => {
+  it.each([
+    ["openai_dot", "dotBindingId"],
+    ["grok_bot", "externalBindingId"],
+    ["claude_duet", "externalBindingId"],
+    ["muse", "museBindingId"],
+  ])("keeps the server's %s binding separate from editable settings", (provider, key) => {
+    const agent = makeAgent();
+    agent.adapterType = "paperclip_runner";
+    agent.adapterConfig = { provider, allowUnmeteredProvider: true };
+    const paired = { ...agent, adapterConfig: { ...agent.adapterConfig, [key]: "binding-1" } };
+    expect(personalRunnerFormValues(paired)).toEqual(personalRunnerFormValues(agent));
+    const edit = { allowUnmeteredProvider: false };
+    expect(personalRunnerFormValues({ ...paired, adapterConfig: { ...paired.adapterConfig, ...edit } }))
+      .not.toEqual(personalRunnerFormValues(paired));
+    expect(buildAgentUpdatePatch(paired, makeOverlay({ adapterConfig: edit }))).toEqual({ adapterConfig: edit });
+  });
+
+  it("still replaces a personal runner config to remove an environment override", () => {
+    const agent = makeAgent();
+    agent.adapterType = "paperclip_runner";
+    agent.adapterConfig = { provider: "openai_dot", env: agent.adapterConfig.env };
+    expect(buildAgentUpdatePatch(agent, makeOverlay({ adapterConfig: { env: undefined } })))
+      .toEqual({ adapterConfig: { provider: "openai_dot" }, replaceAdapterConfig: true });
+  });
+
+  it("replaces a personal runner config on a harness change", () => {
+    const agent = makeAgent();
+    agent.adapterType = "paperclip_runner";
+    agent.adapterConfig = { provider: "openai_dot", dotBindingId: "binding-1" };
+    expect(buildAgentUpdatePatch(agent, makeOverlay({
+      adapterType: "paperclip_runner", runner: "paperclip", adapterConfig: { provider: "muse" },
+    }))).toEqual({
+      adapterType: "paperclip_runner", runner: "paperclip", adapterConfig: { provider: "muse" }, replaceAdapterConfig: true,
+    });
+  });
+
   it("keeps heartbeat and debug edits when removing an incompatible connection", () => {
     const agent = makeAgent();
     agent.runtimeConfig.aiConnection = { provider: "anthropic", method: "subscription", mode: "responsible_user" };
@@ -191,6 +227,43 @@ describe("buildAgentUpdatePatch", () => {
 
     expect((patch.adapterConfig as Record<string, unknown>).paperclipSkillSync).toEqual({
       desiredSkills: ["research", "code-review"],
+    });
+  });
+
+  it("strips previous harness settings in buildEffectiveAdapterConfig when switching adapter types", () => {
+    const existing = {
+      provider: "acpx",
+      acpxAgent: "grok",
+      acpxPermissionMode: "approve-all",
+      codexPermissionMode: "never",
+      disableWebSearch: true,
+      reasoningEffort: "high",
+      model: "grok-4.7",
+      graceSec: 20,
+      timeoutSec: 0,
+      promptTemplate: "Keep prompt.",
+    };
+
+    const switched = buildEffectiveAdapterConfig(existing, {
+      adapterType: "opencode_local",
+      adapterConfig: { model: "boundless/deepseek/deepseek-v4.1-flash-1214" },
+    });
+    expect(switched).toEqual({
+      graceSec: 20,
+      timeoutSec: 0,
+      promptTemplate: "Keep prompt.",
+      model: "boundless/deepseek/deepseek-v4.1-flash-1214",
+    });
+
+    const unchanged = buildEffectiveAdapterConfig(existing, {
+      adapterConfig: { model: "grok-4.8" },
+    });
+    expect(unchanged).toMatchObject({
+      provider: "acpx",
+      acpxAgent: "grok",
+      reasoningEffort: "high",
+      disableWebSearch: true,
+      model: "grok-4.8",
     });
   });
 });

@@ -5,6 +5,7 @@ import { conflict } from "../../errors.js";
 import { persistActivity, publishActivity } from "../activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
+import { clearWarmPreparedLeaseIdentitySynced } from "../plugin-task-ownership.js";
 import { isNativeRunnerOwnershipHeld } from "./native-runner-ownership.js";
 
 export const NATIVE_STARTUP_CLEANUP_PENDING = "native_startup_cleanup_pending";
@@ -24,6 +25,7 @@ export interface NativeStartupCleanup {
   contextId: string; deadlineAtMs: number; leaseOwner: string;
   controllerGeneration: number; attempt: number; leaseId: string; taskId: string;
   requiresPreparationStop: boolean; state: "pending" | "complete"; auditId: string;
+  beforeProviderWork?: boolean;
 }
 
 export function readNativeStartupCleanup(run: Pick<Run, "id" | "companyId" | "agentId" | "resultJson">): NativeStartupCleanup | null {
@@ -133,6 +135,7 @@ export async function requestNativeStartupCleanup(db: Db, input: {
     await tx.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
       runnerTaskRetiring: true, runnerTaskStartupCleanup: { contextId: marker.contextId, requiresPreparationStop: marker.requiresPreparationStop },
     })}::jsonb`, updatedAt: new Date() }).where(eq(environmentLeases.id, lease.id));
+    clearWarmPreparedLeaseIdentitySynced(db, { companyId: input.companyId, leaseId: lease.id });
     return true;
   });
   if (publication && options.publish !== false) publishActivity(publication);
@@ -185,26 +188,27 @@ export async function verifyNativeStartupCleanup(db: Db, run: Run, release: () =
   });
 }
 
-export async function acknowledgeNativeStartupCleanup(db: Db, input: { companyId: string; runId: string }): Promise<void> {
+export async function acknowledgeNativeStartupCleanup(db: Db, input: { companyId: string; runId: string }): Promise<boolean> {
   const [binding] = await db.select({ issueId: nativeRunFinalizations.issueId }).from(nativeRunFinalizations).where(and(
     eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId)));
-  if (!binding) return;
-  await db.transaction(async tx => {
+  if (!binding) return false;
+  return db.transaction(async tx => {
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, binding.issueId))).for("update");
     const [owner] = await tx.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, input.runId)).for("update");
     const [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.runId)).for("update");
     const marker = run && readNativeStartupCleanup(run);
     if (!owner || !run || run.status !== "cancelled" || !marker || marker.state !== "complete" || owner.resultId ||
         owner.failureCode !== NATIVE_STARTUP_CLEANUP_PENDING || owner.controllerGeneration !== marker.controllerGeneration ||
-        owner.attempt !== marker.attempt || owner.leaseOwner !== marker.leaseOwner) return;
+        owner.attempt !== marker.attempt || owner.leaseOwner !== marker.leaseOwner) return false;
     const [lease] = await tx.select().from(environmentLeases).where(eq(environmentLeases.id, marker.leaseId)).for("update");
     if (!lease || lease.heartbeatRunId !== run.id || lease.providerLeaseId !== marker.taskId || !hasRemoteTerminationReceipt(lease) ||
-        (marker.requiresPreparationStop && lease.metadata?.runnerTaskPreparationStopped !== true)) return;
+        (marker.requiresPreparationStop && lease.metadata?.runnerTaskPreparationStopped !== true)) return false;
     await assertStartupCreationsStopped(tx as unknown as Db, marker);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.environmentCleanup);
     await notifyQueuedRunDispatch(tx, { companyId: run.companyId });
     await tx.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null, recoveryState: null,
       failureCode: "native_retry_cancelled", updatedAt: new Date() }).where(and(eq(nativeRunFinalizations.runId, input.runId), isNull(nativeRunFinalizations.resultId)));
+    return true;
   });
 }

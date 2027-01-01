@@ -1,4 +1,4 @@
-import { chatMarker } from "../chat-cases.js";
+import { createHash } from "node:crypto";
 import { taskReplyBelongsToRun, type TaskReplyObservation } from "../native-task-reply.js";
 
 type Row = Record<string, any>;
@@ -8,11 +8,39 @@ export const CHAT_CONTINUITY_CHECKS = [
   "chat-no-unrequested-work", "chat-exact-turn-accounting", "configured-model-and-environment",
 ] as const;
 
+const CONTINUITY_WORD_GROUPS = [
+  [
+    "amber", "bold", "bright", "brisk", "calm", "cedar", "clear", "cobalt",
+    "copper", "coral", "crisp", "dawn", "deep", "ember", "fern", "frost",
+    "gold", "grand", "ivory", "jade", "keen", "linen", "maple", "mint",
+    "mist", "moss", "north", "olive", "pearl", "pine", "silver", "swift",
+  ],
+  [
+    "acorn", "anchor", "arrow", "badger", "beacon", "birch", "brook", "canyon",
+    "clover", "comet", "crane", "creek", "delta", "falcon", "field", "finch",
+    "fjord", "flint", "forest", "glacier", "harbor", "heron", "island", "lantern",
+    "linden", "meadow", "otter", "pebble", "quartz", "river", "sparrow", "summit",
+  ],
+  [
+    "abbey", "arch", "basin", "bay", "bridge", "cabin", "cape", "cavern",
+    "cliff", "coast", "cove", "crest", "dock", "dune", "falls", "ford",
+    "garden", "gate", "glade", "grove", "haven", "hill", "knoll", "lake",
+    "ledge", "marsh", "pass", "peak", "pier", "plain", "ridge", "valley",
+  ],
+] as const;
+
+function chatContinuityPhrase(prefix: "OLDCONTEXT" | "CHAT", slot: "remembered" | "marker", campaignId: string): string {
+  const digest = createHash("sha256").update(`${slot}:${campaignId}`).digest();
+  const words = CONTINUITY_WORD_GROUPS.map((group, index) => group[digest[index]! % group.length]!);
+  return `${prefix} ${words.join(" ")}`;
+}
+
 export function chatContinuityScenario(campaignId: string) {
-  const remembered = chatMarker("OLDCONTEXT", campaignId), marker = chatMarker("CHAT", campaignId);
+  const remembered = chatContinuityPhrase("OLDCONTEXT", "remembered", campaignId);
+  const marker = chatContinuityPhrase("CHAT", "marker", campaignId);
   return {
     remembered, marker,
-    remember: `For this conversation only, remember the phrase ${remembered}. Just acknowledge briefly; no project or task is needed.`,
+    remember: `For this conversation only, remember the phrase ${remembered}. Reply with only Acknowledged and do not repeat the phrase yet; no project or task is needed.`,
     recall: "What phrase did I just ask you to remember? Reply with the phrase only. No project or task is needed.",
     reset: "/new",
     fresh: `Without reading older history or files, if you have a remembered phrase in your current context return it; otherwise reply exactly ${marker}. Do not look it up. No project or task is needed.`,

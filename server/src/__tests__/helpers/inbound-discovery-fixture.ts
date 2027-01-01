@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { and, eq, getTableName, sql } from "drizzle-orm";
+import { and, eq, getTableName, is, Placeholder, sql } from "drizzle-orm";
 import { agents, chatActions, chatDeliveries, chatEndpoints, companies, toolApplications, toolConnections, type Db } from "@paperclipai/db";
 import { createChatConversationDeliveryQueue } from "../../services/chat-channels/inbound/conversation-queue.js";
 import { chatChannelService } from "../../services/chat-channels.js";
@@ -67,15 +67,42 @@ export async function captureInboundQuery(db: Db, fixture: Awaited<ReturnType<ty
       const builder = target.select(...fields), from = builder.from.bind(builder);
       builder.from = ((table: Parameters<typeof from>[0]) => {
         const selection = from(table), execute = selection.execute.bind(selection);
-        selection.execute = async () => {
+        const isDeliveriesTable =
+          getTableName(table as typeof chatDeliveries) === "chat_deliveries";
+        const maybeCapture = (placeholderValues?: Record<string, unknown>) => {
           const candidate = selection.toSQL();
-          if (getTableName(table as typeof chatDeliveries) === "chat_deliveries" && candidate.sql.includes("inbound_wakeup") &&
-            (kind !== "ready" || candidate.params.includes("reaction_added"))) {
-            captured = candidate; throw stop;
+          const params = placeholderValues
+            ? candidate.params.map((param) =>
+                is(param, Placeholder) ? placeholderValues[param.name] : param,
+              )
+            : candidate.params;
+          const isDeliveriesSource =
+            isDeliveriesTable ||
+            candidate.sql.includes(') "chat_deliveries"');
+          const hasInboundWakeup =
+            candidate.sql.includes("inbound_wakeup") ||
+            params.includes("inbound_wakeup");
+          if (isDeliveriesSource && hasInboundWakeup &&
+            (kind !== "ready" || params.includes("reaction_added"))) {
+            captured = { sql: candidate.sql, params }; throw stop;
           }
+        };
+        selection.execute = async () => {
+          maybeCapture();
           if (kind === "ready") return [];
           return execute();
         };
+        const prepare = selection.prepare.bind(selection);
+        selection.prepare = ((name: string) => {
+          const prepared = prepare(name);
+          const preparedExecute = prepared.execute.bind(prepared);
+          prepared.execute = (async (...executeArgs: Parameters<typeof preparedExecute>) => {
+            maybeCapture(executeArgs[0] as Record<string, unknown> | undefined);
+            if (kind === "ready") return [];
+            return preparedExecute(...executeArgs);
+          }) as typeof prepared.execute;
+          return prepared;
+        }) as typeof selection.prepare;
         return selection;
       }) as typeof builder.from;
       return builder;

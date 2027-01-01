@@ -1,0 +1,111 @@
+---
+description: Keep API and database paths fast with set-based batched queries, overlapped read waves preserving auth and mutation ordering, sargable generic-plan-safe SQL, deferred TOAST access, and statement-metered tests.
+globs: "server/src/**,packages/db/src/**"
+alwaysApply: false
+---
+
+# API and database query performance
+
+Applies to HTTP routes, services, modules, database helpers, and server query
+tests under `server/src/**` and `packages/db/src/**`.
+
+## Requirements
+
+1. **No N+1 query loops or serial ancestor walks.**
+   - Never `await` a database query or internal HTTP lookup inside a loop over
+     items, permissions, relations, or parent chains.
+   - Batch unbounded set lookups with `inUuidArray` (`server/src/database-id-filter.ts`),
+     array-bound `unnest(...) CROSS JOIN LATERAL`, or a single Postgres array
+     parameter (`= ANY(${sql.param(ids)}::uuid[])`) so bind-parameter count
+     stays `O(1)` regardless of workspace size (avoiding linear query-planning
+     cost and PostgreSQL's 65,535-parameter limit). Reserve Drizzle's `inArray`
+     for small bounded sets because an array of IDs expands to one placeholder
+     per element.
+   - Walk parent, folder, or issue hierarchies in a single bounded, cycle-safe
+     `WITH RECURSIVE` CTE rather than sequential `while` queries.
+
+2. **Overlap independent read waves while preserving auth and failure semantics.**
+   - Collapse independent database reads into concurrent waves (`Promise.all`,
+     or `Promise.allSettled` checking authorization errors before data `404` or
+     `422` errors so auth-before-data precedence is preserved without unhandled
+     rejections).
+   - Reuse preloaded authorization, company, permission, or narrow
+     access-context rows across downstream helpers in the same request instead
+     of re-querying by primary key.
+   - Do not run mutating writes concurrently with validation or prerequisite
+     writes when an earlier failure must prevent the second mutation from
+     committing.
+
+3. **Keep SQL predicates sargable and generic-plan (`force_generic_plan`) safe.**
+   - Never cast indexed UUID or timestamp columns (`issues.id::text`,
+     `CASE WHEN` join expressions) in `WHERE` or `JOIN` clauses.
+   - Split cross-column or cross-table `OR` filters (such as
+     `created_at >= X OR updated_at >= X` or multi-table trigram search) into
+     index-backed `UNION` / `UNION ALL` arms when `OR` forces a sequential or
+     full-table bitmap scan.
+   - Inline validated positive integer `LIMIT` literals (`sqlPositiveIntLiteral`)
+     on hot ordered feeds where a parameterized `LIMIT $N` causes PostgreSQL's
+     generic planner to choose a full sort over a backward index scan.
+   - Combine multi-window aggregates over the same table (for example `5h`,
+     `24h`, `7d` totals) into a single scan using `FILTER (WHERE ...)`.
+
+4. **Defer TOAST decompression and prevent `N×` wide-row join bloat.**
+   - Filter, join, sort, and `LIMIT` on narrow indexed columns first; read or
+     detoast wide text or JSONB columns (`description`, `latest_body`,
+     `context_snapshot`, `result_json`, `details`) only for surviving rows, and
+     guard conditional JSONB reads behind short-circuit `CASE WHEN`.
+   - When hydrating 1-to-many child rows onto a parent row that carries wide
+     columns, use a correlated `jsonb_agg` subquery (derived from the child
+     column map) or a second batched query instead of a flat `LEFT JOIN` that
+     repeats wide parent payloads `N×` over the wire.
+   - Provide narrow projection modes (`index`, `list`, `summary`,
+     `autocomplete`) on list endpoints so UI collections do not over-fetch heavy
+     fields or unused joins.
+
+5. **No uninvalidated in-memory TTL caches over mutable multi-process DB state.**
+   - Do not put bare time-based in-memory TTL caches in front of mutable
+     PostgreSQL tables across multi-instance deployments. Key caches by durable
+     content or generation digests, or invalidate every mutating path; use
+     sleep-aware `trackIdleWork` (`isIdleTaskDrainActive()`) SWR only for
+     expensive external or provider catalogs.
+
+6. **Verify database performance claims with real plans and statement meters.**
+   - Prove wave collapses and statement reductions against embedded Postgres
+     with `meterDatabaseStatements` (`server/src/__tests__/helpers/database-statement-meter.ts`),
+     measuring `waits` and `statements` around each target wave rather than
+     wrapping Drizzle in custom `Proxy` instrumentation or synthetic
+     `setTimeout` delays.
+   - Prove index usage and zero-TOAST or zero-`Seq Scan` claims with
+     `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` or generic-plan helpers (allowing
+     both `Index Scan` and `Bitmap Heap Scan` + child `Bitmap Index Scan`
+     structures).
+
+## Examples
+
+- **Constant-bind UUID batch lookup:** `inUuidArray(issues.id, seedIds)` from
+  `server/src/database-id-filter.ts` binds one `uuid[]` parameter (`$1`) so
+  `issues_pkey` remains sargable even when `seedIds` contains thousands of task
+  UUIDs.
+- **Wave metering without proxies:** Snapshot `meter.read()` before and after
+  the target service call using `meterDatabaseStatements(db, pg.connectionString)`
+  to assert `waits` and `statements` directly on the Postgres wire.
+
+## Exceptions
+
+- Small bounded loops over a fixed constant (`<= 3` items) where batching would
+  obscure control flow without reducing round-trips.
+- Administrative or background export endpoints explicitly designed to stream
+  full archival payloads.
+
+## Review criteria
+
+- Flag per-item `await` queries in loops, `N`-placeholder UUID lists on
+  unbounded sets, `id::text` casts on UUID indexes, and cross-table `OR`
+  predicates that defeat indexes.
+- Flag sequential independent DB `await`s on hot routes, or parallel mutations
+  that alter partial-failure state when an earlier step fails.
+- Flag candidate CTEs or list endpoints that detoast wide JSONB or text columns
+  before applying `LIMIT`, or flat 1-to-many `LEFT JOIN`s over wide parent rows.
+- Flag uninvalidated in-memory TTL caches over mutable DB tables, and perf tests
+  that rely on `setTimeout` barriers or bespoke Drizzle proxies instead of
+  `meterDatabaseStatements` / `EXPLAIN`.

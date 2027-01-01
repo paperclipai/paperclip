@@ -51,6 +51,13 @@ Recovery uses the same entry point. The Runner rejects `--source-reconcile`.
 
 ## Recovery contract
 
+OpenCode's cooperative session abort has a five-second HTTP deadline. The
+ordinary API deadline is twenty seconds, which can keep the command loop busy
+beyond the governed wait's accounting drain and the transport's close budget.
+An abort timeout still fails the interruption. It does not establish a provider
+terminal or successful accounting. Definitive `turn.stop`, retained event drain,
+and exact durable suspension proof remain required before a saved wait settles.
+
 Events enter the outbox before delivery. A cumulative ACK may advance only to a
 source sequence the runner has produced; acknowledged prefixes are removed
 atomically from durable state. After disconnect, every remaining event is sent
@@ -239,16 +246,20 @@ recognizes its late reply. Events received during that read still belong to A
 and are delivered before B attaches. The existing policy still replaces the
 sidecar at park and run attachment; the saved provider identity continues.
 
-Between turns of the same run, Runner keeps a Claude sidecar only when the turn
+Between turns of the same run and across compatible `run.attach` follow-ups,
+Runner keeps a qualified non-swarm ACPX sidecar in process when the turn
 completed normally, its terminal reported `backgroundTasks: {"live": 0}`, and
-every condition of the turn-end restart holds. Before the next turn it reads
-`session.snapshot` again and requires the same report. A missing, live or
-malformed report, a failed, cancelled or interrupted turn, any other agent, a
-full settled-turn ledger or a full tool replay ledger replaces the sidecar as
-before. A kept sidecar keeps its tool call-ID tombstones and settled turn
-identities. The report's shape is `$defs.backgroundTasks` in
-`protocol/provider-schemas/acpx-sidecar.schema.json`; both readers are
-generated from it and tested against
+every condition of the turn-end restart holds. Before idle/park preparation,
+`run.attach`, and the next turn, it reads `session.snapshot` again and requires
+the same quiet report and matching generation digest. A missing, live or
+malformed report, a failed, cancelled or interrupted turn, Antigravity `swarm`
+mode, a changed generation digest, a full settled-turn ledger or a full tool
+replay ledger replaces the sidecar with a fresh dormant generation (pre-prepared
+while idle whenever supported). A kept sidecar retains its tool call-ID
+tombstones and settled turn identities across runs and rotates its non-Claude
+MCP call-ID namespace on `run.attach`. The report's shape is
+`$defs.backgroundTasks` in `protocol/provider-schemas/acpx-sidecar.schema.json`;
+both readers are generated from it and tested against
 `protocol/fixtures/provider-boundary/acpx-background-tasks.json`.
 
 The Claude sidecar reports `{"live": N}` with N above zero only while N shell
@@ -296,6 +307,10 @@ When a `run.attach` from a different run succeeds, the wait ends and Runner
 discards the held `run.terminal`. If that attach fails, the wait and its held
 `run.terminal` stay with the old run. A `run.attach` from the same run publishes
 the held `run.terminal`.
+When a controller closes the transport while its run's last turn is still
+awaiting, it sends `turn.stop` before its closing drain. Runner then ends the
+wait and publishes the held `run.terminal`, and the drain commits it. A
+`run.terminal` published only by `runner.suspend` would miss that drain.
 Runner saves the wait with its held `run.terminal` in the provider state; a
 Runner restart during the wait publishes that `run.terminal` once and resumes
 in a fresh process.

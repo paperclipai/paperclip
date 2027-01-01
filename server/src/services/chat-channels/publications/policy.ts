@@ -34,6 +34,7 @@ function definiteAttachmentProviderRejection(error: unknown): boolean {
   ];
   const seen = new Set<object>();
   const statuses: number[] = [];
+  const adapters: string[] = [];
   const names: string[] = [];
   const codes: string[] = [];
   while (pending.length > 0) {
@@ -49,6 +50,7 @@ function definiteAttachmentProviderRejection(error: unknown): boolean {
     }
     seen.add(current.value);
     const record = current.value as {
+      adapter?: unknown;
       cause?: unknown;
       code?: unknown;
       details?: { code?: unknown; providerStatus?: unknown };
@@ -56,13 +58,18 @@ function definiteAttachmentProviderRejection(error: unknown): boolean {
       name?: unknown;
       original?: unknown;
       originalError?: unknown;
+      providerStatus?: unknown;
       response?: { status?: unknown };
       status?: unknown;
       statusCode?: unknown;
     };
+    if (typeof record.adapter === "string") {
+      adapters.push(record.adapter.toLowerCase());
+    }
     for (const status of [
       record.status,
       record.statusCode,
+      record.providerStatus,
       record.response?.status,
       record.details?.providerStatus,
       record.innerHttpError?.statusCode,
@@ -82,6 +89,15 @@ function definiteAttachmentProviderRejection(error: unknown): boolean {
     ]) {
       pending.push({ depth: current.depth + 1, value: nested });
     }
+  }
+  const hasDefiniteProvider4xxStatus = statuses.some(
+    (status) =>
+      status >= 400 &&
+      status < 500 &&
+      ![401, 403, 404, 410, 429].includes(status),
+  );
+  if (adapters.includes("telegram") && hasDefiniteProvider4xxStatus) {
+    return true;
   }
   if (
     names.some((name) =>
@@ -103,12 +119,7 @@ function definiteAttachmentProviderRejection(error: unknown): boolean {
   // definitive provider rejection; the main disposition classifier has
   // already excluded auth, destination, and rate-limit outcomes.
   if (codes.includes("slack_webapi_platform_error")) return true;
-  return statuses.some(
-    (status) =>
-      status >= 400 &&
-      status < 500 &&
-      ![401, 403, 404, 410, 429].includes(status),
-  );
+  return hasDefiniteProvider4xxStatus;
 }
 
 function attachmentFailureKind(

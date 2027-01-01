@@ -132,3 +132,14 @@ export function evaluateExecutionAllowlist(
 
   return { allowed: true };
 }
+
+export function isHostExecutionTargetDeniedByPolicy(input: {
+  policy: ExecutionPolicy | null | undefined;
+  controllerOnly: boolean;
+  startsNoHostProcess?: boolean;
+  executionTargetKind: string | null | undefined;
+}): boolean {
+  if (input.controllerOnly || input.startsNoHostProcess === true) return false;
+  if (!isLocalExecutionDenied(input.policy)) return false;
+  return input.executionTargetKind !== "remote";
+}

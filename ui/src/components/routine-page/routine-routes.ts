@@ -5,6 +5,14 @@ export function routinePath(routineId: string, view: RoutineView = "routine"): s
   return view === "routine" ? `/routines/${routineId}` : `/routines/${routineId}/${view}`;
 }
 
+/** Query flag that opens the routine page with its edit dialog showing. */
+export const ROUTINE_EDIT_PARAM = "edit";
+
+/** The routine page with its edit dialog open, for "Edit" actions outside the page. */
+export function routineEditPath(routineId: string): string {
+  return `${routinePath(routineId)}?${ROUTINE_EDIT_PARAM}=1`;
+}
+
 /**
  * Where an address for the routine page should lead. Old section links
  * (`/overview`, `/triggers`, `/runs`, …, and the legacy `?tab=`) all land on the

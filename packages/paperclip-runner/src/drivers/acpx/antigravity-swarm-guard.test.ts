@@ -18,7 +18,7 @@ function initializeResult(overrides: Record<string, unknown> = {}) {
   return {
     protocolVersion: 1,
     agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
-    agentInfo: { name: "Antigravity ACP Server", version: "1.5.15" },
+    agentInfo: { name: "Antigravity ACP Server", version: "1.5.19" },
     ...overrides,
   };
 }
@@ -63,16 +63,16 @@ function admitted() {
 describe("Antigravity CLI swarm guard (replaces the registry admission receipt)", () => {
   it("records a receipt when identity, workspace, tools, instructions, auto mode and model all read back", () => {
     expect(admitted().receipt()).toMatchObject({
-      agentName: "Antigravity ACP Server", agentVersion: "1.5.15", sessionId: SESSION, workspace: WORKSPACE,
+      agentName: "Antigravity ACP Server", agentVersion: "1.5.19", sessionId: SESSION, workspace: WORKSPACE,
       mode: "auto", model: "gemini-3.8-flash-low", modelFamily: "gemini-3.8-flash", thoughtLevel: "low", mcpServers: ["paperclip"],
     });
   });
 
   it("refuses a CLI that is not the pinned identity or cannot take Paperclip's instructions", () => {
     const guard = () => createAntigravitySwarmGuard({ model: "gemini-3.8-flash-low", instructions: INSTRUCTIONS, workspace: WORKSPACE });
-    expect(() => guard().initialize(initializeResult({ agentInfo: { name: "Antigravity ACP Server", version: "1.5.16" } })))
+    expect(() => guard().initialize(initializeResult({ agentInfo: { name: "Antigravity ACP Server", version: "1.5.20" } })))
       .toThrow(expect.objectContaining({ code: "ANTIGRAVITY_SWARM_RECEIPT_MISMATCH" }));
-    expect(() => guard().initialize(initializeResult({ agentInfo: { name: "antigravity-acp", version: "1.5.15" } }))).toThrow(/pinned version/);
+    expect(() => guard().initialize(initializeResult({ agentInfo: { name: "antigravity-acp", version: "1.5.19" } }))).toThrow(/pinned version/);
     expect(() => guard().initialize(initializeResult({ agentCapabilities: {} }))).toThrow(/instructions/);
   });
 
@@ -95,6 +95,23 @@ describe("Antigravity CLI swarm guard (replaces the registry admission receipt)"
     guard.sessionRequest(sessionRequest());
     expect(() => guard.sessionResult(sessionResult(["default", "accept-edits", "plan"])))
       .toThrow(expect.objectContaining({ code: "ANTIGRAVITY_SWARM_UNAVAILABLE" }));
+  });
+
+  it("allows default mode in Cloud sandboxes launched with --dangerously-skip-permissions when auto mode is unavailable", () => {
+    const guard = createAntigravitySwarmGuard({
+      model: "gemini-3.8-flash-low",
+      instructions: INSTRUCTIONS,
+      workspace: WORKSPACE,
+      allowSkipPermissionsDefaultMode: true,
+    });
+    guard.initialize(initializeResult());
+    guard.sessionRequest(sessionRequest());
+    expect(guard.sessionResult(sessionResult(["default", "accept-edits", "plan"]))).toBe(SESSION);
+    expect(guard.targetMode()).toBe("default");
+    guard.bindMode();
+    guard.observe(config("gemini-3.8-flash", "low", "default"));
+    guard.bindModel();
+    expect(guard.receipt()).toMatchObject({ mode: "default", model: "gemini-3.8-flash-low" });
   });
 
   it("fails closed when mode or model does not read back, or changes afterwards", () => {
@@ -125,9 +142,67 @@ describe("Antigravity CLI swarm guard (replaces the registry admission receipt)"
   it("treats provider refusals that arrive as ordinary text as failures", () => {
     expect(classifyAntigravityRefusalText("⚠ agent executor error: Error 402 Your prepayment credits are depleted. Status: RESOURCE_EXHAUSTED"))
       .toMatchObject({ kind: "quota_exhausted", httpStatus: 402 });
+    expect(classifyAntigravityRefusalText("\n⚠ Your AI credits balance is too low to continue.\n"))
+      .toMatchObject({ kind: "quota_exhausted", status: "RESOURCE_EXHAUSTED" });
+    expect(classifyAntigravityRefusalText("Step 1 done.\n⚠ Your AI credits balance is too low to continue.\n"))
+      .toMatchObject({ kind: "quota_exhausted", status: "RESOURCE_EXHAUSTED" });
+    expect(classifyAntigravityRefusalText("User saw:\n⚠ Your AI credits balance is too low to continue.\n\nI updated the parser.\n"))
+      .toBeNull();
     expect(classifyAntigravityRefusalText("\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n"))
       .toMatchObject({ kind: "rate_limit", httpStatus: 429 });
+    expect(classifyAntigravityRefusalText("\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 19m41s.\n"))
+      .toMatchObject({ kind: "quota_exhausted", retryAfterSeconds: 19 * 60 + 41 });
+    expect(classifyAntigravityRefusalText("\n⚠ Individual quota reached. Resets in 1h2m3s.\n"))
+      .toMatchObject({ kind: "quota_exhausted", retryAfterSeconds: 3723 });
+    expect(classifyAntigravityRefusalText("\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits.\n"))
+      .toMatchObject({ kind: "quota_exhausted" });
+    expect(classifyAntigravityRefusalText("\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits.\n")?.retryAfterSeconds)
+      .toBeUndefined();
+    const longPrefix = "Progress update: verified tests.\n".repeat(200);
+    expect(classifyAntigravityRefusalText(`${longPrefix}\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 25m30s.\n`))
+      .toMatchObject({ kind: "quota_exhausted", retryAfterSeconds: 25 * 60 + 30 });
     expect(classifyAntigravityRefusalText("Both files are written.")).toBeNull();
+    expect(classifyAntigravityRefusalText("Root cause: agy emitted:\n⚠ Individual quota reached. Resets in 19m41s.\n\nI fixed the parser and all tests pass.\n"))
+      .toBeNull();
+    expect(classifyAntigravityRefusalText("Root cause:\n⚠ Individual quota reached. Resets in 19m41s.\nThe parser now handles this."))
+      .toBeNull();
+    expect(classifyAntigravityRefusalText("Example:\n```\n⚠ Individual quota reached. Resets in 19m41s.\n```\n"))
+      .toBeNull();
+    expect(classifyAntigravityRefusalText("I fixed the bug where Error 429 was unhandled in the client.")).toBeNull();
+    expect(classifyAntigravityRefusalText("\n⚠ Verification Required\n"))
+      .toMatchObject({ kind: "authentication", status: "VALIDATION_REQUIRED" });
+    expect(classifyAntigravityRefusalText("Step 1 done.\n⚠ Verification Required\n"))
+      .toMatchObject({ kind: "authentication", status: "VALIDATION_REQUIRED" });
+    expect(classifyAntigravityRefusalText("⚠ Verification Required: Please verify your Google account to continue."))
+      .toMatchObject({ kind: "authentication", status: "VALIDATION_REQUIRED" });
+    expect(classifyAntigravityRefusalText("⚠ Account verification required."))
+      .toMatchObject({ kind: "authentication", status: "VALIDATION_REQUIRED" });
+    expect(classifyAntigravityRefusalText("⚠ VALIDATION_REQUIRED (code 403): Verify your account to continue."))
+      .toMatchObject({ kind: "authentication", status: "VALIDATION_REQUIRED" });
+    expect(classifyAntigravityRefusalText("Verification required before merging.")).toBeNull();
+    expect(classifyAntigravityRefusalText("⚠ Verification required before deploying.")).toBeNull();
+    expect(classifyAntigravityRefusalText("⚠ Verification required: run smoke tests before deploying.")).toBeNull();
+    expect(classifyAntigravityRefusalText("⚠ Manual verification required before deploy.")).toBeNull();
+    expect(classifyAntigravityRefusalText("User saw:\n⚠ Verification Required\n\nI updated the parser.\n"))
+      .toBeNull();
+    expect(classifyAntigravityRefusalText("Example:\n```\n⚠ Verification Required\n```\n"))
+      .toBeNull();
+    expect(classifyAntigravityRefusalText("\n⚠ You do not have a valid license of this product. Please contact your administrator. (#3501)\n"))
+      .toMatchObject({ kind: "authentication" });
+    expect(classifyAntigravityRefusalText("Step 1 done.\n⚠ You do not have a valid license of this product. (#3501)\n"))
+      .toMatchObject({ kind: "authentication" });
+    expect(classifyAntigravityRefusalText("⚠️ agent executor error: You do not have a valid license of this product. (#3501)"))
+      .toMatchObject({ kind: "authentication" });
+    expect(classifyAntigravityRefusalText("Fixed the bug referenced in #3501.")).toBeNull();
+    expect(classifyAntigravityRefusalText("⚠ Note: verify #3501 in the release notes.")).toBeNull();
+    expect(classifyAntigravityRefusalText('⚠ Warning: users may see "You do not have a valid license of this product (#3501)" without a license.'))
+      .toBeNull();
+    expect(classifyAntigravityRefusalText("User saw:\n⚠ You do not have a valid license of this product. (#3501)\n\nI updated the parser.\n"))
+      .toBeNull();
+    expect(classifyAntigravityRefusalText("Root cause:\n⚠ You do not have a valid license of this product. (#3501)\nThe parser now handles this."))
+      .toBeNull();
+    expect(classifyAntigravityRefusalText("Example:\n```\n⚠ You do not have a valid license of this product. (#3501)\n```\n"))
+      .toBeNull();
   });
 
   it("carries its plain message to the user as a typed provider failure, without a code", () => {
@@ -180,7 +255,7 @@ describe("Antigravity CLI swarm guard (replaces the registry admission receipt)"
         guard.observe(config("gemini-4-neon", cliLevel!));
         guard.bindModel();
         expect(guard.receipt()).toMatchObject({ model: `gemini-4-neon-${level}`, modelFamily: "gemini-4-neon", thoughtLevel: cliLevel,
-          agentVersion: "1.5.15", modelName: expect.stringMatching(/^Gemini 4 Neon \((Low|Medium|High|XHigh)\)$/) });
+          agentVersion: "1.5.19", modelName: expect.stringMatching(/^Gemini 4 Neon \((Low|Medium|High|XHigh)\)$/) });
       }
     });
 

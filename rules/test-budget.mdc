@@ -1,5 +1,5 @@
 ---
-description: Keep PR tests fast and high-signal: avoid unbudgeted real-clock sleeps >1s, historical SQL migration replay sprawl, brittle static prose-grep tests, and tiny standalone embedded-Postgres files.
+description: Keep PR tests fast, isolated, and non-vacuous: avoid unbudgeted real-clock sleeps >1s, historical SQL migration replay sprawl, brittle prose-grep tests, tiny standalone embedded-Postgres files, and mock-coupled absence assertions.
 alwaysApply: false
 globs: packages/db/src/**/*.test.ts, server/src/**/*.test.ts, ui/src/**/*.test.ts, ui/src/**/*.test.tsx, tests/e2e/**/*.spec.ts
 ---
@@ -32,6 +32,11 @@ This rule applies to Vitest and Playwright test files across `packages/db`, `ser
 5. **Preserve core control-plane invariants on every PR.**
    - Never demote suites covering company isolation, board/agent authz, atomic checkout, single-assignee rules, approval gates, budget hard-stops, mutation activity logging, secrets/CSRF/redaction/privacy, or telemetry/Sentry contracts into `scripts/ci/nightly-only-suites.json`.
 
+6. **Exercise the real mechanism, prove absence assertions are non-vacuous, and isolate session state.**
+   - Configure caching, query-plan, and concurrency tests with production defaults and real drivers rather than bare defaults or bespoke ORM proxies. Reserve planner GUC overrides (such as `disableSeqScan` in `server/src/__tests__/helpers/query-plan.ts` or transaction-scoped `SET LOCAL`) for `EXPLAIN` index-eligibility or small-fixture plan-shape assertions, using either a transaction-scoped `SET LOCAL` or an isolated single-connection client for session-level `SET`; do not use unverified planner overrides in behavioral tests to hide cost-model regressions.
+   - When asserting the absence of work (zero extra refetches, statements, or storage reads), use realistic data shapes (such as incompressible payloads when testing wide-row or external storage behavior) and verify that the underlying counter or spy is active (for example via the initial read, an invalidation, or an unguarded control) so the zero assertion cannot pass vacuously.
+   - Isolate mutable session, connection, or global state (such as connection-level database settings, fake timers, or module caches) per test and clean up in `finally` or `afterEach` so parallel CI workers cannot contaminate each other.
+
 ## Automated guardrail
 
 Run `node scripts/check-test-budget.mjs` (or `--base <ref>` / `--files <paths...>`) to validate `scripts/ci/nightly-only-suites.json` integrity and enforce the budget rules on new or changed test files.
@@ -40,3 +45,4 @@ Run `node scripts/check-test-budget.mjs` (or `--base <ref>` / `--files <paths...
 
 - Flag new PR test files with unannotated sleeps `> 1000ms`, historical SQL migration replay files, static prose-grep guidance tests, or tiny `<= 80` LOC embedded-Postgres files that belong in an existing owner suite.
 - Flag any edit to `scripts/ci/nightly-only-suites.json` that adds missing/duplicate paths or demotes a core control-plane or security/privacy invariant suite.
+- Flag tests that use planner GUC overrides outside `EXPLAIN` index-eligibility or plan-shape checks, run session-level `SET` overrides on shared multi-connection pools (unlike transaction-scoped `SET LOCAL`), assert "zero work" vacuously without realistic data or proof that the counter/spy is active, or mutate shared connection/session state without per-test isolation and cleanup.

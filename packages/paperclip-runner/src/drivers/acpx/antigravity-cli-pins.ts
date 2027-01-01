@@ -1,8 +1,8 @@
 // Compiled-in copy of antigravity-cli-distributions.json; antigravity-cli-pins.test.ts
 // keeps the two equal. A file read at launch never establishes trust.
 export const ANTIGRAVITY_CLI_DISTRIBUTION = {
-  version: "1.5.15",
-  build: "1.5.15-5514532022517760",
+  version: "1.5.19",
+  build: "1.5.19-4821414830800896",
   args: [
     "acp"
   ],
@@ -12,36 +12,48 @@ export const ANTIGRAVITY_CLI_DISTRIBUTION = {
   platforms: {
     "darwin-arm64": {
       executable: "agy",
-      closureSha256: "d61f8aed4c0fffe5db28ab2174f0543ed1fc09e03f4c3f491f9cbee5db157c63",
+      closureSha256: "83d5143264b2f6e944eae9dda9dbdb489e2a7805b2c5246990bf4756e0f6502c",
       entries: [
         {
           path: "agy",
-          sha256: "8097b24de18aba93324ee24d0d3f060906c58ba58562f4f1bd66f380906056a2",
-          size: 229617904,
+          sha256: "757cf6cc4e88ca128a797d8275991537af0cc7943fbefc1c207332d32aabf0f7",
+          size: 229574304,
+          executable: true
+        }
+      ]
+    },
+    "darwin-x64": {
+      executable: "agy",
+      closureSha256: "4d9bca68a74eefbea4aa2545eb50b36afbd5c5b81d9f1278388611f89ec0a0ca",
+      entries: [
+        {
+          path: "agy",
+          sha256: "f991bce221d115f5fb3e1fae509d6f22aeaa68a904c05f236749dc20fe5ac1dc",
+          size: 239536144,
           executable: true
         }
       ]
     },
     "linux-x64": {
       executable: "agy",
-      closureSha256: "ffec3d7fcc882a243f7bfda808b601bb593c2a54514d492d719f7e546dd9990d",
+      closureSha256: "8af424d013ce999900951e707888199ad63f4681ef8c5a5cd4ccae43ba60bfe6",
       entries: [
         {
           path: "agy",
-          sha256: "7b004d26c3fdea25a7c9d456de4bfaccef4be1e4cc7fd6db628859c5c941fa2d",
-          size: 273879752,
+          sha256: "1030610322de110757a2e4b811187ba06ff14a81a8f1cb10ac66935690250cbe",
+          size: 281375456,
           executable: true
         }
       ]
     },
     "linux-arm64": {
       executable: "agy",
-      closureSha256: "e564936c56b8e7158b517428d4c23261f420fe84d4d2e8f1dd71e650bb8e9fac",
+      closureSha256: "abbc84893dde911e12878bb611f9e068796686259efcaf9a2bd2e312a4626c8e",
       entries: [
         {
           path: "agy",
-          sha256: "497580a779b155268c4aa8f491b75e3b0034d4d0ba05c762582e7d97222396b0",
-          size: 256660144,
+          sha256: "f7eb360ab67f74f8307302fc5948775155be3a68b65763fe3c62aceda728a968",
+          size: 263475936,
           executable: true
         }
       ]

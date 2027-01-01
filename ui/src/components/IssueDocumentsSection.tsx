@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
@@ -30,7 +31,9 @@ import { DocumentAnnotationsCountChip, IssueDocumentAnnotations } from "./IssueD
 import type { DocumentAnnotationTarget } from "@/api/document-annotations";
 import { MarkdownBody, type MarkdownExternalReferenceMap } from "./MarkdownBody";
 import { DocumentMarkdownBody } from "./DocumentMarkdownBody";
-import { MarkdownEditor, type MentionOption } from "./MarkdownEditor";
+import type { MentionOption } from "./LazyMarkdownEditor";
+import { IssueDocumentEditor } from "./IssueDocumentEditor";
+import { LazyDocumentEditor } from "./document-editor/LazyDocumentEditor";
 import { OutputFeedbackButtons } from "./OutputFeedbackButtons";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -44,7 +47,6 @@ import {
 import { Check, Copy, Diff, Download, FilePenLine, FileText, Lock, MoreHorizontal, Plus, Trash2, Unlock, X } from "lucide-react";
 import { DocumentDiffModal } from "./DocumentDiffModal";
 import { DocumentFrameHeader, type DocumentFrameHeaderRevisionActor } from "./DocumentFrameHeader";
-import { SourceTrustBadge } from "./SourceTrustBadge";
 import { Badge } from "@/components/ui/badge";
 
 type DraftState = {
@@ -240,7 +242,7 @@ function getRevisionActor(
     const profile = maps.userProfileMap?.get(revision.createdByUserId);
     return {
       kind: "user",
-      name: profile?.label ?? (revision.createdByUserId === "local-board" ? "Board" : revision.createdByUserId.slice(0, 8)),
+      name: profile?.label ?? (revision.createdByUserId === "local-board" ? "Local user" : revision.createdByUserId.slice(0, 8)),
       imageUrl: profile?.image ?? null,
     };
   }
@@ -378,7 +380,6 @@ function AccountIssueDocumentsSection({
     if (!configured) return undefined;
     if (typeof configured === "function") return configured(documentKey);
     if (configured.kind === "issue") return { ...configured, documentKey };
-    if (configured.kind === "case") return { ...configured, documentKey };
     return configured;
   }, [documentSubject]);
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
@@ -896,7 +897,8 @@ function AccountIssueDocumentsSection({
   }, [canManageDocumentLocks, documentConflict, draft, setDocumentLock]);
 
   const handleDraftBlur = async (event: React.FocusEvent<HTMLDivElement>) => {
-    if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+    const next = event.relatedTarget instanceof Element ? event.relatedTarget : null;
+    if (event.currentTarget.contains(next) || next?.closest("[data-document-floating]")) return;
     if (autosaveDebounceRef.current) {
       clearTimeout(autosaveDebounceRef.current);
     }
@@ -904,6 +906,7 @@ function AccountIssueDocumentsSection({
   };
 
   const handleDraftKeyDown = async (event: React.KeyboardEvent) => {
+    if (event.defaultPrevented) return;
     if (event.key === "Escape") {
       event.preventDefault();
       cancelDraft();
@@ -946,9 +949,11 @@ function AccountIssueDocumentsSection({
   useEffect(() => {
     if (!documentConflict) return;
     const latest = sortedDocuments.find((doc) => doc.key === documentConflict.key);
-    if (!latest || latest.latestRevisionId === documentConflict.serverDocument.latestRevisionId) return;
+    if (!latest) return;
     setDocumentConflict((current) =>
       current?.key === latest.key
+        && current.serverDocument.id === latest.id
+        && current.serverDocument.latestRevisionNumber < latest.latestRevisionNumber
         ? { ...current, serverDocument: latest }
         : current,
     );
@@ -1170,15 +1175,14 @@ function AccountIssueDocumentsSection({
               placeholder="Optional title"
             />
           )}
-          <MarkdownEditor
+          <LazyDocumentEditor
             value={draft.body}
             onChange={(body) =>
               setDraft((current) => current ? { ...current, body } : current)
             }
-            placeholder="Markdown body"
-            bordered={false}
-            className="bg-transparent"
-            contentClassName="min-h-(--sz-220px) text-sm leading-7"
+            ariaLabel="New document"
+            companyId={issue?.companyId}
+            currentIssueId={issue?.id}
             mentions={mentions}
             imageUploadHandler={imageUploadHandler}
             onSubmit={() => void commitDraft(draft, { clearAfterSave: false, trackAutosave: false })}
@@ -1203,13 +1207,13 @@ function AccountIssueDocumentsSection({
         <div
           id="document-plan"
           className={cn(
-            "rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 transition-colors duration-1000",
+            `rounded-lg border ${uiStyle("border-amber-500/30 bg-amber-500/5", "border-warning/30 bg-warning-surface")} p-3 transition-colors duration-1000`,
             highlightDocumentKey === "plan" && "border-primary/50 bg-primary/5",
           )}
         >
           <div className="mb-2 flex items-center gap-2">
-            <FileText className="h-4 w-4 text-amber-600" />
-            <Badge variant="outline" className="border-amber-500/30 font-mono text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-amber-700 dark:text-amber-300">
+            <FileText className={uiStyle("h-4 w-4 text-amber-600", "h-4 w-4 text-warning")} />
+            <Badge variant="outline" className={uiStyle("border-amber-500/30 font-mono text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-amber-700 dark:text-amber-300", "border-warning/30 font-mono text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-warning")}>
               PLAN
             </Badge>
           </div>
@@ -1264,7 +1268,6 @@ function AccountIssueDocumentsSection({
                 documentKey={doc.key}
                 folded={isFolded}
                 onToggleFolded={() => toggleFoldedDocument(doc.key)}
-                sourceTrustSlot={<SourceTrustBadge sourceTrust={doc.sourceTrust} artifactLabel="document" />}
                 revisionMenu={{
                   open: revisionMenuOpenKey === doc.key,
                   onOpenChange: (open) => setRevisionMenuOpenKey(open ? doc.key : null),
@@ -1300,7 +1303,7 @@ function AccountIssueDocumentsSection({
                       size="icon-xs"
                       className={cn(
                         "text-muted-foreground transition-colors",
-                        isLocked && "text-amber-700 hover:text-amber-800 dark:text-amber-300 dark:hover:text-amber-200",
+                        isLocked && uiStyle("text-amber-700 hover:text-amber-800 dark:text-amber-300 dark:hover:text-amber-200", "text-warning hover:text-foreground"),
                       )}
                       title={isLocked ? "Unlock document" : "Lock document"}
                       aria-label={isLocked ? `Unlock ${doc.key} document` : `Lock ${doc.key} document`}
@@ -1310,7 +1313,7 @@ function AccountIssueDocumentsSection({
                       {isLocked ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />}
                     </Button>
                     ) : isLocked ? (
-                      <span title="Locked document" aria-label="Locked document" className="inline-flex h-6 w-6 items-center justify-center text-amber-700 dark:text-amber-300">
+                      <span title="Locked document" aria-label="Locked document" className={`inline-flex h-6 w-6 items-center justify-center ${uiStyle("text-amber-700 dark:text-amber-300", "text-warning")}`}>
                         <Lock className="h-3.5 w-3.5" />
                       </span>
                     ) : null}
@@ -1401,10 +1404,10 @@ function AccountIssueDocumentsSection({
                     </p>
                   ) : null}
                   {isHistoricalPreview && selectedHistoricalRevision && (
-                    <div className="rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-3">
+                    <div className={`rounded-md border ${uiStyle("border-amber-500/30 bg-amber-500/5", "border-warning/30 bg-warning-surface")} px-3 py-3`}>
                       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                         <div className="space-y-1">
-                          <p className="text-sm font-medium text-amber-800 dark:text-amber-200">
+                          <p className={uiStyle("text-sm font-medium text-amber-800 dark:text-amber-200", "text-sm font-medium text-warning")}>
                             Viewing revision {selectedHistoricalRevision.revisionNumber}
                           </p>
                           <p className="text-xs text-muted-foreground">
@@ -1438,10 +1441,10 @@ function AccountIssueDocumentsSection({
                     </div>
                   )}
                   {activeConflict && !isHistoricalPreview && (
-                    <div className="rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-3">
+                    <div className={`rounded-md border ${uiStyle("border-amber-500/30 bg-amber-500/5", "border-warning/30 bg-warning-surface")} px-3 py-3`}>
                       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                         <div className="space-y-1">
-                          <p className="text-sm font-medium text-amber-800 dark:text-amber-200">Out of date</p>
+                          <p className={uiStyle("text-sm font-medium text-amber-800 dark:text-amber-200", "text-sm font-medium text-warning")}>Out of date</p>
                           <p className="text-xs text-muted-foreground">
                             This document changed while you were editing. Your local draft is preserved and autosave is paused.
                           </p>
@@ -1514,44 +1517,47 @@ function AccountIssueDocumentsSection({
                     }`}
                   >
                     {(() => {
+                      const draftEditorProps = {
+                        value: displayedBody,
+                        onChange: (body: string) => {
+                          markDocumentDirty(doc.key);
+                          setDraft((current) =>
+                            current && current.key === doc.key && !current.isNew ? { ...current, body } : current);
+                        },
+                        ariaLabel: `Edit ${doc.title || doc.key}`,
+                        mentions,
+                        imageUploadHandler,
+                        onSubmit: () => void commitDraft(activeDraft ?? draft, { clearAfterSave: false, trackAutosave: true }),
+                      };
                       // Loading and error copy must never become editor input
                       // or annotation content. A blocked draft stays editable.
                       const renderedDocumentBody = waitingForLinkedRevision && !activeDraft ? null : isHistoricalPreview ? (
                         renderFoldableBody(displayedBody, documentBodyContentClassName, externalReferences, { documentKey: doc.key, revisionId: galleryRevisionId, currentIssueId: issue?.id })
                       ) : activeDraft ? (
-                        <MarkdownEditor
-                          value={displayedBody}
-                          onChange={(body) => {
-                            markDocumentDirty(doc.key);
-                            setDraft((current) => {
-                              if (current && current.key === doc.key && !current.isNew) {
-                                return { ...current, body };
-                              }
-                              return current;
-                            });
-                          }}
-                          placeholder="Markdown body"
-                          bordered={false}
-                          className="bg-transparent"
-                          contentClassName={documentBodyContentClassName}
-                          mentions={mentions}
-                          imageUploadHandler={imageUploadHandler}
-                          onSubmit={() => void commitDraft(activeDraft ?? draft, { clearAfterSave: false, trackAutosave: true })}
-                        />
+                        documentSubject.annotations && issue && annotationTarget?.kind !== "routine" ? (
+                          <IssueDocumentEditor
+                            issueId={documentSubject.annotations.issueId}
+                            document={doc}
+                            getDocument={() => sortedDocuments.find(({ key }) => key === doc.key) ?? doc}
+                            agentMap={agentMap}
+                            userProfileMap={userProfileMap}
+                            onFlush={() => commitDraft(activeDraft, { clearAfterSave: false, trackAutosave: true })}
+                            {...draftEditorProps}
+                          />
+                        ) : (
+                          <LazyDocumentEditor {...draftEditorProps} />
+                        )
                       ) : (
                         renderFoldableBody(displayedBody, documentBodyContentClassName, externalReferences, { documentKey: doc.key, revisionId: galleryRevisionId, currentIssueId: issue?.id })
                       );
 
-                      return documentSubject.annotations && (!waitingForLinkedRevision || activeDraft) ? (
+                      return documentSubject.annotations && !waitingForLinkedRevision && !activeDraft ? (
                         <IssueDocumentAnnotations
                           issueId={documentSubject.annotations.issueId}
                           target={annotationTarget}
                           doc={doc}
                           bodyMarkdown={displayedBody}
-                          draftDirty={Boolean(activeDraft) && (
-                            (activeDraft?.body ?? doc.body) !== doc.body
-                            || (autosaveDocumentKey === doc.key && (autosaveState === "saving" || autosaveState === "waiting"))
-                          )}
+                          draftDirty={false}
                           draftConflicted={Boolean(activeConflict)}
                           historicalPreview={isHistoricalPreview}
                           locationHash={location.hash}
@@ -1570,9 +1576,9 @@ function AccountIssueDocumentsSection({
                     <span
                       className={`text-(length:--text-micro) transition-opacity duration-150 ${
                         isHistoricalPreview
-                          ? "text-amber-700 dark:text-amber-300"
+                          ? uiStyle("text-amber-700 dark:text-amber-300", "text-warning")
                           : activeConflict
-                          ? "text-amber-700 dark:text-amber-300"
+                          ? uiStyle("text-amber-700 dark:text-amber-300", "text-warning")
                           : autosaveState === "error"
                             ? "text-destructive"
                             : "text-muted-foreground"

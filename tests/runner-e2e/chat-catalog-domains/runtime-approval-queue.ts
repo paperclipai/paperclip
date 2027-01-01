@@ -1,12 +1,14 @@
+import { answerInput } from "../chat-task-navigation.js";
 import { expect } from "@playwright/test";
 import { writeFile } from "node:fs/promises";
 import type { ActivityEvent } from "../../../packages/shared/src/types/activity.js";
 import type { IssueQueuedCommentQueue, IssueThreadInteraction } from "../../../packages/shared/src/types/issue.js";
 import { pollUntil } from "../api.js";
-import { submitTaskReply } from "../user-actions.js";
+import { holdAutomaticSteering, submitTaskReply } from "../user-actions.js";
 import { checks, type Entity } from "./internal-support.js";
 import { prepareRuntimeWorkerGate, readRuntimeTaskGate, releaseRuntimeWorker } from "./runtime-busy-worker.js";
-import { keyboardMoveQueuedMessageUp, runtimeQueueCases } from "./runtime-queue.js";
+import { keyboardMoveQueuedMessageUp, runtimeQueueCases, settledQueue } from "./runtime-queue.js";
+import { splitTaskReports, TASK_REPORT_QUIET_MS } from "./runtime-task-reports.js";
 import { runtimeDefinition, observeRuntime, runtimeObservation } from "./runtime-support.js";
 type PendingInputRun = { id?: string; status?: string; resultJson?: { nativeResult?: { reportedWorkDisposition?: string; continuation?: { kind?: string; idempotencyKey?: string };
   evidence?: Array<{ ref?: string }>; artifacts?: Array<{ ref?: string }> } } | null };
@@ -36,7 +38,7 @@ export function leadRelayEntries(queue: Pick<IssueQueuedCommentQueue, "entries">
 export function approvalResponseListing(queue: Pick<IssueQueuedCommentQueue, "entries">, questionId: string, leadId: string) {
   const bound = queue.entries.filter(row => row.source);
   if (bound.length === 1 && queue.entries.length === 1 && bound[0]!.source?.kind === "interaction" && bound[0]!.source.interactionId === questionId
-    && bound[0]!.canEdit === false && bound[0]!.canDiscard === false) return "listed" as const;
+    && bound[0]!.canEdit === false) return "listed" as const;
   if (bound.length === 0 && queue.entries.length > 0 && queue.entries.length === leadRelayEntries(queue, leadId).length) return "behind_lead_relay" as const;
   return null;
 }
@@ -88,11 +90,11 @@ export function gradeApprovalQueue(value: unknown) {
   "Exactly one actual path records Acorn on the bound question (the human's response control, or an attributed canonical response); editing, ordering and discarding ordinary messages cannot impersonate or cancel it.");
   const response = s.responseQueue as IssueQueuedCommentQueue, listing = response ? approvalResponseListing(response, question.id, o.leadId) : null;
   c.add("response-kept-apart-from-ordinary-queue", !!listing && listing === s.responseListing && (listing === "listed" ? s.responseListedImmutable === true : true),
-    "Once the person's messages are gone the queue holds either the uneditable, undiscardable Acorn response alone, or only the chat lead's own relay ahead of it; never a person's message or an editable copy of the answer.");
+    "Once the person's messages are gone the queue holds either the uneditable Acorn response alone, or only the chat lead's own relay ahead of it; never a person's message or an editable copy of the answer.");
   const relayRuns = Number(s.relayRunCount);
   c.add("response-own-delivery-semantics-and-once-only-admission", s.consumingRunCount === 1 && s.unexpectedSuccessorRunCount === 0 && Number.isInteger(relayRuns) && relayRuns >= 0 && relayRuns <= 1
     && s.responseNativeInputBound === true && s.queueEmptyAfterDelivery === true
-    && o.runs.length === 4 + relayRuns && o.runs.every(row => row.status === "succeeded") && o.tasks.length === 1 && s.actualAcornResult === true && s.initialWorkRetained === true,
+    && splitTaskReports(o.runs, { leadId: o.leadId, sourceId: s.sourceId, taskId: (s.task as Entity).id }).work.length === 4 + relayRuns && o.runs.every(row => row.status === "succeeded") && o.tasks.length === 1 && s.actualAcornResult === true && s.initialWorkRetained === true,
   "After the original owner settles, exactly one native continuation is bound to the answer and receives it; the only other worker turn allowed carries just the lead's relay; Acorn work is saved and earlier work kept.");
   return c.result();
 }
@@ -114,6 +116,9 @@ export const runtimeApprovalQueueCases = [runtimeDefinition("steering.approval-d
   const question = asked.questions[0]!, questionRunId = asked.runs[0]!.id;
   const source = ctx.input.page.url(); await ctx.input.page.goto(`/${ctx.input.fixtures.company.issuePrefix}/issues/${task.identifier ?? task.id}`, { waitUntil: "domcontentloaded" });
   const form = ctx.input.page.getByTestId("task-chat-composer-takeover"); await expect(form).toBeVisible(); await form.getByRole("button", { name: /^Dismiss / }).click();
+  // The page steers a person's message into a running turn by itself. This case edits, orders and discards waiting
+  // messages, so keep them waiting for as long as the page is open.
+  await holdAutomaticSteering(ctx.input.page);
   // An ordinary human message while the question stays open is normal discussion; it wakes Morgan into a new turn.
   await submitTaskReply(ctx.input.page, "Keep the hero section simple while the name is pending.");
   const busy = await pollUntil({ label: "Real Morgan turn active in its own tool process while the naming question stays pending", deadlineAt: Date.now() + 180_000,
@@ -135,8 +140,8 @@ export const runtimeApprovalQueueCases = [runtimeDefinition("steering.approval-d
     humanId: session.user.id, ordinaryQueueOwned: true, ordinaryQueuedBeforeAnswer: true };
 }, gradeApprovalQueue, {
   setupPolicy: runtimeQueueCases[0]!.setupPolicy, verifySetup: runtimeQueueCases[0]!.verifySetup,
-  authentication: "human-session", expectedRunCount: 5, minimumRunCount: 4, attemptTimeoutMs: 900_000, oracleVersion: "paperclip.chat-catalog.runtime.approval-delivery.v8",
-  sourceFiles: ["chat-catalog-domains/runtime-approval-queue.ts", "chat-catalog-domains/runtime-queue.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/runtime-support.ts", "chat-scenarios/steering.yaml"],
+  authentication: "human-session", expectedRunCount: 7, minimumRunCount: 4, attemptTimeoutMs: 900_000, oracleVersion: "paperclip.chat-catalog.runtime.approval-delivery.v11",
+  sourceFiles: ["chat-catalog-domains/runtime-approval-queue.ts", "chat-catalog-domains/runtime-queue.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/runtime-task-reports.ts", "chat-catalog-run-policy.ts", "user-actions.ts", "chat-scenarios/steering.yaml"],
   async act(ctx, state) {
     const canonicalPhase = await pollUntil({ label: "Canonical naming answer guidance while real worker remains active", deadlineAt: Date.now() + 150_000,
       load: async () => { await ctx.refreshIssue(); return { source: ctx.issue(), runs: await ctx.allRuns() }; },
@@ -155,7 +160,7 @@ export const runtimeApprovalQueueCases = [runtimeDefinition("steering.approval-d
       const reopen = ctx.input.page.getByRole("button", { name: /answer|respond|question/i }).filter({ hasText: /answer|respond/i });
       if (!(await ctx.input.page.getByTestId("task-chat-composer-takeover").isVisible())) await reopen.first().click();
       const form = ctx.input.page.getByTestId("task-chat-composer-takeover"); await expect(form).toBeVisible();
-      await form.getByTestId("question-text-answer-composer").locator('[contenteditable="true"],textarea').first().fill("Acorn");
+      await answerInput(form.getByTestId("question-text-answer-composer")).fill("Acorn");
       await form.getByRole("button", { name: /^(Submit|Send) answers$/ }).click(); state.humanAnswerSubmitted = true;
     }
     const answered = await pollUntil({ label: "Same real human naming interaction receives Acorn exactly once", deadlineAt: Date.now() + 20_000,
@@ -227,7 +232,10 @@ export const runtimeApprovalQueueCases = [runtimeDefinition("steering.approval-d
     await ctx.input.page.reload({ waitUntil: "domcontentloaded" });
     if (state.responseListing === "listed") {
       await expect(ctx.input.page.getByTestId(`task-chat-queued-message-${question.id}`)).toBeVisible();
-      await expect(ctx.input.page.getByTestId(`task-chat-queued-discard-${question.id}`)).toBeDisabled(); state.responseListedImmutable = true;
+      // The person who answered may withdraw their own waiting response; nobody may rewrite it. The control must match the queue.
+      const discard = ctx.input.page.getByTestId(`task-chat-queued-discard-${question.id}`);
+      if (response.entries.find(row => row.source)?.canDiscard) await expect(discard).toBeEnabled(); else await expect(discard).toBeDisabled();
+      state.responseListedImmutable = true;
     }
     await ctx.input.capture("actual-immutable-answer-queue", "Bound Acorn answer remains distinct from edited, reordered and removed ordinary comments", "runtime-approval-queue.png");
     state.initialMarker = `Earlier website work ${ctx.input.nonce}`;
@@ -240,10 +248,14 @@ export const runtimeApprovalQueueCases = [runtimeDefinition("steering.approval-d
         .map(row => ctx.input.api.get<FullRun>(`/api/heartbeat-runs/${row.id}`)));
       return { runs, later, split: classifyApprovalSuccessors(later, question.id, new Set(comments.filter(row => row.authorAgentId === leadId).map(row => row.id))) };
     };
-    const done = await pollUntil({ label: "One normal successor receives actual immutable name response", deadlineAt: Date.now() + 300_000,
+    state.sourceId = ctx.issue()!.id;
+    type Settling = Awaited<ReturnType<typeof successors>> & { queue: IssueQueuedCommentQueue; task: Entity };
+    const settled = settledQueue((v: Settling) => v.split.bound.length === 1 && v.runs.every(row => row.status === "succeeded") && v.queue.entries.length === 0 && v.task.status === "done", TASK_REPORT_QUIET_MS);
+    // Up to three worker turns run one after another here: the settling turn, the lead's relayed message, then the saved answer.
+    const done = await pollUntil({ label: "One normal successor receives actual immutable name response", deadlineAt: Date.now() + 480_000,
       load: async () => ({ ...(await successors()), queue: await ctx.input.api.get<IssueQueuedCommentQueue>(endpoint), task: await ctx.input.api.get<Entity>(`/api/issues/${task.id}`) }),
-      accept: v => v.split.bound.length === 1 && v.runs.every(row => row.status === "succeeded") && v.queue.entries.length === 0 && v.task.status === "done",
-      reject: v => v.runs.length > 5 || v.split.bound.length > 1 || v.split.other.length > 0 || v.runs.some(row => ["failed", "cancelled", "timed_out"].includes(row.status)) ? "Accepted decision delivery failed or replayed work" : undefined });
+      accept: settled,
+      reject: v => splitTaskReports(v.runs, { leadId, sourceId: state.sourceId, taskId: task.id }).work.length > 5 || v.split.bound.length > 1 || v.split.other.length > 0 || v.runs.some(row => ["failed", "cancelled", "timed_out"].includes(row.status)) ? "Accepted decision delivery failed or replayed work" : undefined });
     state.consumingRunCount = done.split.bound.length; state.consumerRunId = done.split.bound[0]; state.relayRunCount = done.split.relay.length;
     state.relayRunIds = done.split.relay; state.unexpectedSuccessorRunCount = done.split.other.length;
     const full = done.later.find(row => row.id === state.consumerRunId);

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { callResponsibilityTool, RESPONSIBILITIES_TURNED_OFF_MESSAGE } from "../services/responsibility-tools.js";
+import { callResponsibilityTool } from "../services/responsibility-tools.js";
+import { responsibilitiesOffGuidance } from "../services/responsibilities-disabled.js";
 
 const COMPANY = "11111111-1111-4111-8111-111111111111";
 const AREA = "22222222-2222-4222-8222-222222222222";
@@ -11,7 +12,7 @@ function rollup(overrides: Record<string, unknown> = {}) {
   return {
     health: "on_track", computedHealth: "on_track", healthOverridden: false, metric: null,
     statusSentence: "12 of 20 investors contacted, 60% of target", workSummary: [{ text: "2 tasks blocked" }],
-    projects: 1, routines: 2, openTasks: 3, blockedTasks: 2, agentTasks: 1, userTasks: 2, doneTasks: 4,
+    projects: 1, routines: 2, routineAgentIds: [], openTasks: 3, blockedTasks: 2, agentTasks: 1, userTasks: 2, doneTasks: 4,
     nextDueAt: null, overdueProjects: [], ...overrides,
   };
 }
@@ -174,7 +175,8 @@ describe("responsibility tools", () => {
       [`/companies/${COMPANY}/responsibility-links/lookup?routineId=${ROUTINE}`]: { status: 404, body: { error: "Responsibilities are not enabled", code: "responsibilities_disabled" } },
     });
     await expect(callResponsibilityTool({ ...base, name: "find_responsibilities_for", arguments: { kind: "routine", id: ROUTINE } }, api.fetcher))
-      .rejects.toMatchObject({ status: 404, message: RESPONSIBILITIES_TURNED_OFF_MESSAGE, details: { code: "responsibilities_disabled" } });
+      .rejects.toMatchObject({ status: 404, message: responsibilitiesOffGuidance("PAP"), details: { code: "responsibilities_disabled" } });
+    expect(responsibilitiesOffGuidance("PAP")).toContain("](/PAP/company/settings/instance/experimental)");
   });
 
   it("passes route denials through and refuses malformed input before calling the API", async () => {

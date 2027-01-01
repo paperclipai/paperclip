@@ -2,7 +2,8 @@ import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, userEvent, within } from "storybook/test";
 import type { ResponsibilityOverview } from "@paperclipai/shared";
 import { PrimaryAgentPresentationProvider } from "@/components/primary-agent/PrimaryAgentPresentation";
-import { Route, Routes } from "@/lib/router";
+import { Route, Routes, useParams } from "@/lib/router";
+import { useCompany } from "@/context/CompanyContext";
 import { Responsibilities } from "@/pages/Responsibilities";
 import {
   DASHBOARD_VIEW_STORAGE_KEY,
@@ -11,7 +12,7 @@ import {
   type ResponsibilityPageView,
 } from "@/lib/responsibility-views";
 import { OUTLINE_V2_COLLAPSED_STORAGE_KEY } from "@/lib/responsibility-outline-v2";
-import { ResponsibilityDetail } from "@/pages/ResponsibilityDetail";
+import { LegacyResponsibilityDetail } from "@/pages/ResponsibilityDetail";
 import { storybookAgents } from "../../fixtures/paperclipData";
 import {
   ALL_FIXTURE_AREAS,
@@ -24,6 +25,7 @@ import {
   standingCheckAutomationFixture,
   homeOverviewFixture,
   looseWorkFixture,
+  lpUpdatesStale,
   nothingMeasuredOverviewFixture,
   OUTLINE_DENSE_AREA_IDS,
   outlineDenseOverviewFixture,
@@ -41,7 +43,7 @@ import {
 import { METRIC_SET_FIXTURES, statusReportFixture } from "../../fixtures/responsibility-metrics";
 import { prepareFixtureApi, type FixtureState } from "../../support/capability-gaps/api";
 
-type Variant = "home" | "proposals" | "empty" | "allOnTrack" | "nothingMeasured" | "dense" | "outlineDense" | "outlineNoAreas";
+type Variant = "home" | "proposals" | "empty" | "allOnTrack" | "nothingMeasured" | "dense" | "outlineDense" | "outlineNoAreas" | "outlineRoutineAvatars";
 
 const OVERVIEWS: Record<Variant, ResponsibilityOverview> = {
   home: homeOverviewFixture,
@@ -56,6 +58,29 @@ const OVERVIEWS: Record<Variant, ResponsibilityOverview> = {
   dense: denseBoardOverviewFixture,
   outlineDense: outlineDenseOverviewFixture,
   outlineNoAreas: outlineNoAreasOverviewFixture,
+  outlineRoutineAvatars: responsibilityOverviewFixture(
+    [
+      { ...fundraisingBehind, rollup: { ...fundraisingBehind.rollup, routines: 3, routineAgentIds: ["agent-codex", "agent-qa", "agent-cto"] } },
+      lpUpdatesStale,
+      { ...portfolioOnTrack, rollup: { ...portfolioOnTrack.rollup, routines: 2, routineAgentIds: ["agent-cto", "agent-qa"] } },
+      responsibilityFixture({
+        id: "resp-single-routine",
+        areaId: portfolioOnTrack.areaId,
+        title: "Security reviews",
+        standard: "Every dependency vulnerability is triaged within 24 hours.",
+        rollup: { routines: 1, routineAgentIds: ["agent-codex"] },
+      }),
+      responsibilityFixture({
+        id: "resp-no-routine-team",
+        areaId: "area-team",
+        title: "Hiring",
+        standard: "Two senior engineers have accepted offers by the end of the quarter.",
+        rollup: { routines: 0, routineAgentIds: [] },
+      }),
+    ],
+    [],
+    { loose: EMPTY_LOOSE_WORK },
+  ),
 };
 
 /** Opens a page in one of its views, as if the person had chosen it; restores the previous choice after. */
@@ -105,6 +130,13 @@ function chooseOutlineV2(collapsed: readonly string[] = []) {
 
 const primaryAgent = storybookAgents[0]!;
 
+function LegacyResponsibilityDetailRoute() {
+  const { responsibilityId } = useParams<{ responsibilityId: string }>();
+  const { selectedCompanyId } = useCompany();
+  if (!selectedCompanyId || !responsibilityId) return null;
+  return <LegacyResponsibilityDetail responsibilityId={responsibilityId} selectedCompanyId={selectedCompanyId} />;
+}
+
 function ResponsibilitiesSurface() {
   return (
     <PrimaryAgentPresentationProvider
@@ -112,7 +144,7 @@ function ResponsibilitiesSurface() {
     >
       <Routes>
         <Route path="/PAP/responsibilities" element={<Responsibilities />} />
-        <Route path="/PAP/responsibilities/:responsibilityId" element={<ResponsibilityDetail />} />
+        <Route path="/PAP/responsibilities/:responsibilityId" element={<LegacyResponsibilityDetailRoute />} />
         {/* Where the Dashboard's composer lands; the Chat page itself has its own stories. */}
         <Route path="/PAP/chats/:agentRef" element={<p data-story-chat-landing="">Opened the chat.</p>} />
       </Routes>
@@ -729,10 +761,32 @@ export const DashboardOutlineV2: Story = {
     const fundraising = await canvas.findByRole("button", { name: "Fundraising", expanded: true });
     await expect(canvas.getByRole("link", { name: fundraisingBehind.standard! })).toBeInTheDocument();
     await expect(canvas.queryByText(/Behind|At risk|On track|Not measured/)).not.toBeInTheDocument();
+    await expect(canvasElement.querySelector('[data-responsibility-id="resp-fundraising"] [data-routine-agents="agent-codex"]')).toBeInTheDocument();
+    await expect(canvasElement.querySelector('[data-responsibility-id="resp-lp-updates"] [data-routine-agents]')).toBeNull();
     await userEvent.click(fundraising);
     await expect(canvas.getByRole("button", { name: "Fundraising", expanded: false })).toBeInTheDocument();
     await userEvent.click(canvas.getByRole("button", { name: "Fundraising", expanded: false }));
+
+    const filterButton = canvas.getByRole("button", { name: "Filter responsibilities" });
+    await userEvent.click(filterButton);
+    const body = within(canvasElement.ownerDocument.body);
+    await userEvent.click(await body.findByRole("checkbox", { name: "Has routines" }));
+    await expect(canvas.getByRole("link", { name: fundraisingBehind.standard! })).toBeInTheDocument();
+    await expect(canvas.queryByRole("link", { name: lpUpdatesStale.standard! })).not.toBeInTheDocument();
+    await userEvent.click(body.getByRole("checkbox", { name: "No routines" }));
+    await expect(canvas.getByRole("link", { name: lpUpdatesStale.standard! })).toBeInTheDocument();
+    await expect(canvas.queryByRole("link", { name: fundraisingBehind.standard! })).not.toBeInTheDocument();
+    await userEvent.click(body.getByRole("button", { name: "Clear" }));
+    await expect(canvas.getByRole("link", { name: fundraisingBehind.standard! })).toBeInTheDocument();
+    await expect(canvas.getByRole("link", { name: lpUpdatesStale.standard! })).toBeInTheDocument();
   },
+};
+
+/** Dashboard, Outline v2: rows with 1, 2, and 3 slightly overlapping routine-agent avatars alongside rows with no routines. */
+export const DashboardOutlineV2RoutineAvatars: Story = {
+  name: "Dashboard view: Outline v2, routine avatars & filter",
+  parameters: { variant: "outlineRoutineAvatars" satisfies Variant },
+  beforeEach: chooseOutlineV2(),
 };
 
 /** Dashboard, Outline v2, dense: 46 responsibilities in 22 areas, long sentences wrapping, titles where there is no sentence. */

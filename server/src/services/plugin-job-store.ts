@@ -31,7 +31,7 @@ import { writePluginJobChange, type PluginJobDatabase } from "./plugin-job-work-
  * @see PLUGIN_SPEC.md §21.3 — `plugin_jobs` / `plugin_job_runs` tables
  */
 
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { plugins, pluginJobs, pluginJobRuns } from "@paperclipai/db";
 import type {
@@ -63,6 +63,8 @@ export interface CreateJobRunInput {
   pluginId: string;
   /** What triggered this run. */
   trigger: PluginJobRunTrigger;
+  /** Optional initial log lines (e.g., owning controller boot tag). */
+  logs?: string[];
 }
 
 /**
@@ -155,54 +157,44 @@ export function pluginJobStore(db: PluginJobDatabase) {
           .from(pluginJobs)
           .where(eq(pluginJobs.pluginId, pluginId));
 
-        const existingByKey = new Map(
-          existingJobs.map((j) => [j.jobKey, j]),
-        );
-
-        const declaredKeys = new Set<string>();
-
-        // Upsert each declared job
+        // Deduplicate and process the sorted union of declared and existing keys
+        // in one pass so concurrent syncs (including mixed upsert + pause sets)
+        // acquire row locks in deterministic ascending jobKey order without deadlocks.
+        const existingByKey = new Map(existingJobs.map((j) => [j.jobKey, j]));
+        const declaredByKey = new Map<string, string>();
         for (const decl of declarations) {
-          declaredKeys.add(decl.jobKey);
-
-          const existing = existingByKey.get(decl.jobKey);
-          const schedule = decl.schedule ?? "";
-
-          if (existing) {
-            // Update schedule if it changed; re-activate if it was paused
-            const updates: Record<string, unknown> = {
-              updatedAt: new Date(),
-            };
-            if (existing.schedule !== schedule) {
-              updates.schedule = schedule;
-              updates.nextRunAt = null;
-            }
-            if (existing.status === "paused") {
-              updates.status = "active";
-            }
-
-            await db
-              .update(pluginJobs)
-              .set(updates)
-              .where(eq(pluginJobs.id, existing.id));
-          } else {
-            // Insert new job
-            await db.insert(pluginJobs).values({
-              pluginId,
-              jobKey: decl.jobKey,
-              schedule,
-              status: "active",
-            });
-          }
+          declaredByKey.set(decl.jobKey, decl.schedule ?? "");
         }
+        const sortedAllKeys = [...new Set([...declaredByKey.keys(), ...existingByKey.keys()])].sort();
 
-        // Pause jobs that are no longer declared in the manifest
-        for (const existing of existingJobs) {
-          if (!declaredKeys.has(existing.jobKey) && existing.status !== "paused") {
+        for (const jobKey of sortedAllKeys) {
+          const schedule = declaredByKey.get(jobKey);
+          if (schedule !== undefined) {
             await db
-              .update(pluginJobs)
-              .set({ status: "paused", updatedAt: new Date() })
-              .where(eq(pluginJobs.id, existing.id));
+              .insert(pluginJobs)
+              .values({
+                pluginId,
+                jobKey,
+                schedule,
+                status: "active",
+              })
+              .onConflictDoUpdate({
+                target: [pluginJobs.pluginId, pluginJobs.jobKey],
+                set: {
+                  schedule,
+                  nextRunAt: sql`case when ${pluginJobs.schedule} = ${schedule} then ${pluginJobs.nextRunAt} else null end`,
+                  status: sql`case when ${pluginJobs.status} = 'paused' then 'active' else ${pluginJobs.status} end`,
+                  updatedAt: new Date(),
+                },
+              });
+          } else {
+            const existing = existingByKey.get(jobKey);
+            if (existing && existing.status !== "paused") {
+              await db
+                .update(pluginJobs)
+                .set({ status: "paused", updatedAt: new Date() })
+                .where(eq(pluginJobs.id, existing.id));
+            }
           }
         }
       });
@@ -369,6 +361,7 @@ export function pluginJobStore(db: PluginJobDatabase) {
             pluginId: input.pluginId,
             trigger: input.trigger,
             status: "queued",
+            ...(input.logs && input.logs.length > 0 ? { logs: input.logs } : {}),
           })
           .returning();
 

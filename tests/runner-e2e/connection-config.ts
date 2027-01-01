@@ -61,7 +61,19 @@ export function parseConnectionConfig(input: unknown): ConnectionConfig {
 }
 
 /** Only harness-owned error codes may enter a retained report. */
-export class ConnectionFailure extends Error {}
+export class ConnectionFailure extends Error {
+  constructor(message?: string, readonly requestDiagnostic?: Readonly<{
+    method: string;
+    operation: string;
+    cause: string;
+    attempt: number;
+  }>) { super(message); }
+}
+
+/** Providers may load their own copy of this class. */
+export function isConnectionFailure(error: unknown): error is Error {
+  return error instanceof ConnectionFailure || error instanceof Error && error.constructor?.name === "ConnectionFailure";
+}
 
 /** A dropped connection or a gateway, throttling or timeout status. A read that
  * failed this way is safe to repeat; nothing else is. */

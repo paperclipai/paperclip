@@ -10,6 +10,8 @@ import {
   companySecrets,
   connectionGrants,
   createDb,
+  toolApplications,
+  toolConnections,
   userSecretDefinitions,
 } from "@paperclipai/db";
 import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
@@ -91,6 +93,28 @@ describeEmbeddedPostgres("secretService user secrets that hold a connection's si
     expect(await secretStatus(secretId)).toBe("active");
     const [definition] = await db.select().from(userSecretDefinitions).where(eq(userSecretDefinitions.id, definitionId));
     expect(definition).toMatchObject({ status: "active", deletedAt: null });
+  });
+
+  it("protects a connected company credential from the Secrets delete action", async () => {
+    const [company] = await db.insert(companies).values({
+      name: "Company sign-in fixture", issuePrefix: "SIGNIN",
+    }).returning();
+    const svc = secretService(db);
+    const secret = await svc.create(company.id, {
+      name: "Shared connection token", provider: "local_encrypted", value: "synthetic-company-token",
+    });
+    const [application] = await db.insert(toolApplications).values({
+      companyId: company.id, name: "Billing", type: "rest_api",
+    }).returning();
+    await db.insert(toolConnections).values({
+      companyId: company.id, applicationId: application.id, name: "Billing API", uid: "billing",
+      transport: "rest_api", authKind: "api_key",
+      credentialSecretRefs: [{ configPath: "apiKey", secretId: secret.id }],
+    });
+
+    await expect(svc.remove(secret.id, { protectConnectionSignIn: true }))
+      .rejects.toMatchObject({ status: 409, details: { code: "secret_used_by_connection" } });
+    expect(await secretStatus(secret.id)).toBe("active");
   });
 
   it("refuses to disable the secret while the account is connected", async () => {

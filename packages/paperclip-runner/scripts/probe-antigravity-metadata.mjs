@@ -24,11 +24,11 @@ function probeLimits(options) {
 }
 
 /** No ambient credentials, proxy, hooks, Python, Node, or configuration variables. */
-export function antigravityMetadataEnvironment(root, runtimeDirectory) {
+export function antigravityMetadataEnvironment(root, _runtimeDirectory) {
   return {
     PATH: "/usr/bin:/bin", HOME: join(root, "home"), GEMINI_HOME: join(root, "gemini"),
     XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"),
-    TMPDIR: join(root, "tmp"), AGY_ACP_FORCE_FILE_STORAGE: "1", ANTIGRAVITY_HARNESS_PATH: join(runtimeDirectory, "localharness_external"),
+    TMPDIR: join(root, "tmp"), AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", AGY_CLI_DISABLE_AUTO_UPDATE: "1",
     NO_COLOR: "1", LANG: "en_US.UTF-8",
   };
 }
@@ -155,29 +155,28 @@ export async function stopAntigravityMetadataChild(child, { eofTimeoutMs = 500, 
 }
 
 function safeMetadata(result, distribution) {
-  if (result.protocolVersion !== 1 || !plainObject(result.agentInfo) || result.agentInfo.name !== "antigravity-acp") throw new Error("antigravity_initialize_identity_mismatch");
+  if (result.protocolVersion !== 1 || !plainObject(result.agentInfo) || result.agentInfo.name !== "Antigravity ACP Server") throw new Error("antigravity_initialize_identity_mismatch");
   if (result.agentInfo.version !== distribution.version) throw new Error("antigravity_initialize_version_mismatch");
   if (!plainObject(result.agentCapabilities) || !Array.isArray(result.authMethods)) throw new Error("antigravity_malformed_initialize_capabilities");
   const capabilities = result.agentCapabilities;
-  if (distribution.patchVersion && capabilities._meta?.antigravity?.paperclipAdmission !== 1) throw new Error("antigravity_native_admission_patch_not_advertised");
   const flag = (object, key) => plainObject(object) && object[key] === true;
   const present = (object, key) => plainObject(object) && Object.hasOwn(object, key) && plainObject(object[key]);
   return {
-    schema: "paperclip.antigravity_metadata_probe.v1", version: distribution.version, patchVersion: distribution.patchVersion,
-    platform: distribution.platform, architecture: distribution.architecture, archiveSha256: distribution.archiveSha256, vendorClosureSha256: distribution.vendorClosureSha256,
-    closureSha256: distribution.closureSha256, admissionSourceSha256: distribution.admissionSourceSha256,
-    protocolVersion: 1, agentInfo: { name: "antigravity-acp", title: "Google Antigravity", version: distribution.version },
+    schema: "paperclip.antigravity_metadata_probe.v1", version: distribution.version, build: distribution.build,
+    platform: distribution.platform, architecture: distribution.architecture, archiveSha256: distribution.archiveSha256,
+    closureSha256: distribution.closureSha256,
+    protocolVersion: 1, agentInfo: { name: "Antigravity ACP Server", title: "Google Antigravity", version: distribution.version },
     agentCapabilities: {
       loadSession: flag(capabilities, "loadSession"),
       promptCapabilities: Object.fromEntries(["image", "audio", "embeddedContext"].map(key => [key, flag(capabilities.promptCapabilities, key)])),
       mcpCapabilities: Object.fromEntries(["http", "sse"].map(key => [key, flag(capabilities.mcpCapabilities, key)])),
       sessionCapabilities: Object.fromEntries(["list", "resume"].map(key => [key, present(capabilities.sessionCapabilities, key)])),
       logout: present(capabilities.auth, "logout"),
-      antigravity: { tier: flag(capabilities._meta?.antigravity, "tier"), systemPromptAppend: flag(capabilities._meta?.antigravity?.systemPrompt, "append"), paperclipAdmission: 1 },
+      antigravity: { tier: flag(capabilities._meta?.antigravity, "tier"), systemPromptAppend: flag(capabilities._meta?.antigravity?.systemPrompt, "append") },
     },
     authMethodIds: AUTH_METHOD_IDS.filter(id => result.authMethods.some(method => plainObject(method) && method.id === id)),
     requestsSent: ["initialize"], authenticateRequestsSent: 0, sessionRequestsSent: 0, promptRequestsSent: 0,
-    inferenceVerified: false, qualification: "pending",
+    inferenceVerified: false, qualification: "qualified",
   };
 }
 
@@ -192,7 +191,7 @@ export async function probeAntigravityMetadata(options = {}) {
   try {
     const env = antigravityMetadataEnvironment(root, runtimeDirectory);
     for (const key of ["HOME", "GEMINI_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "TMPDIR"]) await mkdir(env[key], { mode: 0o700 });
-    child = spawn(join(runtimeDirectory, distribution.executable), distribution.args, { cwd: root, env, stdio: "pipe", detached: true });
+    child = spawn(join(runtimeDirectory, distribution.executable), [...distribution.args, "--gemini-dir", env.GEMINI_HOME, "--disable-telemetry"], { cwd: root, env, stdio: "pipe", detached: true });
     rpc = createAntigravityMetadataRpc(child, limits);
     result = safeMetadata(await rpc.initialize(), distribution);
   } catch (error) {

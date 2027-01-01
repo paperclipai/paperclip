@@ -80,8 +80,8 @@ describe("myValueState", () => {
 });
 
 describe("secretStatusTone", () => {
-  it("uses emerald for active and muted for disabled", () => {
-    expect(secretStatusTone("active")).toContain("emerald");
+  it("uses success for active and muted for disabled", () => {
+    expect(secretStatusTone("active")).toContain("success");
     expect(secretStatusTone("disabled")).toContain("muted");
   });
 });

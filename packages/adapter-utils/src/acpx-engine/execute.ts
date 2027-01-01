@@ -1,4 +1,7 @@
+import { withoutServerEnvironmentMarker } from "../remote-command-environment.js";
 import { managedAiSessionFingerprintConfig } from "../managed-ai-runtime-env.js";
+import { findWithinFolder, isOutsideFolderError, readFileWithinFolder, readInstructionsFile, replaceFileWithinFolder } from "../folder-files.js";
+import { assertHostProcessAllowed, hostProcessesRestricted, serverEnvironmentForRuns } from "../host-process-policy.js";
 import { createWorkspaceRestoreTeardown } from "../workspace-restore-teardown.js";
 import { isOpenRouterUrl, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
 import { prepareAcpxCodexObservabilityHome } from "../codex-observability-home.js";
@@ -31,6 +34,7 @@ import {
   formatAdapterExecutionTimeoutErrorMessage,
   formatAdapterExecutionTimeoutStartLogLine,
   ensureAdapterExecutionTargetLocalWorkspace,
+  filterRuntimeMcpServersForExecutionTarget,
   prepareAdapterExecutionTargetRuntime,
   readAdapterExecutionTarget,
   resolveAdapterExecutionTargetTimeout,
@@ -113,6 +117,7 @@ import {
   type AcpRuntimeStatus,
   type AcpRuntimeTurn,
   type AcpRuntimeTurnResult,
+  type AcpRuntimeTurnResultError,
   type AcpRuntimeUsageBreakdown,
   type AcpRuntimeUsageCost,
 } from "acpx/runtime";
@@ -395,6 +400,16 @@ export type AcpxTerminalFailureClassification = Pick<
   "errorCode" | "errorFamily" | "retryNotBefore"
 >;
 
+export interface AcpxCompactionLoopTrip {
+  code: string;
+  message: string;
+}
+
+export interface AcpxCompactionLoopGuard {
+  observeEvent: (event: AcpRuntimeEvent) => AcpxCompactionLoopTrip | null;
+  isExhaustedFailureMessage?: (message: string | null | undefined) => boolean;
+}
+
 export interface AcpxEngineExecutorOptions {
   createRuntime?: AcpxRuntimeFactory;
   now?: () => number;
@@ -403,6 +418,11 @@ export interface AcpxEngineExecutorOptions {
     failure: AcpxTerminalSessionFailure,
     now: Date,
   ) => AcpxTerminalFailureClassification | null;
+  classifyOutputSafetyNotice?: (
+    event: Pick<Extract<AcpRuntimeEvent, { type: "text_delta" }>, "tag" | "text" | "messageId">,
+  ) => { eventType: string; title: string } | null;
+  /** Provider-owned guard for detecting unproductive compaction loops or context-window exhaustion. */
+  createCompactionLoopGuard?: () => AcpxCompactionLoopGuard;
   /**
    * The bound on how long the fail-fast seam waits for a cooperative
    * `turn.cancel()` after a latched terminal sandbox duplex-channel loss,
@@ -577,12 +597,18 @@ export function buildSessionFingerprint(identity: SessionFingerprintIdentity): s
   return shortHash(identity);
 }
 
+const SESSION_FILE_NAME_MAX_BYTES = 143;
+const LONGEST_SESSION_FILE_SUFFIX = ".stream.1024.ndjson";
+export const SESSION_KEY_MAX_ENCODED_LENGTH = SESSION_FILE_NAME_MAX_BYTES - LONGEST_SESSION_FILE_SUFFIX.length;
+
 /**
  * Build the session key from the fingerprint and the outer-key identity. The key
  * form is `paperclip:companyId:agentId:taskKey:fingerprint`.
  */
 export function buildSessionKey(identity: SessionKeyIdentity, fingerprint: string): string {
-  return `paperclip:${identity.companyId}:${identity.agentId}:${identity.taskKey}:${fingerprint}`;
+  const key = `paperclip:${identity.companyId}:${identity.agentId}:${identity.taskKey}:${fingerprint}`;
+  if (encodeURIComponent(key).length <= SESSION_KEY_MAX_ENCODED_LENGTH) return key;
+  return `paperclip:sha256:${createHash("sha256").update(key).digest("hex").slice(0, 32)}`;
 }
 
 // ACPX runs inside the long-lived Paperclip server process. A local child needs
@@ -950,7 +976,7 @@ function geminiAcpCommandTokens(commandShell: string): string[] | null {
 
 async function normalizeGeminiAcpCommandShell(commandShell: string, env: NodeJS.ProcessEnv): Promise<string> {
   const tokens = geminiAcpCommandTokens(commandShell);
-  if (!tokens) return commandShell;
+  if (!tokens || await hostProcessesRestricted()) return commandShell;
   let versionParts: number[] | null = null;
   try {
     const { stdout } = await execFileAsync(tokens[0], ["--version"], {
@@ -1356,8 +1382,9 @@ async function prepareCodexSkillRuntime(input: {
     typeof process.env.CODEX_HOME === "string" && process.env.CODEX_HOME.trim().length > 0
       ? path.resolve(process.env.CODEX_HOME.trim())
       : path.join(os.homedir(), ".codex");
+  const serverEnv = await serverEnvironmentForRuns();
   const apiKey = input.env.OPENAI_API_KEY?.trim() || input.env.CODEX_API_KEY?.trim()
-    || process.env.OPENAI_API_KEY?.trim() || process.env.CODEX_API_KEY?.trim();
+    || serverEnv.OPENAI_API_KEY?.trim() || serverEnv.CODEX_API_KEY?.trim();
   // Keep API-key auth separate from the company home used by subscription
   // agents, so one agent cannot switch another agent's login on its next turn.
   const managedCodexHome = apiKey
@@ -1651,6 +1678,7 @@ interface PaperclipClaudeSettingsResult {
   additionalDirectories: string[];
   defaultMode: string;
   overrodeDontAsk: boolean;
+  isWritten: boolean;
 }
 
 function uniqueSorted(values: Array<string | null | undefined>): string[] {
@@ -1688,7 +1716,12 @@ async function preparePaperclipClaudeSettings(input: {
   ]);
 
   let existing: Record<string, unknown> = {};
-  const existingRaw = await fs.readFile(filePath, "utf8").catch(() => null);
+  if (input.persist) await fs.mkdir(input.cwd, { recursive: true });
+  const claudeDir = await findWithinFolder(input.cwd, ".claude", "inside").then(({ relative }) => relative,
+    (error) => isOutsideFolderError(error) ? null : ".claude");
+  const settingsFile = claudeDir === null ? null : path.posix.join(claudeDir, "settings.local.json");
+  const existingRaw = settingsFile
+    ? await readFileWithinFolder(input.cwd, settingsFile, "inside").then(({ bytes }) => bytes.toString("utf8"), () => null) : null;
   if (existingRaw) {
     try {
       const parsed = JSON.parse(existingRaw);
@@ -1725,17 +1758,15 @@ async function preparePaperclipClaudeSettings(input: {
     defaultMode,
   };
   const next: Record<string, unknown> = { ...existing, permissions: nextPermissions };
-  if (input.persist) await writeFileAtomically({
-    target: filePath,
-    contents: `${JSON.stringify(next, null, 2)}\n`,
-    mode: 0o600,
-  });
+  const isWritten = input.persist && settingsFile !== null;
+  if (isWritten) await replaceFileWithinFolder(input.cwd, settingsFile, Buffer.from(`${JSON.stringify(next, null, 2)}\n`), 0o600);
   return {
     filePath,
     allow: mergedAllow,
     additionalDirectories: mergedAdditionalDirectories,
     defaultMode,
     overrodeDontAsk,
+    isWritten,
   };
 }
 
@@ -2017,7 +2048,11 @@ async function buildRuntime(input: {
   const requestedModel = asString(config.model, "").trim();
   const requestedThinkingEffort = normalizeRequestedThinkingEffort(config);
   const fastMode = acpxAgent === "codex" && config.fastMode === true;
-  const runtimeMcpServers = input.ctx.runtimeMcp?.getServers() ?? [];
+  const runtimeMcpServers = filterRuntimeMcpServersForExecutionTarget(
+    input.ctx.runtimeMcp?.getServers() ?? [],
+    executionTarget,
+    input.ctx.authToken,
+  );
   const mcpIdentity = runtimeMcpServers.map(({ name, url, connectionId }) => ({
     name,
     url,
@@ -2112,8 +2147,9 @@ async function buildRuntime(input: {
     // are absent from tempKeysApplied and keep their compatibility protection.
     if (!scratchKeys.has(key) || value !== scratch.dir) resolvedAdapterEnv[key] = value;
   }
-  if (acpxAgent === "claude" && isOpenRouterUrl(env.ANTHROPIC_BASE_URL ?? process.env.ANTHROPIC_BASE_URL)) {
-    env.ANTHROPIC_CUSTOM_HEADERS = openRouterClaudeHeaders(env.ANTHROPIC_CUSTOM_HEADERS ?? process.env.ANTHROPIC_CUSTOM_HEADERS);
+  const serverEnv = await serverEnvironmentForRuns();
+  if (acpxAgent === "claude" && isOpenRouterUrl(env.ANTHROPIC_BASE_URL ?? serverEnv.ANTHROPIC_BASE_URL)) {
+    env.ANTHROPIC_CUSTOM_HEADERS = openRouterClaudeHeaders(env.ANTHROPIC_CUSTOM_HEADERS ?? serverEnv.ANTHROPIC_CUSTOM_HEADERS);
     resolvedAdapterEnv.ANTHROPIC_CUSTOM_HEADERS = env.ANTHROPIC_CUSTOM_HEADERS;
   }
   if (authToken) env.PAPERCLIP_API_KEY = authToken;
@@ -2190,7 +2226,10 @@ async function buildRuntime(input: {
       companyId: agent.companyId,
       persist: !sshWorkspaceInPlace,
     });
-    if (!sshWorkspaceInPlace) skillCommandNotes.push(
+    if (!sshWorkspaceInPlace && !paperclipClaudeSettings.isWritten) {
+      await input.ctx.onLog("stderr", "[paperclip] .claude is a link that points outside the workspace, so Paperclip does not use or change the Claude settings there. Replace the link with a real folder to use them.\n");
+    }
+    if (paperclipClaudeSettings.isWritten) skillCommandNotes.push(
       `Wrote Paperclip-managed Claude settings to ${paperclipClaudeSettings.filePath} (defaultMode=${paperclipClaudeSettings.defaultMode}${
         paperclipClaudeSettings.overrodeDontAsk ? "; overrode user dontAsk" : ""
       }, +${paperclipClaudeSettings.additionalDirectories.length} read root(s), +${paperclipClaudeSettings.allow.length} allow rule(s)).`,
@@ -2255,6 +2294,7 @@ async function buildRuntime(input: {
     executionTarget?.kind === "remote" &&
     (executionTarget.transport === "sandbox" ? Boolean(executionTarget.runner) : executionTarget.spec.useHostAuth === false && Boolean(config.managedAiConnection)) &&
     Boolean(agentCommandShell);
+  if (!useRemoteProcessSession) await assertHostProcessAllowed();
   if (acpxAgent === "gemini" && agentCommandShell) {
     const normalized = await normalizeGeminiAcpCommandShell(
       agentCommandShell,
@@ -2868,7 +2908,7 @@ function resolveRuntimeEnv(
     platform?: typeof process.platform;
   },
 ): Record<string, string> {
-  const inheritedEnv = options.inheritedEnv ?? process.env;
+  const inheritedEnv = withoutServerEnvironmentMarker(options.inheritedEnv ?? process.env);
   const projectedHostEnv = projectAcpxInheritedHostEnvironment(
     inheritedEnv,
     acpxAgent,
@@ -3080,22 +3120,30 @@ class HandshakeAbandonmentFence {
  * orders, every later read still reports it, so a loss that happened before
  * this call started polling is still caught on the first tick.
  */
+const PREPARE_ABANDONED = Symbol("acpx_prepare_abandoned");
+
 function guardEnsureSession(params: {
+  prepare?: (isAbandoned: () => boolean) => Promise<void>;
   call: () => Promise<AcpRuntimeHandle>;
   fence: HandshakeAbandonmentFence;
   isTransportLost: () => boolean;
   onLateHandleAfterSeal: (handle: AcpRuntimeHandle) => void;
   onLateRejection: () => void;
 }): Promise<AcpRuntimeHandle> {
-  const sessionPromise = params.call();
   let outcome: "pending" | "session" | "guard" = "pending";
+  const isAbandoned = () => outcome === "guard";
+  const sessionPromise: Promise<AcpRuntimeHandle | typeof PREPARE_ABANDONED> = params.prepare
+    ? params.prepare(isAbandoned).then<AcpRuntimeHandle | typeof PREPARE_ABANDONED>(() =>
+        isAbandoned() ? PREPARE_ABANDONED : params.call(),
+      )
+    : params.call();
 
   // Attached the moment the promise exists. A guard-won race still leaves
   // this promise observed for as long as it takes to settle, so it can never
   // raise an unhandled rejection.
   sessionPromise.then(
     (handle) => {
-      if (outcome !== "guard") return;
+      if (outcome !== "guard" || handle === PREPARE_ABANDONED) return;
       if (params.fence.isSealed) {
         params.onLateHandleAfterSeal(handle);
       } else {
@@ -3128,7 +3176,7 @@ function guardEnsureSession(params: {
     }, ACPX_HANDSHAKE_TRANSPORT_POLL_MS);
     sessionPromise.then(
       (handle) => {
-        if (settled) return;
+        if (settled || handle === PREPARE_ABANDONED) return;
         settled = true;
         outcome = "session";
         clearTimeout(timer);
@@ -3199,7 +3247,7 @@ async function buildPrompt(ctx: AdapterExecutionContext, resumedSession: boolean
   const commandNotes: string[] = [];
   if (instructionsFilePath) {
     try {
-      const instructionsContents = await fs.readFile(instructionsFilePath, "utf8");
+      const instructionsContents = await readInstructionsFile(ctx, instructionsFilePath);
       instructionsPrefix =
         `${instructionsContents}\n\n` +
         `The above agent instructions were loaded from ${instructionsFilePath}. ` +
@@ -3457,6 +3505,96 @@ export function summarizeAcpStopActivity(
 function resultErrorMessage(result: AcpRuntimeTurnResult): string | null {
   if (result.status !== "failed") return null;
   return result.error.message;
+}
+
+// A capacity / session-cap / usage-limit failure — e.g. "You've hit your
+// session limit · resets 11pm". It shares the `acpx_turn_failed` code with a
+// transport stall but must NOT be retried on a short backoff: the wall clears
+// on the provider's own schedule (#10344). The adapter classifiers move the
+// wording they recognise onto `provider_quota`; anything cap-like they do not
+// recognise is vetoed here so it can never be relabelled transient. The
+// "resets" alternative is anchored to a clock time so it cannot swallow a
+// "connection reset" transport stall below.
+const ACPX_CAPACITY_CAP_RE =
+  /(?:hit your (?:session|usage|weekly|daily|monthly|plan|account)\b|(?:session|usage|weekly|daily|monthly|plan|account|message|token|credit)\s+limit\b|usage limit|\bquota\b|at capacity|capacity limit|out of (?:credits?|usage)|resets?\s+(?:at\s+)?(?:\d|midnight|noon|tomorrow|today))/i;
+
+// The mid-stream transport-stall subclass of a failed ACPX turn: a transport
+// interruption that ended the turn with no terminal answer — the observed
+// "Response stalled mid-stream", an idle / PING-ack stall, or a connection
+// reset. It is very likely to succeed on a later attempt, which is exactly
+// what the server's bounded transient-retry ladder exists for.
+const ACPX_TRANSPORT_STALL_RE =
+  /(?:response[\s_-]?stalled|stalled[\s_-]?mid[\s_-]?stream|mid[\s_-]?stream[\s_-]?stall|(?:stream|response|turn)[\s_-]?stalled|stream[\s_-]?(?:stall|idle)|idle[\s_-]?timeout|no ping ack|stalled ping|transport[\s_-]?(?:stall|lost|closed|reset)|connection[\s_-]?reset|connection[\s_-]?dropped|connection[\s_-]?closed?\b|econnreset|socket hang ?up|premature[\s_-]?(?:close|end)|unexpected end of (?:stream|json|data|input)|stream[\s_-]?(?:closed|ended)[\s_-]?(?:unexpectedly|prematurely)|\bgoaway\b)/i;
+
+const GENERIC_TERMINAL_SESSION_FAILURE_TITLE_RE =
+  /^(?:The model provider reported an error\.|Claude Agent encountered an internal error\.|ACP agent reported a terminal [a-z_]+ failure\.)$/i;
+
+const PROVIDER_OUTPUT_ERROR_LINE_RE = /^(?:API Error:\s*\S|Compacting failed\b)/i;
+const ACPX_CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE = "context_window_exhausted" as const;
+
+function isGenericTerminalSessionFailureTitle(title?: string): boolean {
+  const trimmed = title?.trim() ?? "";
+  return trimmed.length === 0 || GENERIC_TERMINAL_SESSION_FAILURE_TITLE_RE.test(trimmed);
+}
+
+function extractProviderErrorFromOutput(outputSegments: string[]): string | null {
+  const lines: string[] = [];
+  const seen = new Set<string>();
+  for (const segment of outputSegments) {
+    for (const rawLine of segment.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || !PROVIDER_OUTPUT_ERROR_LINE_RE.test(line) || seen.has(line)) continue;
+      seen.add(line);
+      lines.push(line);
+    }
+  }
+  return lines.length > 0 ? lines.join("\n") : null;
+}
+
+// Terminal-session categories that already have their own recovery contract
+// (sign-in, quota/context/budget limits). A stall-ish word in their text must
+// not move them onto the transient-retry ladder.
+const NON_TRANSIENT_TERMINAL_CATEGORIES = new Set(["access", "limit"]);
+
+/**
+ * Engine-level fallback for a failed ACPX turn that neither the tool-definition
+ * classifier nor the adapter's `classifyTerminalSessionFailure` claimed.
+ *
+ * Tags only the mid-stream transport-stall subclass as `transient_upstream`,
+ * so the server's heartbeat bounded-retry ladder arms for it (#11257). The
+ * capacity/quota subclass and any `access` / `limit` terminal-session failure
+ * return `null` and keep today's behaviour byte-for-byte.
+ */
+export function classifyAcpxTurnFailureErrorFamily(
+  error: Pick<AcpRuntimeTurnResultError, "message" | "code" | "detailCode">,
+  terminalSessionFailure?: Pick<AcpxTerminalSessionFailure, "category" | "title" | "details"> | null,
+): "transient_upstream" | null {
+  if (terminalSessionFailure && NON_TRANSIENT_TERMINAL_CATEGORIES.has(terminalSessionFailure.category)) {
+    return null;
+  }
+  const haystack = [
+    error.message,
+    error.code,
+    error.detailCode,
+    terminalSessionFailure?.title,
+    terminalSessionFailure?.details,
+  ]
+    .filter((part): part is string => typeof part === "string" && part.length > 0)
+    .join(" ");
+  if (!haystack) return null;
+  // Checked first so a cap message can never be relabelled, even if it also
+  // carries a stall-ish word.
+  if (ACPX_CAPACITY_CAP_RE.test(haystack)) return null;
+  if (ACPX_TRANSPORT_STALL_RE.test(haystack)) return "transient_upstream";
+  return null;
+}
+
+function classifyTransportStallFallback(
+  error: AcpRuntimeTurnResultError,
+  terminalSessionFailure: AcpxTerminalSessionFailure | null,
+): AcpxTerminalFailureClassification | null {
+  const errorFamily = classifyAcpxTurnFailureErrorFamily(error, terminalSessionFailure);
+  return errorFamily ? { errorFamily } : null;
 }
 
 function usageBreakdownsEqual(
@@ -4295,6 +4433,11 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       settledSameKindPermissionRequested: number;
     } | null = null;
     let stalledToolTimer: ReturnType<typeof setInterval> | undefined;
+    const compactionGuard = deps.createCompactionLoopGuard?.() ?? null;
+    let compactionExhausted: AcpxCompactionLoopTrip | null = null;
+    let attemptedResumeWithNoTools = false;
+    let attemptResult: AdapterExecutionResult | null = null;
+    let armTurnCancelDeadline: (() => void) | null = null;
     let forcedStop = false;
     let runtimeStopConfirmed = false;
     let safeInterruptedSession = false;
@@ -4737,6 +4880,20 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
             .catch(() => {});
         };
 
+        const prepareFreshPersistentSession =
+          prepared.mode === "persistent" &&
+          typeof runtime.findSession === "function" &&
+          typeof runtime.prepareFreshSession === "function"
+            ? async (isAbandoned: () => boolean): Promise<void> => {
+                const existing = await runtime.findSession!({
+                  sessionKey: prepared.sessionKey,
+                  agent: prepared.acpxAgent,
+                });
+                if (!existing || isAbandoned()) return;
+                await runtime.prepareFreshSession!({ handle: existing });
+              }
+            : undefined;
+
         try {
           if (!handle) {
             try {
@@ -4748,6 +4905,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
               handle = await measureStartupStep(ctx, now, "acp.handshake", async () => {
                 const ensureSessionStart = now();
                 const established = await guardEnsureSession({
+                  ...(resumeSessionId ? {} : { prepare: prepareFreshPersistentSession }),
                   call: () =>
                     runtime.ensureSession({
                       sessionKey: prepared.sessionKey,
@@ -4787,6 +4945,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
               handle = await measureStartupStep(ctx, now, "acp.handshake", async () => {
                 const ensureSessionStart = now();
                 const established = await guardEnsureSession({
+                  prepare: prepareFreshPersistentSession,
                   call: () =>
                     runtime.ensureSession({
                       sessionKey: prepared.sessionKey,
@@ -5220,6 +5379,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
             }, duplexLossCancelDeadlineMs);
           }
         };
+        armTurnCancelDeadline = armCancelDeadline;
         const bridge = prepared.paperclipBridge;
         if (bridge?.onLoss) {
           const cancelForLoss = (reason: DuplexLossReason) => {
@@ -5332,6 +5492,14 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
             // ACPX currently flattens client-side filesystem/terminal receipts
             // into status text. They cannot establish complete action outcomes.
             if (event.type === "status" && /^(fs|terminal)\//.test(event.text)) incompleteToolInventory = true;
+            if (compactionGuard && !compactionExhausted) {
+              const trip = compactionGuard.observeEvent(event);
+              if (trip) {
+                compactionExhausted = trip;
+                armTurnCancelDeadline?.();
+                void turn.cancel({ reason: "paperclip context compaction exhausted" }).catch(() => {});
+              }
+            }
             if (event.type === "tool_call") {
               if (!event.toolCallId) incompleteToolInventory = true;
               else {
@@ -5346,6 +5514,11 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
               }
             }
             if (event.type === "text_delta" && event.stream !== "thought") {
+              const notice = deps.classifyOutputSafetyNotice?.(event);
+              if (notice) {
+                await emitAcpxLog(ctx, { type: "acpx.safety_notice", eventType: notice.eventType, title: notice.title, summary: event.text });
+                continue;
+              }
               currentOutputChunk.push(event.text);
             } else if (event.type === "tool_call" && event.tag !== "tool_call_update") {
               // ACP makes tool-call status optional. The normalized event tag is
@@ -5449,10 +5622,11 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         const toolStalledMessage = stalledTool
           ? `A pending tool call (kind ${stalledTool.kind}) received no update for ${Math.round(stalledTool.silentMs / 60_000)} minutes, so Paperclip ended the turn instead of waiting for the execution timeout.`
           : null;
+        const compactionLoopTripped = compactionExhausted !== null && !timedOut && !channelLost;
         // A completed, non-timed-out turn whose channel stayed live is the one
         // success path. Every other outcome — a failed, cancelled, or timed-out
         // terminal, or a completed terminal with a lost channel — is a failure.
-        const turnSucceeded = terminal.status === "completed" && !timedOut && !channelLost;
+        const turnSucceeded = terminal.status === "completed" && !timedOut && !channelLost && !compactionLoopTripped;
         // Read usage before the settlement can discard runtime state.
         const postTurnStatus = await readRuntimeStatus(runtime, sessionHandle);
         accountingModel = acpxAccountingModel(prepared.requestedModel, preTurnStatus, postTurnStatus, { preferRequested: billingIdentity?.preferRequestedModel });
@@ -5511,23 +5685,60 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           skipRemoteClose: channelLost,
         };
 
-        const failureDiagnostic = !timedOut && !channelLost && !toolStalled && terminal.status === "failed"
+        let failureDiagnostic = !timedOut && !channelLost && !toolStalled && !compactionLoopTripped && terminal.status === "failed"
           ? terminalSessionFailure
           : null;
+        if (
+          failureDiagnostic &&
+          !failureDiagnostic.details &&
+          isGenericTerminalSessionFailureTitle(failureDiagnostic.title)
+        ) {
+          const outputError = extractProviderErrorFromOutput(outputSegments);
+          if (outputError) {
+            failureDiagnostic = sanitizeTerminalSessionFailure(
+              { ...failureDiagnostic, details: outputError },
+              prepared.env,
+              ctx.authToken,
+              parseObject(ctx.config.env),
+            );
+          }
+        }
         const errorMessage = timedOut
           ? formatAdapterExecutionTimeoutErrorMessage(prepared.timeoutResolution)
           : channelLost
             ? channelLostMessage
             : toolStalled
               ? toolStalledMessage
-              : formatTerminalSessionFailure(resultErrorMessage(terminal), failureDiagnostic);
-        const terminalStopReason = terminal.status === "failed" ? terminal.error.message : terminal.stopReason;
-        const classifiedFailure = !timedOut && !channelLost && !toolStalled && terminal.status === "failed"
-          ? terminalFailureClassification
-          : null;
+              : compactionLoopTripped
+                ? compactionExhausted!.message
+                : formatTerminalSessionFailure(resultErrorMessage(terminal), failureDiagnostic);
+        const contextWindowExhausted = compactionLoopTripped
+          || (!timedOut && !channelLost && !toolStalled && terminal.status === "failed"
+            && Boolean(compactionGuard?.isExhaustedFailureMessage?.(errorMessage)));
+        const contextWindowExhaustedCode = compactionExhausted?.code ?? ACPX_CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE;
+        if (contextWindowExhausted) {
+          clearSession = true;
+          runtimeSettlement = { ...runtimeSettlement, discardPersistentState: true };
+          attemptedResumeWithNoTools = resumedSession && interruptionTools.size === 0 && !incompleteToolInventory;
+        }
+        const terminalStopReason = compactionLoopTripped
+          ? contextWindowExhaustedCode
+          : terminal.status === "failed" ? terminal.error.message : terminal.stopReason;
+        // Adapter-specific classification wins; the engine-level transport-stall
+        // fallback only labels a failure nothing else claimed.
+        const classifiedFailure: AcpxTerminalFailureClassification | null =
+          !timedOut && !channelLost && !toolStalled && !contextWindowExhausted && terminal.status === "failed"
+            ? terminalFailureClassification ?? classifyTransportStallFallback(terminal.error, failureDiagnostic)
+            : null;
         await emitAcpxLog(ctx, {
           type: turnSucceeded ? "acpx.result" : "acpx.error",
-          summary: channelLost ? "duplex_channel_lost" : toolStalled ? "tool_stalled" : terminal.status,
+          summary: channelLost
+            ? "duplex_channel_lost"
+            : toolStalled
+              ? "tool_stalled"
+              : contextWindowExhausted
+                ? contextWindowExhaustedCode
+                : terminal.status,
           stopReason: terminalStopReason,
           message: errorMessage,
         });
@@ -5546,9 +5757,11 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
               ? DUPLEX_CHANNEL_LOST_ERROR_CODE
               : toolStalled
                 ? ACPX_TOOL_STALLED_ERROR_CODE
-                : terminal.status === "failed"
-                  ? classifiedFailure?.errorCode ?? "acpx_turn_failed"
-                  : null,
+                : contextWindowExhausted
+                  ? contextWindowExhaustedCode
+                  : terminal.status === "failed"
+                    ? classifiedFailure?.errorCode ?? "acpx_turn_failed"
+                    : null,
           ...(classifiedFailure?.errorFamily ? { errorFamily: classifiedFailure.errorFamily } : {}),
           ...(classifiedFailure?.retryNotBefore ? { retryNotBefore: classifiedFailure.retryNotBefore } : {}),
           sessionId: sessionHandle.backendSessionId ?? sessionHandle.runtimeSessionName,
@@ -5561,7 +5774,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           costUsd: turnUsage.costUsd,
           usageComplete,
           resultJson: {
-            status: channelLost || toolStalled ? "failed" : terminal.status,
+            status: channelLost || toolStalled || contextWindowExhausted ? "failed" : terminal.status,
             ...activityDiagnostics,
             ...(toolStalled && stalledTool
               ? {
@@ -5972,7 +6185,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           if (ctx.signal?.aborted && providerPid && !prepared.processSessionBridge) {
             for (let attempt = 0; attempt < 40; attempt += 1) {
               providerExited = capturedProcessExited(processIdentitySink.localProcess);
-              if (providerExited || !forcedStop) break;
+              if (providerExited || (!forcedStop && !runtimeStopConfirmed)) break;
               await new Promise((resolve) => setTimeout(resolve, 25));
             }
           }
@@ -6018,12 +6231,14 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       const result = await runAttempt(plan);
       const previousSession = parseObject(ctx.runtime.sessionParams);
       if (asString(previousSession.acpSessionId, "") && result.sessionParams?.configFingerprint
-        && previousSession.configFingerprint !== result.sessionParams.configFingerprint) {
-        return { ...result, resultJson: { ...result.resultJson,
+        && (previousSession.configFingerprint !== result.sessionParams.configFingerprint
+          || previousSession.sessionKey !== result.sessionParams.sessionKey)) {
+        attemptResult = { ...result, resultJson: { ...result.resultJson,
           sessionReset: { code: "acpx_session_identity_changed", reason: "The agent configuration or execution identity changed." },
         } };
+        return attemptResult;
       }
-      return result;
+      attemptResult = result;
     } finally {
       // Record the in-memory evidence synchronously, but never let diagnostic
       // persistence hold the staging lease or delay the completed run's return.
@@ -6058,8 +6273,28 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         void emitRunPhaseTiming(ctx, "release_staging_lease", now() - leaseStart, "ok");
       }
     }
+    if (
+      attemptResult &&
+      attemptResult.errorCode === ACPX_CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE &&
+      attemptResult.clearSession &&
+      attemptedResumeWithNoTools &&
+      runtimeStopConfirmed &&
+      !lossDeadlineTripped &&
+      !ctx.signal?.aborted &&
+      ctx.context?.paperclipContextExhaustedFreshRetry !== true
+    ) {
+      await ctx.onLog(
+        "stdout",
+        "[paperclip] ACPX resume session exhausted its context window before tool work; retrying once with a fresh session.\n",
+      );
+      return executeAcpxEngine({
+        ...ctx,
+        runtime: { ...ctx.runtime, sessionId: null, sessionParams: null, sessionDisplayId: null },
+        context: { ...ctx.context, paperclipContextExhaustedFreshRetry: true },
+      });
+    }
+    return attemptResult!;
   };
 }
-
 
 export const execute = createAcpxEngineExecutor();

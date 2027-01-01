@@ -33,7 +33,7 @@ function declineReplyEvidence(input: ConnectionGuidanceDeclineInput) {
   const expectedKind = provider ? "ask_user_questions"
     : input.caseId === "connection-decline" ? "connection_intent" : "request_confirmation";
   const options = decision?.result?.answers?.find(answer =>
-    answer.questionId === "connection-provider:hubspot")?.optionIds;
+    answer.questionId === "connection-provider:salesforce")?.optionIds;
   const validDecision = Number.isFinite(resolvedAt) &&
     decision?.kind === expectedKind &&
     (provider ? decision.status === "answered" && options?.length === 1 && options[0] === "none"

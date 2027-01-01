@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import type { McpAppViewSummary } from "@paperclipai/shared";
 import { Maximize2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useMcpAppIssueId, useMcpAppViewsForRun, type McpAppViewsFreshness } from "./McpAppIssueContext";
-import { McpAppView } from "./McpAppView";
+const LazyMcpAppView = lazy(() =>
+  import("./McpAppView").then((m) => ({ default: m.McpAppView })),
+);
 import type { McpAppDisplayMode } from "./mcp-app-host";
 
 /** "DisplayMeetings" → "Display meetings". */
@@ -36,7 +38,9 @@ function McpAppRunView({ issueId, view }: { issueId: string; view: McpAppViewSum
         </Button>
       </div>
       <NearViewport placeholderLabel={`${view.applicationName}: ${displayName}`} near={near} onNear={markNear}>
-        <McpAppView issueId={issueId} view={view} displayName={displayName} displayMode={displayMode} onDisplayModeChange={setDisplayMode} />
+        <Suspense fallback={<div role="status" aria-label={`${view.applicationName}: ${displayName} (loading)`} className="h-24 rounded-lg border border-border bg-muted/30" />}>
+          <LazyMcpAppView issueId={issueId} view={view} displayName={displayName} displayMode={displayMode} onDisplayModeChange={setDisplayMode} />
+        </Suspense>
       </NearViewport>
     </section>
   );

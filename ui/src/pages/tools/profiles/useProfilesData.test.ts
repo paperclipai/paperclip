@@ -21,14 +21,15 @@ it("loads the profile summaries and resolver agents without the editor's catalog
     [...queryKeys.tools.profiles("company"), "summary"],
     queryKeys.agents.list("company"),
   ]);
+  const controller = new AbortController();
   for (const query of queries) {
     const run = query.queryFn;
     if (typeof run === "function") {
-      await run({} as Parameters<typeof run>[0]);
+      await run({ signal: controller.signal } as Parameters<typeof run>[0]);
     }
   }
-  expect(toolsApi.listProfileSummaries).toHaveBeenCalledExactlyOnceWith("company");
-  expect(agentsApi.list).toHaveBeenCalledExactlyOnceWith("company");
+  expect(toolsApi.listProfileSummaries).toHaveBeenCalledExactlyOnceWith("company", { signal: controller.signal });
+  expect(agentsApi.list).toHaveBeenCalledExactlyOnceWith("company", { signal: controller.signal });
 });
 
 

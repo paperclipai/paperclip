@@ -10,8 +10,7 @@ import {
   getDefaultCloudTrialInferenceController,
   type CloudTrialInferenceController,
 } from "../services/cloud-trial-inference.js";
-import { instanceSettingsService } from "../services/instance-settings.js";
-import { trackCloudPostHogEvent, trackCloudTrialExposure } from "../telemetry.js";
+import { emitServerTelemetryPluginEvent, trackCloudTrialExposure } from "../telemetry.js";
 import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
 
 /**
@@ -21,13 +20,14 @@ import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
  */
 export function cloudInferenceInternalProxyRoutes(
   controller: CloudTrialInferenceController = getDefaultCloudTrialInferenceController(),
+  db?: Db,
 ) {
   const router = Router();
 
   router.all("/v1/*subpath", async (req, res) => {
     const rawSubpath = (req.params as Record<string, string | string[]>).subpath;
     const subpath = Array.isArray(rawSubpath) ? rawSubpath.join("/") : rawSubpath ?? "";
-    await controller.proxyOpenRouterRequest(req, res, subpath);
+    await controller.proxyOpenRouterRequest(req, res, subpath, db);
   });
 
   return router;
@@ -83,7 +83,7 @@ export function cloudInferenceRoutes(
           err instanceof HttpError
             ? `http_${err.status}`
             : "unexpected_error";
-        trackCloudPostHogEvent(
+        void emitServerTelemetryPluginEvent(
           "cloud_trial.migration_failed",
           {
             provider: req.body?.provider ?? "unknown",
@@ -107,19 +107,23 @@ export function cloudInferenceRoutes(
       const actor = getActorInfo(req);
       const body = req.body as
         | { event: "onboarding_exposure"; surface: "onboarding_wizard" | "onboarding_seed" }
-        | { event: "modal_shown"; trialAgentCount: number };
+        | { event: "modal_shown"; trialAgentCount: number; gateReason?: "exhausted" | "work_requires_model" };
       if (body.event === "onboarding_exposure") {
-        const experimental = await instanceSettingsService(db).getExperimental();
+        const effective = await controller.resolveOnboardingConfig(db, { companyId });
         trackCloudTrialExposure({
           surface: body.surface,
           userId: actor.actorId,
           companyId,
-          enabledOverride: experimental.enableCloudTrialInference === true,
+          enabledOverride: effective.trialInferenceEnabled,
+          onboardingVariantOverride: effective.onboardingVariant,
         });
       } else if (body.event === "modal_shown") {
-        trackCloudPostHogEvent(
+        void emitServerTelemetryPluginEvent(
           "cloud_trial.modal_shown",
-          { trial_agent_count: body.trialAgentCount },
+          {
+            trial_agent_count: body.trialAgentCount,
+            ...(body.gateReason ? { gate_reason: body.gateReason } : {}),
+          },
           { userId: actor.actorId, companyId },
         );
       }

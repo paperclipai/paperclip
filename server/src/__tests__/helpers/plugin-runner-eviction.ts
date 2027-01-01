@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { eq } from "drizzle-orm";
 import WebSocket, { WebSocketServer, type RawData } from "ws";
-import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
 import { completionContracts, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, plugins, agents } from "@paperclipai/db";
 import { environmentTaskOperationSchema, type PluginEnvironmentTaskOperation } from "@paperclipai/plugin-sdk";
 import { readRunnerdArtifactBinding, defaultCapabilityRunnerdBinary,
@@ -17,13 +17,14 @@ import { createRunnerProviderLaunch, runnerLaunchRequirementsDigest, canonicalNa
 import { materializeAsset } from "../../services/native-runtime/runtime-context.js";
 import { spawnRunner } from "../../vendor/paperclip-runner/testing.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, fakeCodexAppServer, waitForCondition } from "./native-restart.js";
-import { executePaperclipNativeSession, closeIdleWarmNativeSessionsForRestart, readNativeSessionIdleWork, claimWarmNativeInstructionCopy } from "../../services/native-runtime/native-session-executor.js";
+import { executePaperclipNativeSession, cancelNativeSession, closeIdleWarmNativeSessionsForRestart, readNativeSessionIdleWork, claimWarmNativeInstructionCopy } from "../../services/native-runtime/native-session-executor.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { environmentRuntimeService } from "../../services/environment-runtime.js";
 import { environmentService } from "../../services/environments.js";
 import { resolveEnvironmentExecutionTarget } from "../../services/environment-execution-target.js";
 import { executeEnvironmentTask, isSettledReadyRunnerState } from "../../services/environment-task-runtime.js";
 import type { PluginWorkerManager } from "../../services/plugin-worker-manager.js";
+import { nativeToolContractFingerprintForTarget, rebindNativeSessionCheckpoint } from "../../services/native-runtime/native-session-resume.js";
 import { reconcileNativeFinalizations } from "../../services/native-runtime/native-finalization-reconciler.js";
 import { buildNativeCompletionContract } from "../../services/native-runtime/completion-contracts.js";
 import { nativeRuntimeContextFixture } from "../../services/native-runtime/runtime-context.test-fixture.js";
@@ -48,14 +49,24 @@ const evictionModes = [
 
 // The only replaced service is the external environment-task/Launcher edge.
 // Runtime, backend, owner, PRP ingress, checkpoint persistence and native Runner are real.
-export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", exit: "retired" | "abrupt"): void {
-  const cases = [
+// `lifecycles` names the modes of the two runs: a task kept warm before its
+// environment stopped keeping the harness warm continues one turn at a time.
+export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", exit: "retired" | "abrupt",
+  lifecycles: readonly ["warm" | "per_turn", "warm" | "per_turn"] = ["warm", "warm"],
+  switchedModes: readonly ("cached" | "detached" | "missing state")[] = []): void {
+  const [firstLifecycle, nextLifecycle] = lifecycles;
+  const switched = nextLifecycle === "per_turn";
+  const cases = switched ? switchedModes.map(mode => [harness, mode, exit] as const) : [
     ...evictionModes.map(mode => [harness, mode, exit] as const),
-    ...(exit === "retired" ? [[harness, "relaunch after inspection", "retired"] as const] : []),
+    ...(exit === "retired" ? [[harness, "relaunch after inspection", "retired"] as const, [harness, "stopped during startup", "retired"] as const] : []),
   ];
-  describeEmbeddedPostgres(`plugin Runner eviction through the Core execution entry (${harness}, ${exit})`, () => {
+  describeEmbeddedPostgres(`plugin Runner eviction through the Core execution entry (${harness}, ${exit}${switched ? `, ${firstLifecycle} to ${nextLifecycle}` : ""})`, () => {
     let currentCase: { teardown?: () => Promise<void> } | undefined;
+    const parkDelay = process.env.PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS;
+    beforeEach(() => { process.env.PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS = "0"; });
     afterEach(async () => {
+      if (parkDelay === undefined) delete process.env.PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS;
+      else process.env.PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS = parkDelay;
       const finished = currentCase;
       currentCase = undefined;
       await finished?.teardown?.();
@@ -84,6 +95,7 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
     const freshSession = mode === "missing state";
     const denied = !freshSession && (mode.startsWith("missing") || mode.endsWith("state"));
     const relaunch = mode === "relaunch after inspection";
+    const stoppedStartup = mode === "stopped during startup";
     const unavailableResume = mode === "after inspection" || mode === "bare unavailable" || relaunch;
     const reusesLease = mode === "reused lease" || unavailableResume;
     const instructionCopy = (id: string) => ({ runId: id, root: workspace, preparationKey: "unchanged-fixture-instructions", hasChanges: async () => false, collectStopped: async () => {} });
@@ -93,7 +105,7 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
     const root = join(runtimeRoot, runId), workspace = join(root, "workspace"), home = join(root, "credential-home");
     await mkdir(workspace, { recursive: true }); await mkdir(home, { recursive: true });
     await writeFile(join(home, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "synthetic-fixture" }), { mode: 0o600 });
-    const workspaceId = randomUUID(), environmentId = randomUUID(), leaseA = randomUUID(), taskA = randomUUID(), taskB = randomUUID(), pluginId = randomUUID();
+    const workspaceId = randomUUID(), environmentId = randomUUID(), leaseA = randomUUID(), taskA = randomUUID(), taskB = randomUUID(), taskC = randomUUID(), pluginId = randomUUID();
     const providerKey = `plugin:${pluginId}:tasks`;
     const metadata = { driver: "plugin", pluginId, driverKey: "tasks", runnerTaskLease: true };
     await db.insert(plugins).values({ id: pluginId, pluginKey: pluginId, packageName: "eviction-fixture", version: "1.0.0", status: "ready", manifestJson: { capabilities: ["environment.drivers.register", "agents.lifecycle.manage"], resourceLifecycle: ["agent_runtime"], environmentDrivers: [{ driverKey: "tasks", supportsTasks: true }] } as never });
@@ -116,7 +128,8 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
       task: { identifier: "RELEASE-ENTRY", title: issue!.title, description: null, prompt: "Complete the controlled task.", workMode: "standard" },
       workspace: { cwd: workspace, repoUrl: null, repoRef: null, branchName: null },
       session: { normalizedSessionId: native.normalizedSessionId, driverKind: harness === "codex" ? "codex_app_server" : "acpx_runtime", protocolVersion: 1,
-        lifecyclePolicy: { mode: "warm", idleTimeoutMs: detached ? detachedIdleTimeoutMs : 60_000 } },
+        lifecyclePolicy: firstLifecycle === "per_turn" ? { mode: "per_turn", idleTimeoutMs: null }
+          : { mode: "warm", idleTimeoutMs: detached ? detachedIdleTimeoutMs : 60_000 } },
       completionContract: { id: contract!.id, sha256: contract!.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
         contract: buildNativeCompletionContract(issue!, { revision: contract!.revision }) }, interactionResponses: [], credentialBindings: [] });
     const resultFile = join(root, "result.json"), calls = join(root, "provider-calls");
@@ -132,9 +145,7 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
     }
     const providerPidFile = join(root, "provider.pid"), codexWrapper = join(root, "codex");
     await writeFile(codexWrapper, `#!/bin/sh\necho $$ > '${providerPidFile}'\nexec '${fakeCodexAppServer}' "$@"\n`, { mode: 0o700 });
-    const probe = createTcpServer(); await new Promise<void>(done => probe.listen(0, "0.0.0.0", done));
-    const address = probe.address(); if (!address || typeof address === "string") throw new Error("Fixture listener unavailable");
-    const runnerPort = address.port; await new Promise<void>(done => probe.close(() => done()));
+    let runnerPort = 0;
     const tls = createServer(tlsIdentity);
     const sockets = new Set<WebSocket>(), websocket = new WebSocketServer({ noServer: true });
     let listenPath = "";
@@ -159,7 +170,7 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
     });
     await new Promise<void>(done => tls.listen(0, "127.0.0.1", done));
     const tlsAddress = tls.address(); if (!tlsAddress || typeof tlsAddress === "string") throw new Error("Fixture TLS unavailable");
-    const hosts = new Map<string, ReturnType<typeof createPrivateHostControlFixture>>([[taskA, createPrivateHostControlFixture()], [taskB, createPrivateHostControlFixture()]]);
+    const hosts = new Map<string, ReturnType<typeof createPrivateHostControlFixture>>([taskA, taskB, taskC].map(taskId => [taskId, createPrivateHostControlFixture()]));
     const binary = defaultCapabilityRunnerdBinary();
     const handles = new Map<string, RunnerProcessHandle>();
     const runnerRoot = (taskId: string) => join(root, taskId);
@@ -167,6 +178,7 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
     const releases: DurableRecoveryIdentity[] = [], claims: DurableRecoveryIdentity[] = [];
     let handle: RunnerProcessHandle | undefined, submissions = 0, cleaning = false, sourceReadRequests = 0, sourceReadResponses = 0;
     let pendingFollowup: Promise<unknown> | undefined;
+    let inheritedProfile: Record<string, unknown> = {};
     const runLogs: string[] = [];
     thisCase.teardown = async () => {
       cleaning = true;
@@ -177,15 +189,22 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
       if (failures.length) throw new AggregateError(failures.map(result => result.reason), "Fixture cleanup failed");
     };
     let inspectedLive = false, resumeAttempts = 0, acquisitions = 0, evictRetained: (() => Promise<void>) | undefined;
-    const providerStarts = async () => (await readFile(calls, "utf8")).trim().split(/\r?\n/)
+    const providerStarts = async () => (await readFile(calls, "utf8")).split(/\r?\n/).slice(0, -1)
       .filter(line => harness === "codex" ? line === "process-start" : JSON.parse(line).processStart).length;
     const state = async (taskId: string = taskA) => JSON.parse(await readFile(join(runnerRoot(taskId), "runner-state.json"), "utf8"));
     const hostRestorable = (live: Record<string, unknown>) => live.lifecycle === "suspended" || isSettledReadyRunnerState(live);
     const sameSource = (a: DurableRecoveryIdentity, b: DurableRecoveryIdentity) => Object.entries(a).every(([key, value]) => b[key as keyof DurableRecoveryIdentity] === value);
+    const resumeSource = (taskId: string) => taskId === taskC ? taskB : taskA;
+    let reachStartup!: () => void, continueStartup!: () => void;
+    const startupReached = new Promise<void>(done => { reachStartup = done; }), startupContinued = new Promise<void>(done => { continueStartup = done; });
+    const describeRequests = new Map<string, number>();
     const task = async (raw: unknown, authorityRunId: string, taskId: string): Promise<unknown> => {
       const host = hosts.get(taskId)!;
       const operation = environmentTaskOperationSchema.parse(raw);
+      // A sandbox host admits a new task when it is described, and refuses every earlier operation.
+      if (operation.kind !== "describe" && !describeRequests.has(taskId) && !cleaning) throw new Error("Fixture task has not been admitted");
       if (operation.kind === "describe") {
+        describeRequests.set(taskId, (describeRequests.get(taskId) ?? 0) + 1);
         if (unavailableResume && authorityRunId !== runId && !inspectedLive) {
           expect(handles.get(taskA)?.isExitConfirmed?.()).toBe(false);
           inspectedLive = true;
@@ -213,15 +232,18 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
         if (!operation.preparedLaunchId || !operation.launch) throw new Error("Fixture structured launch unavailable");
         const prepared = preparations.get(operation.preparedLaunchId)!; submissions++;
         if (operation.resumeFrom) {
-          expect(operation.resumeFrom).toBe(taskA);
-          expect(handles.get(taskA)?.isExitConfirmed?.()).toBe(true);
-          await cp(runnerRoot(taskA), runnerRoot(taskId), { recursive: true });
+          expect(operation.resumeFrom).toBe(resumeSource(taskId));
+          expect(handles.get(operation.resumeFrom)?.isExitConfirmed?.()).toBe(true);
+          await cp(runnerRoot(operation.resumeFrom), runnerRoot(taskId), { recursive: true });
         }
         expect(operation.runner).toMatchObject({ runnerId: prepared.operation.requirements.identity.runnerInstanceId,
           leaseId: prepared.operation.requirements.identity.environmentLeaseId, runId: authorityRunId,
           sessionId: prepared.operation.requirements.identity.normalizedSessionId, turnId: prepared.operation.requirements.identity.turnId,
           itemId: prepared.operation.requirements.identity.itemId });
         listenPath = `/api/runner/v1/connect/${operation.runner.runId}`;
+        const probe = createTcpServer(); await new Promise<void>(done => probe.listen(0, "0.0.0.0", done));
+        const address = probe.address(); if (!address || typeof address === "string") throw new Error("Fixture listener unavailable");
+        runnerPort = address.port; await new Promise<void>(done => probe.close(() => done()));
         handle = spawnRunner({ ...operation.launch, stateDirectory: runnerRoot(taskId), identity: prepared.operation.requirements.identity, ticket: operation.bootstrapTicket,
           runnerBinaryPath: binary, maxOutboxBytes: operation.launch.maxOutboxBytes, p0ReserveBytes: operation.launch.p0ReserveBytes,
           connection: { mode: "listen", listenAddress: "0.0.0.0", listenPort: runnerPort, listenPath }, processLauncher: host.launch,
@@ -232,6 +254,7 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
         handles.set(taskId, handle);
         return { kind: "accepted", taskId };
       }
+      if (operation.kind === "connection" && stoppedStartup && taskId === taskB) { reachStartup(); await startupContinued; }
       if (operation.kind === "connection") return { kind: "connection", taskId, endpoint: { kind: "authenticated_websocket",
         websocketUrl: `wss://127.0.0.1:${tlsAddress.port}/runner`, secretHeaders: [{ name: "X-Fixture-Token", value: "synthetic-ingress" }], generation: "fixture" } };
       if (operation.kind === "status") return { kind: "status", taskId, phase: handles.get(taskId)?.isExitConfirmed?.() ? "cancelled" : "running", executionStopped: (cleaning || mode !== "missing stop") && (handles.get(taskId)?.isExitConfirmed?.() ?? false), sessionStateAvailable: (cleaning || mode !== "missing state" && mode !== "missing stop") && handles.get(taskId)?.isExitConfirmed?.() === true && hostRestorable(await state(taskId)) };
@@ -245,9 +268,10 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
             "command_unresolved_turn": { commandType: "turn.start", status: "indeterminate" } } } : live };
       }
       if (operation.kind === "archive_state") {
-        expect(operation.resumeFrom).toBe(taskA);
-        expect(handles.get(taskA)?.isExitConfirmed?.()).toBe(true);
-        const path = join(runnerRoot(taskA), "runner-state.json"), archived = join(runnerRoot(taskA), `archive-${operation.archiveKey}.json`);
+        const source = operation.resumeFrom!;
+        expect(source).toBe(resumeSource(taskId));
+        expect(handles.get(source)?.isExitConfirmed?.()).toBe(true);
+        const path = join(runnerRoot(source), "runner-state.json"), archived = join(runnerRoot(source), `archive-${operation.archiveKey}.json`);
         try { await rename(path, archived); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
         const saved = JSON.parse(await readFile(archived, "utf8"));
         expect(sameSource(operation.priorIdentity, saved)).toBe(true);
@@ -301,7 +325,7 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
       return executeEnvironmentTask(db, workers, { companyId, leaseId, operation, ...options });
     };
     const execute = async (current: typeof execution, leaseId: string) => {
-      await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: current }, runnerInstanceId: native.runnerInstanceId, completionContractId: contract!.id, completionContractSha256: contract!.canonicalSha256, nativeSessionId: current.session.normalizedSessionId })
+      await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: current, ...inheritedProfile }, runnerInstanceId: native.runnerInstanceId, completionContractId: contract!.id, completionContractSha256: contract!.canonicalSha256, nativeSessionId: current.session.normalizedSessionId })
         .where(eq(heartbeatRuns.id, current.binding.runId));
       const target = reusesLease ? await resolveEnvironmentExecutionTarget({ db, companyId, adapterType: "paperclip_runner",
         environment: { id: environmentId, driver: "plugin", config: { pluginKey: pluginId, driverKey: "tasks" } }, leaseId,
@@ -309,7 +333,7 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
         environmentRuntime: environmentRuntimeService(db, { pluginWorkerManager: workers }) }) : {
           kind: "remote" as const, transport: "sandbox" as const, remoteCwd: workspace, environmentId, leaseId, providerKey,
           runnerTask: (operation: unknown, options?: { executionContext?: unknown; expectedTaskId?: string }) => dispatch(leaseId, operation as PluginEnvironmentTaskOperation, options),
-          sandboxLeaseAcquisition: { outcome: "created" as const, providerLeaseId: leaseId === leaseA ? taskA : taskB } };
+          sandboxLeaseAcquisition: { outcome: "created" as const, providerLeaseId: leaseId === leaseA ? taskA : (await environmentService(db).getLeaseById(leaseId))!.providerLeaseId! } };
       if (!target) throw new Error("Fixture execution target unavailable");
       return executePaperclipNativeSession({ db, execution: current, runnerInstanceId: native.runnerInstanceId, useRunnerd: true, runnerIngressAuthorized: true,
         runnerEnvironment: harness === "claude" ? { ANTHROPIC_API_KEY: "synthetic-fixture" } : {},
@@ -319,16 +343,23 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
     };
     try {
       const a = await execute(execution, leaseA); expect(a).toMatchObject({ exitCode: 0, timedOut: false });
-      await waitForCondition("automatic release A", () => releases.length === 1);
+      if (firstLifecycle === "warm") await waitForCondition("automatic release A", () => releases.length === 1);
       expect((await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, runId)))[0]).toMatchObject({ schemaStatus: "accepted", resultJson: { result: { reportedWorkDisposition: "done" } } });
-      expect(await proof()).toBeUndefined();
-      const providerSessionId = (await supervisor()).snapshot.providerSessionId;
+      const savedProviderSessionId = async (id: string) => {
+        if (nextLifecycle === "warm") return (await supervisor()).snapshot.providerSessionId;
+        const [saved] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, id));
+        return (saved?.profile as { sessionCheckpoint?: { providerSessionId?: string } } | null)?.sessionCheckpoint?.providerSessionId;
+      };
+      if (firstLifecycle === "warm") expect(await proof()).toBeUndefined();
+      const providerSessionId = await savedProviderSessionId(runId);
       expect(providerSessionId).toEqual(expect.any(String));
-      if (detached) await new Promise(done => setTimeout(done, detachedIdleTimeoutMs + 200));
+      if (detached && firstLifecycle === "warm") await new Promise(done => setTimeout(done, detachedIdleTimeoutMs + 200));
       expect(readNativeSessionIdleWork()).toBe("none");
       await reconcileNativeFinalizations(db, [runId]);
       const evict = async () => {
-        if (exit === "retired") {
+        if (firstLifecycle === "per_turn") {
+          await handles.get(taskA)!.completion;
+        } else if (exit === "retired") {
           const retired = await hosts.get(taskA)!.request({ op: "retire", id: "host-eviction", parkId: parkId(releases[0]!) });
           expect(retired.status).toBe("retired");
           await handles.get(taskA)!.completion;
@@ -362,26 +393,54 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
       };
       evictRetained = evict;
       if (!reusesLease) await evict();
-      const admitNext = async () => {
+      const admitNext = async (nextTask = taskB, stopDuringStartup = false) => {
         const runB = randomUUID(), leaseB = randomUUID();
         await db.insert(heartbeatRuns).values({ id: runB, companyId, agentId, nativeIssueId: issueId, status: "running", runtimeMode: "native" });
         await db.insert(nativeRunFinalizations).values({ runId: runB, companyId, issueId, phase: "observed" });
         await db.update(issues).set({ executionRunId: runB, status: "in_progress" }).where(eq(issues.id, issueId));
         const [oldLease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseA));
         await db.insert(environmentLeases).values({ id: leaseB, companyId, environmentId, heartbeatRunId: runB, issueId, executionWorkspaceId: workspaceId,
-          provider: providerKey, providerLeaseId: reusesLease ? taskA : taskB, status: "active", leasePolicy: "reuse_by_environment",
+          provider: providerKey, providerLeaseId: reusesLease ? taskA : nextTask, status: "active", leasePolicy: "reuse_by_environment",
           metadata: reusesLease ? { ...oldLease!.metadata, runnerTaskReused: true, runnerTaskPreviousLeaseId: leaseA,
             runnerTaskExecutionStopped: false } : { ...metadata, remoteCwd: workspace } });
         if (mode === "reused lease") {
           expect(handles.get(taskA)!.isExitConfirmed?.()).toBe(false);
           await evict(); // B already holds A when the host evicts it, before normal describe/claim.
         }
-        const next = { ...execution, binding: { ...execution.binding, runId: runB } };
+        const next = parseNativeExecutionInput({ ...execution, binding: { ...execution.binding, runId: runB },
+          ...(switched ? { session: { ...execution.session, lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } } } : {}) });
         const releasePreparation = mode === "prepared copy" ? await claimWarmNativeInstructionCopy({ priorExecution: execution,
           companyId, agentId, executionWorkspaceId: workspaceId, workspace: execution.workspace, environmentId, runId: runB,
           preparationKey: "unchanged-fixture-instructions", adopt: async () => instructionCopy(runB) }) : null;
         if (mode === "prepared copy") expect(releasePreparation).toBeTypeOf("function");
+        if (switched && !freshSession) {
+          // Task admission hands a one-turn run the finished run's saved conversation.
+          const saved = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!;
+          const previousRun = { ...saved, runnerProfileJson: { ...saved.runnerProfileJson as Record<string, unknown>,
+            nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("remote", next.provider.kind) } };
+          const inherited = rebindNativeSessionCheckpoint({ previousRun, currentExecution: next, executionTargetKind: "remote" });
+          expect(inherited).not.toBeNull();
+          inheritedProfile = { sessionCheckpoint: inherited };
+        }
         pendingFollowup = execute(next, leaseB);
+        if (stopDuringStartup) {
+          void pendingFollowup.catch(() => undefined);
+          await startupReached;
+          const stopping = cancelNativeSession(runB, "Stop during startup", { db });
+          void stopping.catch(() => undefined);
+          await waitForCondition("durable cancellation intent", async () => Boolean((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runB)))[0]?.resultJson?.nativeCancellation));
+          continueStartup();
+          await expect(pendingFollowup).rejects.toThrow();
+          await stopping;
+          await handles.get(nextTask)!.completion;
+          expect((await state(nextTask)).lifecycle).toBe("suspended");
+          expect(await dispatch(leaseB, { kind: "status" })).toMatchObject({ executionStopped: true, sessionStateAvailable: true });
+          await dispatch(leaseB, { kind: "complete" });
+          await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success" }).where(eq(environmentLeases.id, leaseB));
+          await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runB));
+          expect(await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, runB))).toHaveLength(0);
+          return runB;
+        }
         if (mode === "bare unavailable") {
           await expect(pendingFollowup).rejects.toThrow("native_runner_reuse_unavailable");
           expect({ resumeAttempts, acquisitions, submissions, claims }).toEqual({ resumeAttempts: 1, acquisitions: 0, submissions: 1, claims: [] });
@@ -408,19 +467,37 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
         await releasePreparation?.();
         return runB;
       };
+      if (stoppedStartup) {
+        await admitNext(taskB, true);
+        const runC = await admitNext(taskC);
+        await waitForCondition("automatic release C", () => releases.length === 2);
+        expect(releases[1]!.runId).toBe(runC);
+        expect(submissions).toBe(3);
+        expect(await savedProviderSessionId(runC)).toBe(providerSessionId);
+        expect(runLogs.join("")).not.toContain("provider session continuity break");
+        const turns = (await readFile(calls, "utf8")).trim().split(/\r?\n/)
+          .filter(line => harness === "codex" ? line === "turn/start" : JSON.parse(line).command === "turn.start");
+        expect(turns).toHaveLength(2);
+        return;
+      }
       const runB = await admitNext();
       if (denied || mode === "bare unavailable") return;
-      await waitForCondition("automatic release B", () => releases.length === 2);
-      expect(await proof()).toBeUndefined();
+      if (switched) {
+        expect(releases).toHaveLength(firstLifecycle === "warm" ? 1 : 0);
+        // The start reuses the description that admitted the task.
+        expect(describeRequests.get(taskB)).toBe(1);
+        await handles.get(taskB)!.completion;
+      } else await waitForCondition("automatic release B", () => releases.length === 2);
+      if (!switched) expect(await proof()).toBeUndefined();
       if (freshSession) {
         expect({ sourceReadRequests, sourceReadResponses }).toEqual({ sourceReadRequests: 1, sourceReadResponses: 0 });
         expect(runLogs.join("")).toContain("finished without a saved runner checkpoint");
-        expect(runLogs.join("")).toContain("provider session continuity break");
-      } else expect((await supervisor()).snapshot.providerSessionId).toBe(providerSessionId);
+        if (!switched) expect(runLogs.join("")).toContain("provider session continuity break");
+      } else expect(await savedProviderSessionId(runB)).toBe(providerSessionId);
       const methods = (await readFile(calls, "utf8")).trim().split(/\r?\n/);
       expect(submissions).toBe(2);
       if (mode === "after inspection" || relaunch) expect({ resumeAttempts, acquisitions }).toEqual({ resumeAttempts: 1, acquisitions: 1 });
-      expect(releases[1]!.runId).toBe(runB);
+      if (!switched) expect(releases[1]!.runId).toBe(runB);
       expect(claims).toEqual([]);
       if (harness === "codex") {
         expect(methods.filter(method => method === "process-start")).toHaveLength(2);
