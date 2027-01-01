@@ -168,6 +168,36 @@ describe("ChatShareDetail", () => {
     expect(api.markRead).not.toHaveBeenCalled();
   });
 
+  it("marks a reopened share read when the saved copy still says read but the server says unread", async () => {
+    const detailKey = queryKeys.chatShares.detail("company-1", "share-1");
+    client.setQueryData(detailKey, share({ readAt: "2026-12-01T13:00:00.000Z" }));
+    await client.invalidateQueries({ queryKey: detailKey });
+    api.getShare.mockResolvedValue(share({ readAt: null }));
+
+    await render();
+    await vi.waitFor(() => expect(api.markRead).toHaveBeenCalledWith("company-1", "share-1"));
+    expect(api.markRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits for a refresh that succeeds before it takes the share as opened", async () => {
+    const detailKey = queryKeys.chatShares.detail("company-1", "share-1");
+    client.setQueryData(detailKey, share({ readAt: "2026-12-01T13:00:00.000Z" }));
+    await client.invalidateQueries({ queryKey: detailKey });
+    api.getShare.mockRejectedValueOnce(new Error("offline")).mockResolvedValue(share({ readAt: null }));
+
+    await render();
+    await vi.waitFor(() => expect(api.getShare).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(api.markRead).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await client.refetchQueries({ queryKey: detailKey });
+    });
+    await vi.waitFor(() => expect(api.markRead).toHaveBeenCalledTimes(1));
+  });
+
   it("shows a failed read on the page with a retry", async () => {
     api.markRead.mockRejectedValueOnce(new Error("boom")).mockResolvedValue({ readAt: "2026-12-02T00:00:00.000Z" });
     await render();
