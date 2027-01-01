@@ -44,47 +44,90 @@ function itemCreatedAtMs(item: ToolActionRequestListItem): number {
 }
 
 /**
- * Optimistically remove a pending tool action request from the shared cache
- * and track it as in-flight so concurrent refetches or rapid clicks cannot
- * flicker it back while the mutation is settling.
+ * Find other pending review items in the queue that are covered by the trust
+ * rule created when choosing "Always allow" on `source` (same agent,
+ * connection, tool, and project when `source` belongs to a project; never
+ * formal-approval items).
  */
-export function beginOptimisticToolActionDecision(
+export function findMatchingCascadeReviewItems(
+  source: ToolActionRequestListItem,
+  pendingItems: readonly ToolActionRequestListItem[],
+): ToolActionRequestListItem[] {
+  if (!source.requestedByAgentId || !source.connectionId || !source.toolName || source.request.approvalId) {
+    return [];
+  }
+  const sourceProjectId = source.task?.projectId ?? null;
+  return pendingItems.filter((candidate) => {
+    if (candidate.request.id === source.request.id) return false;
+    if (candidate.request.approvalId) return false;
+    if (candidate.requestedByAgentId !== source.requestedByAgentId) return false;
+    if (candidate.connectionId !== source.connectionId) return false;
+    if (candidate.toolName !== source.toolName) return false;
+    if (sourceProjectId !== null && (candidate.task?.projectId ?? null) !== sourceProjectId) {
+      return false;
+    }
+    return true;
+  });
+}
+
+/**
+ * Optimistically remove one or more pending tool action requests from the
+ * shared cache and track them as in-flight so concurrent refetches or rapid
+ * clicks cannot flicker them back while the mutation is settling.
+ *
+ * Returns the claimed items (primary plus any non-in-flight cascade items), or
+ * `null` if the primary item is already in-flight.
+ */
+export function beginOptimisticToolActionDecisions(
   queryClient: QueryClient,
   companyId: string,
-  actionRequestId: string,
-): boolean {
+  primaryItem: ToolActionRequestListItem,
+  cascadeItems: readonly ToolActionRequestListItem[] = [],
+): ToolActionRequestListItem[] | null {
   const ids = getInFlightActionRequestSet(queryClient, companyId, true)!;
-  if (ids.has(actionRequestId)) return false;
-  ids.add(actionRequestId);
+  if (ids.has(primaryItem.request.id)) return null;
+  const claimed: ToolActionRequestListItem[] = [primaryItem];
+  const claimedIds = new Set<string>([primaryItem.request.id]);
+  for (const candidate of cascadeItems) {
+    const candidateId = candidate.request.id;
+    if (claimedIds.has(candidateId) || ids.has(candidateId)) continue;
+    claimed.push(candidate);
+    claimedIds.add(candidateId);
+  }
+  for (const id of claimedIds) ids.add(id);
   const queryKey = queryKeys.tools.actionRequests(companyId, "pending");
   void queryClient.cancelQueries({ queryKey });
   queryClient.setQueryData<ToolActionRequestsResponse>(queryKey, (current) => {
     if (!current) return current;
-    if (!current.actionRequests.some((entry) => entry.request.id === actionRequestId)) {
+    const filtered = current.actionRequests.filter((entry) => !claimedIds.has(entry.request.id));
+    if (filtered.length === current.actionRequests.length) {
       return current;
     }
     return {
       ...current,
-      actionRequests: current.actionRequests.filter((entry) => entry.request.id !== actionRequestId),
+      actionRequests: filtered,
     };
   });
-  return true;
+  return claimed;
 }
 
 /**
- * Settle an optimistic tool action decision. On failure, restores only the
- * failed item (without clobbering other concurrent optimistic decisions).
+ * Settle an optimistic tool action decision (including any cascade-matched
+ * items). On failure, restores only the failed items (without clobbering other
+ * concurrent optimistic decisions).
  */
-export function finishOptimisticToolActionDecision(
+export function finishOptimisticToolActionDecisions(
   queryClient: QueryClient,
   companyId: string,
-  item: ToolActionRequestListItem,
+  items: readonly ToolActionRequestListItem[],
   outcome: "success" | "error",
 ): { remainingInFlight: number } {
   const byCompany = inFlightOptimisticActionRequests.get(queryClient);
   const ids = byCompany?.get(companyId);
   if (ids) {
-    ids.delete(item.request.id);
+    for (const item of items) {
+      ids.delete(item.request.id);
+    }
     if (ids.size === 0) {
       byCompany?.delete(companyId);
       if (byCompany?.size === 0) {
@@ -92,14 +135,16 @@ export function finishOptimisticToolActionDecision(
       }
     }
   }
-  if (outcome === "error") {
+  if (outcome === "error" && items.length > 0) {
     const queryKey = queryKeys.tools.actionRequests(companyId, "pending");
     queryClient.setQueryData<ToolActionRequestsResponse>(queryKey, (current) => {
       const existing = current?.actionRequests ?? [];
-      if (existing.some((entry) => entry.request.id === item.request.id)) {
+      const existingIds = new Set(existing.map((entry) => entry.request.id));
+      const toRestore = items.filter((item) => !existingIds.has(item.request.id));
+      if (toRestore.length === 0) {
         return current ?? { actionRequests: existing };
       }
-      const next = [...existing, item].sort((a, b) => itemCreatedAtMs(b) - itemCreatedAtMs(a));
+      const next = [...existing, ...toRestore].sort((a, b) => itemCreatedAtMs(b) - itemCreatedAtMs(a));
       return {
         ...(current ?? {}),
         actionRequests: next,

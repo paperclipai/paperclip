@@ -10,6 +10,7 @@ import {
   toolActionRequests,
   toolInvocations,
   toolActionDeliveries,
+  toolPolicies,
   type Db,
 } from "@paperclipai/db";
 import { conflict, forbidden, notFound } from "../errors.js";
@@ -35,6 +36,7 @@ export async function commitToolActionReview(
     rememberAction?: boolean;
     reason?: string;
     prefetchedActionRequest?: typeof toolActionRequests.$inferSelect;
+    onTrustRuleCreated?: (policy: typeof toolPolicies.$inferSelect) => void;
     actor: { agentId?: string | null; userId?: string | null };
   },
 ) {
@@ -63,6 +65,7 @@ export async function commitToolActionReview(
     throw conflict("Tool action request does not belong to this interaction");
   }
   const publications: ActivityPublication[] = [];
+  let createdTrustRule: typeof toolPolicies.$inferSelect | null = null;
   const result = await db.transaction(async (tx) => {
     const [issue] = source.issueId
       ? await tx
@@ -268,7 +271,7 @@ export async function commitToolActionReview(
         throw conflict("Only an approval can remember permission");
       if (current.approvalId)
         throw conflict("Destructive actions cannot be remembered for automatic approval");
-      await toolAccessPolicyService(
+      createdTrustRule = await toolAccessPolicyService(
         tx as unknown as Db,
       ).createTrustRuleFromActionRequest({
         companyId: input.companyId,
@@ -359,5 +362,6 @@ export async function commitToolActionReview(
   if (input.decision === "rejected")
     void emitConnectionInvoked(db, source.invocationId);
   for (const publication of publications) publishActivity(publication);
+  if (createdTrustRule) input.onTrustRuleCreated?.(createdTrustRule);
   return result;
 }

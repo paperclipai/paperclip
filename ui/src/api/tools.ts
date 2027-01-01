@@ -60,6 +60,7 @@ import type {
   ToolActionRequest,
   ToolActionRequestStatus,
   ToolActionRequestsResponse,
+  ApproveToolActionRequestResponse,
   ToolMcpGatewayWithTokens,
   ToolMcpGatewayTokenCreated,
   ToolMcpGatewayToken,
@@ -661,7 +662,7 @@ export const toolsApi = {
     rememberAction = false,
     options?: { deferExecution?: boolean },
   ) =>
-    api.post<ToolActionRequest>(`/tool-gateway/action-requests/${actionRequestId}/approve`, {
+    api.post<ApproveToolActionRequestResponse>(`/tool-gateway/action-requests/${actionRequestId}/approve`, {
       companyId,
       rememberAction,
       ...(options?.deferExecution ? { deferExecution: true } : {}),

@@ -15619,6 +15619,7 @@ export function createToolGatewayService(
       recoveringApprovedReview?: boolean;
       rememberAction?: boolean;
       deferExecution?: boolean;
+      requirePolicyAllowed?: boolean;
       issueId?: string;
       interactionId?: string;
       actionRequestId: string;
@@ -16053,19 +16054,128 @@ export function createToolGatewayService(
               access.explanation,
               access.reasonCode,
             );
+          if (input.requirePolicyAllowed && !access.allowed)
+            throw new ToolGatewayHttpError(
+              409,
+              "Tool action request is not covered by policy",
+              "cascade_policy_not_allowed",
+            );
         } catch (error) {
           // Save the human decision even if the existing authorization needs
           // repair. Dispatch revalidates the signed target after reconnection.
-          if (!isToolApprovalConnectionError(error)) throw error;
+          if (input.requirePolicyAllowed || !isToolApprovalConnectionError(error)) throw error;
         }
       }
+      let createdTrustRule: typeof toolPolicies.$inferSelect | null = null;
       const updated = await commitToolActionReview(db, {
         ...input,
         decision: "approved",
         prefetchedActionRequest: actionRequest,
+        onTrustRuleCreated: (policy) => {
+          createdTrustRule = policy;
+        },
       });
+      const cascadeAutoApproveMatchingActionRequests = async (
+        trustRule: typeof toolPolicies.$inferSelect,
+        deferCascadeExecution: boolean,
+      ): Promise<string[]> => {
+        const selectors = (trustRule.selectors ?? {}) as Record<string, unknown>;
+        const agentId = typeof selectors.agentId === "string" ? selectors.agentId : null;
+        const connectionId = typeof selectors.connectionId === "string" ? selectors.connectionId : null;
+        const toolName = typeof selectors.toolName === "string" ? selectors.toolName : null;
+        const applicationId = typeof selectors.applicationId === "string" ? selectors.applicationId : null;
+        const projectId = typeof selectors.projectId === "string" ? selectors.projectId : null;
+        if (!agentId || !connectionId || !toolName) return [];
+
+        const trustRuleMeta = (
+          trustRule.config as {
+            trustRule?: { catalogVersionHash?: string | null; schemaHash?: string | null };
+          } | null
+        )?.trustRule ?? null;
+        const expectedCatalogVersionHash =
+          typeof trustRuleMeta?.catalogVersionHash === "string" ? trustRuleMeta.catalogVersionHash : null;
+        const expectedSchemaHash =
+          typeof trustRuleMeta?.schemaHash === "string" ? trustRuleMeta.schemaHash : null;
+
+        const conditions = [
+          eq(toolActionRequests.companyId, input.companyId),
+          eq(toolActionRequests.status, "pending"),
+          ne(toolActionRequests.id, updated.id),
+          isNull(toolActionRequests.approvalId),
+          eq(toolInvocations.companyId, input.companyId),
+          eq(toolInvocations.agentId, agentId),
+          eq(toolInvocations.connectionId, connectionId),
+          eq(toolInvocations.toolName, toolName),
+          eq(toolInvocations.policyDecision, "require_approval"),
+        ];
+        if (applicationId) {
+          conditions.push(eq(toolInvocations.applicationId, applicationId));
+        }
+        if (projectId) {
+          conditions.push(eq(issues.projectId, projectId));
+        }
+
+        const candidates = await db
+          .select({
+            actionRequest: toolActionRequests,
+            invocation: toolInvocations,
+            issueStatus: issues.status,
+          })
+          .from(toolActionRequests)
+          .innerJoin(toolInvocations, eq(toolInvocations.id, toolActionRequests.invocationId))
+          .leftJoin(
+            issues,
+            and(
+              eq(issues.id, toolActionRequests.issueId),
+              eq(issues.companyId, input.companyId),
+            ),
+          )
+          .where(and(...conditions))
+          .orderBy(asc(toolActionRequests.createdAt));
+
+        const now = new Date();
+        const autoApprovedIds: string[] = [];
+        for (const candidate of candidates) {
+          const req = candidate.actionRequest;
+          const inv = candidate.invocation;
+          if (!req.signedArguments) continue;
+          if (req.expiresAt && req.expiresAt <= now) continue;
+          if (req.issueId && (!candidate.issueStatus || candidate.issueStatus === "done" || candidate.issueStatus === "cancelled")) {
+            continue;
+          }
+          if (expectedCatalogVersionHash && inv.catalogVersionHash && inv.catalogVersionHash !== expectedCatalogVersionHash) {
+            continue;
+          }
+          if (expectedSchemaHash && inv.catalogSchemaHash && inv.catalogSchemaHash !== expectedSchemaHash) {
+            continue;
+          }
+          try {
+            await this.approveActionRequest({
+              companyId: input.companyId,
+              actionRequestId: req.id,
+              rememberAction: false,
+              deferExecution: deferCascadeExecution,
+              requirePolicyAllowed: true,
+              actor: input.actor,
+            });
+            autoApprovedIds.push(req.id);
+          } catch (error) {
+            logger.debug(
+              { err: error, sourceActionRequestId: updated.id, candidateActionRequestId: req.id },
+              "Skipped cascade auto-approval for pending tool action request",
+            );
+          }
+        }
+        return autoApprovedIds;
+      };
       if (input.deferExecution) {
         dispatchApprovedInBackground(updated, invocation);
+        if (input.rememberAction) {
+          const autoApprovedActionRequestIds = createdTrustRule
+            ? await cascadeAutoApproveMatchingActionRequests(createdTrustRule, true)
+            : [];
+          return { ...updated, autoApprovedActionRequestIds };
+        }
         return updated;
       }
       // A test-tab ask-first request has no agent run to carry out the parked
@@ -16088,12 +16198,19 @@ export function createToolGatewayService(
           // remains successful and the agent wake receives the failure context.
         }
       }
+      const autoApprovedActionRequestIds =
+        input.rememberAction && createdTrustRule
+          ? await cascadeAutoApproveMatchingActionRequests(createdTrustRule, false)
+          : [];
       const [settled] = await db
         .select()
         .from(toolActionRequests)
         .where(eq(toolActionRequests.id, updated.id))
         .limit(1);
-      return actionRequestResolution(settled ?? updated);
+      const resolved = await actionRequestResolution(settled ?? updated);
+      return input.rememberAction
+        ? { ...resolved, autoApprovedActionRequestIds }
+        : resolved;
     },
 
     async declineActionRequest(input: {

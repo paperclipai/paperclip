@@ -1090,4 +1090,239 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: action approvals", ()
       .where(eq(toolActionRequests.id, req!.id));
     expect(stillPending?.status).toBe("pending");
   });
+
+  it("cascade-approves other pending reviews covered by the new trust rule on rememberAction while preserving agent, project, and formal-approval boundaries", async () => {
+    const { company, agent: agent1, issue: issue1, run: run1 } = await createRunFixture(db);
+    const [projectA, projectB] = await db
+      .insert(projects)
+      .values([
+        { companyId: company.id, name: "Project A", status: "in_progress" },
+        { companyId: company.id, name: "Project B", status: "in_progress" },
+      ])
+      .returning();
+    await db
+      .update(issues)
+      .set({ projectId: projectA!.id })
+      .where(eq(issues.id, issue1.id));
+
+    const [agent2] = await db
+      .insert(agents)
+      .values({ companyId: company.id, name: "Other Agent", role: "engineer" })
+      .returning();
+
+    const [issue2, issue3, issue4] = await db
+      .insert(issues)
+      .values([
+        { companyId: company.id, projectId: projectA!.id, title: "Second task same project", status: "in_progress", assigneeAgentId: agent1.id },
+        { companyId: company.id, projectId: projectA!.id, title: "Other agent task", status: "in_progress", assigneeAgentId: agent2!.id },
+        { companyId: company.id, projectId: projectB!.id, title: "Different project task", status: "in_progress", assigneeAgentId: agent1.id },
+      ])
+      .returning();
+
+    const [run2, run3, run4] = await db
+      .insert(heartbeatRuns)
+      .values([
+        { companyId: company.id, agentId: agent1.id, invocationSource: "assignment", status: "running", contextSnapshot: { issueId: issue2!.id } },
+        { companyId: company.id, agentId: agent2!.id, invocationSource: "assignment", status: "running", contextSnapshot: { issueId: issue3!.id } },
+        { companyId: company.id, agentId: agent1.id, invocationSource: "assignment", status: "running", contextSnapshot: { issueId: issue4!.id } },
+      ])
+      .returning();
+
+    const { connection, catalogEntry } = await createRemoteMcpToolFixture(db, company.id);
+    await db.insert(toolPolicies).values({
+      companyId: company.id,
+      name: "Review write note",
+      policyType: "require_approval",
+      selectors: { connectionId: connection.id, catalogEntryId: catalogEntry.id },
+    });
+
+    let remoteCallCount = 0;
+    const gateway = createTestToolGatewayService(db, {
+      remoteHttpRequest: async (_url, init) => {
+        const body = JSON.parse(String(init.body));
+        if (body.method === "tools/call") remoteCallCount += 1;
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: "ok" }] } }),
+          { headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    const session1 = await gateway.createSession({ ...runSessionInput(company, agent1, run1), issueId: issue1.id, projectId: projectA!.id });
+    const session2 = await gateway.createSession({ ...runSessionInput(company, agent1, run2!), issueId: issue2!.id, projectId: projectA!.id });
+    const session3 = await gateway.createSession({ ...runSessionInput(company, agent2!, run3!), issueId: issue3!.id, projectId: projectA!.id });
+    const session4 = await gateway.createSession({ ...runSessionInput(company, agent1, run4!), issueId: issue4!.id, projectId: projectB!.id });
+
+    const remoteTool = (await gateway.listToolsForSession(session1.token)).find(
+      (t) => t.connectionId === connection.id,
+    )!;
+
+    // R1: agent1, projectA, issue1 (primary)
+    await expect(gateway.executeTool({
+      sessionToken: session1.token,
+      tool: remoteTool.name,
+      parameters: { noteId: "r1", body: "primary" },
+    })).rejects.toMatchObject({ reasonCode: "approval_required" });
+
+    // R2: agent1, projectA, issue2 (matching sibling — should cascade)
+    await expect(gateway.executeTool({
+      sessionToken: session2.token,
+      tool: remoteTool.name,
+      parameters: { noteId: "r2", body: "matching sibling" },
+    })).rejects.toMatchObject({ reasonCode: "approval_required" });
+
+    // R3: agent2, projectA, issue3 (different agent — must NOT cascade)
+    await expect(gateway.executeTool({
+      sessionToken: session3.token,
+      tool: remoteTool.name,
+      parameters: { noteId: "r3", body: "other agent" },
+    })).rejects.toMatchObject({ reasonCode: "approval_required" });
+
+    // R4: agent1, projectB, issue4 (different project — must NOT cascade)
+    await expect(gateway.executeTool({
+      sessionToken: session4.token,
+      tool: remoteTool.name,
+      parameters: { noteId: "r4", body: "other project" },
+    })).rejects.toMatchObject({ reasonCode: "approval_required" });
+
+    // R5: agent1, projectA, issue1, but gated by formal approval — must NOT cascade
+    await expect(gateway.executeTool({
+      sessionToken: session1.token,
+      tool: remoteTool.name,
+      parameters: { noteId: "r5", body: "formal approval" },
+    })).rejects.toMatchObject({ reasonCode: "approval_required" });
+
+    const allRequests = await db
+      .select()
+      .from(toolActionRequests)
+      .where(eq(toolActionRequests.companyId, company.id));
+    expect(allRequests).toHaveLength(5);
+
+    const byIssue = (id: string) => allRequests.filter((r) => r.issueId === id);
+    const [req1, req5] = byIssue(issue1.id);
+    const [req2] = byIssue(issue2!.id);
+    const [req3] = byIssue(issue3!.id);
+    const [req4] = byIssue(issue4!.id);
+
+    const [formalApproval] = await db
+      .insert(approvals)
+      .values({
+        companyId: company.id,
+        type: "tool_action",
+        status: "pending",
+        requestedByAgentId: agent1.id,
+        payload: { actionRequestId: req5!.id },
+      })
+      .returning();
+    await db
+      .update(toolActionRequests)
+      .set({ approvalId: formalApproval!.id })
+      .where(eq(toolActionRequests.id, req5!.id));
+
+    const approved = await gateway.approveActionRequest({
+      companyId: company.id,
+      actionRequestId: req1!.id,
+      rememberAction: true,
+      actor: { userId: "reviewer" },
+    });
+
+    expect(approved.status).toBe("executed");
+    expect(approved.autoApprovedActionRequestIds).toEqual([req2!.id]);
+    expect(remoteCallCount).toBe(2);
+
+    const updatedRows = await db
+      .select()
+      .from(toolActionRequests)
+      .where(eq(toolActionRequests.companyId, company.id));
+    const statusById = new Map(updatedRows.map((r) => [r.id, r.status]));
+    expect(statusById.get(req1!.id)).toBe("executed");
+    expect(statusById.get(req2!.id)).toBe("executed");
+    expect(statusById.get(req3!.id)).toBe("pending");
+    expect(statusById.get(req4!.id)).toBe("pending");
+    expect(statusById.get(req5!.id)).toBe("pending");
+
+    const [interaction2] = await db
+      .select()
+      .from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, req2!.interactionId!));
+    expect(interaction2?.status).toBe("accepted");
+  });
+
+  it("cascade-approves matching pending reviews immediately when rememberAction and deferExecution are both true", async () => {
+    const { company, agent, issue: issue1, run: run1 } = await createRunFixture(db);
+    const [issue2] = await db
+      .insert(issues)
+      .values({ companyId: company.id, title: "Second deferred task", status: "in_progress", assigneeAgentId: agent.id })
+      .returning();
+    const [run2] = await db
+      .insert(heartbeatRuns)
+      .values({ companyId: company.id, agentId: agent.id, invocationSource: "assignment", status: "running", contextSnapshot: { issueId: issue2!.id } })
+      .returning();
+    const { connection, catalogEntry } = await createRemoteMcpToolFixture(db, company.id);
+    await db.insert(toolPolicies).values({
+      companyId: company.id,
+      name: "Review deferred cascade",
+      policyType: "require_approval",
+      selectors: { connectionId: connection.id, catalogEntryId: catalogEntry.id },
+    });
+
+    const settledIds: string[] = [];
+    const gateway = createTestToolGatewayService(db, {
+      remoteHttpRequest: async (_url, init) => {
+        const body = JSON.parse(String(init.body));
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: "ok" }] } }),
+          { headers: { "content-type": "application/json" } },
+        );
+      },
+      onToolActionSettled: async (id) => {
+        settledIds.push(id);
+      },
+    });
+
+    const session1 = await gateway.createSession({ ...runSessionInput(company, agent, run1), issueId: issue1.id });
+    const session2 = await gateway.createSession({ ...runSessionInput(company, agent, run2!), issueId: issue2!.id });
+    const remoteTool = (await gateway.listToolsForSession(session1.token)).find(
+      (t) => t.connectionId === connection.id,
+    )!;
+
+    await expect(gateway.executeTool({
+      sessionToken: session1.token,
+      tool: remoteTool.name,
+      parameters: { noteId: "d1", body: "first" },
+    })).rejects.toMatchObject({ reasonCode: "approval_required" });
+    await expect(gateway.executeTool({
+      sessionToken: session2.token,
+      tool: remoteTool.name,
+      parameters: { noteId: "d2", body: "second" },
+    })).rejects.toMatchObject({ reasonCode: "approval_required" });
+
+    const allRequests = await db
+      .select()
+      .from(toolActionRequests)
+      .where(eq(toolActionRequests.companyId, company.id));
+    const req1 = allRequests.find((r) => r.issueId === issue1.id)!;
+    const req2 = allRequests.find((r) => r.issueId === issue2!.id)!;
+
+    const approved = await gateway.approveActionRequest({
+      companyId: company.id,
+      actionRequestId: req1.id,
+      rememberAction: true,
+      deferExecution: true,
+      actor: { userId: "reviewer" },
+    });
+
+    expect(approved.status).toBe("approved");
+    expect(approved.autoApprovedActionRequestIds).toEqual([req2.id]);
+
+    await vi.waitFor(async () => {
+      const rows = await db
+        .select()
+        .from(toolActionRequests)
+        .where(eq(toolActionRequests.companyId, company.id));
+      expect(rows.every((r) => r.status === "executed")).toBe(true);
+      expect(settledIds).toContain(req1.id);
+      expect(settledIds).toContain(req2.id);
+    });
+  });
 });

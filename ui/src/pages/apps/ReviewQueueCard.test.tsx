@@ -566,4 +566,190 @@ describe("ReviewQueueCard optimistic decisions and rollback", () => {
       }),
     );
   });
+
+  it("optimistically cascades Always allow to matching cards for the same agent, connection, tool, and project without removing unrelated cards", async () => {
+    const base = makeItem();
+    const primary = makeItem({
+      request: { ...base.request, id: "req-1", issueId: "issue-1", interactionId: null, createdAt: new Date("2026-12-31T18:05:00.000Z") },
+      requestedByAgentId: "agent-feynman",
+      requestedByAgent: { ...base.requestedByAgent!, id: "agent-feynman", name: "Feynman", urlKey: "feynman" },
+      task: { id: "issue-1", identifier: "PAP-101", title: "Task 1", status: "in_progress", projectId: "proj-1" },
+    });
+    const matchingSibling = makeItem({
+      request: { ...base.request, id: "req-2", issueId: "issue-2", interactionId: null, createdAt: new Date("2026-12-31T18:04:00.000Z") },
+      requestedByAgentId: "agent-feynman",
+      requestedByAgent: { ...base.requestedByAgent!, id: "agent-feynman", name: "Feynman", urlKey: "feynman" },
+      task: { id: "issue-2", identifier: "PAP-102", title: "Task 2", status: "in_progress", projectId: "proj-1" },
+    });
+    const otherAgent = makeItem({
+      request: { ...base.request, id: "req-3", issueId: "issue-3", interactionId: null, createdAt: new Date("2026-12-31T18:03:00.000Z") },
+      requestedByAgentId: "agent-gauss",
+      requestedByAgent: { ...base.requestedByAgent!, id: "agent-gauss", name: "Gauss", urlKey: "gauss" },
+      task: { id: "issue-3", identifier: "PAP-103", title: "Other agent task", status: "in_progress", projectId: "proj-1" },
+    });
+    const otherTool = makeItem({
+      request: { ...base.request, id: "req-4", issueId: "issue-4", interactionId: null, createdAt: new Date("2026-12-31T18:02:00.000Z") },
+      requestedByAgentId: "agent-feynman",
+      requestedByAgent: { ...base.requestedByAgent!, id: "agent-feynman", name: "Feynman", urlKey: "feynman" },
+      toolName: "github:merge_pull_request",
+      toolTitle: "Merge pull request",
+      task: { id: "issue-4", identifier: "PAP-104", title: "Other tool task", status: "in_progress", projectId: "proj-1" },
+    });
+    const otherProject = makeItem({
+      request: { ...base.request, id: "req-5", issueId: "issue-5", interactionId: null, createdAt: new Date("2026-12-31T18:01:00.000Z") },
+      requestedByAgentId: "agent-feynman",
+      requestedByAgent: { ...base.requestedByAgent!, id: "agent-feynman", name: "Feynman", urlKey: "feynman" },
+      task: { id: "issue-5", identifier: "PAP-105", title: "Other project task", status: "in_progress", projectId: "proj-2" },
+    });
+
+    const pendingAlways = deferred<unknown>();
+    api.listActionRequests.mockResolvedValue({
+      actionRequests: [primary, matchingSibling, otherAgent, otherTool, otherProject],
+    });
+    api.listInteractions.mockResolvedValue([]);
+    api.approveActionRequest.mockReturnValue(pendingAlways.promise);
+
+    function QueueHarness() {
+      const count = useReviewCount();
+      return (
+        <div>
+          <span data-testid="pending-count">{count}</span>
+          <ReviewQueueCard layout="queue" />
+        </div>
+      );
+    }
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <QueueHarness />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="pending-count"]')?.textContent).toBe("5");
+    });
+
+    // Click "Always allow" on primary (first card)
+    const alwaysButtons = Array.from(container.querySelectorAll("button")).filter(
+      (btn) => btn.textContent?.trim() === "Always allow",
+    );
+    expect(alwaysButtons.length).toBe(5);
+    await act(async () => {
+      alwaysButtons[0]!.click();
+    });
+
+    // Primary AND matchingSibling are immediately removed; otherAgent, otherTool, otherProject remain
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="pending-count"]')?.textContent).toBe("3");
+    });
+    expect(container.querySelector('[data-review-originating-task="issue-1"]')).toBeNull();
+    expect(container.querySelector('[data-review-originating-task="issue-2"]')).toBeNull();
+    expect(container.querySelector('[data-review-originating-task="issue-3"]')).not.toBeNull();
+    expect(container.querySelector('[data-review-originating-task="issue-4"]')).not.toBeNull();
+    expect(container.querySelector('[data-review-originating-task="issue-5"]')).not.toBeNull();
+    expect(api.approveActionRequest).toHaveBeenCalledWith(COMPANY_ID, "req-1", true, { deferExecution: true });
+
+    api.listActionRequests.mockResolvedValue({
+      actionRequests: [otherAgent, otherTool, otherProject],
+    });
+    await act(async () => {
+      pendingAlways.resolve({
+        ...primary.request,
+        status: "approved",
+        autoApprovedActionRequestIds: ["req-2"],
+      });
+    });
+    await flush();
+
+    expect(container.querySelector('[data-testid="pending-count"]')?.textContent).toBe("3");
+    expect(api.pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Always allowed",
+        body: expect.stringContaining("Auto-approved 1 other matching request."),
+        tone: "success",
+      }),
+    );
+  });
+
+  it("restores all optimistically cascade-removed cards and pending count when Always allow fails", async () => {
+    const base = makeItem();
+    const primary = makeItem({
+      request: { ...base.request, id: "req-1", issueId: "issue-1", interactionId: null, createdAt: new Date("2026-12-31T18:05:00.000Z") },
+      requestedByAgentId: "agent-feynman",
+      requestedByAgent: { ...base.requestedByAgent!, id: "agent-feynman", name: "Feynman", urlKey: "feynman" },
+      task: { id: "issue-1", identifier: "PAP-101", title: "Task 1", status: "in_progress", projectId: "proj-1" },
+    });
+    const matchingSibling = makeItem({
+      request: { ...base.request, id: "req-2", issueId: "issue-2", interactionId: null, createdAt: new Date("2026-12-31T18:04:00.000Z") },
+      requestedByAgentId: "agent-feynman",
+      requestedByAgent: { ...base.requestedByAgent!, id: "agent-feynman", name: "Feynman", urlKey: "feynman" },
+      task: { id: "issue-2", identifier: "PAP-102", title: "Task 2", status: "in_progress", projectId: "proj-1" },
+    });
+    const otherAgent = makeItem({
+      request: { ...base.request, id: "req-3", issueId: "issue-3", interactionId: null, createdAt: new Date("2026-12-31T18:03:00.000Z") },
+      requestedByAgentId: "agent-gauss",
+      requestedByAgent: { ...base.requestedByAgent!, id: "agent-gauss", name: "Gauss", urlKey: "gauss" },
+      task: { id: "issue-3", identifier: "PAP-103", title: "Other agent task", status: "in_progress", projectId: "proj-1" },
+    });
+
+    const pendingAlways = deferred<unknown>();
+    api.listActionRequests.mockResolvedValue({
+      actionRequests: [primary, matchingSibling, otherAgent],
+    });
+    api.listInteractions.mockResolvedValue([]);
+    api.approveActionRequest.mockReturnValue(pendingAlways.promise);
+
+    function QueueHarness() {
+      const count = useReviewCount();
+      return (
+        <div>
+          <span data-testid="pending-count">{count}</span>
+          <ReviewQueueCard layout="queue" />
+        </div>
+      );
+    }
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <QueueHarness />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="pending-count"]')?.textContent).toBe("3");
+    });
+
+    const alwaysButtons = Array.from(container.querySelectorAll("button")).filter(
+      (btn) => btn.textContent?.trim() === "Always allow",
+    );
+    await act(async () => {
+      alwaysButtons[0]!.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="pending-count"]')?.textContent).toBe("1");
+    });
+
+    await act(async () => {
+      pendingAlways.reject(new Error("Trust rule creation failed"));
+    });
+    await flush();
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="pending-count"]')?.textContent).toBe("3");
+    });
+    expect(container.querySelector('[data-review-originating-task="issue-1"]')).not.toBeNull();
+    expect(container.querySelector('[data-review-originating-task="issue-2"]')).not.toBeNull();
+    expect(container.querySelector('[data-review-originating-task="issue-3"]')).not.toBeNull();
+    expect(api.pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Couldn’t save that",
+        tone: "error",
+      }),
+    );
+  });
 });

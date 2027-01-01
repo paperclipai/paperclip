@@ -5,6 +5,7 @@ import type {
   Agent,
   ToolActionRequestAgentSummary,
   ToolActionRequestListItem,
+  ToolActionRequestsResponse,
   ToolActionRequestTaskSummary,
   ToolActionRequestUserSummary,
 } from "@paperclipai/shared";
@@ -33,8 +34,9 @@ import { NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "@/components
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { AppLogo } from "./AppLogo";
 import {
-  beginOptimisticToolActionDecision,
-  finishOptimisticToolActionDecision,
+  beginOptimisticToolActionDecisions,
+  findMatchingCascadeReviewItems,
+  finishOptimisticToolActionDecisions,
   usePendingToolActionRequestsQuery,
 } from "./useReviewCount";
 
@@ -84,9 +86,28 @@ export function ReviewQueueCard({
       if (!selectedCompanyId) return;
       const companyId = selectedCompanyId;
       const requestId = item.request.id;
-      const issueId = item.request.issueId;
+      const cachedPending =
+        queryClient.getQueryData<ToolActionRequestsResponse>(
+          queryKeys.tools.actionRequests(companyId, "pending"),
+        )?.actionRequests ?? [];
+      const cascadeCandidates =
+        decision === "always" ? findMatchingCascadeReviewItems(item, cachedPending) : [];
 
-      if (!beginOptimisticToolActionDecision(queryClient, companyId, requestId)) return;
+      const claimedItems = beginOptimisticToolActionDecisions(
+        queryClient,
+        companyId,
+        item,
+        cascadeCandidates,
+      );
+      if (!claimedItems) return;
+
+      const affectedIssueIds = [
+        ...new Set(
+          claimedItems
+            .map((entry) => entry.request.issueId)
+            .filter((id): id is string => Boolean(id)),
+        ),
+      ];
 
       const request =
         decision === "decline"
@@ -94,17 +115,28 @@ export function ReviewQueueCard({
           : toolsApi.approveActionRequest(companyId, requestId, decision === "always", { deferExecution: true });
 
       void request
-        .then(() => {
-          const { remainingInFlight } = finishOptimisticToolActionDecision(
+        .then((result) => {
+          const { remainingInFlight } = finishOptimisticToolActionDecisions(
             queryClient,
             companyId,
-            item,
+            claimedItems,
             "success",
           );
           if (decision === "allow") {
             pushToast({ title: "Allowed once", body: `${actionLabel(item)} can run this time.`, tone: "success" });
           } else if (decision === "always") {
-            pushToast({ title: "Always allowed", body: `${actionLabel(item)} won’t ask again.`, tone: "success" });
+            const autoApprovedCount =
+              result && "autoApprovedActionRequestIds" in result && Array.isArray(result.autoApprovedActionRequestIds)
+                ? result.autoApprovedActionRequestIds.length
+                : Math.max(0, claimedItems.length - 1);
+            pushToast({
+              title: "Always allowed",
+              body:
+                autoApprovedCount > 0
+                  ? `${actionLabel(item)} won’t ask again. Auto-approved ${autoApprovedCount} other matching ${autoApprovedCount === 1 ? "request" : "requests"}.`
+                  : `${actionLabel(item)} won’t ask again.`,
+              tone: "success",
+            });
           } else {
             pushToast({ title: "Declined", body: `${actionLabel(item)} won’t run.`, tone: "info" });
           }
@@ -112,7 +144,7 @@ export function ReviewQueueCard({
           if (decision === "always") {
             void queryClient.invalidateQueries({ queryKey: queryKeys.tools.trustRules(companyId) });
           }
-          if (issueId) {
+          for (const issueId of affectedIssueIds) {
             void queryClient.invalidateQueries({ queryKey: queryKeys.issues.interactions(issueId) });
           }
           if (remainingInFlight === 0) {
@@ -122,14 +154,14 @@ export function ReviewQueueCard({
           }
         })
         .catch((error) => {
-          const { remainingInFlight } = finishOptimisticToolActionDecision(
+          const { remainingInFlight } = finishOptimisticToolActionDecisions(
             queryClient,
             companyId,
-            item,
+            claimedItems,
             "error",
           );
           failToast(pushToast, error);
-          if (issueId) {
+          for (const issueId of affectedIssueIds) {
             void queryClient.invalidateQueries({ queryKey: queryKeys.issues.interactions(issueId) });
           }
           if (remainingInFlight === 0) {
