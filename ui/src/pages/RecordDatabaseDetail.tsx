@@ -606,7 +606,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   const handleOpenRecord = useCallback(
     (recordId: string) => {
       if (effectiveViewSettings.openMode === "full_page") {
-        navigate(`/records/item/${recordId}`);
+        navigate(`/databases/item/${recordId}`);
         return;
       }
       const next = new URLSearchParams(searchParams);
@@ -631,7 +631,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       await invalidateDatabaseAndRecords();
       if (updated.path !== databasePath) {
         const qs = searchParams.toString();
-        navigate(`/records/${updated.path}${qs ? `?${qs}` : ""}`);
+        navigate(`/databases/${updated.path}${qs ? `?${qs}` : ""}`);
       }
     },
     onError: (err) => setMutationError(describeError(err).body),
@@ -774,6 +774,46 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     (record: CompanyRecord, columnKey: string, assetId: string) =>
       removeTableAttachmentMutation.mutateAsync({ record, columnKey, assetId }).then(() => undefined),
     [removeTableAttachmentMutation],
+  );
+
+  const updateTableAttachmentMetadataMutation = useMutation({
+    mutationFn: ({
+      record,
+      columnKey,
+      attachmentId,
+      metadata,
+      expectedGeneration,
+    }: {
+      record: CompanyRecord;
+      columnKey: string;
+      attachmentId: string;
+      metadata: import("@paperclipai/shared").RecordAttachmentMetadata;
+      expectedGeneration?: number;
+    }) =>
+      recordsApi.updateAttachmentMetadata(selectedCompanyId!, record.id, attachmentId, {
+        metadata,
+        column: columnKey,
+        expectedGeneration: expectedGeneration ?? record.generation,
+      }),
+    onSuccess: async () => {
+      setMutationError(null);
+      await invalidateDatabaseAndRecords();
+    },
+    onError: (err) => setMutationError(describeError(err).body),
+  });
+
+  const handleUpdateTableAttachmentMetadata = useCallback(
+    (
+      record: CompanyRecord,
+      columnKey: string,
+      attachmentId: string,
+      metadata: import("@paperclipai/shared").RecordAttachmentMetadata,
+      expectedGeneration?: number,
+    ) =>
+      updateTableAttachmentMetadataMutation
+        .mutateAsync({ record, columnKey, attachmentId, metadata, expectedGeneration })
+        .then(() => undefined),
+    [updateTableAttachmentMetadataMutation],
   );
 
   const modifyTableRelationMutation = useMutation({
@@ -1331,6 +1371,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
           uploadingFiles={uploadTableFilesMutation.isPending}
           onUploadFiles={handleUploadTableFiles}
           onRemoveAttachment={handleRemoveTableAttachment}
+          onUpdateAttachmentMetadata={handleUpdateTableAttachmentMetadata}
         />
       )}
 

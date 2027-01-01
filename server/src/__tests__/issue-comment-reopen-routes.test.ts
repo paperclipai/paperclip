@@ -3407,6 +3407,7 @@ describe("issue comment reopen routes", () => {
         status: "done",
         actorAgentId: reviewerAgentId,
         actorUserId: null,
+        workspaceSelectionActor: expect.objectContaining({ type: "agent", agentId: reviewerAgentId, source, runId }),
         executionState: expect.objectContaining({
           status: "completed",
           lastDecisionId: expect.any(String),

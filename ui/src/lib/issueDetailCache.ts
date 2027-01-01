@@ -174,6 +174,16 @@ export function getIssueDetailCacheRefs(issue: Pick<Issue, "id" | "identifier">)
   return collectIssueRefs(null, issue);
 }
 
+export function invalidateIssueDetails(queryClient: QueryClient, issueId: string): Promise<void> {
+  const [scope, detail] = queryKeys.issues.detail(issueId);
+  return queryClient.invalidateQueries({
+    predicate: ({ queryKey, state }) =>
+      queryKey[0] === scope
+      && queryKey[1] === detail
+      && (queryKey[2] === issueId || (state.data as Partial<Issue> | undefined)?.id === issueId),
+  });
+}
+
 export function getCachedIssueDetail(
   queryClient: QueryClient,
   issueRef: string | null | undefined,

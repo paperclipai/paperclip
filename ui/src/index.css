@@ -1,5 +1,6 @@
 @import "./motion-tokens.css";
 @import "tailwindcss" source("./");
+@import "./components/document-editor/document-format.css";
 @source "../index.html";
 @plugin "@tailwindcss/typography";
 
@@ -268,6 +269,7 @@
   --muted-foreground: oklch(0.556 0 0);
   --accent: oklch(0.97 0 0);
   --accent-foreground: oklch(0.205 0 0);
+  --inline-code-bg: color-mix(in oklab, var(--accent) 60%, transparent);
   --destructive: oklch(0.577 0.245 27.325);
   --destructive-foreground: oklch(0.985 0 0);
   --border: oklch(0.922 0 0);
@@ -557,6 +559,7 @@
   --side-panel-tab-label-fade-width: var(--sz-32px);
   --sidebar-nav-action-fade-width: calc(var(--spacing) * 4);
   --sidebar-pinned-agent-grid-cols: repeat(3, minmax(0, 1fr));
+  --sidebar-pinned-agent-grid-overflow-max-height: 40vh;
   --sidebar-agent-working-glow-rest: drop-shadow(0 0 1.5px color-mix(in srgb, var(--interactive) 72%, transparent)) drop-shadow(0 0 5px color-mix(in srgb, var(--interactive) 38%, transparent));
   --sidebar-agent-working-glow-peak: drop-shadow(0 0 2px color-mix(in srgb, var(--interactive) 92%, transparent)) drop-shadow(0 0 8px color-mix(in srgb, var(--interactive) 58%, transparent));
   --motion-sidebar-agent-working-glow: 2.4s;
@@ -595,6 +598,7 @@
   --artifact-frame-h: 254px;
   --artifact-tile-h: 370px;
   --artifact-art-zoom: 1;
+  --artifact-detail-art-zoom: 0.85;
   --artifact-tile-radius: 12px;
   --artifact-tile-hover: var(--accent);
   --artifact-pill: var(--muted);
@@ -911,6 +915,7 @@
   --muted-foreground: oklch(0.708 0 0);
   --accent: oklch(0.269 0 0);
   --accent-foreground: oklch(0.985 0 0);
+  --inline-code-bg: #ffffff0f;
   --destructive: oklch(0.637 0.237 25.331); /* Gallery feedback round 1: user preferred master's original dark destructive red over the preset's softer 0.704 0.191 22.216. */
   --destructive-foreground: oklch(0.985 0 0);
   --border: oklch(1 0 0 / 10%);
@@ -3494,6 +3499,152 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
   overflow-x: auto;
 }
 
+/* Zero-shift document editor parity with .paperclip-markdown (Viewing mode).
+   Scoped to .paperclip-document-editor so composers and comment inputs keep
+   their own sizing. */
+.paperclip-document-editor.paperclip-mdxeditor-scope,
+.paperclip-document-editor .paperclip-mdxeditor {
+  --baseLineHeight: 1.6;
+  font-family: inherit;
+  font-size: 0.9375rem;
+  line-height: 1.6;
+  color: var(--foreground);
+}
+
+.paperclip-document-editor .mdxeditor-root-contenteditable {
+  min-height: 0;
+  padding: 0;
+  line-height: 1.6;
+}
+
+.paperclip-document-editor [class*="_contentEditable_"] {
+  padding: 0 !important;
+}
+
+.paperclip-document-editor-content {
+  min-width: 0;
+  max-width: 100%;
+  padding: 0;
+  font-size: 0.9375rem;
+  line-height: 1.6;
+  color: var(--foreground);
+  overflow-wrap: break-word;
+}
+
+.paperclip-document-editor-content p {
+  margin-top: 0.7rem;
+  margin-bottom: 0.7rem;
+  line-height: 1.6;
+}
+
+.paperclip-document-editor-content p + p {
+  margin-top: 0.7rem;
+}
+
+.paperclip-document-editor-content h1,
+.paperclip-document-editor-content h2,
+.paperclip-document-editor-content h3,
+.paperclip-document-editor-content h4 {
+  margin-top: 1.75rem;
+  margin-bottom: 0.45rem;
+  color: var(--foreground);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.3;
+}
+
+.paperclip-document-editor-content h1 {
+  font-size: 1.5rem;
+}
+
+.paperclip-document-editor-content h2 {
+  font-size: 1.25rem;
+}
+
+.paperclip-document-editor-content h3 {
+  font-size: 1.05rem;
+}
+
+.paperclip-document-editor-content h4 {
+  font-size: 0.95rem;
+}
+
+.paperclip-document-editor-content ul,
+.paperclip-document-editor-content ol {
+  margin-top: 0.7rem;
+  margin-bottom: 0.7rem;
+}
+
+.paperclip-document-editor-content ul {
+  list-style-type: disc;
+  padding-left: 1.5rem;
+}
+
+.paperclip-document-editor-content ol {
+  list-style-type: decimal;
+  padding-left: 2.5rem;
+}
+
+.paperclip-document-editor-content li {
+  margin: 0.14rem 0;
+  padding-left: 0.2rem;
+  line-height: 1.6;
+}
+
+.paperclip-document-editor-content li > :where(p, ul, ol) {
+  margin-top: 0.3rem;
+  margin-bottom: 0.3rem;
+}
+
+.paperclip-document-editor-content li[class*="_nestedListItem_"],
+.paperclip-document-editor-content li:has(> ul:only-child),
+.paperclip-document-editor-content li:has(> ol:only-child) {
+  list-style-type: none;
+  margin: 0;
+  padding-left: 0;
+}
+
+.paperclip-document-editor-content blockquote {
+  margin-top: 0.7rem;
+  margin-bottom: 0.7rem;
+  margin-left: 0;
+  padding-left: 0.95rem;
+  border-left: 0.24rem solid color-mix(in oklab, var(--border) 84%, var(--muted-foreground) 16%);
+  color: var(--muted-foreground);
+  line-height: 1.6;
+}
+
+.paperclip-document-editor-content hr {
+  margin: 1.25rem 0;
+  border-color: var(--border);
+}
+
+.paperclip-document-editor-content :where(strong, b) {
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+.paperclip-document-editor-content :not(pre) > code {
+  background-color: var(--inline-code-bg);
+  padding: 0.15em 0.35em;
+  border-radius: 3px;
+  font-weight: var(--font-weight-medium);
+}
+
+.paperclip-document-editor-content :not(pre) > code [class*="_code_"] {
+  background: none;
+  padding: 0;
+  font-size: inherit;
+}
+
+.paperclip-document-editor-content > :first-child {
+  margin-top: 0;
+}
+
+.paperclip-document-editor-content > :last-child {
+  margin-bottom: 0;
+}
+
 /* Dark theme for CodeMirror code blocks inside the MDXEditor.
    Overrides the default cm6-theme-basic-light that MDXEditor bundles. */
 .paperclip-mdxeditor .cm-editor {
@@ -3667,14 +3818,10 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
 
 /* Inline code background (not inside a code block) */
 .prose :not(pre) > code {
-  background-color: color-mix(in oklab, var(--accent) 60%, transparent);
+  background-color: var(--inline-code-bg);
   padding: 0.15em 0.35em;
   border-radius: 3px;
   font-weight: var(--font-weight-medium);
-}
-
-.dark .prose :not(pre) > code {
-  background-color: #ffffff0f;
 }
 
 .paperclip-markdown.paperclip-markdown-on-accent :not(pre) > code {
@@ -6501,6 +6648,9 @@ html[data-design-proposal] .design-navigation-group-label {
   max-height: min(var(--radix-popover-content-available-height, 100dvh), var(--sz-calc-9));
   overflow: hidden;
 }
+.artifacts-filters-popover {
+  width: calc(var(--task-filter-column-width) * 2 + var(--task-filter-column-gap) + var(--flyout-padding) * 2 + var(--task-row-rule-width) * 2);
+}
 .task-filters-popover [data-flyout-header] { display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; padding: var(--flyout-padding); }
 .task-filters-popover [data-flyout-header] > button { height: var(--flyout-type-leading); padding-inline: var(--task-filter-row-padding-inline); font-size: var(--flyout-type-size); font-weight: var(--font-weight-normal); }
 .task-filters-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--task-filter-column-width)), 1fr)); align-items: start; gap: var(--task-filter-column-gap); min-height: 0; padding: var(--flyout-padding); overflow-y: auto; overscroll-behavior: contain; }
@@ -6931,6 +7081,20 @@ html[data-design-proposal] .design-navigation-group-label {
   --artifact-frame-h: 178px;
   --artifact-tile-h: 300px;
 }
+[data-artifact-surface="panel"] {
+  --artifact-grid-min: 196px;
+  --artifact-grid: repeat(auto-fill, minmax(min(100%, var(--artifact-grid-min)), 1fr));
+  --artifact-art-zoom: 0.76;
+  --artifact-frame-h: 192px;
+  --artifact-tile-h: 304px;
+}
+[data-artifact-surface="panel"][data-artifact-layout="compact"] {
+  --artifact-grid-min: 144px;
+  --artifact-grid: repeat(auto-fill, minmax(min(100%, var(--artifact-grid-min)), 1fr));
+  --artifact-art-zoom: 0.58;
+  --artifact-frame-h: 148px;
+  --artifact-tile-h: 254px;
+}
 [data-artifact-rotate] {
   transform: rotate(var(--artifact-base, 0deg));
 }
@@ -7159,6 +7323,40 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   [data-canonical-toolbar="inbox"] > .design-toolbar-actions { flex-wrap: wrap; }
   [data-canonical-toolbar="inbox"] [data-toolbar-search]:not([data-toolbar-search-expandable="true"]),
   [data-canonical-toolbar="inbox"] [data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="true"] { width: 100%; }
+}
+/* The Artifacts toolbar fits one row on wide screens: filter tabs on the left, search, filter and layout controls on the right. */
+[data-canonical-toolbar="artifacts"] {
+  width: 100%;
+  justify-content: space-between;
+  align-items: center;
+  column-gap: var(--design-page-toolbar-gap);
+  row-gap: var(--collection-toolbar-gap);
+}
+[data-canonical-toolbar="artifacts"] [data-canonical-tabs].canonical-tab-list {
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+[data-canonical-toolbar="artifacts"] [data-canonical-tabs].canonical-tab-list::-webkit-scrollbar {
+  display: none;
+}
+[data-canonical-toolbar="artifacts"] .design-toolbar-controls {
+  margin-inline-start: auto;
+  flex-wrap: nowrap;
+  align-items: center;
+  flex-shrink: 0;
+  max-width: 100%;
+}
+@media (width < 48rem) {
+  [data-canonical-toolbar="artifacts"] .design-toolbar-controls:has([data-toolbar-search][data-expanded="true"]) {
+    width: 100%;
+  }
+  [data-canonical-toolbar="artifacts"] [data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="true"] {
+    flex: 1 1 auto;
+    width: auto;
+  }
 }
 .coordinator-needs-you[data-three-column="true"] {
   height: calc(100% + var(--main-content-gutter));
@@ -8006,7 +8204,7 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   width: 100%;
   padding-inline-end: calc(var(--spacing) * 20);
 }
-[data-ui-refresh] :is(.coordinator-task-list, [data-canonical-toolbar="artifacts"]) {
+[data-ui-refresh] .coordinator-task-list {
   gap: var(--list-section-gap);
 }
 [data-ui-refresh] :is(.task-list-column-header, .task-list-sort-button, .agent-roster thead th) {
@@ -9202,4 +9400,60 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
     animation: none;
     filter: var(--sidebar-agent-working-glow-rest);
   }
+}
+
+:root {
+  --doc-font-serif: ui-serif, "Iowan Old Style", "Palatino Linotype", Palatino, Charter, Georgia, serif;
+  --doc-page-width: 46rem;
+  --doc-gutter: 2.75rem;
+  --doc-margin-width: 18rem;
+  --doc-outline-width: 13rem;
+  --doc-panel-width: 21rem;
+  --doc-floating-max-width: calc(100vw - 1rem);
+  --doc-text-xs: var(--text-xs);
+  --doc-text-sm: var(--text-label);
+  --doc-text-body: var(--text-copy);
+  --doc-text-h4: var(--text-base);
+  --doc-text-h3: var(--text-lg);
+  --doc-text-h2: 1.375rem;
+  --doc-text-h1: 1.75rem;
+  --doc-tracking-h1: -0.02em;
+  --doc-tracking-h2: -0.015em;
+  --doc-text-code: 0.875em;
+  --doc-text-chip: 0.9em;
+  --doc-text-note: 0.75em;
+  --doc-leading-body: 1.6;
+  --doc-leading-heading: 1.25;
+  --doc-leading-item: 1.25rem;
+  --doc-leading-chip: 1.5;
+  --doc-leading-1: 1.2;
+  --doc-leading-1-15: 1.4;
+  --doc-leading-1-5: 1.8;
+  --doc-leading-2: 2.4;
+  --doc-gap-text: 0.65em;
+  --doc-gap-tight: 0.15em;
+  --doc-gap-block: 1em;
+  --doc-gap-heading: 1.5em;
+  --doc-gap-heading-after: 0.5em;
+  --doc-gap-extra: 2em;
+  --doc-gap-raw: 0.75em;
+  --doc-inset-mark: 0.1em;
+  --doc-inset-code: 0.35em;
+  --doc-line: 1.6em;
+  --doc-radius-round: 9999px;
+  --doc-text-lightness: 0.52;
+  --doc-text-chroma: 0.15;
+  --doc-highlight-lightness: 0.92;
+  --doc-highlight-chroma: 0.075;
+  --doc-comment-surface: color-mix(in oklab, var(--warning) 20%, transparent);
+  --doc-comment-surface-focused: color-mix(in oklab, var(--warning) 42%, transparent);
+  --doc-comment-edge: color-mix(in oklab, var(--warning) 65%, transparent);
+  --doc-inserted: var(--success);
+}
+
+.dark {
+  --doc-text-lightness: 0.77;
+  --doc-text-chroma: 0.12;
+  --doc-highlight-lightness: 0.4;
+  --doc-highlight-chroma: 0.07;
 }

@@ -61,7 +61,7 @@ export function dotRunnerRoutes(db: Db, resourceUrl?: LiveOrigin<string | undefi
       && req.actor.userId && ["session", "cloud_tenant"].includes(req.actor.source ?? "")
       && !isCloudSupportSession(req.actor)
       && req.actor.memberships?.find(m => m.companyId === input.companyId)?.membershipRole !== "viewer"
-      ? { operatorId: req.actor.userId, bindingId: pickupBindingId } : undefined;
+      ? { operatorId: req.actor.userId, bindingId: pickupBindingId, idle: agent.status === "idle" } : undefined;
     const binding = await broker.bindingForAgent(input.companyId, input.agentId, pickupViewer);
     res.set("Cache-Control", "no-store").json({
       agentStatus: agent.status,
@@ -85,7 +85,8 @@ export function dotRunnerRoutes(db: Db, resourceUrl?: LiveOrigin<string | undefi
   });
   router.delete(path, async (req, res) => {
     const input = await scope(req, true);
-    await broker.revoke(input.companyId, input.agentId, input.operatorId, undefined, undefined, "openai_dot");
+    const expectedBindingId = z.uuid().optional().parse(req.query.expectedBindingId);
+    await broker.revoke(input.companyId, input.agentId, input.operatorId, undefined, expectedBindingId, "openai_dot");
     res.status(204).end();
   });
   router.use((error: unknown, _req: Request, _res: unknown, next: (error: unknown) => void) => {

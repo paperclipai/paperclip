@@ -704,15 +704,22 @@ function ReceiptDisclosure({
           <dl className="grid gap-1 rounded-sm bg-muted/45 px-3 py-2.5 text-sm">
             <div>
               <dt className="text-xs text-muted-foreground">Secret</dt>
-              <dd>{interaction.payload.secretProposal.sourceSecretLabel}</dd>
+              <dd className="font-mono text-xs">{interaction.payload.secretProposal.sourceSecretLabel}</dd>
             </div>
-            <div>
-              <dt className="text-xs text-muted-foreground">Binding</dt>
-              <dd className="font-mono text-xs">
-                {interaction.payload.secretProposal.configPath} →{" "}
-                {interaction.payload.secretProposal.targetAgentName}
-              </dd>
-            </div>
+            {interaction.payload.secretProposal.proposalKind === "secret" ? (
+              <div>
+                <dt className="text-xs text-muted-foreground">Scope</dt>
+                <dd>Company secret (value hidden)</dd>
+              </div>
+            ) : (
+              <div>
+                <dt className="text-xs text-muted-foreground">Binding</dt>
+                <dd className="font-mono text-xs">
+                  {interaction.payload.secretProposal.configPath} →{" "}
+                  {interaction.payload.secretProposal.targetAgentName}
+                </dd>
+              </div>
+            )}
             <div>
               <dt className="text-xs text-muted-foreground">Why</dt>
               <dd>{interaction.payload.secretProposal.justification}</dd>
@@ -950,15 +957,22 @@ function ConfirmationCard({
         <dl className="mt-3 grid gap-2 rounded-sm bg-muted/45 px-3 py-2.5 text-sm">
           <div>
             <dt className="text-xs text-muted-foreground">Secret</dt>
-            <dd>{interaction.payload.secretProposal.sourceSecretLabel}</dd>
+            <dd className="font-mono text-xs">{interaction.payload.secretProposal.sourceSecretLabel}</dd>
           </div>
-          <div>
-            <dt className="text-xs text-muted-foreground">Binding</dt>
-            <dd className="font-mono text-xs">
-              {interaction.payload.secretProposal.configPath} →{" "}
-              {interaction.payload.secretProposal.targetAgentName}
-            </dd>
-          </div>
+          {interaction.payload.secretProposal.proposalKind === "secret" ? (
+            <div>
+              <dt className="text-xs text-muted-foreground">Scope</dt>
+              <dd>Company secret (value hidden)</dd>
+            </div>
+          ) : (
+            <div>
+              <dt className="text-xs text-muted-foreground">Binding</dt>
+              <dd className="font-mono text-xs">
+                {interaction.payload.secretProposal.configPath} →{" "}
+                {interaction.payload.secretProposal.targetAgentName}
+              </dd>
+            </div>
+          )}
           <div>
             <dt className="text-xs text-muted-foreground">Why</dt>
             <dd>{interaction.payload.secretProposal.justification}</dd>

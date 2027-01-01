@@ -1,5 +1,5 @@
 import { useCallback, useSyncExternalStore } from "react";
-import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { queryOptions, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { isUuidLike, type Issue, type IssueDocument, type IssueDocumentSummary } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
 import { issuesApi } from "@/api/issues";
@@ -303,6 +303,41 @@ function hasLiveKnownMissingPlan(
   return false;
 }
 
+export function issuePlanDocumentQueryOptions(queryClient: QueryClient, issueId: string) {
+  const queryKey = [...queryKeys.issues.documents(issueId), "plan"];
+  return queryOptions<IssueDocument | null>({
+    queryKey,
+    staleTime: PLAN_DOCUMENT_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
+    queryFn: ({ signal }) =>
+      readFromIssueChatBootstrap(
+        queryClient,
+        queryKey,
+        issueId,
+        (item) => {
+          if (item.issue.planDocument !== undefined) return item.issue.planDocument;
+          if (
+            Array.isArray(item.issue.documentSummaries) &&
+            !item.issue.documentSummaries.some((doc) => doc.key === "plan")
+          ) {
+            return null;
+          }
+          return undefined;
+        },
+        async () => {
+          if (hasLiveKnownMissingPlan(queryClient, issueId, queryKey)) return null;
+          try {
+            return await issuesApi.getDocument(issueId, "plan");
+          } catch (error) {
+            if (error instanceof ApiError && error.status === 404) return null;
+            throw error;
+          }
+        },
+        { signal },
+      ),
+  });
+}
+
 /**
  * The issue's `plan` document, or null when none exists (a 404 is the normal
  * "no plan yet" answer, not an error). Shared by the redesigned thread (its
@@ -338,37 +373,9 @@ export function useIssuePlanDocument(issueId: string | null | undefined) {
     () => false,
   );
 
-  const result = useQuery<IssueDocument | null>({
-    queryKey,
+  const result = useQuery({
+    ...issuePlanDocumentQueryOptions(queryClient, canonicalIssueId ?? ""),
     enabled: baseEnabled && !isWaitingForMetadata,
-    staleTime: PLAN_DOCUMENT_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
-    queryFn: ({ signal }) =>
-      readFromIssueChatBootstrap(
-        queryClient,
-        queryKey,
-        canonicalIssueId!,
-        (item) => {
-          if (item.issue.planDocument !== undefined) return item.issue.planDocument;
-          if (
-            Array.isArray(item.issue.documentSummaries) &&
-            !item.issue.documentSummaries.some((doc) => doc.key === "plan")
-          ) {
-            return null;
-          }
-          return undefined;
-        },
-        async () => {
-          if (hasLiveKnownMissingPlan(queryClient, canonicalIssueId!, queryKey)) return null;
-          try {
-            return await issuesApi.getDocument(canonicalIssueId!, "plan");
-          } catch (error) {
-            if (error instanceof ApiError && error.status === 404) return null;
-            throw error;
-          }
-        },
-        { signal },
-      ),
   });
 
   if (isWaitingForMetadata && result.data === undefined) {

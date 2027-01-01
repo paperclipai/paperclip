@@ -27,9 +27,13 @@ import {
   routineEventTriggers,
   routines,
   routineTriggerEventBuffer,
+  teamMembers,
+  teams,
   type Db,
 } from "@paperclipai/db";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
+import { agentService } from "../services/agents.js";
+import { prepareAgentHire } from "../services/agent-hiring.js";
 import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.js";
 import { bufferMatchingReviewEventTriggersInTx } from "../services/coordination/event-triggers.js";
 import { getResponsibilityCoordinationOverview } from "../services/coordination/responsibility-overview.js";
@@ -4814,5 +4818,926 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
       delete: false,
       manage_schema: false,
     });
+  });
+
+  it("stores, preserves, updates, and audits per-file metadata on Record Database files columns", async () => {
+    const app = createAttachmentTestApp();
+    const dbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "marketing/video-assets",
+        name: "Video Assets",
+        columns: [
+          { key: "source_files", name: "Source Files", kind: "files", config: { multiple: true } },
+        ],
+      })
+      .expect(201);
+    const dbId = dbRes.body.id as string;
+    const sourceColId = (dbRes.body.columns as Array<{ id: string; key: string }>).find(
+      (c) => c.key === "source_files",
+    )!.id;
+
+    const recRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${dbId}/records`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ title: "Unified Agent Workflows Launch Video" })
+      .expect(201);
+    const recId = recRes.body.id as string;
+
+    // 1. Upload first file with per-file metadata
+    const wavUpload = await request(app)
+      .post(`/api/companies/${companyId}/records/${recId}/attachments`)
+      .set("x-test-user-id", ownerUserId)
+      .field("column", "source_files")
+      .field(
+        "metadata",
+        JSON.stringify({
+          role: "voiceover",
+          label: "Main Narration",
+          notes: "16:9 launch cut voiceover",
+          sampleRateHz: 48000,
+        }),
+      )
+      .attach("file", Buffer.from("RIFF0000WAVEfmt "), {
+        filename: "launch-vo.wav",
+        contentType: "audio/wav",
+      })
+      .expect(201);
+
+    expect(wavUpload.body.attachment.metadata).toEqual({
+      role: "voiceover",
+      label: "Main Narration",
+      notes: "16:9 launch cut voiceover",
+      sampleRateHz: 48000,
+    });
+    const wavAttachmentId = wavUpload.body.attachment.id as string;
+    const wavAssetId = wavUpload.body.attachment.assetId as string;
+
+    // 2. Upload second file to same column — must preserve first file's metadata
+    const vttUpload = await request(app)
+      .post(`/api/companies/${companyId}/records/${recId}/attachments`)
+      .set("x-test-user-id", ownerUserId)
+      .field("column", "source_files")
+      .field(
+        "metadata",
+        JSON.stringify({
+          role: "captions",
+          label: "Timed Captions (EN)",
+        }),
+      )
+      .attach("file", Buffer.from("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nHello\n"), {
+        filename: "launch-captions.vtt.txt",
+        contentType: "text/plain",
+      })
+      .expect(201);
+
+    const hydratedAfterSecond = vttUpload.body.record.attachmentsByColumnId[sourceColId] as Array<{
+      id: string;
+      assetId: string;
+      filename: string;
+      metadata: Record<string, unknown>;
+    }>;
+    expect(hydratedAfterSecond).toHaveLength(2);
+    expect(hydratedAfterSecond.find((a) => a.assetId === wavAssetId)?.metadata).toEqual({
+      role: "voiceover",
+      label: "Main Narration",
+      notes: "16:9 launch cut voiceover",
+      sampleRateHz: 48000,
+    });
+    expect(hydratedAfterSecond.find((a) => a.filename === "launch-captions.vtt.txt")?.metadata).toEqual({
+      role: "captions",
+      label: "Timed Captions (EN)",
+    });
+
+    // 3. Reject invalid metadata JSON on upload
+    await request(app)
+      .post(`/api/companies/${companyId}/records/${recId}/attachments`)
+      .set("x-test-user-id", ownerUserId)
+      .field("column", "source_files")
+      .field("metadata", "{not-json")
+      .attach("file", Buffer.from("test"), {
+        filename: "bad.txt",
+        contentType: "text/plain",
+      })
+      .expect(400);
+
+    // 4. PATCH metadata in place with merge=true and expectedGeneration CAS
+    const currentGen = vttUpload.body.record.generation as number;
+    await request(app)
+      .patch(`/api/companies/${companyId}/records/${recId}/attachments/${wavAssetId}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        metadata: { notes: "Updated VO notes" },
+        merge: true,
+        expectedGeneration: currentGen - 1,
+      })
+      .expect(409);
+
+    const mergedPatch = await request(app)
+      .patch(`/api/companies/${companyId}/records/${recId}/attachments/${wavAssetId}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        metadata: { notes: "Final mastered VO", sampleRateHz: null, durationSec: 94 },
+        merge: true,
+        column: "source_files",
+        expectedGeneration: currentGen,
+      })
+      .expect(200);
+
+    expect(mergedPatch.body.attachment.metadata).toEqual({
+      role: "voiceover",
+      label: "Main Narration",
+      notes: "Final mastered VO",
+      durationSec: 94,
+    });
+    expect(mergedPatch.body.record.generation).toBe(currentGen + 1);
+    expect(mergedPatch.body.record.properties.source_files).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          assetId: wavAssetId,
+          metadata: {
+            role: "voiceover",
+            label: "Main Narration",
+            notes: "Final mastered VO",
+            durationSec: 94,
+          },
+        }),
+      ]),
+    );
+
+    // 5. Full replace PATCH by attachment row ID
+    const replacedPatch = await request(app)
+      .patch(`/api/companies/${companyId}/records/${recId}/attachments/${mergedPatch.body.attachment.id}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        metadata: { role: "voiceover", notes: "Clean replace" },
+        expectedGeneration: mergedPatch.body.record.generation,
+      })
+      .expect(200);
+
+    expect(replacedPatch.body.attachment.metadata).toEqual({
+      role: "voiceover",
+      notes: "Clean replace",
+    });
+
+    // 6. Verify revision history captured attachments_changed with updated metadata diff
+    const historyRes = await request(app)
+      .get(`/api/companies/${companyId}/records/${recId}/history?kind=attachments_changed`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    const updatedHistoryEntry = (
+      historyRes.body.entries as Array<{
+        changes: Array<{
+          field?: string;
+          updated?: Array<{ assetId: string; toMetadata?: Record<string, unknown> }>;
+        }>;
+      }>
+    ).find((entry) =>
+      entry.changes.some(
+        (c) =>
+          c.field === "attachments" &&
+          c.updated?.some(
+            (u) => u.assetId === wavAssetId && u.toMetadata?.notes === "Clean replace",
+          ),
+      ),
+    );
+    expect(updatedHistoryEntry).toBeDefined();
+    expect(wavAttachmentId).toBeTruthy();
+
+    // 7. Reordering files via PATCH /records/:id preserves retained attachment IDs & metadata
+    const reorderedRes = await request(app)
+      .patch(`/api/companies/${companyId}/records/${recId}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        properties: {
+          source_files: [vttUpload.body.attachment.assetId, wavAssetId],
+        },
+        expectedGeneration: replacedPatch.body.record.generation,
+      })
+      .expect(200);
+
+    const retainedAfterReorder = (
+      reorderedRes.body.properties.source_files as Array<{
+        id: string;
+        assetId: string;
+        metadata?: Record<string, unknown>;
+      }>
+    ).find((a) => a.assetId === wavAssetId);
+    expect(retainedAfterReorder?.id).toBe(wavAttachmentId);
+    expect(retainedAfterReorder?.metadata).toEqual({
+      role: "voiceover",
+      notes: "Clean replace",
+    });
+
+    // Updating metadata by the original attachment row ID still succeeds after files property sync
+    const postReorderPatch = await request(app)
+      .patch(`/api/companies/${companyId}/records/${recId}/attachments/${wavAttachmentId}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        metadata: { notes: "Updated after reorder" },
+        merge: true,
+        expectedGeneration: reorderedRes.body.generation,
+      })
+      .expect(200);
+    expect(postReorderPatch.body.attachment.id).toBe(wavAttachmentId);
+    expect(postReorderPatch.body.attachment.metadata).toEqual({
+      role: "voiceover",
+      notes: "Updated after reorder",
+    });
+  });
+
+  it("allows human-granted low-trust agents to create restricted databases and edit schemas while preserving isolation guardrails", async () => {
+    const app = createAttachmentTestApp();
+
+    const [boundaryProject] = await db
+      .insert(projects)
+      .values({ companyId, name: "Low-Trust Schema Opt-In Project", status: "in_progress" })
+      .returning();
+
+    const lowTrustToken = `pcp_lt_schema_${randomUUID()}`;
+    const [lowTrustAgent] = await db
+      .insert(agents)
+      .values({
+        companyId,
+        name: "Low-Trust Schema Worker",
+        role: "general",
+        status: "idle",
+        adapterType: "process",
+        permissions: {
+          canCreateAgents: false,
+          canCreateSkills: true,
+          trustPreset: LOW_TRUST_REVIEW_PRESET,
+          authorizationPolicy: {
+            trustPreset: LOW_TRUST_REVIEW_PRESET,
+            trustBoundary: {
+              mode: LOW_TRUST_REVIEW_PRESET,
+              companyId,
+              projectIds: [boundaryProject!.id],
+            },
+          },
+        },
+      })
+      .returning();
+    await db.insert(agentApiKeys).values({
+      companyId,
+      agentId: lowTrustAgent!.id,
+      name: "low-trust-schema-key",
+      keyHash: sha256(lowTrustToken),
+      responsibleUserId: ownerUserId,
+    });
+
+    const standardAgentToken = `pcp_std_schema_${randomUUID()}`;
+    const [standardAgent] = await db
+      .insert(agents)
+      .values({
+        companyId,
+        name: "Standard Schema Peer",
+        role: "engineer",
+        status: "idle",
+        adapterType: "process",
+      })
+      .returning();
+    await db.insert(agentApiKeys).values({
+      companyId,
+      agentId: standardAgent!.id,
+      name: "standard-schema-peer-key",
+      keyHash: sha256(standardAgentToken),
+      responsibleUserId: ownerUserId,
+    });
+
+    // Human creates a restricted DB with canManageSchema: true for lowTrustAgent,
+    // and another restricted DB with edit-only (canManageSchema: false)
+    const managedDbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "lt-optin/managed",
+        name: "Managed By LT",
+        accessMode: "restricted",
+        columns: [{ key: "notes", name: "Notes", kind: "text" }],
+      })
+      .expect(201);
+    const managedDbId = managedDbRes.body.id as string;
+
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${managedDbId}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: lowTrustAgent!.id,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: true,
+          },
+        ],
+      })
+      .expect(200);
+
+    const editOnlyDbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "lt-optin/edit-only",
+        name: "Edit Only LT",
+        accessMode: "restricted",
+      })
+      .expect(201);
+    const editOnlyDbId = editOnlyDbRes.body.id as string;
+
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${editOnlyDbId}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: lowTrustAgent!.id,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: false,
+            canManageSchema: false,
+          },
+        ],
+      })
+      .expect(200);
+
+    // 1. Default-off denial: without canManageRecordDatabases, low-trust agent cannot create or edit schema
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ path: "lt-optin/denied-default", name: "Denied Default" })
+      .expect(403);
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${managedDbId}/columns`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ key: "severity", name: "Severity", kind: "text" })
+      .expect(403);
+
+    // 2. Human explicitly grants canManageRecordDatabases: true
+    await db
+      .update(agents)
+      .set({
+        permissions: {
+          ...(lowTrustAgent!.permissions as Record<string, unknown>),
+          canManageRecordDatabases: true,
+        },
+      })
+      .where(eq(agents.id, lowTrustAgent!.id));
+
+    // 2a. Can now edit schema of managed restricted DB
+    const addedColRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${managedDbId}/columns`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ key: "severity", name: "Severity", kind: "text" })
+      .expect(201);
+    expect(addedColRes.body.column.key).toBe("severity");
+
+    const updatedDbRes = await request(app)
+      .patch(`/api/companies/${companyId}/record-databases/${managedDbId}`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ description: "Schema updated by opted-in low-trust agent" })
+      .expect(200);
+    expect(updatedDbRes.body.description).toBe("Schema updated by opted-in low-trust agent");
+    expect(updatedDbRes.body.effectivePermissions.manage_schema).toBe(true);
+
+    // 2b. Still cannot edit schema of a DB where it only has edit (canManageSchema: false)
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${editOnlyDbId}/columns`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ key: "blocked_col", name: "Blocked", kind: "text" })
+      .expect(403);
+
+    // 2c. Can create a new Record Database — automatically forced to restricted (private)
+    const createdByLtRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({
+        path: "lt-created/findings",
+        name: "LT Findings",
+        columns: [{ key: "finding", name: "Finding", kind: "text" }],
+      })
+      .expect(201);
+    expect(createdByLtRes.body.accessMode).toBe("restricted");
+    expect(createdByLtRes.body.effectivePermissions).toEqual({
+      read: true,
+      create: true,
+      update: true,
+      delete: true,
+      manage_schema: true,
+    });
+    const createdByLtId = createdByLtRes.body.id as string;
+
+    // Standard-trust agent cannot read the low-trust-created database
+    await request(app)
+      .get(`/api/companies/${companyId}/record-databases/${createdByLtId}`)
+      .set("authorization", `Bearer ${standardAgentToken}`)
+      .expect(403);
+
+    // Responsible human can read and manage the low-trust-created database
+    const humanViewRes = await request(app)
+      .get(`/api/companies/${companyId}/record-databases/${createdByLtId}`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(humanViewRes.body.effectivePermissions.manage_schema).toBe(true);
+
+    // 3. Isolation guardrails:
+    // 3a. Cannot create a company_open database
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ path: "lt-created/open-attempt", name: "Open Attempt", accessMode: "company_open" })
+      .expect(403);
+
+    // 3b. Cannot open its own restricted database to company_open via PATCH or PUT /permissions
+    const patchOpenRes = await request(app)
+      .patch(`/api/companies/${companyId}/record-databases/${createdByLtId}`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ accessMode: "company_open" })
+      .expect(403);
+    expect(patchOpenRes.body.code).toBe("low_trust_mixed_trust_db_write_blocked");
+
+    const putOpenRes = await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${createdByLtId}/permissions`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ accessMode: "company_open", permissions: [] })
+      .expect(403);
+    expect(putOpenRes.body.code).toBe("low_trust_mixed_trust_db_write_blocked");
+
+    // 3c. Cannot grant a standard-trust agent read access to its own database
+    const grantStdRes = await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${createdByLtId}/permissions`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: lowTrustAgent!.id,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: true,
+          },
+          {
+            principalType: "agent",
+            principalId: standardAgent!.id,
+            canRead: true,
+            canCreate: false,
+            canUpdate: false,
+            canDelete: false,
+            canManageSchema: false,
+          },
+        ],
+      })
+      .expect(403);
+    expect(grantStdRes.body.code).toBe("low_trust_mixed_trust_db_write_blocked");
+
+    // 3d. Cannot create a database inside a restricted namespace readable by standard-trust agents
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        prefix: "shared-ns",
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: lowTrustAgent!.id,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: true,
+          },
+          {
+            principalType: "agent",
+            principalId: standardAgent!.id,
+            canRead: true,
+            canCreate: false,
+            canUpdate: false,
+            canDelete: false,
+            canManageSchema: false,
+          },
+        ],
+      })
+      .expect(200);
+    const nsBlockedRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ path: "shared-ns/sneaky", name: "Sneaky" })
+      .expect(403);
+    expect(nsBlockedRes.body.code).toBe("low_trust_mixed_trust_db_write_blocked");
+
+    // 3e. Once a human shares managedDb with a standard-trust agent, schema edits are immediately blocked
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${managedDbId}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: lowTrustAgent!.id,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: true,
+          },
+          {
+            principalType: "agent",
+            principalId: standardAgent!.id,
+            canRead: true,
+            canCreate: false,
+            canUpdate: false,
+            canDelete: false,
+            canManageSchema: false,
+          },
+        ],
+      })
+      .expect(200);
+    const postShareSchemaRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${managedDbId}/columns`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ key: "post_share_col", name: "Post Share", kind: "text" })
+      .expect(403);
+    expect(postShareSchemaRes.body.code).toBe("low_trust_mixed_trust_db_write_blocked");
+
+    // 3f. Cannot bypass standard-trust isolation by granting canRead: false + canManageSchema: true or canCreate: true
+    const grantStdSchemaOnlyRes = await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${createdByLtId}/permissions`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: lowTrustAgent!.id,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: true,
+          },
+          {
+            principalType: "agent",
+            principalId: standardAgent!.id,
+            canRead: false,
+            canCreate: false,
+            canUpdate: false,
+            canDelete: false,
+            canManageSchema: true,
+          },
+        ],
+      })
+      .expect(403);
+    expect(grantStdSchemaOnlyRes.body.code).toBe("low_trust_mixed_trust_db_write_blocked");
+
+    const grantStdWriteOnlyRes = await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${createdByLtId}/permissions`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: lowTrustAgent!.id,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: true,
+          },
+          {
+            principalType: "agent",
+            principalId: standardAgent!.id,
+            canRead: false,
+            canCreate: true,
+            canUpdate: false,
+            canDelete: false,
+            canManageSchema: false,
+          },
+        ],
+      })
+      .expect(403);
+    expect(grantStdWriteOnlyRes.body.code).toBe("low_trust_mixed_trust_db_write_blocked");
+
+    // 3g. Team-owned DB creation: allowed for own all-low-trust team, blocked for mixed-trust team
+    const [ltOnlyTeam] = await db
+      .insert(teams)
+      .values({ companyId, name: "LT Only Team", slug: "lt-only-team" })
+      .returning();
+    const [mixedTeam] = await db
+      .insert(teams)
+      .values({ companyId, name: "Mixed Team", slug: "mixed-team" })
+      .returning();
+    await db.insert(teamMembers).values([
+      { companyId, teamId: ltOnlyTeam!.id, subjectType: "user", subjectId: ownerUserId, role: "lead" },
+      { companyId, teamId: ltOnlyTeam!.id, subjectType: "agent", subjectId: lowTrustAgent!.id, role: "member" },
+      { companyId, teamId: mixedTeam!.id, subjectType: "user", subjectId: ownerUserId, role: "lead" },
+      { companyId, teamId: mixedTeam!.id, subjectType: "agent", subjectId: standardAgent!.id, role: "member" },
+    ]);
+    await db
+      .update(projects)
+      .set({ ownerTeamId: ltOnlyTeam!.id })
+      .where(eq(projects.id, boundaryProject!.id));
+
+    const ltTeamDbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({
+        path: "lt-team/db",
+        name: "LT Team DB",
+        ownerTeamId: ltOnlyTeam!.id,
+      })
+      .expect(201);
+    expect(ltTeamDbRes.body.ownerTeamId).toBe(ltOnlyTeam!.id);
+    expect(ltTeamDbRes.body.accessMode).toBe("restricted");
+
+    // Blocked from creating or PATCHing ownerTeamId to a team with standard-trust agents
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({
+        path: "lt-team/mixed-attempt",
+        name: "Mixed Attempt",
+        ownerTeamId: mixedTeam!.id,
+      })
+      .expect(403);
+
+    await request(app)
+      .patch(`/api/companies/${companyId}/record-databases/${createdByLtId}`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ ownerTeamId: mixedTeam!.id })
+      .expect(403);
+
+    // Blocked from granting mixed-trust team canRead: false + canManageSchema: true
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${createdByLtId}/permissions`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: lowTrustAgent!.id,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: true,
+          },
+          {
+            principalType: "team",
+            principalId: mixedTeam!.id,
+            canRead: false,
+            canCreate: false,
+            canUpdate: false,
+            canDelete: false,
+            canManageSchema: true,
+          },
+        ],
+      })
+      .expect(403);
+
+    // 3h. Company-open namespace & standard-schema-only namespace block both create AND path moves
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        prefix: "open-ns",
+        accessMode: "company_open",
+        permissions: [],
+      })
+      .expect(200);
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        prefix: "std-schema-ns",
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: lowTrustAgent!.id,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: true,
+          },
+          {
+            principalType: "agent",
+            principalId: standardAgent!.id,
+            canRead: false,
+            canCreate: false,
+            canUpdate: false,
+            canDelete: false,
+            canManageSchema: true,
+          },
+        ],
+      })
+      .expect(200);
+
+    const createInOpenNsRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ path: "open-ns/lt-sneak", name: "Open NS Sneak" })
+      .expect(403);
+    expect(createInOpenNsRes.body.code).toBe("low_trust_mixed_trust_db_write_blocked");
+
+    const createInStdSchemaNsRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ path: "std-schema-ns/lt-sneak", name: "Std Schema NS Sneak" })
+      .expect(403);
+    expect(createInStdSchemaNsRes.body.code).toBe("low_trust_mixed_trust_db_write_blocked");
+
+    const moveToSharedNsRes = await request(app)
+      .patch(`/api/companies/${companyId}/record-databases/${createdByLtId}`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ path: "shared-ns/moved-sneak" })
+      .expect(403);
+    expect(moveToSharedNsRes.body.code).toBe("low_trust_mixed_trust_db_write_blocked");
+
+    const moveToOpenNsRes = await request(app)
+      .patch(`/api/companies/${companyId}/record-databases/${createdByLtId}`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ path: "open-ns/moved-open" })
+      .expect(403);
+    expect(moveToOpenNsRes.body.code).toBe("low_trust_mixed_trust_db_write_blocked");
+
+    // 3i. Folder write-lock warning includes canManageSchema-only low-trust agents
+    const schemaOnlyFolderDb = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "lt-warn-ns/schema-only-db", name: "Schema Only Warn DB", accessMode: "restricted" })
+      .expect(201);
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${schemaOnlyFolderDb.body.id}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: lowTrustAgent!.id,
+            canRead: true,
+            canCreate: false,
+            canUpdate: false,
+            canDelete: false,
+            canManageSchema: true,
+          },
+        ],
+      })
+      .expect(200);
+    const folderWarnRes = await request(app)
+      .get(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .query({ prefix: "lt-warn-ns" })
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(folderWarnRes.body.lowTrustWriteLockWarning.affectedLowTrustAgentIds).toContain(
+      lowTrustAgent!.id,
+    );
+
+    // 3j. Demotion from standard to low-trust unconditionally resets canManageRecordDatabases,
+    // even if canManageRecordDatabases: true is echoed in the patch payload
+    const [demotableAgent] = await db
+      .insert(agents)
+      .values({
+        companyId,
+        name: "Demotable Standard Agent",
+        role: "engineer",
+        status: "idle",
+        adapterType: "process",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: { canCreateAgents: false, canManageRecordDatabases: true },
+      })
+      .returning();
+    const demoted = await agentService(db).updatePermissions(demotableAgent!.id, {
+      canCreateAgents: false,
+      trustPreset: LOW_TRUST_REVIEW_PRESET,
+      canManageRecordDatabases: true,
+    });
+    expect(
+      (demoted?.permissions as Record<string, unknown> | undefined)?.canManageRecordDatabases,
+    ).toBe(false);
+
+    // 3k. Shared hire/import boundary rejects agent-authored canManageRecordDatabases: true
+    await expect(
+      prepareAgentHire(
+        db,
+        companyId,
+        {
+          name: "Imported Low Trust",
+          role: "engineer",
+          adapterType: "process",
+          permissions: { trustPreset: LOW_TRUST_REVIEW_PRESET, canManageRecordDatabases: true },
+        },
+        { createdByAgentId: standardAgent!.id },
+      ),
+    ).rejects.toThrow(/Only human board users/);
+
+    // 3l. Team-owned DB creation cannot bypass a restricted namespace that grants the agent no access
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        prefix: "private-no-lt-ns",
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "user",
+            principalId: ownerUserId,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: true,
+          },
+        ],
+      })
+      .expect(200);
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({
+        path: "private-no-lt-ns/team-bypass-attempt",
+        name: "Team Bypass Attempt",
+        ownerTeamId: ltOnlyTeam!.id,
+      })
+      .expect(403);
+
+    // 3m. Batch list effectivePermissions, folder write-lock warnings, and single-DB enforcement
+    // all treat schema-only or write-only standard-trust grants as exposure
+    const schemaExposedDb = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "lt-exposure-ns/schema-exposed", name: "Schema Exposed DB", accessMode: "restricted" })
+      .expect(201);
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${schemaExposedDb.body.id}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: lowTrustAgent!.id,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: true,
+          },
+          {
+            principalType: "agent",
+            principalId: standardAgent!.id,
+            canRead: false,
+            canCreate: false,
+            canUpdate: false,
+            canDelete: false,
+            canManageSchema: true,
+          },
+        ],
+      })
+      .expect(200);
+
+    // Single-DB enforcement blocks writes/schema edits
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${schemaExposedDb.body.id}/columns`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ key: "blocked_by_std_schema", name: "Blocked", kind: "text" })
+      .expect(403);
+
+    // Batch list effectivePermissions agrees (writes & manage_schema reported as false)
+    const listRes = await request(app)
+      .get(`/api/companies/${companyId}/record-databases`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .expect(200);
+    const listedSchemaExposed = (listRes.body.databases as Array<{
+      id: string;
+      effectivePermissions?: Record<string, boolean>;
+    }>).find((d) => d.id === schemaExposedDb.body.id);
+    expect(listedSchemaExposed?.effectivePermissions?.create).toBe(false);
+    expect(listedSchemaExposed?.effectivePermissions?.manage_schema).toBe(false);
+
+    // Folder write-lock warning agrees (blockedByStandardTrustReaders: true)
+    const exposureWarnRes = await request(app)
+      .get(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .query({ prefix: "lt-exposure-ns" })
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(exposureWarnRes.body.lowTrustWriteLockWarning.blockedByStandardTrustReaders).toBe(true);
   });
 });

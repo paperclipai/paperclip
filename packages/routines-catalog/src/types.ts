@@ -1,4 +1,6 @@
 export const ROUTINE_TEMPLATE_CATEGORIES = [
+  "management",
+  "coding",
   "chief-of-staff",
   "engineering",
   "quality-ops",
@@ -129,6 +131,7 @@ export interface RoutineCatalogTemplateEntry {
   name: string;
   tagline: string;
   category: RoutineTemplateCategory;
+  featured: boolean;
   icon: RoutineTemplateIcon;
   tags: string[];
   recommendedRole: string | null;

@@ -1,19 +1,21 @@
-import { agents, agentWakeupRequests, dotAgentBindings as bindings, dotMailboxItems as mailbox, dotRunnerAssignments, heartbeatRuns, issues, mcpOauthGrants, type Db } from "@paperclipai/db";
+import { afterTransactionCommit, agents, agentWakeupRequests, dotAgentBindings as bindings, dotMailboxItems as mailbox, dotRunnerAssignments, heartbeatRuns, issues, mcpOauthGrants, type Db } from "@paperclipai/db";
 import { and, asc, eq, gt, isNull, not, notExists, or, sql } from "drizzle-orm";
 import { QueryBuilder } from "drizzle-orm/pg-core";
 import { inTextArray, inUuidArray } from "../../database-id-filter.js";
 import { logActivity } from "../../services/activity-log.js";
 import { readableAgentRunIds } from "../../services/authorization.js";
 import { authorizeExternalBotBinding, availableDuetOperators } from "../../services/external-bot-authority.js";
+import { publishLiveEvent } from "../../services/live-events.js";
 import { McpOAuthError, type McpPrincipal } from "../../services/public-mcp/oauth.js";
 import { notifyQueuedRunDispatch } from "../../services/run-dispatch-notifications.js";
 import { withExternalAdmissionGuard, type ExternalAdmissionTransaction } from "./admission.js";
-import { duetDirectReadySql } from "./duet.js";
+import { duetDirectReadySql, duetPickupRecovery } from "./duet.js";
+import { assignmentStopFieldsSql, assignmentStopRequested } from "./dot-assignment-fencing.js";
 import { duetResetCommandSql } from "./duet-reset.js";
 import { duetCanReadRun, duetRunFields, duetTaskCondition, firstReadableDuetPickup } from "./duet-authority.js";
 
 type Binding = typeof bindings.$inferSelect;
-const unavailable = () => new McpOAuthError("access_denied", "Check the current Claude Duet inbox for available work.", 409);
+const unavailable = () => new McpOAuthError("access_denied", `Stop. This run is unavailable. ${duetPickupRecovery}`, 409);
 const pickupPrefix = "duet-pickup:";
 const pickupKey = (runId: string) => pickupPrefix + runId;
 
@@ -60,6 +62,7 @@ export function uncollectedDuetRunSql(availableBindingIds: readonly string[]) {
 }
 
 type PickupRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "agentId">;
+export type DuetPickupState = "pickup" | "unavailable" | "access" | "stopping";
 
 /** Batch the board's connection and receipt checks for both live offers and queued turns. */
 export async function duetPickupStatesForRuns(db: Db, companyId: string, input: {
@@ -68,7 +71,7 @@ export async function duetPickupStatesForRuns(db: Db, companyId: string, input: 
   unstartedAgentRows: readonly Pick<typeof agents.$inferSelect, "id" | "adapterType" | "adapterConfig">[];
   offeredBindings: ReadonlyMap<string, string>;
 }) {
-  const states = new Map<string, "pickup" | "unavailable" | "access">();
+  const states = new Map<string, DuetPickupState>();
   const bindingByAgent = new Map<string, string | null>();
   for (const agent of input.unstartedAgentRows) {
     if (agent.adapterType !== "paperclip_runner" || agent.adapterConfig.provider !== "claude_duet") continue;
@@ -87,20 +90,25 @@ export async function duetPickupStatesForRuns(db: Db, companyId: string, input: 
   const pending: string[] = [];
   const queued: string[] = [];
   for (const run of duetRuns) {
+    const offered = input.offeredBindings.has(run.id);
+    if (!offered) queued.push(run.id);
     const binding = available.get(run.agentId);
     if (!binding || bindingByRun.get(run.id) !== binding.bindingId) {
       states.set(run.id, "unavailable");
       continue;
     }
     operators.set(run.agentId, binding.operatorId);
-    if (input.offeredBindings.has(run.id)) pending.push(run.id);
-    else queued.push(run.id);
+    if (offered) pending.push(run.id);
   }
   if (queued.length) {
-    const awaitingPickup = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.companyId, companyId), inUuidArray(heartbeatRuns.id, queued),
-        uncollectedDuetRunSql([...available.values()].map(binding => binding.bindingId))));
-    for (const row of awaitingPickup) pending.push(row.id);
+    const queue = await db.select({
+      id: heartbeatRuns.id, stopFields: assignmentStopFieldsSql,
+      uncollected: uncollectedDuetRunSql([...available.values()].map(binding => binding.bindingId)),
+    }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), inUuidArray(heartbeatRuns.id, queued)));
+    for (const row of queue) {
+      if (assignmentStopRequested(row.stopFields)) states.set(row.id, "stopping");
+      else if (row.uncollected && !states.has(row.id)) pending.push(row.id);
+    }
   }
   // Only advertise pickup where the inbox can return the run. A task can
   // become private after queuing or even after Runner has offered it.
@@ -176,6 +184,11 @@ export async function pickUpDuetRun(db: Db, principal: McpPrincipal, runId: stri
         if (created) {
           await logActivity(tx as unknown as Db, { companyId, actorType: "agent", actorId: agentId,
             action: "duet.work_collected", entityType: "agent", entityId: agentId, details: { bindingId: id, runId } });
+          const issueId = run.nativeIssueId ?? run.issueId;
+          if (issueId) {
+            afterTransactionCommit(() => publishLiveEvent({ companyId, type: "heartbeat.run.progress",
+              payload: { issueId, runId, agentId, executionProjectionChanged: true } }));
+          }
         }
         return { runId, status: run.status, assignment: null, newlyCollected: !!created };
       }

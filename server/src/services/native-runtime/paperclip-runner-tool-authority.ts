@@ -506,7 +506,7 @@ const TASK_API_PATHS: Readonly<Record<string, readonly [string, string]>> = {
   set_chat_updates: ["PUT", "/api/issues/{id}/chat-settings"],
 };
 
-export function taskBridgeApiRequest(tool: string, input: Record<string, any>, currentTaskId: string): RunnerApiCall {
+export function taskBridgeApiRequest(tool: string, input: Record<string, any>, currentTaskId: string, includeCommentCount = false): RunnerApiCall {
   const [method, path] = TASK_API_PATHS[tool]!;
   const operation = runnerApiCatalog().find(operation => operation.method === method && operation.path === path);
   if (!operation) throw new Error("runner_task_api_operation_unavailable");
@@ -514,7 +514,8 @@ export function taskBridgeApiRequest(tool: string, input: Record<string, any>, c
     ? { title: input.title, format: "markdown", body: input.body, baseRevisionId: input.baseRevisionId }
     : tool === "react_to_message" ? { emoji: input.emoji, ...(input.commentId ? { commentId: input.commentId } : {}), ...(input.remove === true ? { remove: true } : {}) }
     : tool === "set_chat_updates" ? { updateLevel: input.level, ...(input.note === undefined ? {} : { updateNote: input.note }) } : undefined;
-  const query = tool === "read_task_document" ? { includeAnnotationComments: "true" } : undefined;
+  const query = tool === "read_task_document" ? { includeAnnotationComments: "true" }
+    : tool === "get_task" && includeCommentCount ? { includeCommentCount: "true" } : undefined;
   return { operationId: operation.operationId, pathParams: { id: input.taskId ?? currentTaskId, ...(input.key ? { key: input.key } : {}) },
     ...(query ? { query } : {}), ...(body ? { body } : {}) };
 }
@@ -966,7 +967,7 @@ export class PaperclipRunnerToolAuthority {
         if (!this.#hasDefinition(call.tool)) return null;
         const parsed = runnerBridgeSchema(call.tool, this.binding.dotTaskIdentifiers)?.safeParse(call.arguments);
         if (!parsed?.success) return null;
-        request = taskBridgeApiRequest(call.tool, parsed.data as Record<string, any>, this.binding.issueId);
+        request = taskBridgeApiRequest(call.tool, parsed.data as Record<string, any>, this.binding.issueId, this.binding.dotRuntime);
       } else if (call.tool === "hire_agent") request = hireAgentApiRequest(input, this.binding);
       let validated: ReturnType<typeof validateRunnerApiCall>;
       try {
@@ -1236,7 +1237,7 @@ export class PaperclipRunnerToolAuthority {
         // read-only options; the shared client still enforces GET-only export.
         return apiToolResult(await this.#callApi(call.callId, { ...input, saveResponse: true } as RunnerApiCall, bound));
       }
-      return apiToolResult(await this.#withWorkspacePageHref(await this.#callApi(call.callId, taskBridgeApiRequest(call.tool, input, this.binding.issueId), bound), bound.companyPrefix));
+      return apiToolResult(await this.#withWorkspacePageHref(await this.#callApi(call.callId, taskBridgeApiRequest(call.tool, input, this.binding.issueId, this.binding.dotRuntime), bound), bound.companyPrefix));
     }
     if (this.binding.firstPartyOnly && (call.tool === READ_TOOL_RESULT || this.binding.assignedMcpTools?.has(call.tool) || isConnectorTool(call.tool)
       || RUNTIME_CONNECTION_TOOL_DEFINITIONS.some(tool => tool.name === call.tool))) throw forbidden("This Grok Bot connection exposes first-party Paperclip operations. Use your own provider apps under their existing permissions.");

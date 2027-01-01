@@ -191,6 +191,7 @@ export function useTaskRunLiveUpdates(scope: {
   issueId: string | null | undefined;
   issueQueryRef: string;
   assigneeAgentId: string | null | undefined;
+  reconcileOnFirstConnect?: boolean;
 }): boolean {
   const connected = useHasCompanyLiveConnection(scope.companyId);
   const queryClient = useQueryClient();
@@ -264,7 +265,7 @@ export function useTaskRunLiveUpdates(scope: {
         if (hasCompanyLiveRunMismatch(state.dataUpdatedAt)) return false;
         return Date.now() - state.dataUpdatedAt < ISSUE_CHAT_BOOTSTRAP_FRESH_MS;
       };
-      if (reconnectedAfterDisconnect) {
+      if (reconnectedAfterDisconnect || (transitionedToConnected && scope.reconcileOnFirstConnect)) {
         refreshRuns();
       } else if (transitionedToConnected) {
         for (const queryKey of [queryKeys.issues.liveRuns(scope.issueQueryRef), queryKeys.issues.activeRun(scope.issueQueryRef)]) {
@@ -293,7 +294,7 @@ export function useTaskRunLiveUpdates(scope: {
       }
     }
     return () => { owner.active = false; };
-  }, [connected, queryClient, refreshRuns, scope.companyId, scope.issueId, scope.issueQueryRef, scope.assigneeAgentId]);
+  }, [connected, queryClient, refreshRuns, scope.companyId, scope.issueId, scope.issueQueryRef, scope.assigneeAgentId, scope.reconcileOnFirstConnect]);
   useCompanyLiveEvent((event) => {
     if (event.companyId !== scope.companyId || !scope.issueId ||
       (event.type !== "heartbeat.run.queued" && event.type !== "heartbeat.run.status")) return;
@@ -301,7 +302,26 @@ export function useTaskRunLiveUpdates(scope: {
     const matches = issueId
       ? issueId === scope.issueId || issueId === scope.issueQueryRef
       : true;
-    if (!matches) return;
+    if (!matches) {
+      if (event.type !== "heartbeat.run.status" || !scope.assigneeAgentId ||
+        readString(event.payload.agentId) !== scope.assigneeAgentId ||
+        !TERMINAL_RUN_STATUSES.has(readString(event.payload.status) ?? "")) return;
+      const owner = refreshOwner.current;
+      const queryKey = queryKeys.issues.liveRuns(scope.issueQueryRef);
+      const refreshWaitingPickup = () => {
+        if (!owner?.active) return;
+        const runs = queryClient.getQueryData<LiveRunForIssue[]>(queryKey);
+        if (runs?.some(run => run.agentId === scope.assigneeAgentId && run.status === "queued" &&
+          run.execution?.manualPickup && run.execution.agentQueue)) refreshRuns();
+      };
+      const query = queryClient.getQueryCache().find({ queryKey });
+      if (query?.state.fetchStatus === "fetching" && query.promise) {
+        void query.promise.catch(() => undefined).then(refreshWaitingPickup);
+      } else {
+        refreshWaitingPickup();
+      }
+      return;
+    }
     const visible = resolveVisibleIssueRouteContext(queryClient, location.pathname);
     refreshRuns(Boolean(visible?.issueRefs.has(scope.issueQueryRef) && runEventMatchesVisibleIssue(visible, event.payload)));
   });
@@ -2110,6 +2130,8 @@ const ISSUE_DOCUMENT_ACTIVITY_ACTIONS = new Set([
   "issue.document_updated",
   "issue.document_restored",
   "issue.document_deleted",
+  "issue.document_locked",
+  "issue.document_unlocked",
 ]);
 const ISSUE_DOCUMENT_ANNOTATION_ACTIVITY_ACTIONS = new Set([
   "issue.document_annotation_thread_created",
@@ -2119,6 +2141,7 @@ const ISSUE_DOCUMENT_ANNOTATION_ACTIVITY_ACTIONS = new Set([
   "issue.document_annotation_thread_resolved",
   "issue.document_annotation_thread_reopened",
   "issue.document_annotation_remapped",
+  "issue.document_suggestion_updated",
 ]);
 const ROUTINE_DOCUMENT_ANNOTATION_ACTIVITY_ACTIONS = new Set([
   "routine.document_annotation_thread_created",
@@ -2813,6 +2836,18 @@ function invalidateActivityQueries(
 
   if (action?.startsWith("ai_connection.") || action?.startsWith("connection_grant.")) {
     queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
+  }
+
+  if (
+    entityType === "company_secret_proposal" ||
+    action?.startsWith("secret.proposal.") ||
+    (action?.startsWith("issue.thread_interaction_") &&
+      readString(details?.serverOwnedPayload) === "secretProposal")
+  ) {
+    queryClient.invalidateQueries({ queryKey: ["secret-proposals", companyId] });
+    if (action === "secret.proposal.approved") {
+      queryClient.invalidateQueries({ queryKey: queryKeys.secrets.list(companyId) });
+    }
   }
 
   if (action?.startsWith("primary_agent.") || action?.startsWith("agent.") || action?.startsWith("resource_membership.")) {

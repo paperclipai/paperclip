@@ -35,8 +35,9 @@ function ordinaryTask(issue: Record<string, unknown>) {
     && !isPersonalDashboardConversation(typeof issue.originKind === "string" ? issue.originKind : null);
 }
 
-export async function readTaskCore(p: McpPrincipal, taskId: unknown, api: ApiDispatch) {
-  const issue = object(await api(p, "GET", `/issues/${pathId(taskId)}?view=core`));
+export async function readTaskCore(p: McpPrincipal, taskId: unknown, api: ApiDispatch, options?: { includeCommentCount: boolean }) {
+  const query = options?.includeCommentCount ? "view=core&includeCommentCount=true" : "view=core";
+  const issue = object(await api(p, "GET", `/issues/${pathId(taskId)}?${query}`));
   if (typeof issue.id !== "string" || issue.companyId !== p.company.id || !ordinaryTask(issue)) {
     throw new McpApiError(404);
   }
@@ -122,7 +123,7 @@ export function directTaskReads(prefix: string): Capability[] {
   return [
     {
       name: `${prefix}_get_task`,
-      description: "Read the current task, its assignee, document keys and newest comments. Supply the identifier or UUID directly. Includes visible blockers when the task is blocked or includeBlockers is true. Set includeAttachments to true to verify saved file metadata. Check attachments.status and attachments.truncated when reporting whether a file is attached.",
+      description: "Read the current task, its assignee, document keys and newest comments. Supply the identifier or UUID directly. Use task.commentCount for the total number of posted comments excluding deleted ones. A null count means the total is unavailable. commentLimit only limits the preview. Includes visible blockers when the task is blocked or includeBlockers is true. Set includeAttachments to true to verify saved file metadata. Check attachments.status and attachments.truncated when reporting whether a file is attached.",
       schema: z.object({
         ...task,
         commentLimit: z.number().int().min(1).max(10).default(5),
@@ -130,7 +131,8 @@ export function directTaskReads(prefix: string): Capability[] {
         includeAttachments: z.boolean().optional().describe("Read metadata for up to 10 saved attachments on this task."),
       }).strict(),
       run: async (p, a, api, origin) => {
-        const { issue, taskId, base } = await readTaskCore(p, a.taskId, api);
+        const { issue, taskId, base } = await readTaskCore(p, a.taskId, api, { includeCommentCount: true });
+        const { commentCount } = issue;
         const [comments, assigneeName, blockers, attachments] = await Promise.all([
           api(p, "GET", `${base}/comments?order=desc&limit=${a.commentLimit}`),
           readAssigneeName(p, issue, api),
@@ -142,6 +144,7 @@ export function directTaskReads(prefix: string): Capability[] {
             ...pick(issue, [...taskSummaryFields, "displayStatus"]),
             ...previewText("description", issue.description, 8_000),
             assigneeName,
+            commentCount: typeof commentCount === "number" && Number.isSafeInteger(commentCount) && commentCount >= 0 ? commentCount : null,
           },
           url: `${origin}/${pathId(p.company.issuePrefix)}/issues/${pathId(issue.identifier ?? issue.id)}`,
           comments: rows(comments).map((row) => ({

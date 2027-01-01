@@ -13,6 +13,11 @@ import { issueReadSqlCondition } from "./authorization.js";
 import { handoffSourceMessage } from "./comment-replies.js";
 import { loadTaskGroupFacts } from "./task-groups.js";
 import { chatUpdateTiming, findCheckIns, isHandedOffRun, loadChatPace, loadRunningTaskIds, loadTaskIdsWithWaitingWake, workRunsCondition } from "./chat-update-timing.js";
+import {
+  isPersonOwnedFailureCode,
+  NON_RETRYABLE_PREFLIGHT_FAILURE_CODES,
+  PERMANENT_FAILURE_CODES,
+} from "./continuation-cause.js";
 import { releaseSavedNews } from "./user-presence.js";
 
 export const CHAT_COMPLETION_WAKE_REASON = "chat_task_completed";
@@ -36,6 +41,18 @@ function ids(run: Run): string[] {
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
 }
 
+const PERMANENT_FAILURE_CODE_SET: ReadonlySet<string> = new Set(PERMANENT_FAILURE_CODES);
+
+function isNonRetryableChatCompletionRunFailure(
+  run: Pick<Run, "status" | "errorCode"> | null | undefined,
+): boolean {
+  if (!run || run.status !== "failed" || !run.errorCode) return false;
+  return isPersonOwnedFailureCode(run.errorCode)
+    || PERMANENT_FAILURE_CODE_SET.has(run.errorCode)
+    || NON_RETRYABLE_PREFLIGHT_FAILURE_CODES.has(run.errorCode)
+    || run.errorCode === "workspace_validation_failed";
+}
+
 /**
  * Returns true when the chat completion outbox still owns a pending retry for
  * this failed run (either it has not processed the failure yet and still has
@@ -43,7 +60,7 @@ function ids(run: Run): string[] {
  */
 export async function hasPendingChatCompletionOutboxRetry(
   db: Db,
-  run: Pick<Run, "id" | "companyId" | "contextSnapshot">,
+  run: Pick<Run, "id" | "companyId" | "contextSnapshot"> & Partial<Pick<Run, "status" | "errorCode">>,
 ): Promise<boolean> {
   const deliveryIds = ids(run as Run);
   if (deliveryIds.length === 0) return false;
@@ -58,8 +75,12 @@ export async function hasPendingChatCompletionOutboxRetry(
       eq(deliveries.companyId, run.companyId),
       inUuidArray(deliveries.id, deliveryIds),
     ));
+  const canRetryThisRun = !(run.status && isNonRetryableChatCompletionRunFailure({
+    status: run.status,
+    errorCode: run.errorCode ?? null,
+  }));
   return rows.some((row) =>
-    (row.status === "queued" && row.targetRunId === run.id && row.attempts + 1 < MAX_ATTEMPTS)
+    (canRetryThisRun && row.status === "queued" && row.targetRunId === run.id && row.attempts + 1 < MAX_ATTEMPTS)
     || ((row.status === "pending" || row.status === "queued") && row.targetRunId !== run.id),
   );
 }
@@ -676,6 +697,7 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
           });
           if (deferred) return;
         }
+        const exhaust = isNonRetryableChatCompletionRunFailure(run) || claimed.attempts + 1 >= MAX_ATTEMPTS;
         const advanced = await db.transaction(async tx => {
 
 
@@ -689,15 +711,15 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
             claimed.targetRunId ? eq(deliveries.targetRunId, claimed.targetRunId) : isNull(deliveries.targetRunId));
           const [latest] = await tx.select({ id: deliveries.id }).from(deliveries).where(sameClaim).for("update");
           if (!latest) return false;
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion);
-          const updated = await tx.update(deliveries).set({ status: claimed.attempts + 1 >= MAX_ATTEMPTS ? "exhausted" : "pending",
+          if (!exhaust) await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion);
+          const updated = await tx.update(deliveries).set({ status: exhaust ? "exhausted" : "pending",
             attempts: claimed.attempts + 1, targetRunId: null, nextAttemptAt: new Date(),
             error: run?.error ?? "Completion turn ended without a reply" }).where(sameClaim).returning({ id: deliveries.id });
           return updated.length > 0;
         });
 
 
-        if (advanced && claimed.attempts + 1 < MAX_ATTEMPTS) await deliver(id);
+        if (advanced && !exhaust) await deliver(id);
         return;
       }
       if (wakes.some(w => ["queued", "claimed", "deferred_issue_execution", "coalesced"].includes(w.status))) return;

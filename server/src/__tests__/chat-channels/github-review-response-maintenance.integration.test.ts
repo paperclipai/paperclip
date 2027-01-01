@@ -434,6 +434,25 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
       await responses.processPending();
       expect([...f.responseComments.values()][0]?.body).toContain("ended without publishing a final response");
     });
+    it.each(["github:paperclipai/paperclip:418", "github:paperclipai/paperclip:418:rc:4100"])(
+      "waits without posting a fallback error when a GitHub run yields for a governed response: %s", async threadId => {
+      const f = await toolReplyFixture(threadId);
+      await db.update(heartbeatRuns).set({
+        ...passiveWait("governed-wait"),
+        resultJson: { ...passiveWait("governed-wait").resultJson, finalizationReasonCode: "governed_response_waiting" },
+      }).where(eq(heartbeatRuns.id, f.run.id));
+      const responses = githubResponseCommentService(db, f.providerFetch);
+      await responses.processPending();
+      expect(f.responseComments.size).toBe(0);
+      await expect(responses.failRun({
+        companyId: f.companyId, endpointId: f.endpoint.id, issueId: f.conversation.issueId!, runId: f.run.id,
+        body: "This turn ended without publishing a final response. See the Paperclip task for details.",
+      })).rejects.toMatchObject({ status: 403 });
+      expect(f.responseComments.size).toBe(0);
+      await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.conversation.issueId!));
+      await responses.processPending();
+      expect([...f.responseComments.values()][0]?.body).toContain("ended without publishing a final response");
+    });
     it("settles a GitHub thread whose run's final reply could not be published", async () => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418:rc:4100");
       await db.update(heartbeatRuns).set({ status: "succeeded", runtimeMode: "native", nativePhase: "committed", resultJson: {

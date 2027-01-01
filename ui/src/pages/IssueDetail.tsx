@@ -17,7 +17,7 @@ import { AgentChatReadProvider } from "@/hooks/useAgentChatRead";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
-import { mergeWindowComments, useIssueHistoryWindow } from "../hooks/useIssueHistoryWindow";
+import { mergeWindowComments, useIssueHistoryWindow, useWindowSessionBoundary } from "../hooks/useIssueHistoryWindow";
 import type {
   AcceptRoutineTemplateOfferInput,
   DeclineRoutineTemplateOfferInput,
@@ -148,8 +148,9 @@ import {
   sameIds,
   startIssueChatBootstrap,
 } from "../lib/issue-chat-bootstrap";
+import { issueLiveRunsQueryOptions } from "../lib/issue-live-runs-query";
 import { hasFreshIssueChatFirstFrame, ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "../lib/issueChatBootstrapCache";
-import { recordTaskOpen } from "../lib/persisted-query-cache";
+import { isRestoredSavedRead, recordTaskOpen } from "../lib/persisted-query-cache";
 import {
   heartbeatsApi,
   type ActiveRunForIssue,
@@ -419,6 +420,7 @@ import {
   buildIssueThreadInteractionSummary,
 } from "../lib/issue-thread-interactions";
 import { chatSidebarDocumentHash, resolveIssueDocumentDeepLink, sameIssueDocumentHash } from "../lib/issue-document-deep-link";
+import { readChatPanelTabFromSearch } from "../lib/chat-tab-url";
 import {
   buildIssueSiblingNavigation,
   shouldRenderRichSubIssuesSection,
@@ -1183,6 +1185,7 @@ type IssueDetailChatTabProps = {
   companyId: string;
   projectId: string | null;
   issueStatus: Issue["status"];
+  issueUpdatedAt?: Date | string;
   issueReviewPolicy?: Issue["reviewPolicy"];
   /** Marks cross-issue agent comments in the thread (the open cross-task write design (attribution)). */
   issueAssigneeAgentId: Issue["assigneeAgentId"];
@@ -1381,6 +1384,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   projectId,
   issueWorkMode,
   issueStatus,
+  issueUpdatedAt,
   issueReviewPolicy,
   issueAssigneeAgentId,
   executionRunId,
@@ -1545,21 +1549,11 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     isError: liveRunsError,
     refetch: refetchLiveRuns,
   } = useQuery({
-    queryKey: queryKeys.issues.liveRuns(issueQueryRef),
-    queryFn: ({ signal }) =>
-      readFromIssueChatBootstrap(
-        queryClient,
-        queryKeys.issues.liveRuns(issueQueryRef),
-        issueQueryRef,
-        (item) => item.liveRuns,
-        (readOptions) => heartbeatsApi.liveRunsForIssue(issueQueryRef, readOptions),
-        { signal },
-      ),
+    ...issueLiveRunsQueryOptions(queryClient, issueQueryRef),
     enabled: !!issueId,
-    staleTime: ISSUE_CHAT_BOOTSTRAP_FRESH_MS,
     refetchInterval: (query) => liveRunRefetchInterval(hasLiveConnection, query.state, 1000),
     placeholderData:
-      keepPreviousDataForSameQueryTail<LiveRunForIssue[]>(issueQueryRef),
+      keepPreviousDataForSameQueryTail<LiveRunForIssue[], ReturnType<typeof queryKeys.issues.liveRuns>>(issueQueryRef),
   });
   const liveRunCount = liveRuns?.length ?? 0;
   const activeRunQueryEnabled =
@@ -2959,6 +2953,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             companyId={companyId}
             projectId={projectId}
             issueStatus={issueStatus}
+            issueUpdatedAt={issueUpdatedAt}
             issueAssigneeAgentId={issueAssigneeAgentId}
             agentMap={agentMap}
             currentUserId={currentUserId}
@@ -3493,12 +3488,14 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     ? activeHash.slice("#comment-".length)
     : null;
   const linkedCommentId = commentAnchor && isUuidLike(commentAnchor) ? commentAnchor.trim() : null;
-  const windowComments = useMemo(
+  const loadedComments = useMemo(
     () => mergeWindowComments(recentComments.data?.comments ?? [], paginatedConversation
       ? earlierChatComments.data?.pages.flatMap(page => page.comments) ?? []
       : flattenIssueCommentPages(commentPages?.pages), acknowledgedComments),
     [paginatedConversation, earlierChatComments.data?.pages, commentPages?.pages, recentComments.data?.comments, acknowledgedComments],
   );
+  const { comments: windowComments, error: boundaryError, refetch: retryBoundary } = useWindowSessionBoundary(loadedComments,
+    paginatedConversation && recentComments.data?.hasMore ? recentComments.data.conversationBoundaryCommentId : null);
   const linkedComment = useQuery({
     queryKey: [...queryKeys.issues.comments(issueId!), "linked", linkedCommentId],
     queryFn: ({ signal }) => issuesApi.getComment(issue!.id, linkedCommentId!, { signal }),
@@ -3612,25 +3609,13 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     recordIssueDetailReadiness({ issue: !!loadedIssue, comments: !commentsLoading, interactions: !interactionsLoading, attachments: !attachmentsLoading, "work-products": !workProductsLoading });
   }, [isEmbeddedPanel, issueId, loadedIssue, commentsLoading, interactionsLoading, attachmentsLoading, workProductsLoading]);
 
-  const { data: liveRunSummary = EMPTY_LIVE_RUN_SUMMARY } = useQuery<LiveRunForIssue[], Error, LiveRunSummary>(
+  const { data: liveRunSummary = EMPTY_LIVE_RUN_SUMMARY } = useQuery(
     {
-      queryKey: queryKeys.issues.liveRuns(issueId!),
-      // Shares the chat's read: whichever observer mounts first must not send
-      // its own request while the page's bootstrap is loading.
-      queryFn: ({ signal }) =>
-        readFromIssueChatBootstrap(
-          queryClient,
-          queryKeys.issues.liveRuns(issueId!),
-          issueId!,
-          (item) => item.liveRuns,
-          (readOptions) => heartbeatsApi.liveRunsForIssue(issueId!, readOptions),
-          { signal },
-        ),
+      ...issueLiveRunsQueryOptions(queryClient, issueId!),
       enabled: !!issueId,
-      staleTime: ISSUE_CHAT_BOOTSTRAP_FRESH_MS,
       refetchInterval: (query) => liveRunRefetchInterval(hasLiveConnection, query.state, 3000),
       select: summarizeLiveRuns,
-      placeholderData: keepPreviousDataForSameQueryTail<LiveRunForIssue[]>(
+      placeholderData: keepPreviousDataForSameQueryTail<LiveRunForIssue[], ReturnType<typeof queryKeys.issues.liveRuns>>(
         issueId ?? "pending",
       ),
     },
@@ -4142,6 +4127,31 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     }
     setPanelVisible(true);
   }, [issue?.id, setPanelVisible, suppressPanelUntilPlan, takePage]);
+  const chatTabUrlSyncEnabled = Boolean(conversation) && !isEmbeddedPanel && !behindPage;
+  const chatTabDeepLink = useMemo(
+    () => (chatTabUrlSyncEnabled ? readChatPanelTabFromSearch(location.search) : null),
+    [chatTabUrlSyncEnabled, location.search],
+  );
+  const handledChatTabSearchRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!chatTabUrlSyncEnabled || !chatTabDeepLink) {
+      handledChatTabSearchRef.current = null;
+      return;
+    }
+    const key = `${issue?.id ?? conversation?.agent.id ?? ""}:${location.search}`;
+    if (handledChatTabSearchRef.current === key) return;
+    handledChatTabSearchRef.current = key;
+    if (isMobile) setMobilePropsOpen(true);
+    else openTaskSidePanel();
+  }, [
+    chatTabUrlSyncEnabled,
+    chatTabDeepLink,
+    issue?.id,
+    conversation?.agent.id,
+    location.search,
+    isMobile,
+    openTaskSidePanel,
+  ]);
   const handleAttachmentOpened = useCallback(() => setOpenAttachment(null), []);
   const handleRecordOpened = useCallback(() => setOpenRecord(null), []);
   const handleOpenRecordInPanel = useCallback((id: string, title?: string) => {
@@ -4424,8 +4434,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       mergeIssueComments(comments ?? [], optimisticComments)
       .filter(comment => !(comment.authorType === "system" && comment.metadata?.recoveryResponsibility === "system"))
       .map((comment) => {
-        if ("clientId" in comment && comment.clientId)
-          commentRenderKeys.current.set(comment.id, comment.clientId);
+        if ("clientId" in comment && comment.clientId) return comment;
         const clientId = commentRenderKeys.current.get(comment.id);
         return clientId ? { ...comment, clientId } : comment;
       }),
@@ -5263,7 +5272,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
 
   const addComment = useAccountBoundMutation({
     mutationFn: async ({ body, reopen, interrupt, attachmentIds, clientRequestId, runSettings, nativeCommand, replyToCommentId }: {
-      body: string; reopen?: boolean; interrupt?: boolean; attachmentIds?: string[]; clientRequestId?: string; runSettings?: ComposerRunSettings; nativeCommand?: "swarm"; replyToCommentId?: string;
+      body: string; reopen?: boolean; interrupt?: boolean; attachmentIds?: string[]; clientRequestId: string; runSettings?: ComposerRunSettings; nativeCommand?: "swarm"; replyToCommentId?: string;
     }, { assertCurrentAccount }) => {
       if (issue?.conversationAgentId) clearLegacyChatMessageRequests(`${issue.companyId}:${currentUserId}:${issue.conversationAgentId}`);
       const writableIssueId = await resolveWritableIssueId();
@@ -5292,13 +5301,13 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         reopen,
         interrupt,
         attachmentIds,
-        clientRequestId ?? createUuid(),
+        clientRequestId,
         nativeCommand,
         conversation?.pageContext ?? null,
         replyToCommentId,
       );
     },
-    onMutate: async ({ body, reopen, interrupt, replyToCommentId }) => {
+    onMutate: async ({ body, reopen, interrupt, clientRequestId, replyToCommentId }) => {
       // Start cache cancellation immediately but do not put it in front of the
       // optimistic echo. The new-runner startup placeholder must paint in the
       // same frame as send, even when an in-flight comments query is slow to
@@ -5322,6 +5331,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
             companyId: issue.companyId,
             issueId: issue.id,
             body,
+            clientRequestId,
             authorUserId: currentUserId,
             clientStatus: queuedComment ? "queued" : "pending",
             queueTargetRunId: queuedComment?.id ?? null,
@@ -5605,6 +5615,17 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
       );
       refreshAfterInteractionResponse();
+      if (interaction.continuationPolicy === "wake_assignee") {
+        const runKeys = issueCacheRefs.map(ref => queryKeys.issues.liveRuns(ref));
+        for (const queryKey of runKeys) void queryClient.cancelQueries({ queryKey, exact: true });
+        for (const queryKey of runKeys) {
+          const state = queryClient.getQueryState(queryKey);
+          if (state && (state.data === undefined || isRestoredSavedRead(queryClient, queryKey))) {
+            queryClient.setQueryData<LiveRunForIssue[]>(queryKey, runs => runs ?? []);
+          }
+          void queryClient.invalidateQueries({ queryKey, exact: true });
+        }
+      }
       invalidateIssueCollections();
       pushToast({
         title: "Answers submitted",
@@ -5815,7 +5836,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       interrupt?: boolean;
       reassignment?: CommentReassignment;
       attachmentIds?: string[];
-      clientRequestId?: string;
+      clientRequestId: string;
       runSettings?: ComposerRunSettings;
       replyToCommentId?: string;
     }, { assertCurrentAccount }) => {
@@ -5846,7 +5867,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         ...(interrupt ? { interrupt } : {}),
       });
     },
-    onMutate: async ({ body, reopen, reassignment, interrupt, replyToCommentId }) => {
+    onMutate: async ({ body, reopen, reassignment, interrupt, clientRequestId, replyToCommentId }) => {
       // Cache cancellation can wait on an active request for several seconds.
       // Start it now, but paint the optimistic echo before awaiting it so a
       // reassignment never clears the composer into an empty thread.
@@ -5869,6 +5890,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
             companyId: issue.companyId,
             issueId: issue.id,
             body,
+            clientRequestId,
             authorUserId: currentUserId,
             clientStatus: queuedComment ? "queued" : "pending",
             queueTargetRunId: queuedComment?.id ?? null,
@@ -6584,12 +6606,14 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   }), [feedbackVotes, feedbackDataSharingPreference, mentionOptions, externalObjectsState.isEnabled,
     externalObjectsState.markdownReferences, uploadAttachment.mutateAsync, feedbackVoteMutation.mutateAsync, agentMap, userProfileMap]);
 
-  const [desktopPanelActivated, setDesktopPanelActivated] = useState(panelVisible);
+  const [desktopPanelActivated, setDesktopPanelActivated] = useState(
+    () => panelVisible || Boolean(chatTabDeepLink),
+  );
   useEffect(() => {
-    if (panelVisible && !desktopPanelActivated) {
+    if ((panelVisible || chatTabDeepLink) && !desktopPanelActivated) {
       setDesktopPanelActivated(true);
     }
-  }, [panelVisible, desktopPanelActivated]);
+  }, [panelVisible, chatTabDeepLink, desktopPanelActivated]);
 
   const { data: embeddedPlanDocument } = useIssuePlanDocument(isEmbeddedPanel ? panelIssue?.id : null);
   const onSubPanelContextChange = embeddedPanel?.onSubPanelContextChange;
@@ -6776,6 +6800,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
           key={panelIssue.id}
           {...sharedProps}
           showDocumentSourceTask={persistedAgentChat}
+          syncTabToUrl={chatTabUrlSyncEnabled}
           onArtifactVisibilityChange={persistedAgentChat ? setPanelShowsArtifact : undefined}
           accountScope={taskPanelAccountScope}
           fileTabsEnabled={fileViewerEnabled}
@@ -6824,6 +6849,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     panelChildIssues,
     panelIssue,
     persistedAgentChat,
+    chatTabUrlSyncEnabled,
     setPanelShowsArtifact,
     suppressPanelUntilPlan,
     relationIssueLinkState,
@@ -7497,7 +7523,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       reopen?: boolean,
       reassignment?: CommentReassignment,
       attachmentIds?: string[],
-      clientRequestId?: string,
+      clientRequestId = createUuid(),
       runSettings?: ComposerRunSettings,
       nativeCommand?: "swarm",
       replyToCommentId?: string,
@@ -9048,6 +9074,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                   companyId={issue.companyId}
                   projectId={issue.projectId ?? null}
                   issueStatus={issue.status}
+                  issueUpdatedAt={issue.updatedAt}
                   issueReviewPolicy={issue.reviewPolicy ?? null}
                   issueAssigneeAgentId={issue.assigneeAgentId}
                   assigneeAdapterOverrides={issue.assigneeAdapterOverrides}
@@ -9110,11 +9137,13 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                   }
                   initialHistoryError={
                     (historyExpanded ? commentsError : recentComments.isError || linkedComment.isError) ||
+                    !!boundaryError ||
                     interactionsError ||
                     attachmentsError ||
                     workProductsError
                   }
                   onRetryInitialHistory={() => {
+                    if (boundaryError) void retryBoundary();
                     void (historyExpanded ? refetchComments() : recentComments.refetch());
                     if (linkedCommentId && !historyExpanded) void linkedComment.refetch();
                     void refetchInteractions();
@@ -9367,6 +9396,9 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
               side="bottom"
               showCloseButton={false}
               data-mobile={isMobile ? "true" : undefined}
+              onEscapeKeyDown={(event) => {
+                if (event.target instanceof Element && event.target.closest(".document-editor")) event.preventDefault();
+              }}
               onCloseAutoFocus={(event) => {
                 if (pendingFocusDecisionOnSheetCloseRef.current) {
                   pendingFocusDecisionOnSheetCloseRef.current = false;
@@ -9399,6 +9431,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                 key={`${issue.id}:mobile`}
                 issue={issue}
                 showDocumentSourceTask={persistedAgentChat}
+                syncTabToUrl={chatTabUrlSyncEnabled}
                 accountScope={taskPanelAccountScope}
                 childIssues={childIssues}
                 issueLinkState={

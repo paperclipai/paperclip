@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { Check, Filter, Plus } from "lucide-react";
 import type {
   InstallRoutineTemplateInput,
@@ -31,7 +31,9 @@ import {
   type RoutineTemplateInspectorBodyProps,
 } from "./RoutineTemplateInspector";
 import {
+  formatCategoryLabel,
   formatServiceLabel,
+  groupRoutineTemplatesBySection,
   localTimeZone,
   resolveTemplateCreator,
   type RoutineTemplateAgentOption,
@@ -204,6 +206,7 @@ export function RoutineTemplateTile({
 }
 
 export interface RoutineTemplateDirectoryProps {
+  scope?: ReactNode;
   templates: readonly (RoutineTemplateSummary | RoutineTemplateDetail)[];
   agents?: readonly RoutineTemplateAgentOption[];
   projects?: readonly RoutineTemplateProjectOption[];
@@ -229,8 +232,41 @@ export interface RoutineTemplateDirectoryProps {
   routineHref?: (routineId: string) => string;
 }
 
-/** Main directory grid surface with search, creator filter dropdown, and centered Install Dialog. */
+const ROUTINE_DIRECTORY_GRID = "grid gap-3 sm:grid-cols-2 xl:grid-cols-3";
+
+function RoutineTemplateShelf({
+  id,
+  title,
+  count,
+  children,
+}: {
+  id: string;
+  title: string;
+  count?: number;
+  children: ReactNode;
+}) {
+  return (
+    <section id={id} aria-labelledby={`${id}-title`} className="flex scroll-mt-6 flex-col gap-3">
+      <div className="flex min-h-8 items-center justify-between gap-4">
+        <h2 id={`${id}-title`} className="text-base font-semibold text-foreground">
+          {title}
+          {count === undefined ? null : (
+            <span className="font-normal text-muted-foreground tabular-nums">
+              {" "}
+              ({count.toLocaleString()})
+            </span>
+          )}
+        </h2>
+      </div>
+      <div role="list" aria-label={title} className={ROUTINE_DIRECTORY_GRID}>
+        {children}
+      </div>
+    </section>
+  );
+}
+
 export function RoutineTemplateDirectory({
+  scope,
   templates,
   agents = [],
   projects = [],
@@ -284,13 +320,19 @@ export function RoutineTemplateDirectory({
       const creator = resolveTemplateCreator(template);
       if (creatorFilter && creator.id !== creatorFilter) return false;
       if (!q) return true;
-      return `${template.name} ${template.tagline} ${creator.name} ${template.tags.join(" ")} ${template.connections
+      return `${template.name} ${template.tagline} ${creator.name} ${template.category} ${formatCategoryLabel(template.category)} ${template.tags.join(" ")} ${template.connections
         .map((c) => formatServiceLabel(c.service))
         .join(" ")}`
         .toLowerCase()
         .includes(q);
     });
   }, [templates, creatorFilter, query]);
+
+  const showCategorizedShelves = query.trim().length === 0 && creatorFilter === null;
+  const sections = useMemo(
+    () => (showCategorizedShelves ? groupRoutineTemplatesBySection(filtered) : null),
+    [filtered, showCategorizedShelves],
+  );
 
   const selectedTemplate = useMemo(
     () => (activeSlug ? templates.find((t) => t.slug === activeSlug) ?? null : null),
@@ -300,94 +342,101 @@ export function RoutineTemplateDirectory({
   const activeFilterCount = creatorFilter ? 1 : 0;
 
   return (
-    <div className="space-y-5">
-      {/* Search + filter dropdown */}
-      <div
+    <div className="space-y-6">
+      <header
         data-canonical-toolbar="routine-directory"
         role="toolbar"
         aria-label="Routine template controls"
-        className="flex flex-wrap items-center justify-end gap-2"
+        className="design-page-toolbar"
       >
-        <ToolbarSearch
-          expandable
-          query={query}
-          onQueryChange={setQuery}
-          label="Search routine templates"
-          placeholder="Search templates…"
-        />
-        <Popover>
-          <PopoverTrigger asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              className="shrink-0"
-              title="Filter"
-              aria-label={
-                activeFilterCount > 0
-                  ? `Filter templates (${activeFilterCount})`
-                  : "Filter templates"
-              }
-              data-active={activeFilterCount > 0 || undefined}
-            >
-              <Filter className="size-4" aria-hidden="true" />
-            </Button>
-          </PopoverTrigger>
-          <PopoverContent align="end" className="w-56 p-0">
-            <FlyoutHeader className="flex items-center justify-between">
-              <span>Creator</span>
-              {creatorFilter ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  onClick={() => setCreatorFilter(null)}
-                >
-                  Clear
-                </Button>
-              ) : null}
-            </FlyoutHeader>
-            <div className="space-y-0.5 p-2">
-              <button
+        {scope ? <div className="shrink-0">{scope}</div> : null}
+        <div
+          data-testid="routine-directory-controls"
+          className="ml-auto flex w-full min-w-0 items-center justify-end gap-1.5 sm:w-auto"
+        >
+          <div className="min-w-0 flex-1 sm:w-72 sm:flex-none [&_.design-task-search]:w-full!">
+            <ToolbarSearch
+              query={query}
+              onQueryChange={setQuery}
+              label="Search routine templates"
+              placeholder="Search templates…"
+              inputType="search"
+            />
+          </div>
+          <Popover>
+            <PopoverTrigger asChild>
+              <Button
                 type="button"
-                className={cn(
-                  "flex w-full items-center justify-between gap-2 rounded-sm px-2 py-1.5 text-left text-xs transition-colors",
-                  creatorFilter === null
-                    ? "bg-selected font-medium text-foreground"
-                    : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
-                )}
-                onClick={() => setCreatorFilter(null)}
+                variant="ghost"
+                size="icon"
+                className="shrink-0"
+                title="Filter"
+                aria-label={
+                  activeFilterCount > 0
+                    ? `Filter templates (${activeFilterCount})`
+                    : "Filter templates"
+                }
+                data-active={activeFilterCount > 0 || undefined}
               >
-                <span>All creators</span>
-                {creatorFilter === null ? <Check className="size-3.5 shrink-0" aria-hidden="true" /> : null}
-              </button>
-              {creatorOptions.map((creator) => (
+                <Filter className="size-4" aria-hidden="true" />
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-56 p-0">
+              <FlyoutHeader className="flex items-center justify-between">
+                <span>Creator</span>
+                {creatorFilter ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => setCreatorFilter(null)}
+                  >
+                    Clear
+                  </Button>
+                ) : null}
+              </FlyoutHeader>
+              <div className="space-y-0.5 p-2">
                 <button
-                  key={creator.id}
                   type="button"
                   className={cn(
                     "flex w-full items-center justify-between gap-2 rounded-sm px-2 py-1.5 text-left text-xs transition-colors",
-                    creatorFilter === creator.id
+                    creatorFilter === null
                       ? "bg-selected font-medium text-foreground"
                       : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
                   )}
-                  onClick={() =>
-                    setCreatorFilter((current) => (current === creator.id ? null : creator.id))
-                  }
+                  onClick={() => setCreatorFilter(null)}
                 >
-                  <span className="flex min-w-0 items-center gap-2">
-                    <CreatorAvatar creator={creator} />
-                    <span className="truncate">{creator.name}</span>
-                  </span>
-                  {creatorFilter === creator.id ? (
-                    <Check className="size-3.5 shrink-0" aria-hidden="true" />
-                  ) : null}
+                  <span>All creators</span>
+                  {creatorFilter === null ? <Check className="size-3.5 shrink-0" aria-hidden="true" /> : null}
                 </button>
-              ))}
-            </div>
-          </PopoverContent>
-        </Popover>
-      </div>
+                {creatorOptions.map((creator) => (
+                  <button
+                    key={creator.id}
+                    type="button"
+                    className={cn(
+                      "flex w-full items-center justify-between gap-2 rounded-sm px-2 py-1.5 text-left text-xs transition-colors",
+                      creatorFilter === creator.id
+                        ? "bg-selected font-medium text-foreground"
+                        : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                    )}
+                    onClick={() =>
+                      setCreatorFilter((current) => (current === creator.id ? null : creator.id))
+                    }
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <CreatorAvatar creator={creator} />
+                      <span className="truncate">{creator.name}</span>
+                    </span>
+                    {creatorFilter === creator.id ? (
+                      <Check className="size-3.5 shrink-0" aria-hidden="true" />
+                    ) : null}
+                  </button>
+                ))}
+              </div>
+            </PopoverContent>
+          </Popover>
+        </div>
+      </header>
 
       {/* Results grid */}
       {filtered.length === 0 ? (
@@ -409,11 +458,43 @@ export function RoutineTemplateDirectory({
             Reset filters
           </Button>
         </div>
+      ) : sections ? (
+        <div className="flex flex-col gap-10" data-testid="routine-directory-sections">
+          {sections.mostUsed.length > 0 ? (
+            <RoutineTemplateShelf id="routines-most-used" title="Most Used">
+              {sections.mostUsed.map((template) => (
+                <RoutineTemplateTile
+                  key={`most-used:${template.key}`}
+                  template={template}
+                  onOpen={(item) => setActiveSlug(item.slug)}
+                  onQuickInstall={(item) => setActiveSlug(item.slug)}
+                />
+              ))}
+            </RoutineTemplateShelf>
+          ) : null}
+          {sections.categories.map((group) => (
+            <RoutineTemplateShelf
+              key={group.id}
+              id={`routines-category-${group.id}`}
+              title={group.label}
+              count={group.templates.length}
+            >
+              {group.templates.map((template) => (
+                <RoutineTemplateTile
+                  key={`${group.id}:${template.key}`}
+                  template={template}
+                  onOpen={(item) => setActiveSlug(item.slug)}
+                  onQuickInstall={(item) => setActiveSlug(item.slug)}
+                />
+              ))}
+            </RoutineTemplateShelf>
+          ))}
+        </div>
       ) : (
         <div
           role="list"
           aria-label="Installable routine templates"
-          className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3"
+          className={ROUTINE_DIRECTORY_GRID}
         >
           {filtered.map((template) => (
             <RoutineTemplateTile

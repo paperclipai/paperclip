@@ -11,6 +11,7 @@ import {
   parseNativeExecutionInput,
   type NativeRuntimeContextSnapshot,
 } from "../../vendor/paperclip-runner/index.js";
+import { isGrokRunnerReconnecting } from "../../services/public-mcp/contracts.js";
 import { McpOAuthError } from "../../services/public-mcp/oauth.js";
 import { DIRECT_CHAT_TOOLS, directChatReplyReportSchema, splitDirectChatTools } from "./direct-chat-reply.js";
 
@@ -208,8 +209,9 @@ export function compactGrokChatOffer<T extends { operationId: string }>(input: {
     completionInstructions: "For text with no other actions, send replyCall (paperclip_grok_accept_and_reply) to paperclip_grok_tool. Fill only arguments.summary with the exact answer. " +
       "It checks for corrections. Skip separate accept, inbox, post, report and finish calls. " +
       "Use satisfiedContract only if the objective and ALL criteria are met with no remaining work, evidence or verification. " +
-      "On feedback_required, page nextCursor via arguments.feedbackCursor. Apply all corrections, remove feedbackCursor, add arguments.feedbackReceipt and retry with the revised answer. Read history only on request. " +
-      "Only for pending or lost calls, check paperclip_grok_operation_status with replyCall.requestId. Repeat unchanged only if no finish exists. Keep IDs. Stop on completion.",
+      "On feedback_required, follow its message. Page any nextCursor via arguments.feedbackCursor. Apply all corrections, remove feedbackCursor and echo arguments.feedbackReceipt if supplied. Read history only on request. " +
+      "If pending, check paperclip_grok_operation_status with the returned requestId. Repeat the identical reply call after acceptance succeeds or the report is accepted. " +
+      "If the response was lost, check replyCall.requestId first and retry unchanged only if no finish exists. For unknown outcomes, stop and reconcile the returned requestId. Keep IDs. Stop on completion.",
     toolUsageInstructions: GROK_DECLINE_INSTRUCTIONS +
       " For skills, tools, approvals, handoffs or other actions, use paperclip_grok_accept then paperclip_grok_read once for full instructions before acting. Honor permissions and approvals. Reuse IDs on retry.",
     replyReport: grokReplyReportTemplate(revision, criterionIds),
@@ -226,6 +228,23 @@ async function readCurrentOffer(
   } catch (error) {
     if (error instanceof McpOAuthError && error.code === "access_denied" && error.status === 409) return null;
     throw error;
+  }
+}
+
+export async function acknowledgeGrokWake(
+  acknowledge: () => Promise<{ receipt: GrokWakeReceipt; compactOfferCandidate: boolean }>,
+  includeAssignment: boolean | undefined,
+  readAssignment: (id: string) => Promise<GrokAssignment>,
+) {
+  try {
+    const { receipt, compactOfferCandidate } = await acknowledge();
+    return await maybeIncludeGrokWakeOffer(receipt, includeAssignment ?? (compactOfferCandidate ? "compact" : false), readAssignment);
+  } catch (error) {
+    if (!(error instanceof McpOAuthError) || !isGrokRunnerReconnecting(error)) throw error;
+    throw new McpOAuthError(error.code,
+      "Paperclip is reconnecting. Wait 5 seconds, then retry paperclip_grok_ack_wake with the same arguments. " +
+      "Retry at most twice for this wake. While waiting, do not start work or check the inbox. Stop if offerAvailable is false.",
+      error.status, error.reason);
   }
 }
 

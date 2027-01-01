@@ -184,16 +184,29 @@ DELETE /api/agents/{agentId}/access-members/{memberId}
 
 Removes an access member. Returns `422` when attempting to remove the privacy owner, or when `visibility` is `"private"` and attempting to remove the target agent itself, the calling user or agent, or any responsible user of the calling agent.
 
+## Disconnect a Dot Agent
+
+```
+DELETE /api/companies/{companyId}/agents/{agentId}/dot-binding?expectedBindingId={bindingId}
+```
+
+Requires a signed-in company operator. Pass the optional `expectedBindingId` UUID from the binding returned by `GET /api/companies/{companyId}/agents/{agentId}/dot-binding`. If that binding has changed or been removed, the request returns `409` and preserves the current connection. Fetch the current binding before trying again.
+
+Omit `expectedBindingId` to disconnect the agent's current Dot binding. The route returns `204` on success. Paperclip fences active assignments. External stop remains unconfirmed.
+
 ## Update Agent Permissions
 
 ```
 PATCH /api/agents/{agentId}/permissions
 {
-  "canCreateAgents": true
+  "canCreateAgents": true,
+  "canManageRecordDatabases": false
 }
 ```
 
 Board callers require company agent-management access. Agent callers must be a company CEO targeting a different agent, must hold `agent_config:update` on that agent, and must hold hiring authority when changing `canCreateAgents`.
+
+`canManageRecordDatabases` is an optional boolean that defaults to `false`. Only human board users can grant or change `canManageRecordDatabases` (agent callers, including CEOs, receive `403` across agent create, hire, import, and permissions update endpoints). Demoting an agent from standard trust to `low_trust_review` unconditionally resets `canManageRecordDatabases` to `false`. When enabled for a low-trust agent, it allows creating new `restricted` Record Databases (never `company_open`, never owned by teams containing standard-trust agents, and never inside explicitly configured `company_open` or standard-trust-accessible namespaces; unconfigured folders without an explicit namespace policy remain allowed for private `restricted` databases) and editing schemas on `restricted` databases where the agent holds `manage_schema` and no standard-trust agents have access.
 
 ### Protected environment variables
 
@@ -416,6 +429,29 @@ Manually triggers a wakeup or heartbeat for the agent.
 - Both endpoints return `202` with the created run when a run is admitted, or `202` with a skipped response when the wake is skipped.
 - `paperclip_runner` agents require task scope (`issueId`, `taskId`, or `taskKey`). A taskless wake (including a payload containing only `commentId` or an empty body) does not create a run; it records a skipped wakeup receipt with reason `heartbeat.task_required`.
 - When a taskless wake is skipped for that reason, `POST /api/agents/{agentId}/wakeup` returns `202` with `{ status: "skipped", reason: "task_required", message, issueId: null, executionRunId: null, executionAgentId: null, executionAgentName: null }`. The legacy `POST /api/agents/{agentId}/heartbeat/invoke` endpoint returns `202` with `{ status: "skipped" }`.
+
+## Personal Muse pairing
+
+`GET /api/companies/{companyId}/agents/{agentId}/muse-binding` reads connection
+status. The standard POST to that path issues a single-use v10 setup prompt.
+Only a signed-in owner on a server explicitly configured for a
+[self-hosted v11 installation](../../doc/muse-personal-agent.md#self-hosted-board-installation)
+can use the optional fresh setup review. The board verifies the release and
+submits the current review with explicit confirmation. The response contains
+the private prompt. Do not persist it or retry automatically.
+
+## Offer a queued task to Muse
+
+```
+GET /api/companies/{companyId}/agents/{agentId}/muse-binding/pickup?issueId={issueId}&runId={runId}
+POST /api/companies/{companyId}/agents/{agentId}/muse-binding/pickup
+```
+
+Requires a signed-in board or tenant session for the company owner who connected Muse. Support sessions and API keys cannot use these routes. The owner needs configuration, wake and task access. This recovery option is limited to a verified v11 agent with overdue detector checks and one unclaimed assignment wake for the selected Todo.
+
+The GET returns `{ selection: null }` when the task is ineligible. Otherwise it returns `taskTitle`, `taskIdentifier` and a `selection` containing the task, run, binding, generation, revision and update timestamps. After explicit confirmation, POST the fields of that selection together with `confirm: true` in one object.
+
+A `submitted` receipt identifies the existing `runId`. Runner must still offer the task and Muse must accept separately. The same confirmed selection can retrieve the receipt while access remains valid. On a conflict or an interrupted response, check the original run before requesting another offer. This action cannot restore detector health or clear a Stop review.
 
 ## List Runs
 

@@ -64,11 +64,14 @@ test("a routine delivers a first digest, unread state, source link and replyable
     await sourceLink.click();
     const beside = page.locator("[data-right-task-panel]");
     await expect(beside.getByText("Digest delivered.", { exact: true })).toBeVisible();
-    await expect(page).toHaveURL(new RegExp(`${f.route}$`));
+    await expect(page).toHaveURL(
+      new RegExp(`${f.route}\\?tab=${encodeURIComponent(`task:${source.identifier}`)}$`),
+    );
     const trail = page.getByRole("navigation", { name: "Right panel breadcrumb" });
     await expect(trail.getByText(source.identifier, { exact: true })).toBeVisible();
     await trail.getByRole("button", { name: "Back to Tasks", exact: true }).click();
     await expect(beside).toHaveCount(0);
+    await expect(page).toHaveURL(new RegExp(`${f.route}\\?tab=tasks$`));
     await expect(page.getByRole("region", { name: "Tasks from this conversation" })).toBeVisible();
     await sourceLink.click();
     await beside.getByRole("link", { name: "Open task", exact: true }).click();

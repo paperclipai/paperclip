@@ -49,12 +49,16 @@ export function buildPermissionsForTrustPreset(
 ): Partial<AgentPermissions> {
   const current = permissions ?? {};
   if (preset === LOW_TRUST_REVIEW_PRESET) {
+    const wasLowTrust = getTrustPreset(current) === LOW_TRUST_REVIEW_PRESET;
     return {
       ...current,
       // Hire authority is default-on for standard-trust agents, so demoting
       // to low-trust must drop it rather than carry the old value forward.
       // Operators can re-enable it explicitly afterwards.
       canCreateAgents: false,
+      // Record database schema/create authority is off by default when entering
+      // low-trust mode, while preserving an explicit human opt-in on boundary edits.
+      canManageRecordDatabases: wasLowTrust ? Boolean(current.canManageRecordDatabases) : false,
       trustPreset: LOW_TRUST_REVIEW_PRESET,
       authorizationPolicy: buildLowTrustReviewPolicy(current.authorizationPolicy),
     };

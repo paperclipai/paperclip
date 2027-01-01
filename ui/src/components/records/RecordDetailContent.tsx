@@ -24,6 +24,7 @@ import {
   RECORD_ISSUE_LINK_RELATIONSHIPS,
   type CompanyRecord,
   type CompanyRecordDetail,
+  type RecordAttachmentMetadata,
   type RecordColumn,
   type RecordDatabase,
   type RecordHydratedAttachment,
@@ -271,6 +272,13 @@ export interface RecordDetailContentProps {
     columnKey: string,
     assetId: string,
   ) => void | Promise<void>;
+  onUpdatePropertyAttachmentMetadata?: (
+    record: CompanyRecord,
+    columnKey: string,
+    attachmentId: string,
+    metadata: RecordAttachmentMetadata,
+    expectedGeneration?: number,
+  ) => void | Promise<void>;
   onUploadInlineAttachment?: (file: File) => Promise<RecordHydratedAttachment>;
   onRemoveInlineAttachment?: (assetId: string) => void | Promise<void>;
   onLinkRelation: (columnKey: string, targetRecordId: string) => void;
@@ -301,6 +309,7 @@ export function RecordDetailContent({
   onUpdateProperty,
   onUploadPropertyFiles,
   onRemovePropertyAttachment,
+  onUpdatePropertyAttachmentMetadata,
   onUploadInlineAttachment,
   onRemoveInlineAttachment,
   onLinkRelation,
@@ -482,14 +491,14 @@ export function RecordDetailContent({
         <div className="flex items-center justify-between gap-2 pr-8">
           <div className="flex min-w-0 flex-1 items-center gap-1">
             <Button asChild variant="ghost" size="xs" className="text-muted-foreground hover:text-foreground">
-              <Link to={`/records/item/${record.id}`} aria-label="Open full page">
+              <Link to={`/databases/item/${record.id}`} aria-label="Open full page">
                 <Maximize2 className="size-3.5" />
                 <span>Open full page</span>
               </Link>
             </Button>
             {databasePath && databaseLabel ? (
               <Link
-                to={`/records/${databasePath}`}
+                to={`/databases/${databasePath}`}
                 className="truncate rounded px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
               >
                 {databaseLabel}
@@ -637,6 +646,7 @@ export function RecordDetailContent({
                 onCommit={onUpdateProperty}
                 onUploadFiles={onUploadPropertyFiles}
                 onRemoveAttachment={onRemovePropertyAttachment}
+                onUpdateAttachmentMetadata={onUpdatePropertyAttachmentMetadata}
               />
             </div>
           </div>
@@ -1078,6 +1088,9 @@ export function RecordDetailDrawer({
               }
               onRemovePropertyAttachment={(_rec, colKey, assetId) =>
                 mutations.removePropertyAttachment(colKey, assetId)
+              }
+              onUpdatePropertyAttachmentMetadata={(_rec, colKey, attachmentId, metadata, expectedGeneration) =>
+                mutations.updatePropertyAttachmentMetadata(colKey, attachmentId, metadata, expectedGeneration)
               }
               onUploadInlineAttachment={mutations.uploadInlineAttachment}
               onRemoveInlineAttachment={mutations.removeInlineAttachment}

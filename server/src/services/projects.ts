@@ -816,11 +816,15 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
     },
 
     // Project discovery never reads workspace JSON, goals, metrics, or full descriptions.
-    listSummaries: async (companyId: string, opts: { limit: number; cursor?: string; includeArchived: boolean; candidateIds: string[] | null }): Promise<ProjectDiscoverySummary[]> => {
+    listSummaries: async (
+      companyId: string,
+      opts: { limit: number; cursor?: string; includeArchived: boolean; candidateIds: string[] | null },
+    ): Promise<Array<ProjectDiscoverySummary & { visibility: string }>> => {
       return db.select({
         id: projects.id,
         name: sql<string>`left(${projects.name}, 500)`,
         status: projects.status,
+        visibility: projects.visibility,
         description: sql<string | null>`left(${projects.description}, 1000)`,
         descriptionTruncated: sql<boolean>`coalesce(length(${projects.description}) > 1000, false)`,
       }).from(projects).where(and(

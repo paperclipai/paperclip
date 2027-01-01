@@ -70,6 +70,10 @@ const mockInstanceSettingsApi = vi.hoisted(() => ({
   getExperimental: vi.fn(),
 }));
 
+vi.mock("@/hooks/useDocumentLinks", () => ({
+  useDocumentLinks: () => ({ openHref: vi.fn(), resolveHref: (href: string) => href }),
+}));
+
 vi.mock("@/api/records", () => ({
   recordsApi: mockRecordsApi,
   useRecordDetailMutations: () => ({
@@ -140,6 +144,11 @@ vi.mock("@/components/MarkdownBody", () => ({
     <div data-testid="markdown-body">{children}</div>
   ),
 }));
+
+vi.mock("@/components/document-editor/LazyDocumentEditor", async () => {
+  const { LazyMarkdownEditor } = await import("@/components/LazyMarkdownEditor");
+  return { LazyDocumentEditor: LazyMarkdownEditor };
+});
 
 vi.mock("@/components/MarkdownEditor", () => ({
   MarkdownEditor: forwardRef(function MockMarkdownEditor(
@@ -396,7 +405,7 @@ describe("Record Databases Web UI", () => {
     });
   };
 
-  const renderWithProviders = async (node: ReactNode, initialEntry = "/records") => {
+  const renderWithProviders = async (node: ReactNode, initialEntry = "/databases") => {
     await act(async () => {
       root.render(
         <QueryClientProvider client={queryClient}>
@@ -436,7 +445,7 @@ describe("Record Databases Web UI", () => {
     };
     mockRecordsApi.listDatabases.mockResolvedValue(response);
 
-    await renderWithProviders(<RecordDatabases />, "/records");
+    await renderWithProviders(<RecordDatabases />, "/databases");
 
     const rowNames = () =>
       Array.from(container.querySelectorAll("tbody tr td:first-child a")).map((a) =>
@@ -498,7 +507,7 @@ describe("Record Databases Web UI", () => {
     const dateParseSpy = vi.spyOn(Date, "parse");
 
     try {
-      await renderWithProviders(<RecordDatabases />, "/records");
+      await renderWithProviders(<RecordDatabases />, "/databases");
 
       const rowNames = () =>
         Array.from(container.querySelectorAll("tbody tr td:first-child a")).map((a) =>
@@ -597,11 +606,11 @@ describe("Record Databases Web UI", () => {
 
     await renderWithProviders(
       <Routes>
-        <Route path="/records" element={<RecordDatabases />} />
-        <Route path="/records/aeo" element={<RecordDatabases folderPrefix="aeo" />} />
-        <Route path="/records/growth" element={<RecordDatabases folderPrefix="growth" />} />
+        <Route path="/databases" element={<RecordDatabases />} />
+        <Route path="/databases/aeo" element={<RecordDatabases folderPrefix="aeo" />} />
+        <Route path="/databases/growth" element={<RecordDatabases folderPrefix="growth" />} />
       </Routes>,
-      "/records/aeo",
+      "/databases/aeo",
     );
 
     // Folder rail shows All databases plus derived folders aeo and hiring without a "Folders" heading or counts
@@ -670,6 +679,371 @@ describe("Record Databases Web UI", () => {
       fromPrefix: "aeo",
       toPrefix: "growth",
     });
+  });
+
+  it("groups databases by folder with indented rows, lock indicators, collapse/expand, search auto-expand, and sorting", async () => {
+    const response: ListRecordDatabasesResponse = {
+      databases: [
+        makeDatabase({
+          id: "db-queries",
+          path: "aeo/search-queries",
+          name: "Search Queries",
+          description: "Target search intent terms",
+          recordCount: 48,
+          createdAt: "2026-12-01T10:00:00Z",
+          updatedAt: "2026-12-08T10:00:00Z",
+        }),
+        makeDatabase({
+          id: "db-competitors",
+          path: "aeo/competitors",
+          name: "Competitors",
+          description: "AI orchestration competitors",
+          recordCount: 12,
+          createdAt: "2026-12-02T10:00:00Z",
+          updatedAt: "2026-12-09T10:00:00Z",
+        }),
+        makeDatabase({
+          id: "db-backlinks",
+          path: "aeo/research/backlinks",
+          name: "Backlink Targets",
+          recordCount: 9,
+          createdAt: "2026-12-03T10:00:00Z",
+          updatedAt: "2026-12-07T10:00:00Z",
+        }),
+        makeDatabase({
+          id: "db-f500",
+          path: "f500/accounts",
+          name: "Enterprise Accounts",
+          accessMode: "restricted",
+          recordCount: 25,
+          createdAt: "2026-12-06T10:00:00Z",
+          updatedAt: "2026-12-10T12:00:00Z",
+        }),
+        makeDatabase({
+          id: "db-glossary",
+          path: "company-glossary",
+          name: "Company Glossary",
+          recordCount: 15,
+          createdAt: "2026-12-04T10:00:00Z",
+          updatedAt: "2026-12-05T10:00:00Z",
+        }),
+      ],
+      folders: [
+        {
+          path: "aeo",
+          name: "aeo",
+          parentPath: null,
+          depth: 1,
+          directDatabaseCount: 2,
+          databaseCount: 3,
+          recordCount: 69,
+          accessMode: "company_open",
+          children: [
+            {
+              path: "aeo/research",
+              name: "research",
+              parentPath: "aeo",
+              depth: 2,
+              directDatabaseCount: 1,
+              databaseCount: 1,
+              recordCount: 9,
+              accessMode: "company_open",
+              children: [],
+            },
+          ],
+        },
+        {
+          path: "f500",
+          name: "f500",
+          parentPath: null,
+          depth: 1,
+          directDatabaseCount: 1,
+          databaseCount: 1,
+          recordCount: 25,
+          accessMode: "restricted",
+          children: [],
+        },
+      ],
+    };
+    mockRecordsApi.listDatabases.mockResolvedValue(response);
+
+    await renderWithProviders(<RecordDatabases />, "/databases");
+
+    const groupRows = () =>
+      Array.from(container.querySelectorAll('tbody tr[data-row-kind="folder-group"]'));
+    const dbRows = () =>
+      Array.from(container.querySelectorAll('tbody tr[data-row-kind="database"]'));
+    const dbNames = () =>
+      dbRows().map((row) => row.querySelector("td:first-child a")?.textContent?.trim());
+
+    // Alphabetical group order: aeo, aeo/research, f500, then Ungrouped at the end
+    expect(groupRows().map((row) => row.textContent?.trim())).toEqual([
+      "aeo",
+      "aeo/research",
+      "f500",
+      "Ungrouped",
+    ]);
+    // Databases are sorted alphabetically within each group and indented under their header
+    expect(dbNames()).toEqual([
+      "Competitors",
+      "Search Queries",
+      "Backlink Targets",
+      "Enterprise Accounts",
+      "Company Glossary",
+    ]);
+    for (const row of dbRows()) {
+      expect(row.querySelector("td:first-child")?.className).toContain("pl-10");
+    }
+
+    // Restricted folder group shows Private namespace lock indicator
+    const f500GroupRow = container.querySelector('tr[data-folder-path="f500"]');
+    expect(
+      f500GroupRow?.querySelector('[role="img"][aria-label="Private namespace"]'),
+    ).not.toBeNull();
+
+    // Collapsing a group hides only its databases
+    const collapseAeoBtn = container.querySelector(
+      'button[aria-label="Collapse aeo group"]',
+    ) as HTMLButtonElement | null;
+    expect(collapseAeoBtn).not.toBeNull();
+    expect(collapseAeoBtn?.getAttribute("aria-expanded")).toBe("true");
+    await act(async () => {
+      collapseAeoBtn!.click();
+    });
+    expect(dbNames()).toEqual([
+      "Backlink Targets",
+      "Enterprise Accounts",
+      "Company Glossary",
+    ]);
+
+    // Searching auto-expands collapsed groups, hides non-matching groups, and disables collapse controls
+    const searchInput = container.querySelector(
+      'input[aria-label="Search databases"]',
+    ) as HTMLInputElement;
+    await act(async () => {
+      setNativeInputValue(searchInput, "competitor");
+    });
+    expect(groupRows().map((row) => row.textContent?.trim())).toEqual(["aeo"]);
+    expect(dbNames()).toEqual(["Competitors"]);
+
+    const searchCollapseBtn = container.querySelector(
+      'button[aria-label="Collapse aeo group"]',
+    ) as HTMLButtonElement | null;
+    expect(searchCollapseBtn?.disabled).toBe(true);
+    const searchAeoGroupRow = container.querySelector(
+      'tr[data-folder-path="aeo"]',
+    ) as HTMLTableRowElement | null;
+    await act(async () => {
+      searchCollapseBtn?.click();
+      searchAeoGroupRow?.click();
+    });
+    expect(dbNames()).toEqual(["Competitors"]);
+
+    // Clearing search restores pre-search collapsed state for aeo (not mutated by clicks during search)
+    await act(async () => {
+      setNativeInputValue(searchInput, "");
+    });
+    expect(dbNames()).toEqual([
+      "Backlink Targets",
+      "Enterprise Accounts",
+      "Company Glossary",
+    ]);
+
+    // Re-expand aeo and switch sort to Recently updated -> f500 moves to top
+    const expandAeoBtn = container.querySelector(
+      'button[aria-label="Expand aeo group"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      expandAeoBtn.click();
+    });
+
+    const sortBtn = container.querySelector(
+      'button[aria-label="Sort databases"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      sortBtn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+      sortBtn.click();
+    });
+    const updatedItem = Array.from(document.body.querySelectorAll('[role="menuitem"]')).find(
+      (el) => el.textContent?.includes("Recently updated"),
+    ) as HTMLElement;
+    await act(async () => {
+      updatedItem.click();
+    });
+
+    expect(groupRows().map((row) => row.textContent?.trim())).toEqual([
+      "f500",
+      "aeo",
+      "aeo/research",
+      "Ungrouped",
+    ]);
+    expect(dbNames()).toEqual([
+      "Enterprise Accounts",
+      "Competitors",
+      "Search Queries",
+      "Backlink Targets",
+      "Company Glossary",
+    ]);
+  });
+
+  it("groups and sorts 250 databases across many folders for all sort modes with fail-fast bounded work", async () => {
+    const folderCount = 25;
+    const perFolder = 10;
+    const count = folderCount * perFolder;
+    const baseMs = Date.parse("2026-01-01T00:00:00Z");
+    const databases: RecordDatabase[] = Array.from({ length: count }, (_, idx) => {
+      const folderIdx = idx % folderCount;
+      const itemIdx = Math.floor(idx / folderCount);
+      const folderPath =
+        folderIdx % 5 === 0
+          ? `group-${String(folderIdx).padStart(2, "0")}/nested`
+          : `group-${String(folderIdx).padStart(2, "0")}`;
+      const revName = String(perFolder - 1 - itemIdx).padStart(2, "0");
+      return makeDatabase({
+        id: `grouped-db-${idx}`,
+        path: `${folderPath}/db-${String(idx).padStart(3, "0")}`,
+        name: `Table ${revName}-${String(folderIdx).padStart(2, "0")}`,
+        createdAt: new Date(baseMs + idx * 60_000).toISOString(),
+        updatedAt: new Date(baseMs + ((idx * 37) % count) * 60_000).toISOString(),
+      });
+    });
+
+    mockRecordsApi.listDatabases.mockResolvedValue({
+      databases,
+      folders: [],
+    } satisfies ListRecordDatabasesResponse);
+
+    const maxComparisonsPerPhase = count * Math.ceil(Math.log2(count)) * 4;
+    const maxDateParsesPerPhase = count * 2;
+    let compareCalls = 0;
+    let dateParseCalls = 0;
+
+    const origLocaleCompare = String.prototype.localeCompare;
+    const origDateParse = Date.parse;
+
+    const localeCompareSpy = vi
+      .spyOn(String.prototype, "localeCompare")
+      .mockImplementation(function (this: string, ...args) {
+        compareCalls += 1;
+        if (compareCalls > maxComparisonsPerPhase) {
+          throw new Error(
+            `localeCompare exceeded budget (${compareCalls} > ${maxComparisonsPerPhase})`,
+          );
+        }
+        return origLocaleCompare.apply(this, args);
+      });
+    const dateParseSpy = vi.spyOn(Date, "parse").mockImplementation((value) => {
+      dateParseCalls += 1;
+      if (dateParseCalls > maxDateParsesPerPhase) {
+        throw new Error(
+          `Date.parse exceeded budget (${dateParseCalls} > ${maxDateParsesPerPhase})`,
+        );
+      }
+      return origDateParse(value);
+    });
+
+    try {
+      await renderWithProviders(<RecordDatabases />, "/databases");
+
+      const groupPaths = () =>
+        Array.from(
+          container.querySelectorAll('tbody tr[data-row-kind="folder-group"]'),
+        ).map((row) => row.getAttribute("data-folder-path"));
+      const dbRows = () =>
+        Array.from(container.querySelectorAll('tbody tr[data-row-kind="database"]'));
+
+      // 1. Name (A-Z)
+      expect(groupPaths()).toHaveLength(folderCount);
+      expect(groupPaths()[0]).toBe("group-00/nested");
+      expect(groupPaths()[folderCount - 1]).toBe(
+        `group-${String(folderCount - 1).padStart(2, "0")}`,
+      );
+      expect(dbRows()).toHaveLength(count);
+      expect(compareCalls).toBeGreaterThan(0);
+
+      const selectSortMode = async (label: string) => {
+        compareCalls = 0;
+        dateParseCalls = 0;
+        const sortBtn = container.querySelector(
+          'button[aria-label="Sort databases"]',
+        ) as HTMLButtonElement;
+        await act(async () => {
+          sortBtn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+          sortBtn.click();
+        });
+        const item = Array.from(document.body.querySelectorAll('[role="menuitem"]')).find((el) =>
+          el.textContent?.includes(label),
+        ) as HTMLElement;
+        await act(async () => {
+          item.click();
+        });
+      };
+
+      // 2. Recently updated
+      await selectSortMode("Recently updated");
+      expect(dateParseCalls).toBeGreaterThanOrEqual(count);
+      expect(dateParseCalls).toBeLessThanOrEqual(maxDateParsesPerPhase);
+      const newestUpdatedDb = databases
+        .slice()
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]!;
+      const newestUpdatedFolder = newestUpdatedDb.path.slice(
+        0,
+        newestUpdatedDb.path.lastIndexOf("/"),
+      );
+      expect(groupPaths()[0]).toBe(newestUpdatedFolder);
+      expect(dbRows()).toHaveLength(count);
+
+      // 3. Recently created
+      await selectSortMode("Recently created");
+      expect(dateParseCalls).toBeGreaterThanOrEqual(count);
+      expect(dateParseCalls).toBeLessThanOrEqual(maxDateParsesPerPhase);
+      const newestCreatedDb = databases[count - 1]!;
+      const newestCreatedFolder = newestCreatedDb.path.slice(
+        0,
+        newestCreatedDb.path.lastIndexOf("/"),
+      );
+      expect(groupPaths()[0]).toBe(newestCreatedFolder);
+      expect(
+        dbRows()[0]?.querySelector("td:first-child a")?.textContent?.trim(),
+      ).toBe(newestCreatedDb.name);
+      expect(dbRows()).toHaveLength(count);
+    } finally {
+      localeCompareSpy.mockRestore();
+      dateParseSpy.mockRestore();
+    }
+  });
+
+  it("shows direct databases unindented and subfolders as collapsible groups in a scoped folder view", async () => {
+    mockRecordsApi.listDatabases.mockResolvedValue({
+      databases: [
+        makeDatabase({
+          id: "db-competitors",
+          path: "aeo/competitors",
+          name: "Competitors",
+        }),
+        makeDatabase({
+          id: "db-backlinks",
+          path: "aeo/research/backlinks",
+          name: "Backlink Targets",
+        }),
+      ],
+      folders: [],
+    } satisfies ListRecordDatabasesResponse);
+
+    await renderWithProviders(<RecordDatabases folderPrefix="aeo" />, "/databases/aeo");
+
+    const groupRows = Array.from(
+      container.querySelectorAll('tbody tr[data-row-kind="folder-group"]'),
+    );
+    expect(groupRows.map((row) => row.textContent?.trim())).toEqual(["research"]);
+
+    const dbRows = Array.from(
+      container.querySelectorAll('tbody tr[data-row-kind="database"]'),
+    );
+    expect(dbRows).toHaveLength(2);
+    // Direct child is unindented; subfolder child is indented
+    expect(dbRows[0]?.querySelector("td:first-child")?.className).toContain("pl-3.5");
+    expect(dbRows[1]?.querySelector("td:first-child")?.className).toContain("pl-10");
   });
 
   it("renders Table view typed cells and invokes open and inline edit callbacks", async () => {
@@ -1002,7 +1376,7 @@ describe("Record Databases Web UI", () => {
     });
 
     const docTextarea = container.querySelector(
-      'textarea[aria-label="Record document Markdown body"]',
+      'textarea[aria-label="Record notes"]',
     ) as HTMLTextAreaElement;
     expect(docTextarea).not.toBeNull();
     expect(container.querySelector('input[aria-label="Document revision summary"]')).toBeNull();
@@ -1234,20 +1608,20 @@ describe("Record Databases Web UI", () => {
       <>
         <NavHarness />
         <Routes>
-          <Route path="/records" element={<RecordDatabases />} />
-          <Route path="/records/*" element={<RecordPathRoute />} />
+          <Route path="/databases" element={<RecordDatabases />} />
+          <Route path="/databases/*" element={<RecordPathRoute />} />
         </Routes>
       </>,
-      "/records",
+      "/databases",
     );
 
     expect(container.textContent).toContain("Competitors");
     expect(mockRecordsApi.listDatabases).toHaveBeenCalledTimes(1);
     expect(mockRecordsApi.listDatabases.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
 
-    // Navigate from /records -> /records/aeo so RecordPathRoute mounts.
+    // Navigate from /databases -> /databases/aeo so RecordPathRoute mounts.
     await act(async () => {
-      navigateTo!("/records/aeo");
+      navigateTo!("/databases/aeo");
     });
     await flushAsync();
 
@@ -1272,7 +1646,7 @@ describe("Record Databases Web UI", () => {
       },
     );
 
-    await renderWithProviders(<RecordDatabases />, "/records");
+    await renderWithProviders(<RecordDatabases />, "/databases");
     expect(listSignal).toBeInstanceOf(AbortSignal);
     expect(listSignal?.aborted).toBe(false);
 
@@ -1307,9 +1681,9 @@ describe("Record Databases Web UI", () => {
 
     await renderWithProviders(
       <Routes>
-        <Route path="/records/item/:recordId" element={<RecordDetail />} />
+        <Route path="/databases/item/:recordId" element={<RecordDetail />} />
       </Routes>,
-      "/records/item/rec-1",
+      "/databases/item/rec-1",
     );
 
     expect(recordSignal).toBeInstanceOf(AbortSignal);
@@ -1372,7 +1746,7 @@ describe("DatabaseShareDialog & database permission UI states", () => {
     await act(async () => {
       root.render(
         <QueryClientProvider client={queryClient}>
-          <MemoryRouter initialEntries={["/records/hiring/candidates"]}>
+          <MemoryRouter initialEntries={["/databases/hiring/candidates"]}>
             {ui}
           </MemoryRouter>
         </QueryClientProvider>,
@@ -1655,7 +2029,7 @@ describe("DatabaseShareDialog & database permission UI states", () => {
     expect(cellBtn.disabled).toBe(true);
 
     expect(container.textContent).toContain("Private record");
-    expect(container.querySelector('a[href*="/records/item/rec-secret-1"]')).toBeNull();
+    expect(container.querySelector('a[href*="/databases/item/rec-secret-1"]')).toBeNull();
 
     expect(container.textContent).toContain("Private database");
     expect(container.querySelector('button[aria-label="Record actions"]')).toBeNull();
@@ -1974,7 +2348,7 @@ describe("Record UI safeguards (share loading guard, document draft preservation
     await act(async () => {
       root.render(
         <QueryClientProvider client={queryClient}>
-          <MemoryRouter initialEntries={["/records/hiring/candidates"]}>
+          <MemoryRouter initialEntries={["/databases/hiring/candidates"]}>
             <DatabaseShareDialog
               companyId="company-1"
               database={privateDb}

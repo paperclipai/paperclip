@@ -1,3 +1,18 @@
+export async function copyPrivateTextToClipboard(prepare: () => Promise<string>): Promise<void> {
+  const clipboard = typeof navigator !== "undefined" && navigator.clipboard;
+  if (!clipboard || typeof window === "undefined" || window.isSecureContext === false) {
+    throw new Error("Secure clipboard unavailable");
+  }
+  if (typeof clipboard.write === "function" && typeof ClipboardItem !== "undefined") {
+    const data = prepare().then(text => new Blob([text], { type: "text/plain" }));
+    const writing = async () => clipboard.write([new ClipboardItem({ "text/plain": data })]);
+    await Promise.all([data, writing()]);
+    return;
+  }
+  if (typeof clipboard.writeText !== "function") throw new Error("Secure clipboard unavailable");
+  await clipboard.writeText(await prepare());
+}
+
 export async function copyTextToClipboard(text: string): Promise<void> {
   // The async Clipboard API is only reliable in a secure context. Over plain
   // HTTP on a non-localhost host (e.g. a Tailscale name) `writeText` may resolve

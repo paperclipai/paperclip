@@ -38,6 +38,7 @@ import type {
 } from "@paperclipai/shared";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { dotInvitationsApi, type DotConnection } from "@/api/dotInvitations";
+import { museInvitationsApi } from "@/api/museInvitations";
 import * as companiesQuery from "@/api/companies-query";
 import * as nativeTranscripts from "./transcript/useNativeRunTranscripts";
 import { nativeRunEventsToTranscript } from "./transcript/native-run-events";
@@ -243,6 +244,36 @@ it("opens the agent's chat from a task and settings from the direct chat", () =>
 
   render(identity);
   expect(link()).toBe("/agents/agent-id/overview");
+});
+
+it("keeps a late corrected reply before a queued session divider with and without live run anchors", () => {
+  const at = (second: number) => new Date(2026, 0, 1, 10, 0, second);
+  const input = (id: string, body: string, second: number) => ({
+    id, body, companyId: "company", issueId: "chat", authorType: "user" as const,
+    authorAgentId: null, authorUserId: "board", presentation: null, metadata: null,
+    createdAt: at(second), updatedAt: at(second),
+  });
+  const response = (id: string, body: string, second: number) => ({
+    ...input(id, body, second), authorType: "agent" as const, authorAgentId: "agent", authorUserId: null,
+    createdByRunId: id, replyToCommentId: "question",
+  });
+  const question = input("question", "First request", 1);
+  const correction = input("correction", "Use cedar", 2);
+  const reset = { ...input("reset", "/new", 3), conversationSessionGeneration: 1, conversationSessionStartedAt: at(7) };
+  const next = input("later", "Second request", 4);
+  const prior = response("old", "Cedar result", 6);
+  const current = response("current", "Cobalt result", 9);
+  const show = (comments: ComponentProps<typeof TaskChatThread>["comments"]) =>
+    render(<TaskChatThread conversationMode comments={comments} onAdd={async () => {}} />);
+  show([{ ...question, conversationAnchorAt: at(5) }, correction, input("reset", "/new", 3), next]);
+  expect(container.textContent).toMatch(/First request.*Use cedar.*\/new.*Second request/s);
+  expect(container.textContent).not.toContain("New session");
+  show([{ ...question, conversationAnchorAt: at(5) }, correction, { ...reset, conversationAnchorAt: at(7) }, next, prior]);
+  expect(container.textContent).toMatch(/First request.*Use cedar.*Cedar result.*New session.*Second request/s);
+  show([question, correction, reset, next, current]);
+  expect(container.textContent).toMatch(/New session.*Second request.*Cobalt result/s);
+  show([question, correction, reset, next, prior, current]);
+  expect(container.textContent).toMatch(/First request.*Use cedar.*Cedar result.*New session.*Second request.*Cobalt result/s);
 });
 
 describe.each(["legacy", "native"] as const)("historical %s system status", (runtimeMode) => {
@@ -2319,6 +2350,78 @@ describe("TaskChatThread runtime transcript selection", () => {
     }
   });
 
+  it.each([false, true])("guides a delayed Dot chat until its reply (fast opening=%s)", async fastOpening => {
+    const run = nativeRunningRun();
+    const agent = { ...grokRunnerAgent(run.agentId), name: "Dot", adapterConfig: { provider: "openai_dot" } };
+    const onCancelRun = vi.fn(async () => {});
+    const question = { ...createLongThreadComments()[0], companyId: agent.companyId, issueId: "dot-chat",
+      authorUserId: "operator", consumedByRunId: run.id, body: "Check the task status." };
+    const opening = { ...question, id: "dot-receipt", authorType: "agent" as const, authorUserId: null, authorAgentId: agent.id,
+      origin: "fast_response" as const, fastResponseSourceCommentId: question.id, body: "I’ll check." };
+    const props = {
+      comments: fastOpening ? [question, opening] : [question], onAdd: async () => {}, onCancelRun, issueStatus: "in_progress", conversationMode: true,
+      companyId: agent.companyId, issueId: "dot-chat", currentUserId: "operator", agentMap: new Map([[agent.id, agent]]),
+    };
+    const approvalLink = () => container.querySelector<HTMLAnchorElement>('a[href="https://chatgpt.com/"]');
+    const pickup = () => container.querySelector('button[aria-label="Copy Dot pickup prompt"]');
+    const stop = () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]');
+    const status = () => container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent;
+    const readBinding = vi.spyOn(dotInvitationsApi, "connection");
+    vi.useFakeTimers();
+    try {
+      const startedAt = new Date(Date.now() - 59_000).toISOString();
+      const execution: ExecutionProjection = {
+        phase: "working", label: "Working", cause: null, canStop: true, lastConfirmedActivityAt: startedAt,
+        retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null,
+        nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
+      };
+      const activeRun = { ...run, startedAt, createdAt: startedAt, execution };
+      renderThread({ ...props, activeRun });
+      expect(status()).toMatch(/^Working for /);
+      expect(approvalLink()).toBeNull();
+      expect(stop()?.disabled).toBe(false);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_100); });
+      expect(approvalLink()?.parentElement?.textContent).toContain("Check your Dot conversation in ChatGPT for any approval request.");
+      expect(approvalLink()?.rel).toContain("noreferrer");
+      expect(status()).toMatch(/^Working for /);
+      expect(pickup()).toBeNull();
+      expect(readBinding).not.toHaveBeenCalled();
+
+      render(<TaskChatThread key="reopened" {...props} activeRun={activeRun} />);
+      expect(approvalLink()).not.toBeNull();
+      expect(pickup()).toBeNull();
+      expect(stop()?.disabled).toBe(false);
+      if (fastOpening) expect(container.querySelector("#comment-dot-receipt")?.textContent).toContain(opening.body);
+
+      const reply = "The task is done.";
+      nativeTranscriptState.transcriptByRun.set(run.id, [assistantEntry(new Date().toISOString(), reply, "final")]);
+      render(<TaskChatThread key="reopened" {...props} activeRun={activeRun} />);
+      expect(container.textContent?.split(reply)).toHaveLength(2);
+      expect(approvalLink()).toBeNull();
+      expect(pickup()).toBeNull();
+
+      nativeTranscriptState.transcriptByRun.set(run.id, []);
+      render(<TaskChatThread key="reopened" {...props} activeRun={activeRun} />);
+      expect(container.textContent?.split(reply)).toHaveLength(2);
+      expect(approvalLink()).toBeNull();
+      expect(pickup()).toBeNull();
+      expect(stop()?.disabled).toBe(false);
+      await act(async () => { stop()!.click(); });
+      expect(onCancelRun).toHaveBeenCalledExactlyOnceWith();
+      nativeTranscriptState.transcriptByRun.delete(run.id);
+      renderThread({ ...props, activeRun, stoppingRunId: run.id });
+      expect(approvalLink()).toBeNull();
+
+      renderThread({ ...props, activeRun, conversationMode: false });
+      expect(approvalLink()).toBeNull();
+      renderThread({ ...props, activeRun: null });
+      expect(approvalLink()).toBeNull();
+      expect(stop()).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("copies an optional pickup for only the current delayed Dot chat offer", async () => {
     const clipboard = await import("@/lib/clipboard");
     const write = vi.spyOn(clipboard, "copyTextToClipboard").mockResolvedValue(undefined);
@@ -2425,9 +2528,11 @@ describe("TaskChatThread runtime transcript selection", () => {
     session.mockReturnValue({ userId: "operator", current: true, settled: true, failed: false, updatedAt: 0, bootstrap: undefined });
     renderThread({ ...props, activeRun });
     await vi.waitFor(() => expect(copy()).not.toBeNull());
-    renderThread({ ...props, activeRun: { ...run, execution: { ...execution, phase: "working", label: "Working" } } });
+    renderThread({ ...props, activeRun: { ...run, startedAt: new Date(Date.now() - 61_000).toISOString(),
+      execution: { ...execution, phase: "working", label: "Working" } } });
     expect(copy()).toBeNull();
-    expect(approvalLink()).toBeNull();
+    expect(approvalLink()?.parentElement?.textContent).toContain("for any approval request.");
+    expect(approvalLink()?.parentElement?.textContent).not.toContain("pickup prompt");
     expect(write).toHaveBeenCalledTimes(2);
 
     queryClient.setQueryDefaults(["dot-chat-pickup"], { retry: 1, retryDelay: 30_000 });
@@ -2451,6 +2556,27 @@ describe("TaskChatThread runtime transcript selection", () => {
     } finally {
       vi.useRealTimers();
     }
+
+    renderThread({ ...props, activeRun, stoppingRunId: "another-run", stopPending: true });
+    expect(copy()).not.toBeNull();
+    write.mockClear();
+    let releaseCheck: ((value: DotConnection) => void) | undefined;
+    readConnection.mockImplementationOnce(() => new Promise(resolve => { releaseCheck = resolve; }));
+    await act(async () => { copy()!.click(); });
+    expect(releaseCheck).toBeDefined();
+    renderThread({ ...props, activeRun, stoppingRunId: run.id });
+    expect(copy()).toBeNull();
+    await act(async () => { releaseCheck!(connection); });
+    expect(write).not.toHaveBeenCalled();
+
+    renderThread({ ...props, activeRun });
+    await vi.waitFor(() => expect(copy()).not.toBeNull());
+    nativeTranscriptState.transcriptByRun.set(run.id, [assistantEntry(new Date().toISOString(), "Answer arrived.", "final")]);
+    renderThread({ ...props, activeRun });
+    expect(container.textContent).toContain("Answer arrived.");
+    expect(copy()).toBeNull();
+    expect(approvalLink()).toBeNull();
+    nativeTranscriptState.transcriptByRun.delete(run.id);
   });
 
   it("copies only the current Duet run for queued and offered work and removes the link on acceptance", async () => {
@@ -2492,6 +2618,10 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(await copyPickup()).toBe(prompt);
     expect(write).toHaveBeenCalledTimes(2);
     expect(container.querySelector('a[href="/agents/leo/runtime"]')?.textContent).toBe("View Claude Duet connection");
+    renderThread({ ...props, activeRun: { ...run, execution }, stopPending: true, stoppingRunId: "other" });
+    expect(link()).not.toBeNull();
+    renderThread({ ...props, activeRun: { ...run, execution }, stopPending: true });
+    expect(link()).toBeNull();
     renderThread({ ...props, activeRun: { ...run, execution: { ...execution, phase: "working", label: "Working" } } });
     expect(link()).toBeNull();
     renderThread({ ...props, activeRun: { ...run, status: "queued", startedAt: null,
@@ -2568,6 +2698,47 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(buttons()).toHaveLength(0);
   });
 
+  it.each([
+    { conversationMode: true, fastOpening: false },
+    { conversationMode: true, fastOpening: true },
+    { conversationMode: false, fastOpening: false },
+  ])("retires delayed Grok advice on stop or reply (chat=$conversationMode, fast opening=$fastOpening)", ({ conversationMode, fastOpening }) => {
+    const run = nativeRunningRun();
+    const grok = grokRunnerAgent(run.agentId);
+    const question = { ...createLongThreadComments()[0], consumedByRunId: run.id, body: "Add one and two." };
+    const opening = { ...question, id: "grok-receipt", authorType: "agent" as const, authorUserId: null, authorAgentId: grok.id,
+      origin: "fast_response" as const, fastResponseSourceCommentId: question.id, body: "I’ll check." };
+    const startedAt = new Date(Date.now() - 65_000).toISOString();
+    const execution: ExecutionProjection = {
+      phase: "working", label: "Working", cause: null, canStop: true, lastConfirmedActivityAt: startedAt,
+      retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null, nextAction: null, permittedActions: [],
+      predecessorRunId: null, successorRunId: null,
+    };
+    const props = { comments: fastOpening ? [question, opening] : [question], onAdd: async () => {}, onCancelRun: vi.fn(),
+      conversationMode, issueStatus: "in_progress", agentMap: new Map([[grok.id, grok]]),
+      activeRun: { ...run, startedAt, createdAt: startedAt, execution } };
+    const advice = "You don’t need to resend your message.";
+    const link = () => container.querySelector('a[href="/agents/my-grok/runtime"]');
+    renderThread({ ...props, stoppingRunId: "other", stopPending: true });
+    if (fastOpening) expect(container.querySelector("#comment-grok-receipt")?.textContent).toContain(opening.body);
+    expect(link()).not.toBeNull();
+    expect(container.textContent?.includes(advice)).toBe(conversationMode);
+    renderThread({ ...props, stoppingRunId: run.id });
+    expect(container.textContent).not.toContain(advice);
+    expect(link()).toBeNull();
+    renderThread({ ...props, stopPending: true });
+    expect(link()).toBeNull();
+    renderThread(props);
+    expect(link()).not.toBeNull();
+    nativeTranscriptState.transcriptByRun.set(run.id, [assistantEntry(new Date().toISOString(), "Sum is three.", "final")]);
+    renderThread(props);
+    expect(container.textContent).toContain("Sum is three.");
+    expect(container.textContent).not.toContain(advice);
+    expect(link()).toBeNull();
+    expect(container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]')?.disabled).toBe(false);
+    nativeTranscriptState.transcriptByRun.delete(run.id);
+  });
+
   it.each([false, true])("keeps the Grok connection and Stop available on a long working turn after reload (personal chat=%s)", async (conversationMode) => {
     vi.useFakeTimers();
     try {
@@ -2611,12 +2782,149 @@ describe("TaskChatThread runtime transcript selection", () => {
     }
   });
 
+  describe("Muse supervised pickup", () => {
+    function setup() {
+      const session = vi.spyOn(companiesQuery, "useAccountIdentity").mockReturnValue({
+        userId: "operator", current: true, settled: true, failed: false, updatedAt: 1, bootstrap: undefined,
+      });
+      const run = { ...nativeRunningRun(), status: "queued", startedAt: null, issueId: "task", adapterType: "",
+        invocationSource: "assignment", runtimeMode: "legacy" as const };
+      const agent: Agent = { ...museRunnerAgent(run.agentId), status: "idle" };
+      const execution: ExecutionProjection = {
+        phase: "queued", label: "No recent Muse detector check", cause: "muse_receiver_wait", museDetectorOverdue: true,
+        canStop: true, lastConfirmedActivityAt: null, retryAt: null, attempt: 0, maxAttempts: 3, recoveryOwner: null,
+        nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
+      };
+      const props = { comments: [], onAdd: vi.fn(), onCancelRun: vi.fn(), issueStatus: "todo", currentUserId: "operator",
+        issueId: run.issueId, companyId: agent.companyId, issueAssigneeAgentId: agent.id, conversationMode: false,
+        agentMap: new Map([[agent.id, agent]]), activeRun: { ...run, execution } };
+      const selection = { issueId: run.issueId, runId: run.id, bindingId: "private-binding", generation: 1,
+        expectedRevision: 3, expectedIssueUpdatedAt: run.createdAt, expectedRunUpdatedAt: run.createdAt };
+      const read = vi.spyOn(museInvitationsApi, "pickupEligibility").mockResolvedValue({
+        selection, taskIdentifier: "PC-1", taskTitle: "Review monthly totals",
+      });
+      const send = vi.spyOn(museInvitationsApi, "requestPickup").mockResolvedValue({ runId: run.id, status: "submitted" });
+      const button = (label: string) => Array.from(document.querySelectorAll("button")).find(node => node.textContent === label);
+      const review = async () => {
+        renderThread(props);
+        await vi.waitFor(() => expect(button("Offer task in Muse")).toBeDefined());
+        act(() => button("Offer task in Muse")!.click());
+        expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Review monthly totals");
+        expect(document.body.textContent).toContain("PC-1");
+        expect(document.body.textContent).not.toContain(selection.bindingId);
+        expect(send).not.toHaveBeenCalled();
+      };
+      return { props, agent, selection, read, send, session, button, review };
+    }
+
+    it("makes a queued Todo available when its busy agent becomes idle in the open thread", async () => {
+      const { props, agent, read, send, button } = setup();
+      read.mockResolvedValueOnce({ selection: null });
+      const busy: Agent = { ...agent, status: "running" };
+      renderThread({ ...props, agentMap: new Map([[busy.id, busy]]) });
+      await vi.waitFor(() => {
+        expect(read).toHaveBeenCalledOnce();
+        expect(queryClient.isFetching({ queryKey: ["muse-run-pickup"] })).toBe(0);
+      });
+      expect(button("Offer task in Muse")).toBeUndefined();
+      renderThread(props);
+      await vi.waitFor(() => expect(button("Offer task in Muse")).toBeDefined());
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it("requires a new review after a queued task changes and keeps a submitted receipt on refresh", async () => {
+      const { props, selection, read, send, button, review } = setup();
+      await review();
+      const issueUpdatedAt = "2026-08-25T18:01:00.000Z";
+      const updated = { ...selection, expectedIssueUpdatedAt: issueUpdatedAt };
+      read.mockResolvedValue({ selection: updated, taskTitle: "Review revised totals", taskIdentifier: "PC-1" });
+      renderThread({ ...props, issueUpdatedAt });
+      await vi.waitFor(() => {
+        expect(button("Offer task")).toBeUndefined();
+        expect(button("Offer task in Muse")?.disabled).toBe(false);
+      });
+      expect(send).not.toHaveBeenCalled();
+      act(() => button("Offer task in Muse")!.click());
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Review revised totals");
+      await act(async () => { button("Offer task")!.click(); });
+      await vi.waitFor(() => expect(container.textContent).toContain("Offer requested"));
+      renderThread({ ...props, issueUpdatedAt: "2026-08-25T18:02:00.000Z" });
+      expect(container.textContent).toContain("Offer requested");
+      expect(send).toHaveBeenCalledOnce();
+      expect(send.mock.calls[0]?.[2]).toEqual({ ...updated, confirm: true });
+    });
+
+    it("submits the reviewed task once and only advises pickup during an open offer", async () => {
+      const { props, agent, selection, send, button, review } = setup();
+      await review();
+      const confirm = button("Offer task")!;
+      await act(async () => { confirm.click(); confirm.click(); });
+      await vi.waitFor(() => expect(container.textContent).toContain("Offer requested"));
+      expect(send).toHaveBeenCalledOnce();
+      expect(send).toHaveBeenCalledWith(agent.companyId, agent.id, { ...selection, confirm: true }, expect.any(AbortSignal));
+      expect(container.textContent).not.toContain("pickup --brief");
+      const offered = { ...props.activeRun, status: "running", startedAt: new Date().toISOString(),
+        execution: { ...props.activeRun.execution, phase: "waiting_for_provider" as const, museDetectorOverdue: undefined } };
+      renderThread({ ...props, activeRun: offered });
+      expect(container.textContent).toContain("pickup --brief");
+      expect(button("Offer task in Muse")).toBeUndefined();
+      for (const cause of ["muse_offer_held", "muse_offer_expiring", null]) {
+        renderThread({ ...props, activeRun: { ...offered, execution: { ...offered.execution, cause } } });
+        expect(container.textContent).not.toContain("pickup --brief");
+      }
+      renderThread({ ...props, activeRun: offered, stoppingRunId: "other", stopPending: true });
+      expect(container.textContent).toContain("pickup --brief");
+      renderThread({ ...props, activeRun: offered, stopPending: true });
+      expect(container.textContent).not.toContain("pickup --brief");
+      expect(props.onAdd).not.toHaveBeenCalled();
+      expect(send).toHaveBeenCalledOnce();
+    });
+
+    it("skips other queues and removes confirmation when the account or selection changes", async () => {
+      const { props, session, read, send, button, review } = setup();
+      const run = props.activeRun;
+      renderThread({ ...props, conversationMode: true });
+      renderThread({ ...props, stopPending: true });
+      renderThread({ ...props, activeRun: { ...run, issueId: "other" } });
+      renderThread({ ...props, activeRun: { ...run, execution: { ...run.execution, museDetectorOverdue: undefined } } });
+      renderThread({ ...props, activeRun: { ...run, execution: { ...run.execution, cause: "muse_stop_wait" } } });
+      expect(read).not.toHaveBeenCalled();
+      await review();
+      read.mockResolvedValue({ selection: null });
+      await act(async () => { await queryClient.invalidateQueries({ queryKey: ["muse-run-pickup"] }); });
+      await vi.waitFor(() => expect(button("Offer task")).toBeUndefined());
+      expect(button("Offer task in Muse")).toBeUndefined();
+      session.mockReturnValue({ userId: "other", current: true, settled: true, failed: false, updatedAt: 2, bootstrap: undefined });
+      renderThread(props);
+      expect(document.body.textContent).not.toContain("Review monthly totals");
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [new ApiError("stale", 409, null), "Review the latest task"],
+      [new DOMException("timeout", "TimeoutError"), "couldn’t confirm"],
+    ] as const)("requires a fresh review after %s", async (error, message) => {
+      const { send, button, review } = setup();
+      send.mockRejectedValue(error);
+      await review();
+      await act(async () => { button("Offer task")!.click(); });
+      await vi.waitFor(() => expect(container.textContent).toContain(message));
+      expect(button("Offer task in Muse")).toBeUndefined();
+      await act(async () => { button("Refresh status")!.click(); });
+      await vi.waitFor(() => expect(button("Offer task in Muse")).toBeDefined());
+      expect(send).toHaveBeenCalledOnce();
+    });
+  });
+
   it.each([
     { conversationMode: false, runtimeMode: "legacy" as const, adapterType: "", cause: "muse_receiver_wait", label: "Waiting for Muse connection" },
     { conversationMode: true, runtimeMode: "native" as const, adapterType: "paperclip_runner", cause: "muse_receiver_wait", label: "Waiting for Muse connection" },
+    { conversationMode: false, runtimeMode: "legacy" as const, adapterType: "", cause: "muse_receiver_wait", label: "No recent Muse detector check" },
+    { conversationMode: true, runtimeMode: "native" as const, adapterType: "paperclip_runner", cause: "muse_receiver_wait", label: "No recent Muse detector check" },
     { conversationMode: false, runtimeMode: "legacy" as const, adapterType: "", cause: "muse_stop_wait", label: "Confirm earlier Muse worker stopped" },
     { conversationMode: true, runtimeMode: "native" as const, adapterType: "paperclip_runner", cause: "muse_stop_wait", label: "Review unresolved Muse effects" },
-  ])("offers Muse connection links and Stop before pickup for $cause (chat=$conversationMode)", async ({ conversationMode, runtimeMode, adapterType, cause, label }) => {
+  ])("offers Muse connection links and Stop before pickup for $label (chat=$conversationMode)", async ({ conversationMode, runtimeMode, adapterType, cause, label }) => {
     const run = nativeRunningRun();
     const muse = museRunnerAgent(run.agentId);
     const onCancelRun = vi.fn(async () => {});
@@ -2632,6 +2940,7 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(container.textContent).toContain(execution.label);
     expect(container.querySelector('a[href="/agents/my-muse/runtime"]')?.textContent).toBe("View Muse connection");
     expect(container.querySelector('a[href="https://muse.ai"]')).toBeNull();
+    expect(container.textContent?.includes("Paperclip hasn’t offered this request to Muse")).toBe(cause === "muse_receiver_wait");
     expect(container.textContent).not.toMatch(/accepted|resend/i);
     const stop = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]');
     expect(stop?.disabled).toBe(false);
@@ -2690,6 +2999,12 @@ describe("TaskChatThread runtime transcript selection", () => {
       vi.setSystemTime(start + 599_999);
       show("muse_receiver_wait", "No recent Muse detector check");
       expect(container.textContent).toContain("No recent Muse detector check");
+      expect(container.textContent).not.toContain("hasn’t offered");
+      expect(container.textContent).toContain("request or safety notice");
+      show("muse_claimed", "Acceptance unconfirmed");
+      expect(container.textContent).toContain("Acceptance unconfirmed");
+      expect(container.textContent).not.toMatch(/Working|inspect the original|pickup --brief|request or safety notice/);
+      expect(advice()).toHaveLength(0);
       for (const ms of [600_000, 686_000]) {
         vi.setSystemTime(start + ms);
         show("muse_offer_expiring", "Waiting for Runner to confirm Muse offer expiry");
@@ -2702,6 +3017,42 @@ describe("TaskChatThread runtime transcript selection", () => {
       await act(async () => { stop!.click(); });
       expect(onCancelRun).toHaveBeenCalledOnce();
     } finally { vi.useRealTimers(); }
+  });
+
+  it.each([
+    { conversationMode: false, adapterType: "paperclip_runner" },
+    { conversationMode: true, adapterType: "paperclip_runner" },
+    { conversationMode: true, adapterType: "" },
+  ])("guides inspection of a presented Muse offer until Stop (chat: $conversationMode, adapter: $adapterType)", async ({ conversationMode, adapterType }) => {
+    const run = { ...nativeRunningRun(), adapterType };
+    const muse = museRunnerAgent(run.agentId);
+    const onCancelRun = vi.fn(async () => {});
+    const onAdd = vi.fn(async () => {});
+    const show = (stopping: boolean) => renderThread({
+      comments: [], onAdd, onCancelRun, conversationMode, issueStatus: "in_progress",
+      agentMap: new Map([[muse.id, muse]]), activeRun: { ...run, execution: {
+        phase: stopping ? "finishing" : "waiting_for_provider", canStop: !stopping,
+        cause: stopping ? "muse_stopping" : "muse_offer_presented",
+        label: stopping ? "Stopping in Paperclip" : "Awaiting Muse acceptance",
+        lastConfirmedActivityAt: new Date(Date.now() - 341_000).toISOString(), retryAt: null, attempt: 1, maxAttempts: 3,
+        recoveryOwner: null, nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
+      } },
+    });
+    show(false);
+    expect(container.textContent).toContain("Awaiting Muse acceptance");
+    expect(container.textContent).toContain("Paperclip can’t confirm delivery");
+    expect(container.textContent).toContain("inspect the original offer");
+    expect(container.textContent).not.toMatch(/pickup --brief|paused for review|detector check/);
+    expect(container.querySelector('a[href="https://muse.ai"]')?.textContent).toBe("Muse’s main chat");
+    const stop = () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]');
+    await act(async () => { stop()!.click(); });
+    show(true);
+    expect(container.textContent).toContain("Stopping in Paperclip");
+    expect(container.textContent).not.toMatch(/Working|inspect the original|pickup --brief/);
+    expect(container.querySelector('a[href="https://muse.ai"]')).toBeNull();
+    expect(stop()).toBeNull();
+    expect(onCancelRun).toHaveBeenCalledOnce();
+    expect(onAdd).not.toHaveBeenCalled();
   });
 
   it("offers Muse connection links for queued personal chats and delayed pickup", async () => {

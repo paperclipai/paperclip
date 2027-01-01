@@ -2163,7 +2163,7 @@ export function toolAccessRoutes(
     const status = (TOOL_ACTION_REQUEST_STATUSES as readonly string[]).includes(statusRaw)
       ? (statusRaw as (typeof TOOL_ACTION_REQUEST_STATUSES)[number])
       : "pending";
-    res.json({ actionRequests: await filterConnectionManagementRows(db, req, "connections:read", await svc.listActionRequests(companyId, status), row => ({ connectionId: row.connectionId, issueId: row.request.issueId })) });
+    res.json({ actionRequests: await filterConnectionManagementRows(db, req, "connections:read", await svc.listActionRequests(companyId, status, { actor: req.actor }), row => ({ connectionId: row.connectionId, issueId: row.request.issueId })) });
   });
 
   router.post("/companies/:companyId/tools/examples/:id/install", managementGuard("connections:configure", "POST /companies/:companyId/tools/examples/:id/install", { personal: true }), async (req, res) => {

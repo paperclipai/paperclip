@@ -22,6 +22,7 @@ import type {
   PutRecordDocumentBodyResponse,
   QueryCompanyRecordsDto,
   QueryCompanyRecordsResponse,
+  RecordAttachmentMetadata,
   RecordChangeActorType,
   RecordChangeEventKind,
   RecordColumn,
@@ -37,6 +38,8 @@ import type {
   RestoreRecordDocumentRevisionDto,
   RestoreRecordDocumentRevisionResponse,
   UpdateCompanyRecordDto,
+  UpdateRecordAttachmentMetadataDto,
+  UpdateRecordAttachmentMetadataResponse,
   UpdateRecordColumnDto,
   UpdateRecordDatabaseDto,
   UpdateRecordViewDto,
@@ -456,6 +459,7 @@ export const recordsApi = {
     file: File,
     opts?: {
       column?: string;
+      metadata?: RecordAttachmentMetadata;
       expectedGeneration?: number;
     },
   ) => {
@@ -466,6 +470,9 @@ export const recordsApi = {
     if (opts?.column && opts.column.trim().length > 0) {
       form.append("column", opts.column.trim());
     }
+    if (opts?.metadata !== undefined) {
+      form.append("metadata", JSON.stringify(opts.metadata));
+    }
     if (opts?.expectedGeneration !== undefined) {
       form.append("expectedGeneration", String(opts.expectedGeneration));
     }
@@ -474,6 +481,17 @@ export const recordsApi = {
       form,
     );
   },
+
+  updateAttachmentMetadata: (
+    companyId: string,
+    recordId: string,
+    attachmentId: string,
+    body: UpdateRecordAttachmentMetadataDto,
+  ) =>
+    api.patch<UpdateRecordAttachmentMetadataResponse>(
+      `/companies/${encodeURIComponent(companyId)}/records/${encodeURIComponent(recordId)}/attachments/${encodeURIComponent(attachmentId)}`,
+      body,
+    ),
 
   removeAttachment: (
     companyId: string,
@@ -680,6 +698,32 @@ export function useRecordDetailMutations({
     onError: handleMutationError,
   });
 
+  const updateAttachmentMetadataMutation = useMutation({
+    mutationFn: ({
+      attachmentId,
+      columnKey,
+      metadata,
+      merge,
+      expectedGeneration,
+    }: {
+      attachmentId: string;
+      columnKey?: string;
+      metadata: RecordAttachmentMetadata;
+      merge?: boolean;
+      expectedGeneration?: number;
+    }) =>
+      recordsApi.updateAttachmentMetadata(companyId, record!.id, attachmentId, {
+        metadata,
+        ...(merge !== undefined ? { merge } : {}),
+        ...(columnKey ? { column: columnKey } : {}),
+        expectedGeneration: expectedGeneration ?? record?.generation,
+      }),
+    onSuccess: async (result) => {
+      await syncUpdatedRecord(result.record);
+    },
+    onError: handleMutationError,
+  });
+
   const uploadInlineAttachmentMutation = useMutation({
     mutationFn: async (file: File): Promise<RecordHydratedAttachment> => {
       const res = await recordsApi.uploadAttachment(companyId, record!.id, file);
@@ -710,7 +754,8 @@ export function useRecordDetailMutations({
     putDocumentMutation.isPending ||
     restoreDocumentRevisionMutation.isPending ||
     uploadPropertyFilesMutation.isPending ||
-    removeAttachmentMutation.isPending;
+    removeAttachmentMutation.isPending ||
+    updateAttachmentMetadataMutation.isPending;
 
   return {
     pending,
@@ -728,6 +773,15 @@ export function useRecordDetailMutations({
       uploadPropertyFilesMutation.mutateAsync({ columnKey, files }).then(() => undefined),
     removePropertyAttachment: (columnKey: string, assetId: string) =>
       removeAttachmentMutation.mutateAsync({ columnKey, assetId }).then(() => undefined),
+    updatePropertyAttachmentMetadata: (
+      columnKey: string,
+      attachmentId: string,
+      metadata: RecordAttachmentMetadata,
+      expectedGeneration?: number,
+    ) =>
+      updateAttachmentMetadataMutation
+        .mutateAsync({ columnKey, attachmentId, metadata, expectedGeneration })
+        .then(() => undefined),
     uploadInlineAttachment: (file: File) =>
       uploadInlineAttachmentMutation.mutateAsync(file),
     removeInlineAttachment: (assetId: string) =>
