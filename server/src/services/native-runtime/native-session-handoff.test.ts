@@ -111,7 +111,7 @@ describe("renderNativeSessionHandoff", () => {
 
 describe("createNativeSessionHandoffLoader", () => {
   function load() {
-    const query = { from: () => query, where: () => query, limit: async () => [] };
+    const query = { from: () => query, leftJoin: () => query, where: () => query, limit: async () => [] };
     const db = { select: vi.fn(() => query) };
     const loader = createNativeSessionHandoffLoader({
       db: db as never, companyId: "company-1", issueId: "issue-1", agentId: "agent-1", before: new Date(),
