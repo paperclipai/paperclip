@@ -34,7 +34,7 @@ import { ISSUE_REFERENCE_IDENTIFIER_RE } from "@paperclipai/shared";
 import { createPublicMcpOAuth, DEVICE_GRANT } from "../services/public-mcp/oauth.js";
 import { createPublicMcpEvents } from "../services/public-mcp/events.js";
 import { idleMcpHistoryChecks } from "../services/public-mcp/idle-history-proof.js";
-import { readIdleMcpEventSchedule } from "../services/public-mcp/idle-event-schedule.js";
+import { readIdleMcpEventSchedule, waitingForDotPickup } from "../services/public-mcp/idle-event-schedule.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { createDotRunnerMcpTools, dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { grokIntakeOfferSignals } from "../modules/external-agents/grok-intake-offer-wait.js";
@@ -1875,6 +1875,113 @@ describe("durable Dot Runner integration", () => {
       if (state === "offered") await f.events.unsubscribe(f.principal, extraSubscription);
       await f.events.unsubscribe(f.principal, f.subscription);
       await f.events.stop();
+    }
+  });
+
+  it.each(["reserved", "admitted", "unknown", "rejected", "late rejection", "before send", "before retry", "revoked grant"] as const)(
+    "checks Dot acceptance before creating and delivering a pickup reminder (%s)", async state => {
+      let now = Date.now();
+      const f = await fixture({ now: () => now });
+      const { run, assignment } = await offeredWork(f);
+      await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, run.id));
+      const acceptance = async (status: "reserved" | "admitted" | "unknown") => {
+        await db.insert(dotRunnerOperations).values({
+          companyId: f.company.id, assignmentId: assignment.id, requestId: randomUUID(),
+          digest: "accept", command: { action: "accept" }, status,
+        });
+      };
+      const notifications = () => f.received.filter(event => event.data?.kind === "assignment");
+      const queued = state === "before send" || state === "before retry" || state === "revoked grant";
+      if (state === "rejected") await acceptance("reserved");
+      await f.tickDotEvents();
+      expect(notifications()).toHaveLength(1);
+      const first = await f.broker.mailbox(f.principal);
+      if (state === "rejected") {
+        await db.update(dotRunnerOperations).set({ status: "rejected" }).where(eq(dotRunnerOperations.assignmentId, assignment.id));
+      } else if (!queued) {
+        await acceptance(state === "late rejection" ? "reserved" : state);
+      }
+      now += 45_000;
+      if (state === "unknown") {
+        await db.update(dotRunnerAssignments).set({ acceptBy: new Date(now + 3_000) }).where(eq(dotRunnerAssignments.id, assignment.id));
+      }
+      await f.events.tick(null);
+      const reminders = (await f.broker.mailbox(f.principal, first.nextCursor)).items;
+      if (queued || state === "rejected") {
+        expect(reminders).toMatchObject([{ kind: "assignment", assignmentId: assignment.id }]);
+      } else {
+        expect(reminders).toEqual([]);
+      }
+      if (state === "before retry") {
+        const post = vi.fn(async () => new Response(null, { status: 503 }));
+        const worker = createPublicMcpEvents(db, f.oauth, async () => { throw new Error("Unexpected personal dispatch"); }, {
+          enableDotRunner: true, fetch: post, now: () => now,
+        });
+        try {
+          await worker.tick({ after: null, ids: [`binding:${f.snapshot.bindingId}`] });
+          expect(post).toHaveBeenCalledOnce();
+        } finally {
+          await worker.stop();
+        }
+        now += 5_000;
+      }
+      if (queued) await acceptance("admitted");
+      if (state === "revoked grant") {
+        await db.update(mcpOauthGrants).set({ revokedAt: new Date() }).where(eq(mcpOauthGrants.id, f.principal.grant.id));
+      }
+      const authorization = vi.spyOn(f.oauth, "authorizeGrant");
+      await f.tickDotEvents();
+      expect(notifications()).toHaveLength(state === "rejected" ? 2 : 1);
+      expect(authorization).toHaveBeenCalledTimes(state === "rejected" ? 1 : 0);
+      if (state === "rejected") return;
+      const item = queued ? reminders[0]! : first.items.find(item => item.assignmentId === assignment.id)!;
+      const readDelivery = async () => (await db.select().from(mcpEventDeliveries)
+        .where(eq(mcpEventDeliveries.mailboxItemId, item.id)))[0]!;
+      const delivery = await readDelivery();
+      if (state === "revoked grant") {
+        expect(delivery).toMatchObject({ attempts: 1, finishedAt: expect.any(Date), outcome: "filtered" });
+        return;
+      }
+      expect(delivery).toMatchObject({ attempts: queued && state !== "before retry" ? 0 : 1, finishedAt: null });
+      expect(delivery.nextAttemptAt.getTime()).toBeGreaterThan(now);
+      if (state === "unknown") expect(delivery.nextAttemptAt.getTime()).toBe(now + 3_000);
+      now = delivery.nextAttemptAt.getTime();
+      if (state === "late rejection" || queued) {
+        await db.update(dotRunnerOperations).set({ status: "rejected" }).where(eq(dotRunnerOperations.assignmentId, assignment.id));
+      } else if (state !== "unknown") {
+        await db.update(dotRunnerAssignments).set({ status: "accepted" }).where(eq(dotRunnerAssignments.id, assignment.id));
+      }
+      await f.events.tick(null);
+      await f.tickDotEvents();
+      expect(notifications()).toHaveLength(state === "late rejection" || queued ? 2 : 1);
+      expect(authorization).toHaveBeenCalledTimes(state === "late rejection" || queued ? 1 : 0);
+      expect(await readDelivery()).toMatchObject({ finishedAt: expect.any(Date), outcome: "delivered" });
+    },
+  );
+
+  it("drops a queued pickup reminder if the subscription expires during authorization", async () => {
+    let now = Date.now();
+    const f = await fixture({ now: () => now });
+    const { run } = await offeredWork(f);
+    await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, run.id));
+    await f.tickDotEvents();
+    now += 45_000;
+    await f.events.tick(null);
+    const expiry = now + 1_000;
+    await db.update(mcpEventSubscriptions).set({ expiresAt: new Date(expiry) })
+      .where(eq(mcpEventSubscriptions.bindingId, f.snapshot.bindingId));
+    const authorize = f.oauth.authorizeGrant.bind(f.oauth);
+    const delayed = vi.spyOn(f.oauth, "authorizeGrant").mockImplementationOnce(async (...args) => {
+      const principal = await authorize(...args);
+      now = expiry;
+      return principal;
+    });
+    try {
+      await f.tickDotEvents();
+      expect(now).toBe(expiry);
+      expect(f.received.filter(event => event.data?.kind === "assignment")).toHaveLength(1);
+    } finally {
+      delayed.mockRestore();
     }
   });
 
@@ -3814,6 +3921,16 @@ describe("durable Dot Runner integration", () => {
           await denied({ ...args, requestId: randomUUID() });
           expect(await receipts()).toHaveLength(accepting ? 1 : 2);
           expect(await replies()).toEqual([]);
+          if (accepting) {
+            const first = f.received.find(event => event.data?.kind === "assignment")!;
+            const timers = await f.db.update(mcpEventDeliveries).set({ nextAttemptAt: new Date(0) }).where(and(
+              eq(mcpEventDeliveries.mailboxItemId, first.data.mailboxItemId), eq(mcpEventDeliveries.outcome, waitingForDotPickup),
+            )).returning({ id: mcpEventDeliveries.id });
+            expect(timers).toHaveLength(1);
+            await f.events.tick(null);
+            await f.tickDotEvents();
+            expect(f.received.filter(event => event.data?.kind === "assignment")).toHaveLength(1);
+          }
           held.release();
           await receipt(pending.requestId, accepting ? "accepted" : "completed");
           if (!accepting) await correct();
