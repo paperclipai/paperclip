@@ -217,9 +217,11 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
     }, Math.max(0, Date.parse(pairing.expiresAt) - Date.now()));
     return () => window.clearTimeout(timer);
   }, [pairing]);
-  const verification = dotIdentityReady && state.isSuccess && state.isFetchedAfterMount && !pair.isPending
+  const canCopyConnectionPrompt = dotIdentityReady && state.isSuccess && state.isFetchedAfterMount
+    && dotConnectionView.kind === "ready" && !pair.isPending;
+  const verification = canCopyConnectionPrompt
     ? dotVerificationTarget(state.data, companyId, invitation?.agent.id, dotUserId ?? undefined) : undefined;
-  const renewal = dotIdentityReady && state.isSuccess && state.isFetchedAfterMount && dotConnectionView.kind === "ready" && !pair.isPending
+  const renewal = canCopyConnectionPrompt
     ? dotSubscriptionRenewalTarget(state.data, companyId, invitation?.agent.id, dotUserId ?? undefined) : undefined;
   const connectionUnavailable = state.data?.enabled === false || verification === "reconnect"
     || (binding?.connected === false && (binding.status === "ready" || binding.status === "connected"));

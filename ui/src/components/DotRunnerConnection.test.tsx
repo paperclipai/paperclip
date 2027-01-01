@@ -192,6 +192,7 @@ describe("DotRunnerConnection", () => {
     const el = await renderConnection();
     expect(el.textContent).toContain("Event subscription: expired");
     expect(el.textContent).toContain("Renewal requires an idle agent and a valid authorization.");
+    expect(el.textContent).toContain("ask it to renew paperclip.dot.mailbox_updated with the existing plugin and callback");
     expect(el.textContent).toContain("If the plugin lost access");
     expect(el.querySelector('button[aria-label="Copy renewal prompt"]')).toBeNull();
     expect(el.textContent).not.toContain("Create a new prompt");

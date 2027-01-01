@@ -318,7 +318,8 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     mocks.getDotConnection.mockResolvedValue({ enabled: true, resourceUrl, canConfigureConnection: true,
       binding: { id: "pending-1", status: "pairing", pairingExpiresAt: expiresAt } });
     mocks.pairDot.mockResolvedValue({ bindingId: "pending-1", pairingCode: "fake-code", expiresAt });
-    const client = await renderDialog({ experimental: { enableOpenAiDot: true } });
+    const store = createConnectivityStore({ browserOnline: true, probe: async () => ({ reachable: true }) });
+    const client = await renderDialog({ experimental: { enableOpenAiDot: true }, store });
     Array.from(document.querySelectorAll("button")).find(button => button.textContent?.includes("Your Dot in ChatGPT"))!.click();
     await flushReact();
 
@@ -347,6 +348,9 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     expect(document.body.textContent).not.toContain("Enter the one-use code");
     expect(document.querySelector('button[aria-label="Copy setup prompt"]')).toBeNull();
     expect(copyTextToClipboard).not.toHaveBeenCalled();
+    await act(async () => store.setBrowserOnline(false));
+    expect(finish()).toBeNull();
+    await act(async () => store.setBrowserOnline(true));
 
     mocks.getDotConnection.mockResolvedValue({ ...authorized, binding: { ...authorized.binding,
       subscriptionVerified: true, hasPendingChallenge: true, challengeExpiresAt: new Date(Date.now() + 300_000).toISOString() } });
