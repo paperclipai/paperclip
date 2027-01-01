@@ -3904,6 +3904,34 @@ describe("personal Muse control plane",()=>{
     };
   }
 
+  it("locates the Muse offer by assignment across retained mailbox history", async () => {
+    const connection = await oauthFixture(true);
+    const prior = await active(connection);
+    await prior.detach();
+    await db.update(assignments).set({ status: "settled" }).where(eq(assignments.id, prior.assignment.id));
+    await db.execute(sql`insert into muse_mailbox_items
+      (company_id, binding_id, binding_generation, assignment_id, kind, source_event_id, "references")
+      select ${prior.company.id}, ${prior.binding.id}, ${prior.binding.generation}, ${prior.assignment.id},
+        'operation_result', 'retained-' || i, '{}'::jsonb from generate_series(1, 4096) i`);
+    const f = await active(connection);
+    const offer = offerControls(f);
+    try {
+      await offer.identify("10");
+      await db.execute(sql`analyze muse_mailbox_items`);
+      const plan = await db.execute(sql`explain (format json)
+        select id, "references" from muse_mailbox_items
+        where company_id = ${f.company.id}::uuid and binding_id = ${f.binding.id}::uuid
+          and binding_generation = ${f.binding.generation} and assignment_id = ${f.assignment.id}::uuid
+          and kind = 'assignment' order by id limit 1 for update`);
+      expect(JSON.stringify(plan)).toContain("muse_mailbox_offer_idx");
+      expect(await offer.read()).toMatchObject({ assignmentId: f.assignment.id, status: "offered" });
+      expect(await offer.read()).toMatchObject({ status: "already_presented", revision: f.assignment.revision });
+      expect(f.sent).toHaveLength(0);
+    } finally {
+      await f.detach();
+    }
+  });
+
   it.each(["10", "11"] as const)("closes the foreground assignment read with the unclaimed v%s offer", async version => {
     const f = await active(await oauthFixture(true));
     const offer = offerControls(f);
