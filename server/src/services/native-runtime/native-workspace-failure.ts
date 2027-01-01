@@ -4,7 +4,10 @@ import {
   remoteWorkspaceFailureCause,
   sandboxProviderFailureLabel,
 } from "../remote-workspace-transport.js";
-import { findWorkspaceProviderFailure } from "../workspace-provider-failure.js";
+import {
+  findWorkspaceProviderFailure,
+  isRetryableWorkspaceProviderFailureKindAndReason,
+} from "../workspace-provider-failure.js";
 import { HttpError } from "../../errors.js";
 import { isPluginWorkspaceFinalizationError } from "./native-plugin-workspace-finalization.js";
 
@@ -103,6 +106,19 @@ export function boundedRemoteWorkspaceCause(
   }
   const { label, code, status } = sandboxProviderFailureLabel(error);
   return `${fallbackPrefix}: transport=${label}${code ? ` code=${code}` : ""}${status !== null ? ` status=${status}` : ""}`;
+}
+
+const TRANSIENT_PLUGIN_INSPECTION_CAUSE_RE = /^plugin_workspace_inspection_failed: kind=([a-z_]+)(?: reason=([a-z_]+))?$/;
+
+/**
+ * Transient plugin workspace provider/transport failures during finalization
+ * (such as `remote_incomplete`, `runtime_unavailable`, or RPC timeout) can
+ * recover on a longer automatic backoff without stranding the accepted result.
+ */
+export function isTransientPluginWorkspaceFinalizationCause(value: unknown): boolean {
+  const match = TRANSIENT_PLUGIN_INSPECTION_CAUSE_RE.exec(readFailureText(value));
+  if (!match) return false;
+  return isRetryableWorkspaceProviderFailureKindAndReason(match[1]!, match[2] ?? null);
 }
 
 export function pluginWorkspaceFailureCause(

@@ -111,6 +111,25 @@ export function findWorkspaceProviderFailure(error: unknown): WorkspaceProviderF
   return null;
 }
 
+const TRANSIENT_PROVIDER_FAILURE_KINDS = new Set<string>([
+  "worker_unavailable",
+  "timeout",
+  "worker_exited",
+  "transport",
+]);
+
+/** Single source of truth for whether a serialized workspace provider failure kind/reason is retryable. */
+export function isRetryableWorkspaceProviderFailureKindAndReason(
+  kind: string,
+  reason: string | null,
+): boolean {
+  if (TRANSIENT_PROVIDER_FAILURE_KINDS.has(kind)) return reason === null;
+  if (kind !== "provider") return false;
+  if (reason === null) return true;
+  return Object.prototype.hasOwnProperty.call(REASONS, reason)
+    && REASONS[reason as PluginWorkspaceOperationFailureReason].retryable;
+}
+
 /**
  * Setup failure code for a workspace provider that reported its project storage
  * still pending. The provider answers this reason before it starts any workspace
