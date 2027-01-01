@@ -84,6 +84,7 @@ export function RecordNotesEditor({
     userProfileMap,
     defaultAgentId: null,
     linkPathname: pathname,
+    changesOwnThreadsOnly: readOnly,
     canSuggest: editor.canEdit || editor.readersCanSuggest,
     acceptSuggestions: editor.canEdit ? editor.acceptSuggestions : undefined,
   });

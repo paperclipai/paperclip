@@ -244,6 +244,7 @@ export function ThreadCard({
   const isOpen = thread.status === "open";
   const isSuggestion = kind === "suggestion";
   const isMine = isOwnThread(thread, review.currentUserId);
+  const canChangeStatus = !review.changesOwnThreadsOnly || (isMine && isOpen);
   const quote = threadQuote(thread);
   const author = review.resolveAuthor({ agentId: thread.createdByAgentId, userId: thread.createdByUserId });
 
@@ -357,7 +358,7 @@ export function ThreadCard({
             />
           ) : null}
           <div className={cn("flex items-center justify-end gap-1", isSuggestion && "hidden")}>
-            {!isSuggestion ? (
+            {!isSuggestion && canChangeStatus ? (
               <Button
                 type="button"
                 size="xs"

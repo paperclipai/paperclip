@@ -11,7 +11,7 @@ type SuggestionActor = {
   userId?: string | null;
 };
 
-function wroteSuggestion(thread: DocumentAnnotationThread, actor: SuggestionActor) {
+export function wroteThread(thread: DocumentAnnotationThread, actor: SuggestionActor) {
   return actor.agentId
     ? thread.createdByAgentId === actor.agentId
     : Boolean(actor.userId) && thread.createdByUserId === actor.userId;
@@ -28,7 +28,7 @@ export async function changeSuggestion(
     throw conflict("This suggestion was already decided", { suggestionOutcome: thread.suggestionOutcome });
   }
   const needsAuthor = Boolean(input.suggestion) || input.suggestionOutcome === "withdrawn";
-  if (needsAuthor && !wroteSuggestion(thread, actor)) {
+  if (needsAuthor && !wroteThread(thread, actor)) {
     throw forbidden("Only the author can change or withdraw a suggestion");
   }
   const now = new Date();

@@ -32,6 +32,7 @@ export interface DocumentReviewController {
   threads: readonly DocumentAnnotationThreadWithComments[];
   currentUserId: string | null;
   disabledReason?: string | null;
+  changesOwnThreadsOnly?: boolean;
   createComment: (input: {
     selector: DocumentAnnotationAnchorSelector | null;
     body: string;

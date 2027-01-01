@@ -23,7 +23,7 @@ import {
   type ReactionViewer,
 } from "../document-annotations-read.js";
 import { requireAskedAgent } from "../document-questions.js";
-import { changeSuggestion } from "../document-suggestions.js";
+import { changeSuggestion, wroteThread } from "../document-suggestions.js";
 import { assertDatabasePermission, type DbOrTx, type RecordServiceActor } from "./common.js";
 import { findRecordWithDatabaseByIdOrThrow } from "./records-crud.js";
 import { resolveValidRunIdInTx } from "./records-hydrate.js";
@@ -48,7 +48,7 @@ export function recordDocumentReviewService(db: Db) {
     const { recordRow, databaseRow } = await findRecordWithDatabaseByIdOrThrow(tx, companyId, recordId);
     await assertDatabasePermission(tx, databaseRow, actor, isWrite && isLowTrustRecordActor(actor) ? "update" : "read");
     if (!recordRow.documentId) throw notFound("This record has no notes yet");
-    return { id: recordRow.id, documentId: recordRow.documentId };
+    return { id: recordRow.id, documentId: recordRow.documentId, databaseRow };
   }
 
   async function assertMayWrite(tx: DbOrTx, companyId: string, actor: RecordServiceActor, texts: (string | undefined)[]) {
@@ -137,6 +137,8 @@ export function recordDocumentReviewService(db: Db) {
         const record = await openRecord(tx, companyId, recordId, actor, true);
         const thread = await findRecordThread(tx, record.id, threadId);
         if (!thread) throw notFound("Annotation thread not found");
+        const isOwnOpenThread = thread.status === "open" && wroteThread(thread, actor);
+        if (!isOwnOpenThread) await assertDatabasePermission(tx, record.databaseRow, actor, "update");
         await assertMayWrite(tx, companyId, actor, [input.suggestion?.replacement]);
         if (input.suggestion || input.suggestionOutcome) return changeSuggestion(tx, thread, input, actor);
         if (!input.status || input.status === thread.status) return thread;

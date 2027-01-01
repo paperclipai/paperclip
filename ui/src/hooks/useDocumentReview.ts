@@ -51,6 +51,7 @@ export function useDocumentReview({
   linkPathname,
   acceptSuggestions,
   canSuggest = Boolean(acceptSuggestions),
+  changesOwnThreadsOnly = false,
 }: {
   companyId: string;
   target: DocumentAnnotationTarget;
@@ -64,6 +65,7 @@ export function useDocumentReview({
   defaultAgentId: string | null;
   linkPathname?: string;
   canSuggest?: boolean;
+  changesOwnThreadsOnly?: boolean;
   acceptSuggestions?: (suggestions: AcceptedDocumentSuggestion[], markdown: string) => Promise<boolean>;
 }): DocumentReviewController {
   const queryClient = useQueryClient();
@@ -128,6 +130,7 @@ export function useDocumentReview({
     return {
       threads: threads ?? [],
       currentUserId: currentUser.id,
+      changesOwnThreadsOnly,
       createComment: ({ selector, body, askedAgentId }) =>
         createThread(selector ? { kind: "comment", selector, body, askedAgentId } : { kind: "document", body, askedAgentId }),
       reply: (threadId, body, askedAgentId) => addReply.mutateAsync({ threadId, body, askedAgentId }),
@@ -225,6 +228,7 @@ export function useDocumentReview({
     agentMap,
     agents,
     askableAgents,
+    changesOwnThreadsOnly,
     canAccept,
     canSuggest,
     copyLink,

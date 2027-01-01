@@ -728,6 +728,19 @@ describeEmbeddedPostgres("Restricted record databases explicit permissions enfor
       ...base,
     }).expect(201);
     const question = commented.comments[0];
+    const change = (as: typeof reader, id: string, payload: object) => as(request(app).patch(`${notesPath}/annotations/${id}`)).send(payload);
+    const { body: ownerSuggestion } = await owner(request(app).post(`${notesPath}/annotations`))
+      .send({ kind: "suggestion", suggestion: { original: "nine", replacement: "ten" }, ...base }).expect(201);
+    await change(reader, commented.id, { status: "resolved" }).expect(403);
+    await change(reader, ownerSuggestion.id, { suggestionOutcome: "rejected" }).expect(403);
+    await change(reader, ownerSuggestion.id, { status: "resolved" }).expect(403);
+    const { body: ownSuggestion } = await reader(request(app).post(`${notesPath}/annotations`))
+      .send({ kind: "suggestion", suggestion: { original: "open", replacement: "close" }, ...base }).expect(201);
+    await change(reader, ownSuggestion.id, { suggestionOutcome: "withdrawn" }).expect(200);
+    const { body: ownComment } = await reader(request(app).post(`${notesPath}/annotations`)).send({ kind: "document", body: "Done", ...base }).expect(201);
+    await change(reader, ownComment.id, { status: "resolved" }).expect(200);
+    await change(reader, ownComment.id, { status: "open" }).expect(403);
+    await change(owner, ownerSuggestion.id, { suggestionOutcome: "rejected" }).expect(200);
     await reader(request(app).post(`${notesPath}/annotations/${commented.id}/comments`)).send({ body: "I think so." }).expect(201);
     await reader(request(app).put(`${notesPath}/annotations/${commented.id}/comments/${question.id}/reactions/eyes`)).send({}).expect(200);
 
