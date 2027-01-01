@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { TaskChatItem } from "../task-chat/task-chat-model";
 import { groupImageResources } from "../task-chat/image-resources";
 import { isShareable } from "./share-items";
@@ -73,13 +73,29 @@ export interface ChatShareSelection {
 
 const ChatShareSelectionContext = createContext<ChatShareSelection | null>(null);
 
-/** Null outside a provider, which is how the thread renders with Chat sharing off. */
+/** Null outside a provider and inside one that is off, which is how the thread renders with Chat sharing off. */
 export function useChatShareSelection(): ChatShareSelection | null {
   return useContext(ChatShareSelectionContext);
 }
 
-export function ChatShareSelectionProvider({ items, children }: { items: readonly TaskChatItem[]; children: ReactNode }) {
-  const rows = useMemo(() => groupImageResources(items).filter(isShareable), [items]);
+const NO_ROWS: readonly TaskChatItem[] = [];
+
+/**
+ * `enabled` turns sharing off without taking the provider out of the tree.
+ * The thread stays mounted when the setting arrives or goes away, so the
+ * composer keeps a draft or an upload in progress. While off, readers get
+ * null, the same as with no provider.
+ */
+export function ChatShareSelectionProvider({
+  items,
+  enabled = true,
+  children,
+}: {
+  items: readonly TaskChatItem[];
+  enabled?: boolean;
+  children: ReactNode;
+}) {
+  const rows = useMemo(() => (enabled ? groupImageResources(items).filter(isShareable) : NO_ROWS), [enabled, items]);
   const ids = useMemo(() => rows.map((row) => row.id), [rows]);
   const idSet = useMemo(() => new Set(ids), [ids]);
   const [stage, setStage] = useState<ChatShareStage>("rest");
@@ -127,6 +143,10 @@ export function ChatShareSelectionProvider({ items, children }: { items: readonl
   }, []);
   const selectAll = useCallback(() => setSelected(new Set(ids)), [ids]);
   const clear = useCallback(() => setSelected(new Set()), []);
+  // A selection must not come back when sharing is turned on again.
+  useEffect(() => {
+    if (!enabled) cancel();
+  }, [enabled, cancel]);
 
   const value = useMemo<ChatShareSelection>(() => {
     const picked = rows.filter((row) => selected.has(row.id));
@@ -150,5 +170,5 @@ export function ChatShareSelectionProvider({ items, children }: { items: readonl
     };
   }, [stage, rows, idSet, selected, draft, begin, toggle, selectAll, clear, cancel, attempt, delivery]);
 
-  return <ChatShareSelectionContext.Provider value={value}>{children}</ChatShareSelectionContext.Provider>;
+  return <ChatShareSelectionContext.Provider value={enabled ? value : null}>{children}</ChatShareSelectionContext.Provider>;
 }
