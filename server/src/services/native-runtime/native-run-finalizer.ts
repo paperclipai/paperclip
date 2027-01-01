@@ -843,6 +843,7 @@ async function recordRetryableFailure(input: {
               runId: input.run.id,
               notBefore: nextAttemptAt.toISOString(),
             },
+        ...(automaticBackoffMs !== null ? { attemptCount: 0 } : {}),
         maxAttempts: 3,
         supersedeOnIdentityChange: true,
       });

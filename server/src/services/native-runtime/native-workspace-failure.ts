@@ -110,11 +110,6 @@ export function boundedRemoteWorkspaceCause(
 
 const TRANSIENT_PLUGIN_INSPECTION_CAUSE_RE = /^plugin_workspace_inspection_failed: kind=([a-z_]+)(?: reason=([a-z_]+))?$/;
 
-/**
- * Transient plugin workspace provider/transport failures during finalization
- * (such as `remote_incomplete`, `runtime_unavailable`, or RPC timeout) can
- * recover on a longer automatic backoff without stranding the accepted result.
- */
 export function isTransientPluginWorkspaceFinalizationCause(value: unknown): boolean {
   const match = TRANSIENT_PLUGIN_INSPECTION_CAUSE_RE.exec(readFailureText(value));
   if (!match) return false;

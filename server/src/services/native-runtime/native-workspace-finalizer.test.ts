@@ -1,4 +1,10 @@
 import { armCrashPointForTest } from "@paperclipai/shared/crash-points";
+import {
+  CONTROL_PLANE_CONFORMANCE_OPEN,
+  CONTROL_PLANE_CONFORMANCE_RESULT,
+  CONTROL_PLANE_CONFORMANCE_TERMINAL,
+} from "@paperclipai/paperclip-runner/testing";
+import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { NATIVE_FINALIZATION_AUTOMATIC_BACKOFF_MS } from "./native-run-finalizer.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../delivery-work-notifications.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
@@ -1795,15 +1801,55 @@ describe("native workspace finalization recovery", () => {
 
   it("backs off automatically on transient plugin workspace finalization failures and commits once the provider recovers", async () => {
     const workspaceId = randomUUID();
+    const issueId = randomUUID();
+    const contractId = randomUUID();
+    const runId = randomUUID();
+    const contractSha256 = `transient-backoff-contract-${contractId}`;
     await db.insert(executionWorkspaces).values({
       id: workspaceId, companyId, projectId, name: "Plugin transient backoff", providerType: "plugin",
       providerRef: "provider:plugin-transient-backoff", mode: "isolated_workspace",
       strategyType: "git_worktree", branchName: "task-branch",
     });
-    const seeded = await seedRun({ executionWorkspaceId: workspaceId, title: "Plugin transient backoff recovery" });
-    await db.update(heartbeatRuns)
-      .set({ resultJson: { prpRunTerminalState: "succeeded" } })
-      .where(eq(heartbeatRuns.id, seeded.runId));
+    await db.insert(issues).values({
+      id: issueId, companyId, title: "Plugin transient backoff recovery", status: "in_progress",
+      workMode: "standard", assigneeAgentId: agentId,
+    });
+    await db.insert(completionContracts).values({
+      id: contractId, companyId, issueId, revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1", policyVersion: "phase6-v1", risk: "standard",
+      completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: {
+        revision: "phase6-v1",
+        objective: "Commit accepted result after transient plugin workspace finalization backoff",
+        criteria: [{ id: "objective", requirement: "Result commits cleanly" }],
+      },
+      canonicalSha256: contractSha256, createdByActorType: "system", createdByActorId: "test",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId, companyId, agentId, status: "running", runtimeMode: "native",
+      runtimeModeReason: "persisted_before_kill_switch", nativeIssueId: issueId, nativeSessionId: runId,
+      runnerInstanceId: contractId, completionContractId: contractId, completionContractSha256: contractSha256,
+      contextSnapshot: { issueId },
+      runnerProfileJson: { nativeExecutionInput: { binding: { executionWorkspaceId: workspaceId } } },
+    });
+    const port = new PaperclipControlPlanePort(db, {
+      companyId, issueId, runId, agentId, sessionId: runId,
+      completionContractId: contractId, completionContractSha256: contractSha256,
+      sourceInstanceId: contractId, controlPlaneSourceInstanceId: `transient-backoff-control-${contractId}`,
+    });
+    await port.openRun({
+      ...CONTROL_PLANE_CONFORMANCE_OPEN,
+      identity: { companyId, issueId, runId, agentId, sessionId: runId },
+      sourceInstanceId: contractId,
+    });
+    await port.completeRun({
+      result: CONTROL_PLANE_CONFORMANCE_RESULT,
+      terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL,
+      callerResultId: `transient-backoff-result-${runId}`,
+    });
+    const [initialCoord] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+    const resultId = initialCoord!.resultId;
+
     const planSpy = vi.spyOn(pluginWorkspaces, "resolvePluginWorkspaceFinalization").mockResolvedValue({ kind: "inspect" });
     const finalizeSpy = vi.spyOn(pluginWorkspaces, "finalizePluginWorkspace").mockRejectedValue(
       new WorkspaceProviderFailureError({
@@ -1817,11 +1863,11 @@ describe("native workspace finalization recovery", () => {
       const started = Date.now();
       for (const attempt of [1, 2, 3]) {
         if (attempt > 1) {
-          await db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, seeded.runId));
+          await db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, runId));
         }
-        await reconcileNativeFinalizations(db, [seeded.runId]);
+        await reconcileNativeFinalizations(db, [runId]);
       }
-      const [afterFirstBackoff] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, seeded.runId));
+      const [afterFirstBackoff] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
       expect(afterFirstBackoff).toMatchObject({
         phase: "retryable_failure",
         failureCode: "native_workspace_sync_out_failed",
@@ -1840,23 +1886,38 @@ describe("native workspace finalization recovery", () => {
           delayMs: NATIVE_FINALIZATION_AUTOMATIC_BACKOFF_MS[0],
         }),
       ]));
-      const [issueDuringBackoff] = await db.select().from(issues).where(eq(issues.id, seeded.issueId));
+      const actionsDuringBackoff = await db.select().from(issueRecoveryActions)
+        .where(eq(issueRecoveryActions.sourceIssueId, issueId));
+      expect(actionsDuringBackoff).toEqual([
+        expect.objectContaining({
+          status: "active",
+          ownerType: "agent",
+          attemptCount: 0,
+          cause: "native_workspace_sync_out_failed",
+          wakePolicy: expect.objectContaining({ kind: "resume_native_run", runId }),
+        }),
+      ]);
+      const [issueDuringBackoff] = await db.select().from(issues).where(eq(issues.id, issueId));
       expect(issueDuringBackoff?.status).toBe("in_progress");
-      const [runDuringBackoff] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
+      const [runDuringBackoff] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       expect(runDuringBackoff?.status).not.toBe("failed");
 
-      // Provider recovers when the backoff timer fires: workspace finalization succeeds without a new run.
       finalizeSpy.mockResolvedValueOnce({ kind: "finalized", headSha: "a".repeat(40), branchName: "task-branch" });
-      await db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, seeded.runId));
-      await reconcileNativeFinalizations(db, [seeded.runId], { skipNativeResultCommit: true });
-      const [latestOp] = await db.select().from(workspaceOperations)
-        .where(and(eq(workspaceOperations.heartbeatRunId, seeded.runId), eq(workspaceOperations.phase, "workspace_finalize")))
-        .orderBy(desc(workspaceOperations.createdAt))
-        .limit(1);
-      expect(latestOp).toMatchObject({
-        status: "succeeded",
-        metadata: { pluginWorkspace: { providerType: "plugin", inspection: { branchName: "task-branch" } } },
-      });
+      await db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, runId));
+      await reconcileNativeFinalizations(db, [runId]);
+      const [committed] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+      expect(committed).toMatchObject({ phase: "committed", runId, resultId });
+      expect(committed?.decisionId).toBeTruthy();
+      const [committedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(committedRun).toMatchObject({ status: "succeeded", nativePhase: "committed" });
+      const [committedIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(committedIssue?.status).toBe("in_progress");
+      const remainingActions = await db.select().from(issueRecoveryActions)
+        .where(and(eq(issueRecoveryActions.sourceIssueId, issueId), eq(issueRecoveryActions.status, "active")));
+      const escalatedActions = await db.select().from(issueRecoveryActions)
+        .where(and(eq(issueRecoveryActions.sourceIssueId, issueId), eq(issueRecoveryActions.status, "escalated")));
+      expect(remainingActions).toHaveLength(0);
+      expect(escalatedActions).toHaveLength(0);
     } finally {
       finalizeSpy.mockRestore();
       planSpy.mockRestore();
@@ -1864,7 +1925,6 @@ describe("native workspace finalization recovery", () => {
   });
 
   it("exhausts transient plugin workspace finalization after bounded automatic backoffs, and does not back off non-retryable or cancelled runs", async () => {
-    // 1. Bounded exhaustion across all NATIVE_FINALIZATION_AUTOMATIC_BACKOFF_MS rounds
     const boundedWsId = randomUUID();
     await db.insert(executionWorkspaces).values({
       id: boundedWsId, companyId, projectId, name: "Plugin bounded backoff", providerType: "plugin",
@@ -1898,7 +1958,6 @@ describe("native workspace finalization recovery", () => {
         expect(row?.nextAttemptAt?.getTime()).toBeGreaterThanOrEqual(started + delay - 1_000);
         await db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, bounded.runId));
       }
-      // Final round exhausts cleanly to terminal_failure.
       for (const attempt of [1, 2, 3]) {
         if (attempt > 1) {
           await db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, bounded.runId));
@@ -1910,7 +1969,6 @@ describe("native workspace finalization recovery", () => {
       const [blockedIssue] = await db.select().from(issues).where(eq(issues.id, bounded.issueId));
       expect(blockedIssue?.status).toBe("blocked");
 
-      // 2. Non-retryable plugin provider failure (binding_mismatch) stops after 3 quick attempts without automatic backoff.
       const nonRetryableWsId = randomUUID();
       await db.insert(executionWorkspaces).values({
         id: nonRetryableWsId, companyId, projectId, name: "Plugin non-retryable", providerType: "plugin",
@@ -1937,7 +1995,6 @@ describe("native workspace finalization recovery", () => {
         recoveryHistory: [],
       });
 
-      // 3. Cancelled run does not get automatic backoff even on remote_incomplete.
       const cancelledWsId = randomUUID();
       await db.insert(executionWorkspaces).values({
         id: cancelledWsId, companyId, projectId, name: "Plugin cancelled", providerType: "plugin",

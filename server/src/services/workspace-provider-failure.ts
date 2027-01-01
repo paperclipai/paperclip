@@ -118,7 +118,6 @@ const TRANSIENT_PROVIDER_FAILURE_KINDS = new Set<string>([
   "transport",
 ]);
 
-/** Single source of truth for whether a serialized workspace provider failure kind/reason is retryable. */
 export function isRetryableWorkspaceProviderFailureKindAndReason(
   kind: string,
   reason: string | null,
