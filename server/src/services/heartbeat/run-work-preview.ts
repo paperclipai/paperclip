@@ -38,26 +38,12 @@ const foldableActivityTypesSql = sql.join(
   foldableProviderActivities.map(([type]) => sqlLiteral(type)),
   sql`, `,
 );
-const foldableActivityKindCasesSql = sql.join(
-  foldableProviderActivities.map(([type, { schema, idKey }]) => {
+const foldableActivityMatchedArrayCasesSql = sql.join(
+  foldableProviderActivities.map(([type, { schema, idKey, name }]) => {
     const kind =
-      type === "terminal.input.sent" || type === "memory.citation.referenced" ? "'tool'" : "'progress'";
-    return sql`when ev.event_type = ${sqlLiteral(type)} and pr.schema = ${sqlLiteral(schema)} and nullif(er.payload ->> ${sqlLiteral(idKey)}, '') is not null then ${sql.raw(kind)}`;
+      type === "terminal.input.sent" || type === "memory.citation.referenced" ? "tool" : "progress";
+    return sql`when ev.event_type = ${sqlLiteral(type)} and pr.schema = ${sqlLiteral(schema)} and nullif(er.payload ->> ${sqlLiteral(idKey)}, '') is not null then array[${sqlLiteral(kind)}, (${sqlLiteral(`${schema}:`)} || (er.payload ->> ${sqlLiteral(idKey)})), ${sqlLiteral(name)}]`;
   }),
-  sql` `,
-);
-const foldableActivityIdentityCasesSql = sql.join(
-  foldableProviderActivities.map(
-    ([type, { schema, idKey }]) =>
-      sql`when ev.event_type = ${sqlLiteral(type)} and pr.schema = ${sqlLiteral(schema)} and nullif(er.payload ->> ${sqlLiteral(idKey)}, '') is not null then (${sqlLiteral(`${schema}:`)} || (er.payload ->> ${sqlLiteral(idKey)}))`,
-  ),
-  sql` `,
-);
-const foldableActivityNameCasesSql = sql.join(
-  foldableProviderActivities.map(
-    ([type, { schema, idKey, name }]) =>
-      sql`when ev.event_type = ${sqlLiteral(type)} and pr.schema = ${sqlLiteral(schema)} and nullif(er.payload ->> ${sqlLiteral(idKey)}, '') is not null then ${sqlLiteral(name)}`,
-  ),
   sql` `,
 );
 
@@ -123,15 +109,9 @@ function buildWorkPreviewCallsFromSql(scopeWhere: SQL, includeRunId: boolean): S
             then (nullif(trim(coalesce(er.payload ->> 'text', er.payload -> 'item' ->> 'text')), '') is not null)
             else false
           end as has_nonempty_text,
-          case when ev.event_type in (${foldableActivityTypesSql})
-            then case ${foldableActivityKindCasesSql} else null end
-            else null end as activity_kind,
-          case when ev.event_type in (${foldableActivityTypesSql})
-            then case ${foldableActivityIdentityCasesSql} else null end
-            else null end as activity_identity,
-          case when ev.event_type in (${foldableActivityTypesSql})
-            then case ${foldableActivityNameCasesSql} else null end
-            else null end as activity_name
+          act.matched[1] as activity_kind,
+          act.matched[2] as activity_identity,
+          act.matched[3] as activity_name
         from heartbeat_run_events ev
         cross join lateral (select ev.payload -> 'prpEvent' as raw_env offset 0) _env_raw
         cross join lateral jsonb_to_record(
@@ -175,6 +155,11 @@ function buildWorkPreviewCallsFromSql(scopeWhere: SQL, includeRunId: boolean): S
             and jsonb_typeof(er.payload -> 'item') = 'object'
           offset 0
         ) as ir on true
+        left join lateral (
+          select case ${foldableActivityMatchedArrayCasesSql} else null end as matched
+          where ev.event_type in (${foldableActivityTypesSql})
+          offset 0
+        ) as act on true
         where ${scopeWhere}
           and ev.event_type in (${workPreviewEventTypesSql})
           and er.schema = 'paperclip.prp.event.v1'
