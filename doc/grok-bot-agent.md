@@ -296,8 +296,12 @@ fill in `arguments.summary` with the exact answer. Sending `satisfiedContract`
 claims the objective and every criterion for that revision are satisfied,
 with no remaining work, evidence or verification. Use this only when true.
 The supplied request ID is for finish. Paperclip derives stable acceptance
-and report IDs and checks the claim against the current offer. Clients can
-still send the full report and three IDs.
+and report IDs and checks the claim against the current offer. For new
+short replies, changing only the letter case of either UUID keeps the
+same operations. Always copy the original IDs on retry. Older releases
+used the UUID spelling to derive the operation IDs, so recovering an
+older reply can require the original spelling. Clients can still send
+the full report and three IDs.
 
 If the combined call returns `pending`, use `paperclip_grok_operation_status`
 with the assignment ID and the `requestId` from that receipt. Acceptance
