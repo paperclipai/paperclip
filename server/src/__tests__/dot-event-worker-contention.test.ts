@@ -3,7 +3,7 @@ import { createDb, dotMailboxItems, dotRunnerAssignments, heartbeatRuns, issues,
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { createDeliveryWorkCoordinator, DEFAULT_DELIVERY_WORK_MAX_CONCURRENT_RUNS } from "../services/delivery-work-coordinator.js";
-import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { createPublicMcpEvents } from "../services/public-mcp/events.js";
 import { fixture, setDotRunnerDb } from "./helpers/dot-runner-harness.js";
@@ -73,6 +73,8 @@ it.each(["already due", "with a later retry", "during pagination"] as const)(
     const older = await fixture({}, db);
     const newer = await fixture({}, db);
     const retrying = scenario === "with a later retry" ? await fixture({}, db) : undefined;
+    const bulk = scenario === "during pagination" ? await fixture({}, db) : undefined;
+    const received: number[] = [];
     await older.events.subscribe(older.principal, {
       ...older.subscription, delivery: { ...older.subscription.delivery, url: "https://example.com/dot-second-hook" },
     });
@@ -98,6 +100,10 @@ it.each(["already due", "with a later retry", "during pagination"] as const)(
       now: () => now,
       fetch: async (_url, init) => {
         const event = JSON.parse(String(init.body));
+        if (bulk && event.data.bindingId === bulk.snapshot.bindingId) {
+          received.push(event.data.mailboxItemId);
+          return new Response(null, { status: 204 });
+        }
         expect(event.data.kind).toBe("assignment");
         const bindingId = event.data.bindingId;
         calls.push(bindingId);
@@ -121,7 +127,7 @@ it.each(["already due", "with a later retry", "during pagination"] as const)(
         const [subscription] = await db.select().from(mcpEventSubscriptions)
           .where(eq(mcpEventSubscriptions.bindingId, spare.snapshot.bindingId));
         await db.insert(mcpEventSubscriptions).values([
-          ...Array.from({ length: 16 }, () => ({ ...subscription!, id: randomUUID() })),
+          ...Array.from({ length: 15 }, () => ({ ...subscription!, id: randomUUID() })),
           { ...subscription!, id: lastId, scannedAt: new Date(0) },
         ]);
       } else {
@@ -146,6 +152,16 @@ it.each(["already due", "with a later retry", "during pagination"] as const)(
       }, { interval: 20, timeout: 1800 });
       expect(olderCallbacks).toHaveLength(1);
       expect(events.reconciliationSnapshot().reconciled).toBe(false);
+      const scopedScanTime = now;
+      const batch = bulk ? await db.transaction(async tx => {
+        now += 100;
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, "binding:" + bulk.snapshot.bindingId);
+        return tx.insert(dotMailboxItems).values(Array.from({ length: 101 }, () => ({
+          companyId: bulk.company.id, bindingId: bulk.snapshot.bindingId, bindingGeneration: bulk.snapshot.bindingGeneration,
+          kind: "authority_revoked" as const, sourceEventId: randomUUID(), references: {},
+        }))).returning({ id: dotMailboxItems.id });
+      }) : [];
+      if (bulk) await vi.waitFor(() => expect(received.length).toBeGreaterThan(0), { interval: 10, timeout: 2000 });
       finishFirst();
       await vi.waitFor(() => expect(olderCallbacks).toHaveLength(2), { interval: 10, timeout: 3000 });
 
@@ -171,10 +187,14 @@ it.each(["already due", "with a later retry", "during pagination"] as const)(
       }
       expect(new Set(olderCallbacks).size).toBe(2);
       if (scenario === "during pagination") {
+        await vi.waitFor(() => expect(received).toHaveLength(101), { interval: 20, timeout: 6000 });
+        expect(received.toSorted()).toEqual(batch.map(item => item.id).toSorted());
         await vi.waitFor(async () => {
           const [last] = await db.select().from(mcpEventSubscriptions).where(eq(mcpEventSubscriptions.id, lastId));
           expect(last?.scannedAt?.getTime()).toBeGreaterThan(0);
         }, { interval: 20, timeout: 3000 });
+        const [scoped] = await db.select().from(mcpEventSubscriptions).where(eq(mcpEventSubscriptions.bindingId, newerBindingId));
+        expect(scoped?.scannedAt?.getTime()).toBe(scopedScanTime);
       }
       expect(workerErrors).toEqual([]);
     } finally {
@@ -190,26 +210,30 @@ it.each(["already due", "with a later retry", "during pagination"] as const)(
 it("starts a Dot callback before a burst of subscription scans can spend the entire batch", async () => {
   const owner = await fixture({}, db);
   await (await offer(owner)).publish();
-  const register = vi.fn<ReturnType<typeof createDeliveryWorkCoordinator>["register"]>();
+  const onError = vi.fn();
+  const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError });
   const fetch = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
   const worker = createPublicMcpEvents(db, owner.oauth, async () => { throw new Error("Unexpected personal dispatch"); }, {
     enableDotRunner: true, fetch,
   });
-  worker.start({ register });
-  const task = register.mock.calls[0]![1];
-  const signal = new AbortController().signal;
-  const select = db.select.bind(db);
-  let scans = 0;
-  const spy = vi.spyOn(db, "select").mockImplementation(((...args: Parameters<typeof db.select>) => {
-    if (!args.length && ++scans <= 1000) task.onSettled?.(new Set(["binding:" + owner.snapshot.bindingId]));
-    return select(...args);
-  }) as typeof db.select);
+  const transaction = db.transaction.bind(db);
+  let notifications = 0;
+  const spy = vi.spyOn(db, "transaction").mockImplementation((work, config) => transaction(async tx => {
+    if (!fetch.mock.calls.length && notifications < 40) {
+      notifications++;
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, "binding:" + owner.snapshot.bindingId);
+    }
+    return work(tx);
+  }, config));
   try {
-    await task.run(signal);
-    expect(scans).toBeGreaterThan(1);
+    await worker.start(coordinator).ready;
+    expect(notifications).toBeGreaterThan(1);
+    expect(notifications).toBeLessThan(40);
     expect(fetch).toHaveBeenCalledOnce();
+    expect(onError).not.toHaveBeenCalled();
   } finally {
     spy.mockRestore();
+    await coordinator.stop();
     await worker.stop();
   }
 }, 15_000);
