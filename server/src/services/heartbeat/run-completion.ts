@@ -65,6 +65,7 @@ import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { PaperclipRunnerProviderProfileError } from "../native-runtime/provider-profile.js";
 import { NativeRuntimeEligibilityError } from "../native-runtime/runtime-mode.js";
 import { isDotBindingUnavailableReason } from "../dot-runner-broker.js";
+import { DOT_SUBSCRIPTION_EXPIRED, dotSubscriptionExpiredConfiguration, isDotSubscriptionExpiredConfiguration } from "../../modules/external-agents/dot-subscription.js";
 import { McpOAuthError } from "../public-mcp/oauth.js";
 import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES, isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import { ChatControlRecoveryUnresolvedError } from "./queue.js";
@@ -573,7 +574,7 @@ function mergeAdapterRecoveryMetadata(input: {
 }
 
 type DotConfigurationIncompleteReason =
-  | "dot_subscription_expired"
+  | typeof DOT_SUBSCRIPTION_EXPIRED
   | "dot_pairing_required"
   | "dot_disabled"
   | "dot_config_invalid";
@@ -597,7 +598,8 @@ function dotConfigIncompleteFailure(
     ? "/instance/settings/experimental"
     : `/agents/${run.agentId}/configuration`;
   return new ConfigurationIncompleteFailure(error instanceof Error ? error.message : "Dot configuration is incomplete.", {
-    configurationIncomplete: {
+    configurationIncomplete: reason === DOT_SUBSCRIPTION_EXPIRED
+      ? dotSubscriptionExpiredConfiguration(run.companyId, run.agentId) : {
       reason,
       companyId: run.companyId,
       agentId: run.agentId,
@@ -2120,7 +2122,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
       keepIdleOnFailure:
         autoRetryScheduled ||
-        parseObject(configurationIncompleteFailure?.resultJson.configurationIncomplete).reason === "dot_subscription_expired" ||
+        isDotSubscriptionExpiredConfiguration(configurationIncompleteFailure?.resultJson.configurationIncomplete) ||
         Boolean(nonRetryablePreflightCode) ||
         Boolean(permanentWorkspaceProviderCode) ||
         isWorkspaceSyncConflictFailure(thrownMessage) ||

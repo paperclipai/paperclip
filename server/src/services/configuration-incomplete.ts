@@ -6,3 +6,7 @@ export class ConfigurationIncompleteFailure extends Error {
     this.name = "ConfigurationIncompleteFailure";
   }
 }
+
+export function configurationIncompleteRecoveryFingerprint(companyId: string, issueId: string, fingerprint: string) {
+  return ["source_scoped_recovery", companyId, issueId, CONFIGURATION_INCOMPLETE_FAILURE_CODE, fingerprint].join(":");
+}

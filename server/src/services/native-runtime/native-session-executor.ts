@@ -1,4 +1,5 @@
-import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
+import { ConfigurationIncompleteFailure, configurationIncompleteRecoveryFingerprint } from "../configuration-incomplete.js";
+import { isDotSubscriptionExpiredConfiguration } from "../../modules/external-agents/dot-subscription.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
 import { assertHostProcessAllowed, hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
 import { isConfirmedStoppedUnavailablePluginCheckpoint } from "../environment-task-runtime.js";
@@ -20304,9 +20305,9 @@ async function executePaperclipNativeSessionAttempt(
       const originalMessage = redactOutputText(
         error instanceof Error ? error.message : String(error),
       ).slice(0, 2_000);
+      const incomplete = error instanceof ConfigurationIncompleteFailure ? error.resultJson.configurationIncomplete : null;
       const dotSubscriptionFailure = input.execution.provider.kind === "openai_dot" &&
-        error instanceof ConfigurationIncompleteFailure &&
-        record(error.resultJson.configurationIncomplete).reason === "dot_subscription_expired" ? error : null;
+        isDotSubscriptionExpiredConfiguration(incomplete) ? incomplete : null;
       const message = nativeStartupFailureMessage(sourceFailureCode,
         redactOutputText(attemptFailure.message).slice(0, 2_000), providerFailure);
       // The stderr tail keeps the error that ended the attempt for diagnostics.
@@ -20597,7 +20598,7 @@ async function executePaperclipNativeSessionAttempt(
               || ${JSON.stringify({
                 ...(remoteRunnerRecovery ? { remoteRunnerRecovery } : {}),
                 ...(pluginTaskError ? { pluginTaskError } : {}),
-                ...(dotSubscriptionFailure ? { configurationIncomplete: dotSubscriptionFailure.resultJson.configurationIncomplete } : {}),
+                ...(dotSubscriptionFailure ? { configurationIncomplete: dotSubscriptionFailure } : {}),
               })}::jsonb
               || ${providerFailure ? sql`jsonb_build_object('providerFailure', coalesce(${heartbeatRuns.resultJson}->'providerFailure', ${JSON.stringify(providerFailure)}::jsonb))` : sql`'{}'::jsonb`}
               || ${startupProviderLimit && phase === "terminal_failure"
@@ -20680,9 +20681,9 @@ async function executePaperclipNativeSessionAttempt(
           ownerAgentId: recoveryProjection.recoveryActionOwnerAgentId,
           returnOwnerAgentId: input.execution.binding.agentId,
           cause: recoveryProjection.recoveryActionCause,
-          fingerprint: createHash("sha256")
-            .update(`${input.execution.binding.runId}:${failureCode}`)
-            .digest("hex"),
+          fingerprint: typeof dotSubscriptionFailure?.fingerprint === "string"
+            ? configurationIncompleteRecoveryFingerprint(input.execution.binding.companyId, input.execution.binding.issueId, dotSubscriptionFailure.fingerprint)
+            : createHash("sha256").update(`${input.execution.binding.runId}:${failureCode}`).digest("hex"),
           evidence: {
             runId: input.execution.binding.runId,
             ...(failureBlockStatusVersion !== undefined ? { nativeFailureBlock: {

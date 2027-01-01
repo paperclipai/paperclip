@@ -1,3 +1,4 @@
+import { DOT_SUBSCRIPTION_EXPIRED, isDotSubscriptionExpiredConfiguration } from "../../modules/external-agents/dot-subscription.js";
 import { ENV_VAR_NAME_RE, type IssueCommentMetadata, type IssueCommentPresentation } from "@paperclipai/shared";
 import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
@@ -246,7 +247,7 @@ export function sandboxProviderPluginRemedy(pluginStatus: string): string {
 }
 
 export const DOT_CONFIGURATION_INCOMPLETE_REASONS = new Set([
-  "dot_subscription_expired",
+  DOT_SUBSCRIPTION_EXPIRED,
   "dot_pairing_required",
   "dot_disabled",
   "dot_config_invalid",
@@ -465,7 +466,7 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
       tone: "danger",
     };
   }
-  if (readNonEmptyStringField(configurationIncomplete, "reason") === "dot_subscription_expired") {
+  if (isDotSubscriptionExpiredConfiguration(configurationIncomplete)) {
     return {
       title: "Dot event subscription expired",
       body: "Paperclip could not offer work because this Dot’s event subscription expired or stopped. Event subscriptions last up to 24 hours, and the pairing is still valid.",

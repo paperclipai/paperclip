@@ -1,3 +1,4 @@
+import { dotSubscriptionScope } from "./dot-subscription.js";
 import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
 import { withExternalAdmissionGuard, withExternalExecutionAdmission } from "./admission.js";
@@ -107,9 +108,7 @@ const dotActiveBindingStatement = preparedStatement((db) =>
 const dotActiveSubscriptionStatement = preparedStatement((db) =>
   db.select({ expiresAt: mcpEventSubscriptions.expiresAt }).from(mcpEventSubscriptions)
     .where(and(
-      eq(mcpEventSubscriptions.grantId, sql.placeholder("grantId")),
-      eq(mcpEventSubscriptions.bindingId, sql.placeholder("bindingId")),
-      isNull(mcpEventSubscriptions.stoppedAt),
+      dotSubscriptionScope(sql.placeholder("companyId"), sql.placeholder("bindingId"), sql.placeholder("grantId")),
       gt(mcpEventSubscriptions.expiresAt, columnPlaceholder("now", mcpEventSubscriptions.expiresAt)),
     ))
     .orderBy(desc(mcpEventSubscriptions.expiresAt))
@@ -809,7 +808,7 @@ function createBroker(db: Db) {
       const checkGrant = operator && (verifying || (readyOperator && viewer.idle));
       const [activeSubscriptions, [active], routineState, [operatorGrant]] = await Promise.all([
         b.providerKind === "openai_dot" && b.grantId
-          ? dotActiveSubscriptionStatement(db).execute({ grantId: b.grantId, bindingId: b.id, now })
+          ? dotActiveSubscriptionStatement(db).execute({ companyId, grantId: b.grantId, bindingId: b.id, now })
           : Promise.resolve([]),
         dotActiveAssignmentStatement(db).execute({ bindingId: b.id }),
         b.providerKind === "grok_bot"
@@ -1806,7 +1805,7 @@ function createBroker(db: Db) {
         if (current.id !== b.id || current.generation !== b.generation) throw fail("Binding authority changed.");
         const now = new Date();
         const [subscription] = await dotActiveSubscriptionStatement(query).execute({
-          grantId: principal.grant.id, bindingId: b.id, now,
+          companyId: b.companyId, grantId: principal.grant.id, bindingId: b.id, now,
         });
         if (!subscription) throw fail("The event subscription is no longer verified.");
         const [updated] = await tx.update(bindings).set({

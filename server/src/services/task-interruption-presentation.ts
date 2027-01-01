@@ -13,6 +13,7 @@ import { reportTaskInterruptionFailure } from "../error-reporter.js";
 import { isAiAuthenticationActionRequired, isAiAuthenticationBlocked, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
 import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks, describeClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
 import { isProviderQuotaActionRequired } from "./provider-quota-reset.js";
+import { DOT_SUBSCRIPTION_EXPIRED, isDotSubscriptionExpiredConfiguration } from "../modules/external-agents/dot-subscription.js";
 import { buildConfigurationIncompleteRecoveryNoticeSeed, describeUnavailableCompanySecret } from "./recovery/stranded-notice.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
@@ -673,12 +674,12 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       || (issue.status === "blocked" && Boolean(issue.unblockDescriptor)),
     actionEvidence: action?.evidence,
   })) return base;
-  const configuration = run.resultJson?.configurationIncomplete as Record<string, unknown> | undefined;
+  const configuration = run.resultJson?.configurationIncomplete;
   if (run.status === "failed" && run.errorCode === "configuration_incomplete" &&
-      configuration?.reason === "dot_subscription_expired") {
+      isDotSubscriptionExpiredConfiguration(configuration)) {
     const { nextAction } = buildConfigurationIncompleteRecoveryNoticeSeed(configuration);
     return { ...base, state: "failed", canRetry: !input.cleanupSettling,
-      retryWait: { reason: "dot_subscription_expired", message: `Dot’s task updates expired or stopped. ${nextAction}` } };
+      retryWait: { reason: DOT_SUBSCRIPTION_EXPIRED, message: `Dot’s task updates expired or stopped. ${nextAction}` } };
   }
   return { ...base, state: "failed", canRetry: true, ...(projectAccess ? { projectAccess } : {}) };
 }

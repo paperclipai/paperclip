@@ -1,3 +1,4 @@
+import { configurationIncompleteRecoveryFingerprint } from "../configuration-incomplete.js";
 import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "../continuation-cause.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
@@ -3169,13 +3170,9 @@ export function recoveryService(
         input.latestRun,
       );
       if (configurationFingerprint) {
-        return [
-          "source_scoped_recovery",
-          input.issue.companyId,
-          input.issue.id,
-          input.recoveryCause,
-          configurationFingerprint,
-        ].join(":");
+        return configurationIncompleteRecoveryFingerprint(
+          input.issue.companyId, input.issue.id, configurationFingerprint,
+        );
       }
     }
     return [
