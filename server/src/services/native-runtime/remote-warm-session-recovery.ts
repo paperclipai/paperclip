@@ -1,7 +1,13 @@
 import { and, eq } from "drizzle-orm";
 import { agents, companies, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { parseNativeExecutionInput, type NativeExecutionInput, type PersistedNativeSession, type DurableRecoveryIdentity } from "../../vendor/paperclip-runner/index.js";
+import {
+  isDefinitivelyFailedRecoveryProbeDrainCommand,
+  parseNativeExecutionInput,
+  type NativeExecutionInput,
+  type PersistedNativeSession,
+  type DurableRecoveryIdentity,
+} from "../../vendor/paperclip-runner/index.js";
 import { currentNativeControllerIdentity, evaluateNativeControllerTakeover, recordLegacyHostFallbackProof } from "./native-restart-recovery.js";
 import { NativeControllerRecoveryWaitingError, readNativeControllerRecovery } from "./native-controller-recovery.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
@@ -90,26 +96,13 @@ function postTerminalEvents(control: Record<string, unknown>): unknown[] {
 const RUNNER_LIFECYCLE_COMMAND_TYPES = new Set(["runner.suspend", "runner.drain", "runner.shutdown"]);
 
 export function isIndeterminateControllerCommand(command: Record<string, unknown>): boolean {
+  const outerCode = record(command.result).code;
+  const innerCode = record(record(command.result).result).code;
   return command.status === "indeterminate" ||
-    (command.status === "failed" && (record(command.result).code === "execution_indeterminate" ||
-      record(record(command.result).result).code === "execution_indeterminate"));
-}
-
-function isDefinitivelyFailedRecoveryProbeDrainCommand(command: Record<string, unknown>): boolean {
-  if (command.status !== "failed" || isIndeterminateControllerCommand(command)) return false;
-  if (command.result === null || typeof command.result !== "object" || Array.isArray(command.result)) return false;
-  const outer = record(command.result);
-  if (outer.status !== undefined && outer.status !== "failed") return false;
-  if (outer.commandId !== undefined && outer.commandId !== command.commandId) return false;
-  if (outer.commandType !== undefined && outer.commandType !== "runner.drain") return false;
-  if (outer.controllerSeq !== undefined && outer.controllerSeq !== command.controllerSeq) return false;
-  const inner = record(outer.result);
-  const code = typeof inner.code === "string"
-    ? inner.code
-    : typeof outer.code === "string"
-      ? outer.code
-      : null;
-  return code !== null && code.trim().length > 0 && code !== "execution_indeterminate";
+    (command.status === "failed" && (
+      (typeof outerCode === "string" && outerCode.trim() === "execution_indeterminate") ||
+      (typeof innerCode === "string" && innerCode.trim() === "execution_indeterminate")
+    ));
 }
 
 /** True for an unexecuted or definitively failed recovery barrier (`command_resume_probe_*` `runner.drain` with empty payload). */

@@ -8,8 +8,10 @@ import {
   DurablePrpControlPlane,
   decodeDurablePrpCheckpoint,
   durableRecoveryInternals,
+  inspectReconcilableSuspendReceiptState,
   inspectUnclaimedBootstrapCheckpoint,
   inspectUnclaimedBootstrapState,
+  isDefinitivelyFailedRecoveryProbeDrainCommand,
   type DurablePrpCheckpoint,
   type DurablePrpControlPlaneStore,
 } from "./durable-prp-control-plane.js";
@@ -456,5 +458,115 @@ it("decodes previous-release inline runAttachTemplate headers and preserves uncl
     expect(localProof).toEqual(newProof);
   } finally {
     await core.stop();
+  }
+});
+
+it("classifies definitively failed recovery-probe drains and enforces fail-closed trailing rules in inspectReconcilableSuspendReceiptState", () => {
+  const validFailedResult = (overrides: Record<string, unknown> = {}) => ({
+    commandId: "command_resume_probe_1",
+    commandType: "runner.drain",
+    controllerSeq: 3,
+    status: "failed",
+    result: { code: "command_execution_failed", message: "Codex thread/resume response timed out" },
+    ...overrides,
+  });
+
+  const validFailedProbe = {
+    schema: "paperclip.prp.command.v1",
+    commandId: "command_resume_probe_1",
+    controllerSeq: 3,
+    type: "runner.drain",
+    issuedAt: "2026-11-13T00:00:00.000Z",
+    payload: {},
+    status: "failed",
+    result: validFailedResult(),
+  };
+
+  expect(isDefinitivelyFailedRecoveryProbeDrainCommand(validFailedProbe)).toBe(true);
+  expect(isDefinitivelyFailedRecoveryProbeDrainCommand({
+    ...validFailedProbe,
+    result: { code: "command_execution_failed" },
+  })).toBe(true);
+
+  const rejectedProbes: Record<string, unknown>[] = [
+    { ...validFailedProbe, commandId: "command_close_drain_1", result: validFailedResult({ commandId: "command_close_drain_1" }) },
+    { ...validFailedProbe, payload: { extra: true } },
+    { ...validFailedProbe, result: null },
+    { ...validFailedProbe, result: { code: "   " } },
+    { ...validFailedProbe, result: { code: "execution_indeterminate" } },
+    { ...validFailedProbe, result: { code: " execution_indeterminate " } },
+    { ...validFailedProbe, result: validFailedResult({ result: { code: "execution_indeterminate" } }) },
+    { ...validFailedProbe, result: validFailedResult({ result: { code: "  execution_indeterminate\t" } }) },
+    { ...validFailedProbe, result: validFailedResult({ code: " execution_indeterminate " }) },
+    { ...validFailedProbe, result: validFailedResult({ status: "completed" }) },
+    { ...validFailedProbe, result: validFailedResult({ commandId: "command_resume_probe_other" }) },
+    { ...validFailedProbe, result: validFailedResult({ commandType: "runner.suspend" }) },
+    { ...validFailedProbe, result: validFailedResult({ controllerSeq: 4 }) },
+  ];
+  for (const probe of rejectedProbes) {
+    expect(isDefinitivelyFailedRecoveryProbeDrainCommand(probe)).toBe(false);
+  }
+
+  const suspendFenceState = (trailing: Record<string, unknown>, processedCommands: Record<string, unknown> = {}) => ({
+    runnerState: {
+      schema: "paperclip.runner.durable.state.v1",
+      ...identity,
+      lifecycle: "suspended",
+      outbox: [],
+      warmTransition: null,
+      lastControllerCommandSeq: 2,
+      pendingTerminalDelivery: {
+        commandId: "suspend-2",
+        commandType: "runner.suspend",
+        controllerSeq: 2,
+        lifecycle: "suspended",
+      },
+      pendingProviderCleanup: null,
+      processedCommands: {
+        "suspend-2": {
+          commandId: "suspend-2",
+          commandType: "runner.suspend",
+          controllerSeq: 2,
+          status: "completed",
+          result: { suspended: true },
+        },
+        ...processedCommands,
+      },
+    },
+    controlPlaneState: {
+      schema: "paperclip.runner.durable.control-plane-state.v1",
+      identity,
+      warmTransition: null,
+      commands: [
+        { commandId: "turn-1", controllerSeq: 1, type: "turn.start", status: "completed", result: null },
+        { commandId: "suspend-2", controllerSeq: 2, type: "runner.suspend", status: "pending", result: null },
+        trailing,
+      ],
+    },
+    expectedIdentity: identity,
+    allowTrailingRecoveryProbes: true,
+  });
+
+  const accepted = inspectReconcilableSuspendReceiptState(suspendFenceState(validFailedProbe));
+  expect(accepted).toMatchObject({ ok: true, kind: "fence", fenceCommandId: "suspend-2" });
+  if (accepted.ok && accepted.kind === "fence") {
+    expect(accepted.trailingCommands).toHaveLength(1);
+    expect(accepted.trailingCommands[0]?.commandId).toBe("command_resume_probe_1");
+  }
+
+  // Rejects when the failed probe was recorded in runnerState.processedCommands.
+  expect(inspectReconcilableSuspendReceiptState(
+    suspendFenceState(validFailedProbe, { [validFailedProbe.commandId]: validFailedProbe.result }),
+  )).toEqual({ ok: false, reason: "interrupted_command_unsafe" });
+  expect(inspectReconcilableSuspendReceiptState(
+    suspendFenceState(validFailedProbe, { [validFailedProbe.commandId]: { status: "failed" } }),
+  )).toEqual({ ok: false, reason: "trailing_command_unsafe" });
+
+  // Rejects every malformed, indeterminate, or non-probe trailing command.
+  for (const probe of rejectedProbes) {
+    expect(inspectReconcilableSuspendReceiptState(suspendFenceState(probe))).toEqual({
+      ok: false,
+      reason: "trailing_command_unsafe",
+    });
   }
 });
