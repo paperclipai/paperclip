@@ -271,7 +271,7 @@ for (const viewport of VIEWPORTS) {
     await turnSummary.click();
     const expandedFold = attachedAgentRow.locator('.tc-turn-fold[data-folded="false"]');
     await expect(expandedFold).toBeVisible();
-    await expect(attachedAgentRow).toContainText("TaskChatBubble.tsx");
+    await expect(expandedFold).toContainText("Read files");
 
     // Wait for any CSS transition / layout pass on the expanded tool fold to settle before capturing baseline.
     await expect
