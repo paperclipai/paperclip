@@ -91,8 +91,8 @@ describe("live runner fixtures", () => {
     },
   );
 
-  it.each(["runner-codex", "legacy-codex", "runner-acpx-claude", "legacy-opencode"])(
-    "creates a production-default %s hire with company and agent budget stops", async (profile) => {
+  it.each(["runner-codex", "legacy-codex", "runner-acpx-claude", "legacy-claude", "legacy-acp-claude", "legacy-opencode"])(
+    "creates a production-default %s hire with its requested runner and budget stops", async (profile) => {
       const execution = runnerMatrix.find(row => row.suite.id === "stock-harness" && row.profile.id === profile)!;
       let agentBody: any;
       const api = {
@@ -110,6 +110,7 @@ describe("live runner fixtures", () => {
       const fixtures = await setupLiveFixtures({ api, execution, executionNonce: "nonce", workspacePath: "/tmp/fixture",
         credentials: { [execution.profile.credential]: "fixture-key" } });
       expect(agentBody).not.toHaveProperty("instructionsBundle");
+      expect(agentBody.runner).toBe(execution.profile.generation === "legacy" ? "legacy" : undefined);
       expect(agentBody.budgetMonthlyCents).toBe(1_000);
       expect(agentBody.adapterConfig.env[execution.profile.credential]).toEqual({ type: "secret_ref", secretId: "secret", version: "latest" });
       await fixtures.teardown();

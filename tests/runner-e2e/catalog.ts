@@ -129,7 +129,6 @@ function commonAgent(
     capabilities:
       "Completes standard, planning, and ask-mode tasks for the company.",
     adapterType,
-    ...(adapterType === "codex_local" ? { runner: "legacy" as const } : {}),
     adapterConfig,
     defaultEnvironmentId: input.environmentId,
     budgetMonthlyCents: 0,
@@ -185,7 +184,7 @@ function legacyProfile(input: {
       provider: input.provider,
     },
     buildAgent(buildInput) {
-      return commonAgent(buildInput, input.id, input.adapterType, {
+      const agent = commonAgent(buildInput, input.id, input.adapterType, {
         // Remote adapters must inherit the lease's provider-owned remoteCwd.
         // A host path here would override that mapping inside the sandbox.
         ...(buildInput.environmentFixtureId === "local"
@@ -199,6 +198,7 @@ function legacyProfile(input: {
           [input.credential]: requiredSecret(buildInput, input.credential),
         },
       }, input.instructions);
+      return { ...agent, runner: "legacy" };
     },
   };
 }
