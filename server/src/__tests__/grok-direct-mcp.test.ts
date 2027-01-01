@@ -28,6 +28,7 @@ import { assertNoExternalOverlapAndRunSlotFree } from "../services/heartbeat/run
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { publishLiveEvent } from "../services/live-events.js";
 import { createMcpApiDispatch, createPublicMcpExecutor, type ApiDispatch } from "../services/public-mcp/capabilities.js";
+import { stable } from "../services/public-mcp/contracts.js";
 import { createPublicMcpEvents } from "../services/public-mcp/events.js";
 import { createPublicMcpTransfers } from "../services/public-mcp/file-transfers.js";
 import { createPublicMcpOAuth, type McpPrincipal } from "../services/public-mcp/oauth.js";
@@ -417,8 +418,8 @@ describe("direct paired agent MCP through the task routes", () => {
     const lost = await send(interrupted, dot.token, "paperclip_dot_create_task", input);
     expect(lost.body.result.structuredContent).toMatchObject({ outcome: "unknown", requestId: input.requestId });
     const app = makeApp();
-    const replay = await send(app, dot.token, "paperclip_dot_create_task", input);
-    expect(replay.body.result.structuredContent).toMatchObject({ outcome: "unknown", requestId: input.requestId });
+    const replay = await send(app, dot.token, "paperclip_dot_create_task", { ...input, requestId: input.requestId.toUpperCase() });
+    expect(replay.body.result.structuredContent).toMatchObject({ outcome: "unknown", requestId: input.requestId.toUpperCase() });
     expect((await direct(app, dot.token, "paperclip_dot_search_tasks", { query: input.title })).tasks).toMatchObject([{ title: input.title }]);
     expect(await db.select({ title: issues.title }).from(issues).where(eq(issues.companyId, dot.companyId))).toEqual([{ title: input.title }]);
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, dot.companyId))).toHaveLength(0);
@@ -446,13 +447,13 @@ describe("direct paired agent MCP through the task routes", () => {
   it.each(directProviders)("$provider preserves one ordinary task, comment, and status change across dropped responses and duplicates", async ({ provider, prefix }) => {
     const f = await fixture(provider);
     const original = makeApp();
-    const input = { title: "Account for supply inventory", description: "Count the spare cables.", requestId: randomUUID() };
+    const input = { title: "Account for supply inventory", description: "Count the spare cables.", requestId: "Dc9Efe74-Fd91-4817-83a0-D30e5198017D" };
     await expect(send(original, f.token, `${prefix}_create_task`, input).set("x-test-drop-response", "1"))
       .rejects.toThrow(/socket hang up|ECONNRESET/);
     const attempts = await db.select({ id: issues.id }).from(issues).where(eq(issues.companyId, f.companyId));
     expect(attempts).toHaveLength(1);
     const app = makeApp();
-    const created = await direct(app, f.token, `${prefix}_create_task`, input);
+    const created = await direct(app, f.token, `${prefix}_create_task`, { ...input, requestId: input.requestId.toLowerCase() });
     const taskId = created.task.id as string;
     expect(taskId).toBe(attempts[0]!.id);
     expect(created.task).toMatchObject({ assigneeAgentId: null, status: "todo" });
@@ -460,33 +461,27 @@ describe("direct paired agent MCP through the task routes", () => {
 
     const comment = { taskId, body: "Verified there are 12 spare cables.", requestId: randomUUID() };
     const responses = await Promise.all([original, app, app].map((server) => send(server, f.token, `${prefix}_comment_task`, comment)));
-    const replayedComment = await direct(app, f.token, `${prefix}_comment_task`, comment);
+    const replayedComment = await direct(app, f.token, `${prefix}_comment_task`, { ...comment, requestId: comment.requestId.toUpperCase() });
     for (const response of responses) {
       expect(response.status).toBe(200);
       const receipt = response.body.result.structuredContent;
       if (receipt?.outcome === "unknown") expect(response.body.result.isError).toBe(true);
       else expect(receipt).toMatchObject({ outcome: "completed", result: replayedComment });
     }
-    const beforeUpdate = await direct(app, f.token, `${prefix}_get_task`, { taskId });
-    expect(beforeUpdate.task.status).toBe("todo");
+    expect((await direct(app, f.token, `${prefix}_get_task`, { taskId })).task.status).toBe("todo");
     const update = { taskId, status: "done", requestId: randomUUID() };
     const updated = await direct(original, f.token, `${prefix}_update_task`, update);
-    expect(updated.task.status).toBe("done");
-    expect(updated.url).toBe(created.url);
-    expect(await direct(app, f.token, `${prefix}_update_task`, update)).toEqual(updated);
+    expect(updated).toMatchObject({ task: { status: "done" }, url: created.url });
+    expect(await direct(app, f.token, `${prefix}_update_task`, { ...update, requestId: update.requestId.toUpperCase() })).toEqual(updated);
 
-    const conflict = await send(app, f.token, `${prefix}_create_task`, { ...input, title: "Conflicting title" });
+    const conflict = await send(app, f.token, `${prefix}_create_task`, { ...input, title: input.title.toLowerCase() });
     expect(conflict.body.result.isError).toBe(true);
-    const [persisted] = await db.select().from(issues).where(eq(issues.companyId, f.companyId));
-    expect(await db.select({ id: issues.id }).from(issues).where(eq(issues.companyId, f.companyId))).toEqual([{ id: taskId }]);
-    expect(persisted).toMatchObject({
+    expect(await db.select().from(issues).where(eq(issues.companyId, f.companyId))).toMatchObject([{
       id: taskId, title: input.title, description: input.description, status: "done",
       createdByAgentId: f.agentId, createdByUserId: null, assigneeAgentId: null, executionRunId: null, originKind: "manual",
-    });
+    }]);
     const savedComments = await db.select().from(issueComments).where(eq(issueComments.issueId, taskId));
-    expect(savedComments).toMatchObject([
-      { body: comment.body, authorAgentId: f.agentId, authorUserId: null },
-    ]);
+    expect(savedComments).toMatchObject([{ body: comment.body, authorAgentId: f.agentId, authorUserId: null }]);
     expect(replayedComment.url).toBe(`${origin}/${f.issuePrefix}/issues/${taskId}#comment-${savedComments[0]!.id}`);
     const history = await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.entityId, taskId)));
     for (const action of ["issue.created", "issue.comment_added", "issue.updated"]) {
@@ -714,13 +709,17 @@ describe("direct paired agent MCP through the task routes", () => {
     for (const check of admission) await expect(check()).resolves.toBeUndefined();
   });
 
-  it.each(directProviders)("$provider returns an authorized saved result during a managed assignment and denies a fresh write or a private receipt", async ({ provider, prefix }) => {
+  it.each(directProviders)("$provider replays an exact legacy receipt during a managed assignment and denies a fresh write or a private receipt", async ({ provider, prefix }) => {
     const f = await fixture(provider, "member");
     const app = makeApp();
-    const original = { requestId: randomUUID(), title: "Created before managed work" };
+    const original = { requestId: "51Ee9202-F3CB-4775-AA3d-18AE29F0D60B", title: "Created before managed work" };
     const result = await direct(app, f.token, `${prefix}_create_task`, original);
+    const legacyHash = createHash("sha256").update(stable({ ...original, companyId: f.companyId })).digest("hex");
+    const changed = await db.update(mcpMutationReceipts).set({ argumentsHash: legacyHash }).where(and(
+      eq(mcpMutationReceipts.companyId, f.companyId), eq(mcpMutationReceipts.requestId, original.requestId),
+    )).returning({ id: mcpMutationReceipts.id });
+    expect(changed).toHaveLength(1);
     await offerManagedWork(f);
-
     expect(await direct(app, f.token, `${prefix}_create_task`, original)).toEqual(result);
     const fresh = await send(app, f.token, `${prefix}_create_task`, { requestId: randomUUID(), title: "Must stay fenced" });
     expect(fresh.body.result.isError).toBe(true);

@@ -14,8 +14,10 @@ import {
   type AgentApiKeyScope,
 } from "@paperclipai/shared";
 
-import { conflict, notFound, unprocessable } from "../errors.js";
+import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { inUuidArray } from "../database-id-filter.js";
+import { accessService } from "./access.js";
+import { invalidateMembershipReadCache, invalidatePermissionGrantReadCache } from "./membership-read-cache.js";
 
 import { preserveAgentInteractionPermissions } from "../lib/agent-interaction-permissions.js";
 import {
@@ -168,7 +170,20 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
     getSkillConfigById,
     getIdentityById,
 
-    updatePermissions: async (id: string, permissions: Record<string, unknown> & { canCreateAgents: boolean }, options?: { actorAgentId?: string | null }) => {
+    updatePermissions: async (
+      id: string,
+      permissions: Record<string, unknown> & { canCreateAgents: boolean },
+      options?: {
+        actorAgentId?: string | null;
+        syncGrants?: {
+          grantedByUserId: string | null;
+          canCreateAgents?: boolean;
+          canCreateSkills?: boolean;
+          canAssignTasks?: boolean;
+          actorCanCreateSkills?: boolean;
+        };
+      },
+    ) => {
       const existing = await getById(id);
       if (!existing) return null;
       if (existing.status === "pending_approval") {
@@ -191,6 +206,14 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
           savedPermissions: current.permissions,
           role: current.role,
         });
+        const previousPermissions = normalizeAgentPermissions(current.permissions, { role: current.role });
+        if (
+          options?.syncGrants?.canCreateSkills === true &&
+          !previousPermissions.canCreateSkills &&
+          options.syncGrants.actorCanCreateSkills === false
+        ) {
+          throw forbidden("Only an actor with skill creation authority can enable skill creation");
+        }
         const protectedPermissions = preserveAgentInteractionPermissions(current.permissions, permissions);
         const nextPermissions = normalizeAgentPermissions(
           { ...current.permissions, ...protectedPermissions },
@@ -370,8 +393,70 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
             });
           }
         }
+        if (saved && options?.syncGrants) {
+          const { grantedByUserId, canCreateAgents, canCreateSkills, canAssignTasks } = options.syncGrants;
+          const txAccess = accessService(tx as unknown as Db);
+          const effectiveCanAssignTasks =
+            saved.role === "ceo" || Boolean(saved.permissions?.canCreateAgents) || Boolean(canAssignTasks);
+          await txAccess.ensureMembership(saved.companyId, "agent", saved.id, "member", "active");
+          // The toggle is the visible hiring control: turning it off also removes an
+          // explicit agents:create grant that would otherwise still allow hiring.
+          if (canCreateAgents === false) {
+            await txAccess.setPrincipalPermission(saved.companyId, "agent", saved.id, "agents:create", false, null);
+          }
+          if (canCreateSkills === false) {
+            await txAccess.setPrincipalPermission(
+              saved.companyId,
+              "agent",
+              saved.id,
+              "skills:create",
+              false,
+              grantedByUserId,
+            );
+          } else if (canCreateSkills === true && !previousPermissions.canCreateSkills) {
+            await txAccess.setPrincipalPermission(
+              saved.companyId,
+              "agent",
+              saved.id,
+              "skills:create",
+              true,
+              grantedByUserId,
+            );
+          }
+          await txAccess.setPrincipalPermission(
+            saved.companyId,
+            "agent",
+            saved.id,
+            "tasks:assign",
+            effectiveCanAssignTasks,
+            grantedByUserId,
+          );
+          if (!effectiveCanAssignTasks) {
+            await txAccess.setPrincipalPermission(
+              saved.companyId,
+              "agent",
+              saved.id,
+              "tasks:assign_scope",
+              false,
+              grantedByUserId,
+            );
+          }
+        }
         return saved;
       });
+
+      if (updated && options?.syncGrants) {
+        invalidateMembershipReadCache(db, {
+          companyId: updated.companyId,
+          principalType: "agent",
+          principalId: updated.id,
+        });
+        invalidatePermissionGrantReadCache(db, {
+          companyId: updated.companyId,
+          principalType: "agent",
+          principalId: updated.id,
+        });
+      }
 
       return updated ? getById(updated.id) : null;
     },

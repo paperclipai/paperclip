@@ -1,3 +1,6 @@
+import { documentLiveRooms } from "../services/document-live-rooms.js";
+import { MERGED_EDITS_NOTICE } from "../services/document-merge.js";
+import { describeAcceptedSuggestions } from "../services/document-suggestions.js";
 import { changeCommentReactionSchema, updateChatSettingsSchema } from "@paperclipai/shared";
 import { changeCommentReaction, withCommentReactions } from "../services/comment-reactions.js";
 import { filterActorReadableAssetIds } from "../services/asset-content-access.js";
@@ -2606,7 +2609,8 @@ function readSecretProposalContinuationContext(interaction: {
   const proposal = readObject(payload.secretProposal);
   const proposalId = readNonEmptyString(proposal.proposalId);
   const proposalKind = proposal.proposalKind === "secret" ? "secret" : "binding";
-  const configPath = readNonEmptyString(proposal.configPath);
+  const selfEnvVarName = readNonEmptyString(proposal.selfEnvVarName);
+  const configPath = readNonEmptyString(proposal.configPath) ?? (selfEnvVarName ? `env.${selfEnvVarName}` : null);
   const sourceSecretLabel = readNonEmptyString(proposal.sourceSecretLabel);
   if (!proposalId || (proposalKind === "binding" && !configPath)) return null;
   const result = readObject(interaction.result);
@@ -2618,13 +2622,16 @@ function readSecretProposalContinuationContext(interaction: {
     return {
       proposalId,
       proposalKind,
+      ...(selfEnvVarName ? { selfEnvVarName } : {}),
       ...(configPath ? { configPath } : {}),
       ...(sourceSecretLabel ? { sourceSecretLabel } : {}),
       decision: "rejected",
       executionStatus: "rejected",
       instructions:
         proposalKind === "secret"
-          ? "the company secret proposal was rejected; do not assume the secret was saved."
+          ? selfEnvVarName
+            ? `the company secret proposal (with env.${selfEnvVarName} self-access) was rejected; do not assume the secret or binding was created.`
+            : "the company secret proposal was rejected; do not assume the secret was saved."
           : "the secret binding proposal was rejected; do not assume the alias exists.",
     };
   }
@@ -2638,26 +2645,32 @@ function readSecretProposalContinuationContext(interaction: {
     return {
       proposalId,
       proposalKind,
+      ...(selfEnvVarName ? { selfEnvVarName } : {}),
       ...(configPath ? { configPath } : {}),
       decision: "accepted",
       executionStatus,
       ...(sourceSecretLabel ? { sourceSecretLabel } : {}),
       instructions:
         proposalKind === "secret"
-          ? `the company secret ${sourceSecretLabel ?? "proposal"} was approved and saved.`
+          ? selfEnvVarName
+            ? `the company secret ${sourceSecretLabel ?? "proposal"} was approved, saved, and bound to env.${selfEnvVarName}; verify it with GET /api/agents/me/secrets before using it.`
+            : `the company secret ${sourceSecretLabel ?? "proposal"} was approved and saved.`
           : `the binding was created at ${configPath}; verify it with GET /api/agents/me/secrets before using it.`,
     };
   }
   return {
     proposalId,
     proposalKind,
+    ...(selfEnvVarName ? { selfEnvVarName } : {}),
     ...(configPath ? { configPath } : {}),
     decision: "accepted",
     executionStatus,
     ...(errorCode ? { errorCode } : {}),
     instructions:
       proposalKind === "secret"
-        ? "the company secret was not saved; inspect the failure comment and submit a fresh proposal after fixing the cause."
+        ? selfEnvVarName
+          ? "the company secret and self-access binding were not created; inspect the failure comment and submit a fresh proposal after fixing the cause."
+          : "the company secret was not saved; inspect the failure comment and submit a fresh proposal after fixing the cause."
         : "the binding was not created; inspect the failure comment and submit a fresh proposal after fixing the cause.",
   };
 }
@@ -13356,6 +13369,14 @@ export function issueRoutes(
       let acceptedSuggestions: Awaited<
         ReturnType<typeof documentAnnotationsSvc.acceptSuggestions>
       > = [];
+      const { live } = req.body;
+      const liveDocument = live && req.actor.type === "board"
+        ? await documentsSvc.getIssueDocumentByKey(issue.id, keyParsed.data)
+        : null;
+      const liveSave = liveDocument
+        ? { companyId: issue.companyId, documentId: liveDocument.id, stamp: live }
+        : null;
+      const contributorUserIds = liveSave ? documentLiveRooms.contributorsOf(liveSave) : [];
       const result = await documentsSvc.upsertIssueDocument({
         issueId: issue.id,
         key: keyParsed.data,
@@ -13364,15 +13385,17 @@ export function issueRoutes(
         body: req.body.body,
         changeSummary:
           req.body.changeSummary ??
-          (req.body.acceptedSuggestions?.length
-            ? `Accepted ${req.body.acceptedSuggestions.length === 1 ? "a suggestion" : `${req.body.acceptedSuggestions.length} suggestions`}`
-            : null),
+          describeAcceptedSuggestions(req.body.acceptedSuggestions),
         baseRevisionId: req.body.baseRevisionId ?? null,
         createdByAgentId: actor.agentId ?? null,
         createdByUserId: actor.actorType === "user" ? actor.actorId : null,
+        contributorUserIds,
         createdByRunId: actor.runId ?? null,
         lockedDocumentStrategy:
           req.actor.type === "agent" ? "create_new_document" : "conflict",
+        mergesIntoOpenDocument: req.actor.type === "agent",
+        live: liveSave?.stamp,
+        includesLive: req.actor.type === "board" ? req.body.includesLive : undefined,
         beforeRevisionWrite: req.body.acceptedSuggestions?.length
           ? async (tx, documentId) => {
               acceptedSuggestions =
@@ -13386,6 +13409,9 @@ export function issueRoutes(
           : undefined,
       });
       const doc = result.document;
+      if (liveSave && doc.latestRevisionId) {
+        documentLiveRooms.recordSave(liveSave, { id: doc.latestRevisionId, number: doc.latestRevisionNumber, body: doc.body });
+      }
       const redirectedFromLockedDocument =
         "redirectedFromLockedDocument" in result
           ? result.redirectedFromLockedDocument
@@ -13429,6 +13455,7 @@ export function issueRoutes(
           revisionId: doc.latestRevisionId,
           revisionNumber: doc.latestRevisionNumber,
           redirectedFromLockedDocument,
+          ...(contributorUserIds.length > 0 ? { contributorUserIds } : {}),
           ...(acceptedSuggestions.length > 0
             ? { acceptedSuggestionCount: acceptedSuggestions.length }
             : {}),
@@ -13532,7 +13559,9 @@ export function issueRoutes(
         documentChanged: true,
       });
 
-      res.status(result.created ? 201 : 200).json(doc);
+      res.status(result.created ? 201 : 200).json(
+        "hasMergedEdits" in result && result.hasMergedEdits ? { ...doc, notice: MERGED_EDITS_NOTICE } : doc,
+      );
     },
   );
 

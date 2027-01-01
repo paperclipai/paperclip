@@ -492,7 +492,8 @@ export function startExternalChatAssignment(
       const request = { prompt, requestId: randomUUID() };
       const intake = await call(`${prefix}_request_turn`, request);
       if (origin === "duet") {
-        expect(await call(`${prefix}_request_turn`, request)).toMatchObject({ issueId: intake.issueId, runId: intake.runId });
+        expect(await call(`${prefix}_request_turn`, { ...request, requestId: request.requestId.toUpperCase() }))
+          .toMatchObject({ issueId: intake.issueId, runId: intake.runId });
       }
       issueId = intake.issueId;
     } else if (origin === "task") {

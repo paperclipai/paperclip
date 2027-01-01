@@ -7,6 +7,7 @@ export interface DotBinding {
   status: string;
   connected: boolean;
   subscriptionVerified: boolean;
+  setupVerification?: "available" | "operator_required" | "reconnect";
   subscriptionExpired?: boolean;
   subscriptionExpiresInMs?: number | null;
   assignment?: { status: string; attentionRequired: boolean } | null;

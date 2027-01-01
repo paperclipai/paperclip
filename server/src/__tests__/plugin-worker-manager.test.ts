@@ -37,7 +37,9 @@ import {
   createDuplexRouteSlotController,
   createPluginWorkerHandle,
   createPluginWorkerManager,
+  DEFAULT_INITIALIZE_TIMEOUT_MS,
   formatWorkerFailureMessage,
+  resolveInitializeTimeoutMs,
   resolveRpcCallTimeoutMs,
 } from "../services/plugin-worker-manager.js";
 
@@ -2780,6 +2782,48 @@ describe("plugin worker manager login pseudo-terminal pre-bind queue", () => {
       expect(loggedText).not.toContain(secretMarker);
     } finally {
       await handle.stop().catch(() => undefined);
+    }
+  });
+});
+
+describe("worker initialize timeout headroom", () => {
+  it("defaults initialize timeout above the old 15s cutoff and clamps overrides", () => {
+    expect(DEFAULT_INITIALIZE_TIMEOUT_MS).toBe(45_000);
+    expect(resolveInitializeTimeoutMs()).toBe(45_000);
+    expect(resolveInitializeTimeoutMs(0)).toBe(45_000);
+    expect(resolveInitializeTimeoutMs(-100)).toBe(45_000);
+    expect(resolveInitializeTimeoutMs(Number.NaN)).toBe(45_000);
+    expect(resolveInitializeTimeoutMs(250)).toBe(250);
+    expect(resolveInitializeTimeoutMs(999_999_999)).toBe(15 * 60 * 1_000);
+  });
+
+  it("honors initializeTimeoutMs when a slow worker exceeds or completes within budget", async () => {
+    const manager = createPluginWorkerManager();
+    try {
+      await expect(
+        manager.startWorker("test.slow-init-timeout", {
+          entrypointPath: DELAYED_WORKER_ENTRYPOINT,
+          manifest: TEST_MANIFEST,
+          config: { initializeDelayMs: 250 },
+          instanceInfo: { instanceId: "instance-1", hostVersion: "1.0.0" },
+          apiVersion: 1,
+          hostHandlers: {},
+          initializeTimeoutMs: 50,
+        }),
+      ).rejects.toThrow('RPC call "initialize" timed out after 50ms');
+
+      await manager.startWorker("test.slow-init-ok", {
+        entrypointPath: DELAYED_WORKER_ENTRYPOINT,
+        manifest: TEST_MANIFEST,
+        config: { initializeDelayMs: 80 },
+        instanceInfo: { instanceId: "instance-1", hostVersion: "1.0.0" },
+        apiVersion: 1,
+        hostHandlers: {},
+        initializeTimeoutMs: 2_000,
+      });
+      expect(manager.isRunning("test.slow-init-ok")).toBe(true);
+    } finally {
+      await manager.stopAll();
     }
   });
 });

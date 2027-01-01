@@ -23,7 +23,7 @@ interface TextHunk {
   replacement: string;
 }
 
-const MAX_WORD_TOKENS = 4_000;
+export const MAX_WORD_TOKENS = 4_000;
 const MAX_SHORT_TEXT_WORDS = 2;
 const MIN_KEPT_WORDS = 0.4;
 
@@ -31,7 +31,7 @@ function splitLines(text: string): string[] {
   return text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
 }
 
-function splitWords(text: string): string[] {
+export function splitWords(text: string): string[] {
   return text.match(/[\p{L}\p{N}_]+|\n+|[^\S\n]+|[^\p{L}\p{N}_\s]/gu) ?? [];
 }
 
@@ -124,9 +124,16 @@ export function planSuggestionSync(
   return plan;
 }
 
+type Join = (first: string, second: string) => string | null;
+
 function joinBoth(first: string, second: string): string {
   if (/\n$/.test(second) && !/\n$/.test(first)) return `${first}\n${second}`;
   return /[\p{L}\p{N}]$/u.test(first) && /^[\p{L}\p{N}]/u.test(second) ? `${first} ${second}` : first + second;
+}
+
+export function keepLonger(first: string, second: string): string | null {
+  if (first.startsWith(second)) return first;
+  return second.startsWith(first) ? second : null;
 }
 
 function isRewritten(before: string, after: string): boolean {
@@ -139,19 +146,25 @@ function isRewritten(before: string, after: string): boolean {
   return (words - removed) / words < MIN_KEPT_WORDS;
 }
 
-function mergeWords(base: string, local: string, remote: string): string {
-  return diff3Merge(splitWords(local), splitWords(base), splitWords(remote), { excludeFalseConflicts: true })
+function isWithin(part: string, whole: string): boolean {
+  const [words, all] = [part, whole].map((text) => splitWords(text).filter((token) => token.trim())) as [string[], string[]];
+  if (words.length === 0) return part === "" || whole.includes(part);
+  return all.some((_, start) => words.every((word, index) => all[start + index] === word));
+}
+
+function mergeWords(base: string, local: string, remote: string, join: Join | null): string | null {
+  const merged = diff3Merge(splitWords(local), splitWords(base), splitWords(remote), { excludeFalseConflicts: true })
     .map(({ ok, conflict }) => {
       if (!conflict) return ok!.join("");
       const mine = conflict.a.join("");
       const theirs = conflict.b.join("");
-      if (theirs.startsWith(mine)) return theirs;
-      return mine.startsWith(theirs) ? mine : joinBoth(theirs, mine);
-    })
-    .join("");
+      if (isWithin(mine, theirs)) return theirs;
+      return isWithin(theirs, mine) ? mine : join?.(theirs, mine) ?? null;
+    });
+  return merged.includes(null) ? null : merged.join("");
 }
 
-export function mergeRemoteMarkdown(base: string, local: string, remote: string): string | null {
+export function mergeRemoteMarkdown(base: string, local: string, remote: string, join: Join | null = joinBoth): string | null {
   if (local === base) return remote;
   if (remote === base || remote === local) return local;
   const merged: string[] = [];
@@ -163,7 +176,9 @@ export function mergeRemoteMarkdown(base: string, local: string, remote: string)
     const [mine, original, theirs] = [conflict.a.join(""), conflict.o.join(""), conflict.b.join("")];
     if ([mine, original, theirs].some((text) => splitWords(text).length > MAX_WORD_TOKENS)) return null;
     if (isRewritten(original, mine) || isRewritten(original, theirs)) return null;
-    merged.push(mergeWords(original, mine, theirs));
+    const words = mergeWords(original, mine, theirs, join);
+    if (words === null) return null;
+    merged.push(words);
   }
   return merged.join("");
 }

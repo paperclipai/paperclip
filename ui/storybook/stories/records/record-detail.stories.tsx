@@ -105,20 +105,11 @@ export const MarkdownDocumentEditMode: Story = {
       name: "How to run an autonomous software company",
     });
 
-    await userEvent.click(canvas.getByRole("button", { name: "Edit notes" }));
-
-    const editor = await canvas.findByRole("textbox", {
-      name: "Record document Markdown body",
-    });
+    const editor = await canvas.findByRole("textbox", { name: "Record notes" });
     await expect(editor).toHaveTextContent(
       /How to run an autonomous software company/i,
     );
-    await expect(
-      canvasElement.querySelector(".paperclip-mdxeditor"),
-    ).not.toBeNull();
-    await expect(
-      canvas.getByRole("button", { name: "Save" }),
-    ).toBeEnabled();
+    await expect(canvas.getByTestId("document-mode-trigger")).toHaveTextContent("Editing");
   },
 };
 

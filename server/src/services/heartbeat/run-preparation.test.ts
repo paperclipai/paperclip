@@ -140,10 +140,10 @@ describe("heartbeat run preparation module", () => {
 
   it("scopes one selected-comment snapshot for both wake consumers", async () => {
     const database = databaseWithResults([{ id: "comment-one", body: "selected wake", metadata: null }]);
-    expect(await readHeartbeatWakeComments(database.db, "company-one", "issue-one", ["comment-one"]))
+    expect(await readHeartbeatWakeComments(database.db, "company-one", "issue-one", ["comment-one"], null))
       .toEqual([{ id: "comment-one", body: "selected wake", metadata: null }]);
     expect(database.scopes[0]).toEqual(expect.arrayContaining(["company-one", "issue-one", "comment-one"]));
-    expect(await readHeartbeatWakeComments(database.db, "company-one", "issue-one", [])).toEqual([]);
+    expect(await readHeartbeatWakeComments(database.db, "company-one", "issue-one", [], null)).toEqual([]);
     expect(database.scopes[1]).toEqual(expect.arrayContaining(["company-one", "comment-one"]));
     expect(database.select).toHaveBeenCalledTimes(2);
   });
