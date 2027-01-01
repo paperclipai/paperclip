@@ -65,6 +65,9 @@ describe("buildCustomerOAuthAgentSetupPrompt", () => {
     expect(writePrompt).toContain("- tweet.write");
     expect(writePrompt).toContain("- offline.access");
     expect(writePrompt).not.toContain("- dm.read");
+    expect(writePrompt).toContain("CAPTCHA");
+    expect(writePrompt).toContain("Never print, echo, log, save to disk, or screenshot any secret values");
+    expect(writePrompt).toContain("never log, save to disk, or screenshot the Client secret");
 
     const readPrompt = buildCustomerOAuthAgentSetupPrompt({
       entry,
@@ -196,5 +199,95 @@ describe("CustomerOAuthAgentSetup", () => {
     expect(host.querySelector('[data-testid="agent-oauth-client-ready"]')?.textContent).toContain(
       "Your agent configured the X OAuth client",
     );
+  });
+
+  it("reloads and re-delivers credentials when switching between X access methods", async () => {
+    const entry = getConnectableAppDefinition("x")!;
+    const writeMethod = entry.methods.find((candidate) => candidate.key === "customer-write-oauth")!;
+    const readMethod = entry.methods.find((candidate) => candidate.key === "customer-read-oauth")!;
+    const onAgentOAuthClientReceived = vi.fn();
+    const progress = {
+      id: "prog-x-switch",
+      companyId: "co-1",
+      purpose: "oauth_connection" as const,
+      subjectId: "x",
+      status: "done" as const,
+      items: [],
+      summary: "Configured X OAuth client.",
+      hasOAuthClient: true,
+      expiresAt: "2099-01-01T00:00:00.000Z",
+      createdAt: "2099-01-01T00:00:00.000Z",
+      updatedAt: "2099-01-01T00:00:01.000Z",
+    };
+    const progressClient = {
+      create: vi.fn().mockResolvedValue({
+        progress,
+        token: "tok-switch",
+        urls: {
+          checklist: "https://paperclip.example.com/api/agent-setup-progress/prog-x-switch/checklist",
+          item: "https://paperclip.example.com/api/agent-setup-progress/prog-x-switch/items/{key}",
+          finish: "https://paperclip.example.com/api/agent-setup-progress/prog-x-switch/finish",
+          oauthClient: "https://paperclip.example.com/api/agent-setup-progress/prog-x-switch/oauth-client",
+        },
+      }),
+      get: vi.fn().mockResolvedValue(progress),
+      getOAuthClient: vi.fn().mockResolvedValue({
+        clientId: "x-switch-client-id",
+        clientSecret: "x-switch-client-secret",
+      }),
+    };
+    const queryClient = new QueryClient();
+    document.body.append(host);
+    root = createRoot(host);
+
+    await act(async () => {
+      root!.render(
+        withQueryClient(
+          <CustomerOAuthAgentSetup
+            entry={entry}
+            method={writeMethod}
+            callbackUrl="https://paperclip.example.com/api/tools/oauth/callback"
+            companyId="co-1"
+            progressAccountId="user-switch"
+            progressClient={progressClient}
+            onAgentOAuthClientReceived={onAgentOAuthClientReceived}
+            manualFields={<div data-testid="manual-oauth-fields">Manual OAuth Form</div>}
+          />,
+          queryClient,
+        ),
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(onAgentOAuthClientReceived).toHaveBeenCalledTimes(1);
+    });
+
+    // Switching from Read & post to Read only keeps the component mounted;
+    // it must reload and re-deliver credentials for the newly selected method.
+    await act(async () => {
+      root!.render(
+        withQueryClient(
+          <CustomerOAuthAgentSetup
+            entry={entry}
+            method={readMethod}
+            callbackUrl="https://paperclip.example.com/api/tools/oauth/callback"
+            companyId="co-1"
+            progressAccountId="user-switch"
+            progressClient={progressClient}
+            onAgentOAuthClientReceived={onAgentOAuthClientReceived}
+            manualFields={<div data-testid="manual-oauth-fields">Manual OAuth Form</div>}
+          />,
+          queryClient,
+        ),
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(onAgentOAuthClientReceived).toHaveBeenCalledTimes(2);
+    });
+    expect(onAgentOAuthClientReceived).toHaveBeenLastCalledWith({
+      clientId: "x-switch-client-id",
+      clientSecret: "x-switch-client-secret",
+    });
   });
 });

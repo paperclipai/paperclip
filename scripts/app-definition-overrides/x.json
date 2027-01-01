@@ -135,6 +135,7 @@
         "customer"
       ],
       "grantKinds": [
+        "organization",
         "user"
       ],
       "capabilityProfile": {

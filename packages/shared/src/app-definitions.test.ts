@@ -6891,7 +6891,7 @@ it("includes X as a hosted MCP connector with Customer OAuth and Bearer Token me
     transport: "mcp_remote",
     auth: "api_key",
     ownershipModes: ["customer"],
-    grantKinds: ["user"],
+    grantKinds: ["organization", "user"],
     riskTier: "S3",
     capabilityProfile: { key: "read" },
     defaults: {
