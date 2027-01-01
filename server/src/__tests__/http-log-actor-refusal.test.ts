@@ -124,6 +124,7 @@ describe("HTTP failure log actor and refusal fields", () => {
         userEmail: "board-user@example.com",
         runId: "unverified-run-header",
       };
+      recordVerifiedHttpCaller(req, { type: "board", source: "session", userId: "user-9" });
       next(
         new HttpError(403, "Board user is not a member of this company", {
           code: "company_membership_required",
@@ -144,5 +145,73 @@ describe("HTTP failure log actor and refusal fields", () => {
     expect(chunks.join("")).not.toContain("session-canary");
     expect(chunks.join("")).not.toContain("board-user@example.com");
     expect(chunks.join("")).not.toContain("unverified-run-header");
+  });
+
+  it("does not name the operator when credentials were never verified", async () => {
+    const { chunks, stream } = captureLogs();
+    const app = express();
+    app.use(
+      createHttpLogger(pino({ redact: [...HTTP_LOG_REDACT_PATHS] }, stream)),
+    );
+    app.post("/api/companies/:companyId/goals", (req, _res, next) => {
+      (req as any).actor = {
+        type: "board",
+        source: "local_implicit",
+        userId: "local-board",
+      };
+      next(
+        new HttpError(401, "Invalid credentials", {
+          code: "invalid_credentials",
+        }),
+      );
+    });
+    app.use(errorHandler);
+
+    const response = await request(app).post(
+      "/api/companies/company-1/goals",
+    );
+
+    expect(response.status).toBe(401);
+    const line = failureLine(chunks);
+    expect(line.actor).toBeUndefined();
+    expect(line.refusal).toEqual({
+      status: 401,
+      code: "invalid_credentials",
+      message: "Invalid credentials",
+    });
+    expect(chunks.join("")).not.toContain("local-board");
+  });
+
+  it("redacts bearer tokens and caps refusal message length", async () => {
+    const { chunks, stream } = captureLogs();
+    const app = express();
+    app.use(
+      createHttpLogger(pino({ redact: [...HTTP_LOG_REDACT_PATHS] }, stream)),
+    );
+    app.post("/api/companies/:companyId/issues", (req, _res, next) => {
+      recordVerifiedHttpCaller(req, {
+        type: "agent",
+        source: "agent_jwt",
+        agentId: "agent-1",
+        companyId: "company-1",
+      });
+      next(
+        new HttpError(403, `Bearer secret-token-value ${"x".repeat(600)}`, {
+          code: "forbidden",
+        }),
+      );
+    });
+    app.use(errorHandler);
+
+    const response = await request(app).post(
+      "/api/companies/company-1/issues",
+    );
+
+    expect(response.status).toBe(403);
+    const line = failureLine(chunks);
+    const refusal = line.refusal as { message: string };
+    expect(refusal.message.startsWith("Bearer [REDACTED] ")).toBe(true);
+    expect(refusal.message).not.toContain("secret-token-value");
+    expect(refusal.message.length).toBeLessThanOrEqual(500);
   });
 });
