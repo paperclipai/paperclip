@@ -5,6 +5,7 @@ import {
   updateAgentPermissionsSchema,
 } from "@paperclipai/shared";
 import {
+  assertHumanOnlyRecordDatabasePermissionGrant,
   defaultAgentPermissions,
   normalizeAgentPermissions,
   permissionsImplyLowTrust,
@@ -150,5 +151,53 @@ describe("agent permissions service", () => {
         canManageRecordDatabases: true,
       }).canManageRecordDatabases,
     ).toBe(true);
+  });
+
+  it("enforces human-only control over canManageRecordDatabases across create, update, and import", () => {
+    expect(() =>
+      assertHumanOnlyRecordDatabasePermissionGrant({
+        actorType: "agent",
+        requestedPermissions: { trustPreset: LOW_TRUST_REVIEW_PRESET, canManageRecordDatabases: true },
+      }),
+    ).toThrow(/Only human board users/);
+
+    expect(() =>
+      assertHumanOnlyRecordDatabasePermissionGrant({
+        actorType: "agent",
+        requestedPermissions: { canManageRecordDatabases: false },
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      assertHumanOnlyRecordDatabasePermissionGrant({
+        actorType: "agent",
+        requestedPermissions: { canManageRecordDatabases: true },
+        savedPermissions: { canManageRecordDatabases: false },
+      }),
+    ).toThrow(/Only human board users/);
+
+    expect(() =>
+      assertHumanOnlyRecordDatabasePermissionGrant({
+        actorType: "agent",
+        requestedPermissions: { canManageRecordDatabases: false },
+        savedPermissions: { canManageRecordDatabases: true },
+      }),
+    ).toThrow(/Only human board users/);
+
+    expect(() =>
+      assertHumanOnlyRecordDatabasePermissionGrant({
+        actorType: "agent",
+        requestedPermissions: { canManageRecordDatabases: true },
+        savedPermissions: { canManageRecordDatabases: true },
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      assertHumanOnlyRecordDatabasePermissionGrant({
+        actorType: "board",
+        requestedPermissions: { canManageRecordDatabases: true },
+        savedPermissions: { canManageRecordDatabases: false },
+      }),
+    ).not.toThrow();
   });
 });

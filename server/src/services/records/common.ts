@@ -58,6 +58,10 @@ import {
   isLowTrustRecordActor,
   isLowTrustRecordScopeAllowed,
 } from "./trust-policy.js";
+import {
+  assertLowTrustCanPutPermissionsInTx,
+  assertLowTrustTeamAccessAllowedInTx,
+} from "./low-trust-db-policy.js";
 
 export type DbOrTx = Db;
 
@@ -1401,12 +1405,22 @@ export async function putPermissionsForDatabase(
         }
       }
       if (actor) {
-        await teamService(tx as unknown as Db).assertTeamGrantsAllowed({
-          companyId: database.companyId,
-          teamIds: teamGrantIds,
-          actor: toAuthorizationActorForRecords(actor, database.companyId),
-          target: { resourceType: "record_database", resourceId: database.id },
-        });
+        if (isLowTrustRecordActor(actor)) {
+          await assertLowTrustTeamAccessAllowedInTx(tx, {
+            companyId: database.companyId,
+            actor,
+            teamIds: teamGrantIds,
+            action: "manage_schema",
+            database: { id: lockedDatabase.id, path: lockedDatabase.path },
+          });
+        } else {
+          await teamService(tx as unknown as Db).assertTeamGrantsAllowed({
+            companyId: database.companyId,
+            teamIds: teamGrantIds,
+            actor: toAuthorizationActorForRecords(actor, database.companyId),
+            target: { resourceType: "record_database", resourceId: database.id },
+          });
+        }
       }
     }
 
@@ -1418,17 +1432,6 @@ export async function putPermissionsForDatabase(
     }
 
     if (isLowTrustRecordActor(actor)) {
-      if (nextAccessMode !== "restricted") {
-        throw forbidden(
-          "Low-trust agents cannot open a record database to company-wide access",
-          {
-            code: "low_trust_mixed_trust_db_write_blocked",
-            databaseId: lockedDatabase.id,
-            databasePath: lockedDatabase.path,
-            action: "manage_schema",
-          },
-        );
-      }
       const candidatePermissionRows: EvaluableRecordDatabasePermission[] = input.permissions.map(
         (grant) => ({
           principalType: grant.principalType,
@@ -1440,26 +1443,13 @@ export async function putPermissionsForDatabase(
           canManageSchema: grant.canManageSchema ?? false,
         }),
       );
-      const grantsStandardTrustReader = await hasStandardTrustAgentReaderOnDatabase(
-        tx,
-        lockedDatabase.companyId,
-        {
-          accessMode: nextAccessMode,
-          ownerTeamId: lockedDatabase.ownerTeamId,
-        },
+      await assertLowTrustCanPutPermissionsInTx(tx, {
+        companyId: lockedDatabase.companyId,
+        actor,
+        database: lockedDatabase,
+        nextAccessMode,
         candidatePermissionRows,
-      );
-      if (grantsStandardTrustReader) {
-        throw forbidden(
-          "Low-trust agents cannot grant standard-trust agents read access to a record database",
-          {
-            code: "low_trust_mixed_trust_db_write_blocked",
-            databaseId: lockedDatabase.id,
-            databasePath: lockedDatabase.path,
-            action: "manage_schema",
-          },
-        );
-      }
+      });
     }
 
     if (nextAccessMode !== lockedDatabase.accessMode) {

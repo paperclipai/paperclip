@@ -1814,11 +1814,14 @@ export async function hasStandardTrustAgentReaderOnDatabase(
     principalType: string;
     principalId: string;
     canRead: boolean;
+    canManageSchema?: boolean;
   }>,
 ): Promise<boolean> {
   if (database.accessMode !== "restricted") return true;
 
-  const readableRows = permissionRows.filter((row) => row.canRead);
+  // `canManageSchema` is read-equivalent because a principal with schema control
+  // can open the database to `company_open` or grant itself `canRead`.
+  const readableRows = permissionRows.filter((row) => row.canRead || Boolean(row.canManageSchema));
   for (const row of readableRows) {
     if (
       row.principalType === "role" &&
@@ -1830,7 +1833,7 @@ export async function hasStandardTrustAgentReaderOnDatabase(
 
   const directlyDeniedAgentIds = new Set<string>(
     permissionRows
-      .filter((row) => row.principalType === "agent" && !row.canRead)
+      .filter((row) => row.principalType === "agent" && !row.canRead && !row.canManageSchema)
       .map((row) => row.principalId),
   );
   const readerAgentIds = new Set<string>(

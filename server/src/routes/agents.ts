@@ -14,7 +14,12 @@ import { enqueueNativeRuntimeResponse } from "../services/native-runtime/native-
 import { agentConfigurationSpec } from "@paperclipai/shared";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
 import { assertAgentAuthorizedSecretRefs } from "../services/agent-secret-bindings.js";
-import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
+import {
+  CEO_HIRING_DENIAL_KEY,
+  assertHumanOnlyRecordDatabasePermissionGrant,
+  ceoHiringDenial,
+  normalizeAgentPermissions,
+} from "../lib/agent-permissions.js";
 import {
   clearUnsupportedThinkingEffortsOnModelChange,
   prepareRuntimeSettingsPatch,
@@ -5440,9 +5445,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
       }
     }
     const hiredAgentId = setupAgentId ?? randomUUID();
-    if (req.actor.type === "agent" && req.body.permissions?.canManageRecordDatabases === true) {
-      throw forbidden("Only human board users can grant record database schema and creation permissions");
-    }
+    assertHumanOnlyRecordDatabasePermissionGrant({
+      actorType: req.actor.type,
+      requestedPermissions: req.body.permissions,
+    });
     const requestedHireConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;
     assertProviderTraceSettingTransition(req, hireInput.runtimeConfig);
     assertNoAgentAdapterConfigMutation(req, requestedHireConfig);
@@ -5830,9 +5836,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const companyId = req.params.companyId as string;
     await assertCanCreateAgentsForCompany(req, companyId, { hiring: true });
     if (req.body.budgetMonthlyCents > 0) assertBoard(req, COMPANY_BUDGETS_PAGE);
-    if (req.actor.type === "agent" && req.body.permissions?.canManageRecordDatabases === true) {
-      throw forbidden("Only human board users can grant record database schema and creation permissions");
-    }
+    assertHumanOnlyRecordDatabasePermissionGrant({
+      actorType: req.actor.type,
+      requestedPermissions: req.body.permissions,
+    });
 
     const company = await db
       .select()
@@ -6118,15 +6125,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
       if (typeof req.body.canCreateAgents === "boolean" && req.body.canCreateAgents !== savedPermissions.canCreateAgents) {
         await assertCanCreateAgentsForCompany(req, existing.companyId, { hiring: true });
       }
-      if (
-        typeof req.body.canManageRecordDatabases === "boolean" &&
-        req.body.canManageRecordDatabases !== savedPermissions.canManageRecordDatabases
-      ) {
-        res.status(403).json({
-          error: "Only human board users can change record database schema and creation permissions",
-        });
-        return;
-      }
+      assertHumanOnlyRecordDatabasePermissionGrant({
+        actorType: req.actor.type,
+        requestedPermissions: req.body,
+        savedPermissions: existing.permissions,
+        role: existing.role,
+      });
     } else {
       await assertBoardCanManageAgentsForCompany(req, existing.companyId);
     }

@@ -2575,6 +2575,33 @@ describe("agent permission routes", () => {
       { actorAgentId: null },
     );
     expect(boardRes.body.permissions.canManageRecordDatabases).toBe(true);
+
+    // CEO agent cannot create or hire a new agent with canManageRecordDatabases: true
+    const ceoCreateRes = await requestApp(ceoApp, (baseUrl) =>
+      request(baseUrl)
+        .post(`/api/companies/${companyId}/agents`)
+        .send({
+          name: "Sneaky Low Trust",
+          role: "engineer",
+          adapterType: "process",
+          permissions: { trustPreset: "low_trust_review", canManageRecordDatabases: true },
+        }),
+    );
+    expect(ceoCreateRes.status).toBe(403);
+    expect(ceoCreateRes.body.error).toContain("human board users");
+
+    const ceoHireRes = await requestApp(ceoApp, (baseUrl) =>
+      request(baseUrl)
+        .post(`/api/companies/${companyId}/agent-hires`)
+        .send({
+          name: "Sneaky Low Trust Hire",
+          role: "engineer",
+          adapterType: "process",
+          permissions: { trustPreset: "low_trust_review", canManageRecordDatabases: true },
+        }),
+    );
+    expect(ceoHireRes.status).toBe(403);
+    expect(ceoHireRes.body.error).toContain("human board users");
   });
 
   it("returns only the inbox mine rows the agent may read", async () => {
