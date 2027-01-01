@@ -2,8 +2,8 @@ import { useMemo } from "react";
 import { PageTabBar } from "@/components/PageTabBar";
 import { Tabs } from "@/components/ui/tabs";
 import { useCompany } from "@/context/CompanyContext";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
+import { useTeamsEnabled } from "@/hooks/useTeamsEnabled";
 import { INSTANCE_SETTINGS_PATH_PREFIX } from "@/lib/instance-settings";
 import { useLocation, useNavigate } from "@/lib/router";
 import { usePluginSlots } from "@/plugins/slots";
@@ -20,7 +20,6 @@ interface CompanySettingsNavItem {
   label: string;
   href: string;
   hiddenKey?: string;
-  hideOnCloud?: boolean;
 }
 
 const builtInPrefixItems: readonly CompanySettingsNavItem[] = [
@@ -35,7 +34,7 @@ const builtInSuffixItems: readonly CompanySettingsNavItem[] = [
   { value: "connections", label: "Connections", href: "/company/settings/connections" },
   { value: "instance-access", label: "Access", href: `${INSTANCE_SETTINGS_PATH_PREFIX}/access`, hiddenKey: "instance.access" },
   { value: "export", label: "Export", href: "/company/export", hiddenKey: "company.export" },
-  { value: "import", label: "Import", href: "/company/import", hiddenKey: "company.import", hideOnCloud: true },
+  { value: "import", label: "Import", href: "/company/import", hiddenKey: "company.import" },
   { value: "instance-experimental", label: "Experimental", href: `${INSTANCE_SETTINGS_PATH_PREFIX}/experimental`, hiddenKey: "instance.experimental" },
   { value: "instance-plugins", label: "System plugins", href: `${INSTANCE_SETTINGS_PATH_PREFIX}/plugins`, hiddenKey: "instance.plugins" },
   { value: "instance-adapters", label: "Adapters", href: `${INSTANCE_SETTINGS_PATH_PREFIX}/adapters`, hiddenKey: "instance.adapters" },
@@ -46,6 +45,7 @@ export type CompanySettingsTab =
   | "export"
   | "import"
   | "members"
+  | "teams"
   | "secrets"
   | "instance-profile"
   | "instance-environments"
@@ -125,6 +125,10 @@ export function getCompanySettingsTab(
     return "members";
   }
 
+  if (matchesSettingsPath(normalizedPath, "/company/settings/teams")) {
+    return "teams";
+  }
+
   if (matchesSettingsPath(normalizedPath, "/company/settings/secrets")) {
     return "secrets";
   }
@@ -147,9 +151,7 @@ export function CompanySettingsNav() {
   const navigate = useNavigate();
   const { selectedCompanyId } = useCompany();
   const { hidden: hiddenSettings } = useHiddenSettings();
-  // Import is floored server-side on cloud-managed instances (403 cloud_managed), so the
-  // tab is suppressed there rather than dead-ending.
-  const isCloud = Boolean(useCloudInstance());
+  const { enabled: teamsEnabled } = useTeamsEnabled();
   const { slots: companySettingsPluginSlots } = usePluginSlots({
     slotTypes: ["companySettingsPage"],
     companyId: selectedCompanyId,
@@ -157,6 +159,9 @@ export function CompanySettingsNav() {
   });
 
   const visibleItems = useMemo<CompanySettingsNavItem[]>(() => {
+    const teamItems: CompanySettingsNavItem[] = teamsEnabled
+      ? [{ value: "teams", label: "Teams", href: "/company/settings/teams" }]
+      : [];
     const pluginItems: CompanySettingsNavItem[] = companySettingsPluginSlots
       .filter((slot) => Boolean(normalizePluginRoutePath(slot.routePath)))
       .map((slot) => {
@@ -168,11 +173,10 @@ export function CompanySettingsNav() {
         };
       });
 
-    return [...builtInPrefixItems, ...pluginItems, ...builtInSuffixItems].filter((item) => {
-      if (item.hideOnCloud && isCloud) return false;
-      return !item.hiddenKey || !hiddenSettings.has(item.hiddenKey);
-    });
-  }, [companySettingsPluginSlots, hiddenSettings, isCloud]);
+    return [...builtInPrefixItems, ...teamItems, ...pluginItems, ...builtInSuffixItems].filter(
+      (item) => !item.hiddenKey || !hiddenSettings.has(item.hiddenKey),
+    );
+  }, [companySettingsPluginSlots, hiddenSettings, teamsEnabled]);
 
   const activeTab = getCompanySettingsTab(location.pathname, companySettingsPluginSlots);
 

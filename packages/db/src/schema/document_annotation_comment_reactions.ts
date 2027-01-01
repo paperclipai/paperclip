@@ -29,7 +29,7 @@ export const documentAnnotationCommentReactions = pgTable(
     ),
     reactionChk: check(
       "document_annotation_comment_reactions_reaction_chk",
-      sql`${table.reaction} in ('done', 'check', 'thumbs_up', 'question')`,
+      sql`${table.reaction} in ('done', 'check', 'thumbs_up', 'question', 'plus', 'heart', 'tada', 'eyes', 'smile', 'rocket')`,
     ),
     actorTypeChk: check(
       "document_annotation_comment_reactions_actor_type_chk",

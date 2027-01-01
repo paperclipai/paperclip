@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
+import { credentialSafeTaskTitle } from "./task-title-secrets.js";
 import {
   activityLog,
   agents,
@@ -263,6 +265,13 @@ export async function askOnIssue(
           ),
         };
       }
+    }
+
+    if ((actor.principalType === "agent" || actor.agentId !== null) && input.humanOnly === true) {
+      throw unprocessable(
+        "Agents cannot set humanOnly on ask_user_questions; omit humanOnly.",
+        { code: "interaction_agent_human_only_disallowed" },
+      );
     }
 
     if (issue.claimTokenHash !== null) {
@@ -907,6 +916,17 @@ async function resolveInteractionOnIssue(
     if (!updatedInteraction) {
       throw conflict("Interaction is already resolved", {
         code: "interaction_already_resolved",
+      });
+    }
+
+    // In a chat, the owner's one-line answer or confirmation decision is a
+    // chat turn. Skipping a question card is not, the same as cancelling it.
+    if (!actor.agentId && !(isAsk && nextStatus === "rejected")) {
+      await emitChatStartedIfFirstOwnerTurn(tx as unknown as Db, {
+        issueId: issue.id,
+        actor: { userId: actor.userId },
+        commentIds: [comment!.id],
+        interactionId: updatedInteraction.id,
       });
     }
 
@@ -1637,9 +1657,9 @@ export function createScheduledBoardPostsWorker(
 
               const issueNumber = company!.issueCounter;
               const identifier = `${company!.issuePrefix}-${issueNumber}`;
-              const { title, description } = splitMessageIntoTitleAndDescription(
-                row.message,
-              );
+              const split = splitMessageIntoTitleAndDescription(row.message);
+              const title = credentialSafeTaskTitle(split.title);
+              const description = split.description;
               const status = row.postOnly ? "backlog" : "todo";
               let issueVisibility: "open" | "private" =
                 ch.visibility === "private" ? "private" : "open";

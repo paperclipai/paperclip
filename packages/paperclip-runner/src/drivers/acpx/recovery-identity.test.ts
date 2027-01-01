@@ -163,6 +163,42 @@ describe("ACPX recovery identity", () => {
     expect(first.runtimeRoot).toBe(isolated.runtimeRoot);
   });
 
+  it("keeps the conversation key across cache moves and binds the other home directories", async () => {
+    const { input } = await recoveryFixture();
+    const home = { HOME: "/home/worker" };
+    const bind = (homeBinding: Record<string, string>) => createAcpxRecoveryBinding({ ...input, homeBinding });
+    const original = await bind(home);
+    for (const cache of ["/home/worker/.cache", "/volume/old", "/volume/new"]) {
+      expect(await bind({ ...home, XDG_CACHE_HOME: cache })).toEqual(original);
+    }
+    for (const key of ["HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"]) {
+      expect((await bind({ ...home, [key]: "/other/path" })).profileSessionKey).not.toBe(original.profileSessionKey);
+    }
+  });
+
+  it.each([
+    ["/home/worker/.cache", "7497054b56a2296d343c868fac8cdfef30c5a05e85180d21fea19884ae88a238"],
+    ["/volume/provider-cache", "79b6ad0260fe854c511b7a03c23b4f604839c500d289f2e29b566590293721bd"],
+  ])("recovers a checkpoint written by the old runner with cache %s", async (cache, hash) => {
+    const { input, binding } = await recoveryFixture();
+    const profile = { ...input.profile, agentProfileVersion: 1, agentServerVersion: "0.73.0",
+      agentRuntimeVersion: "0.3.328", commandDigest: "sha256:9d73d1f0f121fb96cc8badb28c22d5bff02d8582eb2e40360a81c189e1b9422a" };
+    const home = { HOME: "/home/worker", CLAUDE_CONFIG_DIR: "/task/home/.claude" };
+    const profileDigest = `sha256:${hash}`;
+    const expectedRecordId = digest(JSON.stringify({
+      normalizedSessionId: input.normalizedSessionId, permissionMode: input.permissionMode, profileDigest,
+      requestedModel: input.requestedModel, workspaceDigest: binding.workspaceDigest, workspacePath: binding.workspacePath,
+    })).replace("sha256:", "paperclip-");
+    const restore = (homeBinding: Record<string, string>) => createAcpxRecoveryBinding({ ...input, profile, homeBinding, expectedRecordId });
+    const recorded = { profileDigest, profileSessionKey: expectedRecordId };
+    expect(await restore({ ...home, XDG_CACHE_HOME: cache })).toMatchObject(recorded);
+    const moved = await restore({ ...home, XDG_CACHE_HOME: "/new/cache" });
+    if (cache === "/home/worker/.cache") expect(moved).toMatchObject(recorded);
+    else expect(moved.profileSessionKey).not.toBe(expectedRecordId);
+    expect((await restore({ ...home, XDG_CACHE_HOME: cache, CLAUDE_CONFIG_DIR: "/other/account" })).profileSessionKey)
+      .not.toBe(expectedRecordId);
+  });
+
   it("derives one stable, filesystem-safe runtime directory name", () => {
     expect(acpxRuntimeSessionDirectoryName("session/1")).toMatch(
       /^session_1-[0-9a-f]{16}$/,
@@ -282,7 +318,7 @@ describe("ACPX recovery identity", () => {
     ]) {
       expect(() =>
         verifyExpectedAcpxIdentity(changed, fixture.binding, null),
-      ).toThrow(/immutable session configuration/);
+      ).toThrow(expect.objectContaining({ code: "ACPX_PERSISTED_SESSION_IDENTITY_MISMATCH" }));
     }
   });
 

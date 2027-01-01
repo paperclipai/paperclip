@@ -1,0 +1,89 @@
+{
+  "schemaVersion": 1,
+  "slug": "zeplin",
+  "name": "Zeplin",
+  "description": "Connect Zeplin to inspect design projects, screens, components, styleguides, and post screen notes.",
+  "categories": [
+    "developer",
+    "productivity"
+  ],
+  "branding": {
+    "logoUrl": "/brands/apps/zeplin.svg"
+  },
+  "urlPatterns": [
+    "https://app.zeplin.io/*",
+    "https://zeplin.io/*",
+    "https://zpl.io/*"
+  ],
+  "docsUrl": "https://docs.zeplin.dev/reference",
+  "tags": [
+    "design",
+    "handoff",
+    "screens",
+    "components",
+    "styleguides",
+    "rest"
+  ],
+  "agentInstructions": {
+    "id": "zeplin-default-v1",
+    "version": 1,
+    "title": "Zeplin agent instructions",
+    "text": "Before creating a screen note in Zeplin, always inspect the target project and screen first (`zeplin_list_projects`, `zeplin_list_screens`, `zeplin_get_screen`) to confirm the exact project ID, screen ID, and normalized coordinates (`x` and `y` between 0 and 1). Keep note content concise and actionable. If a `zeplin_create_screen_note` call returns an error or `zeplin_outcome_unknown`, inspect the screen or confirm whether the note was created before retrying so you do not post duplicate notes."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://docs.zeplin.dev/reference",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "zeplin_get_current_user",
+      "zeplin_list_projects",
+      "zeplin_get_project",
+      "zeplin_list_screens",
+      "zeplin_get_screen",
+      "zeplin_list_components",
+      "zeplin_list_styleguides"
+    ],
+    "write": [
+      "zeplin_create_screen_note"
+    ],
+    "destructive": []
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Personal Access Token",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Zeplin with a vaulted Personal Access Token over Paperclip's reviewed Zeplin REST v1 adapter.",
+      "defaults": {
+        "serverUrl": "https://api.zeplin.dev/v1"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Personal Access Token",
+          "type": "password",
+          "secret": true,
+          "required": true,
+          "placeholder": "eyJhbGciOiJIUzI1NiIs...",
+          "helperMd": "Create a Zeplin Personal Access Token in Zeplin Account Settings → Developer (https://app.zeplin.io/profile/developer). The token inherits the projects, screens, components, and styleguides accessible to your Zeplin user account; Paperclip cannot expand its provider permissions."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "guidanceMd": "Generate a Personal Access Token at [app.zeplin.io/profile/developer](https://app.zeplin.io/profile/developer) and paste it below. Paperclip stores the token in the encrypted vault and sends it as an `Authorization: Bearer` header to `https://api.zeplin.dev/v1`.",
+      "consoleLinks": {
+        "docs": "https://docs.zeplin.dev/reference",
+        "keys": "https://app.zeplin.io/profile/developer"
+      },
+      "riskTier": "S4"
+    }
+  ]
+}

@@ -1,6 +1,30 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, gt, lte, sql } from "drizzle-orm";
 import { chatEndpointLeases, type Db } from "@paperclipai/db";
+import { preparedStatement } from "./prepared-statements.js";
+
+const claimSlackBoardLeaseStatement = preparedStatement((db) => {
+  const expiresAt = sql`now() + interval '90 seconds'`;
+  return db
+    .insert(chatEndpointLeases)
+    .values({
+      companyId: sql.placeholder("companyId"),
+      endpointId: sql.placeholder("endpointId"),
+      leaseKey: sql.placeholder("leaseKey"),
+      token: sql.placeholder("token"),
+      expiresAt,
+    })
+    .onConflictDoUpdate({
+      target: [chatEndpointLeases.endpointId, chatEndpointLeases.leaseKey],
+      set: { token: sql`${sql.placeholder("token")}`, expiresAt, updatedAt: sql`now()` },
+      setWhere: and(
+        eq(chatEndpointLeases.companyId, sql.placeholder("companyId")),
+        lte(chatEndpointLeases.expiresAt, sql`now()`),
+      ),
+    })
+    .returning({ id: chatEndpointLeases.id })
+    .prepare("chat_slack_board_lease_claim");
+});
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 const TTL_SECONDS = 90;
@@ -30,24 +54,12 @@ export async function withSlackBoardLease<T>(
   const token = randomUUID();
   const leaseKey = `slack-board-work:${scope.actionId}`;
   const expiresAt = sql`now() + interval '90 seconds'`;
-  const [claimed] = await db
-    .insert(chatEndpointLeases)
-    .values({
-      companyId: scope.companyId,
-      endpointId: scope.endpointId,
-      leaseKey,
-      token,
-      expiresAt,
-    })
-    .onConflictDoUpdate({
-      target: [chatEndpointLeases.endpointId, chatEndpointLeases.leaseKey],
-      set: { token, expiresAt, updatedAt: sql`now()` },
-      setWhere: and(
-        eq(chatEndpointLeases.companyId, scope.companyId),
-        lte(chatEndpointLeases.expiresAt, sql`now()`),
-      ),
-    })
-    .returning({ id: chatEndpointLeases.id });
+  const [claimed] = await claimSlackBoardLeaseStatement(db).execute({
+    companyId: scope.companyId,
+    endpointId: scope.endpointId,
+    leaseKey,
+    token,
+  });
   if (!claimed) return;
 
   const controller = new AbortController();

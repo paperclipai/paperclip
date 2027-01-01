@@ -979,6 +979,16 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         return `resolved:${secretRef}`;
       },
     },
+    storageBackends: {
+      async get() {
+        requireCapability(manifest, capabilitySet, "storage.backends.provide");
+        return { enabled: false, effectiveProvider: "local_disk", backend: null };
+      },
+      async prepareSnapshotTarget(input) {
+        requireCapability(manifest, capabilitySet, "storage.backends.provide");
+        throw new Error(`Company BYO storage is not configured in test harness (${input.snapshotKey})`);
+      },
+    },
     activity: {
       async log(entry) {
         requireCapability(manifest, capabilitySet, "activity.log.write");
@@ -1890,6 +1900,9 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
       async requestCheckboxConfirmation(issueId, interaction, companyId, options) {
         return this.createInteraction(issueId, { ...interaction, kind: "request_checkbox_confirmation" }, companyId, options) as Promise<any>;
       },
+      async requestDecisionView(issueId, interaction, companyId, options) {
+        return this.createInteraction(issueId, { ...interaction, kind: "request_decision_view" }, companyId, options) as Promise<any>;
+      },
       async listInteractions(issueId, companyId) {
         requireCapability(manifest, capabilitySet, "issue.interactions.read");
         if (!isInCompany(issues.get(issueId), companyId)) return [];
@@ -1902,7 +1915,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
           throw new Error(`Issue not found: ${issueId}`);
         }
         if (!input.actorUserId) {
-          throw new Error("actorUserId is required to respond to an interaction on behalf of a board user");
+          throw new Error("actorUserId is required to respond to an interaction on behalf of a user");
         }
         const actorUserId = input.actorUserId;
         // Mirror the host's active-human-member write re-verification.
@@ -1936,8 +1949,12 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
           .flat()
           .find((entry) => entry.id === attachmentId);
         if (!attachment || attachment.companyId !== companyId) return null;
-        const maxBytes = typeof options?.maxBytes === "number" && options.maxBytes > 0 ? options.maxBytes : null;
-        if (maxBytes !== null && attachment.byteSize > maxBytes) {
+        const hostMaxBytes = 10 * 1024 * 1024;
+        const requestedMaxBytes =
+          typeof options?.maxBytes === "number" && options.maxBytes > 0 ? options.maxBytes : null;
+        const maxBytes =
+          requestedMaxBytes !== null ? Math.min(requestedMaxBytes, hostMaxBytes) : hostMaxBytes;
+        if (attachment.byteSize > maxBytes) {
           throw new Error(`attachment ${attachment.id} is ${attachment.byteSize} bytes, over the ${maxBytes}-byte cap`);
         }
         const contentBase64 = attachmentContentById.get(attachment.id) ?? "";
@@ -2123,7 +2140,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
           throw new Error(`Approval not found: ${approvalId}`);
         }
         if (!input.actorUserId) {
-          throw new Error("actorUserId is required to decide an approval on behalf of a board user");
+          throw new Error("actorUserId is required to decide an approval on behalf of a user");
         }
         const actorUserId = input.actorUserId;
         assertActiveHumanMemberCanWrite(companyId, actorUserId);

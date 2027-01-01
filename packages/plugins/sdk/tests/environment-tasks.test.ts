@@ -1,5 +1,5 @@
 import {describe,expect,it} from "vitest";
-import {ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS,environmentTaskCredentialSchema,environmentTaskOperationSchema,environmentTaskResultSchema} from "../src/environment-tasks.js";
+import {ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS,environmentTaskCredentialSchema,environmentTaskOperationSchema,environmentTaskResultSchema,parseEnvironmentTaskResult} from "../src/environment-tasks.js";
 const submit={kind:"submit",projectIds:[],bootstrapTicket:"synthetic",runner:{harness:"codex",protocolMin:1,protocolMax:3,runnerId:"runner",leaseId:"lease",runId:"run",sessionId:"session",turnId:"turn",itemId:"item"},
  launch:{runnerVersion:"fixture",runnerDigest:`sha256:${"a".repeat(64)}`,maxOutboxBytes:262144,p0ReserveBytes:65536,lifecyclePolicy:{mode:"warm",idleTimeoutMs:300000}}};
 describe("task lifecycle policy",()=>{
@@ -23,6 +23,28 @@ const prepare = {
     preparedConversation: false, includeCollaborationModeInstructions: false,
   },
 };
+
+it("only accepts a single request for distinct packages offered to this task", () => {
+  const digest = "a".repeat(64);
+  const files = [{ path: "SKILL.md", sha256: digest, mode: 0o444, size: 42 }];
+  const directory = { rootPath: "/worker/input", files };
+  const reference = { index: 1, versionId: "pin", digest, fileCount: 1, totalBytes: 42, archiveSha256: digest, archiveBytes: 128 };
+  const assets = { version: 1, instructions: directory, skills: [directory, { files, package: reference }] };
+  const request = (input: unknown, missing = [1], taskId = "task") => parseEnvironmentTaskResult(
+    environmentTaskOperationSchema.parse(input), "task", { kind: "missing_skill_packages", taskId, missing });
+  const offer = { ...prepare, assets };
+  expect(request(offer)).toMatchObject({ missing: [1] });
+  for (const indices of [[0], [2], [-1], [1, 1], []]) expect(() => request(offer, indices)).toThrow();
+  expect(() => request(offer, [1], "other")).toThrow();
+  expect(() => request(prepare)).toThrow();
+  expect(() => request({ ...offer, assets: { ...assets, archives: [] } })).toThrow();
+  const compact = { ...assets, version: 2, skills: [directory, { package: reference }] };
+  expect(request({ ...offer, assets: compact })).toMatchObject({ missing: [1] });
+  expect(() => request({ ...offer, assets: compact }, [0])).toThrow();
+  expect(() => request({ ...offer, assets: { ...assets, version: 2 } })).toThrow();
+  expect(() => request({ ...offer, assets: { ...compact, version: 1 } })).toThrow();
+  expect(() => request({ ...offer, assets: { ...compact, archives: [] } })).toThrow();
+});
 
 describe("retained source launch fields", () => {
   it("uses the existing source identity and resume reference without a recovery mode", () => {
@@ -138,6 +160,35 @@ describe("Grok launch settings", () => {
 });
 
 describe("provider environment credential allowlist", () => {
+  it("supports all 9 paperclip-runner workspace harnesses across auth-file, claude-env, and provider-env", () => {
+    expect(environmentTaskCredentialSchema.safeParse({ type: "auth-file", provider: "codex", content: "{\"OPENAI_API_KEY\":\"k\"}" }).success).toBe(true);
+    expect(environmentTaskCredentialSchema.safeParse({ type: "claude-env", environment: { ANTHROPIC_API_KEY: "k" } }).success).toBe(true);
+    for (const provider of ["opencode", "grok", "copilot", "antigravity", "pi", "cursor", "kimi"] as const) {
+      expect(ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS).toHaveProperty(provider);
+      expect(ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS[provider as keyof typeof ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS].length).toBeGreaterThan(0);
+    }
+    expect(environmentTaskCredentialSchema.safeParse({
+      type: "provider-env",
+      provider: "pi",
+      environment: { AZURE_OPENAI_API_KEY: "foundry-key", PAPERCLIP_PI_PROVIDERS: "{\"paperclip\":{}}" },
+    }).success).toBe(true);
+    expect(environmentTaskCredentialSchema.safeParse({
+      type: "provider-env",
+      provider: "cursor",
+      environment: { CURSOR_API_KEY: "cursor-key" },
+    }).success).toBe(true);
+    expect(environmentTaskCredentialSchema.safeParse({
+      type: "provider-env",
+      provider: "cursor",
+      environment: { CURSOR_AUTH_TOKEN: "cursor-token" },
+    }).success).toBe(true);
+    expect(environmentTaskCredentialSchema.safeParse({
+      type: "provider-env",
+      provider: "kimi",
+      environment: { KIMI_API_KEY: "kimi-key" },
+    }).success).toBe(true);
+  });
+
   it("accepts every published set and nothing beyond it", () => {
     for (const [provider, sets] of Object.entries(ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS)) {
       for (const set of sets) {
@@ -148,4 +199,15 @@ describe("provider environment credential allowlist", () => {
       }
     }
   });
+});
+
+it("limits optional submission workspace evidence to bounded states", () => {
+  const operation = environmentTaskOperationSchema.parse(submit);
+  const legacy = {kind:"accepted", taskId:"task"};
+  expect(parseEnvironmentTaskResult(operation,"task",legacy)).toEqual(legacy);
+  for (const worktreeState of ["created","reused","recovery","none"]) {
+    const value = {...legacy,worktreeState};
+    expect(parseEnvironmentTaskResult(operation,"task",value)).toEqual(value);
+  }
+  expect(environmentTaskResultSchema.safeParse({...legacy,worktreeState:"private/path"}).success).toBe(false);
 });

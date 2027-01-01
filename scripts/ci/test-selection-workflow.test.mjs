@@ -139,7 +139,7 @@ test("ubuntu-latest uses compact hosted matrices in test_selection and on select
   const awsRefined = refineTestPlan({ plan: serverPlan, head: "a".repeat(40), owners, graphs, runnerProfile: "aws" });
   assert.equal(hostedRefined.manifest.lanes["general-server-without-chat"].shards.length, 8);
   assert.equal(hostedRefined.manifest.lanes.serialized.shards.length, 4);
-  assert.equal(awsRefined.manifest.lanes["general-server-without-chat"].shards.length, 20);
+  assert.equal(awsRefined.manifest.lanes["general-server-without-chat"].shards.length, 28);
   assert.equal(awsRefined.manifest.lanes.serialized.shards.length, 9);
   assert.deepEqual(hostedRefined.plan.jobs.general_tests.hosted_matrix, hostedRefined.plan.jobs.general_tests.matrix);
   assert.deepEqual(hostedRefined.plan.jobs.verify_serialized_server.hosted_matrix, hostedRefined.plan.jobs.verify_serialized_server.matrix);

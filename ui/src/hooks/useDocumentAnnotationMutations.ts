@@ -32,13 +32,11 @@ export function useDocumentAnnotationMutations(options: MutationOptions) {
   }), [session]);
   const queryKey = useMemo(() => options.target.kind === "routine"
     ? queryKeys.routines.documentAnnotations(options.target.routineId, options.target.documentKey, "all")
-    : options.target.kind === "case"
-      ? queryKeys.cases.documentAnnotations(options.target.caseId, options.target.documentKey, "all")
-      : queryKeys.issues.documentAnnotations(options.target.issueId, options.target.documentKey, "all"), [options.target]);
+    : queryKeys.issues.documentAnnotations(options.target.issueId, options.target.documentKey, "all"), [options.target]);
   const invalidateAll = useCallback(() => queryClient.invalidateQueries({
     predicate: (query) => Array.isArray(query.queryKey)
       && query.queryKey[1] === "document-annotations"
-      && query.queryKey[2] === (options.target.kind === "issue" ? options.target.issueId : options.target.kind === "case" ? options.target.caseId : options.target.routineId)
+      && query.queryKey[2] === (options.target.kind === "issue" ? options.target.issueId : options.target.routineId)
       && query.queryKey[3] === options.target.documentKey,
   }), [options.target, queryClient]);
 
@@ -78,12 +76,12 @@ export function useDocumentAnnotationMutations(options: MutationOptions) {
   });
 
   const addReply = useMutation({
-    mutationFn: ({ threadId, body }: { threadId: string; body: string }) => documentAnnotationsApi.addCommentForTarget(options.target, threadId, { body }),
-    onMutate: async ({ threadId, body }) => {
+    mutationFn: ({ threadId, body, askedAgentId }: { threadId: string; body: string; askedAgentId?: string }) => documentAnnotationsApi.addCommentForTarget(options.target, threadId, { body, askedAgentId }),
+    onMutate: async ({ threadId, body, askedAgentId }) => {
       setMutationError(null);
       await queryClient.cancelQueries({ queryKey });
       const previous = queryClient.getQueryData<DocumentAnnotationThreadWithComments[]>(queryKey);
-      const optimistic = buildOptimisticComment(body, threadId, options.target, currentUser.id);
+      const optimistic = { ...buildOptimisticComment(body, threadId, options.target, currentUser.id), ...(askedAgentId ? { askedAgentId } : {}) };
       queryClient.setQueryData<DocumentAnnotationThreadWithComments[]>(queryKey, (current) => (current ?? []).map((thread) =>
         thread.id === threadId ? { ...thread, comments: [...thread.comments, optimistic], updatedAt: optimistic.createdAt } : thread));
       return { previous };
@@ -332,10 +330,10 @@ function messageFor(error: unknown, fallback: string) { return error instanceof 
 function optimisticId(prefix: string) { return `${prefix}-${typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`}`; }
 function buildOptimisticComment(body: string, threadId: string, target: DocumentAnnotationTarget, userId: string | null): DocumentAnnotationComment {
   const now = new Date();
-  return { id: optimisticId("optimistic-comment"), companyId: "", threadId, issueId: target.kind === "issue" ? target.issueId : null, routineId: target.kind === "routine" ? target.routineId : null, caseId: target.kind === "case" ? target.caseId : null, documentId: "", body, authorType: "user", authorAgentId: null, authorUserId: userId, createdByRunId: null, issueCommentId: null, createdAt: now, updatedAt: now };
+  return { id: optimisticId("optimistic-comment"), companyId: "", threadId, issueId: target.kind === "issue" ? target.issueId : null, routineId: target.kind === "routine" ? target.routineId : null, documentId: "", body, authorType: "user", authorAgentId: null, authorUserId: userId, createdByRunId: null, issueCommentId: null, createdAt: now, updatedAt: now };
 }
 function buildOptimisticThread(body: string, options: MutationOptions, user: { id: string | null }): DocumentAnnotationThreadWithComments {
   const id = optimisticId("optimistic-thread");
   const now = new Date();
-  return { id, issueId: options.target.kind === "issue" ? options.target.issueId : null, routineId: options.target.kind === "routine" ? options.target.routineId : null, caseId: options.target.kind === "case" ? options.target.caseId : null, documentKey: options.target.documentKey, status: "open", anchorState: "active", selectedText: options.pendingAnchor!.selectedText, normalizedStart: options.pendingAnchor!.selector.position.normalizedStart, markdownStart: options.pendingAnchor!.selector.position.markdownStart, originalRevisionId: options.baseRevisionId!, originalRevisionNumber: options.baseRevisionNumber, currentRevisionId: options.baseRevisionId!, currentRevisionNumber: options.baseRevisionNumber, createdByUserId: user.id, createdAt: now, updatedAt: now, comments: [buildOptimisticComment(body, id, options.target, user.id)] } as unknown as DocumentAnnotationThreadWithComments;
+  return { id, issueId: options.target.kind === "issue" ? options.target.issueId : null, routineId: options.target.kind === "routine" ? options.target.routineId : null, documentKey: options.target.documentKey, status: "open", anchorState: "active", selectedText: options.pendingAnchor!.selectedText, normalizedStart: options.pendingAnchor!.selector.position.normalizedStart, markdownStart: options.pendingAnchor!.selector.position.markdownStart, originalRevisionId: options.baseRevisionId!, originalRevisionNumber: options.baseRevisionNumber, currentRevisionId: options.baseRevisionId!, currentRevisionNumber: options.baseRevisionNumber, createdByUserId: user.id, createdAt: now, updatedAt: now, comments: [buildOptimisticComment(body, id, options.target, user.id)] } as unknown as DocumentAnnotationThreadWithComments;
 }

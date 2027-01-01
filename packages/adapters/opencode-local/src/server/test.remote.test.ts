@@ -266,4 +266,44 @@ describe("opencode remote environment diagnostics", () => {
       "/remote/workspace/.paperclip-runtime/runs/test/workspace/.paperclip-runtime/opencode/xdgConfig",
     );
   });
+
+  it("reports a failed upload to an SSH environment as a failed check instead of throwing", async () => {
+    // An SSH transport that drops during the probe upload (for example a
+    // Tailscale-proxied host closing the connection) is an environment
+    // finding. Throwing turned the Test request into an unhandled 500.
+    prepareAdapterExecutionTargetRuntime.mockRejectedValueOnce(
+      new Error("Connection closed by UNKNOWN port 65535"),
+    );
+    const remoteTarget: AdapterExecutionTarget = {
+      kind: "remote",
+      transport: "ssh",
+      remoteCwd: "/home/agent/workspace",
+      spec: {
+        host: "agent-host",
+        port: 22,
+        username: "agent",
+        remoteWorkspacePath: "/home/agent/workspace",
+        remoteCwd: "/home/agent/workspace",
+        privateKey: null,
+        knownHosts: null,
+        strictHostKeyChecking: false,
+      },
+    };
+
+    const result = await testEnvironment({
+      companyId: "company-1",
+      adapterType: "paperclip_runner",
+      config: { model: "openrouter/deepseek/deepseek-v4-flash-0731", env: { XDG_CONFIG_HOME: configHome } },
+      executionTarget: remoteTarget,
+      environmentName: "Tailnet host",
+    });
+
+    expect(result.status).toBe("fail");
+    const check = result.checks.find(entry => entry.code === "opencode_environment_unprepared");
+    expect(check).toMatchObject({ level: "error" });
+    // The raw transport text can name hosts and ports; keep it out of the result.
+    expect(JSON.stringify(result.checks)).not.toContain("65535");
+    expect(runAdapterExecutionTargetProcess).not.toHaveBeenCalled();
+    expect(ensureAdapterExecutionTargetCommandResolvable).not.toHaveBeenCalled();
+  });
 });

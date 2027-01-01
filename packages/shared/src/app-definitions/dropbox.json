@@ -1,0 +1,59 @@
+{
+  "schemaVersion": 1,
+  "slug": "dropbox",
+  "name": "Dropbox",
+  "description": "Browse, search, organize, and share Dropbox files and folders from your Paperclip agents.",
+  "categories": [
+    "productivity",
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/dropbox.svg"
+  },
+  "urlPatterns": [
+    "https://www.dropbox.com/*",
+    "https://api.dropboxapi.com/*"
+  ],
+  "docsUrl": "https://www.dropbox.com/developers/documentation/http/documentation",
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Dropbox",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Dropbox files and folders with a Dropbox App access token.",
+      "defaults": {
+        "serverUrl": "https://api.dropboxapi.com/2"
+      },
+      "guidanceMd": "In the Dropbox App Console (https://www.dropbox.com/developers/apps), open or create a Scoped Access app with `account_info.read`, `files.metadata.read`, `files.metadata.write`, `files.content.read`, `files.content.write`, and `sharing.write` permissions, then click Generate access token and paste it here. Paperclip stores the token in its encrypted vault.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Dropbox access token",
+          "type": "password",
+          "required": true,
+          "placeholder": "sl.u....",
+          "secret": true,
+          "helperMd": "Generate a Dropbox Scoped Access app token in the Dropbox App Console (Settings -> OAuth 2 -> Generated access token) with account_info.read, files.metadata.read/write, files.content.read/write, and sharing.write."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://www.dropbox.com/developers/apps",
+        "docs": "https://www.dropbox.com/developers/documentation/http/documentation"
+      }
+    }
+  ]
+}

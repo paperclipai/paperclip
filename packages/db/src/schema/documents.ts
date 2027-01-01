@@ -1,7 +1,9 @@
-import { pgTable, uuid, text, integer, timestamp, index, jsonb } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
+import { check, pgTable, uuid, text, integer, timestamp, index, jsonb } from "drizzle-orm/pg-core";
 import type { SourceTrustMetadata } from "@paperclipai/shared";
 import { companies } from "./companies.js";
 import { agents } from "./agents.js";
+import { teams } from "./teams.js";
 
 export const documents = pgTable(
   "documents",
@@ -10,6 +12,8 @@ export const documents = pgTable(
     companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
     title: text("title"),
     format: text("format").notNull().default("markdown"),
+    visibility: text("visibility").notNull().default("open"),
+    ownerTeamId: uuid("owner_team_id").references(() => teams.id, { onDelete: "set null" }),
     latestBody: text("latest_body").notNull(),
     latestRevisionId: uuid("latest_revision_id"),
     latestRevisionNumber: integer("latest_revision_number").notNull().default(1),
@@ -25,6 +29,10 @@ export const documents = pgTable(
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => ({
+    visibilityCheck: check("documents_visibility_check", sql`${table.visibility} in ('open', 'private')`),
+    companyOwnerTeamIdx: index("documents_company_owner_team_idx")
+      .on(table.companyId, table.ownerTeamId)
+      .concurrently(),
     companyUpdatedIdx: index("documents_company_updated_idx").on(table.companyId, table.updatedAt),
     companyCreatedIdx: index("documents_company_created_idx").on(table.companyId, table.createdAt),
     titleSearchIdx: index("documents_title_search_idx").using("gin", table.title.op("gin_trgm_ops")),

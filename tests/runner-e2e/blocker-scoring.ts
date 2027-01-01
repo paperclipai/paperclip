@@ -40,7 +40,7 @@ export function gradeBlocker(input: {
   check("human-wait", !!waiting && waiting.issue.status === "in_review" &&
     waiting.interactions.filter(i => i.status === "pending").length === 1 && !!question &&
     !question.addresseeAgentId && question.continuationPolicy === "wake_assignee" &&
-    (question.effectiveResolverPolicy ?? question.resolverPolicy) === "human_only",
+    (question.kind === "ask_user_questions" || (question.effectiveResolverPolicy ?? question.resolverPolicy) === "human_only"),
     "One saved human-input interaction must keep the original task in review and wake its assignee.");
   if (input.caseId === "requester-scope") check("requester-can-answer", !!question &&
     !!waiting?.issue.createdByUserId &&

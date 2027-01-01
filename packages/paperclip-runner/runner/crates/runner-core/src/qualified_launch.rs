@@ -16,6 +16,13 @@ pub fn set_trusted_launch_root(root: TrustedLaunchRoot) {
     let _ = TRUSTED_LAUNCH_ROOT.set(root);
 }
 
+/// Return the canonical verified `--trusted-launch-root` directory if one was
+/// accepted at startup, so trusted sidecar processes (such as the ACPX sidecar)
+/// can apply the same kernel-enforced immutable-ROM admission checks.
+pub fn trusted_launch_root_path() -> Option<&'static Path> {
+    TRUSTED_LAUNCH_ROOT.get().map(TrustedLaunchRoot::path)
+}
+
 /// A directory the host asserts is an immutable, digest-pinned image, such as
 /// the agent computer's Runner ROM. Runner-owned launch artifacts whose open
 /// descriptor lies on that image are executed in place: no sealed copy and no

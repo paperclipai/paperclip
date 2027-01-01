@@ -1,0 +1,94 @@
+{
+  "schemaVersion": 1,
+  "slug": "plausible",
+  "name": "Plausible",
+  "description": "Query privacy-first website traffic, realtime visitors, timeseries, and page/source breakdowns from Plausible Analytics.",
+  "categories": [
+    "analytics",
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/plausible.png"
+  },
+  "urlPatterns": [
+    "https://plausible.io/*"
+  ],
+  "docsUrl": "https://plausible.io/docs/stats-api",
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "quarantineNewEntries": true,
+    "read": [
+      "plausible_get_realtime_visitors",
+      "plausible_get_aggregate",
+      "plausible_get_timeseries",
+      "plausible_get_breakdown"
+    ],
+    "write": [],
+    "destructive": []
+  },
+  "agentInstructions": {
+    "id": "plausible-default-v1",
+    "version": 1,
+    "title": "Plausible Analytics Guidance",
+    "text": "Every Plausible query is scoped to the site domain configured on the connection; specify ordered YYYY-MM-DD,YYYY-MM-DD date ranges when using custom periods, request only the metrics needed, and report failed or empty stats calls honestly without fabricating traffic figures."
+  },
+  "methods": [
+    {
+      "key": "plausible-api-key",
+      "label": "Connect Plausible",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Query Plausible Analytics stats for a configured site domain using a Stats API key.",
+      "defaults": {
+        "serverUrl": "https://plausible.io/api/v1/stats"
+      },
+      "guidanceMd": "Create a Stats API key in [Plausible Settings → API Keys](https://plausible.io/settings/api-keys) and enter the exact site domain you want agents to query. Paperclip stores the key in your encrypted vault.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Plausible Stats API Key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Plausible Stats API key",
+          "secret": true,
+          "helperMd": "Create a Stats API key in Plausible Settings → API Keys (https://plausible.io/settings/api-keys). Paperclip stores it in its encrypted vault."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "tenantFields": [
+        {
+          "key": "siteId",
+          "label": "Plausible site domain",
+          "type": "text",
+          "required": true,
+          "placeholder": "example.com",
+          "helperMd": "Enter the exact site domain registered in Plausible (e.g. example.com). Every query stays scoped to this site.",
+          "validation": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9.-]{1,252}$",
+            "maxLength": 253
+          }
+        }
+      ],
+      "consoleLinks": {
+        "keys": "https://plausible.io/settings/api-keys",
+        "docs": "https://plausible.io/docs/stats-api"
+      }
+    }
+  ]
+}

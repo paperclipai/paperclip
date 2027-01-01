@@ -94,6 +94,20 @@ function context(
 }
 
 describe("runtime context materialization", () => {
+  it("prepares launch configuration without local skill trees only when Core defers delivery", async () => {
+    const root = await mkdtemp(join(tmpdir(), "codex-deferred-"));
+    roots.push(root);
+    const request = {
+      context: context(join(root, "remote-only"), join(root, "instructions")),
+      codexHome: join(root, "codex-home"),
+      sourceCodexHome: join(root, "host-home"),
+    };
+    await prepareIsolatedCodexHome({ ...request, deferSkills: true });
+    expect(await readFile(join(request.codexHome, "config.toml"), "utf8")).toContain("shell_snapshot = false");
+    await expect(stat(join(request.codexHome, "skills"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(prepareIsolatedCodexHome(request)).rejects.toThrow();
+  });
+
   it("restores the legacy working-copy contract without changing its digest or adding new fields", () => {
     const old = context("/skills", "/instructions");
     old.instructions.workingCopy = { rootPath: "/old-run/copy", entryPath: "AGENTS.md" };
@@ -546,5 +560,62 @@ requires_openai_auth = false
     expect(parse(config).mcp_servers).toBeUndefined();
     expect(config).not.toContain("revoked-previous-release-gateway-token");
     expect(config).not.toContain("assigned-before-relay");
+  });
+
+  it("materializes 25 multi-file flat and nested skills in a single concurrent pass with aligned names and sealed permissions", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-runtime-25skills-"));
+    roots.push(root);
+    const instructions = join(root, "instructions");
+    await mkdir(instructions);
+    await writeFile(join(instructions, "AGENTS.md"), "Instructions\n");
+    const base = context(join(root, "placeholder"), instructions);
+    const skills: NativeRuntimeContextSnapshot["skills"] = [];
+    for (let i = 0; i < 25; i += 1) {
+      const skillDir = join(root, `skill-src-${i}`);
+      await mkdir(join(skillDir, "scripts"), { recursive: true });
+      await mkdir(join(skillDir, "references"), { recursive: true });
+      await writeFile(
+        join(skillDir, "SKILL.md"),
+        `---\nname: original-${i}\ndescription: Skill ${i}\n---\n# Skill ${i}\n`,
+      );
+      await writeFile(join(skillDir, "scripts", "run.sh"), `#!/bin/sh\necho ${i}\n`, { mode: 0o755 });
+      await writeFile(join(skillDir, "references", "guide.md"), `Guide ${i}\n`);
+      const runtimeName = i % 5 === 0 ? `team-${i}/skill-${i}` : `skill-${i}`;
+      skills.push({
+        ...base.skills[0]!,
+        key: `company/skill-${i}`,
+        runtimeName,
+        bundle: { ...base.skills[0]!.bundle, rootPath: skillDir },
+      });
+    }
+    const snapshotValue = { ...base, skills };
+    const snapshot: NativeRuntimeContextSnapshot = {
+      ...snapshotValue,
+      aggregateDigest: canonicalNativeRuntimeContextDigest(snapshotValue),
+    };
+    const skillsHome = join(root, "codex-home", "skills");
+    await materializeNativeRuntimeSkills(snapshot, skillsHome);
+
+    for (let i = 0; i < 25; i += 1) {
+      const runtimeName = i % 5 === 0 ? `team-${i}/skill-${i}` : `skill-${i}`;
+      const skillPath = join(skillsHome, runtimeName);
+      const skillMd = await readFile(join(skillPath, "SKILL.md"), "utf8");
+      const expectedName = runtimeName.includes("/") ? `"${runtimeName}"` : runtimeName;
+      expect(skillMd).toContain(`name: ${expectedName}\n`);
+      expect((await stat(join(skillPath, "SKILL.md"))).mode & 0o222).toBe(0);
+      expect((await stat(join(skillPath, "scripts", "run.sh"))).mode & 0o777).toBe(0o555);
+      expect((await stat(skillPath)).mode & 0o222).toBe(0);
+      expect(await readFile(join(skillPath, "references", "guide.md"), "utf8")).toBe(`Guide ${i}\n`);
+    }
+
+    await symlink(join(root, "instructions", "AGENTS.md"), join(skills[20]!.bundle.rootPath, "evil-link"));
+    const failedHome = join(root, "codex-home-failed", "skills");
+    await expect(materializeNativeRuntimeSkills(snapshot, failedHome)).rejects.toThrow(
+      "runtime context asset contains a symlink: evil-link",
+    );
+    await expect(stat(failedHome)).rejects.toThrow();
+    expect(
+      (await readdir(dirname(failedHome))).filter((entry) => entry.startsWith(".paperclip-skills-staging-")),
+    ).toEqual([]);
   });
 });

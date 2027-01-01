@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createServer } from "node:http";
 import { execFile } from "node:child_process";
-import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const args = process.argv.slice(2);
@@ -218,7 +218,7 @@ async function connectPaperclipMcp() {
   }
 }
 
-async function callFirstPaperclipTool() {
+async function callFirstPaperclipTool(modelName) {
   if (!mcp?.url) return;
   await mcpRequest("initialize", {
     protocolVersion: "2025-03-26",
@@ -229,13 +229,14 @@ async function callFirstPaperclipTool() {
   mcpEvidence.tools = (listed.result?.tools ?? []).map((entry) => entry.name);
   const tool = listed.result?.tools?.find(
     (entry) =>
+      (!modelName || `paperclip_${entry.name}` === modelName) &&
       !["paperclip_finish", "paperclip_block"].includes(entry.name) &&
       (entry.inputSchema?.required?.length ?? 0) === 0,
   );
   if (tool)
     mcpEvidence.calls.push(
       await mcpRequest("tools/call", {
-        name: `paperclip_${tool.name}`,
+        name: modelName ? tool.name : `paperclip_${tool.name}`,
         arguments: {},
       }),
     );
@@ -355,6 +356,13 @@ async function callTerminalTool(promptBody, signal) {
   return first;
 }
 
+// Like OpenCode, the fixture stores a prompt's user message before it runs it.
+const storedMessagesPath = () => join(process.env.XDG_DATA_HOME, "fake-stored-messages.ndjson");
+async function storeUserMessage() {
+  const count = (await readFile(storedMessagesPath(), "utf8").catch(() => "")).split("\n").filter(Boolean).length;
+  await appendFile(storedMessagesPath(), `msg-user-${count + 1}\n`);
+}
+
 const server = createServer(async (request, response) => {
   if (request.headers.authorization !== expectedAuth)
     return json(response, 401, { error: "unauthorized" });
@@ -393,6 +401,16 @@ const server = createServer(async (request, response) => {
   if (request.method === "GET" && request.url === `/session/${session.id}`) {
     const stored = await readFile(join(process.env.XDG_DATA_HOME, "fake-session.json"), "utf8").catch(() => null);
     return stored === null ? json(response, 404, { error: "session not found" }) : json(response, 200, JSON.parse(stored));
+  }
+  if (
+    request.method === "GET" &&
+    request.url === `/session/${session.id}/message?limit=1`
+  ) {
+    // The stored history, not the request log: a prompt can be received
+    // without being stored.
+    const stored = (await readFile(storedMessagesPath(), "utf8").catch(() => "")).split("\n").filter(Boolean);
+    return json(response, 200, stored.length === 0 ? []
+      : [{ info: { id: stored.at(-1), sessionID: session.id, role: "user" }, parts: [] }]);
   }
   if (
     request.method === "GET" &&
@@ -529,6 +547,13 @@ const server = createServer(async (request, response) => {
           error: "OpenCode 1.18 prompt model fields must be top-level",
         });
       }
+      // A one-shot controlled fault: OpenCode received the prompt and stopped
+      // answering, either before or after it stored the user message.
+      const faultPath = join(process.env.XDG_DATA_HOME, "fake-prompt-fault");
+      const fault = (await readFile(faultPath, "utf8").catch(() => "")).trim();
+      if (fault) await rm(faultPath, { force: true });
+      if (fault !== "hang_before_store") await storeUserMessage();
+      if (fault === "hang_before_store" || fault === "hang_after_store") return;
       promptTurnSeq += 1;
       json(response, 204, null);
       if (lateStragglerRemaining > 0) {
@@ -602,11 +627,44 @@ const server = createServer(async (request, response) => {
           emit({ type: "session.idle", properties: { sessionID: session.id } });
           return;
         }
+        if (String(parsedPrompt.message ?? parsedPrompt.task?.prompt ?? "").includes("compaction-mid-turn")) {
+          const compactUserID = "msg_compact_user_1";
+          const compactMsgID = "msg_compact_summary_1";
+          const compactPartID = "prt_compact_summary_1";
+          emit({ type: "message.updated", properties: { sessionID: session.id, info: { id: compactUserID, sessionID: session.id, role: "user" } } });
+          emit({ type: "message.part.updated", properties: { sessionID: session.id, part: { id: "prt_compact_marker_1", messageID: compactUserID, sessionID: session.id, type: "compaction", auto: true } } });
+          emit({ type: "message.updated", properties: { sessionID: session.id, info: { id: compactMsgID, sessionID: session.id, role: "assistant", parentID: compactUserID, mode: "compaction", agent: "compaction", summary: true, time: { created: Date.now() } } } });
+          emit({ type: "message.part.updated", properties: { sessionID: session.id, part: { id: compactPartID, messageID: compactMsgID, sessionID: session.id, type: "text", text: "## Goal\nInternal summary" } } });
+          emit({ type: "message.updated", properties: { sessionID: session.id, info: { id: compactMsgID, sessionID: session.id, role: "assistant", parentID: compactUserID, mode: "compaction", agent: "compaction", summary: true, finish: "stop", tokens: { input: 1000, output: 200, reasoning: 0, cache: { read: 0, write: 0 } }, time: { created: Date.now() - 100, completed: Date.now() } } } });
+          emit({ type: "session.compacted", properties: { sessionID: session.id } });
+          const finalMsgID = "msg_after_compaction_1";
+          const finalPartID = "prt_after_compaction_1";
+          emit({ type: "message.updated", properties: { sessionID: session.id, info: { id: finalMsgID, sessionID: session.id, role: "assistant", time: { created: Date.now() } } } });
+          emit({ type: "message.part.updated", properties: { sessionID: session.id, part: { id: finalPartID, messageID: finalMsgID, sessionID: session.id, type: "text", text: "Finished after compaction." } } });
+          emit({ type: "message.updated", properties: { sessionID: session.id, info: { id: finalMsgID, sessionID: session.id, role: "assistant", finish: "stop", tokens: { input: 500, output: 20, reasoning: 0, cache: { read: 0, write: 0 } }, time: { created: Date.now() - 50, completed: Date.now() } } } });
+          emit({ type: "session.idle", properties: { sessionID: session.id } });
+          return;
+        }
         if (String(parsedPrompt.message ?? "").includes("oversized-schema-rejection")) {
           const receipt = await mcpRequest("tools/call", {
             name: "paperclip_large_call", arguments: Array(12_000).fill(0),
           });
           await writeFile(join(process.cwd(), "fake-large-rejection-receipt.json"), JSON.stringify(receipt));
+          await callTerminalTool(promptPayload);
+          emit({ type: "session.idle", properties: { sessionID: session.id } });
+          return;
+        }
+        if (String(parsedPrompt.message ?? "").includes("late-review-timing")) {
+          for (let index = 0; index < 64; index++) {
+            await mcpRequest("tools/call", {
+              name: "paperclip_paperclip_call_assigned_tool",
+              arguments: { name: "fixture_read", index },
+            });
+          }
+          await mcpRequest("tools/call", {
+            name: "paperclip_paperclip_call_assigned_tool",
+            arguments: { name: "fixture_review" },
+          });
           await callTerminalTool(promptPayload);
           emit({ type: "session.idle", properties: { sessionID: session.id } });
           return;
@@ -632,7 +690,10 @@ const server = createServer(async (request, response) => {
           emit({ type: "session.idle", properties: { sessionID: session.id } });
           return;
         }
-        if (!String(parsedPrompt.message ?? parsedPrompt.task?.prompt ?? "").includes("current-wake-completion-feedback")) await callFirstPaperclipTool();
+        if (!String(parsedPrompt.message ?? parsedPrompt.task?.prompt ?? "").includes("current-wake-completion-feedback")) await callFirstPaperclipTool(
+          String(parsedPrompt.message ?? parsedPrompt.task?.prompt ?? "").includes("Discover assigned tools via model registry.")
+            ? "paperclip_search_assigned_tools" : undefined,
+        );
         if (String(parsedPrompt.message ?? "").includes("managed-github-operation")) {
           const result = await new Promise(resolve => {
             execFile("gh", ["api", "user"], { timeout: 5000 }, (error, stdout, stderr) => {
@@ -1013,6 +1074,8 @@ const server = createServer(async (request, response) => {
             },
           });
         } else if (finalAfterToolCommentary) {
+          // The MCP receipt can arrive before the queued provider events.
+          await callTerminalTool(promptPayload);
           emit({
             type: "message.part.updated",
             id: "event-tool-commentary",
@@ -1027,21 +1090,22 @@ const server = createServer(async (request, response) => {
               },
             },
           });
-          await callTerminalTool(promptPayload);
-          emit({
-            type: "message.part.updated",
-            id: "event-tool-part",
-            properties: {
-              sessionID: session.id,
-              part: {
-                id: "part-tool",
-                messageID: "message-assistant",
-                type: "tool",
-                tool: "paperclip_paperclip_finish",
-                state: { status: "completed", output: "accepted" },
+          for (const status of ["pending", "running", "completed"]) {
+            emit({
+              type: "message.part.updated",
+              id: `event-tool-part-${status}`,
+              properties: {
+                sessionID: session.id,
+                part: {
+                  id: "part-tool",
+                  messageID: "message-assistant",
+                  type: "tool",
+                  tool: "paperclip_paperclip_finish",
+                  state: { status, output: status === "completed" ? "accepted" : undefined },
+                },
               },
-            },
-          });
+            });
+          }
           emit({
             type: "message.updated",
             id: "event-post-tool-final-message",
@@ -1063,7 +1127,9 @@ const server = createServer(async (request, response) => {
                 id: "part-post-tool-final",
                 messageID: "message-post-tool-final",
                 type: "text",
-                text: "This is the complete substantive answer emitted after the accepted completion tool call.",
+                text: String(parsedPrompt.message).startsWith("review-reply:")
+                  ? parsedPrompt.message.slice("review-reply:final-after-tool-commentary ".length)
+                  : "This is the complete substantive answer emitted after the accepted completion tool call.",
                 time: { start: 3, end: 4 },
               },
             },
@@ -1263,10 +1329,10 @@ const server = createServer(async (request, response) => {
             properties: {
               sessionID: session.id,
               part: {
-                id: "part-1",
+                id: `part-${promptTurnSeq}`,
                 messageID: "message-assistant",
                 type: "text",
-                text: "done [guide](guide.md)",
+                text: String(parsedPrompt.message).startsWith("review-reply:") ? parsedPrompt.message.slice(13) : "done [guide](guide.md)",
                 time: { start: 1, end: 2 },
               },
             },
@@ -1277,7 +1343,7 @@ const server = createServer(async (request, response) => {
             properties: {
               sessionID: session.id,
               part: {
-                id: "part-1",
+                id: `part-${promptTurnSeq}`,
                 messageID: "message-assistant",
                 type: "text",
                 text: "done",

@@ -70,6 +70,28 @@ export function bindManagedNativeCredentialTurn(
   return session;
 }
 
+const launchCredentialSessions = new WeakSet<NativeSession>();
+
+export function removeLaunchCredentialsOnClose(session: NativeSession, remove: () => Promise<void>) {
+  if (launchCredentialSessions.has(session)) return;
+  launchCredentialSessions.add(session);
+  let detached = false, removed = false;
+  const close = session.close.bind(session);
+  const detach = session.detachControllerForRestart?.bind(session);
+  if (detach) {
+    session.detachControllerForRestart = async () => {
+      detached = true;
+      await detach();
+    };
+  }
+  session.close = async (input) => {
+    await close(input);
+    if (detached || removed) return;
+    removed = true;
+    await remove();
+  };
+}
+
 async function completeCredentialTurn(turn: CredentialTurn) {
   if (turn.detached || turn.completed) return;
   turn.completion ??= turn.copyBack().finally(() => { turn.completed = true; });

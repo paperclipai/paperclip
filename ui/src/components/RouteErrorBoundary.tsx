@@ -7,7 +7,7 @@ import {
   onChunkLoadReloadAbandoned,
   reloadForChunkLoadError,
 } from "@/lib/chunk-load-recovery";
-import { captureBrowserException } from "@/lib/sentry";
+import { reportBrowserException } from "@/lib/browser-error-reporter";
 import { PaperclipLoading } from "./AnimatedPaperclipIcon";
 
 type RouteErrorBoundaryInnerProps = {
@@ -60,7 +60,7 @@ class RouteErrorBoundaryInner extends Component<RouteErrorBoundaryInnerProps, Ro
 
   private report(error: unknown, info: ErrorInfo): void {
     console.error("Page render failed", { error, componentStack: info.componentStack });
-    captureBrowserException(error, { boundary: "route", componentStack: info.componentStack });
+    reportBrowserException(error, { boundary: "route", componentStack: info.componentStack });
   }
 
   override componentDidUpdate(prevProps: RouteErrorBoundaryInnerProps): void {

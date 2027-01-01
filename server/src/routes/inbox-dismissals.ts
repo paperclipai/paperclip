@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import { validate } from "../middleware/validate.js";
 import { assertCompanyAccess, getActorInfo } from "./authz.js";
+import { parseOptionalUserIdQuery, resolveUserInboxReadContext } from "./user-inbox-read-authz.js";
 import { inboxDismissalService, logActivity } from "../services/index.js";
 
 const ITEM_KEY_RE = /^(approval|join|run|attention):.+$/;
@@ -41,11 +42,11 @@ const inboxDismissalSchema = z.object({
 
 function requireBoardUser(req: Request, res: Response) {
   if (req.actor.type !== "board") {
-    res.status(403).json({ error: "Board authentication required" });
+    res.status(403).json({ error: "User authentication required" });
     return null;
   }
   if (!req.actor.userId) {
-    res.status(403).json({ error: "Board user context required" });
+    res.status(403).json({ error: "User context required" });
     return null;
   }
   return req.actor.userId;
@@ -57,11 +58,10 @@ export function inboxDismissalRoutes(db: Db) {
 
   router.get("/companies/:companyId/inbox-dismissals", async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
-    const userId = requireBoardUser(req, res);
-    if (!userId) return;
+    const requestedUserId = parseOptionalUserIdQuery(req.query.userId);
+    const ctx = await resolveUserInboxReadContext(db, req, companyId, { requestedUserId });
 
-    const dismissals = await svc.list(companyId, userId);
+    const dismissals = await svc.list(companyId, ctx.userId);
     res.json(dismissals);
   });
 

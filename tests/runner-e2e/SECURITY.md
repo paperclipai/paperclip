@@ -343,8 +343,11 @@ launcher also removes Playwright's default cache in the shared temporary
 directory.
 
 Landlock hides a path by leaving its ancestors ungranted, and an ungranted
-directory accepts no new entries. Agents must keep creating files in `/tmp`, so
-a sandboxed attempt creates its root in `/var/tmp` instead of `/tmp`. The
+directory accepts no new entries. Agents must keep creating files in `/tmp` and
+`/var/tmp` (Codex's SQLite puts temporary files in `/var/tmp` and cannot start
+without it), so a sandboxed attempt creates its root in the highest writable
+directory above the checkout, such as `/home/runner` in CI. Hiding the checkout
+already leaves that directory ungranted. `/var/tmp` is the fallback. The
 agent's workspace, home and Paperclip home stay readable inside that root. If
 harness material would stay under the shared temporary directory or contain the
 agent's state, the launcher fails the attempt in CI and warns elsewhere. The E2E server entry starts each `paperclip-runnerd` (through `spawn`,
@@ -616,22 +619,6 @@ before examining history. The existing credential redactor, private evidence
 packager and task-only screenshot allowlist remain authoritative. Each cell has a
 single attempt, three requested turns and company/agent budget hard stops.
 
-The explicit local case-handoff subscription cells accept `CODEX_AUTH_JSON`
-only as a private subscription fixture input. The launcher redaction set includes its individual
-JSON token values; the server process environment excludes the raw input.
-Fixture setup validates a subscription-shaped payload and writes only a new
-mode-0600 `auth.json` inside the isolated company's mode-0700 production Codex
-home. It rejects redirected roots, API-key payloads and existing login files.
-Teardown removes refreshed company login state along with the disposable
-instance. Login bytes, account identity, provider sessions and raw native event
-payloads are not workflow evidence. The separate API-key receipt cell accepts
-`OPENAI_API_KEY` through the ordinary encrypted company-secret fixture and binds
-only secret references to both provider key aliases. It neither stages nor
-inherits an operator subscription login. The raw key is excluded from child
-server environments and public attempt evidence by the existing credential
-boundary; do not print it or store it in tracked configuration. The original
-arithmetic cell remains subscription-only.
-
 Upstream Codex also records its subscription account ID in `logs_N.sqlite`,
 `state_N.sqlite` (thread ownership), and their WAL/SHM companions. The isolated-home persistence scan permits only that
 identity value in those exact managed runtime log paths, inside an owner-only
@@ -817,19 +804,15 @@ discovery remains under its existing UUID-filtered authorized catalog. This
 identity correction does not release or rerun the exhausted SDK canary, change
 SDK/compiler/scanner behavior, or authorize the other five cases.
 
-The isolated `onboarding.new-company` native1017 candidate keeps its original
-source-company chat and ordinary human company creation. Only its credential
-setup runs in the existing standalone private child. It uses the real saved
-company's public `agents/new` route, same first-agent setup ID, personal
-OpenRouter account grant, exact local environment, native hello and public hire.
-No draft/localStorage write, legacy CLI fallback or source-company account
+The `onboarding.new-company` case keeps its original source-company chat and
+ordinary human company creation. Only its credential setup runs in the existing
+standalone private child. It finishes the onboarding wizard with the setup draft
+that the wizard saved, a personal OpenRouter account granted to that one agent,
+the exact local environment, one Codex hello and one hire. The person then makes
+that agent the CEO. No draft/localStorage write or source-company account
 substitution is allowed. Partial created connection IDs are retained privately
 for public cleanup before the new company is removed. Native probe usage stays
-unknown outside heartbeat accounting, never zero. This candidate includes only
-the focused local native-probe prerequisite from core PR18103; all candidate
-outcomes are separate from frozen39e qualification. Source acceptance is not
-permission to run the unused initial.
-
+unknown outside heartbeat accounting, never zero.
 
 The hiring journey retains `hire-user-message-checks.json` before grading each
 submitted message. Its private receipt contains comment IDs, exact byte counts,

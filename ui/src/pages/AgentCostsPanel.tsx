@@ -2,14 +2,13 @@ import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Coins, DollarSign, PlayCircle, ReceiptText } from "lucide-react";
 import type { CostByAgent, CostByAgentModel } from "@paperclipai/shared";
-import { costsApi } from "../api/costs";
 import { CostAmount } from "../components/CostAmount";
 import { EmptyState } from "../components/EmptyState";
 import { MetricCard } from "../components/MetricCard";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { Button } from "@/components/ui/button";
 import { useDateRange, PRESET_KEYS, PRESET_LABELS } from "../hooks/useDateRange";
-import { queryKeys } from "../lib/queryKeys";
+import { costsByAgentModelQueryOptions, costsByAgentQueryOptions } from "../lib/costs-queries";
 import { billingTypeDisplayName, formatCents, formatTokens, providerDisplayName } from "../lib/utils";
 
 export function agentCostRow(rows: readonly CostByAgent[] | undefined, agentId: string): CostByAgent | null {
@@ -26,20 +25,21 @@ export function AgentCostsPanel({ agentId, agentName, companyId }: { agentId: st
   const { preset, setPreset, customFrom, setCustomFrom, customTo, setCustomTo, from, to, customReady } = useDateRange();
   const reportFrom = ["custom", "mtd", "ytd"].includes(preset) ? from || undefined : undefined;
   const reportTo = preset === "custom" ? to || undefined : preset;
-  const spend = useQuery({
-    queryKey: [...queryKeys.costs(companyId, reportFrom, reportTo), "agent", agentId],
-    queryFn: async () => {
-      const [byAgent, byAgentModel] = await Promise.all([
-        costsApi.byAgent(companyId, from || undefined, to || undefined),
-        costsApi.byAgentModel(companyId, from || undefined, to || undefined),
-      ]);
-      return { row: agentCostRow(byAgent, agentId), models: agentModelCostRows(byAgentModel, agentId) };
-    },
-    enabled: customReady,
-    refetchInterval: 30_000,
+  const enabled = Boolean(companyId) && customReady;
+  const byAgentQuery = useQuery({
+    ...costsByAgentQueryOptions(companyId, reportFrom, reportTo, from || undefined, to || undefined),
+    enabled,
   });
-  const row = spend.data?.row ?? null;
-  const models = spend.data?.models ?? [];
+  const byAgentModelQuery = useQuery({
+    ...costsByAgentModelQueryOptions(companyId, reportFrom, reportTo, from || undefined, to || undefined),
+    enabled,
+  });
+  const row = useMemo(() => agentCostRow(byAgentQuery.data, agentId), [byAgentQuery.data, agentId]);
+  const models = useMemo(() => agentModelCostRows(byAgentModelQuery.data, agentId), [byAgentModelQuery.data, agentId]);
+  const isLoading = byAgentQuery.isLoading || byAgentModelQuery.isLoading;
+  const loadError =
+    (!byAgentQuery.data ? byAgentQuery.error : null) ??
+    (!byAgentModelQuery.data ? byAgentModelQuery.error : null);
   const totalTokens = useMemo(
     () => (row ? row.inputTokens + row.cachedInputTokens + row.outputTokens : 0),
     [row],
@@ -63,9 +63,9 @@ export function AgentCostsPanel({ agentId, agentName, companyId }: { agentId: st
       ) : null}
       {!customReady ? (
         <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p>
-      ) : spend.isLoading ? (
+      ) : isLoading ? (
         <PageSkeleton variant="costs" />
-      ) : spend.error && !spend.data ? (
+      ) : loadError ? (
         <p role="alert" className="text-sm text-destructive">{agentName}'s costs could not be loaded. Please try again shortly.</p>
       ) : !row ? (
         <EmptyState icon={DollarSign} message={`No cost events for ${agentName} in this period.`} />

@@ -80,12 +80,14 @@ env:
   # moves to a new number and meets the same lag. Waiting is cheap; a
   # half-published release is not.
   #
-  # Packages are published and verified one at a time, so the publish jobs'
-  # timeout-minutes went to 150 alongside this: a 30-minute build plus four
-  # packages each lagging the full budget still finishes inside the job,
-  # instead of the job timing out mid-batch and leaving the same
-  # half-published state this budget exists to avoid.
-  NPM_PUBLISH_VERIFY_ATTEMPTS: "180"
+  # Raised to 75 minutes on 2026-12-11 after @paperclipai/server took 56
+  # minutes to become registry-visible during the 2026-12-09 nightly
+  # (09:30:23Z -> 10:26:28Z), timing out the 30-minute budget before tagging
+  # and Docker builds. Visibility polling now runs concurrently across all
+  # packages, so wall-clock polling is bounded by the single slowest package
+  # (75 min) while publish job timeout-minutes stay at 170 (build + publish +
+  # 75-min poll + 20-min install deadline + headroom).
+  NPM_PUBLISH_VERIFY_ATTEMPTS: "450"
   NPM_PUBLISH_VERIFY_DELAY_SECONDS: "10"
 
 jobs:
@@ -150,7 +152,7 @@ jobs:
         env:
           SOURCE_SHA: ${{ inputs.source_ref }}
         run: node trusted/scripts/preview-artifacts.mjs pack source packages "$SOURCE_SHA"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: preview-packages
           overwrite: true
@@ -186,7 +188,7 @@ jobs:
           node-version: 24
       - name: Install npm with trusted publishing support
         run: npm install --global npm@11.18.0 --ignore-scripts
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: preview-packages
           path: preview-packages
@@ -225,6 +227,8 @@ jobs:
           echo "TOOLS_EPOCH=$(date -u +%G-W%V)" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
         with:
+          driver-opts: |
+            image=mirror.gcr.io/moby/buildkit:buildx-stable-1
           buildkitd-config-inline: |
             [registry."docker.io"]
               mirrors = ["mirror.gcr.io"]
@@ -240,13 +244,12 @@ jobs:
           tags: ghcr.io/paperclipai/paperclip:sha-${{ inputs.source_ref }}-cloud
           build-args: |
             CLOUD_BUNDLED_PLUGINS=daytona
-            CLOUD_BUNDLED_SERVER_DEPS=@sentry/node
             PAPERCLIP_BUILD_COMMIT=${{ inputs.source_ref }}
             PAPERCLIP_BUILD_VERSION=0.0.0-preview.g${{ inputs.source_ref }}
             CLI_TOOLS_CACHE_EPOCH=${{ env.TOOLS_EPOCH }}
           labels: |
             org.opencontainers.image.revision=${{ inputs.source_ref }}
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: preview-image
           overwrite: true
@@ -273,7 +276,7 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version: 24
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: preview-image
           path: preview-image
@@ -310,7 +313,7 @@ jobs:
           REQUEST_ID: ${{ inputs.request_id }}
           PREVIEW_MIGRATOR: ${{ inputs.preview_migrator }}
         run: node scripts/preview-artifacts.mjs result "$SOURCE_SHA" "$REQUEST_ID"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stack-deploy-result
           overwrite: true
@@ -338,9 +341,34 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version: 24
+      - name: Check release CI reader app credentials
+        id: release_reader_config
+        if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master'
+        env:
+          APP_ID: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Create read-only GitHub App token for release CI reads
+        id: release_reader_token
+        if: steps.release_reader_config.outputs.configured == 'true'
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          private-key: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-actions: read
+          permission-checks: read
+          permission-metadata: read
       - name: Require successful source checks for this exact master push
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_READ_TOKEN: ${{ steps.release_reader_token.outputs.token || github.token }}
+          GITHUB_TOKEN_SOURCE: ${{ steps.release_reader_token.outputs.token != '' && 'release-ci-reader' || 'github.token' }}
           SOURCE_SHA: ${{ github.sha }}
         run: node scripts/cloud-source-verification.mjs "$SOURCE_SHA"
 
@@ -403,7 +431,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -429,14 +457,14 @@ jobs:
 
       - name: Download exact-source release daemon receipts
         if: needs.release_runner_source.outputs.required == 'true'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: ${{ needs.release_runner_binaries.outputs.runner_artifact_prefix }}-*
           path: ${{ runner.temp }}/release-runner-inputs
           merge-multiple: true
       - name: Download target-owned Linux provider-pack identities
         if: needs.release_runner_source.outputs.required == 'true' && needs.release_runner_binaries.outputs.provider_pack_artifact_prefix != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: ${{ needs.release_runner_binaries.outputs.provider_pack_artifact_prefix }}-*
           path: ${{ runner.temp }}/release-provider-pack-inputs
@@ -469,7 +497,7 @@ jobs:
       # resolution used for this build before release tooling restores the
       # tracked lockfile or rewrites workspace versions.
       - name: Save canary smoke lockfile
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: canary-smoke-lockfile-${{ github.sha }}
           path: pnpm-lock.yaml
@@ -540,7 +568,7 @@ jobs:
       canary_version: ${{ steps.select.outputs.canary_version }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: master
           fetch-depth: 0
@@ -655,21 +683,21 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ needs.select_nightly.outputs.sha }}
           fetch-depth: 0
 
       - name: Download exact-source release daemon receipts
         if: needs.release_runner_source.outputs.required == 'true'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: ${{ needs.release_runner_binaries.outputs.runner_artifact_prefix }}-*
           path: ${{ runner.temp }}/release-runner-inputs
           merge-multiple: true
       - name: Download target-owned Linux provider-pack identities
         if: needs.release_runner_source.outputs.required == 'true' && needs.release_runner_binaries.outputs.provider_pack_artifact_prefix != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: ${{ needs.release_runner_binaries.outputs.provider_pack_artifact_prefix }}-*
           path: ${{ runner.temp }}/release-provider-pack-inputs
@@ -709,9 +737,10 @@ jobs:
       - name: Publish nightly
         env:
           GITHUB_ACTIONS: "true"
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: |
           args=(nightly --skip-verify)
-          if [ "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}" = "true" ]; then
+          if [ "$DRY_RUN" = "true" ]; then
             args+=(--dry-run)
           fi
           ./scripts/release.sh "${args[@]}"
@@ -761,13 +790,15 @@ jobs:
         if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
         env:
           GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.select_nightly.outputs.sha }}
+          SOURCE_CANARY: ${{ needs.select_nightly.outputs.canary_version }}
         run: |
           tag="$(git tag --points-at HEAD | grep '^nightly/v' | head -1)"
           {
             echo "## Nightly published"
             echo ""
-            echo "- Source SHA: \`${{ needs.select_nightly.outputs.sha }}\`"
-            echo "- Source canary: \`${{ needs.select_nightly.outputs.canary_version }}\`"
+            echo "- Source SHA: \`${SOURCE_SHA}\`"
+            echo "- Source canary: \`${SOURCE_CANARY}\`"
             echo "- Published nightly: \`${tag#nightly/v}\`"
             echo "- Docker build dispatched at \`${tag}\`"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -792,7 +823,7 @@ jobs:
       mode: ${{ steps.select.outputs.mode }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: master
           fetch-depth: 0
@@ -944,21 +975,21 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ needs.select_beta.outputs.sha }}
           fetch-depth: 0
 
       - name: Download exact-source release daemon receipts
         if: needs.release_runner_source.outputs.required == 'true'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: ${{ needs.release_runner_binaries.outputs.runner_artifact_prefix }}-*
           path: ${{ runner.temp }}/release-runner-inputs
           merge-multiple: true
       - name: Download target-owned Linux provider-pack identities
         if: needs.release_runner_source.outputs.required == 'true' && needs.release_runner_binaries.outputs.provider_pack_artifact_prefix != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: ${{ needs.release_runner_binaries.outputs.provider_pack_artifact_prefix }}-*
           path: ${{ runner.temp }}/release-provider-pack-inputs
@@ -998,12 +1029,14 @@ jobs:
       - name: Publish beta
         env:
           GITHUB_ACTIONS: "true"
+          BETA_MODE: ${{ needs.select_beta.outputs.mode }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           args=(beta --skip-verify)
-          if [ "${{ needs.select_beta.outputs.mode }}" = "candidate" ]; then
+          if [ "$BETA_MODE" = "candidate" ]; then
             args+=(--from-candidate)
           fi
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
+          if [ "$DRY_RUN" = "true" ]; then
             args+=(--dry-run)
           fi
           ./scripts/release.sh "${args[@]}"
@@ -1054,14 +1087,16 @@ jobs:
         if: ${{ !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.select_beta.outputs.sha }}
+          SOURCE_NIGHTLY: ${{ needs.select_beta.outputs.nightly_version }}
         run: |
           tag="$(git tag --points-at HEAD | grep '^beta/v' | head -1)"
           echo "beta_version=${tag#beta/v}" >> "$GITHUB_OUTPUT"
           {
             echo "## Beta published"
             echo ""
-            echo "- Source SHA: \`${{ needs.select_beta.outputs.sha }}\`"
-            echo "- Source nightly: \`${{ needs.select_beta.outputs.nightly_version }}\`"
+            echo "- Source SHA: \`${SOURCE_SHA}\`"
+            echo "- Source nightly: \`${SOURCE_NIGHTLY}\`"
             echo "- Published beta: \`${tag#beta/v}\`"
             echo "- Docker build dispatched at \`${tag}\`"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -1084,7 +1119,7 @@ jobs:
       pull-requests: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: master
           fetch-depth: 0
@@ -1176,7 +1211,7 @@ jobs:
       notes_ref: ${{ steps.notes.outputs.notes_ref }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: master
           fetch-depth: 0
@@ -1335,21 +1370,21 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           ref: ${{ needs.preflight_stable.outputs.sha }}
 
       - name: Download exact-source release daemon receipts
         if: needs.release_runner_source.outputs.required == 'true'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: ${{ needs.release_runner_binaries.outputs.runner_artifact_prefix }}-*
           path: ${{ runner.temp }}/release-runner-inputs
           merge-multiple: true
       - name: Download target-owned Linux provider-pack identities
         if: needs.release_runner_source.outputs.required == 'true' && needs.release_runner_binaries.outputs.provider_pack_artifact_prefix != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: ${{ needs.release_runner_binaries.outputs.provider_pack_artifact_prefix }}-*
           path: ${{ runner.temp }}/release-provider-pack-inputs
@@ -1381,10 +1416,11 @@ jobs:
       - name: Dry-run stable release
         env:
           GITHUB_ACTIONS: "true"
+          STABLE_DATE: ${{ inputs.stable_date }}
         run: |
           args=(stable --skip-verify --dry-run)
-          if [ -n "${{ inputs.stable_date }}" ]; then
-            args+=(--date "${{ inputs.stable_date }}")
+          if [ -n "$STABLE_DATE" ]; then
+            args+=(--date "$STABLE_DATE")
           fi
           ./scripts/release.sh "${args[@]}"
 
@@ -1403,21 +1439,21 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           ref: ${{ needs.preflight_stable.outputs.sha }}
 
       - name: Download exact-source release daemon receipts
         if: needs.release_runner_source.outputs.required == 'true'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: ${{ needs.release_runner_binaries.outputs.runner_artifact_prefix }}-*
           path: ${{ runner.temp }}/release-runner-inputs
           merge-multiple: true
       - name: Download target-owned Linux provider-pack identities
         if: needs.release_runner_source.outputs.required == 'true' && needs.release_runner_binaries.outputs.provider_pack_artifact_prefix != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: ${{ needs.release_runner_binaries.outputs.provider_pack_artifact_prefix }}-*
           path: ${{ runner.temp }}/release-provider-pack-inputs
@@ -1470,10 +1506,11 @@ jobs:
       - name: Publish stable
         env:
           GITHUB_ACTIONS: "true"
+          STABLE_DATE: ${{ inputs.stable_date }}
         run: |
           args=(stable --skip-verify)
-          if [ -n "${{ inputs.stable_date }}" ]; then
-            args+=(--date "${{ inputs.stable_date }}")
+          if [ -n "$STABLE_DATE" ]; then
+            args+=(--date "$STABLE_DATE")
           fi
           if [ -n "${STABLE_NOTES_FILE:-}" ]; then
             args+=(--notes-file "$STABLE_NOTES_FILE")
@@ -1568,7 +1605,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: master
           fetch-depth: 0

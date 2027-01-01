@@ -13,6 +13,7 @@ export function workspacePreferenceService(db: Db) {
       userId,
       coordinatorWorkspaceEnabled: !(row?.classicWorkspaceEnabled ?? false),
       timeZone: row?.timeZone ?? null,
+      submitWithModEnter: row?.submitWithModEnter ?? null,
       updatedAt: row?.updatedAt.toISOString() ?? null,
     };
   }
@@ -26,6 +27,7 @@ export function workspacePreferenceService(db: Db) {
           classicWorkspaceEnabled: !update.coordinatorWorkspaceEnabled,
         }),
         ...(update.timeZone === undefined ? {} : { timeZone: update.timeZone }),
+        ...(update.submitWithModEnter === undefined ? {} : { submitWithModEnter: update.submitWithModEnter }),
       };
       const result = await db.transaction(async tx => {
         const txDb = tx as unknown as Db;

@@ -28,6 +28,15 @@ describe("OpenCode controller completion feedback", () => {
     await expect(openCodeProxyCompletionFeedback(request)(result, call)).rejects.toThrow("Resolve the pending approval first.");
   });
 
+  it.each(["paperclip_finish", "paperclip_block"])("rejects a stopped %s with a typed cancellation", async tool => {
+    const message = "Paperclip stopped the active provider turn";
+    const request = vi.fn().mockResolvedValue({
+      success: false, outcome: "cancelled", contentItems: [{ type: "inputText", text: message }],
+    });
+    await expect(openCodeProxyCompletionFeedback(request)(result, { ...call, tool }))
+      .rejects.toMatchObject({ name: "OpenCodeStoppedToolError", message });
+  });
+
   it.each([null, { accepted: true }, { success: true }, { success: true, contentItems: [{ type: "inputText", text: "" }] }, { success: true, contentItems: [{ type: "image", text: "accepted" }] }])("fails closed for malformed acceptance %j", async response => {
     await expect(openCodeProxyCompletionFeedback(vi.fn().mockResolvedValue(response))(result, call)).rejects.toThrow(/Completion controller/);
   });

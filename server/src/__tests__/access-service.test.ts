@@ -5,8 +5,10 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   applyPendingMigrations,
+  activityLog,
   agents,
   companySecretBindings,
+  companySecretVersions,
   companySecrets,
   companies,
   companyMemberships,
@@ -14,11 +16,13 @@ import {
   connectionGrantDelegations,
   connectionGrantMembers,
   connectionGrants,
+  googlePendingRevocations,
   instanceUserRoles,
   issues,
   principalPermissionGrants,
   toolAccessAuditEvents,
   toolApplications,
+  toolConnectionContentDeletions,
   toolConnections,
   userSecretDeclarations,
   userSecretDefinitions,
@@ -71,6 +75,9 @@ describeEmbeddedPostgres("access service", () => {
   }, 20_000);
 
   afterEach(async () => {
+    await db.delete(activityLog);
+    await db.delete(toolConnectionContentDeletions);
+    await db.delete(googlePendingRevocations);
     await db.delete(toolAccessAuditEvents);
     await db.delete(userSecretDeclarations);
     await db.delete(companySecretBindings);
@@ -79,6 +86,7 @@ describeEmbeddedPostgres("access service", () => {
     await db.delete(connectionGrants);
     await db.delete(toolConnections);
     await db.delete(toolApplications);
+    await db.delete(companySecretVersions);
     await db.delete(companySecrets);
     await db.delete(userSecretDefinitions);
     await db.delete(issues);
@@ -113,6 +121,31 @@ describeEmbeddedPostgres("access service", () => {
       .where(eq(companyMemberships.id, owner.id))
       .then((rows) => rows[0]!);
     expect(unchanged.membershipRole).toBe("owner");
+  });
+
+  it("keeps an existing grant scope when re-ensuring without a scope", async () => {
+    const { company, owner } = await createCompanyWithOwner(db);
+    const access = accessService(db);
+    const scope = { projects: ["project-1"] };
+    const readGrant = () =>
+      db
+        .select()
+        .from(principalPermissionGrants)
+        .where(
+          and(
+            eq(principalPermissionGrants.companyId, company.id),
+            eq(principalPermissionGrants.principalType, "user"),
+            eq(principalPermissionGrants.principalId, owner.principalId),
+            eq(principalPermissionGrants.permissionKey, "agents:configure"),
+          ),
+        )
+        .then((rows) => rows[0]!);
+
+    await access.setPrincipalPermission(company.id, "user", owner.principalId, "agents:configure", true, null, scope);
+    await access.setPrincipalPermission(company.id, "user", owner.principalId, "agents:configure", true, null);
+    expect((await readGrant()).scope).toEqual(scope);
+    await access.setPrincipalPermission(company.id, "user", owner.principalId, "agents:configure", true, null, null);
+    expect((await readGrant()).scope).toBeNull();
   });
 
   it("rejects role-only updates that would suspend the last active owner", async () => {
@@ -1211,5 +1244,293 @@ describeEmbeddedPostgres("access service", () => {
     expect(grants).toHaveLength(1);
     expect(grants[0]?.scope).toEqual(scopedGrant);
     expect(grants[0]?.grantedByUserId).toBe("custom-grant-author");
+  });
+
+  it("attaches effective per-company permissionKeys in resolveBoardAccess and /api/cli-auth/me matching canUser", async () => {
+    const [{ PERMISSION_KEYS }, { boardAuthService }] = await Promise.all([
+      import("@paperclipai/shared"),
+      import("../services/board-auth.js"),
+    ]);
+    const { company, owner } = await createCompanyWithOwner(db);
+    const access = accessService(db);
+    const boardAuth = boardAuthService(db);
+
+    await access.setPrincipalGrants(
+      company.id,
+      "user",
+      owner.principalId,
+      grantsForHumanRole("owner"),
+      owner.principalId,
+    );
+
+    const admin = await access.ensureMembership(company.id, "user", `admin-${randomUUID()}`, "admin");
+    await access.setPrincipalGrants(company.id, "user", admin.principalId, grantsForHumanRole("admin"), owner.principalId);
+
+    const operator = await access.ensureMembership(company.id, "user", `operator-${randomUUID()}`, "operator");
+    await access.setPrincipalGrants(company.id, "user", operator.principalId, grantsForHumanRole("operator"), owner.principalId);
+
+    const viewer = await access.ensureMembership(company.id, "user", `viewer-${randomUUID()}`, "viewer");
+    await access.setPrincipalGrants(company.id, "user", viewer.principalId, grantsForHumanRole("viewer"), owner.principalId);
+
+    const unbackfilledOwnerId = `unbackfilled-owner-${randomUUID()}`;
+    await db.insert(companyMemberships).values({
+      companyId: company.id,
+      principalType: "user",
+      principalId: unbackfilledOwnerId,
+      status: "active",
+      membershipRole: "owner",
+    });
+
+    const scopedViewerId = `scoped-viewer-${randomUUID()}`;
+    await db.insert(companyMemberships).values({
+      companyId: company.id,
+      principalType: "user",
+      principalId: scopedViewerId,
+      status: "active",
+      membershipRole: "viewer",
+    });
+    await db.insert(principalPermissionGrants).values([
+      {
+        companyId: company.id,
+        principalType: "user",
+        principalId: scopedViewerId,
+        permissionKey: "environments:manage",
+        scope: { environmentId: "env-1" },
+      },
+      {
+        companyId: company.id,
+        principalType: "user",
+        principalId: scopedViewerId,
+        permissionKey: "audit:view_agent_actions",
+        scope: null,
+      },
+    ]);
+
+    for (const userId of [
+      owner.principalId,
+      admin.principalId,
+      operator.principalId,
+      viewer.principalId,
+      unbackfilledOwnerId,
+      scopedViewerId,
+    ]) {
+      const snapshot = await boardAuth.resolveBoardAccess(userId);
+      const membership = snapshot.memberships.find((m) => m.companyId === company.id);
+      expect(membership).toBeDefined();
+      const expectedKeys: string[] = [];
+      for (const key of PERMISSION_KEYS) {
+        if (await access.canUser(company.id, userId, key)) {
+          expectedKeys.push(key);
+        }
+      }
+      expect(membership!.permissionKeys).toEqual(expectedKeys);
+    }
+
+    const instanceAdminViewerId = `instance-admin-viewer-${randomUUID()}`;
+    await db.insert(companyMemberships).values({
+      companyId: company.id,
+      principalType: "user",
+      principalId: instanceAdminViewerId,
+      status: "active",
+      membershipRole: "viewer",
+    });
+    await db.insert(instanceUserRoles).values({
+      userId: instanceAdminViewerId,
+      role: "instance_admin",
+    });
+    const instanceAdminSnapshot = await boardAuth.resolveBoardAccess(instanceAdminViewerId);
+    expect(instanceAdminSnapshot.isInstanceAdmin).toBe(true);
+    expect(instanceAdminSnapshot.memberships[0]!.permissionKeys).toEqual([...PERMISSION_KEYS]);
+
+    const ownerMembership = (await boardAuth.resolveBoardAccess(owner.principalId)).memberships[0]!;
+    expect(ownerMembership.permissionKeys).not.toContain("tools:view_audit");
+    expect(ownerMembership.permissionKeys).not.toContain("audit:view_agent_actions");
+
+    const operatorMembership = (await boardAuth.resolveBoardAccess(operator.principalId)).memberships[0]!;
+    expect(operatorMembership.permissionKeys).toContain("tools:view_audit");
+    expect(operatorMembership.permissionKeys).toContain("audit:view_agent_actions");
+
+    const [{ authUsers }, { default: express }, { default: request }, { actorMiddleware }, { accessRoutes }, { errorHandler }] =
+      await Promise.all([
+        import("@paperclipai/db"),
+        import("express"),
+        import("supertest"),
+        import("../middleware/auth.js"),
+        import("../routes/access.js"),
+        import("../middleware/error-handler.js"),
+      ]);
+    const now = new Date();
+    await db.insert(authUsers).values([
+      {
+        id: operator.principalId,
+        name: "Operator User",
+        email: `operator-${randomUUID()}@example.invalid`,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: instanceAdminViewerId,
+        name: "Stale Stored Admin",
+        email: `admin-${randomUUID()}@example.invalid`,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ]);
+
+    const app = express();
+    app.use(express.json());
+    app.use(
+      actorMiddleware(db, {
+        deploymentMode: "authenticated",
+        resolveSession: async (req) =>
+          req.header("X-Test-User")
+            ? ({
+                session: { id: "test-session" },
+                user: { id: req.header("X-Test-User"), name: "Operator User", email: "op@example.invalid" },
+              } as any)
+            : null,
+      }),
+    );
+    app.use((req, _res, next) => {
+      const cloudUser = req.header("X-Cloud-User");
+      if (cloudUser) {
+        req.actor = {
+          type: "board",
+          userId: cloudUser,
+          source: "cloud_tenant",
+          isInstanceAdmin: req.header("X-Cloud-Admin") === "true",
+          companyIds: [company.id],
+        };
+      }
+      next();
+    });
+    app.use(
+      "/api",
+      accessRoutes(db, {
+        deploymentMode: "authenticated",
+        deploymentExposure: "private",
+        bindHost: "127.0.0.1",
+        allowedHostnames: [],
+      }),
+    );
+    app.use(errorHandler);
+
+    const sessionMe = await request(app).get("/api/cli-auth/me").set("X-Test-User", operator.principalId).expect(200);
+    expect(sessionMe.body.memberships[0].permissionKeys).toContain("tools:view_audit");
+    expect(sessionMe.body.memberships[0].permissionKeys).toContain("audit:view_agent_actions");
+
+    const cloudNonAdminMe = await request(app)
+      .get("/api/cli-auth/me")
+      .set("X-Cloud-User", instanceAdminViewerId)
+      .set("X-Cloud-Admin", "false")
+      .expect(200);
+    expect(cloudNonAdminMe.body.isInstanceAdmin).toBe(false);
+    expect(cloudNonAdminMe.body.memberships[0].permissionKeys).toEqual([]);
+
+    const scopedKey = await boardAuth.createNamedBoardApiKey({
+      userId: operator.principalId,
+      name: "Audit-only key",
+      companyId: company.id,
+      scopes: { actions: ["tools:view_audit"] },
+    });
+    const scopedMe = await request(app)
+      .get("/api/cli-auth/me")
+      .set("Authorization", `Bearer ${scopedKey.token}`)
+      .expect(200);
+    expect(scopedMe.body.memberships[0].permissionKeys).toEqual(["tools:view_audit"]);
+  });
+
+  it("queues personal Google OAuth token revocation before deleting secrets on member suspension, while skipping secrets still shared elsewhere", async () => {
+    const { secretService } = await import("../services/secrets.js");
+    const { company, owner } = await createCompanyWithOwner(db);
+    const member = await db
+      .insert(companyMemberships)
+      .values({
+        companyId: company.id,
+        principalType: "user",
+        principalId: `member-${randomUUID()}`,
+        status: "active",
+        membershipRole: "operator",
+      })
+      .returning()
+      .then((rows) => rows[0]!);
+    const secrets = secretService(db);
+    const [application] = await db.insert(toolApplications).values({
+      companyId: company.id,
+      name: "Google Drive",
+      type: "mcp_http",
+      metadata: { sourceTemplateKey: "google-drive" },
+    }).returning();
+    const [privateConn, sharedConn] = await db.insert(toolConnections).values([
+      {
+        companyId: company.id,
+        applicationId: application!.id,
+        name: "Drive Private",
+        uid: randomUUID(),
+        transport: "mcp_remote",
+        authKind: "oauth",
+        status: "active",
+        config: { sourceTemplateKey: "google-drive", oauth: { strategy: "direct_oauth", tokenUrl: "https://oauth2.googleapis.com/token" } },
+      },
+      {
+        companyId: company.id,
+        applicationId: application!.id,
+        name: "Drive Shared",
+        uid: randomUUID(),
+        transport: "mcp_remote",
+        authKind: "oauth",
+        status: "active",
+        config: { sourceTemplateKey: "google-drive", oauth: { strategy: "direct_oauth", tokenUrl: "https://oauth2.googleapis.com/token" } },
+      },
+    ]).returning();
+    const [privateDef, sharedDef] = await db.insert(userSecretDefinitions).values([
+      { companyId: company.id, key: `tool_oauth.${privateConn!.id}.refresh`, name: "Private refresh", provider: "local_encrypted" },
+      { companyId: company.id, key: `tool_oauth.${sharedConn!.id}.refresh`, name: "Shared refresh", provider: "local_encrypted" },
+    ]).returning();
+    const privateSecret = await secrets.createCurrentUserSecretValue(company.id, member.principalId, { definitionId: privateDef!.id, value: "private-google-refresh-token" });
+    const sharedSecret = await secrets.createCurrentUserSecretValue(company.id, member.principalId, { definitionId: sharedDef!.id, value: "shared-google-refresh-token" });
+    const [privateGrant] = await db.insert(connectionGrants).values([
+      {
+        companyId: company.id,
+        connectionId: privateConn!.id,
+        kind: "user",
+        subjectUserId: member.principalId,
+        status: "active",
+        credentialSecretRefs: [{ secretId: privateSecret.id, versionSelector: "latest", configPath: "oauth.refresh_token", required: false, label: "Refresh" }] as never,
+      },
+      {
+        companyId: company.id,
+        connectionId: sharedConn!.id,
+        kind: "user",
+        subjectUserId: member.principalId,
+        status: "active",
+        credentialSecretRefs: [{ secretId: sharedSecret.id, versionSelector: "latest", configPath: "oauth.refresh_token", required: false, label: "Refresh" }] as never,
+      },
+      {
+        companyId: company.id,
+        connectionId: sharedConn!.id,
+        kind: "organization",
+        status: "active",
+        credentialSecretRefs: [{ secretId: sharedSecret.id, versionSelector: "latest", configPath: "oauth.refresh_token", required: false, label: "Refresh" }] as never,
+      },
+    ]).returning();
+
+    await accessService(db).updateMemberAndPermissions(
+      company.id,
+      member.id,
+      { status: "suspended", grants: [] },
+      owner.principalId,
+    );
+
+    const pending = await db.select().from(googlePendingRevocations).where(eq(googlePendingRevocations.companyId, company.id));
+    expect(pending).toHaveLength(1);
+    expect(pending[0]).toMatchObject({
+      companyId: company.id,
+      connectionId: privateConn!.id,
+      grantId: privateGrant!.id,
+      sourceSecretId: privateSecret.id,
+      profile: "direct_oauth",
+      reason: "grant_revoked",
+    });
   });
 });

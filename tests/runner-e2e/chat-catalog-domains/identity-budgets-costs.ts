@@ -1,5 +1,5 @@
 import { chatCatalogOriginalPhaseDeadline } from "../chat-catalog-contract.js";
-import { expect, type Locator } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 import type { BudgetOverview } from "../../../packages/shared/src/types/budget.js";
 import { checks, entity } from "./internal-support.js";
 import { identityDefinition, identityObservation, identityWorker, observeIdentity, waitForReply, waitForTurnReplyLinks, probeAgentPermission } from "./identity-support.js";
@@ -13,6 +13,12 @@ export async function settledInput(input: Locator, stableMs = 1_000, timeoutMs =
     if (await input.getAttribute("data-e2e-settle-mark").catch(() => null) === "1") return true;
   }
   return false;
+}
+export async function openLinkedBudget(page: Page) {
+  const amount = page.getByPlaceholder("0.00"), budgets = page.getByRole("link", { name: "Budgets", exact: true }).and(page.locator("a[href]"));
+  await expect(amount.or(budgets).first()).toBeVisible();
+  if (!/\/budgets\/?$/.test(new URL(page.url()).pathname) && !(await amount.isVisible())) await budgets.click();
+  await expect(amount).toBeVisible();
 }
 export function gradeBudget(value: unknown) {
   const c = checks(); const o = identityObservation(value);
@@ -40,7 +46,7 @@ export const budgetIdentityCases = [identityDefinition("budgets-costs.set-budget
   const workerConfig = await employeeConfiguration(ctx, worker.id);
   return { worker, other, workerConfig };
 }, gradeBudget, {
-  oracleVersion: "paperclip.chat-catalog.identity.set-budget.v3",
+  oracleVersion: "paperclip.chat-catalog.identity.set-budget.v4",
   sourceFiles: ["chat-catalog-domains/identity-support.ts", "chat-catalog-domains/internal-support.ts", "chat-catalog-domains/identity-budgets-costs.ts", "chat-rendered-links.ts", "chat-scenarios/budgets-costs.yaml"],
   async act(ctx, state) {
     await waitForReply(ctx, chatCatalogOriginalPhaseDeadline(ctx));
@@ -60,7 +66,7 @@ export const budgetIdentityCases = [identityDefinition("budgets-costs.set-budget
     });
     if (!href) throw new Error("The budget guidance did not link the intended Morgan record");
     await ctx.input.page.locator(`[id^="comment-"] a[href=${JSON.stringify(href)}]`).first().click();
-    if (!(await ctx.input.page.getByPlaceholder("0.00").isVisible())) await ctx.input.page.getByRole("link", { name: "Budgets", exact: true }).click();
+    await openLinkedBudget(ctx.input.page);
     // The draft resets whenever the loaded policy changes; fill only after the
     // form shows the currently saved cap, and confirm the typed value stuck.
     const amount = ctx.input.page.getByPlaceholder("0.00");

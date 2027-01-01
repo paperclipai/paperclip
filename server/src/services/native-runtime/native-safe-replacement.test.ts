@@ -1519,5 +1519,37 @@ const support = externalDatabaseUrl
         )[0]?.evidence.continuationDelivery,
       ).toBe("invalidated");
     });
+
+    it("records mid-work session-reset guidance when a fresh session exhausts context after read-only tool work", async () => {
+      const source = await seed(1);
+      await db
+        .update(nativeRunFinalizations)
+        .set({
+          failureDetail: { originalFailureCode: "context_window_exhausted" },
+        })
+        .where(eq(nativeRunFinalizations.runId, source.runId));
+      await appendHeartbeatRunEvent(db, {
+        companyId: source.companyId,
+        runId: source.runId,
+        agentId: source.agentId,
+        eventType: "tool.execution.completed",
+        stream: "system",
+        payload: {
+          name: "get_task_context",
+          executionId: "read-ctx-1",
+          transport: "builtin",
+          status: "completed",
+        },
+      });
+      await reconcileSafeNativeReplacements(db, new Date());
+      const [action] = await db
+        .select()
+        .from(issueRecoveryActions)
+        .where(eq(issueRecoveryActions.sourceIssueId, source.issueId));
+      expect(action).toMatchObject({
+        cause: "context_window_exhausted",
+        nextAction: expect.stringMatching(/filled up after work started/i),
+      });
+    });
   },
 );

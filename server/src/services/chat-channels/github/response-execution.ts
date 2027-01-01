@@ -1,7 +1,7 @@
 import type { Db } from "@paperclipai/db";
 import { githubLatestTaskResponseUrl, githubRunReplyState } from "../../chat-run-publications.js";
 import { baseThreadId, isMainPullThread } from "./response-target.js";
-import { FINISHED_RUN_STATUSES, readGitHubResponseRun, type GitHubResponseRunRead, type GitHubResponseRunState } from "./response-run-state.js";
+import { FINISHED_RUN_STATUSES, readGitHubResponseRun, runReachedOnlyAsObjective, type GitHubResponseRunRead, type GitHubResponseRunState } from "./response-run-state.js";
 export { responseRunColumns as githubResponseRunColumns } from "./response-run-state.js";
 
 export type GitHubResponseExecutionInput = {
@@ -66,13 +66,17 @@ export async function githubResponseExecution(db: Db, input: GitHubResponseExecu
   const run = requestRun ?? (terminal && (ownsLatestRequest || input.issueStatus === "blocked") ? latestRun : null);
   const answersRequest = ownsLatestRequest || !!requestRun;
 
+  // A run that reached this request only as its objective may have replied on
+  // another thread. Only a reply in this request's thread answers it here.
   const reply = run && answersRequest ? await githubRunReplyState(db, {
     companyId: input.companyId, endpointId: input.endpointId, issueId: input.issueId, runId: run.id,
+    threadId: runReachedOnlyAsObjective(run.contextSnapshot, input.sourceMessageId) ? input.threadId : undefined,
   }) : "none";
   const paused = !!run ? input.issueStatus === "blocked" && !answersRequest
     : input.issueStatus === "blocked" && latestRun?.status !== "running";
   const presentationPending = !!run && answersRequest && run.nativePresentationPending && reply === "none";
   const passiveResponseWait = !!run && answersRequest && run.passiveResponseWait && reply === "none";
+  const governedResponseWait = !!run && answersRequest && run.governedResponseWait && reply === "none";
   const unanswered = !!run && !presentationPending && reply === "none" && !paused;
   const latestResponse = unanswered ? await latestResponseNotice(db, { companyId: input.companyId,
     endpointId: input.endpointId, issueId: input.issueId, since: input.deliveryCreatedAt, threadId: input.threadId })
@@ -88,13 +92,13 @@ export async function githubResponseExecution(db: Db, input: GitHubResponseExecu
     : reply === "confirmed" ? "handled"
     : paused ? "paused"
     : latestResponse ? "link"
-    : awaitingContinuation || (run.passiveResponseWait && !isMainPullThread(input.threadId) && !taskFinished) ? "waiting"
+    : awaitingContinuation || ((run.governedResponseWait || (run.passiveResponseWait && !isMainPullThread(input.threadId))) && !taskFinished) ? "waiting"
     : run.responsePublicationFailed ? "publish_failed"
     : run.status === "succeeded" ? "ended" : "stopped";
   const body = outcome === null || outcome === "waiting" ? undefined
     : outcome === "link" ? latestResponse! : STATUS_TEXT[outcome];
   return {
-    body, outcome, paused, reply, running: requestRunning, presentationPending, passiveResponseWait, awaitingContinuation,
+    body, outcome, paused, reply, running: requestRunning, presentationPending, passiveResponseWait, governedResponseWait, awaitingContinuation,
     continuationDeadline: outcome === "waiting" && awaitingContinuation && latestRun ? latestRun.updatedAt.getTime() + GITHUB_CONTINUATION_WAIT_MS : undefined,
     versionAt: run ? new Date(Math.max(run.updatedAt.getTime(), input.deliveryCreatedAt.getTime()))
       : paused ? input.deliveryCreatedAt : undefined,

@@ -1,6 +1,11 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
-import { extractUserMentionIds, type LiveEvent } from "@paperclipai/shared";
+import {
+  extractUserMentionIds,
+  ONBOARDING_CHAT_ORIGIN_KIND,
+  ONBOARDING_FIRST_TASK_ORIGIN_KIND,
+  type LiveEvent,
+} from "@paperclipai/shared";
 import { touchedByUserCondition } from "../services/issue-participation.js";
 
 const TASK_ACTIONS = new Set(["issue.created", "issue.updated", "issue.comment_added"]);
@@ -12,6 +17,10 @@ export async function taskToastEligible(db: Db, event: LiveEvent, userId: string
   const { payload, companyId } = event;
   let issueId: string | null = null;
   if (event.type === "activity.logged" && payload.entityType === "issue" && TASK_ACTIONS.has(String(payload.action))) {
+    // Server-seeded onboarding comments (such as the deterministic welcome
+    // posted when the first agent is hired) must never pop up as toasts over
+    // the wizard or during handoff into the first chat.
+    if (payload.actorType === "system" && payload.actorId === "onboarding") return false;
     issueId = typeof payload.entityId === "string" ? payload.entityId : null;
   } else if (event.type === "heartbeat.run.status" && RUN_STATUSES.has(String(payload.status))) {
     if (typeof payload.runId !== "string") return false;
@@ -23,8 +32,16 @@ export async function taskToastEligible(db: Db, event: LiveEvent, userId: string
 
   const [issue] = await db.select({
     description: issues.description,
+    originKind: issues.originKind,
   }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).limit(1);
   if (!issue) return false;
+  if (
+    event.type === "activity.logged" &&
+    payload.action === "issue.created" &&
+    (issue.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND || issue.originKind === ONBOARDING_CHAT_ORIGIN_KIND)
+  ) {
+    return false;
+  }
   if (extractUserMentionIds(issue.description ?? "").includes(userId)) return true;
   // Keep the correlated predicate in WHERE, as in Mine. Drizzle strips table
   // qualifiers from SQL selections, which would bind inner IDs incorrectly.

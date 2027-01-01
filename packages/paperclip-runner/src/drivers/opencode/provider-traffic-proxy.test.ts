@@ -26,7 +26,11 @@ describe("OpenCode provider proxy traffic", () => {
     await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve));
     const address = upstream.address();
     if (!address || typeof address === "string") throw new Error("Missing fixture address");
-    const proxy = await startOpenCodeProviderProxy(`http://127.0.0.1:${address.port}/v1`, "", "team/model", {});
+    const proxy = await startOpenCodeProviderProxy(
+      { protocol: "openai_compatible_gateway", baseUrl: `http://127.0.0.1:${address.port}/v1`, key: "", localBasePath: "/v1" },
+      "team/model",
+      {},
+    );
     const request = (content: string) => {
       const body = JSON.stringify({ model: "team/model", stream: true, messages: [{ role: "user", content }] });
       return { body, response: fetch(`${proxy.baseURL}/chat/completions`, {
@@ -79,7 +83,11 @@ describe("OpenCode provider proxy traffic", () => {
   });
 
   it("does not count a request the proxy rejects before calling the provider", async () => {
-    const proxy = await startOpenCodeProviderProxy("http://127.0.0.1:9/v1", "", "team/model", {});
+    const proxy = await startOpenCodeProviderProxy(
+      { protocol: "openai_compatible_gateway", baseUrl: "http://127.0.0.1:9/v1", key: "", localBasePath: "/v1" },
+      "team/model",
+      {},
+    );
     try {
       const response = await fetch(`${proxy.baseURL}/chat/completions`, {
         method: "POST", headers: { Authorization: `Bearer ${proxy.token}`, "Content-Type": "application/json" },

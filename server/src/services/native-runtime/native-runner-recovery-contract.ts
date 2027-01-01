@@ -1,6 +1,28 @@
 export const REMOTE_RUNNER_RECONNECT_GRACE_MS = 7 * 60_000;
 export const REMOTE_CONTROLLER_LEASE_MS = 60_000;
 
+export function isExternalRunnerControllerHandoff(input: {
+  assignmentControllerGeneration: number;
+  controllerGeneration: number;
+  phase: string;
+  leaseExpiresAt: Date | null;
+  recoveryState: string | null;
+  lastRecoveryDisposition: string | null;
+  lastRecoveryAt: string | null;
+  now: Date;
+}): boolean {
+  if (input.phase !== "observed" || input.recoveryState !== "awaiting_runner_reattach" || !input.leaseExpiresAt) return false;
+  const age = input.now.getTime() - Date.parse(input.lastRecoveryAt ?? "");
+  if (!Number.isFinite(age) || age < 0 || age >= REMOTE_RUNNER_RECONNECT_GRACE_MS) return false;
+  if (input.leaseExpiresAt > input.now) {
+    return input.controllerGeneration > input.assignmentControllerGeneration &&
+      (input.lastRecoveryDisposition === "reattach_existing_runner" || input.lastRecoveryDisposition === "reattach_remote_runner");
+  }
+  return input.controllerGeneration === input.assignmentControllerGeneration &&
+    input.lastRecoveryDisposition === "restart_suspended" &&
+    input.now.getTime() - input.leaseExpiresAt.getTime() < REMOTE_RUNNER_RECONNECT_GRACE_MS;
+}
+
 /**
  * How long a local runnerd keeps running with no authenticated controller.
  *

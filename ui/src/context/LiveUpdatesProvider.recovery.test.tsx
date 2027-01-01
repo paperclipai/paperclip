@@ -5,7 +5,11 @@ import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-quer
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { queryKeys } from "../lib/queryKeys";
 
-const { pushToast, companySelection, routeSelection } = vi.hoisted(() => ({ pushToast: vi.fn(), companySelection: { id: "company-1" }, routeSelection: { pathname: "/tasks" } }));
+const { pushToast, companySelection, routeSelection } = vi.hoisted(() => ({
+  pushToast: vi.fn(),
+  companySelection: { id: "company-1" },
+  routeSelection: { pathname: "/tasks", search: "" },
+}));
 const { sessionRead, healthRead } = vi.hoisted(() => ({ sessionRead: vi.fn(), healthRead: vi.fn() }));
 vi.mock("./CompanyContext", () => ({
   useCompany: () => ({ selectedCompanyId: companySelection.id, selectedCompany: { id: companySelection.id } }),
@@ -16,10 +20,14 @@ vi.mock("../api/auth", () => ({
   authApi: { getSession: sessionRead },
 }));
 vi.mock("../api/health", () => ({ healthApi: { get: healthRead } }));
-import { LiveUpdatesProvider, useHasCompanyLiveConnection, useTaskRunLiveUpdates } from "./LiveUpdatesProvider";
+import { LiveUpdatesProvider, useHasCompanyLiveConnection, useTaskRunLiveUpdates, useTranscriptLiveStream } from "./LiveUpdatesProvider";
 import { CONNECTED_ACTIVE_RUN_REFETCH_MS, liveRunRefetchInterval } from "../lib/live-runs-cache";
 import { taskBrowsersQueryKey } from "../lib/task-browsers-refresh";
 import { taskBrowsersRefetchInterval } from "../hooks/useTaskBrowsers";
+import { useRunnerSubmission } from "../hooks/useRunnerSubmission";
+import { recentIssueRunWindowQueryKey } from "../lib/issue-chat-history-queries";
+import { createAppQueryClient } from "../lib/query-client";
+import { createConnectivityStore } from "../lib/connectivity";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -47,6 +55,7 @@ describe("LiveUpdatesProvider connection recovery", () => {
     vi.useFakeTimers();
     companySelection.id = "company-1";
     routeSelection.pathname = "/tasks";
+    routeSelection.search = "";
     pollRead.mockReset().mockResolvedValue([]);
     vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
     read.mockReset();
@@ -106,9 +115,22 @@ describe("LiveUpdatesProvider connection recovery", () => {
     }
   }
 
-  it.each([false, true])("discovers a run started in the resync gap after acknowledgement (older read pending=%s)", async pending => {
+  it.each([
+    { pending: false, withInterests: false },
+    { pending: false, withInterests: true },
+    { pending: true, withInterests: false },
+    { pending: true, withInterests: true },
+  ])("reconciles once after live.resync acknowledgement (older read pending=$pending, interests=$withInterests)", async ({ pending, withInterests }) => {
     vi.stubGlobal("WebSocket", Socket);
-    await renderPolling();
+    const noop = () => {};
+    function ResyncFixture() {
+      useTranscriptLiveStream(withInterests ? ["run-1"] : [], { companyId: "company-1", enabled: withInterests }, noop);
+      return <IdleRuns companyId="company-1" />;
+    }
+    await act(async () => root.render(
+      <QueryClientProvider client={client}><LiveUpdatesProvider><ResyncFixture /></LiveUpdatesProvider></QueryClientProvider>,
+    ));
+    await act(async () => vi.advanceTimersByTimeAsync(1));
     const socket = Socket.instances[0];
     const deliver = async (type: string, extras: Record<string, unknown> = {}) => {
       await act(async () => socket.onmessage?.({ data: JSON.stringify({ type, version: 1, ...extras }) }));
@@ -119,18 +141,28 @@ describe("LiveUpdatesProvider connection recovery", () => {
     await deliver("live.subscribed", { revision: socket.sent.at(-1)!.revision });
     pollRead.mockClear();
     let release!: (value: unknown) => void;
-    if (pending) pollRead.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
-    await deliver("live.resync", { revision: socket.sent.at(-1)!.revision });
-    expect(pollRead).toHaveBeenCalledOnce();
+    if (pending) {
+      pollRead.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+      await act(async () => { void client.invalidateQueries({ queryKey: ["company-1", "idle-run-fixture"] }); });
+      expect(pollRead).toHaveBeenCalledTimes(1);
+    }
+    const resyncRevision = socket.sent.at(-1)!.revision;
+    await deliver("live.resync", { revision: resyncRevision });
+    // Resync defers query invalidation until live.subscribed ACKs the replacement revision.
+    expect(pollRead).toHaveBeenCalledTimes(pending ? 1 : 0);
+    // Duplicate/stale live.resync for the same revision triggers no extra refetch.
+    await deliver("live.resync", { revision: resyncRevision });
+    expect(pollRead).toHaveBeenCalledTimes(pending ? 1 : 0);
+
     const next = [{ id: "new-run", status: "running" }];
     pollRead.mockResolvedValue(next);
     await deliver("live.subscribed", { revision: socket.sent.at(-1)!.revision });
     if (pending) {
-      expect(pollRead).toHaveBeenCalledOnce();
+      expect(pollRead).toHaveBeenCalledTimes(1);
       await act(async () => release([]));
       await act(async () => vi.advanceTimersByTimeAsync(1));
     }
-    expect(pollRead).toHaveBeenCalledTimes(2);
+    expect(pollRead).toHaveBeenCalledTimes(pending ? 2 : 1);
     expect(client.getQueryData(["company-1", "idle-run-fixture"])).toEqual(next);
   });
 
@@ -147,6 +179,7 @@ describe("LiveUpdatesProvider connection recovery", () => {
     await deliver("live.subscribed", { revision: socket.sent.at(-1)!.revision });
     let release!: (value: unknown) => void;
     pollRead.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    await act(async () => { void client.invalidateQueries({ queryKey: ["company-1", "idle-run-fixture"] }); });
     await deliver("live.resync", { revision: socket.sent.at(-1)!.revision });
     await deliver("live.subscribed", { revision: socket.sent.at(-1)!.revision });
     if (change === "unmount") await act(async () => root.unmount());
@@ -437,6 +470,38 @@ describe("LiveUpdatesProvider connection recovery", () => {
     expect(container.textContent).not.toContain("new-run");
   });
 
+  it.each(["first socket open", "disconnected reconciliation"])("refreshes an idle external chat on %s without its own polling", async (recovery) => {
+    vi.stubGlobal("WebSocket", Socket);
+    const issueId = "external-chat";
+    const queryKey = queryKeys.issues.liveRuns(issueId);
+    const runRead = vi.fn<() => Promise<unknown>>().mockResolvedValue([]);
+    function ExternalChat() {
+      useTaskRunLiveUpdates({
+        companyId: "company-1", issueId, issueQueryRef: issueId, assigneeAgentId: "agent-1", reconcileOnFirstConnect: true,
+      });
+      const { data } = useQuery({ queryKey, queryFn: runRead });
+      return <span>{JSON.stringify(data)}</span>;
+    }
+    await act(async () => root.render(
+      <QueryClientProvider client={client}><LiveUpdatesProvider><ExternalChat /></LiveUpdatesProvider></QueryClientProvider>,
+    ));
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    const socket = Socket.instances[0]!;
+    expect(client.getQueryData(queryKey)).toEqual([]);
+    expect(runRead).toHaveBeenCalledTimes(1);
+    runRead.mockResolvedValue([{ id: "new-run", status: "running" }]);
+
+    if (recovery === "first socket open") {
+      await act(async () => socket.onopen?.());
+    } else {
+      await act(async () => socket.onclose?.());
+      await act(async () => vi.advanceTimersByTimeAsync(15_000));
+    }
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(runRead).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain("new-run");
+  });
+
   it.each(["initial", "background", "connection setup"])("refetches after an older empty %s read settles when run events arrive during it", async (phase) => {
     vi.stubGlobal("WebSocket", Socket);
     vi.spyOn(document, "hasFocus").mockReturnValue(false);
@@ -473,6 +538,36 @@ describe("LiveUpdatesProvider connection recovery", () => {
     expect(runRead).toHaveBeenCalledTimes(2);
     expect(client.getQueryData(queryKey)).toEqual([{ id: "new-run", status: "running" }]);
     expect(container.textContent).toContain("new-run");
+  });
+
+  it.each([true, false])("checks the pending queue read when another task frees a slot (manual pickup: %s)", async manual => {
+    vi.stubGlobal("WebSocket", Socket);
+    const queryKey = queryKeys.issues.liveRuns("DEMO-1");
+    const runRead = vi.fn<() => Promise<unknown>>().mockResolvedValue([]);
+    function TaskRuns() {
+      useTaskRunLiveUpdates({ companyId: "company-1", issueId: "issue-1", issueQueryRef: "DEMO-1", assigneeAgentId: "agent-1" });
+      useQuery({ queryKey, queryFn: runRead });
+      return null;
+    }
+    await act(async () => root.render(<QueryClientProvider client={client}><LiveUpdatesProvider><TaskRuns /></LiveUpdatesProvider></QueryClientProvider>));
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    const socket = Socket.instances[0];
+    await act(async () => socket.onopen?.());
+    const run = { id: "answer", agentId: "agent-1", status: "queued" };
+    const waiting = { ...run, execution: { agentQueue: { position: 1 }, manualPickup: manual ? "claude_duet" : undefined } };
+    const ready = { ...run, execution: { manualPickup: "claude_duet" } };
+    let resolveRead!: (rows: unknown[]) => void;
+    const pending = new Promise<unknown[]>(resolve => { resolveRead = resolve; });
+    runRead.mockClear().mockResolvedValueOnce(pending).mockResolvedValue([ready]);
+    await act(async () => { void client.invalidateQueries({ queryKey }); });
+    await act(async () => socket.onmessage?.({ data: JSON.stringify({ id: 1, companyId: "company-1",
+      type: "heartbeat.run.status", createdAt: new Date().toISOString(),
+      payload: { issueId: "other-task", agentId: run.agentId, runId: "other-run", status: "succeeded" } }) }));
+    expect(runRead).toHaveBeenCalledTimes(1);
+    await act(async () => resolveRead([waiting]));
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(runRead).toHaveBeenCalledTimes(manual ? 2 : 1);
+    expect(client.getQueryData(queryKey)).toEqual([manual ? ready : waiting]);
   });
 
   it.each(["unmount", "disconnect", "company", "session", "task"])("discards the old follow-up refresh after %s during an older read", async (change) => {
@@ -546,6 +641,132 @@ describe("LiveUpdatesProvider connection recovery", () => {
     await act(async () => vi.advanceTimersByTimeAsync(301));
     expect(runRead).toHaveBeenCalledTimes(1);
     expect(activeRead).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { focused: true, issueId: "chat-1" },
+    { focused: false, issueId: "chat-1" },
+    { focused: false, issueId: undefined },
+  ])("settles a failed turn in a visible chat without a local submission (focused=$focused, issue=$issueId)", async ({ focused, issueId }) => {
+    vi.stubGlobal("WebSocket", Socket);
+    vi.spyOn(document, "hasFocus").mockReturnValue(focused);
+    routeSelection.pathname = "/DEMO/chats/agent-1";
+    const connectivity = createConnectivityStore({ browserOnline: true });
+    client = createAppQueryClient({ connectivity }, { defaultOptions: { queries: { staleTime: 30_000 } } });
+    const chat = { id: "chat-1", companyId: "company-1", assigneeAgentId: "agent-1", conversationAgentId: "agent-1" };
+    client.setQueryData(queryKeys.companies.list("viewer"), { companies: [{ id: chat.companyId, issuePrefix: "DEMO" }] });
+    client.setQueryData(queryKeys.agents.list(chat.companyId), [{ id: chat.assigneeAgentId }]);
+    client.setQueryData(queryKeys.agentChats.detail(chat.companyId, "viewer", chat.assigneeAgentId), chat);
+    const run = { runId: "run-1", agentId: chat.assigneeAgentId, createdAt: new Date(), startedAt: null };
+    let status = "queued";
+    const readHistory = vi.fn(async () => ({ runs: [{ ...run, status }], hasEarlierRuns: false }));
+    const readDetail = vi.fn(async () => ({ ...chat, interruption: {
+      state: "working" as const, responsibility: "system" as const, nextRetryAt: null, userAction: null,
+      canRetry: false, intentId: null, observedRunId: run.runId, observedRunStatus: status, sourceRunIds: [run.runId],
+      recheckAfterMs: status === "failed" ? 90_000 : undefined,
+    } }));
+    function Chat() {
+      const connected = useTaskRunLiveUpdates({ ...chat, issueId: chat.id, issueQueryRef: chat.id });
+      const { data: live } = useQuery({ queryKey: queryKeys.issues.liveRuns(chat.id),
+        queryFn: async () => status === "failed" ? [] : [{ id: run.runId, status }],
+        refetchInterval: query => liveRunRefetchInterval(connected, query.state, 1000) });
+      const { data: history } = useQuery({ queryKey: recentIssueRunWindowQueryKey(chat.id), queryFn: readHistory,
+        refetchInterval: live?.length ? CONNECTED_ACTIVE_RUN_REFETCH_MS : false });
+      const { data: detail } = useQuery({ queryKey: queryKeys.issues.detail(chat.id), queryFn: readDetail });
+      const submission = useRunnerSubmission({ issueId: chat.id, agentId: run.agentId, comments: [], issueStatus: "blocked",
+        runId: live?.[0]?.id ?? null, linkedRuns: history?.runs, interruption: detail?.interruption });
+      return <span>{live?.[0]?.status ?? (submission.preparing ? "preparing" : history?.runs[0]?.status)}</span>;
+    }
+    try {
+      await act(async () => root.render(<QueryClientProvider client={client}><LiveUpdatesProvider><Chat /></LiveUpdatesProvider></QueryClientProvider>));
+      await act(async () => vi.advanceTimersByTimeAsync(5));
+      const socket = Socket.instances[0];
+      await act(async () => socket.onopen?.());
+      const deliver = async (issueId: string | undefined, next: string, runId = run.runId) => {
+        await act(async () => socket.onmessage?.({ data: JSON.stringify({ id: 1, companyId: chat.companyId,
+          type: "heartbeat.run.status", createdAt: new Date(), payload: { issueId, agentId: run.agentId, runId, status: next } }) }));
+        await act(async () => vi.advanceTimersByTimeAsync(305));
+      };
+      expect(container.textContent).toBe("queued");
+      status = "running";
+      await deliver(chat.id, status);
+      expect(container.textContent).toBe("running");
+      await act(async () => vi.advanceTimersByTimeAsync(CONNECTED_ACTIVE_RUN_REFETCH_MS));
+      expect(client.getQueryData(recentIssueRunWindowQueryKey(chat.id))).toMatchObject({ runs: [{ status }] });
+      expect(readHistory).toHaveBeenCalled();
+      expect(readDetail).toHaveBeenCalled();
+      readHistory.mockClear();
+      readDetail.mockClear();
+      await deliver("other-chat", "failed", "other-run");
+      if (!focused) await deliver(undefined, "failed", "other-run");
+      const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+      await deliver(issueId, "failed");
+      visibility.mockReturnValue("visible");
+      expect(readHistory).not.toHaveBeenCalled();
+      expect(readDetail).not.toHaveBeenCalled();
+      status = "failed";
+      await deliver(issueId, status);
+      expect(container.textContent).toBe("failed");
+      expect(readHistory).toHaveBeenCalledOnce();
+      expect(readDetail).toHaveBeenCalledOnce();
+    } finally {
+      connectivity.dispose();
+    }
+  });
+
+  it.each(["focused", "unfocused"])("loads the saved answer when a run ends on a %s task view", async focus => {
+    vi.stubGlobal("WebSocket", Socket);
+    vi.spyOn(document, "hasFocus").mockReturnValue(focus === "focused");
+    routeSelection.pathname = "/DEMO/issues/DEMO-1";
+    client.setQueryData(queryKeys.issues.detail("DEMO-1"), { id: "issue-1", companyId: "company-1", identifier: "DEMO-1", assigneeAgentId: "agent-1" });
+    const commentsRead = vi.fn<() => Promise<string[]>>().mockResolvedValue(["question"]);
+    function Comments() {
+      const { data } = useQuery({ queryKey: [...queryKeys.issues.comments("DEMO-1"), "recent"], queryFn: commentsRead, staleTime: 30_000 });
+      return <span>{data?.join(" ")}</span>;
+    }
+    await act(async () => root.render(<QueryClientProvider client={client}><LiveUpdatesProvider><Comments /></LiveUpdatesProvider></QueryClientProvider>));
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    const socket = Socket.instances[0];
+    await act(async () => socket.onopen?.());
+    await act(async () => vi.advanceTimersByTimeAsync(301));
+    commentsRead.mockResolvedValue(["question", "answer"]);
+    await act(async () => socket.onmessage?.({ data: JSON.stringify({ id: 1, companyId: "company-1",
+      type: "heartbeat.run.status", createdAt: "2020-01-01T00:00:00Z",
+      payload: { issueId: "issue-1", agentId: "agent-1", runId: "run-1", status: "succeeded" } }) }));
+    await act(async () => vi.advanceTimersByTimeAsync(301));
+    expect(container.textContent).toContain("question answer");
+  });
+
+  it("does not queue a duplicate live-runs fetch on mount when the websocket is already connected and a read is in flight", async () => {
+    vi.stubGlobal("WebSocket", Socket);
+    let resolveInFlight!: (value: unknown) => void;
+    const inFlight = new Promise((resolve) => { resolveInFlight = resolve; });
+    const runRead = vi.fn<() => Promise<unknown>>().mockImplementationOnce(() => inFlight).mockResolvedValue([]);
+    const queryKey = queryKeys.issues.liveRuns("DEMO-9");
+    function Wrapper({ showTask }: { showTask: boolean }) {
+      return (
+        <QueryClientProvider client={client}>
+          <LiveUpdatesProvider>
+            {showTask ? <TaskRuns /> : null}
+          </LiveUpdatesProvider>
+        </QueryClientProvider>
+      );
+    }
+    function TaskRuns() {
+      const connected = useTaskRunLiveUpdates({ companyId: "company-1", issueId: "issue-9", issueQueryRef: "DEMO-9", assigneeAgentId: "agent-1" });
+      useQuery({ queryKey, queryFn: runRead, staleTime: 30_000,
+        refetchInterval: (query) => liveRunRefetchInterval(connected, query.state, 1000) });
+      return null;
+    }
+    await act(async () => root.render(<Wrapper showTask={false} />));
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    await act(async () => Socket.instances[0].onopen?.());
+    await act(async () => root.render(<Wrapper showTask={true} />));
+    await act(async () => vi.advanceTimersByTimeAsync(10));
+    expect(runRead).toHaveBeenCalledTimes(1);
+    await act(async () => resolveInFlight([]));
+    await act(async () => vi.advanceTimersByTimeAsync(10));
+    expect(runRead).toHaveBeenCalledTimes(1);
   });
 
   it("keeps polling unassigned tasks even with a healthy shared connection", async () => {
@@ -678,5 +899,161 @@ describe("LiveUpdatesProvider connection recovery", () => {
     await act(async () => vi.advanceTimersByTimeAsync(30_000));
     expect(read).toHaveBeenCalledTimes(readsAtUnmount);
     expect(construct).toHaveBeenCalledTimes(attemptsAtUnmount);
+  });
+
+  it("skips the 1s duplicate refetch wave (including bootstrap queries) on fresh initial socket open, calms background attention/inbox noise, and still reconciles direct actions and genuine reconnects", async () => {
+    vi.stubGlobal("WebSocket", Socket);
+    routeSelection.pathname = "/DEMO/issues";
+    routeSelection.search = "?view=mine";
+
+    const mineContextKey = [...queryKeys.issues.list("company-1"), "mine-context", "viewer"] as const;
+    const inboxMineRead = vi.fn(async () => {
+      const snapshot = { userId: "viewer", issues: [], contextIssues: [], failureRuns: [], failureIssueIds: [] };
+      client.setQueryData(mineContextKey, snapshot);
+      return snapshot.issues;
+    });
+    const summariesRead = vi.fn(async () => []);
+    const agentsRead = vi.fn(async () => [{ id: "agent-1", name: "Agent 1", status: "running" }]);
+    const liveRunsRead = vi.fn(async () => [{ id: "run-1", status: "running", agentId: "agent-1", issueId: "task-1" }]);
+    const attentionSummaryRead = vi.fn(async () => ({ deskBadgeCount: 0 }));
+    const boardAccessRead = vi.fn(async () => ({ userId: "viewer", isInstanceAdmin: false, companyIds: ["company-1"] }));
+    const companiesRead = vi.fn(async () => ({ companies: [{ id: "company-1" }], unauthorized: false }));
+    const primaryAgentRead = vi.fn(async () => ({ primaryAgentId: "agent-1", initialized: true }));
+    const cloudInferenceRead = vi.fn(async () => ({ status: "active" }));
+    const detailRead = vi.fn(async () => ({ id: "task-1", title: "Task 1" }));
+
+    function WarmReloadPage() {
+      useQuery({ queryKey: [...queryKeys.issues.listMineByMe("company-1"), "index", "with-routine-executions", "live-descendant-summary", 100, "viewer"], queryFn: inboxMineRead });
+      useQuery({ queryKey: queryKeys.issues.summaryBatch("company-1", "viewer", ["task-1"]), queryFn: summariesRead });
+      useQuery({ queryKey: queryKeys.agents.list("company-1"), queryFn: agentsRead });
+      useQuery({ queryKey: queryKeys.liveRuns("company-1"), queryFn: liveRunsRead });
+      useQuery({ queryKey: [...queryKeys.attention("company-1"), "viewer", "summary"], queryFn: attentionSummaryRead });
+      useQuery({ queryKey: [...queryKeys.access.currentBoardAccess, "viewer"], queryFn: boardAccessRead });
+      useQuery({ queryKey: queryKeys.companies.list("viewer"), queryFn: companiesRead });
+      useQuery({ queryKey: queryKeys.primaryAgent.mine("company-1", "viewer"), queryFn: primaryAgentRead });
+      useQuery({ queryKey: queryKeys.cloudInference.status("company-1"), queryFn: cloudInferenceRead });
+      useQuery({ queryKey: queryKeys.issues.detail("task-1"), queryFn: detailRead });
+      return <span>mounted</span>;
+    }
+
+    await act(async () => root.render(
+      <QueryClientProvider client={client}><LiveUpdatesProvider><WarmReloadPage /></LiveUpdatesProvider></QueryClientProvider>,
+    ));
+    await act(async () => vi.advanceTimersByTimeAsync(500));
+    expect(inboxMineRead).toHaveBeenCalledTimes(1);
+    expect(summariesRead).toHaveBeenCalledTimes(1);
+    expect(agentsRead).toHaveBeenCalledTimes(1);
+    expect(liveRunsRead).toHaveBeenCalledTimes(1);
+    expect(attentionSummaryRead).toHaveBeenCalledTimes(1);
+    expect(boardAccessRead).toHaveBeenCalledTimes(1);
+    expect(companiesRead).toHaveBeenCalledTimes(1);
+    expect(primaryAgentRead).toHaveBeenCalledTimes(1);
+    expect(cloudInferenceRead).toHaveBeenCalledTimes(1);
+    expect(detailRead).toHaveBeenCalledTimes(1);
+
+    // 500ms later, initial healthy socket opens and receives background company events right away.
+    await act(async () => vi.advanceTimersByTimeAsync(500));
+    await act(async () => Socket.instances[0].onopen?.());
+    const sendWs = async (event: Record<string, unknown>) => {
+      await act(async () => Socket.instances[0].onmessage?.({ data: JSON.stringify(event) }));
+    };
+    await sendWs({
+      id: 1,
+      companyId: "company-1",
+      type: "activity.logged",
+      createdAt: new Date().toISOString(),
+      toastEligible: false,
+      payload: { entityType: "issue", entityId: "other-1", action: "issue.updated", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [] },
+    });
+    await sendWs({
+      id: 2,
+      companyId: "company-1",
+      type: "activity.logged",
+      createdAt: new Date().toISOString(),
+      toastEligible: false,
+      payload: { entityType: "issue", entityId: "other-2", action: "issue.status_decision_recorded", actorType: "system", actorId: "native-status-committer", recentSubtaskParentIds: [] },
+    });
+    await sendWs({
+      id: 3,
+      companyId: "company-1",
+      type: "activity.logged",
+      createdAt: new Date().toISOString(),
+      toastEligible: false,
+      payload: { entityType: "issue", entityId: "other-3", action: "issue.thread_interaction_created", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [] },
+    });
+    await sendWs({
+      id: 4,
+      companyId: "company-1",
+      type: "activity.logged",
+      createdAt: new Date().toISOString(),
+      payload: { entityType: "approval", entityId: "app-1", action: "approval.created", actorType: "agent", actorId: "agent-1" },
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(1_000));
+
+    // Zero duplicate wave on freshly booted company lists, bootstrap metadata, and off-surface attention summary.
+    expect(inboxMineRead).toHaveBeenCalledTimes(1);
+    expect(summariesRead).toHaveBeenCalledTimes(1);
+    expect(agentsRead).toHaveBeenCalledTimes(1);
+    expect(liveRunsRead).toHaveBeenCalledTimes(1);
+    expect(attentionSummaryRead).toHaveBeenCalledTimes(1);
+    expect(boardAccessRead).toHaveBeenCalledTimes(1);
+    expect(companiesRead).toHaveBeenCalledTimes(1);
+    expect(primaryAgentRead).toHaveBeenCalledTimes(1);
+    expect(cloudInferenceRead).toHaveBeenCalledTimes(1);
+    // Per-entity detail query still reconciles on initial healthy open.
+    expect(detailRead).toHaveBeenCalledTimes(2);
+
+    // 30s of unrelated comment/update chatter does not fire 10s inbox/mine refetches or burst attention/summary.
+    for (let i = 0; i < 6; i += 1) {
+      await sendWs({
+        id: 10 + i,
+        companyId: "company-1",
+        type: "activity.logged",
+        createdAt: new Date().toISOString(),
+        toastEligible: false,
+        payload: { entityType: "issue", entityId: `unrelated-${i}`, action: "issue.comment_added", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [] },
+      });
+      await act(async () => vi.advanceTimersByTimeAsync(5_000));
+    }
+    expect(inboxMineRead).toHaveBeenCalledTimes(1);
+    expect(attentionSummaryRead).toHaveBeenCalledTimes(1);
+
+    // Direct user attention mutation refreshes attention/summary immediately (300ms fast lane).
+    await sendWs({
+      id: 20,
+      companyId: "company-1",
+      type: "activity.logged",
+      createdAt: new Date().toISOString(),
+      payload: { entityType: "company", action: "inbox.dismissed" },
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(350));
+    expect(attentionSummaryRead).toHaveBeenCalledTimes(2);
+
+    // Viewer-relevant task mention refreshes inbox/mine promptly (300ms leading edge once quiet >=10s).
+    await sendWs({
+      id: 21,
+      companyId: "company-1",
+      type: "activity.logged",
+      createdAt: new Date().toISOString(),
+      toastEligible: true,
+      payload: { entityType: "issue", entityId: "mentioned-1", action: "issue.comment_added", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [] },
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(350));
+    expect(inboxMineRead).toHaveBeenCalledTimes(2);
+
+    // Genuine disconnect + reconnect still reconciles every active query (including bootstrap reads).
+    await act(async () => Socket.instances[0].onclose?.());
+    await act(async () => vi.advanceTimersByTimeAsync(1_001));
+    await act(async () => Socket.instances.at(-1)?.onopen?.());
+    await act(async () => vi.advanceTimersByTimeAsync(10));
+    expect(inboxMineRead).toHaveBeenCalledTimes(3);
+    expect(summariesRead).toHaveBeenCalledTimes(2);
+    expect(agentsRead).toHaveBeenCalledTimes(2);
+    expect(liveRunsRead).toHaveBeenCalledTimes(2);
+    expect(attentionSummaryRead).toHaveBeenCalledTimes(3);
+    expect(boardAccessRead).toHaveBeenCalledTimes(2);
+    expect(companiesRead).toHaveBeenCalledTimes(2);
+    expect(primaryAgentRead).toHaveBeenCalledTimes(2);
+    expect(cloudInferenceRead).toHaveBeenCalledTimes(2);
   });
 });

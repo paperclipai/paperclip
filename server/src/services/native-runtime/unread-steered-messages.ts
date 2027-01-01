@@ -69,3 +69,20 @@ export async function readUnreadSteeredMessages(
     return text === undefined ? [] : [{ id, text }];
   });
 }
+
+export const STEERED_ATTACHMENT_LINK = /\/api\/(?:attachments|assets)\/[^\s/)]+\/content/;
+const FILES_UNAVAILABLE = "The files attached to this message could not be opened after a restart. Say so instead of guessing their contents.";
+
+export async function withSteeredAttachments<T extends { id: string; text: string }>(
+  messages: T[],
+  prepare: ((commentIds: string[]) => Promise<Map<string, Promise<string>>>) | undefined,
+): Promise<T[]> {
+  if (!prepare || messages.length === 0) return messages;
+  const prompts = await prepare(messages.map(({ id }) => id)).catch(() => null);
+  return Promise.all(messages.map(async (message) => {
+    const attachments = prompts
+      ? await prompts.get(message.id)?.catch(() => FILES_UNAVAILABLE)
+      : STEERED_ATTACHMENT_LINK.test(message.text) && FILES_UNAVAILABLE;
+    return attachments ? { ...message, text: `${message.text}\n\n${attachments}` } : message;
+  }));
+}

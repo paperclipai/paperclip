@@ -7,9 +7,15 @@ export function resolveManagedApiKeyBilling(
   const connection = parseObject(config.managedAiConnection);
   const provider = typeof connection.provider === "string" ? connection.provider.trim() : "";
   if (connection.method !== "api_key" || !provider) return null;
+  const routingKind = parseObject(config.managedAiRouting).kind;
   return {
-    provider,
-    biller: parseObject(config.managedAiRouting).kind === "bedrock" ? "aws_bedrock" : provider,
+    provider: routingKind === "boundless" ? "boundless" : provider,
+    biller:
+      routingKind === "bedrock"
+        ? "aws_bedrock"
+        : routingKind === "boundless"
+          ? "boundless"
+          : provider,
     billingType: "metered_api",
     preferRequestedModel: true,
   };

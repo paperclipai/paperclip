@@ -8,8 +8,12 @@ import {
   type StandingCheckOutcome,
   type StandingCheckReported,
 } from "@paperclipai/shared";
+import { trackRoutineRun } from "@paperclipai/shared/telemetry";
 import { asBoolean, asNumber, parseObject } from "../adapters/utils.js";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { logger } from "../middleware/logger.js";
+import { getTelemetryClient } from "../telemetry.js";
+import { withTelemetryCompany } from "../telemetry-company-scope.js";
 import { supportsUnscopedTimerHeartbeat } from "./heartbeat-policy.js";
 
 /**
@@ -206,6 +210,19 @@ export function standingCheckService(db: Db) {
           .where(eq(routines.id, routine.id));
         return created!;
       });
+      try {
+        const telemetryClient = getTelemetryClient();
+        if (telemetryClient) {
+          withTelemetryCompany(routine.companyId, () =>
+            trackRoutineRun(telemetryClient, {
+              source: STANDING_CHECK_TRIGGER_KIND,
+              status: "completed",
+            }),
+          );
+        }
+      } catch (err) {
+        logger.warn({ err, routineId: routine.id, runId: run.id }, "failed to emit routine.run telemetry");
+      }
       return { routineId: routine.id, runId: run.id, checkedAt: checkedAt.toISOString(), outcome, note, issueId };
     },
   };

@@ -611,7 +611,7 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
     expect(downstreamClaim.issue.id).toBe(downstream.id);
   });
 
-  it("6. auto-releases lease on ask, enforces humanOnly on approve (403 for agent), and requeues on human approve", async () => {
+  it("6. auto-releases lease on ask, rejects agent humanOnly ask (422), enforces board humanOnly on approve (403 for agent), and requeues on human approve", async () => {
     const { company, channel, agent } = await seedCompanyAndChannel("approvals");
     const task = await seedTask(company.id, company.issuePrefix, {
       title: "Prod migration",
@@ -634,8 +634,8 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
     expect(claimRes.status).toBe(200);
     const claim = (await claimRes.json()) as TaskClaimView;
 
-    // Stateless ask releases lease and blocks task
-    const askRes = await fetch(`${baseUrl}/api/issues/${task.id}/ask`, {
+    // Agent cannot set humanOnly on ask -> 422
+    const disallowedAskRes = await fetch(`${baseUrl}/api/issues/${task.id}/ask`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -651,11 +651,29 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
         claimToken: claim.claimToken,
       }),
     });
-    expect(askRes.status).toBe(200);
-    const interaction = (await askRes.json()) as InteractionView;
-    expect(interaction.status).toBe("pending");
-    expect(interaction.resolverPolicy).toBe("human_only");
-    expect(interaction.continuationPolicy).toBe("requeue_on_resolve");
+    expect(disallowedAskRes.status).toBe(422);
+
+    // Stateless agent ask without humanOnly releases lease and blocks task
+    const agentAskRes = await fetch(`${baseUrl}/api/issues/${task.id}/ask`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-test-actor-type": "agent",
+        "x-test-agent-id": agent.id,
+        "x-test-company-id": company.id,
+        "x-paperclip-claim-token": claim.claimToken,
+      },
+      body: JSON.stringify({
+        question: "Proceed with table drop?",
+        choices: ["yes", "no"],
+        claimToken: claim.claimToken,
+      }),
+    });
+    expect(agentAskRes.status).toBe(200);
+    const agentInteraction = (await agentAskRes.json()) as InteractionView;
+    expect(agentInteraction.status).toBe("pending");
+    expect(agentInteraction.resolverPolicy).toBe("anyone");
+    expect(agentInteraction.continuationPolicy).toBe("requeue_on_resolve");
 
     const [blockedRow] = await db
       .select()
@@ -664,6 +682,38 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
     expect(blockedRow!.status).toBe("blocked");
     expect(blockedRow!.claimTokenHash).toBeNull();
     expect(blockedRow!.claimAttemptCount).toBe(0);
+
+    // Human resolves agent ask -> requeues to todo
+    const firstApprove = await fetch(`${baseUrl}/api/issues/${task.id}/approve`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-test-actor-type": "board",
+        "x-test-user-id": "dotta",
+      },
+      body: JSON.stringify({ note: "Proceeding to human gate" }),
+    });
+    expect(firstApprove.status).toBe(200);
+
+    // Board/human caller can create a humanOnly question
+    const askRes = await fetch(`${baseUrl}/api/issues/${task.id}/ask`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-test-actor-type": "board",
+        "x-test-user-id": "dotta",
+      },
+      body: JSON.stringify({
+        question: "Final human sign-off on table drop?",
+        choices: ["yes", "no"],
+        humanOnly: true,
+      }),
+    });
+    expect(askRes.status).toBe(200);
+    const interaction = (await askRes.json()) as InteractionView;
+    expect(interaction.status).toBe("pending");
+    expect(interaction.resolverPolicy).toBe("human_only");
+    expect(interaction.continuationPolicy).toBe("requeue_on_resolve");
 
     // Agent attempt to approve humanOnly interaction -> 403
     const agentApprove = await fetch(

@@ -312,8 +312,7 @@ describeEmbeddedPostgres("dashboard conversations, change sets and versions", ()
       expect(idle).toBe(fresh);
       const { issueId } = await createFirstDashboard(empty);
       expect((await propose(empty, issueId, { changes: [{ op: "add_area", ref: "ops", name: "Operations" }] })).status).toBe(201);
-      // With a conversation, a proposal waiting and a latest change: two more (the proposal and its card).
-      expect(await stateQueries(empty)).toBe(idle + 2);
+      expect(await stateQueries(empty)).toBe(idle + 1);
       expect(await listQueries(seeded)).toBe(await listQueries(empty));
 
       await instanceSettingsService(db).updateExperimental({ enableResponsibilities: false });

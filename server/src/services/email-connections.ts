@@ -1,3 +1,4 @@
+import { assertSupportSessionMayMintCredentials } from "./cloud-support-session.js";
 import { writeToolConnectionHealthChange } from "./tool-connection-health-notifications.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, isNull, ne, sql } from "drizzle-orm";
@@ -15,7 +16,7 @@ import { secretService } from "./secrets.js";
 import { lockToolConnectionRuntimeInputs, toolAccessService } from "./tool-access.js";
 import { agentmailApi } from "./agentmail-api.js";
 import { logActivity } from "./activity-log.js";
-import type { EmailActor } from "./email-channels.js";
+import type { EmailActor, EmailCredentialActor } from "./email-channels.js";
 import { connectionManagementService } from "./connection-management.js";
 
 export function emailConnectionService(
@@ -183,8 +184,9 @@ export function emailConnectionService(
   async function connect(
     companyId: string,
     input: EmailConnectionInput,
-    actor: EmailActor,
+    actor: EmailCredentialActor,
   ) {
+    assertSupportSessionMayMintCredentials(actor.requester);
     await actor.managementContext?.reauthorize();
     const identity = await agentmailApi(input.apiKey, fetchImpl).whoami();
     await actor.managementContext?.reauthorize();
@@ -226,11 +228,18 @@ export function emailConnectionService(
           previous[0].id,
           actor,
         );
-      const secret = await secrets.create(companyId, {
-        name: `AgentMail ${identity.scope_type === "inbox" ? "inbox" : "account"} API key ${randomUUID().slice(0, 8)}`,
-        provider: "local_encrypted",
-        value: input.apiKey,
-      });
+      const secret = await secrets.create(
+        companyId,
+        {
+          name: `AgentMail ${identity.scope_type === "inbox" ? "inbox" : "account"} API key ${randomUUID().slice(0, 8)}`,
+          provider: "local_encrypted",
+          value: input.apiKey,
+        },
+        {
+          userId: actor.userId ?? null,
+          agentId: actor.agentId ?? null,
+        },
+      );
       const app = await tools.createApplication(companyId, {
         name: `AgentMail ${input.idempotencyKey.slice(0, 8)}`,
         applicationKey: `agentmail-account:${input.idempotencyKey}`,
@@ -267,6 +276,9 @@ export function emailConnectionService(
           actorId: actor.agentId ?? actor.userId ?? "board",
           managementContext: actor.managementContext,
           actorSource: actor.localImplicit ? "local_implicit" : "session",
+        },
+        {
+          trustedSecretIds: [secret.id],
         },
       );
       await writeToolConnectionHealthChange(db, connection, tx => tx

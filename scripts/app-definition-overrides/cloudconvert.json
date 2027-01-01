@@ -1,0 +1,88 @@
+{
+  "schemaVersion": 1,
+  "slug": "cloudconvert",
+  "name": "CloudConvert",
+  "description": "Connect CloudConvert to inspect conversion credits, jobs, tasks, supported file formats, and run file conversion jobs.",
+  "categories": [
+    "developer",
+    "productivity"
+  ],
+  "branding": {
+    "logoUrl": "/brands/apps/cloudconvert.png"
+  },
+  "urlPatterns": [
+    "https://cloudconvert.com/*",
+    "https://api.cloudconvert.com/*"
+  ],
+  "docsUrl": "https://cloudconvert.com/api/v2",
+  "tags": [
+    "files",
+    "conversion",
+    "pdf",
+    "media",
+    "documents",
+    "rest"
+  ],
+  "agentInstructions": {
+    "id": "cloudconvert-default-v1",
+    "version": 1,
+    "title": "CloudConvert agent instructions",
+    "text": "Before creating a CloudConvert conversion job, inspect available credits (`cloudconvert_get_current_user`) and verify the input/output format pair (`cloudconvert_list_convert_formats`). Conversion jobs consume account credits. If `cloudconvert_create_job` or `cloudconvert_cancel_task` returns an error or `cloudconvert_outcome_unknown`, check existing jobs (`cloudconvert_list_jobs`) or task status (`cloudconvert_get_task`) before retrying so you do not start duplicate billable jobs."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://cloudconvert.com/api/v2",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "cloudconvert_get_current_user",
+      "cloudconvert_list_jobs",
+      "cloudconvert_get_job",
+      "cloudconvert_list_tasks",
+      "cloudconvert_get_task",
+      "cloudconvert_list_convert_formats"
+    ],
+    "write": [
+      "cloudconvert_create_job",
+      "cloudconvert_cancel_task"
+    ],
+    "destructive": []
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "API Key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect CloudConvert with a vaulted API key over Paperclip's reviewed CloudConvert REST v2 adapter.",
+      "defaults": {
+        "serverUrl": "https://api.cloudconvert.com/v2"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "CloudConvert API Key",
+          "type": "password",
+          "secret": true,
+          "required": true,
+          "placeholder": "Paste your CloudConvert API key",
+          "helperMd": "Create an API key in CloudConvert Dashboard → Authorization → API Keys (https://cloudconvert.com/dashboard/api/v2/keys) with user.read, task.read, and task.write scopes."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "guidanceMd": "Generate an API key at [cloudconvert.com/dashboard/api/v2/keys](https://cloudconvert.com/dashboard/api/v2/keys) with `user.read`, `task.read`, and `task.write` scopes and paste it below. Paperclip stores the key in the encrypted vault and sends it as an `Authorization: Bearer` header to `https://api.cloudconvert.com/v2`.",
+      "consoleLinks": {
+        "docs": "https://cloudconvert.com/api/v2",
+        "keys": "https://cloudconvert.com/dashboard/api/v2/keys"
+      },
+      "riskTier": "S4"
+    }
+  ]
+}

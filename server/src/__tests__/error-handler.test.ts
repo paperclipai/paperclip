@@ -17,7 +17,7 @@ vi.mock("../services/responsible-user-denial-run-outcomes.js", () => ({
     recordResponsibleUserDenialOnActiveRunMock,
 }));
 
-vi.mock("../sentry.js", () => ({ captureException: captureExceptionMock }));
+vi.mock("../error-reporter.js", () => ({ reportServerError: captureExceptionMock }));
 vi.mock("../telemetry.js", () => ({
   getTelemetryClient: () => telemetryMocks.client,
 }));

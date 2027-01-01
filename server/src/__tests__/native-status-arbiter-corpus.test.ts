@@ -5,6 +5,9 @@ import { withNativeWorkspaceFinalizationOwnership } from "../services/native-run
 import { ensureNativeCompletionContract } from "../services/native-runtime/completion-contracts.js";
 import { nativeStatusReassessmentWork } from "../services/native-runtime/native-status-reassessment-work.js";
 import { reassessNativeStatusFromSource } from "../services/native-runtime/native-status-reassessment.js";
+import { pendingNativeRecoveryNotices, resolveCommittedNativeRecoveryNotices } from "../services/native-runtime/native-recovery-notices.js";
+import { projectCommittedRun } from "../services/native-runtime/native-run-projection.js";
+import { scheduledIssueMonitorWait } from "../services/issue-monitors.js";
 import { NativeRunCoordinatorStore } from "../services/native-runtime/native-run-coordinator-store.js";
 import { registerNativePendingEffectWork } from "../services/native-runtime/native-pending-effect-work.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
@@ -20,8 +23,6 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   agents,
   assets,
-  caseHandoffs,
-  cases,
   chatConversations,
   chatEndpointResources,
   chatEndpoints,
@@ -93,6 +94,7 @@ import {
   resolveNativeReconciliationStatus,
 } from "../services/native-runtime/native-finalization-reconciler.js";
 import * as activityLog from "../services/activity-log.js";
+import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { dismissObsoleteNativePolicyReviews, registerObsoletePolicyReviewWork } from "../services/native-runtime/obsolete-policy-reviews.js";
 import { issueService } from "../services/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -890,7 +892,7 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
       ) {
         const experimentalAdapterConfig = {
           provider: "acpx",
-          acpxAgent: "grok",
+          acpxAgent: "codex",
           model: "anthropic/claude-sonnet-4-6",
         };
         const runtimeConfig = {
@@ -2809,11 +2811,11 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
     }, 30_000,
   );
 
-  it.each(["work product", "work product writer", "approval", "interaction", "attachment", "event", "handoff"] as const)(
+  it.each(["work product", "work product writer", "approval", "interaction", "attachment", "event"] as const)(
     "fences reassessment against changed evidence: %s", async kind => {
       const seeded = await seedAutomaticReview();
       await dismissAutomaticCompletionReviews(db, seeded.issueId);
-      const evidenceId = randomUUID(), assetId = randomUUID(), caseId = randomUUID();
+      const evidenceId = randomUUID(), assetId = randomUUID();
       let ref = `work_product:${seeded.workProductId}`;
       const attachment = { id: evidenceId, companyId, issueId: seeded.issueId, assetId };
       const event = { companyId, agentId, runId: seeded.runId, seq: 90001, eventType: "evidence.recorded",
@@ -2835,16 +2837,6 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
         await db.insert(issueAttachments).values(attachment);
       }
       if (kind === "event") { ref = "event:90001"; await db.insert(heartbeatRunEvents).values(event); }
-      if (kind === "handoff") {
-        ref = `case-handoff:${evidenceId}`;
-        const existing = await db.select({ id: cases.id }).from(cases).where(eq(cases.companyId, companyId));
-        await db.insert(cases).values({ id: caseId, companyId, caseNumber: existing.length + 1,
-          identifier: caseId, caseType: "evidence", title: "Handoff evidence" });
-        await db.insert(caseHandoffs).values({ id: evidenceId, companyId, caseId, issueId: seeded.issueId,
-          version: 1, destinationKind: "done", phase: "complete", instructions: "Complete", actorType: "system",
-          actorId: "test", sourceRunId: seeded.runId, wakeupRequestId: randomUUID(), idempotencyKey: evidenceId,
-          inputFingerprint: evidenceId, state: "completed" });
-      }
       const [storedResult] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, seeded.resultId!));
       const result = storedResult.resultJson.result as Record<string, unknown>;
       await db.update(nativeRunResults).set({ resultJson: { ...storedResult.resultJson, result: { ...result,
@@ -2865,7 +2857,6 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
           .set({ reviewState: revoke ? "rejected" : "approved" }).where(eq(issueWorkProducts.id, seeded.workProductId));
         if (kind === "approval") await database.update(approvals).set({ status: revoke ? "rejected" : "approved" }).where(eq(approvals.id, evidenceId));
         if (kind === "interaction") await database.update(issueThreadInteractions).set({ status: revoke ? "rejected" : "accepted" }).where(eq(issueThreadInteractions.id, evidenceId));
-        if (kind === "handoff") await database.update(caseHandoffs).set({ state: revoke ? "cancelled" : "completed" }).where(eq(caseHandoffs.id, evidenceId));
         if (kind === "attachment") {
           if (revoke) await database.delete(issueAttachments).where(eq(issueAttachments.id, evidenceId));
           else await database.insert(issueAttachments).values(attachment);
@@ -3075,6 +3066,293 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
         expect(select).not.toHaveBeenCalled();
       } finally { select.mockRestore(); }
     });
+
+    it.each(["workspace_finalization_failed", "native_workspace_sync_out_failed", "native_plugin_workspace_branch_mismatch"] as const)(
+      "defers reassessment while %s is retrying so finalization commits the accepted result and resolves its notice",
+      async (failureKind) => {
+      const template = corpus.fixtures.find((candidate) => candidate.mode === "native")!;
+      const seeded = await seedFixture({
+        ...template,
+        id: `workspace-finalize-reassessment-${failureKind}-${randomUUID()}`,
+        given: { ...template.given, priorIssueStatus: "in_progress" },
+      });
+      const nextCheckAt = new Date(Date.now() + 180_000).toISOString();
+      const [storedResult] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, seeded.resultId!));
+      await db.update(nativeRunResults).set({
+        resultJson: {
+          ...storedResult!.resultJson,
+          result: {
+            ...(storedResult!.resultJson.result as object),
+            reportedWorkDisposition: "yielded",
+            continuation: { kind: "monitor", summary: "Wait for scheduled monitor", idempotencyKey: "monitor-check-1" },
+          },
+          terminal: {
+            schema: "paperclip.prp.terminal.v1",
+            turnTerminalState: "completed",
+            runTerminalState: "succeeded",
+            reportedWorkDisposition: "yielded",
+          },
+        },
+      }).where(eq(nativeRunResults.id, seeded.resultId!));
+      await db.update(heartbeatRuns).set({
+        status: "failed",
+        finishedAt: new Date(),
+        errorCode: "adapter_failed",
+        error: "native_session_lease_lost",
+        livenessState: "failed",
+        livenessReason: "Run ended with failed (adapter_failed)",
+        resultJson: {
+          semanticToolReceipts: {
+            "monitor-receipt": {
+              operationId: "set_task_monitor",
+              result: { taskId: seeded.issueId, monitor: { status: "scheduled", nextCheckAt } },
+            },
+          },
+        },
+      }).where(eq(heartbeatRuns.id, seeded.runId));
+      await db.update(issues).set({
+        status: "in_progress",
+        statusVersion: 1,
+        executionRunId: null,
+        checkoutRunId: null,
+        monitorNextCheckAt: new Date(nextCheckAt),
+        monitorScheduledBy: "assignee",
+        executionPolicy: { monitor: { kind: "external_service", nextCheckAt, notes: "Check PR status", scheduledBy: "assignee" } },
+      }).where(eq(issues.id, seeded.issueId));
+      await db.insert(workspaceOperations).values({
+        companyId,
+        heartbeatRunId: seeded.runId,
+        issueId: seeded.issueId,
+        phase: "workspace_finalize",
+        status: "failed",
+        exitCode: 1,
+        cwd: process.cwd(),
+        finishedAt: new Date(),
+      });
+
+      const failedFinalization = failureKind === "workspace_finalization_failed"
+        ? await finalizeNativeRun({
+            db,
+            runId: seeded.runId,
+            workspaceFinalizeStatus: "failed",
+          })
+        : await recordNativeFinalizationFailure({
+            db,
+            runId: seeded.runId,
+            error: new Error(failureKind),
+            projectRunStatus: true,
+            failureScope: "workspace",
+          });
+      expect(failedFinalization.phase).toBe("retryable_failure");
+      if (failureKind !== "workspace_finalization_failed") {
+        expect(failedFinalization.failureCode).toBe(failureKind);
+      }
+      await db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, seeded.runId));
+      await db.update(issues).set({ statusVersion: 2 }).where(eq(issues.id, seeded.issueId));
+
+      const work = nativeStatusReassessmentWork(db);
+      const scope = selectedScope(seeded);
+      expect(await work.load(scope)).toEqual([]);
+
+      const [source] = await db.select({
+        runId: heartbeatRuns.id,
+        companyId: heartbeatRuns.companyId,
+        agentId: heartbeatRuns.agentId,
+        issueId: issues.id,
+        issueStatus: issues.status,
+        issueStatusVersion: issues.statusVersion,
+        issueDecisionId: issues.lastStatusDecisionId,
+        coordinatorPhase: nativeRunFinalizations.phase,
+        assessmentId: nativeRunFinalizations.assessmentId,
+        decisionId: nativeRunFinalizations.decisionId,
+      }).from(nativeRunFinalizations)
+        .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeRunFinalizations.runId))
+        .innerJoin(issues, eq(issues.id, nativeRunFinalizations.issueId))
+        .where(eq(nativeRunFinalizations.runId, seeded.runId));
+      expect(
+        await reassessNativeStatusFromSource(db, { ...source, assessmentId: source.assessmentId!, nativeStatusWakeIntentId: null }, { onlyWhenDue: true }),
+      ).toEqual({ kind: "unchanged" });
+
+      await reconcileNativeFinalizations(db, [seeded.runId]);
+
+      const [settledCoordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, seeded.runId));
+      expect(settledCoordinator.phase).toBe("committed");
+      const decisions = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, seeded.runId));
+      expect(decisions.map((decision) => decision.reasonCode)).not.toContain("prior_status_terminal_preserved");
+      expect(decisions.map((decision) => decision.reasonCode)).toContain("scheduled_monitor_preserved");
+      const [settledRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
+      expect(settledRun).toMatchObject({ status: "succeeded", error: null, errorCode: null, livenessState: null, livenessReason: null });
+      const [settledIssue] = await db.select().from(issues).where(eq(issues.id, seeded.issueId));
+      expect(settledIssue.status).toBe("in_progress");
+      expect(scheduledIssueMonitorWait(settledIssue, agentId)).toBe(nextCheckAt);
+      const actions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, seeded.issueId));
+      expect(actions).toEqual([expect.objectContaining({ cause: failureKind, status: "resolved", outcome: "restored" })]);
+    });
+
+    it.each(["owned", "owned-todo", "owned-in-review", "human-status-change", "dependency-blocked", "agent-reported-blocked"] as const)(
+      "recovers pre-upgrade workspace_finalization_failed holds after committed reassessment (%s)",
+      async (scenario) => {
+        const priorIssueStatus = scenario === "owned-todo" ? "todo" : scenario === "owned-in-review" ? "in_review" : "in_progress";
+        const template = corpus.fixtures.find((candidate) => candidate.mode === "native")!;
+        const seeded = await seedFixture({
+          ...template,
+          id: `pre-upgrade-workspace-finalize-${scenario}-${randomUUID()}`,
+          given: { ...template.given, priorIssueStatus },
+        });
+        const nextCheckAt = new Date(Date.now() + 180_000).toISOString();
+        const disposition = scenario === "agent-reported-blocked" ? "blocked" : "yielded";
+        const [storedResult] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, seeded.resultId!));
+        await db.update(nativeRunResults).set({
+          resultJson: {
+            ...storedResult!.resultJson,
+            result: {
+              ...(storedResult!.resultJson.result as object),
+              reportedWorkDisposition: disposition,
+              continuation: disposition === "yielded"
+                ? { kind: "monitor", summary: "Wait for scheduled monitor", idempotencyKey: "monitor-check-1" }
+                : null,
+            },
+            terminal: {
+              schema: "paperclip.prp.terminal.v1",
+              turnTerminalState: "completed",
+              runTerminalState: "succeeded",
+              reportedWorkDisposition: disposition,
+            },
+          },
+        }).where(eq(nativeRunResults.id, seeded.resultId!));
+
+        const [preservedDecision] = await db.insert(statusDecisions).values({
+          companyId,
+          runId: seeded.runId,
+          issueId: seeded.issueId,
+          assessmentId: seeded.assessmentId,
+          decisionVersion: 2,
+          policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+          fromStatus: "blocked",
+          toStatus: "blocked",
+          reasonCode: "prior_status_terminal_preserved",
+          decisionJson: { statusAction: "preserve", priorStatusVersion: 2, projectedStatusVersion: 2 },
+          decisionDigest: `pre-upgrade-preserved:${seeded.issueId}`,
+          applicationState: "applied",
+          appliedAt: new Date(),
+        }).returning();
+        await db.update(nativeRunFinalizations).set({
+          phase: "committed",
+          decisionId: preservedDecision!.id,
+          leaseOwner: null,
+          leaseExpiresAt: null,
+          nextAttemptAt: null,
+        }).where(eq(nativeRunFinalizations.runId, seeded.runId));
+        await db.update(heartbeatRuns).set({
+          status: "succeeded",
+          finishedAt: new Date(),
+          nativePhase: "committed",
+          error: null,
+          errorCode: null,
+          livenessState: "failed",
+          livenessReason: "Run ended with failed (adapter_failed)",
+          resultJson: {
+            finalizationPhase: "committed",
+            recoveredExecutionFailure: {
+              schema: "paperclip.recovered_execution_failure.v1",
+              errorCode: "adapter_failed",
+              error: "native_session_lease_lost",
+            },
+            semanticToolReceipts: {
+              "monitor-receipt": {
+                operationId: "set_task_monitor",
+                result: { taskId: seeded.issueId, monitor: { status: "scheduled", nextCheckAt } },
+              },
+            },
+          },
+        }).where(eq(heartbeatRuns.id, seeded.runId));
+        const [blockedIssue] = await db.update(issues).set({
+          status: "blocked",
+          lastStatusDecisionId: null,
+          executionRunId: null,
+          checkoutRunId: null,
+          blockedTransitionAt: new Date(),
+          monitorNextCheckAt: new Date(nextCheckAt),
+          monitorScheduledBy: "assignee",
+          executionPolicy: { monitor: { kind: "external_service", nextCheckAt, notes: "Check PR status", scheduledBy: "assignee" } },
+        }).where(eq(issues.id, seeded.issueId)).returning();
+        const failureBlockStatusVersion = blockedIssue!.statusVersion;
+        if (scenario === "human-status-change") {
+          await db.update(issues).set({ statusVersion: failureBlockStatusVersion + 1 }).where(eq(issues.id, seeded.issueId));
+        }
+        if (scenario === "dependency-blocked") {
+          const blockerId = randomUUID();
+          await db.insert(issues).values({ id: blockerId, companyId, title: "Open prerequisite", status: "todo" });
+          await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: seeded.issueId, type: "blocks" });
+        }
+        await db.insert(workspaceOperations).values([
+          {
+            companyId,
+            heartbeatRunId: seeded.runId,
+            issueId: seeded.issueId,
+            phase: "workspace_finalize",
+            status: "failed",
+            exitCode: 1,
+            cwd: process.cwd(),
+            finishedAt: new Date(Date.now() - 1000),
+          },
+          {
+            companyId,
+            heartbeatRunId: seeded.runId,
+            issueId: seeded.issueId,
+            phase: "workspace_finalize",
+            status: "succeeded",
+            exitCode: 0,
+            cwd: process.cwd(),
+            finishedAt: new Date(),
+          },
+        ]);
+        const [hold] = await db.insert(issueRecoveryActions).values({
+          companyId,
+          sourceIssueId: seeded.issueId,
+          kind: "active_run_watchdog",
+          status: "active",
+          ownerType: "agent",
+          ownerAgentId: agentId,
+          cause: "workspace_finalization_failed",
+          fingerprint: `pre-upgrade-finalize:${seeded.runId}`,
+          evidence: {
+            runId: seeded.runId,
+            decisionId: randomUUID(),
+            nativeFailureBlock: { runId: seeded.runId, statusVersion: failureBlockStatusVersion },
+          },
+          nextAction: "Repair and re-run workspace finalization for the persisted native result.",
+          wakePolicy: null,
+          attemptCount: 1,
+          maxAttempts: 3,
+        }).returning();
+
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
+        const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, seeded.runId));
+        await projectCommittedRun({ db, run: run!, coordinator: coordinator! });
+        const [repairedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
+        expect(repairedRun).toMatchObject({ status: "succeeded", livenessState: null, livenessReason: null });
+
+        const scope = selectedScope(seeded);
+        expect(await pendingNativeRecoveryNotices(db, scope)).toEqual([
+          { id: seeded.runId, companyId, issueId: seeded.issueId },
+        ]);
+        await resolveCommittedNativeRecoveryNotices(db, scope, true);
+        expect(await pendingNativeRecoveryNotices(db, scope)).toEqual([]);
+
+        const [resolvedHold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold!.id));
+        expect(resolvedHold).toMatchObject({ status: "resolved", outcome: "restored" });
+        const [afterIssue] = await db.select().from(issues).where(eq(issues.id, seeded.issueId));
+        if (scenario.startsWith("owned")) {
+          expect(afterIssue.status).toBe(priorIssueStatus);
+          if (priorIssueStatus === "in_progress") {
+            expect(scheduledIssueMonitorWait(afterIssue, agentId)).toBe(nextCheckAt);
+          }
+        } else {
+          expect(afterIssue.status).toBe("blocked");
+        }
+      },
+    );
   });
 
   it.each(["invalid", "done"] as const)("validates a new %s result before retiring an existing automatic review", async disposition => {
@@ -3383,10 +3661,9 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
   }, 30_000);
 
   it.each([
-    { scope: "current_track", owner: { kind: "agent", name: "ESCD" }, saved: () => ({ agentId: delegateAgentId }) },
-    { scope: "task_wide", owner: { kind: "agent", name: "Eligible status corpus delegate" }, saved: () => ({ agentId: delegateAgentId }) },
-    { scope: "task_wide", owner: { kind: "user", name: "Avery Example" }, saved: () => "board" },
-  ])("saves the unblock owner a $scope blocked report names ($owner.kind $owner.name) and wakes an agent owner", async ({ scope, owner, saved }) => {
+    { scope: "current_track", owner: { kind: "agent", name: "ESCD" } },
+    { scope: "task_wide", owner: { kind: "agent", name: "Eligible status corpus delegate" } },
+  ])("rejects a non-dependency $scope blocker naming another agent ($owner.name) and never reassigns on commit", async ({ scope, owner }) => {
     const seeded = await seedFixture({ ...corpus.fixtures.find((fixture) => fixture.id === "real-task-wide-blocker")!, id: `named-blocker-owner-${randomUUID()}` });
     const [stored] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, seeded.resultId!));
     const result = stored!.resultJson.result as { completionClaim: Record<string, unknown> };
@@ -3397,64 +3674,13 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
         remainingWork: [{ description: "Review the release notes draft.", blocksCompletion: true }] },
       blocker: { reasonCode: "review_required", owner, unblockAction: "Review the release notes draft.", scope },
     };
-    await db.update(nativeRunResults).set({ resultJson: { ...stored!.resultJson, result: named } })
-      .where(eq(nativeRunResults.id, seeded.resultId!));
-    await expect(nativeCompletionFeedback(db, seeded.runId, named as never)).resolves.toContain("Blocker report accepted");
-
-    await finalizeNativeRun({ db, runId: seeded.runId, workspaceFinalizeStatus: "succeeded" });
-    const issue = (await issueService(db).getById(seeded.issueId))!;
-    expect(issue.status).toBe("blocked");
-    expect(issue.unblockDescriptor).toEqual(expect.objectContaining({ owner: saved() }));
-    // Only the assignee's wake is dispatched, so a named agent owner must hold the task.
-    expect(issue.assigneeAgentId).toBe(owner.kind === "agent" ? delegateAgentId : agentId);
-    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
-    const ownerWakes = wakes.filter((wake) => (wake.payload as Record<string, unknown> | null)?.issueId === seeded.issueId && wake.agentId === delegateAgentId);
-    expect(ownerWakes).toHaveLength(owner.kind === "agent" ? 1 : 0);
-    if (owner.kind !== "agent") return;
-    // Dispatch admits the owner's wake instead of skipping it as another
-    // assignee's, or as a wake with no committed source.
-    await db.update(issues).set({ responsibleUserId: "corpus-board-user" }).where(eq(issues.id, seeded.issueId));
-    await heartbeatService(db).dispatchPendingNativeStatusWakeups({ companyId, requestId: ownerWakes[0]!.id });
-    const [dispatched] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, ownerWakes[0]!.id));
-    expect({ status: dispatched!.status, error: dispatched!.error }).toEqual({ status: "coalesced", error: null });
-  }, 30_000);
-
-  it("rejects a blocker owner agent name that matches no agent, before saving the block", async () => {
-    const seeded = await seedFixture({ ...corpus.fixtures.find((fixture) => fixture.id === "real-task-wide-blocker")!, id: `unknown-blocker-owner-${randomUUID()}` });
-    const [stored] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, seeded.resultId!));
-    const result = stored!.resultJson.result as Record<string, unknown>;
-    await expect(nativeCompletionFeedback(db, seeded.runId, {
-      ...result, reportedWorkDisposition: "blocked",
-      blocker: { reasonCode: "review_required", owner: { kind: "agent", name: "Nonexistent Reviewer" }, unblockAction: "Review the draft.", scope: "task_wide" },
-    } as never)).rejects.toThrow("matches no agent in this company");
-    expect(await db.select().from(statusDecisions).where(eq(statusDecisions.runId, seeded.runId))).toHaveLength(0);
-  }, 30_000);
-
-  it("rejects handing off an external-chat-bound task to another agent and falls back to board if bound before commit", async () => {
-    const seeded = await seedFixture({ ...corpus.fixtures.find((fixture) => fixture.id === "real-task-wide-blocker")!, id: `chat-locked-blocker-owner-${randomUUID()}` });
-    const [stored] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, seeded.resultId!));
-    const result = stored!.resultJson.result as { completionClaim: Record<string, unknown> };
-    const named = {
-      ...result,
-      reportedWorkDisposition: "blocked",
-      completionClaim: { ...result.completionClaim, objectiveSatisfied: false,
-        remainingWork: [{ description: "Review the release notes draft.", blocksCompletion: true }] },
-      blocker: { reasonCode: "review_required", owner: { kind: "agent", name: "ESCD" }, unblockAction: "Review the release notes draft.", scope: "task_wide" },
-    };
-    const appId = randomUUID(), connId = randomUUID(), endpointId = randomUUID(), resourceId = randomUUID();
-    await db.insert(toolApplications).values({ id: appId, companyId, applicationKey: `chat:slack:${endpointId}`, name: "Slack", type: "chat", status: "active" });
-    await db.insert(toolConnections).values({ id: connId, companyId, applicationId: appId, name: "Slack", uid: `chat-slack-${endpointId}`, connectionPurpose: "channel", transport: "chat_sdk", status: "active", enabled: true });
-    await db.insert(chatEndpoints).values({ id: endpointId, companyId, connectionId: connId, provider: "slack", publicId: randomUUID(), assignedAgentId: agentId, status: "active", providerAccountId: "slack-bot", allowDirectMessages: true, allowUnlinkedPeople: false });
-    await db.insert(chatEndpointResources).values({ id: resourceId, companyId, endpointId, type: "direct_message", providerResourceId: `dm-${endpointId}`, label: "Slack DM", availability: "available", enabled: true });
-    await db.insert(chatConversations).values({ id: randomUUID(), companyId, endpointId, resourceId, issueId: seeded.issueId, externalConversationId: `conv-${endpointId}`, externalThreadId: `slack:${endpointId}`, sessionGeneration: 1, externalLabel: "Slack DM", isDirectMessage: true, state: "active" });
-
-    // Report-time feedback refuses the handoff while the agent can still correct it.
     await expect(nativeCompletionFeedback(db, seeded.runId, named as never))
-      .rejects.toThrow("bound to a conversation or external chat channel");
+      .rejects.toThrow("paperclip_block does not reassign this task or wake another agent");
     expect(await db.select().from(statusDecisions).where(eq(statusDecisions.runId, seeded.runId))).toHaveLength(0);
 
-    // Even if a chat binding arrives before commit, finalization falls back to board
-    // instead of failing with chat_binding_agent_locked or queueing an unwakeable wake.
+    // Even if a persisted result naming another agent without a dependency
+    // reaches finalization, it never silently swaps assigneeAgentId or wakes
+    // the other agent; it falls back to board so a person can decide.
     await db.update(nativeRunResults).set({ resultJson: { ...stored!.resultJson, result: named } })
       .where(eq(nativeRunResults.id, seeded.resultId!));
     await finalizeNativeRun({ db, runId: seeded.runId, workspaceFinalizeStatus: "succeeded" });
@@ -3466,94 +3692,103 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
     expect(wakes.filter((wake) => (wake.payload as Record<string, unknown> | null)?.issueId === seeded.issueId && wake.agentId === delegateAgentId)).toHaveLength(0);
   }, 30_000);
 
-  it("hands off a dependency-gated blocker to its named agent without waking early, and falls back to board on interaction denial", async () => {
+  it("accepts a human-owned task-wide blocker that cites a saved request without reassigning the task", async () => {
+    const seeded = await seedFixture({ ...corpus.fixtures.find((fixture) => fixture.id === "real-task-wide-blocker")!, id: `human-blocker-owner-${randomUUID()}` });
+    const [stored] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, seeded.resultId!));
+    const result = stored!.resultJson.result as { completionClaim: Record<string, unknown> };
+    const blocked = {
+      ...result,
+      reportedWorkDisposition: "blocked",
+      completionClaim: { ...result.completionClaim, objectiveSatisfied: false,
+        remainingWork: [{ description: "Review the release notes draft.", blocksCompletion: true }] },
+      blocker: { reasonCode: "review_required", owner: { kind: "user", name: "Avery Example" }, unblockAction: "Review the release notes draft.", scope: "task_wide" },
+    };
+    await expect(nativeCompletionFeedback(db, seeded.runId, { ...blocked, evidence: [] } as never)).rejects.toThrow("request_human_input");
+    const [request] = await db.insert(issueThreadInteractions).values({
+      companyId, issueId: seeded.issueId, sourceRunId: seeded.runId, createdByAgentId: agentId,
+      kind: "ask_user_questions", status: "pending", effectiveResolverPolicy: "human_only", continuationPolicy: "wake_assignee",
+      payload: { version: 1, questions: [{ id: "review", prompt: "Review the release notes draft.", selectionMode: "single", required: true,
+        options: [{ id: "approve", label: "Approve" }, { id: "revise", label: "Revise" }] }] },
+    }).returning();
+    const named = { ...blocked, evidence: [{ ref: `interaction:${request!.id}` }] };
+    await db.update(nativeRunResults).set({ resultJson: { ...stored!.resultJson, result: named } })
+      .where(eq(nativeRunResults.id, seeded.resultId!));
+    await expect(nativeCompletionFeedback(db, seeded.runId, named as never)).resolves.toContain(`Pending request: ${request!.id}`);
+
+    await finalizeNativeRun({ db, runId: seeded.runId, workspaceFinalizeStatus: "succeeded" });
+    const issue = (await issueService(db).getById(seeded.issueId))!;
+    expect(issue.status).toBe("in_review");
+    expect(issue.assigneeAgentId).toBe(agentId);
+    expect(issue.assigneeUserId).toBeNull();
+    expect((await issueThreadInteractionService(db).getById(request!.id))!.status).toBe("pending");
+    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
+    expect(wakes.filter((wake) => (wake.payload as Record<string, unknown> | null)?.issueId === seeded.issueId && wake.agentId === delegateAgentId)).toHaveLength(0);
+  }, 30_000);
+
+  it("rejects a non-dependency blocker owner agent name that matches no agent, before saving the block", async () => {
+    const seeded = await seedFixture({ ...corpus.fixtures.find((fixture) => fixture.id === "real-task-wide-blocker")!, id: `unknown-blocker-owner-${randomUUID()}` });
+    const [stored] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, seeded.resultId!));
+    const result = stored!.resultJson.result as Record<string, unknown>;
+    await expect(nativeCompletionFeedback(db, seeded.runId, {
+      ...result, reportedWorkDisposition: "blocked",
+      blocker: { reasonCode: "review_required", owner: { kind: "agent", name: "Nonexistent Reviewer" }, unblockAction: "Review the draft.", scope: "task_wide" },
+    } as never)).rejects.toThrow("matches no agent in this company");
+    expect(await db.select().from(statusDecisions).where(eq(statusDecisions.runId, seeded.runId))).toHaveLength(0);
+  }, 30_000);
+
+  it("preserves the original assignee on a dependency-gated block even when blocker.owner names another agent or the task is chat-bound", async () => {
     const depSeeded = await seedFixture({ ...corpus.fixtures.find((fixture) => fixture.id === "real-task-wide-blocker")!, id: `dep-named-blocker-${randomUUID()}` });
     const [blockerIssue] = await db.insert(issues).values({
-      companyId, title: "Upstream prerequisite", status: "in_progress", workMode: "standard", assigneeAgentId: agentId,
+      companyId, title: "Upstream prerequisite", status: "in_progress", workMode: "standard", assigneeAgentId: delegateAgentId,
     }).returning();
     await db.insert(issueRelations).values({ companyId, issueId: blockerIssue!.id, relatedIssueId: depSeeded.issueId, type: "blocks" });
+    const appId = randomUUID(), connId = randomUUID(), endpointId = randomUUID(), resourceId = randomUUID();
+    await db.insert(toolApplications).values({ id: appId, companyId, applicationKey: `chat:slack:${endpointId}`, name: "Slack", type: "chat", status: "active" });
+    await db.insert(toolConnections).values({ id: connId, companyId, applicationId: appId, name: "Slack", uid: `chat-slack-${endpointId}`, connectionPurpose: "channel", transport: "chat_sdk", status: "active", enabled: true });
+    await db.insert(chatEndpoints).values({ id: endpointId, companyId, connectionId: connId, provider: "slack", publicId: randomUUID(), assignedAgentId: agentId, status: "active", providerAccountId: "slack-bot", allowDirectMessages: true, allowUnlinkedPeople: false });
+    await db.insert(chatEndpointResources).values({ id: resourceId, companyId, endpointId, type: "direct_message", providerResourceId: `dm-${endpointId}`, label: "Slack DM", availability: "available", enabled: true });
+    await db.insert(chatConversations).values({ id: randomUUID(), companyId, endpointId, resourceId, issueId: depSeeded.issueId, externalConversationId: `conv-${endpointId}`, externalThreadId: `slack:${endpointId}`, sessionGeneration: 1, externalLabel: "Slack DM", isDirectMessage: true, state: "active" });
+
     const [depStored] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, depSeeded.resultId!));
     const depNamed = {
       ...(depStored!.resultJson.result as Record<string, unknown>),
       reportedWorkDisposition: "blocked",
-      blocker: { reasonCode: "review_required", owner: { kind: "agent", name: "ESCD" }, unblockAction: "Review once upstream finishes.", scope: "current_track" },
+      blocker: { reasonCode: "dependency_incomplete", owner: { kind: "agent", name: "ESCD" }, unblockAction: "Wait for upstream prerequisite to finish.", scope: "current_track" },
     };
+    // Following the execution prompt (set_dependencies + paperclip_block naming
+    // the dependency's agent) is accepted even when the task is chat-bound.
+    await expect(nativeCompletionFeedback(db, depSeeded.runId, depNamed as never))
+      .resolves.toContain("unresolved dependencies");
+
     await db.update(nativeRunResults).set({ resultJson: { ...depStored!.resultJson, result: depNamed } })
       .where(eq(nativeRunResults.id, depSeeded.resultId!));
     await finalizeNativeRun({ db, runId: depSeeded.runId, workspaceFinalizeStatus: "succeeded" });
     const depIssue = (await issueService(db).getById(depSeeded.issueId))!;
     expect(depIssue.status).toBe("blocked");
-    expect(depIssue.assigneeAgentId).toBe(delegateAgentId);
-    expect(depIssue.unblockDescriptor).toEqual(expect.objectContaining({ owner: { agentId: delegateAgentId } }));
+    expect(depIssue.assigneeAgentId).toBe(agentId);
+    expect(depIssue.unblockDescriptor).toEqual(expect.objectContaining({ owner: { agentId } }));
     const depWakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
     expect(depWakes.filter((wake) => (wake.payload as Record<string, unknown> | null)?.issueId === depSeeded.issueId && wake.agentId === delegateAgentId)).toHaveLength(0);
 
-    // If agent-to-agent assignment permission is disabled before commit, finalization
-    // falls back cleanly to board instead of failing settlement.
-    const deniedSeeded = await seedFixture({ ...corpus.fixtures.find((fixture) => fixture.id === "real-task-wide-blocker")!, id: `denied-named-blocker-${randomUUID()}` });
-    const [deniedStored] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, deniedSeeded.resultId!));
-    const deniedNamed = {
-      ...(deniedStored!.resultJson.result as Record<string, unknown>),
+    // A descriptive or deprecated/unmatched agent name on a dependency-gated
+    // block is also accepted and keeps the original assignee as owner.
+    const depUnresolved = await seedFixture({ ...corpus.fixtures.find((fixture) => fixture.id === "real-task-wide-blocker")!, id: `dep-unresolved-blocker-${randomUUID()}` });
+    await db.insert(issueRelations).values({ companyId, issueId: blockerIssue!.id, relatedIssueId: depUnresolved.issueId, type: "blocks" });
+    const [depUnresolvedStored] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, depUnresolved.resultId!));
+    const depUnresolvedNamed = {
+      ...(depUnresolvedStored!.resultJson.result as Record<string, unknown>),
       reportedWorkDisposition: "blocked",
-      blocker: { reasonCode: "review_required", owner: { kind: "agent", name: "ESCD" }, unblockAction: "Review the release notes draft.", scope: "task_wide" },
+      blocker: { reasonCode: "dependency_incomplete", owner: { kind: "agent", name: "Bug Bot (Deprecated)" }, unblockAction: "Wait for upstream prerequisite to finish.", scope: "current_track" },
     };
-    await db.update(nativeRunResults).set({ resultJson: { ...deniedStored!.resultJson, result: deniedNamed } })
-      .where(eq(nativeRunResults.id, deniedSeeded.resultId!));
-    await db.update(agents).set({ permissions: { interactions: { canAssignTasksToAgents: false } } }).where(eq(agents.id, agentId));
-    try {
-      await finalizeNativeRun({ db, runId: deniedSeeded.runId, workspaceFinalizeStatus: "succeeded" });
-      const deniedIssue = (await issueService(db).getById(deniedSeeded.issueId))!;
-      expect(deniedIssue.status).toBe("blocked");
-      expect(deniedIssue.assigneeAgentId).toBe(agentId);
-      expect(deniedIssue.unblockDescriptor).toEqual(expect.objectContaining({ owner: "board" }));
-    } finally {
-      await db.update(agents).set({ permissions: {} }).where(eq(agents.id, agentId));
-    }
-
-    // Protected target-agent assignmentPolicy (tasks:assign authorization) also
-    // rejects handoff at report time and falls back cleanly to board on commit.
-    const policySeeded = await seedFixture({ ...corpus.fixtures.find((fixture) => fixture.id === "real-task-wide-blocker")!, id: `policy-denied-blocker-${randomUUID()}` });
-    const [policyStored] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, policySeeded.resultId!));
-    const policyNamed = {
-      ...(policyStored!.resultJson.result as Record<string, unknown>),
-      reportedWorkDisposition: "blocked",
-      blocker: { reasonCode: "review_required", owner: { kind: "agent", name: "ESCD" }, unblockAction: "Review the release notes draft.", scope: "task_wide" },
-    };
-    await db.update(agents).set({
-      permissions: { authorizationPolicy: { assignmentPolicy: { mode: "protected" } } },
-    }).where(eq(agents.id, delegateAgentId));
-    try {
-      await expect(nativeCompletionFeedback(db, policySeeded.runId, policyNamed as never))
-        .rejects.toThrow("cannot be assigned this task");
-      await db.update(nativeRunResults).set({ resultJson: { ...policyStored!.resultJson, result: policyNamed } })
-        .where(eq(nativeRunResults.id, policySeeded.resultId!));
-      await finalizeNativeRun({ db, runId: policySeeded.runId, workspaceFinalizeStatus: "succeeded" });
-      const policyIssue = (await issueService(db).getById(policySeeded.issueId))!;
-      expect(policyIssue.status).toBe("blocked");
-      expect(policyIssue.assigneeAgentId).toBe(agentId);
-      expect(policyIssue.unblockDescriptor).toEqual(expect.objectContaining({ owner: "board" }));
-    } finally {
-      await db.update(agents).set({ permissions: {} }).where(eq(agents.id, delegateAgentId));
-    }
-
-    // Skill-test runs carry a restricted keyScope and cannot hand off via blocker.
-    const skillSeeded = await seedFixture({ ...corpus.fixtures.find((fixture) => fixture.id === "real-task-wide-blocker")!, id: `skill-test-blocker-${randomUUID()}` });
-    const [skillStored] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, skillSeeded.resultId!));
-    const skillNamed = {
-      ...(skillStored!.resultJson.result as Record<string, unknown>),
-      reportedWorkDisposition: "blocked",
-      blocker: { reasonCode: "review_required", owner: { kind: "agent", name: "ESCD" }, unblockAction: "Review the release notes draft.", scope: "task_wide" },
-    };
-    await db.update(heartbeatRuns).set({ contextSnapshot: { paperclipSkillTest: true } }).where(eq(heartbeatRuns.id, skillSeeded.runId));
-    await expect(nativeCompletionFeedback(db, skillSeeded.runId, skillNamed as never))
-      .rejects.toThrow("cannot be assigned this task");
-    await db.update(nativeRunResults).set({ resultJson: { ...skillStored!.resultJson, result: skillNamed } })
-      .where(eq(nativeRunResults.id, skillSeeded.resultId!));
-    await finalizeNativeRun({ db, runId: skillSeeded.runId, workspaceFinalizeStatus: "succeeded" });
-    const skillIssue = (await issueService(db).getById(skillSeeded.issueId))!;
-    expect(skillIssue.status).toBe("blocked");
-    expect(skillIssue.assigneeAgentId).toBe(agentId);
-    expect(skillIssue.unblockDescriptor).toEqual(expect.objectContaining({ owner: "board" }));
+    await expect(nativeCompletionFeedback(db, depUnresolved.runId, depUnresolvedNamed as never))
+      .resolves.toContain("unresolved dependencies");
+    await db.update(nativeRunResults).set({ resultJson: { ...depUnresolvedStored!.resultJson, result: depUnresolvedNamed } })
+      .where(eq(nativeRunResults.id, depUnresolved.resultId!));
+    await finalizeNativeRun({ db, runId: depUnresolved.runId, workspaceFinalizeStatus: "succeeded" });
+    const depUnresolvedIssue = (await issueService(db).getById(depUnresolved.issueId))!;
+    expect(depUnresolvedIssue.status).toBe("blocked");
+    expect(depUnresolvedIssue.assigneeAgentId).toBe(agentId);
+    expect(depUnresolvedIssue.unblockDescriptor).toEqual(expect.objectContaining({ owner: { agentId } }));
   }, 30_000);
 
   it("withdraws obsolete policy reviews, restores the prior status, and is idempotent", async () => {
@@ -3763,7 +3998,7 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
     ]);
   });
 
-  it("keeps assessment lineage run-local while superseding an issue decision from another run", async () => {
+  it.each([false, true])("keeps assessment lineage run-local while superseding an issue decision from another run (chat=%s)", async isChat => {
     const fixture = corpus.fixtures.find((candidate) => candidate.mode === "native");
     if (!fixture) throw new Error("native corpus fixture missing");
     const seeded = await seedFixture(fixture);
@@ -3832,6 +4067,8 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
         status: "in_review",
         statusVersion: 1,
         lastStatusDecisionId: priorDecision!.id,
+        ...(isChat ? { conversationAgentId: agentId, assigneeAgentId: agentId, assigneeUserId: null,
+          conversationUserId: "viewer", conversationState: "active" } : {}),
       })
       .where(eq(issues.id, seeded.issueId));
 
@@ -3853,6 +4090,10 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
       inputDigest: `cross-run-reassessment:${reassessmentId}`,
       supersedesAssessmentId: seeded.assessmentId,
     });
+    const live = vi.fn();
+    const unsubscribe = subscribeCompanyLiveEvents(companyId, event => {
+      if (event.payload.action === "issue.status_decision_recorded" && event.payload.entityId === seeded.issueId) live(event.payload);
+    });
     const committed = await commitNativeStatusDecision({
       db,
       companyId,
@@ -3870,8 +4111,10 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
         unblockDescriptor: null,
         effects: [{ kind: "append_superseding_assessment" }],
       },
-    });
+    }).finally(unsubscribe);
 
+    expect(live).toHaveBeenCalledOnce();
+    expect(live.mock.calls[0]?.[0].chatTaskPanelsUnchanged === true).toBe(isChat);
     await expect(
       db
         .select({ supersedesDecisionId: statusDecisions.supersedesDecisionId })

@@ -1,0 +1,85 @@
+{
+  "schemaVersion": 1,
+  "slug": "fixer",
+  "name": "Fixer",
+  "description": "Look up live and historical foreign exchange rates, list supported ISO-4217 currencies, and convert amounts using Fixer.",
+  "categories": [
+    "commerce"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/fixer.svg"
+  },
+  "urlPatterns": [
+    "https://fixer.io/*",
+    "https://data.fixer.io/*"
+  ],
+  "docsUrl": "https://fixer.io/documentation",
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://fixer.io/documentation",
+    "quarantineNewEntries": true,
+    "read": [
+      "fixer_list_symbols",
+      "fixer_get_latest_rates",
+      "fixer_get_historical_rates",
+      "fixer_convert_currency"
+    ],
+    "write": [],
+    "unlisted": "write"
+  },
+  "agentInstructions": {
+    "id": "fixer-default-v1",
+    "version": 1,
+    "text": "Use Fixer read-only tools freely to list supported ISO-4217 currency symbols, fetch live or historical foreign exchange rates, and convert amounts between currencies via cross-rate calculation. This connector has no write tools; pass only non-secret 3-letter ISO currency codes, amounts, and YYYY-MM-DD dates. Note that Free plans default to EUR base and enforce low request rate limits, so avoid unnecessary repeated calls and inspect rate-limit or plan-restriction errors before retrying."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Fixer API access key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Fixer using an API access key from your Fixer dashboard.",
+      "defaults": {
+        "serverUrl": "https://data.fixer.io/api"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Fixer API access key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Enter your Fixer API access key",
+          "secret": true,
+          "helperMd": "Copy your API Access Key from your Fixer dashboard. Paperclip vaults it and authenticates HTTPS requests to data.fixer.io."
+        }
+      ],
+      "guidanceMd": "Enter your Fixer API access key. Paperclip verifies access with GET /api/symbols over HTTPS and defaults all 4 read-only tools to Allowed.",
+      "warnings": [
+        "Free Fixer plans include 100 requests/month with EUR as the base currency; currency conversion uses cross-rates so it works on all plans."
+      ],
+      "consoleLinks": {
+        "keys": "https://fixer.io/dashboard",
+        "docs": "https://fixer.io/documentation"
+      },
+      "riskTier": "S1",
+      "capabilityProfile": {
+        "key": "read",
+        "label": "Read only",
+        "description": "List supported currencies, look up latest or historical FX rates, and convert amounts."
+      }
+    }
+  ]
+}

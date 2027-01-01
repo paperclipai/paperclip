@@ -24,6 +24,52 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 export const Scheduled: Story = {};
+export const ModelAndEffortConfigured: Story = {
+  args: {
+    initialOverrides: {
+      adapterConfig: {
+        model: "gpt-5.4",
+        modelReasoningEffort: "high",
+      },
+    },
+  },
+};
+export const ModelAndEffortPickerOpen: Story = {
+  args: {
+    initialOverrides: {
+      adapterConfig: {
+        model: "gpt-5.4",
+        modelReasoningEffort: "high",
+      },
+    },
+    initialAgentPickerOpen: true,
+    initialAgentPickerView: "settings",
+  },
+};
+export const AgentPickerOpen: Story = {
+  args: {
+    initialOverrides: {
+      adapterConfig: {
+        model: "gpt-5.4",
+        modelReasoningEffort: "high",
+      },
+    },
+    initialAgentPickerOpen: true,
+    initialAgentPickerView: "agents",
+  },
+};
+export const ModelListPickerOpen: Story = {
+  args: {
+    initialOverrides: {
+      adapterConfig: {
+        model: "gpt-5.4",
+        modelReasoningEffort: "high",
+      },
+    },
+    initialAgentPickerOpen: true,
+    initialAgentPickerView: "models",
+  },
+};
 export const VariablesAndSecrets: Story = { args: { scenario: "variablesAndSecrets" } };
 export const WebhookOnly: Story = { args: { scenario: "webhookOnly" } };
 export const ScheduleAndWebhooks: Story = { args: { scenario: "scheduleAndWebhooks" } };
@@ -76,6 +122,10 @@ export const EditingAddWebhook: Story = { args: { initialDialog: "edit-webhook" 
 export const EditingWithWebhooks: Story = { args: { scenario: "scheduleAndWebhooks", initialDialog: "edit" } };
 export const WebhookOpenedFromPage: Story = { args: { scenario: "webhookOnly", initialDialog: "webhook" } };
 export const MoreMenuOpen: Story = { args: { menuOpen: true } };
+export const PrivateRoutine: Story = { args: { scenario: "privateRoutine" } };
+export const PrivateRoutineMenuOpen: Story = { args: { scenario: "privateRoutine", menuOpen: true } };
+export const PrivateRoutineShareModal: Story = { args: { scenario: "privateRoutine", initialDialog: "share" } };
+export const PrivateRoutineMakePublicWarning: Story = { args: { scenario: "privateRoutine", initialDialog: "make-public" } };
 export const MenuVersionHistory: Story = { args: { initialView: "versions" } };
 export const MenuAuditLog: Story = { args: { initialView: "audit" } };
 export const MenuArchiveResult: Story = { args: { scenario: "archived", menuOpen: true } };

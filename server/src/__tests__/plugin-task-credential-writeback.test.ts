@@ -13,6 +13,7 @@ import { executeEnvironmentTask, settleDispatchedEnvironmentTask } from "../serv
 import { secretService } from "../services/secrets.js";
 import { syncManagedAiCredentials } from "../services/managed-ai-credential-writeback.js";
 import { appendNativeCredentialUpdate } from "../services/native-runtime/native-credential-updates.js";
+import { JSONRPC_ERROR_CODES, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import type { PrpEvent } from "../vendor/paperclip-runner/index.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 
@@ -303,5 +304,64 @@ suite("durable plugin task credential handoff", () => {
         runnerId: "runner", leaseId: f.leaseId, runId: f.runId, sessionId: "session", turnId: "turn", itemId: "item" },
     } })).rejects.toThrow("not active");
     expect(f.calls).toEqual([]);
+  });
+
+  it("retries a transient worker_exception during credential export before completing cleanup", async () => {
+    const f = await fixture();
+    let credFailures = 0;
+    const baseCall = f.workers.call.bind(f.workers) as (...args: any[]) => Promise<any>;
+    f.workers.call = (async (plugin: string, method: string, params: any, ...rest: any[]) => {
+      if (params.operation.kind === "credentials" && credFailures === 0) {
+        credFailures += 1;
+        throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "transient worker exception" });
+      }
+      return baseCall(plugin, method, params, ...rest);
+    }) as PluginWorkerManager["call"];
+    expect(await f.settle()).toBe("completed");
+    expect(credFailures).toBe(1);
+    expect(f.calls).toEqual(["stop", "status", "credentials", "complete"]);
+    expect(await f.credential()).toBe(auth("fixture-refreshed", 2021));
+    expect((await f.lease()).metadata?.runnerTaskCredentialHandoff).toMatchObject({ state: "complete", outcome: "rotated" });
+    expect((await f.lease()).status).toBe("active");
+  });
+
+  it("retries a transient worker_exception during undispatched-with-identity credential handoff", async () => {
+    const f = await fixture();
+    const metadata = {
+      ...(await f.lease()).metadata,
+      runnerTaskDispatched: false,
+      runnerTaskExecutionStopped: true,
+      runnerTaskIdentity: { runnerId: "fixture-runner" },
+    };
+    await db.update(environmentLeases).set({ metadata }).where(eq(environmentLeases.id, f.leaseId));
+    let credFailures = 0;
+    const baseCall = f.workers.call.bind(f.workers) as (...args: any[]) => Promise<any>;
+    f.workers.call = (async (plugin: string, method: string, params: any, ...rest: any[]) => {
+      if (params.operation.kind === "credentials" && credFailures === 0) {
+        credFailures += 1;
+        throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "transient worker exception" });
+      }
+      return baseCall(plugin, method, params, ...rest);
+    }) as PluginWorkerManager["call"];
+    expect(await f.settle()).toBe("stopped");
+    expect(credFailures).toBe(1);
+    expect(await f.credential()).toBe(auth("fixture-refreshed", 2021));
+    expect((await f.lease()).metadata?.runnerTaskCredentialHandoff).toMatchObject({ state: "complete", outcome: "rotated" });
+  });
+
+  it("does not retry non-retryable credential export errors", async () => {
+    const f = await fixture();
+    let credCalls = 0;
+    const baseCall = f.workers.call.bind(f.workers) as (...args: any[]) => Promise<any>;
+    f.workers.call = (async (plugin: string, method: string, params: any, ...rest: any[]) => {
+      if (params.operation.kind === "credentials") {
+        credCalls += 1;
+        throw new JsonRpcCallError({ code: JSONRPC_ERROR_CODES.INVALID_PARAMS, message: "invalid account identity" });
+      }
+      return baseCall(plugin, method, params, ...rest);
+    }) as PluginWorkerManager["call"];
+    await expect(f.settle()).rejects.toThrow("termination is unconfirmed");
+    expect(credCalls).toBe(1);
+    expect((await f.lease()).status).toBe("pending_cleanup");
   });
 });

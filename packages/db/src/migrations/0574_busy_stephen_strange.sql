@@ -1,0 +1,2 @@
+-- paperclip:migration-compat online_compatible: additive non-unique partial index built concurrently with IF NOT EXISTS
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "heartbeat_runs_company_revision_wait_retry_of_idx" ON "heartbeat_runs" USING btree ("company_id","retry_of_run_id","agent_id","created_at" DESC NULLS FIRST,"id" DESC NULLS FIRST) WHERE "heartbeat_runs"."scheduled_retry_reason" = 'runner_revision_wait' AND "heartbeat_runs"."retry_of_run_id" IS NOT NULL;

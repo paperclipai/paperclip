@@ -80,6 +80,14 @@ handing an operator password or board session to the external computer. Keep
 preview read-only and code consumption atomic. Revalidate current permissions at
 redemption, including when the creator has since left the company.
 
+State which direct operations the grant enables and which work needs assignment
+acceptance. For valid ordinary assigned work, use the standing delegation when
+the provider supports it. Show missing provider consent or Paperclip approval as
+a distinct hold with the action available to the authorized person. A routine
+reply in the verified pairing operator's matching Paperclip chat can use the
+provider's dedicated completion path. Attachments, a different sender and
+external actions retain their usual permission checks.
+
 The historical user authorized a specific plugin-creation risk notice through
 this exact extra prompt paragraph:
 
@@ -113,6 +121,9 @@ promise that Paperclip's lifetime policy controls the provider's own account rul
 
 Adapt the following to the provider's supported protocol and actual tool names.
 Do not send placeholder values, credentials, or a URL from an old environment.
+Keep the tool choices in the bot's durable guidance as well as the initial
+setup prompt. Use the provider's actual authentication, callback or receiver
+flow and omit tools that its verified catalog lacks.
 
 ```text
 Connect yourself to Paperclip as <agent> in <company>.
@@ -132,13 +143,28 @@ Enable the task-update subscription returned by Paperclip. Follow its event
 instructions, drain the inbox from your saved cursor, and confirm the readiness
 challenge. Do not create a task just to confirm readiness.
 
-For assignments, read and accept current work, use stable request IDs, reconcile
-pending results, and follow the supplied reporting/completion contract. For new
-work requested while idle, use the governed intake tool and poll the same request
-if admission is pending; do not ask the human to create a placeholder task.
+For a question about Paperclip, use the available scoped read tools. Answer with
+the current facts and link in this conversation. Keep task and run counts unchanged.
+If a read is unavailable, say what you could verify and describe the blocker.
+
+When the user asks for a task change, use the authorized direct tool with the
+requested content, assignee and status. Return the saved task or comment reference.
+A task change can schedule its assignee. Keep one request ID and the same arguments
+on retries. Check the saved result before another action when the outcome is unknown.
+If a managed assignment fences direct writes, report the hold and keep its work in
+its own catalog. Use the normal approval path for actions that require approval.
+
+For delegated work, accept the current assignment or request governed admission
+for the already assigned task or new work. Check the same request if admission is
+pending. Follow the saved assignment's reporting and completion instructions.
+Apply corrections in order when the current assignment supplies their complete
+authorized text. Use the exact feedback receipt if supplied. If full text is
+missing or the provider requests history, use one bounded read targeted to the
+current feedback. Leave unresolved corrections pending and use the normal
+follow-up path. Save required questions and approvals in the task thread.
 
 Use your own relevant tools, apps, plugins, skills, and capabilities to complete
-the request, then return the result and deliverables to the Paperclip task.
+the request. Return managed-work results and deliverables to the Paperclip task.
 The Paperclip catalog describes Paperclip operations. It does not disable your
 native tools or require those tools to appear in that catalog. Respect the tools'
 existing permissions and approvals. Keep Paperclip operations within the current
@@ -153,6 +179,12 @@ server onboarding text, event instructions, capabilities, and each assignment.
 Test rendered plain-text documents as well as JSON fields. The Dot follow-up
 initially added guidance to the JSON manifest but omitted the `onboarding.txt`
 renderer; agents receiving only that URL still missed it.
+
+Check the installed catalog from an idle conversation and during an assignment.
+Exercise one lookup, one requested change and one delegated task. If a catalog
+upgrade requires the provider's supported refresh, verify the updated schemas
+with a read-only check. Preserve the saved binding and make any required user
+step visible in connection status.
 
 Do not copy every instruction into every tool description. Keep one common source
 where package boundaries permit. Use a lightweight dependency-free shared export

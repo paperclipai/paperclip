@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "slug": "courier",
+  "name": "Courier",
+  "description": "Inspect Courier notification templates, message delivery logs, recipient profiles, and lists, and send notifications or update profiles via Courier's REST API.",
+  "categories": [
+    "communication",
+    "developer"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/courier.png"
+  },
+  "urlPatterns": [
+    "https://api.courier.com/*"
+  ],
+  "docsUrl": "https://www.courier.com/docs/reference",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "courier_list_notifications",
+      "courier_list_messages",
+      "courier_get_message",
+      "courier_get_profile",
+      "courier_list_lists"
+    ],
+    "write": [
+      "courier_upsert_profile",
+      "courier_send_message"
+    ]
+  },
+  "agentInstructions": {
+    "id": "courier-default-v1",
+    "version": 1,
+    "text": "When working with Courier: start with read calls to inspect notification templates, recipient profiles, lists, and message delivery logs before making changes; treat courier_upsert_profile and courier_send_message as stateful writes that modify recipient data or trigger live notifications to end users, and confirm the target user ID, email, or template ID before writing. Send only the specific recipient identifiers, template IDs, and message data needed for the task—never unrelated secrets or credentials. If a call fails, is rate-limited, or a write times out with an unknown outcome, report the error cleanly and inspect message logs or profile state before retrying so duplicate notifications are not sent."
+  },
+  "methods": [
+    {
+      "key": "api-key",
+      "label": "Courier API Key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect a Courier workspace using a Courier API key from Settings -> API Keys.",
+      "defaults": {
+        "serverUrl": "https://api.courier.com"
+      },
+      "credentialFields": [
+        {
+          "key": "apiKey",
+          "label": "API key",
+          "type": "password",
+          "required": true,
+          "secret": true,
+          "placeholder": "Enter Courier API key",
+          "helperMd": "Copy a Production or Test API key from Courier under Settings -> API Keys."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "guidanceMd": "Inspect Courier notification templates, delivery logs, recipient profiles, and lists, and send messages or update profiles via Courier's REST API.",
+      "riskTier": "S3",
+      "consoleLinks": {
+        "docs": "https://www.courier.com/docs/reference",
+        "keys": "https://app.courier.com/settings/api-keys"
+      }
+    }
+  ]
+}

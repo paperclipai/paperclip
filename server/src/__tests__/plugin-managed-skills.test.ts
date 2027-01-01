@@ -1,3 +1,4 @@
+import { pluginRegistryService } from "../services/plugin-registry.js";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -70,7 +71,8 @@ describeEmbeddedPostgres("plugin-managed skills", () => {
 
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-plugin-managed-skills-");
-    db = createDb(tempDb.connectionString);
+    // A plugin transaction must not wait for another slot in its own pool.
+    db = createDb(tempDb.connectionString, { maxConnections: 1 });
   }, 20_000);
 
   afterEach(async () => {
@@ -82,6 +84,7 @@ describeEmbeddedPostgres("plugin-managed skills", () => {
   });
 
   afterAll(async () => {
+    await db?.$client.end();
     await tempDb?.cleanup();
   });
 
@@ -109,6 +112,31 @@ describeEmbeddedPostgres("plugin-managed skills", () => {
     });
     return { companyId, pluginId, pluginManifest, services };
   }
+
+  it.each(["manifest", "uninstall", "delete"])("retires managed defaults on %s removal and preserves pins", async mode => {
+    const { companyId, pluginId, services, pluginManifest } = await seedCompanyAndPlugin();
+    const registry = pluginRegistryService(db);
+    const skills = companySkillService(db);
+    const input = { companyId, skillKey: "wiki-maintainer" };
+    const { skill } = await services.skills.managedReconcile(input);
+    const key = skill!.key;
+    const selection = { onlyKeys: new Set([key]) };
+    const installed = await skills.listRuntimeSkillEntries(companyId, selection);
+    expect(installed).toHaveLength(1);
+    await registry.update(pluginId, { manifest: pluginManifest });
+    expect(await skills.listRuntimeSkillEntries(companyId, selection)).toEqual(installed);
+    if (mode === "manifest") await registry.update(pluginId, { manifest: { ...pluginManifest, skills: [] } });
+    else await registry.uninstall(pluginId, mode === "delete");
+    expect(await skills.listRuntimeSkillEntries(companyId, selection)).toEqual([]);
+    expect(await skills.listRuntimeSkillEntries(companyId, {
+      ...selection, versionSelections: new Map([[key, skill!.currentVersionId]]),
+    })).toEqual(installed);
+    await expect(services.skills.managedReconcile(input)).rejects.toThrow(/declaration changed/);
+    if (mode === "manifest") {
+      await registry.update(pluginId, { manifest: pluginManifest });
+      expect(await skills.listRuntimeSkillEntries(companyId, selection)).toEqual(installed);
+    }
+  });
 
   it("installs and resolves managed company skills by stable resource key", async () => {
     const { companyId, services } = await seedCompanyAndPlugin();

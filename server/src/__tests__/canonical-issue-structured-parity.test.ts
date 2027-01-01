@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   activityLog,
   agentApiKeys,
@@ -15,6 +15,7 @@ import {
   companyMemberships,
   companySchemas,
   createDb,
+  heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
   issueCreateIdempotencyKeys,
@@ -28,6 +29,7 @@ import { errorHandler } from "../middleware/error-handler.js";
 import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";
 import { headlessIdentityRoutes } from "../routes/headless-identity.js";
 import { issueRoutes } from "../routes/issues.js";
+import { getTaskDrainStatus, heartbeatService } from "../services/heartbeat.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import {
@@ -62,6 +64,11 @@ describeEmbeddedPostgres(
 
     afterAll(async () => {
       await tempDb?.cleanup();
+    });
+
+    afterEach(async () => {
+      await heartbeatService(db).drainActiveRunExecutions();
+      expect(getTaskDrainStatus()).toMatchObject({ activeRuns: 0, pendingWakes: 0, quiescent: true });
     });
 
     function buildApp() {
@@ -103,6 +110,7 @@ describeEmbeddedPostgres(
       await db.delete(issueRelations);
       await db.delete(issueLabels);
       await db.delete(issueCreateIdempotencyKeys);
+      await db.delete(heartbeatRunEvents);
       await db.delete(heartbeatRuns);
       await db.delete(issues);
       await db.delete(channelAccessMembers);
@@ -438,7 +446,7 @@ describeEmbeddedPostgres(
         .send({
           title: "Staged review task",
           assigneeAgentId: workerAgentId,
-          status: "todo",
+          status: "backlog",
           resultSchemaRef: "audit-verdict@1",
           executionPolicy: {
             stages: [
@@ -470,7 +478,7 @@ describeEmbeddedPostgres(
         .send({
           title: "Direct structured deliverable task",
           assigneeAgentId: workerAgentId,
-          status: "todo",
+          status: "backlog",
           resultSchemaRef: "audit-verdict@1",
         })
         .expect(201);
@@ -524,7 +532,7 @@ describeEmbeddedPostgres(
         })
         .expect(403);
 
-      // Valid fenced block in closure comment -> 200 done + persisted on comment
+      // Valid fenced block in closure comment -> 200 done + persisted on comment and materialized onto issue.schemaBlocks
       const validDoneRes = await request(app)
         .patch(`/api/issues/${directIssueId}`)
         .set("Authorization", `Bearer ${workerToken}`)
@@ -537,6 +545,13 @@ describeEmbeddedPostgres(
         .expect(200);
       expect(validDoneRes.body.status).toBe("done");
       expect(validDoneRes.body.comment.schemaBlocks).toEqual([
+        {
+          schema: "audit-verdict",
+          version: 1,
+          data: { approved: true, checksRun: 5 },
+        },
+      ]);
+      expect(validDoneRes.body.schemaBlocks).toEqual([
         {
           schema: "audit-verdict",
           version: 1,
@@ -703,7 +718,7 @@ describeEmbeddedPostgres(
         .send({
           title: "Task whose invalid done transition must not create a channel",
           assigneeAgentId: workerAgentId,
-          status: "todo",
+          status: "backlog",
           resultSchemaRef: "audit-verdict@1",
         })
         .expect(201);
@@ -759,6 +774,163 @@ describeEmbeddedPostgres(
         .expect(200);
       expect(agentClearedChannel.body.channelId).toBeNull();
       expect(agentClearedChannel.body.scope).toBe("agent");
+
+      // 7. PATCH /api/issues/:id supports structured output + summary and rejects missing resultSchemaRef / invalid output before mutating status or channels
+      const noSchemaTask = await request(app)
+        .post(`/api/companies/${companyId}/issues`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          title: "Task without resultSchemaRef",
+          assigneeAgentId: workerAgentId,
+          status: "todo",
+        })
+        .expect(201);
+      const noSchemaRun = await bindRunningAgentRun(noSchemaTask.body.id as string, workerAgentId);
+      const missingRefOutputRes = await request(app)
+        .patch(`/api/issues/${noSchemaTask.body.id}`)
+        .set("Authorization", `Bearer ${workerToken}`)
+        .set("x-paperclip-run-id", noSchemaRun.id)
+        .send({
+          status: "done",
+          summary: "Tried output without ref",
+          output: { approved: true, checksRun: 2 },
+          channel: "orphan/output-never-created",
+        })
+        .expect(422);
+      expect(missingRefOutputRes.body.code).toBe("result_schema_ref_required");
+      expect(
+        await db.select({ status: issues.status }).from(issues).where(eq(issues.id, noSchemaTask.body.id)),
+      ).toEqual([{ status: "in_progress" }]);
+      expect(
+        await db.select({ id: channels.id }).from(channels).where(eq(channels.path, "orphan/output-never-created")),
+      ).toHaveLength(0);
+
+      const outputTask = await request(app)
+        .post(`/api/companies/${companyId}/issues`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          title: "Structured output + summary task",
+          assigneeAgentId: workerAgentId,
+          status: "todo",
+          resultSchemaRef: "audit-verdict@1",
+        })
+        .expect(201);
+      const outputRun = await bindRunningAgentRun(outputTask.body.id as string, workerAgentId);
+      const badOutputRes = await request(app)
+        .patch(`/api/issues/${outputTask.body.id}`)
+        .set("Authorization", `Bearer ${workerToken}`)
+        .set("x-paperclip-run-id", outputRun.id)
+        .send({
+          status: "done",
+          summary: "Invalid verdict",
+          output: { approved: true, checksRun: 0 },
+        })
+        .expect(422);
+      expect(badOutputRes.body.code).toBe("result_schema_validation_failed");
+      expect(
+        await db.select({ status: issues.status }).from(issues).where(eq(issues.id, outputTask.body.id)),
+      ).toEqual([{ status: "in_progress" }]);
+
+      const validOutputRes = await request(app)
+        .patch(`/api/issues/${outputTask.body.id}`)
+        .set("Authorization", `Bearer ${workerToken}`)
+        .set("x-paperclip-run-id", outputRun.id)
+        .send({
+          status: "done",
+          summary: "Audit complete with structured output.",
+          output: { approved: true, checksRun: 3 },
+        })
+        .expect(200);
+      expect(validOutputRes.body.status).toBe("done");
+      expect(validOutputRes.body.schemaBlocks).toEqual([
+        { schema: "audit-verdict", version: 1, data: { approved: true, checksRun: 3 } },
+      ]);
+      expect(validOutputRes.body.comment).toMatchObject({
+        body: "Audit complete with structured output.",
+        schemaBlocks: [
+          { schema: "audit-verdict", version: 1, data: { approved: true, checksRun: 3 } },
+        ],
+      });
+
+      // 8. Concurrent resultSchemaRef change before row lock keeps issue.schemaBlocks and completion comment schemaBlocks aligned
+      await request(app)
+        .post(`/api/companies/${companyId}/schemas`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          ref: "audit-verdict-v2@1",
+          jsonSchema: {
+            type: "object",
+            additionalProperties: false,
+            required: ["approved", "checksRun"],
+            properties: {
+              approved: { type: "boolean" },
+              checksRun: { type: "integer", minimum: 1 },
+            },
+          },
+        })
+        .expect(201);
+      const concurrentTask = await request(app)
+        .post(`/api/companies/${companyId}/issues`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          title: "Concurrent resultSchemaRef upgrade",
+          assigneeAgentId: workerAgentId,
+          status: "todo",
+          resultSchemaRef: "audit-verdict@1",
+        })
+        .expect(201);
+
+      let txDone!: () => void;
+      const lockedReady = new Promise<void>((resolve) => {
+        txDone = resolve;
+      });
+      const server = app.listen(0);
+      await new Promise<void>((resolve) => server.once("listening", resolve));
+      try {
+        const txPromise = db.transaction(async (tx) => {
+          await tx.execute(
+            sql`select id from issues where id = ${concurrentTask.body.id} for update`,
+          );
+          txDone();
+          const deadline = Date.now() + 1_500;
+          while (Date.now() < deadline) {
+            const waiting = await tx.execute(
+              sql`select count(*)::int as cnt from pg_stat_activity where wait_event_type = 'Lock' and state = 'active'`,
+            );
+            const count = Number((waiting[0] as { cnt?: number } | undefined)?.cnt ?? 0);
+            if (count > 0) break;
+            await new Promise((resolve) => setTimeout(resolve, 15));
+          }
+          await tx
+            .update(issues)
+            .set({ resultSchemaRef: "audit-verdict-v2@1" })
+            .where(eq(issues.id, concurrentTask.body.id as string));
+        });
+        await lockedReady;
+        const concurrentPatchPromise = request(server)
+          .patch(`/api/issues/${concurrentTask.body.id}`)
+          .set("x-test-user-id", ownerUserId)
+          .set("Connection", "close")
+          .send({
+            status: "done",
+            summary: "Board completed under upgraded locked schema.",
+            output: { approved: true, checksRun: 4 },
+          });
+        const [, concurrentPatchRes] = await Promise.all([txPromise, concurrentPatchPromise]);
+        expect(concurrentPatchRes.status).toBe(200);
+        expect(concurrentPatchRes.body.resultSchemaRef).toBe("audit-verdict-v2@1");
+        expect(concurrentPatchRes.body.schemaBlocks).toEqual([
+          { schema: "audit-verdict-v2", version: 1, data: { approved: true, checksRun: 4 } },
+        ]);
+        expect(concurrentPatchRes.body.comment).toMatchObject({
+          body: "Board completed under upgraded locked schema.",
+          schemaBlocks: [
+            { schema: "audit-verdict-v2", version: 1, data: { approved: true, checksRun: 4 } },
+          ],
+        });
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
     });
   },
 );

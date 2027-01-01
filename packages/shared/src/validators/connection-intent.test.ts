@@ -5,6 +5,8 @@ import {
   connectionRequestInputSchema,
   connectionsSearchInputSchema,
   createIssueThreadInteractionSchema,
+  isSatisfiedConnectionIntent,
+  projectRepairedAiAuthInterruption,
 } from "../index.js";
 
 const agentId = "11111111-1111-4111-8111-111111111111";
@@ -108,5 +110,59 @@ describe("connection intent contracts", () => {
     const query = "Please help me find a connection. ".repeat(30) + "AgentMail inbox";
     expect(connectionsSearchInputSchema.parse({ query }).query).toBe(query);
     expect(connectionsSearchInputSchema.safeParse({ query: "x".repeat(4001) }).success).toBe(false);
+  });
+
+  it("classifies satisfied AI connection intents and clears repaired authentication projections", () => {
+    expect(isSatisfiedConnectionIntent(
+      { status: "accepted", payload: { purpose: "ai" } },
+      { purpose: "ai", excludeAgentSetup: true },
+    )).toBe(true);
+    expect(isSatisfiedConnectionIntent(
+      { status: "expired", payload: { purpose: "ai" }, result: { outcome: "expired", connectionId: agentId } },
+      { purpose: "ai", excludeAgentSetup: true },
+    )).toBe(true);
+    expect(isSatisfiedConnectionIntent(
+      { status: "accepted", payload: { purpose: "ai", agentSetup: true } },
+      { purpose: "ai", excludeAgentSetup: true },
+    )).toBe(false);
+    expect(isSatisfiedConnectionIntent(
+      { status: "expired", payload: { purpose: "ai" }, result: { outcome: "expired" } },
+      { purpose: "ai", excludeAgentSetup: true },
+    )).toBe(false);
+
+    const baseInterruption = {
+      intentId: null,
+      responsibility: "user" as const,
+      state: "waiting_for_user" as const,
+      nextRetryAt: null,
+      canRetry: false,
+      userAction: "reconnect" as const,
+      sourceRunIds: [agentId],
+      observedRunId: agentId,
+      providerFailure: {
+        schema: "paperclip.provider-failure.v1" as const,
+        provider: "anthropic",
+        phase: "turn" as const,
+        category: "authentication" as const,
+        retryability: "requires_action" as const,
+        message: "Not logged in",
+      },
+    };
+    expect(projectRepairedAiAuthInterruption(baseInterruption)).toMatchObject({
+      responsibility: "system",
+      state: "resolved",
+      userAction: null,
+      canRetry: false,
+    });
+    expect(projectRepairedAiAuthInterruption(baseInterruption).providerFailure).toBeUndefined();
+    expect(projectRepairedAiAuthInterruption({
+      ...baseInterruption,
+      recoveryStep: "saving_previous_files",
+    })).toMatchObject({
+      responsibility: "system",
+      state: "failed",
+      userAction: null,
+      recoveryStep: "saving_previous_files",
+    });
   });
 });

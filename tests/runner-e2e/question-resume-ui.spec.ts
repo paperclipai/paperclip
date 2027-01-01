@@ -25,10 +25,13 @@ test.beforeAll(async () => {
           import { createRoot } from "react-dom/client";
           import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
           import { QuestionForm } from "/src/components/task-chat/QuestionForm.tsx";
+          import { ThemeProvider } from "/src/context/ThemeContext.tsx";
           const root = createRoot(document.getElementById("root"));
           const client = new QueryClient();
           window.showQuestion = questionSet => root.render(<QueryClientProvider client={client}>
-            <QuestionForm id="reference" questionSet={questionSet} onSubmit={response => { window.submitted = response; }} />
+            <ThemeProvider>
+              <QuestionForm id="reference" questionSet={questionSet} onSubmit={response => { window.submitted = response; }} />
+            </ThemeProvider>
           </QueryClientProvider>);`;
       },
       configureServer(vite: ViteDevServer) {
@@ -47,9 +50,15 @@ test.beforeAll(async () => {
 });
 test.afterAll(async () => { await server?.close(); });
 
-for (const mode of ["text", "single_select"] as const) {
-  test(`submits an exact typed reference through the real ${mode} QuestionForm control`, async ({ page }) => {
+for (const { mode, textValidation } of [
+  { mode: "text", textValidation: undefined },
+  { mode: "text", textValidation: { minLength: 1, maxLength: 120 } },
+  { mode: "single_select", textValidation: undefined },
+  { mode: "single_select", textValidation: { minLength: 1, maxLength: 120 } },
+] as const) {
+  test(`submits an exact typed reference through the real ${mode} QuestionForm ${textValidation ? "textarea" : "rich editor"}`, async ({ page }) => {
     const field = { id: "reference", prompt: "What reference should I include?", required: true, answerMode: mode,
+      ...(textValidation ? { textValidation } : {}),
       ...(mode === "single_select" ? { options: [{ id: "none", label: "No reference" }], customAnswer: { enabled: true, label: "Write reference" } } : {}) };
     const card = { payload: { questionSet: { schema: "paperclip.question_set.v1", questions: [field] } } };
     await page.goto(origin);
@@ -57,6 +66,12 @@ for (const mode of ["text", "single_select"] as const) {
     await page.evaluate(set => (window as any).showQuestion(set), card.payload.questionSet);
     if (mode === "single_select") await page.getByRole("radio", { name: "No reference", exact: true }).click();
     await answerResumeQuestionThroughUi(page, card, { text: "Use AMBERwritten.", allowProviderCustomAnswer: true });
+    const composer = page.getByTestId(mode === "text" ? "question-text-answer-composer" : "question-other-answer-composer");
+    if (textValidation) {
+      await expect(composer.and(page.locator("textarea"))).toBeVisible();
+    } else {
+      await expect(composer.locator('[contenteditable="true"]')).toBeVisible();
+    }
     expect(await page.evaluate(() => (window as any).submitted)).toEqual({
       schema: "paperclip.question_response.v1", answers: { reference: mode === "text"
         ? { text: "Use AMBERwritten." } : { selectedOptionIds: [], customText: "Use AMBERwritten." } },

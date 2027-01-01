@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { and, asc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, ne, or, sql, type Placeholder } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -11,23 +11,124 @@ import {
   companies,
   companyMemberships,
   instanceUserRoles,
+  principalPermissionGrants,
 } from "@paperclipai/db";
 import {
   AGENT_ROLES,
+  PERMISSION_KEYS,
   deriveAgentUrlKey,
   type AgentRole,
   type ClientScopes,
+  type PermissionKey,
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { createHeadlessAgentInTransaction } from "./agent-lifecycle.js";
 import { authorizationService } from "./authorization.js";
+import { grantsForHumanRole, normalizeHumanRole } from "./company-member-roles.js";
 import { logger } from "../middleware/logger.js";
+import { preparedStatement } from "./prepared-statements.js";
+import {
+  isDatabaseTransaction,
+  readCachedActiveUserCompanyMemberships,
+  readCachedInstanceAdmin,
+} from "./membership-read-cache.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 
 export const BOARD_API_KEY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const CLI_AUTH_CHALLENGE_TTL_MS = 10 * 60 * 1000;
 const BOARD_API_KEY_TOUCH_DEBOUNCE_MS = 60_000;
 const BOARD_API_KEY_TOUCH_CACHE_MAX = 1_000;
+
+type Bound<Value> = Value | Placeholder;
+
+export type AuthenticatedBoardApiKey = {
+  key: {
+    id: string;
+    userId: string;
+    companyId: string | null;
+    lockedProfile: string | null;
+    scopes: ClientScopes | null;
+    expiresAt: Date | null;
+    revokedAt: Date | null;
+  };
+  access: {
+    user: { id: string; name: string | null; email: string | null };
+    companyIds: string[];
+    memberships: Array<{ companyId: string; membershipRole: string | null; status: string }>;
+    isInstanceAdmin: boolean;
+  };
+};
+
+export function createDebouncedKeyToucher(
+  touch: (id: string) => Promise<unknown>,
+  debounceMs = BOARD_API_KEY_TOUCH_DEBOUNCE_MS,
+  maxEntries = BOARD_API_KEY_TOUCH_CACHE_MAX,
+) {
+  const touched = new Map<string, { completedAt: number | null; inFlight: Promise<void> | null }>();
+
+  function prune(nowMs: number) {
+    for (const [id, entry] of touched) {
+      if (!entry.inFlight && entry.completedAt !== null && entry.completedAt <= nowMs - debounceMs) {
+        touched.delete(id);
+      }
+    }
+    while (touched.size > maxEntries) {
+      const oldestId = touched.keys().next().value;
+      if (!oldestId) break;
+      touched.delete(oldestId);
+    }
+  }
+
+  return function touchKey(id: string): Promise<void> {
+    const nowMs = Date.now();
+    prune(nowMs);
+    const cached = touched.get(id);
+    if (cached?.inFlight) return cached.inFlight;
+    if (
+      cached?.completedAt !== null &&
+      cached?.completedAt !== undefined &&
+      cached.completedAt > nowMs - debounceMs
+    ) {
+      return Promise.resolve();
+    }
+
+    const inFlight = touch(id)
+      .then(() => {
+        touched.delete(id);
+        touched.set(id, { completedAt: Date.now(), inFlight: null });
+        prune(Date.now());
+      })
+      .catch((error) => {
+        if (touched.get(id)?.inFlight === inFlight) touched.delete(id);
+        throw error;
+      });
+    touched.set(id, { completedAt: null, inFlight });
+    return inFlight;
+  };
+}
+
+export function boardApiKeyAuthenticationQuery(db: Db, keyHash: Bound<string>) {
+  return db
+    .select({
+      id: boardApiKeys.id,
+      userId: boardApiKeys.userId,
+      companyId: boardApiKeys.companyId,
+      lockedProfile: boardApiKeys.lockedProfile,
+      scopes: boardApiKeys.scopes,
+      expiresAt: boardApiKeys.expiresAt,
+      revokedAt: boardApiKeys.revokedAt,
+      user: sql<{ id: string; name: string | null; email: string | null } | null>`(select jsonb_build_object('id', ${authUsers}."id", 'name', ${authUsers}."name", 'email', ${authUsers}."email") from ${authUsers} where ${authUsers}."id" = ${boardApiKeys}."user_id")`,
+      isInstanceAdmin: sql<boolean>`exists (select 1 from ${instanceUserRoles} where ${instanceUserRoles}."user_id" = ${boardApiKeys}."user_id" and ${instanceUserRoles}."role" = 'instance_admin')`,
+      memberships: sql<Array<{ companyId: string; membershipRole: string | null; status: string }> | null>`(select coalesce(jsonb_agg(jsonb_build_object('companyId', ${companyMemberships}."company_id", 'membershipRole', ${companyMemberships}."membership_role", 'status', ${companyMemberships}."status")), '[]'::jsonb) from ${companyMemberships} where ${companyMemberships}."principal_type" = 'user' and ${companyMemberships}."principal_id" = ${boardApiKeys}."user_id" and ${companyMemberships}."status" = 'active')`,
+    })
+    .from(boardApiKeys)
+    .where(and(eq(boardApiKeys.keyHash, keyHash), isNull(boardApiKeys.revokedAt)));
+}
+
+const boardApiKeyAuthenticationStatement = preparedStatement((db) =>
+  boardApiKeyAuthenticationQuery(db, sql.placeholder("keyHash")).prepare("board_api_key_authentication"),
+);
 
 export type CliAuthChallengeStatus = "pending" | "approved" | "cancelled" | "expired";
 
@@ -43,6 +144,10 @@ export function tokenHashesMatch(left: string, right: string) {
 
 export function createBoardApiToken() {
   return `pcp_board_${randomBytes(24).toString("hex")}`;
+}
+
+export function couldBeBoardApiToken(token: string) {
+  return !token.startsWith("pcp_") || token.startsWith("pcp_board_");
 }
 
 export function createAgentApiToken() {
@@ -81,23 +186,77 @@ function challengeStatusForRow(row: typeof cliAuthChallenges.$inferSelect): CliA
   return "pending";
 }
 
-export function boardAuthService(db: Db) {
-  const touchedBoardApiKeys = new Map<string, { completedAt: number | null; inFlight: Promise<void> | null }>();
+function isUnscopedGrant(scope: Record<string, unknown> | null | undefined): boolean {
+  return !scope || Object.keys(scope).length === 0;
+}
 
-  function pruneTouchedBoardApiKeys(nowMs: number) {
-    for (const [id, entry] of touchedBoardApiKeys) {
-      if (!entry.inFlight && entry.completedAt !== null && entry.completedAt <= nowMs - BOARD_API_KEY_TOUCH_DEBOUNCE_MS) {
-        touchedBoardApiKeys.delete(id);
+function resolveCompanyMembershipPermissionKeys(
+  membershipRole: string | null,
+  companyGrants: ReadonlyMap<string, Record<string, unknown> | null> | undefined,
+  effectiveIsInstanceAdmin: boolean,
+): PermissionKey[] {
+  if (effectiveIsInstanceAdmin) {
+    return [...PERMISSION_KEYS];
+  }
+  const roleDefaults =
+    membershipRole === "owner" || membershipRole === "admin"
+      ? new Set<string>(
+          grantsForHumanRole(normalizeHumanRole(membershipRole, "operator")).map(
+            (defaultGrant) => defaultGrant.permissionKey,
+          ),
+        )
+      : null;
+
+  const keys: PermissionKey[] = [];
+  for (const permissionKey of PERMISSION_KEYS) {
+    if (permissionKey === "tasks:assign_scope") continue;
+    if (permissionKey === "tasks:assign") {
+      if (membershipRole !== "viewer") {
+        keys.push(permissionKey);
+        continue;
       }
+      if (companyGrants?.has("tasks:assign") && isUnscopedGrant(companyGrants.get("tasks:assign"))) {
+        keys.push(permissionKey);
+      }
+      continue;
     }
-    while (touchedBoardApiKeys.size > BOARD_API_KEY_TOUCH_CACHE_MAX) {
-      const oldestId = touchedBoardApiKeys.keys().next().value;
-      if (!oldestId) break;
-      touchedBoardApiKeys.delete(oldestId);
+    if (companyGrants?.has(permissionKey)) {
+      if (isUnscopedGrant(companyGrants.get(permissionKey))) {
+        keys.push(permissionKey);
+      }
+      continue;
+    }
+    if (permissionKey.startsWith("tools:") && roleDefaults?.has(permissionKey)) {
+      keys.push(permissionKey);
+      continue;
+    }
+    if (
+      permissionKey === "teams:create" &&
+      membershipRole !== "viewer" &&
+      (!companyGrants || companyGrants.size === 0) &&
+      grantsForHumanRole(normalizeHumanRole(membershipRole, "operator")).some(
+        (defaultGrant) => defaultGrant.permissionKey === "teams:create",
+      )
+    ) {
+      keys.push(permissionKey);
     }
   }
-  async function resolveBoardAccess(userId: string, authorityDb: Pick<Db, "select"> = db) {
-    const [user, memberships, adminRole] = await Promise.all([
+  return keys;
+}
+
+export function boardAuthService(db: Db) {
+  const touchBoardApiKey = createDebouncedKeyToucher((id) =>
+    db
+      .update(boardApiKeys)
+      .set({ lastUsedAt: new Date() })
+      .where(eq(boardApiKeys.id, id)),
+  );
+  async function resolveBoardAccess(
+    userId: string,
+    authorityDb: Pick<Db, "select"> = db,
+    options?: { isInstanceAdmin?: boolean },
+  ) {
+    const readAccessRows = () => Promise.all([
       authorityDb
         .select({
           id: authUsers.id,
@@ -107,33 +266,86 @@ export function boardAuthService(db: Db) {
         .from(authUsers)
         .where(eq(authUsers.id, userId))
         .then((rows) => rows[0] ?? null),
+      readCachedActiveUserCompanyMemberships(authorityDb, userId, () =>
+        authorityDb
+          .select({
+            companyId: companyMemberships.companyId,
+            membershipRole: companyMemberships.membershipRole,
+            status: companyMemberships.status,
+          })
+          .from(companyMemberships)
+          .where(
+            and(
+              eq(companyMemberships.principalType, "user"),
+              eq(companyMemberships.principalId, userId),
+              eq(companyMemberships.status, "active"),
+            ),
+          )
+          .then((rows) => rows),
+      ),
+      readCachedInstanceAdmin(authorityDb, userId, () =>
+        authorityDb
+          .select({ id: instanceUserRoles.id })
+          .from(instanceUserRoles)
+          .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")))
+          .then((rows) => rows.length > 0),
+      ),
       authorityDb
         .select({
-          companyId: companyMemberships.companyId,
-          membershipRole: companyMemberships.membershipRole,
-          status: companyMemberships.status,
+          companyId: principalPermissionGrants.companyId,
+          permissionKey: principalPermissionGrants.permissionKey,
+          scope: principalPermissionGrants.scope,
         })
-        .from(companyMemberships)
+        .from(principalPermissionGrants)
         .where(
           and(
-            eq(companyMemberships.principalType, "user"),
-            eq(companyMemberships.principalId, userId),
-            eq(companyMemberships.status, "active"),
+            inArray(
+              principalPermissionGrants.companyId,
+              authorityDb
+                .select({ companyId: companyMemberships.companyId })
+                .from(companyMemberships)
+                .where(
+                  and(
+                    eq(companyMemberships.principalType, "user"),
+                    eq(companyMemberships.principalId, userId),
+                    eq(companyMemberships.status, "active"),
+                  ),
+                ),
+            ),
+            eq(principalPermissionGrants.principalType, "user"),
+            eq(principalPermissionGrants.principalId, userId),
           ),
-        )
-        .then((rows) => rows),
-      authorityDb
-        .select({ id: instanceUserRoles.id })
-        .from(instanceUserRoles)
-        .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")))
-        .then((rows) => rows[0] ?? null),
+        ),
     ]);
+    const [user, memberships, isInstanceAdmin, grantRows] = isDatabaseTransaction(authorityDb)
+      ? await readAccessRows()
+      : await retryIdempotentDatabaseOperation(readAccessRows);
+
+    const grantsByCompany = new Map<string, Map<string, Record<string, unknown> | null>>();
+    for (const grant of grantRows) {
+      let companyGrants = grantsByCompany.get(grant.companyId);
+      if (!companyGrants) {
+        companyGrants = new Map();
+        grantsByCompany.set(grant.companyId, companyGrants);
+      }
+      companyGrants.set(grant.permissionKey, grant.scope ?? null);
+    }
+
+    const effectiveIsInstanceAdmin = options?.isInstanceAdmin ?? isInstanceAdmin;
+    const membershipsWithPermissions = memberships.map((row) => ({
+      ...row,
+      permissionKeys: resolveCompanyMembershipPermissionKeys(
+        row.membershipRole,
+        grantsByCompany.get(row.companyId),
+        effectiveIsInstanceAdmin,
+      ),
+    }));
 
     return {
       user,
-      companyIds: memberships.map((row) => row.companyId),
-      memberships,
-      isInstanceAdmin: Boolean(adminRole),
+      companyIds: membershipsWithPermissions.map((row) => row.companyId),
+      memberships: membershipsWithPermissions,
+      isInstanceAdmin,
     };
   }
 
@@ -175,29 +387,32 @@ export function boardAuthService(db: Db) {
       .then((rows) => rows.find((row) => !row.expiresAt || row.expiresAt.getTime() > now.getTime()) ?? null);
   }
 
-  async function touchBoardApiKey(id: string) {
+  async function authenticateBoardApiKey(token: string): Promise<AuthenticatedBoardApiKey | null> {
+    if (!couldBeBoardApiToken(token)) return null;
+    const tokenHash = hashBearerToken(token);
     const nowMs = Date.now();
-    pruneTouchedBoardApiKeys(nowMs);
-    const cached = touchedBoardApiKeys.get(id);
-    if (cached?.inFlight) return cached.inFlight;
-    if (cached?.completedAt !== null && cached?.completedAt !== undefined
-      && cached.completedAt > nowMs - BOARD_API_KEY_TOUCH_DEBOUNCE_MS) return;
+    const rows = await boardApiKeyAuthenticationStatement(db).execute({ keyHash: tokenHash });
+    const row = rows.find((candidate) => !candidate.expiresAt || candidate.expiresAt.getTime() > nowMs) ?? null;
+    if (!row || !row.user) return null;
 
-    const inFlight = db
-      .update(boardApiKeys)
-      .set({ lastUsedAt: new Date() })
-      .where(eq(boardApiKeys.id, id))
-      .then(() => {
-        touchedBoardApiKeys.delete(id);
-        touchedBoardApiKeys.set(id, { completedAt: Date.now(), inFlight: null });
-        pruneTouchedBoardApiKeys(Date.now());
-      })
-      .catch((error) => {
-        if (touchedBoardApiKeys.get(id)?.inFlight === inFlight) touchedBoardApiKeys.delete(id);
-        throw error;
-      });
-    touchedBoardApiKeys.set(id, { completedAt: null, inFlight });
-    return inFlight;
+    const memberships = Array.isArray(row.memberships) ? row.memberships : [];
+    return {
+      key: {
+        id: row.id,
+        userId: row.userId,
+        companyId: row.companyId ?? null,
+        lockedProfile: row.lockedProfile ?? null,
+        scopes: row.scopes ?? null,
+        expiresAt: row.expiresAt ?? null,
+        revokedAt: row.revokedAt ?? null,
+      },
+      access: {
+        user: row.user,
+        companyIds: memberships.map((entry) => entry.companyId),
+        memberships,
+        isInstanceAdmin: Boolean(row.isInstanceAdmin),
+      },
+    };
   }
 
   async function revokeBoardApiKey(id: string, input: {
@@ -459,7 +674,7 @@ export function boardAuthService(db: Db) {
       }
 
       const access = await resolveBoardAccess(userId, tx);
-      if (!access.user) throw forbidden("Board user required");
+      if (!access.user) throw forbidden("User required");
       if (challenge.requestedCompanyId && !access.isInstanceAdmin
         && !access.companyIds.includes(challenge.requestedCompanyId)) {
         throw forbidden("Access to the requested organization is required");
@@ -575,7 +790,7 @@ export function boardAuthService(db: Db) {
         } else {
           if (targetCompany.requireBoardApprovalForNewAgents) {
             throw conflict(
-              "Direct agent creation requires board approval. Use POST /api/companies/:companyId/agent-hires to create a pending hire approval.",
+              "Direct agent creation requires approval. Use POST /api/companies/:companyId/agent-hires to create a pending hire approval.",
               { code: "board_approval_required" },
             );
           }
@@ -700,19 +915,20 @@ export function boardAuthService(db: Db) {
   }
 
   async function assertCurrentBoardKey(keyId: string | undefined, userId: string | undefined) {
-    if (!keyId || !userId) throw conflict("Board API key context is required");
+    if (!keyId || !userId) throw conflict("User API key context is required");
     const key = await db
       .select()
       .from(boardApiKeys)
       .where(and(eq(boardApiKeys.id, keyId), eq(boardApiKeys.userId, userId)))
       .then((rows) => rows[0] ?? null);
-    if (!key || key.revokedAt) throw notFound("Board API key not found");
+    if (!key || key.revokedAt) throw notFound("User API key not found");
     return key;
   }
 
   return {
     resolveBoardAccess,
     findBoardApiKeyByToken,
+    authenticateBoardApiKey,
     touchBoardApiKey,
     revokeBoardApiKey,
     createNamedBoardApiKey,

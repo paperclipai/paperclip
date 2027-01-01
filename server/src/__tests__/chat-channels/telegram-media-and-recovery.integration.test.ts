@@ -10,7 +10,7 @@ import sharp from "sharp";
 import request from "supertest";
 import { and, asc, eq, inArray, like, or, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import { agentWakeupRequests, assets, chatActions, chatDeliveries, chatEndpointResources, chatEndpoints, chatMessageLinks, chatPublications, heartbeatRunEvents, heartbeatRuns, issueComments, issueAttachments, issues, nativeRunFinalizations, environmentLeases } from "@paperclipai/db";
+import { agentWakeupRequests, assets, chatActions, chatDeliveries, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatMessageLinks, chatPublications, heartbeatRunEvents, heartbeatRuns, issueComments, issueAttachments, issues, nativeRunFinalizations, environmentLeases } from "@paperclipai/db";
 import type { Attachment } from "chat";
 import { createChatSdkEndpointRuntime } from "../../services/chat-sdk-runtime.js";
 // Opt-in private physical candidate; normal CI uses the staged pinned package.
@@ -19,7 +19,7 @@ vi.mock("@chat-adapter/telegram", async (importOriginal) => {
   return candidate ? import(/* @vite-ignore */ candidate) : importOriginal();
 });
 import { issueService } from "../../services/issues.js";
-import { MAX_ATTACHMENT_BYTES, formatAttachmentSize } from "../../attachment-types.js";
+import { MAX_BUFFERED_ATTACHMENT_BYTES, formatAttachmentSize } from "../../attachment-types.js";
 import { TELEGRAM_VIDEO_NOTE_MP4 } from "../fixtures/telegram-video-note.js";
 import { TELEGRAM_VOICE_OGG } from "../fixtures/telegram-voice.js";
 import { type TestDb, describeEmbeddedPostgres, FakeChatSdkRuntime, fakeTelegramFetch, makeThread, makeMessage } from "./providers.js";
@@ -85,6 +85,19 @@ describeEmbeddedPostgres("chat channels: telegram media and recovery", () => {
       createdByUserId: "owner-user",
     });
 
+    const [principal] = await db
+      .select()
+      .from(chatExternalPrincipals)
+      .where(
+        and(
+          eq(chatExternalPrincipals.companyId, fixture.companyId),
+          eq(chatExternalPrincipals.provider, "telegram"),
+          eq(chatExternalPrincipals.externalId, chatId),
+        ),
+      );
+    const linkIntent = await service.createLinkIntent(endpoint.id, principal!.id, 1_800, null);
+    await service.confirmIdentityLink(new URL(linkIntent.confirmationUrl).searchParams.get("token")!, "owner-user", null);
+
     await service.publishBoardMessage(
       endpoint.id,
       conversation.id,
@@ -95,7 +108,7 @@ describeEmbeddedPostgres("chat channels: telegram media and recovery", () => {
     );
 
     expect(runtime.endpoints.get(endpoint.id)?.posts).toEqual([
-      { threadId: dm.thread.id, text: "Telegram file delivery" },
+      { threadId: dm.thread.id, text: expect.stringContaining("Telegram file delivery") },
       {
         threadId: dm.thread.id,
         text: "Shared telegram-result.txt.",
@@ -328,6 +341,18 @@ describeEmbeddedPostgres("chat channels: telegram media and recovery", () => {
               return { id: posted.id, threadId };
             },
           }));
+        const [principal] = await db
+          .select()
+          .from(chatExternalPrincipals)
+          .where(
+            and(
+              eq(chatExternalPrincipals.companyId, fixture.companyId),
+              eq(chatExternalPrincipals.provider, "telegram"),
+              eq(chatExternalPrincipals.externalId, chatId),
+            ),
+          );
+        const linkIntent = await service.createLinkIntent(endpoint.id, principal!.id, 1_800, null);
+        await service.confirmIdentityLink(new URL(linkIntent.confirmationUrl).searchParams.get("token")!, "owner-user", null);
         const result = await service.publishBoardMessage(
           endpoint.id,
           conversation.id,
@@ -464,6 +489,19 @@ describeEmbeddedPostgres("chat channels: telegram media and recovery", () => {
       attachmentIds.push(attachment.id);
     }
 
+    const [principal] = await db
+      .select()
+      .from(chatExternalPrincipals)
+      .where(
+        and(
+          eq(chatExternalPrincipals.companyId, fixture.companyId),
+          eq(chatExternalPrincipals.provider, "telegram"),
+          eq(chatExternalPrincipals.externalId, chatId),
+        ),
+      );
+    const linkIntent = await service.createLinkIntent(endpoint.id, principal!.id, 1_800, null);
+    await service.confirmIdentityLink(new URL(linkIntent.confirmationUrl).searchParams.get("token")!, "owner-user", null);
+
     await service.publishBoardMessage(
       endpoint.id,
       conversation.id,
@@ -476,7 +514,7 @@ describeEmbeddedPostgres("chat channels: telegram media and recovery", () => {
     const posts = runtime.endpoints.get(endpoint.id)?.posts ?? [];
     expect(posts[0]).toEqual({
       threadId: dm.thread.id,
-      text: "Telegram native media delivery",
+      text: expect.stringContaining("Telegram native media delivery"),
     });
     expect(posts.slice(1)).toEqual(
       media.map((item) => ({
@@ -916,6 +954,7 @@ describeEmbeddedPostgres("chat channels: telegram media and recovery", () => {
       { provider: "telegram", assignedAgentId: fixture.assignedAgentId },
       "owner-user",
     );
+    await service.update(endpoint.id, { allowUnlinkedPeople: true }, "owner-user");
     await service.configure(
       endpoint.id,
       {
@@ -952,17 +991,22 @@ describeEmbeddedPostgres("chat channels: telegram media and recovery", () => {
         mimeType: "text/plain",
         body: Buffer.from("notes"),
       },
+      {
+        type: "file",
+        name: "captions.vtt",
+        mimeType: "text/vtt",
+        body: Buffer.from("WEBVTT\n"),
+      },
     ] as const;
     const acceptedFetches = accepted.map(({ body }) => vi.fn(async () => body));
     const oversizedDeclaredFetch = vi.fn(async () =>
       Buffer.from("must-not-download"),
     );
-    const rejectedTypeFetch = vi.fn(async () =>
-      Buffer.from("must-not-download"),
-    );
-    const oversizedDownloadedFetch = vi.fn(async () =>
-      Buffer.alloc(MAX_ATTACHMENT_BYTES + 1),
-    );
+    const oversizedDownloadedFetch = vi.fn(async () => {
+      const buf = Buffer.alloc(1);
+      Object.defineProperty(buf, "length", { value: MAX_BUFFERED_ATTACHMENT_BYTES + 1 });
+      return buf;
+    });
     const emptyFetch = vi.fn(async () => Buffer.alloc(0));
     const failedDownload = vi.fn(async () => {
       throw new Error("injected Telegram download failure");
@@ -983,15 +1027,8 @@ describeEmbeddedPostgres("chat channels: telegram media and recovery", () => {
         type: "file",
         name: "declared-too-large.txt",
         mimeType: "text/plain",
-        size: MAX_ATTACHMENT_BYTES + 1,
+        size: MAX_BUFFERED_ATTACHMENT_BYTES + 1,
         fetchData: oversizedDeclaredFetch,
-      },
-      {
-        type: "file",
-        name: "payload.exe",
-        mimeType: "application/x-msdownload",
-        size: 4,
-        fetchData: rejectedTypeFetch,
       },
       {
         type: "file",
@@ -1036,21 +1073,19 @@ describeEmbeddedPostgres("chat channels: telegram media and recovery", () => {
       acceptedFetches.every((fetchData) => fetchData.mock.calls.length === 1),
     ).toBe(true);
     expect(oversizedDeclaredFetch).not.toHaveBeenCalled();
-    expect(rejectedTypeFetch).not.toHaveBeenCalled();
     expect(oversizedDownloadedFetch).toHaveBeenCalledTimes(1);
     expect(emptyFetch).toHaveBeenCalledTimes(1);
     expect(failedDownload).toHaveBeenCalledTimes(1);
-    expect(storage.putFile).toHaveBeenCalledTimes(4);
+    expect(storage.putFile).toHaveBeenCalledTimes(5);
     const [delivery] = await readChatDeliveriesByEndpointId(endpoint.id);
     expect(delivery).toMatchObject({
       state: "processed",
       attempts: 1,
       redactedError: expect.stringContaining(
-        "5 external attachments were omitted",
+        "4 external attachments were omitted",
       ),
     });
     expect(delivery.redactedError).toContain("declared too large: 1");
-    expect(delivery.redactedError).toContain("unsupported type: 1");
     expect(delivery.redactedError).toContain("downloaded too large: 1");
     expect(delivery.redactedError).toContain("empty download: 1");
     expect(delivery.redactedError).toContain("processing failed: 1");
@@ -1061,7 +1096,7 @@ describeEmbeddedPostgres("chat channels: telegram media and recovery", () => {
           id: delivery.id,
           status: "processed",
           detail: expect.stringContaining(
-            "5 external attachments were omitted",
+            "4 external attachments were omitted",
           ),
         }),
       ]),
@@ -1132,7 +1167,7 @@ describeEmbeddedPostgres("chat channels: telegram media and recovery", () => {
       const [conversation] = await service.listConversations(endpoint.id);
       if (!conversation)
         throw new Error("Expected Telegram attachment failure conversation");
-      const visibleFailure = `Paperclip could not safely import the attached Telegram file. Please resend it as a supported file under ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} or include text describing the request.`;
+      const visibleFailure = `Paperclip could not safely import the attached Telegram file. Please resend it as a supported file under ${formatAttachmentSize(MAX_BUFFERED_ATTACHMENT_BYTES)} or include text describing the request.`;
       await expect(
         db
           .select({ body: issueComments.body })
@@ -1740,6 +1775,12 @@ describeEmbeddedPostgres("chat channels: telegram media and recovery", () => {
             }
             return new Response(file === "rich-photo" ? photo : bytes);
           });
+        const previousAllowedTypes =
+          process.env.PAPERCLIP_ALLOWED_ATTACHMENT_TYPES;
+        if (mode === "unknown_document") {
+          process.env.PAPERCLIP_ALLOWED_ATTACHMENT_TYPES =
+            "text/plain,image/jpeg";
+        }
         try {
           Object.assign(runtime.endpoints.get(endpoint.id)!, {
             attachmentRecoveryDescriptor:
@@ -1907,6 +1948,14 @@ describeEmbeddedPostgres("chat channels: telegram media and recovery", () => {
                 try {
                   await service.shutdown();
                 } finally {
+                  if (mode === "unknown_document") {
+                    if (previousAllowedTypes === undefined) {
+                      delete process.env.PAPERCLIP_ALLOWED_ATTACHMENT_TYPES;
+                    } else {
+                      process.env.PAPERCLIP_ALLOWED_ATTACHMENT_TYPES =
+                        previousAllowedTypes;
+                    }
+                  }
                   fetchSpy.mockRestore();
                 }
               }
@@ -2347,7 +2396,7 @@ describeEmbeddedPostgres("chat channels: telegram media and recovery", () => {
             file_id: "optional-media",
             file_unique_id: "optional-media-unique",
             file_size:
-              mode === "oversize" ? MAX_ATTACHMENT_BYTES + 1 : bytes.length,
+              mode === "oversize" ? MAX_BUFFERED_ATTACHMENT_BYTES + 1 : bytes.length,
             duration:
               mode === "malformed_video" || mode === "malformed_live_photo"
                 ? -1
@@ -2419,7 +2468,7 @@ describeEmbeddedPostgres("chat channels: telegram media and recovery", () => {
             );
             const [comment] = await readIssueCommentsByCompanyId(fixture.companyId);
             expect(comment!.body).toContain(
-              `under ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)}`,
+              `under ${formatAttachmentSize(MAX_BUFFERED_ATTACHMENT_BYTES)}`,
             );
             expect(wakeup).not.toHaveBeenCalled();
             return;

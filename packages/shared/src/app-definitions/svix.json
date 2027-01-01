@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 1,
+  "slug": "svix",
+  "name": "Svix",
+  "description": "Inspect and manage Svix webhook applications, endpoints, event types, and message deliveries via the Svix REST API.",
+  "categories": [
+    "developer"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/svix.png"
+  },
+  "urlPatterns": [
+    "https://dashboard.svix.com/*",
+    "https://api.svix.com/*",
+    "https://api.us.svix.com/*",
+    "https://api.eu.svix.com/*"
+  ],
+  "docsUrl": "https://api.svix.com/docs",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://api.svix.com/docs",
+    "read": [
+      "svix_list_apps",
+      "svix_get_app",
+      "svix_list_endpoints",
+      "svix_list_messages",
+      "svix_list_event_types"
+    ],
+    "write": [
+      "svix_create_app",
+      "svix_create_message"
+    ],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "svix-default-v1",
+    "version": 1,
+    "text": "Use Svix to inspect webhook applications, endpoints, messages, and event types, and create applications or send webhook messages only when explicitly requested by the task. Prefer read tools first to check existing applications and event types before writing. Send only non-secret webhook metadata and payloads required for the task, and never transmit credentials or signing secrets. When a call fails or a write times out with an unknown outcome, report the error clearly and inspect state before retrying."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Svix",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect your Svix environment with an API token from Svix Dashboard → API Access.",
+      "defaults": {
+        "serverUrl": "https://api.svix.com/api/v1"
+      },
+      "guidanceMd": "Open Svix Dashboard → API Access and copy your environment API token (regional tokens ending in `.us`, `.eu`, `.in`, `.ca`, or `.au` are routed automatically). Paperclip stores the token in its encrypted vault and authenticates via `Authorization: Bearer`.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Svix API token",
+          "type": "password",
+          "required": true,
+          "placeholder": "testsk_...",
+          "secret": true,
+          "helperMd": "Copy an API token from https://dashboard.svix.com/api-access."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://dashboard.svix.com/api-access",
+        "docs": "https://api.svix.com/docs"
+      }
+    }
+  ]
+}

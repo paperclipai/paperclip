@@ -19,6 +19,39 @@ export function runFailureMessage(run: { errorCode?: string | null; error?: stri
   return run.error ?? null;
 }
 
+const GENERIC_RUN_FAILURE_LINE_RE =
+  /^(?:ACP agent reported a terminal [a-z_]+ failure\.|The model provider reported an error\.|Claude Agent encountered an internal error\.)$/i;
+
+/**
+ * Single-line summary for compact run failure displays (e.g. inbox cards).
+ * Skips generic ACP wrapper lines when a more specific provider diagnostic line follows.
+ */
+export function runFailureSummaryLine(run: {
+  errorCode?: string | null;
+  error?: string | null;
+  stderrExcerpt?: string | null;
+}): string | null {
+  const message = runFailureMessage(run);
+  if (message) {
+    const lines = message
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (lines.length > 0) {
+      return lines.find((line) => !GENERIC_RUN_FAILURE_LINE_RE.test(line)) ?? lines[0]!;
+    }
+  }
+  const stderr = run.stderrExcerpt;
+  if (stderr) {
+    const line = stderr
+      .split(/\r?\n/)
+      .map((chunk) => chunk.trim())
+      .find(Boolean);
+    if (line) return line;
+  }
+  return null;
+}
+
 /** The stored cause when it has the closed shape, else `null` (absent, legacy or malformed). */
 export function normalizeRunFailureCause(value: unknown): string | null {
   return typeof value === "string" && RUN_FAILURE_CAUSE_PATTERN.test(value) ? value : null;

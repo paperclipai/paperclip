@@ -134,21 +134,21 @@ describe("Antigravity managed Runner credentials", () => {
     expect(JSON.parse(projected.environment.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET!)).toEqual({
       ...JSON.parse(credential("fixture-selected")), paperclip: { swarmChannel: "provider_default" } });
     expect(sanitizeAntigravityCredential(projected.environment.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET!)).toBe(credential("fixture-selected"));
-    // While pending, remote sign-in and warm sessions are refused permanently by name.
-    for (const [input, code] of [[{ remote: true, environment: {} }, "antigravity_remote_sign_in_unsupported"],
-      [{ remote: false, lifecycleMode: "warm" as const, environment: {} }, "antigravity_warm_unsupported"],
-      [{ remote: false, lifecycleMode: "warm" as const, environment: { GEMINI_API_KEY: "fixture-selected" } }, "antigravity_warm_unsupported"]] as const) {
-      const refusal = await prepareAntigravityRunnerCredentials({ managedHome, ...input }).catch(error => error);
-      // Configuration save and Test refuse this first; a run that still
-      // reaches it stops permanently by name instead of offering a Retry.
-      expect(refusal).toBeInstanceOf(AntigravityConnectionConfigurationError);
-      expect(refusal).toMatchObject({ code });
-      expect(refusal.message).toMatch(code === "antigravity_warm_unsupported" ? /^Google Antigravity runs one turn at a time\. Turn off warm sessions for this agent\.$/ : /Google API key/);
-      const failure = nativeSessionFailureSourceCode(refusal);
-      expect(failure).toBe(NATIVE_PROVIDER_STARTUP_REJECTED);
-      expect(nativeSessionFailureDisposition(1, new Date(), failure)).toMatchObject({ phase: "terminal_failure", failureCode: NATIVE_PROVIDER_STARTUP_REJECTED });
-    }
-    // Once released, remote sign-in delivers the pure sanitized credential and strips GOOGLE_*/GEMINI_* overrides; warm stays refused.
+    // While pending, remote sign-in is refused permanently by name; local warm sessions are admitted.
+    const refusal = await prepareAntigravityRunnerCredentials({ managedHome, remote: true, environment: {} }).catch(error => error);
+    // Configuration save and Test refuse this first; a run that still
+    // reaches it stops permanently by name instead of offering a Retry.
+    expect(refusal).toBeInstanceOf(AntigravityConnectionConfigurationError);
+    expect(refusal).toMatchObject({ code: "antigravity_remote_sign_in_unsupported" });
+    expect(refusal.message).toMatch(/Google API key/);
+    const failure = nativeSessionFailureSourceCode(refusal);
+    expect(failure).toBe(NATIVE_PROVIDER_STARTUP_REJECTED);
+    expect(nativeSessionFailureDisposition(1, new Date(), failure)).toMatchObject({ phase: "terminal_failure", failureCode: NATIVE_PROVIDER_STARTUP_REJECTED });
+    await expect(prepareAntigravityRunnerCredentials({ managedHome, remote: false, lifecycleMode: "warm", environment: {} }))
+      .resolves.toMatchObject({ home: managedHome, credential: credential("fixture-selected") });
+    await expect(prepareAntigravityRunnerCredentials({ managedHome, remote: false, lifecycleMode: "warm", environment: { GEMINI_API_KEY: "fixture-selected" } }))
+      .resolves.toMatchObject({ home: null, environment: { GEMINI_API_KEY: "fixture-selected" } });
+    // Once released, remote sign-in delivers the pure sanitized credential and strips GOOGLE_*/GEMINI_* overrides, including in warm mode.
     release.pending = false;
     const remoteProjected = await prepareAntigravityRunnerCredentials({
       remote: true,
@@ -161,18 +161,39 @@ describe("Antigravity managed Runner credentials", () => {
       credential: credential("fixture-selected"),
       environment: { KEEP: "ok", PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: credential("fixture-selected") },
     });
-    const remoteWarm = await prepareAntigravityRunnerCredentials({
+    await expect(prepareAntigravityRunnerCredentials({
       remote: true, managedHome, lifecycleMode: "warm", environment: {},
-    }).catch(error => error);
-    expect(remoteWarm).toBeInstanceOf(AntigravityConnectionConfigurationError);
-    expect(remoteWarm).toMatchObject({ code: "antigravity_warm_unsupported" });
+    })).resolves.toEqual({
+      home: managedHome,
+      credential: credential("fixture-selected"),
+      environment: { PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: credential("fixture-selected") },
+    });
+  });
+
+  it("embeds usePaidCredits=false in local and remote credential facts when disabled in antigravity-acp/settings.json", async () => {
+    const managedHome = await home();
+    await writeFile(join(managedHome, "antigravity-acp", "acp_token.json"), credential("fixture-selected"), { mode: 0o600 });
+    await writeFile(join(managedHome, "antigravity-acp", "settings.json"), JSON.stringify({ auth: { type: "oauth-personal" }, usePaidCredits: false }), { mode: 0o600 });
+    const localProjected = await prepareAntigravityRunnerCredentials({ remote: false, managedHome, environment: {} });
+    expect(JSON.parse(localProjected.environment.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET!)).toEqual({
+      ...JSON.parse(credential("fixture-selected")),
+      paperclip: { swarmChannel: "provider_default", usePaidCredits: false },
+    });
+    expect(sanitizeAntigravityCredential(localProjected.environment.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET!)).toBe(credential("fixture-selected"));
+    release.pending = false;
+    const remoteProjected = await prepareAntigravityRunnerCredentials({ remote: true, managedHome, environment: {} });
+    expect(JSON.parse(remoteProjected.environment.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET!)).toEqual({
+      ...JSON.parse(credential("fixture-selected")),
+      paperclip: { usePaidCredits: false },
+    });
+    expect(sanitizeAntigravityCredential(remoteProjected.environment.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET!)).toBe(credential("fixture-selected"));
   });
   it("names the connection choices each target supports in both release states", () => {
     expect(antigravityConnectionRefusal({ apiKey: true, remote: true, releasePending: false })).toBeNull();
-    // Per-turn is one contract for both routes: an API key does not enable warm.
+    // Warm and per-turn are both accepted for API key and Google sign-in once released.
     for (const apiKey of [true, false]) {
       for (const remote of [false, true]) {
-        expect(antigravityConnectionRefusal({ apiKey, remote, lifecycleMode: "warm", releasePending: false })?.code).toBe("antigravity_warm_unsupported");
+        expect(antigravityConnectionRefusal({ apiKey, remote, lifecycleMode: "warm", releasePending: false })).toBeNull();
         expect(antigravityConnectionRefusal({ apiKey, remote, lifecycleMode: "per_turn", releasePending: false })).toBeNull();
       }
     }
@@ -181,14 +202,13 @@ describe("Antigravity managed Runner credentials", () => {
     expect(antigravityConnectionRefusal({ apiKey: false, remote: true, releasePending: false })).toBeNull();
     expect(antigravityConnectionRefusal({ apiKey: true, remote: true, releasePending: true })?.code).toBe("antigravity_remote_unavailable");
     expect(antigravityConnectionRefusal({ apiKey: false, remote: false, releasePending: true })).toBeNull();
-    // While pending, an operator's cloud grant admits an API key in a cloud environment, never Google sign-in.
+    // While pending, an operator's cloud grant admits an API key in a cloud environment (warm or per-turn), never Google sign-in.
     expect(antigravityConnectionRefusal({ apiKey: true, remote: true, releasePending: true, remoteCandidateAdmitted: true })).toBeNull();
+    expect(antigravityConnectionRefusal({ apiKey: true, remote: true, lifecycleMode: "warm", releasePending: true, remoteCandidateAdmitted: true })).toBeNull();
     expect(antigravityConnectionRefusal({ apiKey: false, remote: true, releasePending: true, remoteCandidateAdmitted: true })?.code)
       .toBe("antigravity_remote_sign_in_unsupported");
     expect(antigravityConnectionRefusal({ apiKey: true, remote: true, releasePending: true, remoteCandidateAdmitted: false })?.code)
       .toBe("antigravity_remote_unavailable");
-    expect(antigravityConnectionRefusal({ apiKey: true, remote: true, lifecycleMode: "warm", releasePending: true, remoteCandidateAdmitted: true })?.code)
-      .toBe("antigravity_warm_unsupported");
   });
   it("exports rotated refreshes and scrubs remote credentials via a remote runtimeStore after session retirement", async () => {
     const managedHome = await home(), runtimeHome = await home();
@@ -475,5 +495,166 @@ describe("Antigravity managed Runner credentials", () => {
     expect(close).not.toHaveBeenCalled();
     expect(await readFile(destination, "utf8")).toBe(credential("fixture-original"));
     expect(await readFile(source, "utf8")).toBe(credential("fixture-refreshed"));
+  });
+  it("keeps a warm durable-writeback session alive across turns and retires, persists, and scrubs on close", async () => {
+    const managedHome = await home(), runtimeHome = await home();
+    const order: string[] = [];
+    const close = vi.fn(async () => { order.push("close"); });
+    const saveRotation = vi.fn(async () => { order.push("saveRotation"); });
+    const runtimeStore = {
+      read: vi.fn(async () => credential("fixture-refreshed")),
+      remove: vi.fn(async () => { order.push("remove"); }),
+    };
+    const scope = { companyId: "company-warm", accountKey: "grant-warm-1" };
+    const session = bindAntigravityCredentialTurn({ close } as unknown as NativeSession, {
+      managedHome,
+      runtimeHome,
+      credential: credential("fixture-original"),
+      runtimeStore,
+      saveRotation,
+      cleanupScope: scope,
+      deferHandoffToClose: true,
+    });
+    // Follow-up warm turns complete without retiring the provider or scrubbing runtime credentials.
+    await completeManagedNativeCredentialTurn(session);
+    await completeManagedNativeCredentialTurn(session);
+    expect(order).toEqual([]);
+    expect(close).not.toHaveBeenCalled();
+    expect(saveRotation).not.toHaveBeenCalled();
+    expect(runtimeStore.remove).not.toHaveBeenCalled();
+
+    // Retirement (e.g. credential rotation/change or idle expiry) closes the process first,
+    // persists any rotated refresh token, then scrubs runtime credentials.
+    await session.close({ reason: "warm native session identity changed" });
+    expect(order).toEqual(["close", "saveRotation", "remove"]);
+    expect(close).toHaveBeenCalledOnce();
+    expect(saveRotation).toHaveBeenCalledOnce();
+    expect(runtimeStore.remove).toHaveBeenCalledOnce();
+  });
+  it("fences the Google account via cleanupScope when warm close writeback fails after turn-1 home removal", async () => {
+    const managedHome = await home(), runtimeHome = await home();
+    const scope = { companyId: "company-warm-fail", accountKey: "grant-warm-2" };
+    const releaseHome = bindRetainedGoogleCredentialHome(managedHome, scope);
+    let failWriteback = true;
+    const close = vi.fn(async () => {});
+    const saveRotation = vi.fn(async () => {
+      if (failWriteback) throw new Error("transient writeback failure");
+    });
+    const runtimeStore = {
+      read: vi.fn(async () => credential("fixture-refreshed")),
+      remove: vi.fn(async () => {}),
+    };
+    const session = bindAntigravityCredentialTurn({ close } as unknown as NativeSession, {
+      managedHome,
+      runtimeHome,
+      credential: credential("fixture-original"),
+      runtimeStore,
+      saveRotation,
+      cleanupScope: scope,
+      deferHandoffToClose: true,
+    });
+    await completeManagedNativeCredentialTurn(session);
+    // Simulate turn 1's disposable managed home being unbound and removed while the warm session lives on.
+    releaseHome();
+    await rm(managedHome, { recursive: true, force: true });
+
+    await expect(session.close({ reason: "warm native session identity changed" })).rejects.toThrow("transient writeback failure");
+    expect(close).toHaveBeenCalledOnce();
+    expect(runtimeStore.remove).not.toHaveBeenCalled();
+    // Next same-account action is still fenced by cleanupScope until writeback succeeds.
+    await expect(reconcileRetainedGoogleCleanup(scope)).rejects.toThrow("unfinished credential cleanup");
+    failWriteback = false;
+    await expect(reconcileRetainedGoogleCleanup(scope)).resolves.toBeUndefined();
+    expect(runtimeStore.remove).toHaveBeenCalledOnce();
+  });
+  it("keeps one close owner across warm follow-up re-binds so turn 2 saves the final rotation without turn 1 deleting it", async () => {
+    const managedHome1 = await home(), managedHome2 = await home(), runtimeHome = await home();
+    const order: string[] = [];
+    const close = vi.fn(async () => { order.push("close"); });
+    const remove1 = vi.fn(async () => { order.push("remove1"); });
+    const remove2 = vi.fn(async () => { order.push("remove2"); });
+    const saveTurn1 = vi.fn(async () => { order.push("saveTurn1"); });
+    const saveTurn2 = vi.fn(async () => { order.push("saveTurn2"); });
+    const scope = { companyId: "company-warm-rebind", accountKey: "grant-warm-rebind" };
+
+    // Turn 1 binds the warm session.
+    const session = bindAntigravityCredentialTurn({ close } as unknown as NativeSession, {
+      managedHome: managedHome1,
+      runtimeHome,
+      credential: credential("fixture-gen-1"),
+      runtimeStore: { read: vi.fn(async () => credential("fixture-gen-1")), remove: remove1 },
+      saveRotation: saveTurn1,
+      cleanupScope: scope,
+      deferHandoffToClose: true,
+    });
+    await completeManagedNativeCredentialTurn(session);
+    expect(order).toEqual([]);
+
+    // Turn 2 re-binds the same warm session after advancing the saved hash through liveWriteback.
+    bindAntigravityCredentialTurn(session, {
+      managedHome: managedHome2,
+      runtimeHome,
+      credential: credential("fixture-gen-2"),
+      runtimeStore: { read: vi.fn(async () => credential("fixture-gen-3")), remove: remove2 },
+      saveRotation: saveTurn2,
+      cleanupScope: scope,
+      deferHandoffToClose: true,
+    });
+    await completeManagedNativeCredentialTurn(session);
+    expect(order).toEqual([]);
+
+    // Closing the warm session runs ONLY turn 2's saveRotation and remove, never turn 1's stale wrapper.
+    await session.close({ reason: "warm idle expiry" });
+    expect(order).toEqual(["close", "saveTurn2", "remove2"]);
+    expect(close).toHaveBeenCalledOnce();
+    expect(saveTurn1).not.toHaveBeenCalled();
+    expect(remove1).not.toHaveBeenCalled();
+    expect(saveTurn2).toHaveBeenCalledOnce();
+    expect(remove2).toHaveBeenCalledOnce();
+  });
+
+  it("retries close() on reconcileRetainedGoogleCleanup when a non-runnerd close fails transiently instead of permanently poisoning the grant", async () => {
+    const managedHome = await home(), runtimeHome = await home();
+    const scope = { companyId: "company-close-retry", accountKey: "grant-close-retry" };
+    let closeFailuresRemaining = 2;
+    const close = vi.fn(async () => {
+      if (closeFailuresRemaining > 0) {
+        closeFailuresRemaining -= 1;
+        throw new Error("fixture transient close failure");
+      }
+    });
+    const saveRotation = vi.fn(async () => {});
+    const remove = vi.fn(async () => {});
+    const session = bindAntigravityCredentialTurn({ close } as unknown as NativeSession, {
+      managedHome,
+      runtimeHome,
+      credential: credential("fixture-original"),
+      runtimeStore: { read: vi.fn(async () => credential("fixture-refreshed")), remove },
+      saveRotation,
+      cleanupScope: scope,
+      deferHandoffToClose: true,
+    });
+
+    // Initial close fails without a runnerd retirementProofs entry.
+    await expect(session.close({ reason: "predecessor retirement" })).rejects.toThrow("fixture transient close failure");
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(saveRotation).not.toHaveBeenCalled();
+
+    // First reconcile retries close(), which still fails -> stays fail-closed without running handoff.
+    await expect(reconcileRetainedGoogleCleanup(scope))
+      .rejects.toMatchObject({ details: { code: "ai_credential_cleanup_pending" } });
+    expect(close).toHaveBeenCalledTimes(2);
+    expect(saveRotation).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+
+    // Next reconcile retries close(), which now succeeds -> runs saveRotation + remove and clears the fence.
+    await expect(reconcileRetainedGoogleCleanup(scope)).resolves.toBeUndefined();
+    expect(close).toHaveBeenCalledTimes(3);
+    expect(saveRotation).toHaveBeenCalledOnce();
+    expect(remove).toHaveBeenCalledOnce();
+
+    // Subsequent reconciles are no-ops.
+    await expect(reconcileRetainedGoogleCleanup(scope)).resolves.toBeUndefined();
+    expect(close).toHaveBeenCalledTimes(3);
   });
 });

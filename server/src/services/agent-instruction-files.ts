@@ -7,6 +7,15 @@ import { runAdapterExecutionTargetShellCommand, type AdapterExecutionTarget } fr
 import { RemoteWorkspaceOperationTimeoutError, RemoteWorkspacePreparationTimeoutError } from "./remote-workspace-transport.js";
 
 export const MAX_INSTRUCTION_BYTES = 1024 * 1024;
+export function isBinaryInstructionBuffer(bytes: Buffer | null): boolean {
+  if (bytes === null || bytes.length > MAX_INSTRUCTION_BYTES || bytes.includes(0)) return true;
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return false;
+  } catch {
+    return true;
+  }
+}
 export function instructionPath(value: string): string {
   if (
     !value ||
@@ -170,9 +179,10 @@ const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypt
 const cwd=fs.realpathSync(process.argv[1]);
 const root=path.join(cwd,'.paperclip-runtime'),filename=path.join(root,'.gitignore');
 const stat=(name)=>{try{return fs.lstatSync(name)}catch(e){if(e.code==='ENOENT')return null;throw e}};
+const assertSafeDir=(entry)=>{if(!entry || entry.isSymbolicLink() || !entry.isDirectory())throw Error('Unsafe runtime exclusion directory')};
 const directory=stat(root);
-if(directory && (directory.isSymbolicLink() || !directory.isDirectory()))throw Error('Unsafe runtime exclusion directory');
-if(!directory)fs.mkdirSync(root,{mode:0o700});
+if(directory)assertSafeDir(directory);
+else{try{fs.mkdirSync(root,{mode:0o700})}catch(e){if(e.code!=='EEXIST')throw e;assertSafeDir(stat(root))}}
 const existing=stat(filename);
 if(existing && (existing.isSymbolicLink() || !existing.isFile()))throw Error('Unsafe runtime exclusion file');
 const temporary=path.join(root,'.ignore-'+crypto.randomUUID()+'.tmp');

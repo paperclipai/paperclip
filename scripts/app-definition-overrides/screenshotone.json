@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 1,
+  "slug": "screenshotone",
+  "name": "ScreenshotOne",
+  "description": "Capture website screenshots, PDFs, page metadata, and clean Markdown via the ScreenshotOne API.",
+  "categories": [
+    "developer",
+    "content"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/screenshotone.png"
+  },
+  "urlPatterns": [
+    "https://screenshotone.com/*",
+    "https://api.screenshotone.com/*"
+  ],
+  "docsUrl": "https://screenshotone.com/docs/options/",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://screenshotone.com/docs/options/",
+    "read": [
+      "screenshotone_get_usage",
+      "screenshotone_take",
+      "screenshotone_extract_md"
+    ],
+    "write": [],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "screenshotone-default-v1",
+    "version": 1,
+    "text": "Use ScreenshotOne read tools to check account quota (screenshotone_get_usage), capture screenshots and page metadata (screenshotone_take), or extract rendered page Markdown (screenshotone_extract_md) for public http/https URLs; this connector is read-only and never modifies external sites or account settings. Check screenshotone_get_usage before large batches, use sensible viewport dimensions and block_ads/block_cookie_banners when capturing pages, and if a call fails or hits quota/rate limits, report the exact status and error without retrying in a tight loop."
+  },
+  "methods": [
+    {
+      "key": "api-key",
+      "label": "Connect ScreenshotOne",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect ScreenshotOne using your ScreenshotOne Access Key for website screenshots, PDFs, metadata, and Markdown extraction.",
+      "defaults": {
+        "serverUrl": "https://api.screenshotone.com"
+      },
+      "guidanceMd": "Open your ScreenshotOne Dashboard Access page (https://dash.screenshotone.com/access), copy your Access Key, and paste it here. Paperclip stores the key in its encrypted vault and sends it in the `X-Access-Key` header.",
+      "riskTier": "S1",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "ScreenshotOne Access Key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your ScreenshotOne Access Key",
+          "secret": true,
+          "helperMd": "Copy your Access Key from https://dash.screenshotone.com/access."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://dash.screenshotone.com/access",
+        "docs": "https://screenshotone.com/docs/options/"
+      }
+    }
+  ]
+}

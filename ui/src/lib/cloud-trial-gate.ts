@@ -38,6 +38,21 @@ export function isFreeInferenceOnboardingVariant(
   return getCloudTrialOnboardingVariant(status) === FREE_INFERENCE_ONBOARDING_VARIANT;
 }
 
+/**
+ * Step 3 early-setup creates a paused `pauseReason: "setup"` draft agent only
+ * so Step 4's provider login PTY has a target agent. In `free_inference_1`,
+ * Step 4 is skipped completely, so creating that draft is unnecessary and
+ * leaves an orphaned paused agent if the user reloads before clicking Start.
+ * Also wait while the onboarding variant/status queries are still pending so a
+ * first-render race never creates the draft prematurely.
+ */
+export function shouldSkipEarlyOnboardingSetupDraft(params: {
+  isFreeInferenceOnboarding: boolean;
+  onboardingVariantPending: boolean;
+}): boolean {
+  return params.isFreeInferenceOnboarding || params.onboardingVariantPending;
+}
+
 export function getCloudTrialGateReason(
   status?: CloudTrialInferenceStatusCompat | null,
 ): CloudTrialGateReason | null {

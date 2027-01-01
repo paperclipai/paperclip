@@ -197,11 +197,20 @@ export interface PluginEnvironmentDriverDeclaration {
   requiresAgent?: boolean;
   /** Provides Runner execution, resource preparation, and PRP connections via environmentTask. */
   supportsTasks?: boolean;
+  /** Accept projected inventories (1) or compact package offers (2) with directory fallback. */
+  runtimeSkillPackagesVersion?: 1 | 2;
+  defaultMaxConcurrentRuns?: number;
   supportedAdapters?: string[];
   freshWorkspaceVersion?: 1;
   creationOperationVersion?: 1;
   /** Codex task retention and authorized run attachment, version 1. */
   warmTaskVersion?: 1;
+  /**
+   * Harnesses (the `supportedAdapters` names) this driver has proven it keeps
+   * warm, in addition to Claude and Codex. Core runs any other harness one turn
+   * at a time on a Runner task driver.
+   */
+  warmAdapters?: string[];
   sessionHandoffVersion?: 1;
   protectedEnvironmentKeys?: string[];
   /** Stable driver key, unique within the plugin. Namespaced by plugin ID at runtime. */
@@ -486,6 +495,15 @@ export interface PluginManagedSkillResolution {
   } | null;
 }
 
+export interface IssuePluginChatEmbed {
+  runId: string;
+  agentId: string;
+  pluginKey: string;
+  slotId: string;
+  lastSeq: number;
+  recordedAt: string;
+}
+
 /**
  * Declares a UI extension slot the plugin fills with a React component.
  *
@@ -516,8 +534,23 @@ export interface PluginUiSlotDeclaration {
    */
   taskSidePanel?: {
     availabilityPath: string;
+    closePath?: string;
     /** Runtime activity that requests automatic opening; manual selection needs no mapping. */
     activation?: { namespace: string; activityKey: string };
+  };
+  /**
+   * Also render this agent detail tab inline below the agent's reply in task
+   * and agent chat threads whenever a run records the declared runtime activity.
+   * GET `availabilityPath` with `:entityId` replaced by the run's agent ID
+   * (plus `runId` and `issueId` query parameters) returns `{ available: boolean }`.
+   */
+  chatEmbed?: {
+    availabilityPath: string;
+    closePath?: string;
+    /** Runtime activity that attaches this embed to a turn in chat. */
+    activation: { namespace: string; activityKey: string };
+    /** When true, prefer inline chat embedding over auto-opening TaskSidePanel. */
+    preferInline?: boolean;
   };
 
   /**
@@ -533,6 +566,16 @@ export interface PluginUiSlotDeclaration {
    * Defaults to host-defined ordering if omitted.
    */
   order?: number;
+  /**
+   * Lifecycle scope for `appShellOverlay` slots.
+   * - `"shell"` (default): mounted inside the company application shell,
+   *   disposed on account/company changes, sign-out, and during onboarding.
+   * - `"session"`: mounted once at the signed-in app root across routes
+   *   (including onboarding and company switches), disposed only on account
+   *   change or sign-out. Intended for headless runtime slots such as
+   *   analytics or observability.
+   */
+  mountScope?: "shell" | "session";
 }
 
 /**
@@ -743,6 +786,17 @@ export interface PaperclipPluginManifestV1 {
   resourceLifecycle?: Array<"agent" | "project" | "agent_runtime">;
   /** Opt into the native pooled-connection catalog, setup, and management UI. */
   aiConnectionRouter?: { name: string; description: string };
+  /** Opt into the native AI Connections catalog and dynamic runtime auth for a plugin-managed AI provider. */
+  aiProvider?: import("../ai-provider-plugin.js").AiProviderPluginDescriptor;
+  /**
+   * Optional webhook broker channel declaration. Requires `webhooks.broker.provide`.
+   * The plugin acts only as an untrusted transport/crypto broker; Core always
+   * performs canonical provider byte/signature verification, DB delivery
+   * idempotency, and DB-only idle-wake checks.
+   */
+  webhookBroker?: {
+    channels?: import("../constants.js").WebhookBrokerChannel[];
+  };
   /** Entrypoint paths relative to the package root. */
   entrypoints: {
     /** Path to the worker entrypoint (required). */

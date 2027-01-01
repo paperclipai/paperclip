@@ -16,7 +16,7 @@ const DURATIONS_MANIFEST = path.join(HERE, "e2e-shard-durations.json");
 // Specs the default local_trusted Playwright project deliberately skips. Keep
 // this in sync with `testIgnore` in tests/e2e/playwright.config.ts — the unit
 // test in scripts/__tests__/e2e-shard.test.mjs fails if the two ever drift.
-export const IGNORED_SPECS = ["in-feed-native/**", "multi-user.spec.ts", "multi-user-authenticated.spec.ts"];
+export const IGNORED_SPECS = ["in-feed-native/**", "multi-user.spec.ts", "multi-user-authenticated.spec.ts", "multi-user-project-chat.spec.ts"];
 
 // Specs that mutate instance-wide state on the shared throwaway server or
 // assert strict real-time latency / focus restoration sensitive to concurrent
@@ -24,22 +24,22 @@ export const IGNORED_SPECS = ["in-feed-native/**", "multi-user.spec.ts", "multi-
 // with `SERIAL_SPECS` in tests/e2e/playwright.config.ts —
 // `scripts/__tests__/e2e-shard.test.mjs` fails if the two ever drift.
 export const SERIAL_SPECS = [
-  "agent-chat-projects-handoff.spec.ts",
+  "agent-chat-projects-plan-approval.spec.ts",
+  "agent-chat-projects-repositories.spec.ts",
   "agent-chat-projects.spec.ts",
   "agent-chat-sessions-navigation.spec.ts",
   "agent-chat-sessions.spec.ts",
   "agent-configuration-revisions.spec.ts",
   "agent-configuration.spec.ts",
   "ai-personal-connection-recovery.spec.ts",
-  "cases-read-only.spec.ts",
   "classic-workspace.spec.ts",
+  "completed-task-paused-assignee.spec.ts",
   "composer-stop.spec.ts",
   "connection-intents.spec.ts",
   "document-image-gallery.spec.ts",
   "onboarding-resume.spec.ts",
   "onboarding.spec.ts",
-  "smoke-lab-p1-p4.spec.ts",
-  "smoke-lab-p5-p7.spec.ts",
+  "undo-last-message.spec.ts",
 ];
 
 export const DEFAULT_PARALLEL_WORKERS = 2;
@@ -72,6 +72,14 @@ export function listE2eSpecs(e2eDir = E2E_DIR, repoRoot = REPO_ROOT) {
     .filter((entry) => entry.endsWith(".spec.ts") && !IGNORED_SPECS.includes(entry))
     .map((entry) => path.relative(repoRoot, path.join(e2eDir, entry)).split(path.sep).join("/"))
     .sort((a, b) => a.localeCompare(b));
+}
+
+function compareDescendingWalls(left, right) {
+  const length = Math.min(left.length, right.length);
+  for (let index = 0; index < length; index += 1) {
+    if (left[index] !== right[index]) return left[index] - right[index];
+  }
+  return left.length - right.length;
 }
 
 // Isolate instance-mutating specs onto dedicated serial shards so every other
@@ -115,10 +123,10 @@ export function partitionE2eShards(
       estimatedWallMs: shard.totalWeight / parallelWorkers,
     }));
     const combined = [...serialShards, ...parallelShards];
-    const maxWallMs = Math.max(...combined.map((shard) => shard.estimatedWallMs));
+    const sortedWalls = combined.map((shard) => shard.estimatedWallMs).sort((a, b) => b - a);
 
-    if (!bestPlan || maxWallMs < bestPlan.maxWallMs) {
-      bestPlan = { maxWallMs, shards: combined };
+    if (!bestPlan || compareDescendingWalls(sortedWalls, bestPlan.sortedWalls) < 0) {
+      bestPlan = { sortedWalls, shards: combined };
     }
   }
 

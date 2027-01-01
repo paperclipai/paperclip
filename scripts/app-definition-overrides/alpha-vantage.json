@@ -1,0 +1,88 @@
+{
+  "schemaVersion": 1,
+  "slug": "alpha-vantage",
+  "name": "Alpha Vantage",
+  "description": "Connect Alpha Vantage for real-time stock quotes, daily OHLCV series, company fundamentals, FX rates, market status, and news sentiment.",
+  "categories": [
+    "data",
+    "analytics"
+  ],
+  "branding": {
+    "logoUrl": "/brands/apps/alpha-vantage.svg",
+    "darkLogoUrl": "/brands/apps/alpha-vantage-dark.svg"
+  },
+  "urlPatterns": [
+    "https://www.alphavantage.co/*",
+    "https://alphavantage.co/*"
+  ],
+  "docsUrl": "https://www.alphavantage.co/documentation/",
+  "tags": [
+    "finance",
+    "stocks",
+    "market-data",
+    "forex",
+    "crypto",
+    "news",
+    "rest"
+  ],
+  "agentInstructions": {
+    "id": "alpha-vantage-default-v1",
+    "version": 1,
+    "title": "Alpha Vantage agent instructions",
+    "text": "Alpha Vantage free-tier API keys enforce strict daily and per-minute rate limits (25 requests/day on the standard free plan). Use `outputsize: \"compact\"` by default on `alpha_vantage_get_daily_series`, avoid redundant duplicate lookups for the same ticker in one task, and if a call returns `alpha_vantage_rate_limited` (HTTP 429), report the quota limit rather than retrying in a loop."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://www.alphavantage.co/documentation/",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "alpha_vantage_get_quote",
+      "alpha_vantage_search_symbols",
+      "alpha_vantage_get_daily_series",
+      "alpha_vantage_get_company_overview",
+      "alpha_vantage_get_fx_rate",
+      "alpha_vantage_get_news_sentiment",
+      "alpha_vantage_get_market_status"
+    ],
+    "write": [],
+    "destructive": []
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "API Key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Alpha Vantage with a vaulted API key over Paperclip's reviewed Alpha Vantage REST adapter.",
+      "defaults": {
+        "serverUrl": "https://www.alphavantage.co"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Alpha Vantage API Key",
+          "type": "password",
+          "secret": true,
+          "required": true,
+          "placeholder": "Paste your Alpha Vantage API key",
+          "helperMd": "Obtain an Alpha Vantage API key at https://www.alphavantage.co/support/#api-key. All actions are strictly read-only market data queries subject to the key's plan quota (25 requests/day on the free tier)."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "guidanceMd": "Get an API key at [alphavantage.co/support/#api-key](https://www.alphavantage.co/support/#api-key) and paste it below. Paperclip stores the key in the encrypted vault and authenticates requests to `https://www.alphavantage.co/query`.",
+      "consoleLinks": {
+        "docs": "https://www.alphavantage.co/documentation/",
+        "keys": "https://www.alphavantage.co/support/#api-key"
+      },
+      "riskTier": "S3"
+    }
+  ]
+}

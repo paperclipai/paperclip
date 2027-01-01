@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { refineTestPlan, selectionDurations } from "./test-selection-plan.mjs";
 import { activeNightlySuitesForEnv } from "./nightly-only-suites.mjs";
 import { productInputs } from "../../.github/scripts/ci-inputs.mjs";
-import { mergeDiff } from "../../.github/scripts/ci-diff.mjs";
+import { mergeDiff, queueDiff } from "../../.github/scripts/ci-diff.mjs";
 import { selectProjects } from "./select-projects.mjs";
 import { selectionEligibility } from "./selection-eligibility.mjs";
 
@@ -70,6 +70,11 @@ export async function createTestSelection(plan, head, { runnerProfile = process.
   return { ...refineTestPlan({ plan, head, owners, graphs, durations: selectionDurations(), excludedSuites, runnerProfile }), graphs };
 }
 
+// An unavailable graph cannot remove any lane or shard from the coarse task plan.
+export function completeTestSelectionFallback(plan, error) {
+  return { plan: { ...plan, testSelectionFallback: error.message } };
+}
+
 async function main() {
   const plan = JSON.parse(process.env.CI_PLAN || "null");
   const output = (key, value) => {
@@ -89,7 +94,18 @@ async function main() {
     const head = git("rev-parse", "HEAD");
     assert.equal(head, process.env.GITHUB_SHA, "Selection must describe the tested merge commit");
     assert.ok(plan.diff, "Missing trusted merge diff");
-    const local = mergeDiff(head, plan.diff.prHead);
+    let local;
+    if (plan.diff.source === "git-queue-range") {
+      assert.match(plan.diff.base ?? "", /^[a-f0-9]{40}$/, "Invalid queue base SHA");
+      try {
+        git("--no-replace-objects", "cat-file", "-e", `${plan.diff.base}^{tree}`);
+      } catch {
+        git("fetch", "--quiet", "--no-tags", "--filter=blob:none", "--depth=1", "origin", plan.diff.base);
+      }
+      local = queueDiff(plan.diff.base, head);
+    } else {
+      local = mergeDiff(head, plan.diff.prHead);
+    }
     assert.deepEqual(local.diff, plan.diff, "Selection must use the trusted merge parents");
     assert.deepEqual(local.changed, [...new Set(plan.changed)].sort(), "Local diff disagrees with the trusted routing diff");
     assert.equal(git("status", "--porcelain", "--untracked-files=normal"), "", "Source inputs changed during dependency setup");
@@ -101,7 +117,7 @@ async function main() {
     output("selected", "true");
   } catch (error) {
     console.warn(`Using the complete task plan: ${error.message}`);
-    result = { plan: { ...plan, testSelectionFallback: error.message } };
+    result = completeTestSelectionFallback(plan, error);
     output("selected", "false");
   }
   writeFileSync(`${directory}/plan.json`, JSON.stringify(result.plan));

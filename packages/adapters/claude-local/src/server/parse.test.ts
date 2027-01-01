@@ -211,6 +211,17 @@ describe("isClaudeTransientUpstreamError", () => {
     );
   });
 
+  it("classifies the hyphenated 5-hour limit wording as provider quota and extracts the retry time", () => {
+    const now = new Date("2026-10-28T16:13:00.000Z");
+    const errorMessage = "You've hit your 5-hour limit · resets 5:30pm (Europe/Bratislava)";
+
+    expect(isClaudeProviderQuotaError({ errorMessage })).toBe(true);
+    expect(isClaudeTransientUpstreamError({ errorMessage })).toBe(false);
+    expect(extractClaudeRetryNotBefore({ errorMessage }, now)?.toISOString()).toBe(
+      "2026-10-28T16:30:00.000Z",
+    );
+  });
+
   it("classifies Anthropic API rate_limit_error and overloaded_error as transient", () => {
     expect(
       isClaudeTransientUpstreamError({
@@ -579,5 +590,54 @@ describe("interrupted Claude accounting", () => {
     expect(parsed.usage).toEqual({ inputTokens: 35, cachedInputTokens: 40, outputTokens: 9 });
     expect(parsed.usageBasis).toBe("per_run");
     expect(parsed.costUsd).toBeNull();
+  });
+
+  it("preserves URL-backed inline image blocks interleaved between assistant text blocks", () => {
+    const events = [
+      {
+        type: "assistant",
+        message: {
+          id: "m-img",
+          content: [
+            { type: "text", text: "Before image:" },
+            { type: "image", source: { type: "url", url: "https://cdn.example.test/chart.png" } },
+            { type: "image", source: { type: "url", url: "javascript:alert(1)" } },
+            { type: "text", text: "After image." },
+          ],
+        },
+      },
+    ];
+    const parsed = parseClaudeStreamJson(events.map((event) => JSON.stringify(event)).join("\n"));
+    expect(parsed.summary).toBe(
+      "Before image:\n\n![image](https://cdn.example.test/chart.png)\n\nAfter image.",
+    );
+  });
+
+  it("preserves inline image embeds when a successful text-only result event follows", () => {
+    const events = [
+      {
+        type: "assistant",
+        message: {
+          id: "m-img-result",
+          content: [
+            { type: "text", text: "Before image:" },
+            { type: "image", source: { type: "url", url: "https://cdn.example.test/chart.png" } },
+            { type: "text", text: "After image." },
+          ],
+        },
+      },
+      {
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        session_id: "sess-img-1",
+        result: "Before image:\n\nAfter image.",
+        usage: { input_tokens: 10, output_tokens: 20 },
+      },
+    ];
+    const parsed = parseClaudeStreamJson(events.map((event) => JSON.stringify(event)).join("\n"));
+    expect(parsed.summary).toBe(
+      "Before image:\n\n![image](https://cdn.example.test/chart.png)\n\nAfter image.",
+    );
   });
 });

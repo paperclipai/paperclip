@@ -124,7 +124,7 @@ export const acceptRoutineSuggestionSchema = z
   .strict();
 export type AcceptRoutineSuggestion = z.infer<typeof acceptRoutineSuggestionSchema>;
 
-export const declineRoutineSuggestionSchema = z.object({}).strict();
+export const declineRoutineSuggestionSchema = z.object({}).strict().default({});
 export type DeclineRoutineSuggestion = z.infer<typeof declineRoutineSuggestionSchema>;
 
 export const suggestRoutinePayloadSchema = z.object({

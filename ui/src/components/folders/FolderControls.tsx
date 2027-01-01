@@ -1,16 +1,16 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { uiRefresh } from "@/lib/ui-refresh";
+import { useEffect, useMemo, useState } from "react";
 import {
   Check,
   ChevronDown,
   Folder as FolderIcon,
-  MoreHorizontal,
   Plus,
   Search,
-  Trash2,
   X,
 } from "lucide-react";
 import type { FolderKind, FolderListItem, FolderListResult } from "@paperclipai/shared";
 import { Button } from "@/components/ui/button";
+import { ColorSwatch } from "@/components/ui/color-swatch";
 import {
   Dialog,
   DialogContent,
@@ -147,210 +147,9 @@ export function FolderChip({
     <Button variant="outline" size="sm" className="max-w-full justify-start" onClick={onClick}>
       {selection === "all" ? <FolderIcon className="mr-2 h-3.5 w-3.5" /> : <FolderSwatch color={folder?.color} className="mr-2" />}
       <span className="truncate">{selectionLabel({ folders: result?.folders ?? [], selection, allLabel })}</span>
-      <span className="ml-2 text-xs text-muted-foreground">{selectionCount(result, selection)}</span>
+      <span className="count-badge ml-2 text-xs text-muted-foreground">{selectionCount(result, selection)}</span>
       <ChevronDown className="ml-1 h-3.5 w-3.5 shrink-0" />
     </Button>
-  );
-}
-
-export function FolderRail({
-  result,
-  selection,
-  itemLabelPlural,
-  allLabel,
-  loading = false,
-  onSelect,
-  onCreate,
-  onRename,
-  onEdit,
-  onDelete,
-}: {
-  result: FolderListResult | null | undefined;
-  selection: FolderSelection;
-  itemLabelPlural: string;
-  allLabel: string;
-  loading?: boolean;
-  onSelect: (selection: FolderSelection) => void;
-  onCreate: () => void;
-  onRename: (folder: FolderListItem, name: string) => void;
-  onEdit: (folder: FolderListItem) => void;
-  onDelete: (folder: FolderListItem) => void;
-}) {
-  const folders = result?.folders ?? [];
-  const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null);
-  const [renameDraft, setRenameDraft] = useState("");
-
-  useEffect(() => {
-    if (!renamingFolderId) return;
-    const folder = folders.find((entry) => entry.id === renamingFolderId);
-    if (!folder) setRenamingFolderId(null);
-  }, [folders, renamingFolderId]);
-
-  function startRename(folder: FolderListItem) {
-    setRenamingFolderId(folder.id);
-    setRenameDraft(folder.name);
-  }
-
-  function commitRename(folder: FolderListItem) {
-    const name = renameDraft.trim();
-    if (name && name !== folder.name) onRename(folder, name);
-    setRenamingFolderId(null);
-  }
-
-  function renderVirtualRow(
-    key: FolderSelection,
-    label: string,
-    count: number,
-    icon: ReactNode,
-  ) {
-    const active = selection === key;
-    return (
-      <button
-        type="button"
-        className={cn(
-          "grid w-full grid-cols-(--gtc-folder-row-actions) items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-colors hover:bg-accent/40",
-          active ? "bg-accent/60 text-foreground" : "text-muted-foreground",
-        )}
-        aria-current={active ? "page" : undefined}
-        onClick={() => onSelect(key)}
-      >
-        <span className="flex h-4 w-4 items-center">{icon}</span>
-        <span className="truncate">{label}</span>
-        <span className="text-xs text-muted-foreground">{count}</span>
-        <span aria-hidden="true" className="h-6 w-6" />
-      </button>
-    );
-  }
-
-  return (
-    <nav aria-label={`${itemLabelPlural} folders`} className="hidden w-(--sz-folder-rail) shrink-0 border-r border-border pr-3 md:block">
-      <div className="mb-2 flex items-center justify-between gap-2 px-2">
-        <div className="text-(length:--text-micro) font-medium uppercase tracking-wide text-muted-foreground">Folders</div>
-        <Button variant="ghost" size="icon-sm" title="New folder" onClick={onCreate}>
-          <Plus className="h-3.5 w-3.5" />
-        </Button>
-      </div>
-      {loading ? (
-        <div className="space-y-2">
-          <div className="h-7 rounded-md bg-muted/60" />
-          <div className="h-7 rounded-md bg-muted/40" />
-          <div className="h-7 rounded-md bg-muted/30" />
-        </div>
-      ) : (
-        <div className="space-y-0.5">
-          {renderVirtualRow("all", allLabel, result?.allCount ?? 0, <FolderIcon className="h-3.5 w-3.5" />)}
-          {folders.map((folder) => (
-            <FolderRailItem
-              key={folder.id}
-              folder={folder}
-              active={selection === folder.id}
-              renaming={renamingFolderId === folder.id}
-              renameDraft={renameDraft}
-              onRenameDraftChange={setRenameDraft}
-              onRenameCommit={() => commitRename(folder)}
-              onRenameCancel={() => setRenamingFolderId(null)}
-              onSelect={() => onSelect(folder.id)}
-              onStartRename={() => startRename(folder)}
-              onEdit={() => onEdit(folder)}
-              onDelete={() => onDelete(folder)}
-            />
-          ))}
-          <div className="px-2 pb-1 pt-3 text-(length:--text-micro) font-medium uppercase tracking-wide text-muted-foreground">
-            System
-          </div>
-          {renderVirtualRow("unfiled", "Unfiled", result?.unfiledCount ?? 0, <FolderSwatch color={null} />)}
-        </div>
-      )}
-    </nav>
-  );
-}
-
-/**
- * One selectable rail row. Use the same icon, label, count and action columns
- * as All and Unfiled so every folder label and count aligns.
- */
-export function FolderRailItem({
-  folder,
-  active,
-  renaming,
-  renameDraft,
-  onRenameDraftChange,
-  onRenameCommit,
-  onRenameCancel,
-  onSelect,
-  onStartRename,
-  onEdit,
-  onDelete,
-}: {
-  folder: FolderListItem;
-  active: boolean;
-  renaming: boolean;
-  renameDraft: string;
-  onRenameDraftChange: (value: string) => void;
-  onRenameCommit: () => void;
-  onRenameCancel: () => void;
-  onSelect: () => void;
-  onStartRename: () => void;
-  onEdit: () => void;
-  onDelete: () => void;
-}) {
-  return (
-    <div
-      className={cn(
-        "group grid grid-cols-(--gtc-folder-row-actions) items-center gap-2 rounded-md px-2 py-1.5 text-sm transition-colors hover:bg-accent/40",
-        active ? "bg-accent/60 text-foreground" : "text-muted-foreground",
-      )}
-    >
-      <button
-        type="button"
-        className="col-span-2 flex min-w-0 items-center gap-2 text-left"
-        aria-current={active ? "page" : undefined}
-        onClick={onSelect}
-        onDoubleClick={onStartRename}
-      >
-        <span className="flex h-4 w-4 shrink-0 items-center">
-          <FolderSwatch color={folder.color} />
-        </span>
-        {renaming ? (
-          <input
-            value={renameDraft}
-            onChange={(event) => onRenameDraftChange(event.target.value)}
-            onClick={(event) => event.stopPropagation()}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") onRenameCommit();
-              if (event.key === "Escape") onRenameCancel();
-            }}
-            onBlur={onRenameCommit}
-            className="h-6 min-w-0 flex-1 rounded-sm border border-border bg-background px-1 text-sm outline-none"
-            autoFocus
-          />
-        ) : (
-          <span className="truncate">{folder.name}</span>
-        )}
-      </button>
-      <span className="text-xs text-muted-foreground">{folder.itemCount}</span>
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            className="h-6 w-6 opacity-0 group-hover:opacity-100 data-[state=open]:opacity-100"
-            aria-label={`Folder actions for ${folder.name}`}
-          >
-            <MoreHorizontal className="h-3.5 w-3.5" />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end">
-          <DropdownMenuItem onSelect={onStartRename}>Rename</DropdownMenuItem>
-          <DropdownMenuItem onSelect={onEdit}>Edit color</DropdownMenuItem>
-          <DropdownMenuSeparator />
-          <DropdownMenuItem variant="destructive" onSelect={onDelete}>
-            <Trash2 className="h-3.5 w-3.5" />
-            Delete
-          </DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
-    </div>
   );
 }
 
@@ -520,7 +319,7 @@ function MobileFolderRow({
     >
       {all ? <FolderIcon className="h-3.5 w-3.5 text-muted-foreground" /> : <FolderSwatch color={color} />}
       <span className="min-w-0 flex-1 truncate">{label}</span>
-      <span className="text-xs text-muted-foreground">{count}</span>
+      <span className="count-badge text-xs text-muted-foreground">{count}</span>
       {selected ? <Check className="h-3.5 w-3.5" /> : null}
     </button>
   );
@@ -658,16 +457,13 @@ export function FolderFormDialog({
             <div className="text-sm font-medium">Color</div>
             <div className="flex flex-wrap gap-2">
               {FOLDER_COLORS.map((swatch) => (
-                <button
+                <ColorSwatch
+                  variant="folder"
                   key={swatch}
-                  type="button"
-                  aria-label={`Use folder color ${swatch}`}
-                  className={cn(
-                    "h-7 w-7 rounded-md border border-border",
-                    color === swatch && "ring-2 ring-ring ring-offset-2 ring-offset-background",
-                  )}
-                  style={{ backgroundColor: FOLDER_COLOR_VALUES[swatch] }}
-                  onClick={() => setColor(swatch)}
+                  color={FOLDER_COLOR_VALUES[swatch]}
+                  label={`Use folder color ${swatch}`}
+                  selected={color === swatch}
+                  onSelect={() => setColor(swatch)}
                 />
               ))}
               <button
@@ -676,6 +472,7 @@ export function FolderFormDialog({
                   "h-7 rounded-md border border-border px-2 text-xs text-muted-foreground",
                   color == null && "ring-2 ring-ring ring-offset-2 ring-offset-background",
                 )}
+                aria-pressed={uiRefresh ? color == null : undefined}
                 onClick={() => setColor(null)}
               >
                 None

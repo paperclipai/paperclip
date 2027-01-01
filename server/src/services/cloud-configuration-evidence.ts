@@ -72,3 +72,8 @@ export async function inspectLegacyExternalRegistrations(filePath: string): Prom
     };
   }
 }
+
+type RegistrationIdentity = { pluginKey: string; packageName: string; version: string; manifestJson: unknown };
+export function cloudRegistrationIdentityDigest(rows: readonly RegistrationIdentity[]) {
+  return cloudConfigurationDigest(rows.map(({ pluginKey, packageName, version, manifestJson }) => ({ pluginKey, packageName, version, manifestJson })));
+}

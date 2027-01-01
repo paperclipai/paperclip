@@ -1,8 +1,9 @@
+import { runParent } from "../task-run-trace.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { withDatabaseOperation } from "@paperclipai/db";
 import { EXECUTION_PREPARATION_SPAN_ATTRS, getActiveStepContext, runWithRuntimeParent } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
 import { createHash } from "node:crypto";
-import { isSpanContextValid, ROOT_CONTEXT, SpanStatusCode, trace, type Context, type Span } from "@opentelemetry/api";
+import { isSpanContextValid, SpanStatusCode, trace, type Context, type Span } from "@opentelemetry/api";
 import { noteRunStartupStep } from "./run-startup-stage.js";
 
 type PreparationPhase = "environment_selection" | "execution_configuration" | "session"
@@ -18,7 +19,7 @@ type PreparationPhase = "environment_selection" | "execution_configuration" | "s
   | "configuration_connector_skills" | "configuration_connector_delivery"
   | "configuration_mcp_skills" | "configuration_mcp_skill_bundles" | "configuration_mcp_app_context"
   | "configuration_connection_instructions" | "configuration_agent_identity"
-  | "workspace_source_resolution" | "workspace_verification"
+  | "workspace_source_resolution" | "workspace_verification" | "workspace_plugin_prepare"
   | "workspace_provision_policy"
   | "workspace_base_validation"
   | "workspace_source_authorization"
@@ -37,16 +38,23 @@ type PreparationPhase = "environment_selection" | "execution_configuration" | "s
   | "workspace_project_repositories"
   | "workspace_recovery_root"
   | "github_access" | "wake_binding" | "backend_setup" | "connector_assignments"
-  | "assigned_mcp" | "tool_authority" | "companion_selection" | "runner_binary"
+  | "assigned_mcp" | "tool_authority" | "tool_selection" | "companion_selection" | "runner_binary"
   | "github_stop" | "coordinator_release" | "instruction_checkpoint"
   | "instruction_changes" | "warm_release" | "instruction_collection"
-  | "attachment_staging" | "warm_restore" | "span_persistence" | "state_migration";
+  | "attachment_staging" | "warm_restore" | "span_persistence" | "state_migration"
+  | "retire_superseded_warm" | "wait_warm_settled" | "retire_ended_sandbox_warm"
+  | "retire_warm_entry" | "warm_session_close" | "warm_instruction_collection"
+  | "refresh_warm_projection" | "accounting_history" | "plugin_task_describe"
+  | "instruction_copy_check" | "retire_released_controller" | "startup_context_fallback"
+  | "usage_delivery" | "instruction_rehydrate" | "review_run" | "runner_env"
+  | "plugin_task_owner" | "plugin_task_credentials" | "plugin_task_credential_handoff"
+  | "plugin_task_resume_lookup" | "plugin_task_resumed_reset"
+  | "warm_app_catalog" | "startup_reuse_emit";
 
 export type ExecutionPhase =
-  | "skills.inventory" | "skills.inventory.wait" | "skills.inventory.bundled" | "skills.inventory.releases"
-  | "skills.inventory.folders" | "skills.inventory.local_sources" | "skills.rows"
-  | "skills.cache.acquire" | "skills.version.read" | "skills.repository.read"
-  | "skills.version.verify" | "skills.version.materialize" | "skills.consume"
+  | "skills.rows"
+  | "skills.repository.read"
+  | "skills.version.materialize" | "skills.consume"
   | "workspace.transaction" | "workspace.transaction.entry" | "workspace.transaction.commit" | "workspace.transaction.rollback"
   | "workspace.identity_read" | "workspace.row_lock" | "workspace.provenance" | "workspace.notification" | "workspace.write"
   | "workspace.sources" | "workspace.sources.canonicalize" | "workspace.sources.inventory" | "workspace.sources.alias_scan"
@@ -79,7 +87,7 @@ export type ExecutionPhase =
   | "workspace.checkout.cache_lookup" | "workspace.checkout.cache_publish"
   | "runtime_selection.review" | "runtime_selection.contract_read" | "runtime_selection.contract_ensure"
   | "runtime_selection.resume" | "runtime_selection.recovery_profile" | "runtime_selection.profile" | "runtime_selection.interactions"
-  | "runtime_selection.provider_discovery" | "runtime_selection.codex_cli_version" | "runtime_selection.runtime_context" | "runtime_selection.bootstrap" | "runtime_selection.run_write" | "runtime_selection.finalization_write"
+  | "runtime_selection.provider_discovery" | "runtime_selection.codex_cli_version" | "runtime_selection.workspace_migration" | "runtime_selection.antigravity_swarm" | "runtime_selection.runtime_context" | "runtime_selection.bootstrap" | "runtime_selection.run_write" | "runtime_selection.finalization_write"
   | "runtime_selection.transaction" | "runtime_selection.transaction.entry" | "runtime_selection.transaction.commit" | "runtime_selection.transaction.rollback"
   | "runtime_selection.row_lock" | "runtime_selection.workspace_sync" | "runtime_selection.skill_assets"
   | "runtime_context.instructions" | "runtime_context.skills" | "runtime_context.mcp"
@@ -99,28 +107,54 @@ export type ExecutionPhase =
   | "workspace_sync.overlay_copy" | "workspace_sync.overlay_archive" | "workspace_sync.deleted_manifest"
   | "workspace_sync.seed_extract" | "workspace_sync.seed_snapshot" | "workspace_sync.seed_cleanup"
   | "workspace_sync.inbound_barrier" | "workspace_sync.transfer" | "workspace_sync.progress"
-  | "connectors.browser_use.resolve" | "connectors.speko.resolve" | "connectors.slack.resolve" | "connectors.agentmail.resolve"
+  | "connectors.browser_use.resolve" | "connectors.speko.resolve" | "connectors.slack.resolve" | "connectors.microsoft_teams.resolve" | "connectors.discord.resolve" | "connectors.agentmail.resolve"
   | "connectors.browser_use.connection" | "connectors.browser_use.catalog" | "connectors.browser_use.grant"
-  | "connectors.discovery.scheduled" | "connectors.discovery.queue" | "connectors.discovery.build" | "connectors.discovery.agent"
-  | "connectors.discovery.connections" | "connectors.discovery.github" | "connectors.discovery.slack" | "connectors.discovery.speko"
+  | "connectors.discovery.auth" | "connectors.discovery.audit"
+  | "connectors.discovery.scheduled" | "connectors.discovery.queue" | "connectors.discovery.build" | "connectors.discovery.agent" | "connectors.discovery.candidates"
+  | "connectors.discovery.connections" | "connectors.discovery.github" | "connectors.discovery.slack" | "connectors.discovery.microsoft_teams" | "connectors.discovery.discord" | "connectors.discovery.speko"
+  | "connectors.browser_use.resolve" | "connectors.speko.resolve" | "connectors.slack.resolve" | "connectors.microsoft_teams.resolve" | "connectors.telegram.resolve" | "connectors.agentmail.resolve"
+  | "connectors.browser_use.connection" | "connectors.browser_use.catalog" | "connectors.browser_use.grant"
+  | "connectors.discovery.auth" | "connectors.discovery.audit"
+  | "connectors.discovery.scheduled" | "connectors.discovery.queue" | "connectors.discovery.build" | "connectors.discovery.agent" | "connectors.discovery.candidates"
+  | "connectors.discovery.connections" | "connectors.discovery.github" | "connectors.discovery.slack" | "connectors.discovery.microsoft_teams" | "connectors.discovery.telegram" | "connectors.discovery.speko"
   | "connectors.discovery.connections.transaction" | "connectors.discovery.connections.transaction.catalog_entries"
   | "connectors.discovery.connections.transaction.matched_connections"
   | "connectors.discovery.connections.availability" | "connectors.discovery.connections.descriptors"
   | "connectors.discovery.policy" | "connectors.discovery.on_demand_policy"
+  | "assigned_mcp.list_tools" | "assigned_mcp.prepare_listing" | "assigned_mcp.resolve_catalog" | "assigned_mcp.admit_schemas"
   | "connectors.slack.candidates" | "connectors.slack.authority" | "connectors.slack.profile"
   | "connectors.slack.settings" | "connectors.slack.identity" | "connectors.slack.credentials" | "connectors.slack.revision"
   | "connectors.slack.authority.transaction" | "connectors.slack.authority.transaction.entry" | "connectors.slack.authority.transaction.commit" | "connectors.slack.authority.transaction.rollback"
   | "connectors.slack.catalog.transaction" | "connectors.slack.catalog.transaction.entry" | "connectors.slack.catalog.transaction.commit" | "connectors.slack.catalog.transaction.rollback"
   | "connectors.slack.catalog.lock" | "connectors.slack.catalog.entries" | "connectors.slack.catalog.write" | "connectors.slack.catalog.profile"
+  | "connectors.microsoft_teams.candidates" | "connectors.microsoft_teams.authority" | "connectors.microsoft_teams.profile"
+  | "connectors.microsoft_teams.settings" | "connectors.microsoft_teams.identity" | "connectors.microsoft_teams.credentials" | "connectors.microsoft_teams.revision"
+  | "connectors.microsoft_teams.authority.transaction" | "connectors.microsoft_teams.authority.transaction.entry" | "connectors.microsoft_teams.authority.transaction.commit" | "connectors.microsoft_teams.authority.transaction.rollback"
+  | "connectors.microsoft_teams.catalog.transaction" | "connectors.microsoft_teams.catalog.transaction.entry" | "connectors.microsoft_teams.catalog.transaction.commit" | "connectors.microsoft_teams.catalog.transaction.rollback"
+  | "connectors.microsoft_teams.catalog.lock" | "connectors.microsoft_teams.catalog.entries" | "connectors.microsoft_teams.catalog.write" | "connectors.microsoft_teams.catalog.profile"
+  | "connectors.discord.candidates" | "connectors.discord.authority" | "connectors.discord.profile"
+  | "connectors.discord.settings" | "connectors.discord.identity" | "connectors.discord.credentials" | "connectors.discord.revision"
+  | "connectors.discord.authority.transaction" | "connectors.discord.authority.transaction.entry" | "connectors.discord.authority.transaction.commit" | "connectors.discord.authority.transaction.rollback"
+  | "connectors.discord.catalog.transaction" | "connectors.discord.catalog.transaction.entry" | "connectors.discord.catalog.transaction.commit" | "connectors.discord.catalog.transaction.rollback"
+  | "connectors.discord.catalog.lock" | "connectors.discord.catalog.entries" | "connectors.discord.catalog.write" | "connectors.discord.catalog.profile"
+  | "connectors.telegram.catalog.lock" | "connectors.telegram.catalog.entries"
   | "storage.snapshot.prior_attempts" | "storage.snapshot.encrypt" | "storage.snapshot.digest" | "storage.snapshot.put"
   | "storage.snapshot.verify" | "storage.snapshot.download" | "storage.snapshot.decrypt" | "storage.snapshot.verify_plaintext"
   | "storage.snapshot.publish" | "workspace.snapshot.sandbox_restore"
   | "workspace.snapshot.sandbox_upload" | "workspace.snapshot.sandbox_extract"
+  | "workspace.remote.export_cleanup" | "workspace.remote.snapshot_lookup" | "workspace.remote.retired_check"
+  | "workspace.remote.snapshot_download" | "workspace.remote.directory_prepare" | "workspace.remote.repositories"
+  | "workspace.remote.recovery_attachments" | "workspace.remote.commit" | "workspace.remote.provision"
+  | "workspace.remote.initial_save"
   | "execution.runtime" | "execution.workspace_ownership" | "execution.workspace_finalize" | "execution.workspace_restore" | "execution.workspace_commit"
   | "execution.workspace_ownership_wait" | "execution.realtime"
   | "execution.usage" | "execution.native_finalize"
   | "execution.plugin_dispatch" | "execution.plugin_prepare" | "execution.plugin_project_auth" | "execution.plugin_submit" | "execution.plugin_connection"
-  | "execution.usage_startup" | "execution.mcp_handoff" | "execution.dispatch_admission" | "execution.budget_reservation"
+  | "environment.acquire.resolve_environment" | "environment.acquire.reusable_lease_probe" | "environment.acquire.lease" | "environment.acquire.activity_log" | "environment.acquire.resolve_transport"
+  | "environment.acquire.config" | "environment.acquire.resume_rpc" | "environment.acquire.create_rpc" | "environment.acquire.db_record"
+  | "environment.realize.remote_target" | "environment.realize.remote_prepare" | "environment.realize.remote_persist"
+  | "environment.realize.supports_tasks" | "environment.realize.lease_metadata_pre" | "environment.realize.driver_realize" | "environment.realize.provision" | "environment.realize.persist_metadata" | "environment.realize.resolve_target"
+  | "execution.usage_startup" | "execution.mcp_handoff" | "execution.secret_store" | "execution.dispatch_admission" | "execution.budget_reservation" | "execution.dispatch_gate"
   | "completion.run" | "completion.output" | "completion.terminal_write" | "completion.cost" | "completion.liveness" | "completion.summary"
   | "response.transaction" | "response.transaction.entry" | "response.transaction.commit" | "response.transaction.rollback" | "response.row_lock" | "response.write"
   | "response.resolve" | "response.authorize" | "response.add_comment" | "response.activity" | "response.publish";
@@ -182,14 +216,25 @@ export function isRunPhaseActive(phase: ExecutionPhase): boolean {
  * dispatch is visible without an OTLP endpoint. Bounded: phases under 50 ms are
  * left out, at most 200 per run, and at most 256 runs are held until drained.
  */
-export type RecordedPreparationPhase = { name: string; startedAtMs: number; endedAtMs: number; outcome: "ok" | "failed" };
+export type RecordedPreparationPhase = { dispatchBoundary?: "callback"; name: string; startedAtMs: number; endedAtMs: number; outcome: "ok" | "failed" };
 const recordedPreparationPhases = new Map<string, RecordedPreparationPhase[]>();
 const MIN_RECORDED_PHASE_MS = 50;
 const MAX_RECORDED_PHASES_PER_RUN = 200;
 const MAX_RECORDED_RUNS = 256;
 
+const PRE_DISPATCH_EXECUTION_PHASES = new Set<ExecutionPhase>([
+  "execution.mcp_handoff",
+  "execution.secret_store",
+  "execution.budget_reservation",
+  "execution.dispatch_gate",
+]);
+
 function isPreparationPhaseName(name: string): boolean {
   return name.startsWith("heartbeat.prepare.");
+}
+
+export function recordPreDispatchPhase(runId: string, phase: RecordedPreparationPhase): void {
+  recordPreparationPhase(runId, phase);
 }
 
 function recordPreparationPhase(runId: string, phase: RecordedPreparationPhase) {
@@ -255,25 +300,29 @@ function measureTraced<T>(runId: string, name: string, work: () => T | Promise<T
     // No tracer: still scope the run so nested measureRunPhase steps reach the run log.
     const previous = ownership.getStore();
     const owned: RunScope = { runId, phase: name, parent: undefined, ended: false,
-      details: !independent && previous?.runId === runId ? previous.details : new Map<string, number>() };
+      details: !independent && previous?.runId === runId ? previous.details : new Map<string, number>(),
+      recordRunId };
     return withDatabaseOperation(name, () => ownership.run(owned, async () => {
       try { return await work(); } finally { owned.ended = true; }
     }));
   }
   try {
-    const parent = independent ? undefined : activeParent ?? getRunExecutionTraceContext(runId);
-    const trigger = parent ? undefined : trace.getActiveSpan()?.spanContext();
+    const local = independent ? undefined : activeParent ?? getRunExecutionTraceContext(runId);
+    const parent = local ?? runParent(runId);
+    const ambient = local ? undefined : trace.getActiveSpan()?.spanContext();
+    const trigger = ambient && ambient.traceId !== trace.getSpanContext(parent)?.traceId ? ambient : undefined;
     const traced = trace.getTracer(name.startsWith("heartbeat.prepare.") ? "paperclip.heartbeat-preparation"
       : name.startsWith("native.controller.") ? "paperclip.native-controller" : "paperclip.execution").startActiveSpan(name, {
       attributes: { [EXECUTION_PREPARATION_SPAN_ATTRS.runId]: createHash("sha256").update(runId).digest("hex").slice(0, 12),
+        ...(name === "execution.dispatch_admission" ? { "paperclip.task.run.dispatch_boundary": "wrapper" } : {}),
         ...Object.fromEntries((["fileCount", "bytes"] as const).flatMap(key =>
           typeof counts[key] === "number" && Number.isSafeInteger(counts[key]) && counts[key]! >= 0
             ? [[EXECUTION_PREPARATION_SPAN_ATTRS[key], counts[key]!]] : [])),
       },
       ...(trigger && isSpanContextValid(trigger) ? { links: [{ context: trigger }] } : {}),
-    }, parent ?? ROOT_CONTEXT, span => {
+    }, parent, span => {
       let childContext: Context | undefined;
-      try { childContext = trace.setSpan(parent ?? ROOT_CONTEXT, span); } catch {}
+      try { childContext = trace.setSpan(parent, span); } catch {}
       return run(span, childContext);
     });
     void Promise.resolve(traced).catch(() => undefined);
@@ -281,8 +330,48 @@ function measureTraced<T>(runId: string, name: string, work: () => T | Promise<T
   return operation ?? run();
 }
 
+type WorktreeState = "created" | "reused" | "none" | "recovery";
+type Attempt = { root: RunScope; state?: WorktreeState | "conflict" };
+const attempts = new AsyncLocalStorage<Attempt>();
+
+export function recordRunWorktree(runId: string, state: WorktreeState) {
+  const attempt = attempts.getStore();
+  if (!attempt || attempt.root.runId !== runId || attempt.root.ended ||
+      !["created", "reused", "none", "recovery"].includes(state)) return;
+  attempt.state = attempt.state && attempt.state !== state ? "conflict" : state;
+  try { attempt.root.span?.setAttribute(EXECUTION_PREPARATION_SPAN_ATTRS.worktreeState, attempt.state); } catch {}
+}
+
+// A slow or failed diagnostic read must never delay execution or span completion.
+export function recordRunHistory(runId: string, attempt: "original" | "retry" | "recovery" | "unknown",
+  read: () => Promise<"first" | "follow_up" | "unknown">) {
+  const root = attempts.getStore()?.root;
+  if (!root || root.runId !== runId || root.ended) return;
+  try {
+    if (!root.span?.isRecording()) return;
+    root.span.setAttribute(EXECUTION_PREPARATION_SPAN_ATTRS.attemptClass, attempt);
+  } catch { return; }
+  void Promise.resolve().then(read).then(value => {
+    if (!root.ended && ["first", "follow_up"].includes(value))
+      root.span?.setAttribute(EXECUTION_PREPARATION_SPAN_ATTRS.inputClass, value);
+  }).catch(() => {});
+}
+
+export function attemptContext(runId: string): Context | undefined {
+  const root = attempts.getStore()?.root;
+  return endpointEnabled() && root?.runId === runId && !root.ended ? root.parent : undefined;
+}
+
 export function withRunExecutionTiming<T>(runId: string, work: () => T | Promise<T>): Promise<T> {
-  return measure(runId, "task.execution_attempt", work, true);
+  return measure(runId, "task.execution_attempt", () => {
+    const root = ownership.getStore()!;
+    try {
+      root.span?.setAttribute(EXECUTION_PREPARATION_SPAN_ATTRS.attemptClass, "unknown");
+      root.span?.setAttribute(EXECUTION_PREPARATION_SPAN_ATTRS.inputClass, "unknown");
+      root.span?.setAttribute(EXECUTION_PREPARATION_SPAN_ATTRS.worktreeState, "unknown");
+    } catch {}
+    return attempts.run({ root }, work);
+  }, true);
 }
 
 export function withRunWorkspaceFinalizationTiming<T>(runId: string, work: () => T | Promise<T>): Promise<T> {
@@ -305,7 +394,10 @@ export function measureRunPhase<T>(phase: ExecutionPhase, work: () => T | Promis
     if (count >= 16) return work();
     owned.details.set(phase, count + 1);
     // A step inside a preparation phase reaches the run log with or without a tracer.
-    const recordedRunId = isPreparationPhaseName(owned.phase) ? owned.runId : owned.recordRunId ?? null;
+    const recordedRunId =
+      isPreparationPhaseName(owned.phase) || PRE_DISPATCH_EXECUTION_PHASES.has(phase)
+        ? owned.runId
+        : owned.recordRunId ?? null;
     const startedAtMs = Date.now();
     let outcome: RecordedPreparationPhase["outcome"] = "failed";
     try {
@@ -354,6 +446,10 @@ export function measureToolDiscovery<T>(schedule: (work: () => Promise<T>) => Pr
     catch (error) { failed = true; throw error; }
     finally { queued(failed); }
   });
+}
+
+export function withControllerOperation<T>(phase: PreparationPhase, work: () => T | Promise<T>): Promise<T> {
+  return withDatabaseOperation(`native.controller.${phase}`, async () => work());
 }
 
 export function createRunPreparationTiming(runId: string, scope: "heartbeat.prepare" | "native.controller" = "heartbeat.prepare") {

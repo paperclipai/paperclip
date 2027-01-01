@@ -10,6 +10,15 @@ import { nativeRunEventsToTranscript } from "./native-run-events";
 
 const events = vi.hoisted(() => vi.fn());
 const conversationEvents = vi.hoisted(() => vi.fn());
+const receiptWork = vi.hoisted(() => ({ rows: 0, limit: Number.POSITIVE_INFINITY }));
+vi.mock("../../lib/steering-receipts", async (importActual) => {
+  const actual = await importActual<typeof import("../../lib/steering-receipts")>();
+  return { ...actual, steeringReceiptsFromEvents: (rows: readonly HeartbeatRunEvent[]) => {
+    receiptWork.rows += rows.length;
+    if (receiptWork.rows > receiptWork.limit) throw new Error("steering receipts read too many rows");
+    return actual.steeringReceiptsFromEvents(rows);
+  } };
+});
 vi.mock("../../api/heartbeats", () => ({ heartbeatsApi: { events, conversationEvents } }));
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const { LiveEventSubscriptionContext } = __liveUpdatesTestUtils;
@@ -287,4 +296,45 @@ it("does not skip compact conversation rows committed during an older catch-up",
   const settledReads = conversationEvents.mock.calls.length;
   await act(async () => vi.advanceTimersByTimeAsync(90_000));
   expect(conversationEvents).toHaveBeenCalledTimes(settledReads);
+});
+
+it("does not refetch already-hydrated terminal runs when the live stream reconnects", async () => {
+  events.mockResolvedValue([]);
+  await render("company-1", true, true);
+  await negotiate();
+  const olderCallsBeforeReconnect = events.mock.calls.filter(([id]) => id === "older").length;
+  expect(olderCallsBeforeReconnect).toBe(1);
+  await act(async () => store.close());
+  await negotiate();
+  const olderCallsAfterReconnect = events.mock.calls.filter(([id]) => id === "older").length;
+  expect(olderCallsAfterReconnect).toBe(1);
+});
+
+it("keeps steering receipts right after a reopen and reads a long live history once per update", async () => {
+  const size = 900;
+  const receiptRow = (seq: number, eventType: string, kind: string, itemId: string) => {
+    const value = row(seq);
+    value.eventType = eventType;
+    Object.assign(value.payload!.prpEvent as Record<string, unknown>, { eventType, itemId, turnId: "turn-1", payload: { kind } });
+    return value;
+  };
+  const push = (value: HeartbeatRunEvent) => act(async () => {
+    for (const listener of listeners) listener({ id: value.seq, companyId: value.companyId,
+      type: "heartbeat.run.event", createdAt: value.createdAt.toISOString(), payload: { ...value } });
+  });
+  conversationEvents.mockResolvedValueOnce([
+    receiptRow(1, "item.started", "userMessage", "input-1"),
+    ...Array.from({ length: size - 1 }, (_, index) => row(index + 2)),
+  ]);
+  await render("company-1", true, false, true); await negotiate();
+  receiptWork.rows = 0;
+  receiptWork.limit = 2 * (size + 2);
+  await push(receiptRow(size + 1, "item.completed", "steering_acknowledgement", "turn-1:steer:comment-1"));
+  expect(latest.steeringReceiptsByRun.get("run-1")?.get("comment-1")).toBe("delivered");
+  await push(receiptRow(size + 2, "item.started", "userMessage", "input-2"));
+  expect(latest.steeringReceiptsByRun.get("run-1")?.get("comment-1")).toBe("seen");
+  await render("company-1", true, true, true);
+  await render("company-1", true, false, true);
+  expect(receiptWork.rows).toBe(2 * size + 3);
+  receiptWork.limit = Number.POSITIVE_INFINITY;
 });

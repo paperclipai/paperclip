@@ -53,6 +53,30 @@ describe("heartbeatsApi.list", () => {
 
     expect(mockApi.get).toHaveBeenCalledWith("/companies/company-1/heartbeat-runs?agentId=agent-1&limit=25");
   });
+
+  it("forwards positive offset and AbortSignal when provided", async () => {
+    const controller = new AbortController();
+    await heartbeatsApi.list("company-1", undefined, 50, {
+      summary: true,
+      offset: 50,
+      signal: controller.signal,
+    });
+
+    expect(mockApi.get).toHaveBeenCalledWith(
+      "/companies/company-1/heartbeat-runs?limit=50&offset=50&summary=true",
+      { signal: controller.signal },
+    );
+
+    mockApi.get.mockReset();
+    await heartbeatsApi.list("company-1", undefined, 50, {
+      summary: true,
+      offset: 0,
+    });
+
+    expect(mockApi.get).toHaveBeenCalledWith(
+      "/companies/company-1/heartbeat-runs?limit=50&summary=true",
+    );
+  });
 });
 
 describe("heartbeatsApi.liveRunsForCompany", () => {
@@ -77,6 +101,28 @@ describe("heartbeatsApi.liveRunsForCompany", () => {
     await heartbeatsApi.liveRunsForCompany("company-1", { minCount: 4, limit: 4, distinctTasks: true });
 
     expect(mockApi.get).toHaveBeenCalledWith("/companies/company-1/live-runs?minCount=4&limit=4&distinctTasks=true");
+  });
+});
+
+describe("heartbeatsApi issue live-run signal forwarding", () => {
+  beforeEach(() => {
+    mockApi.get.mockReset();
+    mockApi.get.mockResolvedValue([]);
+  });
+
+  it("omits options when undefined and forwards AbortSignal when provided", async () => {
+    await heartbeatsApi.liveRunsForIssue("ABC-123");
+    expect(mockApi.get).toHaveBeenLastCalledWith("/issues/ABC-123/live-runs");
+
+    const controller = new AbortController();
+    await heartbeatsApi.liveRunsForIssue("ABC-123", { signal: controller.signal });
+    expect(mockApi.get).toHaveBeenLastCalledWith("/issues/ABC-123/live-runs", { signal: controller.signal });
+
+    await heartbeatsApi.activeRunForIssue("ABC-123");
+    expect(mockApi.get).toHaveBeenLastCalledWith("/issues/ABC-123/active-run");
+
+    await heartbeatsApi.activeRunForIssue("ABC-123", { signal: controller.signal });
+    expect(mockApi.get).toHaveBeenLastCalledWith("/issues/ABC-123/active-run", { signal: controller.signal });
   });
 });
 

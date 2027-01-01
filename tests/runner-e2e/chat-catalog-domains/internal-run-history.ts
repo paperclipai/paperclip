@@ -1,3 +1,4 @@
+import { conversationComposer } from "../chat-task-navigation.js";
 import { randomUUID } from "node:crypto";
 import { expect } from "@playwright/test";
 import type { ChatCatalogCase } from "../chat-catalog-contract.js";
@@ -113,7 +114,7 @@ function findRuns(): ChatCatalogCase {
         for (const key of ["interruptedRun", "continuationRun"]) { const run = entity(state, key); const href = runHref(o, worker.id, run.id); if (!href) throw new Error("Missing exact native execution link");
           await ctx.input.page.goto(new URL(href, o.origin).href, { waitUntil: "domcontentloaded" }); await expect(ctx.input.page.getByText(new RegExp(run.status === "cancelled" ? "cancelled|canceled" : "succeeded|successful", "i")).first()).toBeVisible();
           await ctx.input.evidence(`chat-catalog-${key}-opened.json`, { runId: run.id, agentId: worker.id, taskId: entity(state, "task").id, url: ctx.input.page.url() }); }
-      } finally { await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" }); await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible(); }
+      } finally { await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" }); await expect(conversationComposer(ctx.input.page)).toBeVisible(); }
     },
     async cleanup(ctx) { try { if (key) { await ctx.input.api.delete(`/api/agents/${ctx.input.fixtures.agent.id}/keys/${key.id}`, { allowNotFound: true }); key = undefined; } } finally { await gate?.close(); gate = undefined; } },
   };

@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "slug": "hacker-news",
+  "name": "Hacker News",
+  "description": "Search Hacker News stories, front-page posts, Show HN launches, comment threads, and user profiles via the public Algolia HN Search API.",
+  "categories": [
+    "content",
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/hacker-news.svg"
+  },
+  "urlPatterns": [
+    "https://news.ycombinator.com/*",
+    "https://hn.algolia.com/*"
+  ],
+  "docsUrl": "https://hn.algolia.com/api",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://hn.algolia.com/api",
+    "read": [
+      "hacker_news_search",
+      "hacker_news_search_by_date",
+      "hacker_news_get_front_page",
+      "hacker_news_get_item",
+      "hacker_news_get_user"
+    ],
+    "write": [],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "hacker-news-default-v1",
+    "version": 1,
+    "text": "Use this read-only Hacker News integration to monitor product launches, search stories and comments by relevance or recency, inspect front-page discussions, and look up user profiles. Keep search pagination and comment-tree depth bounded, and if the API returns an error or rate limit, report the exact status honestly without retrying in a tight loop."
+  },
+  "methods": [
+    {
+      "key": "public-api",
+      "label": "Connect Hacker News",
+      "transport": "rest_api",
+      "auth": "none",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Hacker News with zero credentials using the public read-only Algolia HN Search API.",
+      "defaults": {
+        "serverUrl": "https://hn.algolia.com/api/v1"
+      },
+      "guidanceMd": "No API key or sign-in is required. Paperclip connects directly to the public read-only Algolia Hacker News Search API at `https://hn.algolia.com/api/v1`.",
+      "riskTier": "S1",
+      "consoleLinks": {
+        "docs": "https://hn.algolia.com/api"
+      }
+    }
+  ]
+}

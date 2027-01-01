@@ -69,8 +69,9 @@ Telemetry privacy review. Preserve the endpoint gate and no-operation behavior.
    `service.name` to the observed service. Start with the run's absolute time
    window. The product link defaults to the last seven days; widen it for older
    runs. Group `COUNT` by `trace.trace_id` to discover matching traces.
-5. The product's root filter is `name in [task.execution_attempt,
-   task.provider_session, task.run]`. Use Honeycomb's `in` operator, not an
+5. For run lookup, filter `name in [Process task run, task.execution_attempt,
+   Session history start, task.provider_session, task.run,
+   task.workspace_finalization, task.response_presentation]`. Use Honeycomb's `in` operator, not an
    invented OR group. Remove the name filter when setup failed or preparation
    spans are missing; older/standalone preparation can have a separate trace ID.
 6. Open each relevant trace and its span details. A count-only query/export
@@ -91,14 +92,18 @@ file, and keep values out of commands, artifacts, repository files, and reports.
 | Run creation → executor start | Admission/queue delay; check drain, capacity, and dispatch evidence |
 | `task.execution_attempt` | Server executor invocation through preparation, dispatch, durable reply, and cleanup |
 | `heartbeat.prepare.*`, `native.controller.*` | Controller preparation; expand workspace, configuration, backend, and runtime-selection work |
-| `task.provider_session` | Native provider lifecycle; includes preparation and execution, ends before outer workspace persistence |
+| `Process task run` | Creation to terminal outcome, exported after settlement |
+| `native.session.execute` | Actual native execution under its attempt |
+| `Session history start` | Original history start. Add `paperclip.task.run.wall_ms` for the close time |
+| `task.provider_session` | Older linked history including queue and preparation |
 | `task.run` | Legacy adapter root |
 | `runner.session.startup`, `environment.*`, `stage.*`, `sandbox.*` | Runner/environment acquisition, workspace transfer, and startup |
 | `agent.turn` | Agent turn time; inspect actual children before calling all of it model latency |
 | `execution.workspace_finalize`, `workspace_sync.*`, `completion.*`, `response.*` | Copyback, settlement, response persistence, and publication work |
 
-The attempt and provider lifecycle are linked roots; they need not share a trace
-ID. Neither is a guarantee of one continuous trace across queueing or restarts.
+In schema 4, group by trace and nearest attempt. A session can start before
+the attempt. A missing root can mean the run is still active. Older attempts
+and provider histories use linked roots with different trace IDs.
 Correlate with the run log and saved reply timestamps. The native local event
 `task.run.measured` includes terminal elapsed time and durable copyback.
 
@@ -146,8 +151,8 @@ easy to distinguish. For CI, retain workflow/job/step/file/test ownership.
   spans; account for any measurement moved to an attribute, event, or run log.
 - Make the hierarchy truthful on failure and during concurrent work. Cleanup
   belongs to settlement even when startup fails; long-lived processes need an
-  owner that covers their lifetime. Preserve documented links between separate
-  attempts and provider lifecycles rather than forcing everything into one root.
+  owner that covers their lifetime. Preserve links to external triggers and remote
+  jobs. Keep each attempt distinct under the common run root.
 
 Read [trace design](references/trace-design.md) when designing or reviewing a
 hierarchy. It includes a staging example, lifecycle pitfalls, and acceptance

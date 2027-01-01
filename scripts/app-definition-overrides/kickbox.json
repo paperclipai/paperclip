@@ -1,0 +1,71 @@
+{
+  "schemaVersion": 1,
+  "slug": "kickbox",
+  "name": "Kickbox",
+  "description": "Verify email deliverability and Sendex quality scores, inspect batch verification job status, and check disposable email domains via Kickbox.",
+  "categories": [
+    "communication",
+    "data"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/kickbox.svg"
+  },
+  "urlPatterns": [
+    "https://api.kickbox.com/*"
+  ],
+  "docsUrl": "https://docs.kickbox.com/docs/using-the-api",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "kickbox_verify_email",
+      "kickbox_check_batch_status",
+      "kickbox_check_disposable_domain"
+    ],
+    "write": []
+  },
+  "agentInstructions": {
+    "id": "kickbox-default-v1",
+    "version": 1,
+    "text": "When working with Kickbox: use read-only verification calls to check email deliverability, Sendex score, batch verification progress, or disposable email domains, using kickbox_check_disposable_domain first when only a domain check is needed to conserve verification credits; no write actions are supported. Send only the specific email addresses, domains, or numeric batch IDs required for the task—never unrelated personal data, credentials, or internal secrets. If a call returns insufficient balance, rate-limited, or fails, report the error cleanly rather than retrying the same email in a tight loop."
+  },
+  "methods": [
+    {
+      "key": "api-key",
+      "label": "Kickbox API Key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Kickbox using a Production or Sandbox API key from your Kickbox dashboard.",
+      "defaults": {
+        "serverUrl": "https://api.kickbox.com"
+      },
+      "credentialFields": [
+        {
+          "key": "apiKey",
+          "label": "API key",
+          "type": "password",
+          "required": true,
+          "secret": true,
+          "placeholder": "Enter Kickbox API key",
+          "helperMd": "Create or copy a Production (live_*) or Sandbox (test_*) API key in your Kickbox dashboard under API."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "guidanceMd": "Verify email deliverability, check batch verification status, and detect disposable email domains via Kickbox's read-only REST API.",
+      "riskTier": "S2",
+      "consoleLinks": {
+        "docs": "https://docs.kickbox.com/docs/using-the-api",
+        "keys": "https://app.kickbox.com/verify/api"
+      }
+    }
+  ]
+}

@@ -41,7 +41,7 @@ it.each([
       .rejects.toMatchObject({ code: WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE });
   };
   try {
-    await mergeDirectoryWithBaseline({ baseline: f.baseline, sourceDir: f.source, targetDir: f.target,
+    await mergeDirectoryWithBaseline({ checkRepositories: false, baseline: f.baseline, sourceDir: f.source, targetDir: f.target,
       snapshots: { source: f.incoming }, conflictPolicy, beforeApply: () => hook("before"), afterApply: () => hook("after") });
     expect(read).not.toHaveBeenCalled();
     expect(callbacks).toEqual(["before", "after"]);
@@ -53,7 +53,7 @@ it.each([
 it("skips the target scan when a captured full export is unchanged", async () => {
   const f = await fixture(false);
   const read = vi.spyOn(fs, "opendir");
-  await mergeDirectoryWithBaseline({ baseline: f.baseline, sourceDir: f.source, targetDir: f.target, conflictPolicy: "reject" });
+  await mergeDirectoryWithBaseline({ checkRepositories: false, baseline: f.baseline, sourceDir: f.source, targetDir: f.target, conflictPolicy: "reject" });
   expect(read.mock.calls.map(call => path.resolve(String(call[0])))).toEqual([path.resolve(f.source)]);
 });
 
@@ -63,7 +63,7 @@ it.each(["before", "after"])("propagates %s-hook denial for an unchanged checkpo
   const before = vi.fn(async () => { if (denied === "before") throw error; });
   const after = vi.fn(async () => { if (denied === "after") throw error; });
   try {
-    await expect(mergeDirectoryWithBaseline({ baseline: f.baseline, sourceDir: f.source, targetDir: f.target,
+    await expect(mergeDirectoryWithBaseline({ checkRepositories: false, baseline: f.baseline, sourceDir: f.source, targetDir: f.target,
       snapshots: { source: f.incoming }, beforeApply: before, afterApply: after })).rejects.toBe(error);
     expect(before).toHaveBeenCalledOnce();
     expect(after).toHaveBeenCalledTimes(denied === "after" ? 1 : 0);
@@ -84,7 +84,7 @@ async function assertIncomingChange(change: string) {
   const incoming = await captureDirectorySnapshot(f.source, { diskBacked: true, exclude: ["cache"] });
   const read = vi.spyOn(fs, "opendir");
   try {
-    await mergeDirectoryWithBaseline({ baseline: f.baseline, sourceDir: f.source, targetDir: f.target,
+    await mergeDirectoryWithBaseline({ checkRepositories: false, baseline: f.baseline, sourceDir: f.source, targetDir: f.target,
       snapshots: { source: incoming }, conflictPolicy: "reject" });
     expect(read).toHaveBeenCalled();
     if (change === "hash") expect(await fs.readFile(path.join(f.target, "file"), "utf8")).toBe("changed");
@@ -104,7 +104,7 @@ it.skipIf(process.platform === "win32")("does not skip a changed symlink target"
   await fs.rm(path.join(f.target, "file")); await fs.rm(path.join(f.source, "file"));
   await fs.symlink("old", path.join(f.target, "file")); await fs.symlink("new", path.join(f.source, "file"));
   const baseline = await captureDirectorySnapshot(f.target), incoming = await captureDirectorySnapshot(f.source);
-  await mergeDirectoryWithBaseline({ baseline, sourceDir: f.source, targetDir: f.target, snapshots: { source: incoming }, conflictPolicy: "reject" });
+  await mergeDirectoryWithBaseline({ checkRepositories: false, baseline, sourceDir: f.source, targetDir: f.target, snapshots: { source: incoming }, conflictPolicy: "reject" });
   expect(await fs.readlink(path.join(f.target, "file"))).toBe("new");
 });
 
@@ -113,7 +113,7 @@ it("still rejects concurrent edits to a changed incoming file", async () => {
   await fs.writeFile(path.join(f.source, "file"), "remote change");
   await fs.writeFile(path.join(f.target, "file"), "host change");
   const incoming = await captureDirectorySnapshot(f.source);
-  await expect(mergeDirectoryWithBaseline({ baseline: f.baseline, sourceDir: f.source, targetDir: f.target,
+  await expect(mergeDirectoryWithBaseline({ checkRepositories: false, baseline: f.baseline, sourceDir: f.source, targetDir: f.target,
     snapshots: { source: incoming }, conflictPolicy: "reject" })).rejects.toMatchObject({ code: "DIRECTORY_MERGE_CONFLICT", paths: ["file"] });
   expect(await fs.readFile(path.join(f.target, "file"), "utf8")).toBe("host change");
 });

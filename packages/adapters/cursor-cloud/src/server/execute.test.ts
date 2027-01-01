@@ -1,4 +1,7 @@
 import { generateKeyPairSync, sign, verify } from "node:crypto";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AdapterExecutionContext } from "@paperclipai/adapter-utils";
 import { createPromptContextFixture } from "@paperclipai/adapter-utils/test-fixtures/prompt-context";
@@ -186,6 +189,22 @@ describe("cursor_cloud execute", () => {
     expect(prompt.split("Append the same ledger entry.")).toHaveLength(3);
   });
 
+  it.each(["local", "LOCAL", "process", "", "machine", "../host"])(
+    "always drives the Cursor SDK through a cloud runtime even when a saved runtimeEnvType asks otherwise (%s)", async (runtimeEnvType) => {
+      const sdkAgent = createMockSdkAgent();
+      createMock.mockResolvedValue(sdkAgent);
+      const ctx = createContext();
+      ctx.config.runtimeEnvType = runtimeEnvType;
+      const result = await execute(ctx);
+      expect(result.exitCode, JSON.stringify(result)).toBe(0);
+      const options = createMock.mock.calls[0]?.[0];
+      expect(options?.cloud, JSON.stringify(options)).toBeDefined();
+      expect(["cloud", "pool", "machine"]).toContain(options?.cloud?.env?.type);
+      expect(options).not.toHaveProperty("cwd");
+      expect(options).not.toHaveProperty("command");
+      expect(options).not.toHaveProperty("local");
+    });
+
   it("delivers a large wake through the SDK prompt without a configured JSON env copy", async () => {
     const sdkAgent = createMockSdkAgent();
     createMock.mockResolvedValue(sdkAgent);
@@ -200,6 +219,26 @@ describe("cursor_cloud execute", () => {
     expect(result.exitCode).toBe(0);
     expect(createMock.mock.calls[0]?.[0]?.cloud?.envVars).not.toHaveProperty("PAPERCLIP_WAKE_PAYLOAD_JSON");
     expect(sdkAgent.send.mock.calls[0]?.[0]).toContain(description);
+  });
+
+  it.each([true, false])("uses an instructions file in the workspace only if it is really there (link to another folder: %s)", async (isOutside) => {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "cursor-cloud-instructions-")));
+    try {
+      const workspace = path.join(root, "workspace");
+      await fs.mkdir(workspace);
+      const source = path.join(isOutside ? root : workspace, "source.md");
+      await fs.writeFile(source, "made-up instructions");
+      await fs.symlink(source, path.join(workspace, "instructions.md"));
+      const agent = createMockSdkAgent();
+      createMock.mockResolvedValue(agent);
+      const context = createContext();
+      await execute({ ...context, config: { ...context.config, instructionsFilePath: path.join(workspace, "instructions.md") },
+        context: { ...context.context, paperclipWorkspace: { cwd: workspace } } });
+      expect(agent.send).toHaveBeenCalledTimes(1);
+      expect(String(agent.send.mock.calls[0]![0]).includes("made-up instructions")).toBe(!isOutside);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
 
   it("creates a fresh Cursor agent and injects Paperclip env without CURSOR_API_KEY", async () => {

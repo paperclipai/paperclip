@@ -6,6 +6,9 @@ export interface WorkspacePreference {
   coordinatorWorkspaceEnabled: boolean;
   /** IANA time zone reported by the person's browser, or null when unknown. */
   timeZone: string | null;
+  /** True: Cmd/Ctrl+Enter sends and Enter adds a line. Null: the person has not
+   * chosen, so the instance default applies. Absent on older servers. */
+  submitWithModEnter?: boolean | null;
   updatedAt: string | null;
 }
 
@@ -27,9 +30,11 @@ export const updateWorkspacePreferenceSchema = z.object({
   timeZone: z.string().trim().min(1).max(WORKSPACE_PREFERENCE_TIME_ZONE_MAX_LENGTH)
     .refine(isValidIanaTimeZone, { message: "Use an IANA time zone such as America/Chicago" })
     .optional(),
+  submitWithModEnter: z.boolean().optional(),
 }).strict().refine(
-  value => value.coordinatorWorkspaceEnabled !== undefined || value.timeZone !== undefined,
-  { message: "Provide coordinatorWorkspaceEnabled or timeZone" },
+  value => value.coordinatorWorkspaceEnabled !== undefined || value.timeZone !== undefined
+    || value.submitWithModEnter !== undefined,
+  { message: "Provide coordinatorWorkspaceEnabled, timeZone or submitWithModEnter" },
 );
 
 export type UpdateWorkspacePreference = z.infer<typeof updateWorkspacePreferenceSchema>;

@@ -1,40 +1,68 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { isMuseDetectorHookScript } from "@paperclipai/shared";
 import type { MuseConnection, MuseBinding, MusePairing, MusePairingInput, MuseAttestStopInput, MuseDetectorCleanupAttestationInput } from "@paperclipai/shared";
 import { museInvitationsApi } from "@/api/museInvitations";
 import { useAccountIdentity } from "@/api/companies-query";
 import type { MuseConnectionState } from "@/components/new-agent/ExternalAgentInviteContent";
 
+const RECEIVER_SILENCE_MS = 60_000;
+
+export function museStopProblem(binding: MuseBinding | null | undefined) {
+  const stop = binding?.stop;
+  if (stop?.status === "cannot_confirm" || stop?.status === "worker_reported") return "worker_stop_pending" as const;
+  return stop?.nativeEffectsUnknown ? "effects_unresolved" as const : undefined;
+}
+
+function receiverStaleAt(connection: MuseConnection | undefined) {
+  const binding = connection?.binding;
+  if (!connection?.enabled || !binding?.lastReceiverContactAt || !binding.paired
+    || binding.credentialState !== "active" || binding.status === "revoked") return NaN;
+  return Date.parse(binding.lastReceiverContactAt) + binding.contactPersistenceLagMs + RECEIVER_SILENCE_MS + 1;
+}
+
 export function museConnectionState(connection: MuseConnection | undefined,
-  { offline = false, promptUnavailable = false }: { offline?: boolean; promptUnavailable?: boolean } = {}): MuseConnectionState {
+  { offline = false, promptUnavailable = false }: { offline?: boolean; promptUnavailable?: boolean } = {},
+  now = Date.now()): MuseConnectionState {
   const b = connection?.binding;
+  const stopProblem = museStopProblem(b);
+  const credentialProblem = b?.status === "revoked" || b?.credentialState === "revoked" ? "disconnected"
+    : b?.credentialState === "expired" ? "connection_expired" : undefined;
   const passed = !!b?.paired && b.receiverDetected && b.backgroundReplyVerified;
   const finishing = connection?.canConfigureConnection && ["preparing", "verifying"].includes(connection.agentLifecycleState);
-  const ready = passed && b.credentialState === "active" && b.status === "ready" && connection?.agentLifecycleState === "ready"
+  const ready = !stopProblem && passed && b.credentialState === "active" && b.status === "ready" && connection?.agentLifecycleState === "ready"
     && connection.canConfigureConnection && connection.enabled && connection.agentStatus !== "pending_approval";
-  const testing = !!b?.challengeExpiresAt && Date.parse(b.challengeExpiresAt) > Date.now();
-  const expiredTest = !!b?.challengeExpiresAt && Date.parse(b.challengeExpiresAt) <= Date.now();
+  const testing = !!b?.challengeExpiresAt && Date.parse(b.challengeExpiresAt) > now;
+  const expiredTest = !!b?.challengeExpiresAt && Date.parse(b.challengeExpiresAt) <= now;
   return {
     paired: b?.paired ?? false, receiverDetected: b?.receiverDetected ?? false,
     backgroundReplyVerified: b?.backgroundReplyVerified ?? false, ready, finishing, testing,
-    problem: offline ? "offline" : b?.status === "revoked" ? "disconnected" : b?.credentialState === "expired" ? "connection_expired" : b?.credentialState === "revoked" ? "disconnected" : connection && !connection.enabled ? "disabled" : promptUnavailable && !b?.paired ? "prompt_unavailable"
-      : passed && !ready && !finishing ? "agent_unavailable" : expiredTest ? "no_recent_response" : undefined,
+    waitingFor: !b?.paired || b.receiverDetected ? undefined
+      : b.credentialState === "pending" ? "authorization"
+      : b.credentialState === "active" && !b.clientVersion ? "client" : undefined,
+    receiverContactStale: !offline && now >= receiverStaleAt(connection),
+    previousChecksReason: !offline && stopProblem ? credentialProblem : undefined,
+    problem: offline ? "offline" : stopProblem ?? credentialProblem
+      ?? (connection && !connection.enabled ? "disabled" : promptUnavailable && !b?.paired ? "prompt_unavailable"
+      : passed && !ready && !finishing ? "agent_unavailable" : expiredTest ? "no_recent_response" : undefined),
   };
 }
 
-/** Expire the current test even when polling returns unchanged historical evidence. */
 export function useMuseConnectionState(connection: MuseConnection | undefined,
   options: { offline?: boolean; promptUnavailable?: boolean } = {}) {
   const [, updateClock] = useState(0);
-  const expiresAt = connection?.binding?.challengeExpiresAt;
+  const now = Date.now();
+  const expiresAt = Date.parse(connection?.binding?.challengeExpiresAt ?? "");
+  const staleAt = options.offline ? NaN : receiverStaleAt(connection);
+  const pendingTest = expiresAt > now ? expiresAt : NaN;
+  const pendingContact = staleAt > now ? staleAt : NaN;
   useEffect(() => {
-    if (!expiresAt) return;
-    const delay = Date.parse(expiresAt) - Date.now();
-    if (!Number.isFinite(delay) || delay <= 0) return;
-    const timer = window.setTimeout(() => updateClock(value => value + 1), delay);
-    return () => window.clearTimeout(timer);
-  }, [expiresAt]);
-  return museConnectionState(connection, options);
+    const now = Date.now();
+    const timers = [pendingTest, pendingContact].filter(Number.isFinite)
+      .map(deadline => window.setTimeout(() => updateClock(value => value + 1), Math.max(0, deadline - now)));
+    return () => timers.forEach(timer => window.clearTimeout(timer));
+  }, [pendingTest, pendingContact]);
+  return museConnectionState(connection, options, now);
 }
 
 export function museBindingRevision(binding: MuseBinding) {
@@ -72,7 +100,12 @@ export function useMuseConnection(companyId: string | undefined, agentId: string
     const requestScope = scope;
     const current = await state.refetch({ throwOnError: true });
     const b = current.data?.binding;
-    if (currentScope.current !== requestScope || !b || !b.cleanup.attestationEligible || b.id !== input.bindingId || b.generation !== input.generation || b.revision !== input.expectedRevision || (b.qualification?.id ?? null) !== input.qualificationId || b.cleanup.hookScript !== input.hookScript) throw new Error("Connection changed. Refresh before recording detector cleanup.");
+    if (currentScope.current !== requestScope || !b || !b.cleanup.attestationEligible || b.id !== input.bindingId
+      || b.generation !== input.generation || b.revision !== input.expectedRevision
+      || (b.qualification?.id ?? null) !== input.qualificationId
+      || !isMuseDetectorHookScript(b.id, b.cleanup.hookScript) || !isMuseDetectorHookScript(b.id, input.hookScript)) {
+      throw new Error("Connection changed. Refresh before recording detector cleanup.");
+    }
     await museInvitationsApi.attestDetectorCleanup(companyId!, agentId!, input);
     await state.refetch({ throwOnError: true });
   }, onError: () => { void state.refetch(); } });
@@ -83,8 +116,11 @@ export function useMuseConnection(companyId: string | undefined, agentId: string
     return () => window.clearTimeout(timer);
   }, [pairing]);
   const binding = state.data?.binding;
-  const currentPairing = pairing && pairing.bindingId === binding?.id && pairing.generation === binding.generation
-    && pairing.revision === binding.revision && !binding.paired ? pairing : null;
+  const currentPairing = pairing && enabled && identity.settled && !identity.failed && state.isSuccess
+    && state.data.enabled && state.data.canConfigureConnection && state.data.publicOrigin
+    && binding?.status === "pairing" && binding.credentialState === "pending" && !binding.paired
+    && pairing.bindingId === binding.id && pairing.generation === binding.generation
+    && pairing.revision === binding.revision && Date.parse(pairing.expiresAt) > Date.now() ? pairing : null;
   return { state, binding, pairing: currentPairing, pair, verify, revoke, attest, attestDetector,
     repair: () => pair.mutate(binding && binding.status !== "revoked" ? { replaceBindingId: binding.id, expectedRevision: binding.revision } : {}),
     key, identity, refresh };

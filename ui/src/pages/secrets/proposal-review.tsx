@@ -1,4 +1,6 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { AgentAvatar } from "@/components/AgentAvatar";
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { useCallback, useMemo, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Copy, Fingerprint, KeyRound, Link2, ShieldAlert, Variable, ServerCog } from "lucide-react";
@@ -6,6 +8,7 @@ import type {
   ApproveSecretProposalInput,
   CompanySecretProviderConfig,
   SecretProposalAgentRef,
+  SecretProposalUserRef,
   SecretProposalView,
 } from "@paperclipai/shared";
 import { Badge } from "@/components/ui/badge";
@@ -152,6 +155,34 @@ export function AgentRefChip({
   );
 }
 
+function userInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "?";
+  if (parts.length === 1) return parts[0]!.slice(0, 2).toUpperCase();
+  return `${parts[0]![0] ?? ""}${parts[parts.length - 1]![0] ?? ""}`.toUpperCase();
+}
+
+/** Compact responsible-user chip: avatar (or initials fallback) + name. */
+export function UserRefChip({
+  user,
+  className,
+}: {
+  user: SecretProposalUserRef;
+  className?: string;
+}) {
+  return (
+    <span className={cn("inline-flex min-w-0 items-center gap-1.5", className)}>
+      <Avatar size="xs" className="size-4 shrink-0">
+        {user.image ? <AvatarImage src={user.image} alt={user.name} /> : null}
+        <AvatarFallback className="text-(length:--text-nano) font-medium">
+          {userInitials(user.name)}
+        </AvatarFallback>
+      </Avatar>
+      <span className="min-w-0 truncate">{user.name}</span>
+    </span>
+  );
+}
+
 /** Env-var vs API-access delivery badge for a binding `configPath`. */
 export function DeliveryBadge({ configPath }: { configPath: string | null }) {
   const mode = deliveryModeForConfigPath(configPath);
@@ -162,7 +193,7 @@ export function DeliveryBadge({ configPath }: { configPath: string | null }) {
       variant="outline"
       className={cn(
         "h-5 gap-1 px-1.5 text-(length:--text-nano) font-normal",
-        isEnv && "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300",
+        isEnv && uiStyle("border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300", "border-info/30 bg-info-surface text-info"),
         isApi && "border-violet-500/30 bg-violet-500/10 text-violet-700 dark:text-violet-300",
         !isEnv && !isApi && "border-border bg-muted/40 text-muted-foreground",
       )}
@@ -180,7 +211,7 @@ export function ProposedBadge({ className }: { className?: string }) {
       variant="outline"
       className={cn(
         "h-5 gap-1 px-1.5 text-(length:--text-nano) font-medium",
-        "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+        uiStyle("border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300", "border-warning/30 bg-warning-surface text-warning"),
         className,
       )}
     >
@@ -632,7 +663,7 @@ function BindingApproveBody({
 
       {/* Cascade pairing: the secret is itself still a pending proposal. */}
       {proposal.secretProposalId ? (
-        <label className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/5 p-2.5 text-xs">
+        <label className={`flex items-start gap-2 rounded-md border ${uiStyle("border-amber-500/30 bg-amber-500/5", "border-warning/30 bg-warning-surface")} p-2.5 text-xs`}>
           <Checkbox
             checked={draft.cascade}
             onCheckedChange={(checked) => onChange({ ...draft, cascade: checked === true })}

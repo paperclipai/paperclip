@@ -4,7 +4,7 @@ import path from "node:path";
 import { expect } from "@playwright/test";
 import { createTaskThroughUi } from "../user-actions.js";
 import { validateAgentTaskState, waitFor } from "./agent-flows.js";
-import { inputFileAttachmentMatches, inputFileFixture, inputFileSummaryMatches, type InputFileAttachment } from "./input-file-evidence.js";
+import { inputFilePrompt, inputFileAttachmentMatches, inputFileFixture, inputFileSummaryMatches, type InputFileAttachment } from "./input-file-evidence.js";
 import { openDocumentAuthoring } from "./task-document-flow.js";
 import { JourneyError, type JourneyContext, type JourneyEvidence, type TargetSession } from "./types.js";
 
@@ -21,10 +21,7 @@ export async function runInputFile(context: JourneyContext, session: TargetSessi
   const file = path.join(options.directory, fixture.filename);
   await writeFile(file, fixture.bytes, { mode: 0o600 });
   const key = "upload-summary", title = `Journey QA uploaded input ${campaignId}`;
-  const prompt = `Read the attached ${fixture.filename}. Count only rows whose decision is accepted and sum their units. `
-    + `Save a task document with key ${key} containing JSON with exactly these fields: reference (the reference in the file), `
-    + "acceptedRows (the accepted row count), and acceptedUnits (their units total). Do not count declined rows. "
-    + "Keep the original attachment unchanged, then finish the task. No other tasks or agents are needed.";
+  const prompt = inputFilePrompt(fixture.filename, key);
   const created = await createTaskThroughUi({ page: context.page, origin: context.api.origin,
     issuePrefix: context.company.issuePrefix, agentName: agent.name, title, prompt, workMode: "standard",
     requireExplicitTitle: true, attachments: [file],

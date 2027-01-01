@@ -1,0 +1,203 @@
+{
+  "schemaVersion": 1,
+  "slug": "spreadjam",
+  "name": "SpreadJam",
+  "description": "Track AI search visibility across ChatGPT, Gemini, and Perplexity, inspect prompts and citations, and run AEO actions in Jam.",
+  "categories": [
+    "analytics",
+    "content"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/spreadjam.svg"
+  },
+  "urlPatterns": [
+    "https://api.spreadjam.com/*",
+    "https://www.spreadjam.com/*",
+    "https://app.spreadjam.com/*"
+  ],
+  "docsUrl": "https://docs.spreadjam.com/api-reference/mcp",
+  "redirectConstraints": "https-or-loopback-http",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-05",
+    "sourceUrl": "https://api.spreadjam.com/openapi.json",
+    "read": [
+      "get_action",
+      "get_analytics_overview",
+      "get_billing",
+      "get_brand",
+      "get_content",
+      "get_content_revision",
+      "get_credits",
+      "get_me",
+      "get_opportunity",
+      "get_opportunity_brief",
+      "get_pricing",
+      "get_project",
+      "get_prompt",
+      "get_prompt_cap",
+      "get_prompt_suggestion",
+      "get_research",
+      "get_research_report",
+      "get_site_change",
+      "get_support_request",
+      "get_visibility_run",
+      "list_actions",
+      "list_analytics_metrics",
+      "list_answers",
+      "list_api_keys",
+      "list_brand_competitors",
+      "list_content",
+      "list_content_deliveries",
+      "list_content_destinations",
+      "list_content_publications",
+      "list_content_revisions",
+      "list_destinations",
+      "list_keywords",
+      "list_notification_rules",
+      "list_opportunities",
+      "list_projects",
+      "list_prompt_analytics",
+      "list_prompt_answers",
+      "list_prompt_topics",
+      "list_prompts",
+      "list_support_requests",
+      "list_visibility_runs",
+      "list_webhooks"
+    ],
+    "destructive": [
+      "cancel_content_publishing",
+      "cancel_prompt_suggestion",
+      "configure_destination_github",
+      "create_action_execution",
+      "create_plan_batch",
+      "create_research_request",
+      "create_site_change_pull_request",
+      "delete_webhook",
+      "discard_content",
+      "discard_site_change",
+      "edit_prompts_bulk",
+      "publish_content",
+      "recalibrate_brand",
+      "regenerate_content",
+      "release_opportunity_claim",
+      "remove_brand_competitor",
+      "remove_destination",
+      "remove_prompt",
+      "remove_prompt_topic",
+      "replace_prompt",
+      "request_content_edit",
+      "request_opportunity_plan",
+      "revoke_api_key",
+      "set_billing_allocations",
+      "unpin_competitors",
+      "update_destination"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "spreadjam-default-v1",
+    "version": 1,
+    "text": "Start a SpreadJam session with get_me to confirm the active workspace and projects, then inspect get_analytics_overview, list_prompts (always pass a bounded limit), or list_actions before making changes. Tools that spend credits, publish content, delete records, or change billing allocations are destructive — verify target projectId and confirm before running them."
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with SpreadJam",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "whenToUse": "Use browser sign-in for SpreadJam's hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://api.spreadjam.com/mcp"
+      },
+      "tenantFields": [
+        {
+          "key": "projectId",
+          "label": "Pin to project ID",
+          "type": "text",
+          "advanced": true,
+          "placeholder": "Optional Jam project ID",
+          "helperMd": "Optional. Pin every tool call on this connection to one Jam project via X-Jam-Project. Leave blank to pass projectId per call or use the newest active project.",
+          "validation": {
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "maxLength": 128
+          },
+          "transport": {
+            "location": "header",
+            "name": "X-Jam-Project"
+          }
+        }
+      ],
+      "guidanceMd": "Sign in to SpreadJam and approve access. The connection inherits the signed-in user's workspace role. Leave Pin to project ID blank to target projects per call, or enter a Jam project ID under Advanced to pin every request.",
+      "warnings": [
+        "SpreadJam OAuth does not define narrow scopes: the connection acts with the signed-in user's workspace role.",
+        "Research, publishing, billing allocation, and delete tools can spend workspace credits or modify live content. New connections start write and destructive actions on Ask first, and newly added tools are quarantined on refresh until reviewed."
+      ],
+      "consoleLinks": {
+        "docs": "https://docs.spreadjam.com/api-reference/mcp",
+        "settings": "https://app.spreadjam.com"
+      },
+      "riskTier": "S4"
+    },
+    {
+      "key": "mcp-api-key",
+      "label": "Use a SpreadJam API key",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Use a workspace API key from SpreadJam Settings → Developer for unattended access.",
+      "defaults": {
+        "serverUrl": "https://api.spreadjam.com/mcp"
+      },
+      "tenantFields": [
+        {
+          "key": "projectId",
+          "label": "Pin to project ID",
+          "type": "text",
+          "advanced": true,
+          "placeholder": "Optional Jam project ID",
+          "helperMd": "Optional. Pin every tool call on this connection to one Jam project via X-Jam-Project. Leave blank to pass projectId per call or use the newest active project.",
+          "validation": {
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "maxLength": 128
+          },
+          "transport": {
+            "location": "header",
+            "name": "X-Jam-Project"
+          }
+        }
+      ],
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "SpreadJam API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "sk_...",
+          "secret": true
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "guidanceMd": "Create an API key in SpreadJam under Settings → Developer → Create API key, then paste the sk_... key here. Keys act with their creator's workspace role and are shown once.",
+      "warnings": [
+        "SpreadJam API keys reach live workspace data under their creator's role; there are no test keys.",
+        "Research, publishing, billing allocation, and delete tools can spend workspace credits or modify live content. New connections start write and destructive actions on Ask first, and newly added tools are quarantined on refresh until reviewed."
+      ],
+      "consoleLinks": {
+        "docs": "https://docs.spreadjam.com/onboard-with-your-agent/other-clients",
+        "keys": "https://app.spreadjam.com"
+      },
+      "riskTier": "S4"
+    }
+  ]
+}
