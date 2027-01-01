@@ -151,7 +151,7 @@ describe("personal Muse control plane",()=>{
   });
 
   it.each(["correction", "presented", "held", "Stop", "stopping", "unresolved", "expired", "paused", "revoked", "delayed",
-    "lost checkout", "hidden task", "concurrent", "other run stopped", "binding revoked"])(
+    "lost checkout", "hidden task", "concurrent", "other run stopped", "binding revoked", "nonboolean flag", "rolled back"])(
     "rechecks a returning detector after dispatch commits (%s)", async change => {
       const f = await oauthFixture(true);
       const companyId = f.company.id, agentId = f.agent.id, bindingId = f.binding.id;
@@ -160,7 +160,8 @@ describe("personal Muse control plane",()=>{
         .where(eq(bindings.id, bindingId));
       if (change === "other run stopped") await db.insert(heartbeatRuns).values({
         companyId, agentId, status: "queued", resultJson: { operatorInterrupted: true } });
-      const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "queued" }).returning();
+      const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "queued",
+        resultJson: change === "nonboolean flag" ? { operatorInterrupted: "false" } : null }).returning();
       let dispatched!: () => void;
       const committed = new Promise<void>(resolve => { dispatched = resolve; });
       const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.queuedRunDispatch, (event, hints) => {
@@ -168,9 +169,13 @@ describe("personal Muse control plane",()=>{
       });
       const subscribe = settlementModule.observeMuseBindingSettlement;
       const release = vi.fn();
+      const waiting = vi.fn();
       const observe = vi.spyOn(settlementModule, "observeMuseBindingSettlement").mockImplementation((...args) => {
         const listener = subscribe(...args);
-        return { settled: listener.settled, unsubscribe() { listener.unsubscribe(); release(); } };
+        return {
+          wait(ms) { waiting(); return listener.wait(ms); },
+          unsubscribe() { listener.unsubscribe(); release(); },
+        };
       });
       try {
         const poll = museReceiver(db).signal(bindingId, oauthResource);
@@ -178,6 +183,13 @@ describe("personal Muse control plane",()=>{
         if (change === "concurrent") {
           expect(await museReceiver(db).signal(bindingId, oauthResource)).toEqual({ version: 1, signal: null });
           expect(release).not.toHaveBeenCalled();
+        }
+        if (change === "rolled back") {
+          await expect(db.transaction(async tx => {
+            await notifyExternalAgentSettlement(tx, { companyId, bindingId });
+            throw new Error("No committed offer");
+          })).rejects.toThrow("No committed offer");
+          await vi.waitFor(() => expect(waiting).toHaveBeenCalledTimes(2));
         }
         const runId = run.id, nativeSessionId = randomUUID();
         const [issue] = await db.insert(issues).values({ companyId, title: "Returning", assigneeAgentId: agentId,
@@ -211,7 +223,7 @@ describe("personal Muse control plane",()=>{
         });
         const expected = { version: 1, signal: { reference: "sha256:" + createHash("sha256")
           .update(`${bindingId}:${scope.bindingGeneration}:${event}:1`).digest("hex") } };
-        const signaled = change === "correction" || change === "concurrent" || change === "other run stopped";
+        const signaled = ["correction", "concurrent", "other run stopped", "nonboolean flag", "rolled back"].includes(change);
         if (change === "revoked" || change === "binding revoked") await expect(poll).rejects.toMatchObject({ status: 410 });
         else if (signaled) expect(await poll).toEqual(expected);
         else expect(await poll).toEqual({ version: 1, signal: null });

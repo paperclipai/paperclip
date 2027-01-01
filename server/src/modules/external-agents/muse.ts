@@ -229,7 +229,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     const b=await subjectBinding(s);
     return checkAssignment(db, b, s, id, access);
   }
-  async function checkAssignment(database: Db, b: typeof bindings.$inferSelect, s: TaskReader,
+  async function checkAssignment(database: Db | ExternalAdmissionTransaction, b: typeof bindings.$inferSelect, s: TaskReader,
     id: string, access: "projection" | "operation" | "receipt") {
     // Read ownership in one snapshot. Omit the task/tool catalog on the two
     // authority checks for each command and on subsequent receipt queries.
@@ -262,12 +262,12 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     }
     const issue=run?.nativeIssueId?await assertIssue(s,run.nativeIssueId,run.responsibleUserId,database,run.id):null;
     const reviewContext=readNativeReviewAssignmentContext(run?.contextSnapshot);
-    const review=run&&issue&&reviewContext?await getNativeReviewAssignment(database,{companyId:a.companyId,issueId:issue.id,agentId:a.agentId,contextSnapshot:run.contextSnapshot,actingRunId:run.id,allowResolvedByRunId:run.id}):null;
+    const review=run&&issue&&reviewContext?await getNativeReviewAssignment(database as Db,{companyId:a.companyId,issueId:issue.id,agentId:a.agentId,contextSnapshot:run.contextSnapshot,actingRunId:run.id,allowResolvedByRunId:run.id}):null;
     const owns=run&&issue&&(reviewContext?!!review&&(review.interaction.status!=="pending"||issue.executionRunId===run.id):issue.assigneeAgentId===a.agentId&&[issue.checkoutRunId,issue.executionRunId].includes(run.id));
     const ownsController = owner && owner.controllerGeneration === a.controllerGeneration && owner.leaseExpiresAt && owner.leaseExpiresAt > new Date();
     if(!run||run.status!=="running"||run.runtimeMode!=="native"||run.nativeSessionId!==a.normalizedSessionId||!owns||(!ownsController && access!=="receipt")
       ||["terminal_failure","turn_stopping","turn_stopped"].includes(run.nativePhase??"")||current.companyStatus!=="active"||["paused","terminated","pending_approval"].includes(current.agentStatus)
-      ||await budgetServiceInTransaction(database).getInvocationBlock(a.companyId,a.agentId,{issueId:run.nativeIssueId})) throw forbidden("Native run no longer owns execution authority.");
+      ||await budgetServiceInTransaction(database as Db).getInvocationBlock(a.companyId,a.agentId,{issueId:run.nativeIssueId})) throw forbidden("Native run no longer owns execution authority.");
     if (!ownsController) throw new MuseReceiptControllerUnavailable(403, "Native run no longer owns execution authority.");
     return {b,a,run,issue,projection,companyPrefix: current.companyPrefix};
   }
@@ -408,7 +408,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
           item.references.assignmentId !== item.assignmentId) return false;
       const reader = { companyId: b.companyId, agentId: b.agentId, authorizingUserId: b.operatorId };
       try {
-        const { a } = await checkAssignment(tx as unknown as Db, b, reader, item.assignmentId, "operation");
+        const { a } = await checkAssignment(tx, b, reader, item.assignmentId, "operation");
         return hasUnreadMuseOffer(tx, b, item, a);
       } catch (error) {
         if (error instanceof HttpError && [403, 404].includes(error.status)) return false;

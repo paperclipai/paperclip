@@ -214,7 +214,7 @@ function createReceiver(db:Db) {
       return idle;
     });
 
-    const recheckOffer = (prior: Binding) => db.transaction<SignalResult>(async tx => {
+    const recheckOffer = (prior: Binding) => db.transaction<SignalResult | undefined>(async tx => {
       const [current] = await tx.select().from(bindings).where(activeBinding).for("update", { skipLocked: true });
       if (!current) {
         const [busy] = await tx.select({ id: bindings.id }).from(bindings).where(activeBinding);
@@ -228,7 +228,7 @@ function createReceiver(db:Db) {
       if ("pending" in access) return idle;
       if (!("stopOnly" in access)) return access;
       const item = await nextItem(tx, current, access.stopOnly);
-      if (!item) return idle;
+      if (!item) return undefined;
       if (item.kind !== "authority_revoked" && (!access.ready || current.status !== "ready" ||
           !current.verifiedReplyAt || !current.receiverContactAt || isReturningMuseReceiver(current, Date.now()) ||
           !await museExternalAgents(db).canSignalReturningOffer(tx, current, item))) return idle;
@@ -236,18 +236,19 @@ function createReceiver(db:Db) {
     });
 
     let result: SignalResult;
-    let timer: NodeJS.Timeout | undefined;
     try {
       result = await recordContact();
       if (contacted && persistedContactAt !== undefined) previous.set(contacted.id, persistedContactAt);
       if (observation && contacted) {
-        await Promise.race([observation.settled, new Promise<void>(resolve => {
-          timer = setTimeout(resolve, Math.max(0, deadline - performance.now()));
-        })]);
-        result = await recheckOffer(contacted);
+        await observation.wait(Math.max(0, Math.ceil(deadline - performance.now())));
+        const offer = await recheckOffer(contacted);
+        if (offer) result = offer;
+        else if (performance.now() < deadline) {
+          await observation.wait(Math.ceil(deadline - performance.now()));
+          result = await recheckOffer(contacted) ?? idle;
+        }
       }
     } finally {
-      if (timer) clearTimeout(timer);
       observation?.unsubscribe();
     }
     if ("expired" in result) {

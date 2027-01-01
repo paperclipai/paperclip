@@ -5,7 +5,7 @@ import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, notExists, or, sql } 
 import { inUuidArray, isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
 import { notifyQueuedRunDispatch } from "../../services/run-dispatch-notifications.js";
 import { externalOverlapSubqueriesSql, type ExternalAdmissionTransaction } from "./admission.js";
-import { assignmentStopFieldsSql } from "./dot-assignment-fencing.js";
+import { assignmentStopFieldsSql, assignmentStopRequested } from "./dot-assignment-fencing.js";
 import { museOfferStateSql } from "./muse-offer-delivery.js";
 
 export const MUSE_CONTACT_PERSISTENCE_LAG_MS = 30_000;
@@ -112,16 +112,14 @@ export async function notifyWaitingMuseRuns(tx: Pick<Db, "select">, binding: Bin
 }
 
 export async function canWaitForMuseDispatch(tx: ExternalAdmissionTransaction, b: Binding) {
-  const [row] = await tx.execute<{ waiting: boolean }>(sql`select exists (
-    select 1 from ${heartbeatRuns}
+  const candidates = await tx.execute<{ stop: typeof heartbeatRuns.$inferSelect.resultJson }>(sql`
+    select distinct ${assignmentStopFieldsSql} as stop from ${heartbeatRuns}
+    cross join (select ${externalOverlapSubqueriesSql(b.companyId, b.agentId)}) busy
     where ${heartbeatRuns.companyId} = ${b.companyId} and ${heartbeatRuns.agentId} = ${b.agentId}
       and ${heartbeatRuns.status} = 'queued' and ${heartbeatRuns.startedAt} is null
-      and not exists (select 1 from jsonb_each(${assignmentStopFieldsSql}) flag
-        where flag.value not in ('null', 'false', '0', '""'))
-  ) as waiting from (select ${externalOverlapSubqueriesSql(b.companyId, b.agentId)}) busy
-    where not (busy."hasHold" or busy."hasMuse" or busy."hasClaimed" or busy."hasDirectWrite")
+      and not (busy."hasHold" or busy."hasMuse" or busy."hasClaimed" or busy."hasDirectWrite")
       and busy."dotBindingId" is null`);
-  return !!row?.waiting;
+  return candidates.some(row => !assignmentStopRequested(row.stop));
 }
 
 export async function hasUnreadMuseOffer(tx: ExternalAdmissionTransaction, b: Binding, item: typeof museMailboxItems.$inferSelect,

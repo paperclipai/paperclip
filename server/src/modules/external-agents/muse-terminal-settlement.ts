@@ -4,6 +4,7 @@ import { heartbeatRuns, nativeRunFinalizations, subscribeDatabaseWork, museAgent
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
 import type { ExternalAdmissionTransaction } from "./admission.js";
 import { notifyWaitingMuseRuns } from "./muse-dispatch.js";
+import { createReceiptSignals } from "./receipt-signals.js";
 
 export type ExternalAgentSettlementScope = { companyId: string; bindingId?: string; runId?: string; issueId?: string };
 
@@ -19,12 +20,12 @@ export function notifyExternalAgentSettlement(tx: object, scope?: ExternalAgentS
 
 export function observeMuseBindingSettlement(db: Db, companyId: string, bindingId: string) {
   const hint = settlementHint({ companyId, bindingId });
-  let notify!: () => void;
-  const settled = new Promise<void>(resolve => { notify = resolve; });
+  const signals = createReceiptSignals();
+  const observer = signals.observe(hint);
   const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.museMaintenance, (event, hints) => {
-    if (event === "settled" && hints?.has(hint)) notify();
+    if (event === "settled" && hints?.has(hint)) signals.committed(hint);
   });
-  return { settled, unsubscribe };
+  return { wait: observer.wait, unsubscribe() { unsubscribe(); observer.close(); } };
 }
 
 // Disconnect can beat the maintenance pass that releases a successful result.
