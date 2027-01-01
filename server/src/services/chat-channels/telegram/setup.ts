@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { createTelegramMaintenance } from "./maintenance.js";
+import { trySyncTelegramBotAvatar } from "./profile-avatar.js";
 import { TELEGRAM_ALLOWED_UPDATES, TELEGRAM_POLLING_OFFSET_KEY } from "./polling.js";
 import { createPaperclipChatSdkState } from "../../chat-sdk-state.js";
 import { createChatSdkStatePersistence } from "../sdk-state.js";
@@ -184,6 +185,16 @@ export function createTelegramSetup(db: Db, options: TelegramSetupOptions) {
             false,
             credentialLease,
           );
+        if (input.action === "configure") {
+          await trySyncTelegramBotAvatar({
+            db,
+            endpoint: next.endpoint,
+            botToken: credentials.botToken,
+            fetchImpl,
+            timeoutMs: PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS,
+            credentialLease,
+          });
+        }
       }
 
   async function configureTelegramPolling(
@@ -231,6 +242,16 @@ export function createTelegramSetup(db: Db, options: TelegramSetupOptions) {
         false,
         credentialLease,
       );
+    }
+    if (input.action === "configure") {
+      await trySyncTelegramBotAvatar({
+        db,
+        endpoint: next.endpoint,
+        botToken: credentials.botToken,
+        fetchImpl,
+        timeoutMs: PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS,
+        credentialLease,
+      });
     }
   }
 

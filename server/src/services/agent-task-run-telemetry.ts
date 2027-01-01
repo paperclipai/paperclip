@@ -26,6 +26,7 @@ import { NATIVE_SANDBOX_DISK_FULL } from "./native-runtime/native-sandbox-disk-f
 import { PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED } from "./native-runtime/native-staged-attachment-diagnostics.js";
 import { PROVIDER_INPUT_LIMIT_ERROR_CODE } from "./provider-input-limit.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY } from "./reviewed-chat-binding-diagnostics.js";
+import { TRUST_PRESET_DENY_REASONS } from "./trust-preset-resolver.js";
 import { trackAgentTaskCompleted, trackAgentTaskRun } from "@paperclipai/shared/telemetry";
 import { parseObject } from "../adapters/utils.js";
 import { logger } from "../middleware/logger.js";
@@ -185,6 +186,13 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   project_access_denied: "missing_access",
   permission_denied: "missing_access",
   agent_interaction_denied: "missing_access",
+  low_trust_boundary_mismatch: "missing_access",
+  low_trust_isolation_unavailable: "missing_access",
+  low_trust_requires_isolated_workspace: "missing_access",
+  low_trust_requires_sandbox_environment: "missing_access",
+  low_trust_runtime_services_denied: "missing_access",
+  binding_not_allowed: "missing_access",
+  ...mapFailureCodes(TRUST_PRESET_DENY_REASONS, "missing_access"),
   workspace_provider_failed: "missing_access",
   plugin_workspace_owner_mismatch: "missing_access",
   runner_remote_artifact_platform_mismatch: "missing_access",

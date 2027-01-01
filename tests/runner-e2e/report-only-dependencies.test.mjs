@@ -13,13 +13,13 @@ import { withReportingDependencies, reportingPnpmArguments } from './report-only
 // refresh renews the proof after it merges. See .github/scripts/lockfile-trust.mjs.
 const pendingDependabotLock = process.env.PAPERCLIP_CI_PR_AUTHOR === 'dependabot[bot]';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
-const grpc = '@grpc/grpc-js@1.14.5', photon = '@photon-ai/advanced-imessage@2.2.0';
+const grpc = '@grpc/grpc-js@1.14.6', photon = '@photon-ai/advanced-imessage@2.2.0';
 const canonical = { 'postgres@3.4.9': 'patches/postgres@3.4.9.patch' };
 async function fixture(run, mutate = async () => {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'reporting-patches-'));
   try {
     const directory = path.join(root, 'tests/runner-e2e'); await mkdir(directory, { recursive: true });
-    const patches = { ...canonical, [grpc]: 'patches/@grpc__grpc-js@1.14.5.patch', [photon]: 'patches/@photon-ai__advanced-imessage@2.2.0.patch' };
+    const patches = { ...canonical, [grpc]: 'patches/@grpc__grpc-js@1.14.6.patch', [photon]: 'patches/@photon-ai__advanced-imessage@2.2.0.patch' };
     await writeFile(path.join(root, 'package.json'), JSON.stringify({ private: true, scripts: { postinstall: 'MUST_NOT_RUN' }, pnpm: { patchedDependencies: patches } }, null, 2) + '\n');
     await writeFile(path.join(root, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\npatchedDependencies:\n' + Object.entries(patches).map(([key, value]) => `  "${key}": ${value}\n`).join('') + '\noverrides:\n  stable: 1\n');
     await writeFile(path.join(root, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\npatchedDependencies:\n  postgres@3.4.9:\n    hash: abc123\n    path: patches/postgres@3.4.9.patch\nimporters:\n  .:\n    dependencies:\n      stable:\n        specifier: ^1.0.0\n        version: 1.0.0\n");
@@ -70,7 +70,7 @@ for (const variant of ['unknown-lock', 'changed-patch', 'unknown-patch', 'change
     if (variant === 'changed-patch') return writeFile(path.join(root, 'tests/runner-e2e/report-lock.patch'), 'changed');
     if (variant.startsWith('workspace') || variant === 'duplicate-workspace-key') {
       const file = path.join(root, 'pnpm-workspace.yaml'), text = await readFile(file, 'utf8');
-      return writeFile(file, variant === 'duplicate-workspace-key' ? text.replace('patchedDependencies:', 'patchedDependencies:\n  postgres@3.4.9: patches/postgres@3.4.9.patch') : text.replace(`  "${grpc}": patches/@grpc__grpc-js@1.14.5.patch\n`, ''));
+      return writeFile(file, variant === 'duplicate-workspace-key' ? text.replace('patchedDependencies:', 'patchedDependencies:\n  postgres@3.4.9: patches/postgres@3.4.9.patch') : text.replace(`  "${grpc}": patches/@grpc__grpc-js@1.14.6.patch\n`, ''));
     }
     const file = path.join(root, 'package.json'), manifest = JSON.parse(await readFile(file, 'utf8'));
     if (variant === 'unknown-patch') manifest.pnpm.patchedDependencies['other@1'] = 'patches/other.patch';

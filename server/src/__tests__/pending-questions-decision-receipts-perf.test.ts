@@ -78,6 +78,7 @@ function makeConversationRow() {
     companyId: COMPANY_ID,
     conversationAgentId: AGENT_ID,
     conversationUserId: USER_ID,
+    conversationProjectId: null,
     conversationSessionGeneration: 0,
     conversationBoundaryCommentId: null,
     createdAt: new Date("2026-10-06T12:00:00Z"),

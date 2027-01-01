@@ -9,6 +9,8 @@ import type {
 } from "@paperclipai/shared";
 import { AlertTriangle, ArrowUpRight, Bot, Check, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Clock, ExternalLink, FileText, GitBranch, ImagePlus, KeyRound, Loader2, Lock, MessageSquareQuote, MinusCircle, ShieldAlert, ThumbsUp, TriangleAlert, Wrench, X, XCircle } from "lucide-react";
 import { Link } from "@/lib/router";
+import { useTaskPanelPeek } from "@/context/TaskPanelPeekContext";
+import { parseIssuePathIdFromPath } from "@/lib/issue-reference";
 import { appTabHref } from "@/pages/apps/app-tabs";
 import { formatAssigneeUserLabel } from "../lib/assignees";
 import { describeInteractionAudience, type InteractionAudienceDescription } from "../lib/interaction-audience";
@@ -53,6 +55,8 @@ import { IssueGalleryContext } from "@/context/IssueGalleryContext";
 import { PromptText } from "./PromptText";
 import { Button } from "./ui/button";
 import { Checkbox } from "./ui/checkbox";
+import { InteractionSuccessIcon } from "./InteractionSuccessBurst";
+import { armInteractionCelebration, clearInteractionCelebration, useCelebrationTrigger, useInteractionCelebration } from "@/lib/interaction-celebration";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "./ui/collapsible";
 import { PriorityIcon } from "./PriorityIcon";
 import { SHOW_TASK_PRIORITY_UI } from "../lib/ui-flags";
@@ -72,8 +76,8 @@ import { TaskChatRichInput } from "./task-chat/TaskChatRichInput";
 import { ComposerImageAttachments } from "./task-chat/ComposerImageAttachments";
 import { questionImages } from "./task-chat/question-images";
 import { QuestionAnswerValue } from "./task-chat/QuestionAnswerValue";
-import { hasTextConstraints } from "@/lib/question-card";
-import { interactionQuestionDraftKey, retireQuestionDraft, useQuestionDraft, type QuestionView } from "@/lib/question-draft";
+import { hasTextConstraints, isLegacyTextQuestion, questionCardTitle } from "@/lib/question-card";
+import { interactionQuestionDraftKey, retireQuestionDraft, useQuestionDraft, type QuestionDraft, type QuestionView } from "@/lib/question-draft";
 import { InteractionQuestionForm } from "./task-chat/InteractionQuestionForm";
 import { isOnboardingWelcomeChoice } from "@/lib/onboarding-chat";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
@@ -145,7 +149,7 @@ interface IssueThreadInteractionCardProps {
   interaction: IssueThreadInteraction;
   /** Reuse the resolver without the task timeline's audit/header chrome. */
   footerSlot?: ReactNode;
-  presentationVariant?: "default" | "coordinator-decision";
+  presentationVariant?: "default" | "coordinator-decision" | "task-question";
   /**
    * The Needs You card's audience line already says who may answer, so the
    * compact decision keeps its own clause for screen readers only (PAP-767).
@@ -1297,8 +1301,8 @@ function QuestionOptionButton({
       tabIndex={0}
       className={cn(
         compact
-          ? "flex w-full cursor-pointer items-start gap-2.5 rounded-sm px-1 py-1 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          : "w-full cursor-pointer rounded-sm border px-4 py-3 text-left transition-colors outline-none focus-visible:border-ring focus-visible:ring-(length:--rad-3) focus-visible:ring-ring/50",
+          ? "tc-question-option flex w-full cursor-pointer items-start gap-2.5 rounded-sm px-1 py-1 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          : "tc-question-option w-full cursor-pointer rounded-sm border px-4 py-3 text-left transition-colors outline-none focus-visible:border-ring focus-visible:ring-(length:--rad-3) focus-visible:ring-ring/50",
         compact
           ? selected
             ? uiStyle("text-foreground", "bg-selected text-foreground")
@@ -1320,7 +1324,7 @@ function QuestionOptionButton({
       }}
     >
       {compact ? <span aria-hidden="true" className="flex h-5 shrink-0 items-center">
-        <span className={cn("flex size-4 items-center justify-center border", selectionMode === "single" ? "rounded-full" : "rounded-sm", selected ? uiStyle("border-foreground", "border-interactive") : uiStyle("border-muted-foreground/50", "border-input"))}>
+        <span className={cn("tc-option-indicator flex size-4 items-center justify-center border", selectionMode === "single" ? "rounded-full" : "rounded-sm", selected ? uiStyle("border-foreground", "border-interactive") : uiStyle("border-muted-foreground/50", "border-input"))} data-selected={selected ? "true" : "false"}>
           {selected ? <span className={cn("size-2", uiStyle("bg-foreground", "bg-interactive"), selectionMode === "single" ? "rounded-full" : "rounded-xs")} /> : null}
         </span>
       </span> : null}
@@ -1370,6 +1374,7 @@ function AskUserQuestionsCard({
   draftKey,
   questionView,
   compact = false,
+  taskQuestion = false,
   onSubmitInteractionAnswers,
   onUploadImage,
   onCancelInteraction,
@@ -1380,6 +1385,7 @@ function AskUserQuestionsCard({
   draftKey?: string;
   questionView?: QuestionView;
   compact?: boolean;
+  taskQuestion?: boolean;
   onUploadImage?: (file: File) => Promise<string>;
   onSubmitInteractionAnswers?: (
     interaction: AskUserQuestionsInteraction,
@@ -1390,8 +1396,30 @@ function AskUserQuestionsCard({
   ) => Promise<void> | void;
   externalReferences?: MarkdownExternalReferenceMap;
 }) {
-  const legacyKey = !interaction.payload.questionSet && !isOnboardingWelcomeChoice(interaction) && interaction.status === "pending" ? draftKey : undefined;
-  const { draft, latestDraft, update } = useQuestionDraft(legacyKey, questionView, interaction.payload.questions.length, () => ({
+  const legacyKey = !taskQuestion && !interaction.payload.questionSet && !isOnboardingWelcomeChoice(interaction) && interaction.status === "pending" ? draftKey : undefined;
+  const legacyQuestions = interaction.payload.questions;
+  const normalizeLegacyDraft = (raw: QuestionDraft): QuestionDraft => {
+    let next = raw;
+    for (const question of legacyQuestions) {
+      if (!isLegacyTextQuestion(question)) continue;
+      const answer = next.answers[question.id];
+      if (answer && answer.customText === undefined && answer.text !== undefined) {
+        next = {
+          ...next,
+          answers: {
+            ...next.answers,
+            [question.id]: { ...answer, customText: answer.text },
+          },
+          customActive: {
+            ...next.customActive,
+            [question.id]: answer.text.length > 0 || Boolean(next.customActive[question.id]),
+          },
+        };
+      }
+    }
+    return next;
+  };
+  const sharedLegacyDraft = useQuestionDraft(legacyKey, questionView, legacyQuestions.length, () => ({
     page: 0,
     answers: Object.fromEntries((interaction.result?.answers ?? []).map(answer => [answer.questionId, {
       selectedOptionIds: answer.optionIds,
@@ -1400,6 +1428,13 @@ function AskUserQuestionsCard({
     customActive: Object.fromEntries((interaction.result?.answers ?? [])
       .filter(answer => answer.otherText).map(answer => [answer.questionId, true])),
   }));
+  const draft = normalizeLegacyDraft(sharedLegacyDraft.draft);
+  function latestDraft() {
+    return normalizeLegacyDraft(sharedLegacyDraft.latestDraft());
+  }
+  function update(change: (latest: QuestionDraft) => QuestionDraft, isAnswerEdit = true) {
+    return sharedLegacyDraft.update(current => change(normalizeLegacyDraft(current)), isAnswerEdit);
+  }
   const legacyPanel = useRef<HTMLDivElement>(null);
   const restoredPage = useRef(draft.page);
   useEffect(() => {
@@ -1409,12 +1444,26 @@ function AskUserQuestionsCard({
   }, [legacyKey]);
   const otherActiveQuestions = draft.customActive;
   function editOther(questionId: string, customText: string) {
-    const page = interaction.payload.questions.findIndex(q => q.id === questionId);
-    update(current => ({ ...current, page, answers: { ...current.answers, [questionId]: { ...current.answers[questionId], customText } } }));
+    const page = legacyQuestions.findIndex(q => q.id === questionId);
+    const question = legacyQuestions[page];
+    const syncText = Boolean(question && isLegacyTextQuestion(question));
+    update(current => ({
+      ...current,
+      page,
+      answers: {
+        ...current.answers,
+        [questionId]: {
+          ...current.answers[questionId],
+          customText,
+          ...(syncText ? { text: customText } : {}),
+        },
+      },
+    }));
   }
   const [working, setWorking] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const { celebrating, triggerCelebration } = useCelebrationTrigger();
   const resolutionErrorMessage = useResolutionErrorMessage();
   const openGallery = useContext(IssueGalleryContext);
   const [lightboxImage, setLightboxImage] = useState<GalleryMediaItem | null>(null);
@@ -1499,6 +1548,7 @@ function AskUserQuestionsCard({
     if (!onSubmitInteractionAnswers || !canSubmit) return;
     setWorking(true);
     setActionError(null);
+    armInteractionCelebration(interaction.id);
     try {
       await images.send(async () => {
         const { answers: currentAnswers, customActive } = latestDraft();
@@ -1514,8 +1564,10 @@ function AskUserQuestionsCard({
         return answers;
       }, answers => onSubmitInteractionAnswers(interaction, answers));
       retireQuestionDraft(draftKey);
+      triggerCelebration(interaction.id);
       await images.clear();
     } catch (error) {
+      clearInteractionCelebration(interaction.id);
       if (error instanceof DOMException && error.name === "AbortError") return;
       setActionError(resolutionErrorMessage(error));
     } finally {
@@ -1547,6 +1599,23 @@ function AskUserQuestionsCard({
   const compactAsk = questionSet?.title ?? interaction.payload.title ?? interaction.title ?? onlyPrompt ?? "Answer these questions";
   const promptStated = compactAsk === onlyPrompt;
 
+  if (taskQuestion && interaction.status === "pending") {
+    return (
+      <InteractionQuestionForm
+        interaction={interaction}
+        headerTitle={questionCardTitle(interaction)}
+        footerSlot={footerSlot}
+        presentation="default"
+        draftKey={draftKey}
+        draftView={questionView}
+        errorMessage={resolutionErrorMessage}
+        onSubmitInteractionAnswers={onSubmitInteractionAnswers}
+        onCancelInteraction={onCancelInteraction}
+        onUploadImage={uploadImage}
+      />
+    );
+  }
+
   return (
     <div className="space-y-4">
       {!compact ? <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
@@ -1570,6 +1639,7 @@ function AskUserQuestionsCard({
           footerSlot={footerSlot}
           presentation={compact ? "decision" : "default"}
           promptStated={compact && promptStated}
+          summaryStated={!compact}
           draftKey={draftKey}
           draftView={questionView}
           errorMessage={resolutionErrorMessage}
@@ -1766,6 +1836,8 @@ function AskUserQuestionsCard({
                 <Button
                   size="sm"
                   data-wrap-label
+                  data-celebrating={celebrating ? "true" : undefined}
+                  className={cn(celebrating && "interaction-celebrate-button")}
                   disabled={!onSubmitInteractionAnswers || !canSubmit || working || cancelling}
                   onClick={() => void handleSubmit()}
                 >
@@ -1773,6 +1845,15 @@ function AskUserQuestionsCard({
                     <>
                       <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />
                       Submitting...
+                    </>
+                  ) : celebrating ? (
+                    <>
+                      <InteractionSuccessIcon
+                        celebrating
+                        variant="inline"
+                        celebratingClassName="h-3.5 w-3.5 shrink-0 text-current"
+                      />
+                      {interaction.payload.submitLabel ?? "Submit answers"}
                     </>
                   ) : (
                     interaction.payload.submitLabel ?? "Submit answers"
@@ -2269,7 +2350,7 @@ function RequestToolActionCard({
             </details> : <p className="text-xs text-muted-foreground">Request arguments are unavailable.</p> : null}
             {isPending ? (
               <NeedsYouPanelNote>
-                {payload.risk === "destructive" ? "Destructive action. " : ""}Runs once when you allow it · {payload.expiresAt ? <>Expires {formatShortDate(payload.expiresAt)}</> : null}
+                {payload.risk === "destructive" ? "Destructive action. " : ""}Runs once when you allow it{payload.expiresAt ? <> · Expires {formatShortDate(payload.expiresAt)}</> : null}
               </NeedsYouPanelNote>
             ) : null}
           </DecisionPanel>
@@ -2399,8 +2480,10 @@ function secretProposalStatusClasses(state: SecretProposalCardState) {
 
 function SecretProposalIdentityHeader({
   state,
+  isSecretKind = false,
 }: {
   state: SecretProposalCardState;
+  isSecretKind?: boolean;
 }) {
   const dimmed = state === "declined" || state === "expired";
   return (
@@ -2413,7 +2496,7 @@ function SecretProposalIdentityHeader({
       </div>
       <div className="min-w-0 flex-1">
         <div className="text-base font-bold leading-tight text-foreground">
-          Bind an existing secret
+          {isSecretKind ? "Save a suggested company secret" : "Bind an existing secret"}
         </div>
       </div>
     </div>
@@ -2425,6 +2508,49 @@ function SecretProposalDetails({
 }: {
   payload: NonNullable<RequestConfirmationInteraction["payload"]["secretProposal"]>;
 }) {
+  const isSecretKind = payload.proposalKind === "secret";
+  if (isSecretKind) {
+    return (
+      <dl className="grid gap-3 rounded-sm border border-border/70 bg-muted/30 p-3 sm:grid-cols-2">
+        <div className="min-w-0 space-y-1">
+          <dt className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+            Secret name
+          </dt>
+          <dd className="truncate font-mono text-sm font-medium text-foreground">{payload.sourceSecretLabel}</dd>
+        </div>
+        <div className="min-w-0 space-y-1">
+          <dt className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+            Scope
+          </dt>
+          <dd className="truncate text-sm font-medium text-foreground">Company-wide (value hidden)</dd>
+        </div>
+        {payload.proposedByAgentName ? (
+          <div className="min-w-0 space-y-1">
+            <dt className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+              Suggested by
+            </dt>
+            <dd className="truncate text-sm font-medium text-foreground">{payload.proposedByAgentName}</dd>
+          </div>
+        ) : null}
+        {payload.proposedKey && payload.proposedKey !== payload.sourceSecretLabel ? (
+          <div className="min-w-0 space-y-1">
+            <dt className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+              Secret key
+            </dt>
+            <dd className="truncate font-mono text-sm text-foreground">{payload.proposedKey}</dd>
+          </div>
+        ) : null}
+        {payload.proposedDescription ? (
+          <div className="min-w-0 space-y-1 sm:col-span-2">
+            <dt className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+              Description
+            </dt>
+            <dd className="text-sm text-foreground">{payload.proposedDescription}</dd>
+          </div>
+        ) : null}
+      </dl>
+    );
+  }
   return (
     <dl className="grid gap-3 rounded-sm border border-border/70 bg-muted/30 p-3 sm:grid-cols-2">
       <div className="min-w-0 space-y-1">
@@ -2458,6 +2584,7 @@ function SecretProposalResolution({
   state: SecretProposalCardState;
   resolvedByLabel: string | null;
 }) {
+  const isSecretKind = interaction.payload.secretProposal?.proposalKind === "secret";
   const result = interaction.result?.secretProposal ?? null;
   const who = resolvedByLabel ?? "a user";
   const when = interaction.resolvedAt
@@ -2471,7 +2598,9 @@ function SecretProposalResolution({
       <div aria-live="polite" className={`flex items-start gap-2 rounded-sm border ${uiStyle("border-amber-500/50 bg-amber-500/10 px-4 py-3 text-sm text-amber-900 dark:text-amber-100", "border-warning/40 bg-warning-surface px-4 py-3 text-sm text-warning")}`}>
         <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin" />
         <div>
-          <div className="font-medium">Approved by {who} — creating the binding</div>
+          <div className="font-medium">
+            Approved by {who} — {isSecretKind ? "saving the company secret" : "creating the binding"}
+          </div>
           <p className={uiStyle("mt-1 text-amber-900/80 dark:text-amber-100/80", "mt-1 text-warning")}>
             Paperclip is re-checking authority and the proposal snapshot before writing.
           </p>
@@ -2485,9 +2614,13 @@ function SecretProposalResolution({
       <div aria-live="polite" className={`flex items-start gap-2 rounded-sm border ${uiStyle("border-green-500/50 bg-green-500/10 px-4 py-3 text-sm text-green-900 dark:text-green-100", "border-success/40 bg-success-surface px-4 py-3 text-sm text-success")}`}>
         <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
         <div>
-          <div className="font-medium">Binding created · approved by {who}</div>
+          <div className="font-medium">
+            {isSecretKind ? "Secret saved" : "Binding created"} · approved by {who}
+          </div>
           <p className={uiStyle("mt-1 text-green-900/80 dark:text-green-100/80", "mt-1 text-success")}>
-            The target agent can now use the proposed config path{when ? ` · ${when}` : ""}.
+            {isSecretKind
+              ? `The suggested secret is now stored in Company Secrets${when ? ` · ${when}` : ""}.`
+              : `The target agent can now use the proposed config path${when ? ` · ${when}` : ""}.`}
           </p>
         </div>
       </div>
@@ -2502,7 +2635,7 @@ function SecretProposalResolution({
           <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
           <div>
             <div className="font-semibold uppercase tracking-(--tracking-eyebrow)">
-              FAILED · binding was not created
+              FAILED · {isSecretKind ? "secret was not saved" : "binding was not created"}
             </div>
             <p className={uiStyle("mt-1 text-red-900/80 dark:text-red-100/80", "mt-1 text-destructive")}>
               The request was accepted, but execution failed closed. No secret value was exposed.
@@ -2529,7 +2662,9 @@ function SecretProposalResolution({
           <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
           <div>
             <div className="font-medium">Rejected by {who}</div>
-            <p className={uiStyle("mt-1 text-red-900/80 dark:text-red-100/80", "mt-1 text-destructive")}>The binding was not created.</p>
+            <p className={uiStyle("mt-1 text-red-900/80 dark:text-red-100/80", "mt-1 text-destructive")}>
+              {isSecretKind ? "The secret was not saved." : "The binding was not created."}
+            </p>
           </div>
         </div>
         {reason ? (
@@ -2546,7 +2681,9 @@ function SecretProposalResolution({
       <Clock className="mt-0.5 h-4 w-4 shrink-0" />
       <div>
         <div className="font-medium text-foreground">Proposal expired{when ? ` · ${when}` : ""}</div>
-        <p className="mt-1">The binding was not created. A fresh proposal is required.</p>
+        <p className="mt-1">
+          {isSecretKind ? "The secret was not saved." : "The binding was not created."} A fresh proposal is required.
+        </p>
       </div>
     </div>
   );
@@ -2575,6 +2712,7 @@ function RequestSecretProposalCard({
   const payload = interaction.payload.secretProposal!;
   const [working, setWorking] = useState<"accept" | "reject" | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const { celebrating, triggerCelebration } = useCelebrationTrigger();
   const resolutionErrorMessage = useResolutionErrorMessage();
   const isPending = state === "pending";
 
@@ -2587,9 +2725,12 @@ function RequestSecretProposalCard({
     if (!onAcceptInteraction) return;
     setWorking("accept");
     setActionError(null);
+    armInteractionCelebration(interaction.id);
     try {
       await onAcceptInteraction(interaction);
+      triggerCelebration(interaction.id);
     } catch (error) {
+      clearInteractionCelebration(interaction.id);
       setActionError(resolutionErrorMessage(error));
     } finally {
       setWorking(null);
@@ -2609,12 +2750,22 @@ function RequestSecretProposalCard({
     }
   }
 
+  const isSecretKind = payload.proposalKind === "secret";
+
   if (compact) {
     const denyLabel = interaction.payload.rejectLabel ?? "Deny";
     return (
       <div className="space-y-4">
         <DecisionPanel>
-          <NeedsYouPanelRow icon={<Lock />} title={`Bind ${payload.sourceSecretLabel}`} meta={`${payload.targetAgentName} · ${payload.configPath}`} />
+          <NeedsYouPanelRow
+            icon={<Lock />}
+            title={isSecretKind ? `Save ${payload.sourceSecretLabel}` : `Bind ${payload.sourceSecretLabel}`}
+            meta={
+              isSecretKind
+                ? `Company secret${payload.proposedByAgentName ? ` · suggested by ${payload.proposedByAgentName}` : ""}`
+                : `${payload.targetAgentName ?? "Agent"} · ${payload.configPath ?? ""}`
+            }
+          />
           <NeedsYouPanelNote>
             Credential: {payload.sourceSecretLabel} (hidden). Reason given: “{payload.justification}” · {payload.expiresAt ? <>Expires {formatShortDate(payload.expiresAt)}</> : null}
           </NeedsYouPanelNote>
@@ -2623,14 +2774,19 @@ function RequestSecretProposalCard({
           <ConfirmationActionRow
             footerSlot={footerSlot}
             resetKey={`${interaction.id}:${interaction.status}`}
-            approveLabel={interaction.payload.acceptLabel ?? "Approve & bind"}
+            approveLabel={interaction.payload.acceptLabel ?? (isSecretKind ? "Approve secret" : "Approve & bind")}
             rejectLabel={denyLabel}
             reviseLabel={`${denyLabel}…`}
             sendLabel={denyLabel}
             compact
             allowRevise={interaction.payload.rejectRequiresReason === true}
             rejectRequiresReason={interaction.payload.rejectRequiresReason === true}
-            reasonPlaceholder={interaction.payload.declineReasonPlaceholder ?? "Optional: explain why this binding should not be created."}
+            reasonPlaceholder={
+              interaction.payload.declineReasonPlaceholder ??
+              (isSecretKind
+                ? "Optional: explain why this secret should not be saved."
+                : "Optional: explain why this binding should not be created.")
+            }
             working={working}
             actionError={actionError}
             preparingApproval={isInteractionPreparingApproval(interaction)}
@@ -2648,7 +2804,7 @@ function RequestSecretProposalCard({
 
   return (
     <div className="space-y-4">
-      <SecretProposalIdentityHeader state={state} />
+      <SecretProposalIdentityHeader state={state} isSecretKind={isSecretKind} />
       <SecretProposalDetails payload={payload} />
       <ProposalJustification justification={payload.justification} />
       <div className="flex items-center gap-2 text-(length:--text-micro) text-muted-foreground">
@@ -2660,14 +2816,20 @@ function RequestSecretProposalCard({
         <ConfirmationActionRow
           footerSlot={footerSlot}
           resetKey={`${interaction.id}:${interaction.status}`}
-          approveLabel={interaction.payload.acceptLabel ?? "Approve & bind"}
+          approveLabel={interaction.payload.acceptLabel ?? (isSecretKind ? "Approve secret" : "Approve & bind")}
           reviseLabel="Add reason…"
           rejectLabel={interaction.payload.rejectLabel ?? "Reject"}
           approveVariant="cta"
           allowRevise={interaction.payload.allowDeclineReason !== false}
           rejectRequiresReason={interaction.payload.rejectRequiresReason === true}
-          reasonPlaceholder={interaction.payload.declineReasonPlaceholder ?? "Optional: explain why this binding should not be created."}
+          reasonPlaceholder={
+            interaction.payload.declineReasonPlaceholder ??
+            (isSecretKind
+              ? "Optional: explain why this secret should not be saved."
+              : "Optional: explain why this binding should not be created.")
+          }
           working={working}
+          celebrating={celebrating}
           actionError={actionError}
           preparingApproval={isInteractionPreparingApproval(interaction)}
           canApprove={Boolean(onAcceptInteraction)}
@@ -2719,6 +2881,7 @@ function ConfirmationActionRow({
   rejectRequiresReason,
   reasonPlaceholder,
   working,
+  celebrating = false,
   actionError,
   approveDisabled = false,
   preparingApproval = false,
@@ -2756,6 +2919,7 @@ function ConfirmationActionRow({
   rejectRequiresReason: boolean;
   reasonPlaceholder: string;
   working: ReviseDraftWork | null;
+  celebrating?: boolean;
   actionError: string | null;
   approveDisabled?: boolean;
   preparingApproval?: boolean;
@@ -2804,7 +2968,11 @@ function ConfirmationActionRow({
     <Button
       size="sm"
       variant={revising ? "outline" : compact && approveVariant === "cta" ? "default" : approveVariant}
-      className={stackActionsOnMobile && !compact ? "col-span-2 w-full sm:col-auto sm:w-auto" : undefined}
+      data-celebrating={celebrating ? "true" : undefined}
+      className={cn(
+        stackActionsOnMobile && !compact && "col-span-2 w-full sm:col-auto sm:w-auto",
+        celebrating && "interaction-celebrate-button",
+      )}
       disabled={!canApprove || working !== null || approveDisabled || preparingApproval}
       onClick={onApprove}
     >
@@ -2812,6 +2980,15 @@ function ConfirmationActionRow({
         <>
           <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />
           Approving…
+        </>
+      ) : celebrating ? (
+        <>
+          <InteractionSuccessIcon
+            celebrating
+            variant="inline"
+            celebratingClassName="h-3.5 w-3.5 shrink-0 text-current"
+          />
+          {approveLabel}
         </>
       ) : (
         approveLabel
@@ -3259,6 +3436,7 @@ function RequestConfirmationCard({
 }) {
   const [localWorking, setWorking] = useState<"accept" | "reject" | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const { celebrating, triggerCelebration } = useCelebrationTrigger();
   const resolutionErrorMessage = useResolutionErrorMessage();
   const target = interaction.payload.target;
   // Keyed by the plan revision under review: a newer revision starts clean.
@@ -3327,10 +3505,13 @@ function RequestConfirmationCard({
     if (draftKey && !claimReviseDraftWork(draftKey, "accept")) return;
     setWorking("accept");
     setActionError(null);
+    armInteractionCelebration(interaction.id);
     try {
       await onAcceptInteraction(interaction);
       if (draftKey) clearReviseDraft(draftKey);
+      triggerCelebration(interaction.id);
     } catch (error) {
+      clearInteractionCelebration(interaction.id);
       setActionError(resolutionErrorMessage(error));
     } finally {
       setWorking(null);
@@ -3419,6 +3600,7 @@ function RequestConfirmationCard({
           rejectRequiresReason={rejectRequiresReason}
           reasonPlaceholder={reasonPlaceholder}
           working={working}
+          celebrating={celebrating}
           actionError={actionError}
           preparingApproval={isInteractionPreparingApproval(interaction)}
           canApprove={Boolean(onAcceptInteraction)}
@@ -3652,6 +3834,7 @@ function RequestCheckboxConfirmationCard({
   const [working, setWorking] = useState<"accept" | "reject" | null>(null);
   const [acceptAttempted, setAcceptAttempted] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const { celebrating, triggerCelebration } = useCelebrationTrigger();
   const resolutionErrorMessage = useResolutionErrorMessage();
 
   const optionSeed = useMemo(() => optionIds.join("\n"), [optionIds]);
@@ -3713,9 +3896,12 @@ function RequestCheckboxConfirmationCard({
     if (!onAcceptInteraction || !selectionValid) return;
     setWorking("accept");
     setActionError(null);
+    armInteractionCelebration(interaction.id);
     try {
       await onAcceptInteraction(interaction, undefined, [...selectedOptionIds]);
+      triggerCelebration(interaction.id);
     } catch (error) {
+      clearInteractionCelebration(interaction.id);
       setActionError(resolutionErrorMessage(error));
     } finally {
       setWorking(null);
@@ -3812,6 +3998,7 @@ function RequestCheckboxConfirmationCard({
           rejectRequiresReason={rejectRequiresReason}
           reasonPlaceholder={reasonPlaceholder}
           working={working}
+          celebrating={celebrating}
           actionError={actionError}
           preparingApproval={isInteractionPreparingApproval(interaction)}
           canApprove={Boolean(onAcceptInteraction)}
@@ -3905,6 +4092,7 @@ function RequestCheckboxConfirmationCard({
           rejectRequiresReason={rejectRequiresReason}
           reasonPlaceholder={reasonPlaceholder}
           working={working}
+          celebrating={celebrating}
           actionError={actionError}
           preparingApproval={isInteractionPreparingApproval(interaction)}
           canApprove={Boolean(onAcceptInteraction)}
@@ -3959,15 +4147,22 @@ function VerdictConsequenceChip({ verdict }: { verdict: RequestItemVerdictValue 
 }
 
 function ItemVerdictDeepLink({ item, interaction }: { item: RequestItemVerdictsItem; interaction: RequestItemVerdictsInteraction }) {
+  const peek = useTaskPanelPeek();
   const href = itemVerdictHref(item, interaction);
   if (!href) return null;
   const isInternal = !href.startsWith("/api/") && (href.startsWith("/") || href.startsWith("#"));
+  const issuePathId = isInternal ? parseIssuePathIdFromPath(href) : null;
+  const opensInSidePanel = Boolean(issuePathId && peek?.opensOnClick && !peek.currentTaskRefs.includes(issuePathId));
   const className =
     "inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1";
   const label = (
     <>
       Open
-      {isInternal ? <ArrowUpRight className="h-3 w-3" aria-hidden /> : <ExternalLink className="h-3 w-3" aria-hidden />}
+      {isInternal
+        ? opensInSidePanel
+          ? <ChevronRight className="h-3 w-3" aria-hidden />
+          : <ArrowUpRight className="h-3 w-3" aria-hidden />
+        : <ExternalLink className="h-3 w-3" aria-hidden />}
     </>
   );
   if (isInternal) {
@@ -4511,7 +4706,12 @@ export function IssueThreadInteractionCard({
   externalReferences,
 }: IssueThreadInteractionCardProps) {
   const { enabled: coordinatorEnabled } = useCoordinatorWorkspaceEnabled();
-  const compactDecision = presentationVariant === "coordinator-decision";
+  const celebratingResolution = useInteractionCelebration(
+    interaction.id,
+    interaction.status === "accepted" || interaction.status === "answered",
+  );
+  const taskQuestion = presentationVariant === "task-question";
+  const compactDecision = presentationVariant === "coordinator-decision" || taskQuestion;
   // Single enforcement point (PAP-424, plan from PAP-420; extended by PAP-437):
   // a card that should never be drawn — a degenerate `ask_user_questions`
   // (placeholder junk like the onboarding `Test / A` card, no genuine question)
@@ -4742,7 +4942,7 @@ export function IssueThreadInteractionCard({
     // denial with the same audience the header states (PAP-17287).
     <InteractionAudienceContext.Provider value={audience}>
       <CompactArtifactRowContext.Provider value={compactDecision ? artifactRow : null}>
-      <div data-presentation={presentationVariant} className={compactDecision ? cn("coordinator-decision-content min-w-0 space-y-4 wrap-anywhere", ANALYTICS_MASK_CLASS) : cn("min-w-0 rounded-lg border p-5 shadow-none wrap-anywhere", styles.shell, ANALYTICS_MASK_CLASS)}>
+      <div data-presentation={presentationVariant} data-celebrating={celebratingResolution ? "true" : undefined} className={compactDecision ? cn("coordinator-decision-content relative min-w-0 space-y-4 wrap-anywhere", celebratingResolution && "interaction-celebrate-card", ANALYTICS_MASK_CLASS) : cn("relative min-w-0 rounded-lg border p-5 shadow-none wrap-anywhere", styles.shell, celebratingResolution && "interaction-celebrate-card", ANALYTICS_MASK_CLASS)}>
         {compactDecision ? <>
           {!bodyNamesDecision ? <CompactDecisionAsk><PromptText>{compactTitle}</PromptText></CompactDecisionAsk> : null}
           {/* Questions and confirmations put the note under their ask (UI1). */}
@@ -4758,7 +4958,16 @@ export function IssueThreadInteractionCard({
                   styles.badge,
                 )}
               >
-                <StatusIcon className={cn("h-3.5 w-3.5", iconSpin && "animate-spin")} />
+                {celebratingResolution ? (
+                  <InteractionSuccessIcon
+                    celebrating
+                    variant="inline"
+                    icon={StatusIcon}
+                    celebratingClassName="h-3.5 w-3.5 shrink-0 text-current"
+                  />
+                ) : (
+                  <StatusIcon className={cn("h-3.5 w-3.5", iconSpin && "animate-spin")} />
+                )}
                 {isSecretProposal ? (
                   <span className="flex flex-col sm:flex-row sm:items-center sm:gap-1">
                     <span>Secret binding</span>
@@ -4850,6 +5059,7 @@ export function IssueThreadInteractionCard({
               footerSlot={footerSlot}
               interaction={interaction}
               compact={compactDecision}
+              taskQuestion={taskQuestion}
               onSubmitInteractionAnswers={onSubmitInteractionAnswers}
               onCancelInteraction={onCancelInteraction}
               externalReferences={externalReferences}

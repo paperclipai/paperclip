@@ -38,6 +38,7 @@ const RETRY_REASON_LABELS: Record<string, string> = {
   agent_directory_wait: "Waiting for agent files",
   workspace_busy: "Waiting for workspace",
   runtime_update_wait: "Waiting for computer update",
+  runtime_capacity_wait: "Waiting for free capacity",
   runner_revision_wait: "Waiting for Runner update",
   environment_provider_wait: "Waiting for sandbox provider",
   interaction_continuation_infra_retry: "Temporary interruption",

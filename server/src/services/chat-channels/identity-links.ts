@@ -4,6 +4,7 @@ import { githubIdentityFields } from "./github/identity-links.js";
 import { createSlackIdentityLinks, type SlackIdentityEffectStager } from "./slack/identity-links.js";
 import { createTelegramIdentityLinks } from "./telegram/identity-links.js";
 import { createMicrosoftTeamsIdentityLinks } from "./microsoft-teams/identity-links.js";
+import { createDiscordIdentityLinks } from "./discord/identity-links.js";
 import { createHash, randomBytes } from "node:crypto";
 import { and, asc, eq, gt, inArray, ne, sql } from "drizzle-orm";
 
@@ -29,6 +30,7 @@ export function createChatIdentityLinks(db: Db, options: ChatIdentityLinkOptions
   const slackIdentityLinks = createSlackIdentityLinks(db, { previewIdentityLink, stageProviderEffect });
   const telegramIdentityLinks = createTelegramIdentityLinks(db, { stageProviderEffect });
   const microsoftTeamsIdentityLinks = createMicrosoftTeamsIdentityLinks(db, { stageProviderEffect });
+  const discordIdentityLinks = createDiscordIdentityLinks(db, { stageProviderEffect });
 
   async function listPrincipals(endpointId: string) {
     const record = await endpointRecord(endpointId);
@@ -58,7 +60,9 @@ export function createChatIdentityLinks(db: Db, options: ChatIdentityLinkOptions
           ? await telegramIdentityLinks.listConnects(record.endpoint)
           : record.endpoint.provider === "microsoft-teams"
             ? await microsoftTeamsIdentityLinks.listConnects(record.endpoint)
-            : [];
+            : record.endpoint.provider === "discord"
+              ? await discordIdentityLinks.listConnects(record.endpoint)
+              : [];
     const connectByPrincipal = new Map(connects.map((row) => [row.principalId, new Date(row.lastConnectAt).toISOString()]));
     const userIds = links.flatMap((link) =>
       link.paperclipUserId ? [link.paperclipUserId] : [],
@@ -225,7 +229,9 @@ export function createChatIdentityLinks(db: Db, options: ChatIdentityLinkOptions
         ? await telegramIdentityLinks.isSelfService(row.link, tokenHash)
         : row.endpoint.provider === "microsoft-teams"
           ? await microsoftTeamsIdentityLinks.isSelfService(row.link, tokenHash)
-          : await slackIdentityLinks.isSelfService(row.link, tokenHash);
+          : row.endpoint.provider === "discord"
+            ? await discordIdentityLinks.isSelfService(row.link, tokenHash)
+            : await slackIdentityLinks.isSelfService(row.link, tokenHash);
     const membership = userId ? await db.select({ status: companyMemberships.status }).from(companyMemberships).where(and(
       eq(companyMemberships.companyId, row.link.companyId), eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userId),
     )).then((rows) => rows[0]) : null;
@@ -275,7 +281,9 @@ export function createChatIdentityLinks(db: Db, options: ChatIdentityLinkOptions
           ? await telegramIdentityLinks.latestConnect(link)
           : endpointRecordForLink.endpoint.provider === "microsoft-teams"
             ? await microsoftTeamsIdentityLinks.latestConnect(link)
-            : null;
+            : endpointRecordForLink.endpoint.provider === "discord"
+              ? await discordIdentityLinks.latestConnect(link)
+              : null;
     const confirmationRuntime = connectReceipt ? await confirmationRuntimeFor(endpointRecordForLink.endpoint) : null;
     let confirmationEffectId: string | null = null;
     const confirmed = await db.transaction(async (tx) => {
@@ -401,6 +409,22 @@ export function createChatIdentityLinks(db: Db, options: ChatIdentityLinkOptions
           typeof connectReceipt.payload.threadId === "string"
         ) {
           confirmationEffectId = await microsoftTeamsIdentityLinks.stageConfirmation(
+            tx,
+            {
+              endpoint: endpointRecordForLink.endpoint,
+              link,
+              tokenHash,
+              threadId: connectReceipt.payload.threadId,
+              userId: connectReceipt.payload.userId,
+              confirmationRuntime,
+            },
+          );
+        } else if (
+          endpointRecordForLink.endpoint.provider === "discord" &&
+          connectReceipt.payload.isDM === true &&
+          typeof connectReceipt.payload.threadId === "string"
+        ) {
+          confirmationEffectId = await discordIdentityLinks.stageConfirmation(
             tx,
             {
               endpoint: endpointRecordForLink.endpoint,

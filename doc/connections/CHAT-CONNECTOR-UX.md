@@ -118,6 +118,30 @@ they eliminate manual work. Verify support before promising a one-click setup;
 workspace selection, consent, installation, or credential copying may still be
 necessary. Do not put credentials into creation links.
 
+**When a bot or app setup requires multi-screen developer-portal work and
+copying/pasting keys or IDs, lead with a "Copy prompt" desktop-agent handoff
+(`AgentSetupPrompt`) by default.** Any complicated setup where 1-click managed
+OAuth is unavailable—such as creating a Discord Developer Portal application,
+toggling privileged intents, installing the bot, and copying multiple IDs and
+tokens, or wiring a Microsoft Teams Entra + Azure Bot registration, a
+customer-owned GitHub App, or a manual Slack own-app fallback—should present
+`AgentSetupPrompt` (`Copy prompt`) as the primary default path, paired with
+`useAgentSetupProgress` + `AgentSetupProgressPanel` for live checklist updates
+and encrypted credential delivery back to Paperclip:
+
+- Bind the prompt to the current Paperclip instance URL, exact `?resume=` setup
+  URL, and chosen agent (plus any non-secret IDs already entered—never secret
+  tokens).
+- Instruct the user's browser-enabled desktop agent (Claude Code, Codex,
+  OpenCode, ChatGPT, etc.) to drive the provider developer console and
+  installation link in its browser, pausing **only** for human login, 2FA,
+  CAPTCHA (never attempting to solve or bypass a CAPTCHA), or admin approval,
+  and never printing, logging, or screenshotting secret tokens.
+- Tuck the field-by-field manual instructions and raw credential inputs under an
+  expandable **Advanced** disclosure (`Advanced — enter bot credentials
+  manually`), and auto-open **Advanced** on reconnect or when a validation or
+  connection error needs manual attention.
+
 An action such as “Create Slack app” should open the provider immediately. If it
 also advances Paperclip, let the handoff register first—a short delay around one
 second was effective for Slack. Prevent duplicate activation and cancel pending
@@ -130,8 +154,10 @@ Reserve the prominent button for the step's main action.
 
 ## 6. Place credential instructions next to each credential
 
-When secrets live on different provider screens, say so plainly and give each
-field its own short numbered instructions. Prefer this pattern:
+When manual credential entry is shown (directly for simple single-token setups,
+or inside the **Advanced** disclosure for complicated multi-screen developer
+portal setups), and secrets live on different provider screens, say so plainly
+and give each field its own short numbered instructions. Prefer this pattern:
 
 1. Open the provider app settings link and choose **the actual app name**.
 2. Choose **the exact provider section label**.
@@ -320,12 +346,19 @@ links, credential validation, or test-message instructions.
 
 ### Discord example
 
-Keep provider app/bot creation and installation to a server understandable as
-distinct actions if the supported flow requires both. Put each credential beside
-its own retrieval instructions. Do not borrow Slack's signing-secret or manifest
-steps. Account linking and the message test should reflect the supported private
-interaction and mention/thread behavior. Explain any channel permission or event
-subscription prerequisite before asking for a message that depends on it.
+Lead Step 2 (`Create & install bot`) with a **Copy prompt** (`AgentSetupPrompt`)
+and live progress checklist (`useAgentSetupProgress` with encrypted
+`/discord-bot` credential handoff) so a desktop browser agent can create the
+Discord application, enable **Message Content Intent**, install the bot into the
+target server with least-privilege permissions, and send the credentials back to
+Paperclip automatically. Keep the manual Developer Portal steps (`Application
+ID`, `Bot token`, `Server ID`, and generated `Install bot in this server` link)
+inside **Advanced — enter bot credentials manually** (auto-opened on reconnect
+or connection failure), with each credential beside its own retrieval
+instructions. Do not borrow Slack's signing-secret or manifest steps. Account
+linking (`/paperclip connect`) and the message test should reflect the supported
+ephemeral interaction, explicit **Allowed Channels** step, and mention/thread
+behavior.
 
 ### Telegram example
 

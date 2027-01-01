@@ -1,6 +1,6 @@
 import { carriesInheritedRunnerIdentity } from "./native-inherited-runner-retry.js";
-import { readPendingNativeRunStop } from "./native-cancellation-request.js";
-import { hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
+import { interruptedDuetStop, readPendingNativeRunStop, readUndispatchedStopAcknowledgement } from "./native-cancellation-request.js";
+import { hasAcknowledgedNativeRunStopReceipt, hasAcknowledgedNativeRunStopRequest, hasRecordedUserStopRequest } from "../acknowledged-native-stop.js";
 import { nativeRunHandedOffTask } from "./native-human-self-handoff.js";
 import { CONTROLLER_LEASE_RENEW_MS } from "../controller-instance-lease.js";
 import { currentControllerProcessStamp, UNKNOWN_PROCESS_SPACE } from "../controller-process-identity.js";
@@ -24,6 +24,7 @@ import { hasNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader,
 import { resolveNativeStagedAttachmentRecovery, type NativeStagedAttachmentRecovery } from "./native-staged-attachment-recovery.js";
 import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
 import { activeNativeExecutionRunIds, NATIVE_PREPARATION_FENCING_VERSION } from "./native-active-runs.js";
+import { isRunHandedOffForShutdown } from "../heartbeat/shutdown-handoff.js";
 import {
   PROCESS_IDENTITY_RECORDED,
   PROCESS_START_REQUESTED,
@@ -49,7 +50,7 @@ import { endedBeforeStartingWorkSql } from "../fresh-continuation-eligibility.js
 import { currentProcessProbe, proveOwnerGone, type ProcessProbe } from "../owner-proof.js";
 import { persistActivity } from "../activity-log.js";
 import { OPERATOR_ATTESTED_CONTROLLER_HOST, requestNativeControllerStopConfirmation } from "./native-controller-host-recovery.js";
-import { currentControllerBootId, currentProcessSpaceHash, currentProcessStartedAtMs, processStartsDefinitelyDiffer } from "../controller-process-identity.js";
+import { currentControllerBootId, currentProcessSpaceHash, currentProcessStartedAtMs, processStartsDefinitelyDiffer, sameProcessSpace } from "../controller-process-identity.js";
 import { getServerProcessStartedAt } from "../../server-info.js";
 import { redactSensitiveText } from "../../redaction.js";
 import { isUniqueViolation } from "../../db-errors.js";
@@ -57,7 +58,8 @@ import { logger } from "../../middleware/logger.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { emitTerminalRunFailure, isNewTerminalRunFailure } from "../run-failure-report.js";
 import { nativeControllerAuthorityDigest, isNativeRunnerOwnershipHeld, readNativeRemoteExecutionOwnership } from "./native-runner-ownership.js";
-import { nativeRestartContinuationInFlight, nativeRestartInterruptedTurnId, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
+import { nativeRestartContinuationInFlight, nativeRestartInterruptedTurnId, PROVIDER_TURN_WAIT_CAP_MS, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
+import { nativeProviderTurnWaitStartedAt } from "./native-provider-turn-wait.js";
 import { retireSupersededNativeRetry } from "./native-superseded-retry.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
 import { NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS } from "../fresh-continuation-fallback.js";
@@ -137,6 +139,7 @@ export type NativeRestartRecoveryClaim =
 
 export type NativeRestartRecoveryDisposition =
   | NativeRestartRecoveryClaim
+  | { kind: "settle_local_stop"; runId: string; reason: "local_runner_stopped"; retryAt?: Date }
   | {
       kind: "awaiting_evidence" | "blocked" | "already_finalized";
       runId: string;
@@ -286,17 +289,27 @@ async function nativeExecutionStartedSince(tx: Pick<Db, "select">, runId: string
 }
 
 /**
- * Whether the run cleanly reconciled an active session (`session.reconciled`)
- * in the current attempt window since the previous recovery claim, with no
- * terminal failure/interruption event in that window and no settled terminal
- * turn on the reconciliation payload. A clean reattach ends that interruption
- * even when the continued turn runs past `NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS`
+ * Whether the run cleanly reattached in the current attempt window since the
+ * previous recovery claim, with no terminal failure/interruption event in that
+ * window:
+ * - Either `session.reconciled` with an active turn and no settled terminal
+ *   turn on the reconciliation payload, OR
+ * - `session.resumed` on an adopted live runner (`reattach_*`) that is
+ *   genuinely awaiting a provider-started turn (`awaitingProviderTurn: true`)
+ *   and still within `PROVIDER_TURN_WAIT_CAP_MS` of the `turn.completed` event
+ *   that started the wait (since `session.reconcile()` is not called when there
+ *   is no active turn).
+ * A clean reattach ends that interruption even when the continued turn or
+ * bounded provider-turn wait runs past `NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS`
  * before emitting a completed item or tool event.
  */
 async function cleanReattachSincePreviousClaim(
   tx: Pick<Db, "select">,
   input: {
+    companyId: string;
     runId: string;
+    awaitingProviderTurn: boolean;
+    now: Date;
     coordinator: {
       attempt: number;
       recoveryHistory: ReadonlyArray<RecoveryClaimProgressEntry>;
@@ -324,6 +337,7 @@ async function cleanReattachSincePreviousClaim(
       gt(heartbeatRunEvents.seq, window.seq),
       inArray(heartbeatRunEvents.eventType, [
         "session.reconciled",
+        "session.resumed",
         "turn.failed",
         "turn.cancelled",
         "turn.interrupted",
@@ -332,18 +346,28 @@ async function cleanReattachSincePreviousClaim(
     ))
     .orderBy(desc(heartbeatRunEvents.seq));
   if (rows.length === 0) return false;
-  if (rows.some((row) => row.eventType !== "session.reconciled")) return false;
-  const reconciled = rows[0]!;
-  const event = (reconciled.payload as Record<string, unknown> | null)?.prpEvent;
-  const eventPayload = typeof event === "object" && event !== null && !Array.isArray(event)
-    ? (event as Record<string, unknown>).payload
-    : null;
-  if (typeof eventPayload === "object" && eventPayload !== null && !Array.isArray(eventPayload)) {
-    const details = eventPayload as Record<string, unknown>;
-    if (details.terminalTurnId != null) return false;
-    if (details.activeTurnId === null || details.activeProviderTurnId === null) return false;
+  if (rows.some((row) => row.eventType !== "session.reconciled" && row.eventType !== "session.resumed")) {
+    return false;
   }
-  return true;
+  const reconciled = rows.find((row) => row.eventType === "session.reconciled");
+  if (reconciled) {
+    const event = (reconciled.payload as Record<string, unknown> | null)?.prpEvent;
+    const eventPayload = typeof event === "object" && event !== null && !Array.isArray(event)
+      ? (event as Record<string, unknown>).payload
+      : null;
+    if (typeof eventPayload === "object" && eventPayload !== null && !Array.isArray(eventPayload)) {
+      const details = eventPayload as Record<string, unknown>;
+      if (details.terminalTurnId != null) return false;
+      if (details.activeTurnId === null || details.activeProviderTurnId === null) return false;
+    }
+    return true;
+  }
+  if (!adoptedProviderWork || !input.awaitingProviderTurn) return false;
+  const waitStartedAtMs = await nativeProviderTurnWaitStartedAt(tx, {
+    companyId: input.companyId,
+    runId: input.runId,
+  });
+  return waitStartedAtMs !== null && input.now.getTime() - waitStartedAtMs < PROVIDER_TURN_WAIT_CAP_MS;
 }
 
 async function nativeRunEventWatermark(tx: Pick<Db, "select">, runId: string): Promise<number> {
@@ -820,6 +844,59 @@ export async function proveNativeLocalRunnerStopped(input: {
   if (providers.livePids.length > 0) return refuse("provider_process_alive");
   if (providers.ambiguousLivePids.length > 0) return refuse("provider_process_identity_unverifiable");
   return { stopped: true };
+}
+
+type LocalDuetStop = {
+  run: typeof heartbeatRuns.$inferSelect;
+  coordinator: typeof nativeRunFinalizations.$inferSelect;
+};
+
+function hasDuetStop({ run, coordinator }: LocalDuetStop) {
+  return run.driverKind === "claude_duet_mcp" && run.status === "running" && coordinator.phase === "observed"
+    && hasRecordedUserStopRequest(run);
+}
+
+async function localDuetStopState({ run, coordinator }: LocalDuetStop, providerProcesses: NativeProviderProcessIdentity[]) {
+  if (process.env.PAPERCLIP_EPHEMERAL_SERVER === "true" || process.platform === "win32"
+    || coordinator.runId !== run.id || coordinator.companyId !== run.companyId || coordinator.issueId !== run.nativeIssueId
+    || coordinator.phase !== "observed" || coordinator.resultId || !sameProcessSpace(run.processHostHash)
+    || !sameProcessSpace(coordinator.controllerHostHash) || !coordinator.controllerPid || !coordinator.controllerProcessStartedAt
+    || !run.processPid || run.processPid <= 1 || run.processPid !== run.processGroupId || !run.processStartedAt) return "unverified";
+  if (activeNativeExecutionRunIds.has(run.id) || isRunHandedOffForShutdown(run.id)
+    || coordinator.leaseOwner?.startsWith("native-finalizer:") || coordinator.leaseOwner?.startsWith("native-cleanup:")) return "waiting";
+  if (isCurrentNativeControllerProcess(coordinator)) {
+    if (!coordinator.leaseExpiresAt || coordinator.leaseExpiresAt.getTime() > Date.now()
+      || handedToNextControllerSinceClaim(coordinator.recoveryHistory)
+      || !sameProcessStart(coordinator.controllerProcessStartedAt, (await currentNativeControllerIdentity()).processStartedAt)) return "waiting";
+  } else if (!(await evaluateNativeControllerTakeover({ owner: coordinator, now: new Date(), requireStoppedController: true })).allowed) {
+    return "waiting";
+  }
+  const runner = await proveOwnerGone({ kind: "local", scope: "native_local_process", generation: null, host: null,
+    processSpace: run.processHostHash, bootId: null, pid: run.processPid, processStartedAt: run.processStartedAt.toISOString(),
+    processGroupId: run.processGroupId });
+  if (runner.verdict !== "gone") return "waiting";
+  const providers = await evaluateNativeProviderProcesses({ identities: providerProcesses.filter(p => p.pid !== run.processPid) });
+  return providers.livePids.length || providers.ambiguousLivePids.length ? "waiting" : "stopped";
+}
+
+export async function localDuetCancellationPending(db: Db, companyId: string, runId: string) {
+  if (process.env.PAPERCLIP_EPHEMERAL_SERVER === "true") return false;
+  const [row] = await db.select({ run: heartbeatRuns, coordinator: nativeRunFinalizations }).from(heartbeatRuns)
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+      eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(nativeRunFinalizations.issueId, heartbeatRuns.nativeIssueId)))
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"),
+      eq(heartbeatRuns.driverKind, "claude_duet_mcp"), eq(nativeRunFinalizations.phase, "observed"))).limit(1);
+  if (!row || !hasRecordedUserStopRequest(row.run) || hasAcknowledgedNativeRunStopReceipt(row.run)) return false;
+  if ((await readNativeRemoteExecutionOwnership(db, { run: row.run, issueId: row.coordinator.issueId })).remoteProcess) return false;
+  if (!await readPendingNativeRunStop(db, row.run) && !await readUndispatchedStopAcknowledgement(db, row.run)) return true;
+  const events = await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents)
+    .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
+      inArray(heartbeatRunEvents.eventType, [...NATIVE_PROVIDER_PROCESS_EVENT_TYPES])))
+    .orderBy(desc(heartbeatRunEvents.id)).limit(100);
+  const checkpoint = row.run.runnerProfileJson?.sessionCheckpoint;
+  const processes = nativeProviderProcessIdentities(
+    checkpoint && typeof checkpoint === "object" && !Array.isArray(checkpoint) ? checkpoint as Record<string, unknown> : {}, events);
+  return await localDuetStopState(row, processes) !== "stopped";
 }
 
 export function classifyNativeRunnerRecoveryEvidence(input: {
@@ -1539,6 +1616,11 @@ export async function claimNativeRestartRecoveries(input: {
         ?? (storedRemoteWorkspace.success ? storedRemoteWorkspace.data : null);
       const { pluginTask, remoteProcess } = await readNativeRemoteExecutionOwnership(tx as unknown as Db,
         { run: row.run, issueId: issue.id });
+      const localDuetStop = !remoteProcess && hasDuetStop(row);
+      if (localDuetStop && (!row.coordinator.controllerPid || !row.coordinator.controllerProcessStartedAt ||
+        !sameProcessSpace(row.run.processHostHash) || !sameProcessSpace(row.coordinator.controllerHostHash))) {
+        return { kind: "blocked", runId: row.run.id, reason: "local_stop_unverified" } as const;
+      }
       const failedRemoteRetry = row.run.status === "failed" && row.coordinator.phase === "retryable_failure"
         && row.coordinator.failureDetail?.recoveryMode === "exact_checkpoint_resume" && (remoteWorkspace !== null || pluginTask !== undefined);
       // A same-run bootstrap retry cannot take back an issue lock that moved
@@ -1967,6 +2049,20 @@ export async function claimNativeRestartRecoveries(input: {
         .orderBy(desc(heartbeatRunEvents.id))
         .limit(100);
       const providerProcessIdentities = nativeProviderProcessIdentities(checkpointRecord, providerEvents);
+      if (localDuetStop && !hasAcknowledgedNativeRunStopReceipt(row.run)) {
+        const runId = row.run.id;
+        const stop = interruptedDuetStop(row.run);
+        if (!stop || (row.run.resultJson?.nativeCancellation != null && !stopCleanup
+          && !await readUndispatchedStopAcknowledgement(tx as unknown as Db, row.run))) {
+          return { kind: "blocked", runId, reason: "local_stop_unverified" } as const;
+        }
+        const state = await localDuetStopState(row, providerProcessIdentities);
+        if (state === "unverified") return { kind: "blocked", runId, reason: "local_stop_unverified" } as const;
+        const deadline = Date.parse(stop.recordedAt) + NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS;
+        const retryAt = now.getTime() < deadline ? new Date(Math.min(deadline, now.getTime() + CONTROLLER_LEASE_RENEW_MS)) : undefined;
+        if (state === "waiting") return { kind: "blocked", runId, reason: "local_stop_awaiting_exit", retryAt } as const;
+        return { kind: "settle_local_stop", runId, reason: "local_runner_stopped", retryAt } as const;
+      }
       const providerProcesses = await evaluateNativeProviderProcesses({
         identities: (remoteProcess ? [] : providerProcessIdentities).filter(
           (identity) => identity.pid !== row.run.processPid,
@@ -2189,7 +2285,13 @@ export async function claimNativeRestartRecoveries(input: {
         : progressCredit;
       const resumeKeepsAttempt = restartCredit.keepsAttempt;
       const interruptionProgressed = progressCredit.noProgressRestarts === 0
-        || await cleanReattachSincePreviousClaim(tx, { runId: row.run.id, coordinator: row.coordinator });
+        || await cleanReattachSincePreviousClaim(tx, {
+          companyId: row.run.companyId,
+          runId: row.run.id,
+          awaitingProviderTurn: checkpointRecord.awaitingProviderTurn === true && checkpointRecord.semanticResult == null,
+          now,
+          coordinator: row.coordinator,
+        });
       const priorInterruptionStart = previousInterruptionStartedAt(row.coordinator.recoveryHistory);
       const interruptionStartedAt = !interruptionProgressed && priorInterruptionStart !== null
         ? priorInterruptionStart : now.getTime();
@@ -2572,11 +2674,14 @@ export async function claimNativeRestartRecoveries(input: {
           },
         } satisfies NativeRestartRecoveryClaim;
       }
-      return {
-        kind: claimKind,
-        ...common,
-        ...(claimKind === "bootstrap_incomplete" && portablePreparation && pluginTask ? { portablePreparationLeaseId: pluginTask.id } : {}),
-      } satisfies NativeRestartRecoveryClaim;
+      if (claimKind === "bootstrap_incomplete") {
+        return {
+          kind: claimKind,
+          ...common,
+          ...(portablePreparation && pluginTask ? { portablePreparationLeaseId: pluginTask.id } : {}),
+        } satisfies NativeRestartRecoveryClaim;
+      }
+      return { kind: claimKind, ...common } satisfies NativeRestartRecoveryClaim;
     }).catch((error: unknown) => {
       // The whole candidate transaction rolled back, so this run's state is
       // unchanged and nothing was claimed. Keep the obligation on the existing
@@ -2651,6 +2756,9 @@ async function boundAwaitingEvidence(db: Db, candidate: { runId: string; company
       }
       const lapsedFor = now.getTime() - Math.max(since, leaseExpiresAt);
       if (lapsedFor < NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS && now.getTime() - since < NATIVE_RESTART_EVIDENCE_HARD_CAP_MS) return waiting;
+      if (hasDuetStop(row) && !(await readNativeRemoteExecutionOwnership(tx as unknown as Db, {
+        run: row.run, issueId: row.coordinator.issueId,
+      })).remoteProcess) return { kind: "blocked" as const, runId: row.run.id, reason: "local_stop_unverified" };
       const reason = `restart_evidence_timeout:${disposition.reason}`.slice(0, 120);
       const controller = await currentNativeControllerIdentity();
       const endedRun = await endNamespaceUnverifiedRun(tx as unknown as Db, row, now, reason, historyEntry({ now, restartKind, controller,

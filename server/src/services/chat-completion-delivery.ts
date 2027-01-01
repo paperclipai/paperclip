@@ -13,6 +13,11 @@ import { issueReadSqlCondition } from "./authorization.js";
 import { handoffSourceMessage } from "./comment-replies.js";
 import { loadTaskGroupFacts } from "./task-groups.js";
 import { chatUpdateTiming, findCheckIns, isHandedOffRun, loadChatPace, loadRunningTaskIds, loadTaskIdsWithWaitingWake, workRunsCondition } from "./chat-update-timing.js";
+import {
+  isPersonOwnedFailureCode,
+  NON_RETRYABLE_PREFLIGHT_FAILURE_CODES,
+  PERMANENT_FAILURE_CODES,
+} from "./continuation-cause.js";
 import { releaseSavedNews } from "./user-presence.js";
 
 export const CHAT_COMPLETION_WAKE_REASON = "chat_task_completed";
@@ -36,6 +41,18 @@ function ids(run: Run): string[] {
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
 }
 
+const PERMANENT_FAILURE_CODE_SET: ReadonlySet<string> = new Set(PERMANENT_FAILURE_CODES);
+
+function isNonRetryableChatCompletionRunFailure(
+  run: Pick<Run, "status" | "errorCode"> | null | undefined,
+): boolean {
+  if (!run || run.status !== "failed" || !run.errorCode) return false;
+  return isPersonOwnedFailureCode(run.errorCode)
+    || PERMANENT_FAILURE_CODE_SET.has(run.errorCode)
+    || NON_RETRYABLE_PREFLIGHT_FAILURE_CODES.has(run.errorCode)
+    || run.errorCode === "workspace_validation_failed";
+}
+
 /**
  * Returns true when the chat completion outbox still owns a pending retry for
  * this failed run (either it has not processed the failure yet and still has
@@ -43,7 +60,7 @@ function ids(run: Run): string[] {
  */
 export async function hasPendingChatCompletionOutboxRetry(
   db: Db,
-  run: Pick<Run, "id" | "companyId" | "contextSnapshot">,
+  run: Pick<Run, "id" | "companyId" | "contextSnapshot"> & Partial<Pick<Run, "status" | "errorCode">>,
 ): Promise<boolean> {
   const deliveryIds = ids(run as Run);
   if (deliveryIds.length === 0) return false;
@@ -58,8 +75,12 @@ export async function hasPendingChatCompletionOutboxRetry(
       eq(deliveries.companyId, run.companyId),
       inUuidArray(deliveries.id, deliveryIds),
     ));
+  const canRetryThisRun = !(run.status && isNonRetryableChatCompletionRunFailure({
+    status: run.status,
+    errorCode: run.errorCode ?? null,
+  }));
   return rows.some((row) =>
-    (row.status === "queued" && row.targetRunId === run.id && row.attempts + 1 < MAX_ATTEMPTS)
+    (canRetryThisRun && row.status === "queued" && row.targetRunId === run.id && row.attempts + 1 < MAX_ATTEMPTS)
     || ((row.status === "pending" || row.status === "queued") && row.targetRunId !== run.id),
   );
 }
@@ -119,7 +140,7 @@ export async function followTaskFromChat(tx: Connection, task: Pick<Issue, "id" 
   const turn = await turnConversation(tx, task.companyId, actor.agentId, actor.runId);
   if (!turn) return false;
   const { run, source } = turn;
-  const [handoff] = await tx.select().from(handoffs).where(eq(handoffs.taskId, task.id));
+  const [handoff] = await tx.select().from(handoffs).where(eq(handoffs.taskId, task.id)).for("update");
   const answered = handoff?.conversationId === source.id ? handoff.latestSourceCommentId ?? handoff.sourceCommentId : null;
   const sourceCommentId = await handoffSourceMessage(tx, { companyId: source.companyId, issueId: source.id }, run, task, answered);
   const link = { taskId: task.id, companyId: task.companyId, conversationId: source.id, agentId: actor.agentId, sourceCommentId };
@@ -127,10 +148,21 @@ export async function followTaskFromChat(tx: Connection, task: Pick<Issue, "id" 
   const added = await tx.insert(handoffs).values({ ...link, sessionGeneration: source.conversationSessionGeneration, origin: "followed" })
     .onConflictDoNothing().returning({ taskId: handoffs.taskId });
   if (added.length) return true;
-  const [owner] = handoff ? [handoff] : await tx.select().from(handoffs).where(eq(handoffs.taskId, task.id));
-  if (owner && owner.conversationId !== source.id) await tx.insert(chatTaskFollows).values(link).onConflictDoNothing();
+  const [owner] = handoff ? [handoff] : await tx.select().from(handoffs).where(eq(handoffs.taskId, task.id)).for("update");
+  if (owner && owner.conversationId !== source.id) await moveHandoff(tx, owner, source, link);
   else if (owner && sourceCommentId) await tx.update(handoffs).set({ latestSourceCommentId: sourceCommentId }).where(eq(handoffs.taskId, task.id));
   return false;
+}
+
+async function moveHandoff(tx: Connection, owner: typeof handoffs.$inferSelect, source: Issue,
+  link: { taskId: string; companyId: string; conversationId: string; agentId: string; sourceCommentId: string | null }) {
+  const [earlier] = await tx.delete(chatTaskFollows)
+    .where(and(eq(chatTaskFollows.taskId, link.taskId), eq(chatTaskFollows.conversationId, source.id))).returning();
+  await tx.insert(chatTaskFollows).values({ taskId: owner.taskId, companyId: owner.companyId, conversationId: owner.conversationId,
+    agentId: owner.agentId, origin: owner.origin, sourceCommentId: owner.sourceCommentId, createdAt: owner.createdAt }).onConflictDoNothing();
+  await tx.update(handoffs).set({ conversationId: source.id, agentId: link.agentId, sessionGeneration: source.conversationSessionGeneration,
+    origin: earlier?.origin ?? "followed", sourceCommentId: earlier?.sourceCommentId ?? link.sourceCommentId, latestSourceCommentId: link.sourceCommentId,
+    createdAt: earlier?.createdAt ?? new Date() }).where(eq(handoffs.taskId, link.taskId));
 }
 
 export async function recordChatHandoff(tx: Connection, task: Issue, actorRunId: string | null | undefined) {
@@ -665,6 +697,7 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
           });
           if (deferred) return;
         }
+        const exhaust = isNonRetryableChatCompletionRunFailure(run) || claimed.attempts + 1 >= MAX_ATTEMPTS;
         const advanced = await db.transaction(async tx => {
 
 
@@ -678,15 +711,15 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
             claimed.targetRunId ? eq(deliveries.targetRunId, claimed.targetRunId) : isNull(deliveries.targetRunId));
           const [latest] = await tx.select({ id: deliveries.id }).from(deliveries).where(sameClaim).for("update");
           if (!latest) return false;
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion);
-          const updated = await tx.update(deliveries).set({ status: claimed.attempts + 1 >= MAX_ATTEMPTS ? "exhausted" : "pending",
+          if (!exhaust) await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion);
+          const updated = await tx.update(deliveries).set({ status: exhaust ? "exhausted" : "pending",
             attempts: claimed.attempts + 1, targetRunId: null, nextAttemptAt: new Date(),
             error: run?.error ?? "Completion turn ended without a reply" }).where(sameClaim).returning({ id: deliveries.id });
           return updated.length > 0;
         });
 
 
-        if (advanced && claimed.attempts + 1 < MAX_ATTEMPTS) await deliver(id);
+        if (advanced && !exhaust) await deliver(id);
         return;
       }
       if (wakes.some(w => ["queued", "claimed", "deferred_issue_execution", "coalesced"].includes(w.status))) return;

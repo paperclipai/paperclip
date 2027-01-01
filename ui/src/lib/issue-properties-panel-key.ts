@@ -24,6 +24,7 @@ type IssuePropertiesPanelKeyIssue = Pick<
   | "blockedBy"
   | "ancestors"
   | "watchdog"
+  | "documentSummaries"
 >;
 
 type IssuePropertiesPanelKeyChild = Pick<Issue, "id" | "updatedAt" | "identifier" | "title">;
@@ -47,6 +48,7 @@ export function buildIssuePropertiesPanelKey(
     createdByUserId: issue.createdByUserId,
     hiddenAt: issue.hiddenAt,
     labelIds: issue.labelIds ?? [],
+    documents: (issue.documentSummaries ?? []).map(({ key, title }) => [key, title]),
     executionWorkspaceId: issue.executionWorkspaceId,
     executionWorkspacePreference: issue.executionWorkspacePreference,
     executionWorkspaceSettings: issue.executionWorkspaceSettings ?? null,

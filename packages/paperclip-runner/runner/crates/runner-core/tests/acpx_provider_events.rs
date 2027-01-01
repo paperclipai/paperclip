@@ -462,6 +462,21 @@ fn leaves_builtin_and_malformed_mcp_titles_as_display_only_builtin_names() {
 }
 
 #[test]
+fn distinguishes_missing_tool_output_from_literal_null_text() {
+    for (payload, expected) in [
+        (json!({"output": null, "outputBytes": 0}), ""),
+        (json!({"rawOutput": null}), ""),
+        (json!({"rawOutput": null, "output": "fallback"}), "fallback"),
+        (json!({"output": "null"}), "null"),
+        (json!({"rawOutput": false}), "false"),
+    ] {
+        let events = normalize(AcpxRuntimeEventKind::ToolCall, payload);
+        assert_eq!(events[0].payload["output"], expected);
+        assert_eq!(events[0].payload["outputBytes"], expected.len());
+    }
+}
+
+#[test]
 fn maps_tool_lifecycle_and_preserves_safe_display_paths() {
     let started = normalize(
         AcpxRuntimeEventKind::ToolCall,

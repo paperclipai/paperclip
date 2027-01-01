@@ -320,4 +320,25 @@ describe("task transcript focus", () => {
       vi.useRealTimers();
     }
   });
+
+  it("scrolls to the matching anchor inside its own scroller even when an earlier pane has the same ID", () => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(300);
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(1800);
+    const duplicate = document.createElement("div");
+    duplicate.id = "interaction-shared-1";
+    document.body.prepend(duplicate);
+    try {
+      const entry = { pathname: "/PAP/issues/PAP-15871", hash: "#interaction-shared-1" };
+      const scroller = render("agent", undefined, { ...entry, ready: false });
+      const target = scroller.querySelector("p")!;
+      target.id = "interaction-shared-1";
+      scroller.scrollTop = 0;
+      vi.spyOn(target, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 520, 100, 20));
+
+      render("agent", undefined, { ...entry, ready: true });
+      expect(scroller.scrollTop).toBe(520);
+    } finally {
+      duplicate.remove();
+    }
+  });
 });

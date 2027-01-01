@@ -1,7 +1,7 @@
 import { uiStyle } from "@/lib/ui-refresh";
-import { useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import { NavLink, useLocation } from "@/lib/router";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Lock, Loader2, LogOut, MoreHorizontal, Star } from "lucide-react";
 import { useCompany } from "../context/CompanyContext";
 import { useSidebar } from "../context/SidebarContext";
@@ -27,6 +27,10 @@ import {
 import type { Project } from "@paperclipai/shared";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
+import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
+import { prefetchCanonicalProjectTasks } from "./CanonicalTasksView";
+
+const PROJECT_HOVER_PREFETCH_DELAY_MS = 65;
 
 // Sidebar star reveals with the row's own group, not the shared unnamed group.
 const STAR_ROW_REVEAL =
@@ -40,10 +44,34 @@ const STAR_ROW_REVEAL =
  * server-side, so a stale star never resurrects a hidden project.
  */
 export function SidebarStarredProjects() {
+  const queryClient = useQueryClient();
   const { selectedCompanyId } = useCompany();
   const { isMobile, setSidebarOpen } = useSidebar();
   const location = useLocation();
   const chatChromeReady = useChatInitialLoadSettled();
+  const { userId: viewerUserId } = useResolvedViewerId();
+  const prefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const cancelPrefetch = useCallback(() => {
+    if (prefetchTimerRef.current !== null) {
+      clearTimeout(prefetchTimerRef.current);
+      prefetchTimerRef.current = null;
+    }
+  }, []);
+
+  const schedulePrefetch = useCallback(
+    (projectId: string) => {
+      cancelPrefetch();
+      if (!selectedCompanyId) return;
+      prefetchTimerRef.current = setTimeout(() => {
+        prefetchTimerRef.current = null;
+        void prefetchCanonicalProjectTasks(queryClient, selectedCompanyId, projectId, viewerUserId);
+      }, PROJECT_HOVER_PREFETCH_DELAY_MS);
+    },
+    [cancelPrefetch, queryClient, selectedCompanyId, viewerUserId],
+  );
+
+  useEffect(() => cancelPrefetch, [cancelPrefetch]);
 
   const { data: projects } = useQuery({
     ...companyProjectsQuery(selectedCompanyId!),
@@ -116,6 +144,10 @@ export function SidebarStarredProjects() {
           <NavLink
             to={`/projects/${routeRef}/issues`}
             state={SIDEBAR_SCROLL_RESET_STATE}
+            onPointerEnter={() => schedulePrefetch(project.id)}
+            onPointerLeave={cancelPrefetch}
+            onFocus={() => schedulePrefetch(project.id)}
+            onBlur={cancelPrefetch}
             onClick={() => {
               if (isMobile) setSidebarOpen(false);
             }}

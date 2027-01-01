@@ -39,7 +39,7 @@ interface AttentionInteractionResolverProps {
   /** The same decision is shown in another view (card + Review side panel):
    * share one Revise… draft between them (PAP-773). */
   shareReviseDraft?: boolean;
-  presentation?: "default" | "coordinator-decision";
+  presentation?: "default" | "coordinator-decision" | "task-question";
   /** The card's audience line already names who may answer (PAP-767). */
   audienceStated?: boolean;
   /** Called synchronously when a terminal resolution mutation starts, for optimistic UI. */

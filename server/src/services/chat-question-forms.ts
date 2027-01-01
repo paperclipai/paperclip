@@ -235,7 +235,9 @@ function formKind(
   const source = questionSetQuestion(interaction, question.id);
   if (source) {
     if (
-      (nativeProvider === "slack" || nativeProvider === "microsoft-teams") &&
+      (nativeProvider === "slack" ||
+        nativeProvider === "microsoft-teams" ||
+        nativeProvider === "discord") &&
       source.answerMode === "single_select" &&
       source.customAnswer?.enabled &&
       interaction.payload.questions.length === 1
@@ -246,12 +248,14 @@ function formKind(
       return choiceCount > 0 && choiceCount <= MAX_NATIVE_SELECT_OPTIONS ? "text" : null;
     }
     if (source.answerMode === "text") {
-      // Slack and Teams can show canonical validation errors without closing
-      // the modal. The canonical resolver evaluates patterns in its bounded
-      // worker, never synchronously on the webhook event loop.
+      // Slack, Teams, and Discord can surface canonical validation errors
+      // while preserving the user's draft. The canonical resolver evaluates
+      // patterns in its bounded worker, never synchronously on the webhook
+      // event loop.
       return source.textValidation?.pattern &&
         nativeProvider !== "slack" &&
-        nativeProvider !== "microsoft-teams"
+        nativeProvider !== "microsoft-teams" &&
+        nativeProvider !== "discord"
         ? null
         : "text";
     }
@@ -271,7 +275,7 @@ function formKind(
     return "text";
   }
   if (
-    nativeProvider === "microsoft-teams" &&
+    (nativeProvider === "microsoft-teams" || nativeProvider === "discord") &&
     interaction.payload.questions.length === 1 &&
     question.selectionMode === "single" &&
     question.allowOther === true
@@ -633,7 +637,11 @@ export function buildChatQuestionFormModal(
         TextInput({
           ...(source?.initialText !== undefined ? { initialValue: source.initialText } : {}),
           id: field.fieldId,
-          label: source?.customAnswer?.label ?? label,
+          label:
+            boundedLabel(
+              source?.customAnswer?.label ?? label,
+              payload.nativeProvider === "discord" ? 45 : 2_000,
+            ) || "Response",
           maxLength: field.maxLength,
           multiline: field.inputType === "text",
           optional: !field.required,

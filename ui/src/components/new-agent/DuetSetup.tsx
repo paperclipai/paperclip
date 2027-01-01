@@ -36,7 +36,7 @@ function DuetInvitationForm({ companyId, companyName, userId, name, setName, onB
   const cache = useQueryClient();
   const formId = useId();
   // Keep the selected invitation mounted when a completed hire leaves the resumable list.
-  const [invitation, setInvitation] = useState<DuetInvitation | null>(null);
+  const [invitation, setInvitation] = useState<(DuetInvitation & { prepareInitialCode: boolean }) | null>(null);
   const resume = useQuery({
     queryKey: ["duet-invitation", companyId, userId],
     queryFn: ({ signal }) => duetInvitationsApi.resume(companyId, signal),
@@ -44,17 +44,21 @@ function DuetInvitationForm({ companyId, companyName, userId, name, setName, onB
     staleTime: 0,
   });
   useEffect(() => {
-    if (resume.isSuccess && resume.isFetchedAfterMount && resume.data) setInvitation(current => current ?? resume.data);
+    const existing = resume.data;
+    if (resume.isSuccess && resume.isFetchedAfterMount && existing) {
+      setInvitation(current => current ?? { ...existing, prepareInitialCode: false });
+    }
   }, [resume.isSuccess, resume.isFetchedAfterMount, resume.data]);
   const create = useMutation({
     mutationFn: () => duetInvitationsApi.create(companyId, name.trim()),
     onSuccess: result => {
-      setInvitation(result);
+      setInvitation({ ...result, prepareInitialCode: result.binding === null });
       void cache.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
     },
   });
   if (invitation) return <DuetConnectionPanel companyId={companyId} userId={userId} agentId={invitation.agent.id}
-    invite={{ agentName: invitation.agent.name, companyName, approvalId: invitation.approvalId, onClose }} />;
+    invite={{ agentName: invitation.agent.name, companyName, approvalId: invitation.approvalId,
+      prepareInitialCode: invitation.prepareInitialCode, onClose }} />;
 
   const error = resume.error ?? create.error;
   const loaded = resume.isSuccess && resume.isFetchedAfterMount && !resume.data;

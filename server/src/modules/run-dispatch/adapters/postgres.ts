@@ -4,6 +4,7 @@ import { notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "../../
 import { hasRequiredWorkspaceRecovery } from "../../../services/workspace-restore-recovery-state.js";
 import { readNativeWorkspaceSyncReference } from "../../../services/native-runtime/native-workspace-sync.js";
 import { isPreDispatchExecutionWaitVerified } from "../../../services/pre-dispatch-execution-wait.js";
+import { executionRecoveryWait } from "../../../services/deferred-execution-wait.js";
 import { isAgentDirectoryPreparationWait } from "../../../services/pre-dispatch-execution-evidence.js";
 import { isUserCommentContinuationReason } from "../../../services/explicit-native-continuation.js";
 import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../../../lib/queued-comment-context.js";
@@ -107,7 +108,9 @@ import {
   allowsIssueInteractionWake,
   deriveCommentId,
   isNonAssigneeWorkspaceBusyRetry,
+  isPreparationWaitRetryReason,
   isResolvedInteractionContinuationWakeContext,
+  wasAdmittedAsNonAssignee,
 } from "../domain/wake-context.js";
 import type {
   CancelStaleQueuedRunInput,
@@ -263,7 +266,7 @@ function statusEffect(run: HeartbeatRun, previousStatus: string | null): PostCom
 
 export function createPostgresRunDispatchAdapter(
   db: Db,
-): ScheduledRetryReader & RunDispatchWriter {
+): ScheduledRetryReader & RunDispatchWriter & { canClaimLockedAssignment(run: HeartbeatRun): Promise<boolean> } {
   const budgets = budgetService(db);
   const treeControlSvc = issueTreeControlService(db);
   const issuesSvc = issueService(db);
@@ -691,7 +694,10 @@ export function createPostgresRunDispatchAdapter(
         agentId: run.agentId,
         conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
         responsibleUserId: run.responsibleUserId,
-        contextSnapshot: parseObject(run.contextSnapshot),
+        // The successor of this wait keeps the authority its run was admitted with (`preparationWaitDeferredWhileAssignee`).
+        contextSnapshot: { ...parseObject(run.contextSnapshot),
+          ...(isPreparationWaitRetryReason(input.retryReasonOverride) && wasAdmittedAsNonAssignee(run)
+            ? { preparationWaitDeferredWhileAssignee: false } : {}) },
         scheduledRetryReason: run.scheduledRetryReason,
         retryReasonOverride: input.retryReasonOverride,
         wakeupRequestId: run.wakeupRequestId,
@@ -1331,8 +1337,7 @@ export function createPostgresRunDispatchAdapter(
     const [deferred] = await tx.update(agentWakeupRequests).set({
       status: "deferred_issue_execution", runId: null, claimedAt: null, finishedAt: null, error: null,
       payload: withQueuedCommentIdsInWakePayload({ ...payload, _paperclipWakeContext: context,
-        executionWait: { ...parseObject(run.resultJson?.executionWait), reason: "execution_recovery",
-          message: "Waiting for execution recovery. Your message is saved." } }, commentIds), updatedAt: now,
+        executionWait: { ...parseObject(run.resultJson?.executionWait), ...executionRecoveryWait() } }, commentIds), updatedAt: now,
     }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, run.companyId),
       eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.runId, receiptRunId),
       inArray(agentWakeupRequests.status, origin ? ["cancelled", "skipped"] : ["queued", "claimed"])))
@@ -1910,6 +1915,12 @@ export function createPostgresRunDispatchAdapter(
               SELECT 1 FROM ${budgetPolicies} AS bp
               WHERE bp.company_id = ${input.companyId}::uuid
                 AND bp.is_active = true
+                AND (
+                  bp.scope_type = 'company'
+                  OR (bp.scope_type = 'agent' AND bp.scope_id = ${agentId}::uuid)
+                  OR (${projectId !== null} AND bp.scope_type = 'project' AND bp.scope_id = ${projectId}::uuid)
+                  OR bp.scope_type NOT IN ('company', 'agent', 'project')
+                )
             )
             AND NOT EXISTS (
               SELECT 1 FROM ${budgetIncidents} AS bi
@@ -2124,6 +2135,11 @@ export function createPostgresRunDispatchAdapter(
     nextScheduledRetryAt,
     listDueRetries,
     cancelStaleQueuedRun,
+    async canClaimLockedAssignment(run) {
+      if (run.status !== "queued" || run.invocationSource !== "assignment" || run.contextSnapshot?.workspaceReconstructionActionId) return false;
+      const { facts, decision } = await decideCurrentRunStaleness(db, run, new Date());
+      return !!facts && !facts.isInteractionWake && !decision.stale;
+    },
     dispatchResolvedInteractionIfCurrent,
     promoteOrCancelDueRetry,
   };

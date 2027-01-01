@@ -322,6 +322,8 @@ interface ActorMiddlewareOptions {
 
 const publicRoutineWebhookPath = /^\/api\/routine-triggers\/public\/[a-f0-9]{24}\/fire\/?$/i;
 
+const publicChatWebhookPath = /^\/api\/chat-webhooks\/[A-Za-z0-9_-]{43}\/(?:slack|github|telegram|microsoft-teams)\/?$/;
+
 const publicMcpGatewayProtocolPath = /^\/mcp\/gateways\/gw_[a-f0-9]{32}\/?$/i;
 
 export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHandler {
@@ -368,9 +370,13 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
           }
         : { type: "none", source: "none" };
 
-    // Routine ingress authenticates its own bearer/signature. Never interpret
-    // webhook credentials as agent keys or attach an ambient browser session.
-    if (req.method === "POST" && publicRoutineWebhookPath.test(req.path)) {
+    // Routine and chat webhook ingress authenticate their own provider bearer/signature.
+    // Never interpret webhook credentials (such as Microsoft Bot Framework JWTs) as
+    // Paperclip agent keys or attach an ambient browser session.
+    if (
+      req.method === "POST" &&
+      (publicRoutineWebhookPath.test(req.path) || publicChatWebhookPath.test(req.path))
+    ) {
       req.actor = { type: "none", source: "none" };
       next();
       return;

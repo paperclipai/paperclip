@@ -101,7 +101,7 @@ export interface InstanceExperimentalSettings {
   enableArtifactsV1: boolean;
   /** @deprecated Compatibility key only. Classic Task Interface has been removed. */
   enableClassicTaskInterface: boolean;
-  /** Require Cmd/Ctrl+Enter to submit task replies and new tasks. */
+  /** Instance default for people who have not set their personal send shortcut (WorkspacePreference.submitWithModEnter). */
   enableLegacyComposerSubmit: boolean;
   enableIssuePlanDecompositions: boolean;
   enableExperimentalFileViewer: boolean;

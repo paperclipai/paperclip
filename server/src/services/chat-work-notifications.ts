@@ -31,6 +31,8 @@ export const CHAT_ACTION_QUEUES = {
   slack_session_sync: DELIVERY_QUEUES.chatSessionSyncs,
   slack_board_message: DELIVERY_QUEUES.chatBoardMessages,
   teams_board_message: DELIVERY_QUEUES.chatBoardMessages,
+  telegram_board_message: DELIVERY_QUEUES.chatBoardMessages,
+  discord_board_message: DELIVERY_QUEUES.chatBoardMessages,
   slash_task_start: DELIVERY_QUEUES.chatTaskStarts,
   receipt_reaction: DELIVERY_QUEUES.chatReceiptReactions,
   slack_session_stop: DELIVERY_QUEUES.chatSessionStops,

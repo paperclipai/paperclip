@@ -184,6 +184,10 @@ impl AcpxEventScope {
             ));
         }
 
+        if self.active_turn_id.is_none() && is_turnless_workflow_update(event) {
+            return Ok(());
+        }
+
         let turn_id = event.turn_id.as_deref().ok_or_else(|| {
             LocalRunnerError::invalid("ACPX sidecar event omitted its turn binding")
         })?;
@@ -197,6 +201,20 @@ impl AcpxEventScope {
             )),
         }
     }
+}
+
+/// Whether the sidecar reports progress of a background workflow that outlived
+/// its turn. No other event may omit its turn. The session admits one only
+/// while it waits for the provider's own next turn, and drops it otherwise.
+pub(crate) fn is_turnless_workflow_update(event: &AcpxSidecarEvent) -> bool {
+    event.event_type == GeneratedAcpxSidecarEventType::RuntimeRichEvent
+        && event.turn_id.is_none()
+        && event
+            .payload
+            .get("eventType")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|event_type| event_type.starts_with("delegation."))
+        && event.payload.pointer("/payload/workflow").is_some()
 }
 
 #[cfg(test)]

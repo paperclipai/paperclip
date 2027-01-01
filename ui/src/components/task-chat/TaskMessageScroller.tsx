@@ -4,7 +4,7 @@ import { cn } from "@/lib/utils";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { ArrowDown } from "lucide-react";
 import { parseCssTimeMs } from "./motion-tokens";
-import { highlightDeepLinkedMessage, taskChatHashAnchor, useTaskChatScrollNavigation } from "./scroll-navigation";
+import { findElementByIdWithin, highlightDeepLinkedMessage, taskChatHashAnchor, useTaskChatScrollNavigation } from "./scroll-navigation";
 import { useTranscriptEntryFocus } from "./TranscriptEntryFocus";
 
 const PIN_THRESHOLD_PX = 48;
@@ -366,7 +366,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
       initialPositionApplied.current = false;
       pendingHashTarget.current = taskChatHashAnchor(navigation.hash ?? "");
     }
-    const target = pendingHashTarget.current ? document.getElementById(pendingHashTarget.current) : null;
+    const target = pendingHashTarget.current ? findElementByIdWithin(el, pendingHashTarget.current) : null;
     if (el && el.clientHeight > 0 && navigation.ready &&
       (!initialPositionApplied.current || (target && el.contains(target)))) {
       const top = navigation.initialPosition(el, el.getBoundingClientRect().top, el.scrollTop, { restore: !initialPositionApplied.current });

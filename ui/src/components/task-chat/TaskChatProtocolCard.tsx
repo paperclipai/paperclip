@@ -1125,7 +1125,7 @@ function ResourceCard({
       ? {
           ...subjectFromDocumentSummary(item.document),
           ...(item.document.latestRevisionNumber != null
-            ? { sizeLabel: `Rev ${item.document.latestRevisionNumber}` }
+            ? { sizeLabel: item.byline ?? `Rev ${item.document.latestRevisionNumber}` }
             : {}),
         }
       : { kind: item.resourceKind === "document" ? ("document" as const) : ("file" as const), title: item.title };

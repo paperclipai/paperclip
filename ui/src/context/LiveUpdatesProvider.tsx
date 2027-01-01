@@ -4,7 +4,7 @@ import { RUN_STARTUP_STAGES, resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD
 import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
 import { createLiveQueryRecovery } from "../lib/live-query-recovery";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "../lib/issueChatBootstrapCache";
-import { invalidateCommentInputFacts } from "../lib/issue-chat-history-queries";
+import { invalidateCommentInputFacts, recentIssueRunWindowQueryKey } from "../lib/issue-chat-history-queries";
 import { isLiveReconciledQuery, isVisibilityReconciledQuery } from "../lib/live-reconcile";
 import { isRestoredSavedRead } from "../lib/persisted-query-cache";
 import {
@@ -74,6 +74,7 @@ import type {
   IssueComment,
   IssueRecentComments,
   LiveEvent,
+  ProjectChatTaskPage,
   ProjectChatTimelinePage,
 } from "@paperclipai/shared";
 import type { RunForIssue } from "../api/activity";
@@ -190,6 +191,7 @@ export function useTaskRunLiveUpdates(scope: {
   issueId: string | null | undefined;
   issueQueryRef: string;
   assigneeAgentId: string | null | undefined;
+  reconcileOnFirstConnect?: boolean;
 }): boolean {
   const connected = useHasCompanyLiveConnection(scope.companyId);
   const queryClient = useQueryClient();
@@ -263,7 +265,7 @@ export function useTaskRunLiveUpdates(scope: {
         if (hasCompanyLiveRunMismatch(state.dataUpdatedAt)) return false;
         return Date.now() - state.dataUpdatedAt < ISSUE_CHAT_BOOTSTRAP_FRESH_MS;
       };
-      if (reconnectedAfterDisconnect) {
+      if (reconnectedAfterDisconnect || (transitionedToConnected && scope.reconcileOnFirstConnect)) {
         refreshRuns();
       } else if (transitionedToConnected) {
         for (const queryKey of [queryKeys.issues.liveRuns(scope.issueQueryRef), queryKeys.issues.activeRun(scope.issueQueryRef)]) {
@@ -292,7 +294,7 @@ export function useTaskRunLiveUpdates(scope: {
       }
     }
     return () => { owner.active = false; };
-  }, [connected, queryClient, refreshRuns, scope.companyId, scope.issueId, scope.issueQueryRef, scope.assigneeAgentId]);
+  }, [connected, queryClient, refreshRuns, scope.companyId, scope.issueId, scope.issueQueryRef, scope.assigneeAgentId, scope.reconcileOnFirstConnect]);
   useCompanyLiveEvent((event) => {
     if (event.companyId !== scope.companyId || !scope.issueId ||
       (event.type !== "heartbeat.run.queued" && event.type !== "heartbeat.run.status")) return;
@@ -300,7 +302,26 @@ export function useTaskRunLiveUpdates(scope: {
     const matches = issueId
       ? issueId === scope.issueId || issueId === scope.issueQueryRef
       : true;
-    if (!matches) return;
+    if (!matches) {
+      if (event.type !== "heartbeat.run.status" || !scope.assigneeAgentId ||
+        readString(event.payload.agentId) !== scope.assigneeAgentId ||
+        !TERMINAL_RUN_STATUSES.has(readString(event.payload.status) ?? "")) return;
+      const owner = refreshOwner.current;
+      const queryKey = queryKeys.issues.liveRuns(scope.issueQueryRef);
+      const refreshWaitingPickup = () => {
+        if (!owner?.active) return;
+        const runs = queryClient.getQueryData<LiveRunForIssue[]>(queryKey);
+        if (runs?.some(run => run.agentId === scope.assigneeAgentId && run.status === "queued" &&
+          run.execution?.manualPickup && run.execution.agentQueue)) refreshRuns();
+      };
+      const query = queryClient.getQueryCache().find({ queryKey });
+      if (query?.state.fetchStatus === "fetching" && query.promise) {
+        void query.promise.catch(() => undefined).then(refreshWaitingPickup);
+      } else {
+        refreshWaitingPickup();
+      }
+      return;
+    }
     const visible = resolveVisibleIssueRouteContext(queryClient, location.pathname);
     refreshRuns(Boolean(visible?.issueRefs.has(scope.issueQueryRef) && runEventMatchesVisibleIssue(visible, event.payload)));
   });
@@ -767,6 +788,34 @@ function runEventMatchesVisibleIssue(context: VisibleIssueRouteContext, payload:
     Boolean(agentId && context.assigneeAgentId && agentId === context.assigneeAgentId);
 }
 
+function clearSettledIssueRunCache(queryClient: QueryClient, issueRef: string, runId: string) {
+  const liveKey = queryKeys.issues.liveRuns(issueRef);
+  const activeKey = queryKeys.issues.activeRun(issueRef);
+  const detailKey = queryKeys.issues.detail(issueRef);
+  const liveRuns = queryClient.getQueryData<LiveRunForIssue[]>(liveKey);
+  const activeRun = queryClient.getQueryData<ActiveRunForIssue | null>(activeKey);
+  const issue = queryClient.getQueryData<Issue>(detailKey);
+  const nextLive = removeLiveRunById(liveRuns, runId);
+  const nextActive = activeRun?.id === runId ? null : activeRun;
+  const nextIssue = clearIssueExecutionRun(issue, runId);
+  if (nextLive === liveRuns && nextActive === activeRun && nextIssue === issue) return;
+
+  const liveFetching = queryClient.getQueryState(liveKey)?.fetchStatus === "fetching";
+  const activeFetching = queryClient.getQueryState(activeKey)?.fetchStatus === "fetching";
+  if (liveFetching) void queryClient.cancelQueries({ queryKey: liveKey, exact: true });
+  if (activeFetching) void queryClient.cancelQueries({ queryKey: activeKey, exact: true });
+  if (nextIssue !== issue && queryClient.getQueryState(detailKey)?.fetchStatus === "fetching") {
+    void queryClient.cancelQueries({ queryKey: detailKey, exact: true });
+  }
+  if (nextLive !== liveRuns || (liveFetching && nextLive === undefined)) {
+    queryClient.setQueryData(liveKey, nextLive ?? []);
+  }
+  if (nextActive !== activeRun || (activeFetching && nextActive === undefined)) {
+    queryClient.setQueryData(activeKey, nextActive ?? null);
+  }
+  if (nextIssue !== issue) queryClient.setQueryData(detailKey, nextIssue);
+}
+
 function invalidateVisibleIssueRunQueries(
   queryClient: QueryClient,
   pathname: string,
@@ -792,20 +841,7 @@ function invalidateVisibleIssueRunQueries(
       queryClient.invalidateQueries({
         queryKey: queryKeys.issues.comments(issueRef),
       });
-      queryClient.setQueryData(
-        queryKeys.issues.liveRuns(issueRef),
-        (current: LiveRunForIssue[] | undefined) =>
-          removeLiveRunById(current, runId),
-      );
-      queryClient.setQueryData(
-        queryKeys.issues.activeRun(issueRef),
-        (current: ActiveRunForIssue | null | undefined) =>
-          current?.id === runId ? null : current,
-      );
-      queryClient.setQueryData(
-        queryKeys.issues.detail(issueRef),
-        (current: Issue | undefined) => clearIssueExecutionRun(current, runId),
-      );
+      clearSettledIssueRunCache(queryClient, issueRef, runId);
     }
   }
 
@@ -826,6 +862,26 @@ function invalidateVisibleIssueRunQueries(
     }
   }
   return true;
+}
+
+function refreshUnfocusedChatOnRunEnd(
+  queryClient: QueryClient,
+  pathname: string,
+  payload: Record<string, unknown>,
+) {
+  const { visible, focused } = getPageVisibility();
+  if (!visible || focused || !toCompanyRelativePath(pathname).startsWith("/chats/")) return;
+  const chat = resolveVisibleIssueRouteContext(queryClient, pathname, { isForegrounded: true });
+  if (!chat) return;
+  const issueId = readString(payload.issueId) ?? readString(payload.taskId);
+  const runId = readString(payload.runId);
+  const matches = issueId ? chat.issueRefs.has(issueId) : runId && chat.runIds.has(runId);
+  if (!matches) return;
+  if (runId) {
+    for (const issueRef of chat.issueRefs) clearSettledIssueRunCache(queryClient, issueRef, runId);
+  }
+  void queryClient.invalidateQueries({ queryKey: recentIssueRunWindowQueryKey(chat.routeIssueRef), exact: true });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(chat.routeIssueRef), exact: true });
 }
 
 function invalidateCachedQueriesOnly(
@@ -1378,10 +1434,145 @@ function refreshMentionPoolForActivity(
 }
 
 const TASK_INDEX_REFRESH_WINDOW_MS = 30_000;
+const PROJECT_ISSUE_LIST_AMBIGUOUS_WINDOW_MS = 30_000;
+const PROJECT_ISSUE_LIST_MEMBERSHIP_ACTIONS = new Set([
+  "issue.created",
+  "issue.deleted",
+  "issue.updated",
+  "issue.restored",
+  "issue.inbox_archived",
+  "issue.inbox_unarchived",
+]);
 const taskIndexRefreshes = new WeakMap<
   object,
   Map<string, { lastRequestedAt: number; timer: ReturnType<typeof setTimeout> | null }>
 >();
+const projectIssueListRefreshes = new WeakMap<
+  object,
+  Map<string, { lastRequestedAt: number; timer: ReturnType<typeof setTimeout> | null }>
+>();
+
+function issueItemsContainEntity(items: unknown[], entityId: string): boolean {
+  return items.some((entry) => {
+    const record = readRecord(entry);
+    if (!record) return false;
+    return readString(record.id) === entityId || readString(record.identifier) === entityId;
+  });
+}
+
+function cachedProjectIssuesContainEntity(data: unknown, entityId: string): boolean {
+  if (Array.isArray(data)) return issueItemsContainEntity(data, entityId);
+  const record = readRecord(data);
+  if (!record) return false;
+  if (Array.isArray(record.items) && issueItemsContainEntity(record.items, entityId)) return true;
+  if (Array.isArray(record.pages)) {
+    return record.pages.some((page) => {
+      if (Array.isArray(page)) return issueItemsContainEntity(page, entityId);
+      const pageRecord = readRecord(page);
+      return Boolean(pageRecord && Array.isArray(pageRecord.items) && issueItemsContainEntity(pageRecord.items, entityId));
+    });
+  }
+  return false;
+}
+
+function refreshProjectIssueListsForActivity(
+  queryClient: QueryClient,
+  companyId: string,
+  payload: Record<string, unknown>,
+  ownActivity: boolean,
+) {
+  const cache = typeof queryClient.getQueryCache === "function" ? queryClient.getQueryCache() : null;
+  if (!cache || typeof cache.findAll !== "function") return;
+  const projectQueries = cache.findAll({ queryKey: [...queryKeys.issues.list(companyId), "project"] });
+  if (projectQueries.length === 0) return;
+
+  const action = readString(payload.action);
+  const entityId = readString(payload.entityId);
+  const details = readRecord(payload.details);
+  const previous = readRecord(details?._previous);
+
+  const targetProjectIds = new Set<string>();
+  for (const candidate of [
+    readString(payload.projectId),
+    readString(payload.conversationProjectId),
+    readString(details?.projectId),
+    readString(previous?.projectId),
+    readString(details?.previousProjectId),
+  ]) {
+    if (candidate) targetProjectIds.add(candidate);
+  }
+
+  const hasExplicitProjectScope =
+    targetProjectIds.size > 0 ||
+    (details !== null && ("projectId" in details || "previousProjectId" in details)) ||
+    (previous !== null && "projectId" in previous);
+
+  const canAffectMembership = action !== null && PROJECT_ISSUE_LIST_MEMBERSHIP_ACTIONS.has(action);
+
+  let refreshMap = projectIssueListRefreshes.get(cache);
+  if (!refreshMap) {
+    refreshMap = new Map();
+    projectIssueListRefreshes.set(cache, refreshMap);
+  }
+
+  for (const query of projectQueries) {
+    const projectId = readString(query.queryKey[3]);
+    if (!projectId) continue;
+
+    // Key per cached query (queryHash) so invalidating one query for a project
+    // (e.g. an inactive unfiltered cache hit) never cancels a pending calm
+    // refresh scheduled for another active query (e.g. a search view).
+    const refreshKey = query.queryHash;
+    const directMatch =
+      targetProjectIds.has(projectId) ||
+      (entityId !== null && cachedProjectIssuesContainEntity(query.state.data, entityId));
+
+    if (directMatch) {
+      const existing = refreshMap.get(refreshKey);
+      if (existing) {
+        if (existing.timer !== null) {
+          clearTimeout(existing.timer);
+          existing.timer = null;
+        }
+        existing.lastRequestedAt = Date.now();
+      }
+      queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true });
+      continue;
+    }
+
+    if (hasExplicitProjectScope || !canAffectMembership) continue;
+
+    if (ownActivity) {
+      const existing = refreshMap.get(refreshKey);
+      if (existing) {
+        if (existing.timer !== null) {
+          clearTimeout(existing.timer);
+          existing.timer = null;
+        }
+        existing.lastRequestedAt = Date.now();
+      }
+      queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true });
+      continue;
+    }
+
+    if (query.getObserversCount() === 0) {
+      queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true, refetchType: "none" });
+      continue;
+    }
+
+    const state = refreshMap.get(refreshKey) ?? { lastRequestedAt: 0, timer: null };
+    refreshMap.set(refreshKey, state);
+    if (state.timer !== null) continue;
+    const lastRefresh = Math.max(query.state.dataUpdatedAt, state.lastRequestedAt);
+    const wait = Math.max(0, lastRefresh + PROJECT_ISSUE_LIST_AMBIGUOUS_WINDOW_MS - Date.now());
+    const targetQueryKey = query.queryKey;
+    state.timer = setTimeout(() => {
+      state.timer = null;
+      state.lastRequestedAt = Date.now();
+      queryClient.invalidateQueries({ queryKey: targetQueryKey, exact: true });
+    }, wait);
+  }
+}
 
 function refreshTaskIndexForActivity(queryClient: QueryClient, companyId: string, ownActivity: boolean) {
   const queryKey = queryKeys.issues.listIndex(companyId);
@@ -1778,13 +1969,12 @@ function clearPendingChatDecisionPanelInvalidations(
   pendingScopedPanelSettles.delete(queryClient);
 }
 
-function isProjectChatTasksQueryKey(queryKey: readonly unknown[], companyId: string, projectId?: string | null): boolean {
+function isProjectChatTasksQueryKey(queryKey: readonly unknown[], companyId: string): boolean {
   return (
     queryKey[0] === "issues" &&
     queryKey[1] === companyId &&
     queryKey[2] === "project" &&
-    queryKey[4] === "chat-tasks" &&
-    (!projectId || queryKey[3] === projectId)
+    queryKey[4] === "chat-tasks"
   );
 }
 
@@ -1794,10 +1984,15 @@ function invalidateProjectChatTasks(
   payload?: Record<string, unknown>,
 ) {
   const projectId = readString(payload?.projectId);
+  const issueId = readString(payload?.issueId);
   const filters = {
     queryKey: ["issues", companyId, "project"] as const,
-    predicate: (query: { queryKey: readonly unknown[] }) =>
-      isProjectChatTasksQueryKey(query.queryKey, companyId, projectId),
+    predicate: ({ queryKey, state }: { queryKey: readonly unknown[]; state: { data?: unknown } }) => {
+      if (!isProjectChatTasksQueryKey(queryKey, companyId)) return false;
+      if (!projectId || queryKey[3] === projectId) return true;
+      const pages = (state.data as InfiniteData<ProjectChatTaskPage> | undefined)?.pages ?? [];
+      return Boolean(issueId) && pages.some((page) => page.items.some((task) => task.issueId === issueId));
+    },
   };
   const cache = typeof queryClient.getQueryCache === "function" ? queryClient.getQueryCache() : null;
   const fetchingPromises: Array<Promise<unknown>> = [];
@@ -1935,6 +2130,8 @@ const ISSUE_DOCUMENT_ACTIVITY_ACTIONS = new Set([
   "issue.document_updated",
   "issue.document_restored",
   "issue.document_deleted",
+  "issue.document_locked",
+  "issue.document_unlocked",
 ]);
 const ISSUE_DOCUMENT_ANNOTATION_ACTIVITY_ACTIONS = new Set([
   "issue.document_annotation_thread_created",
@@ -1944,6 +2141,7 @@ const ISSUE_DOCUMENT_ANNOTATION_ACTIVITY_ACTIONS = new Set([
   "issue.document_annotation_thread_resolved",
   "issue.document_annotation_thread_reopened",
   "issue.document_annotation_remapped",
+  "issue.document_suggestion_updated",
 ]);
 const ROUTINE_DOCUMENT_ANNOTATION_ACTIVITY_ACTIONS = new Set([
   "routine.document_annotation_thread_created",
@@ -2166,6 +2364,7 @@ function buildRunStatusToast(
     errorCode === "workspace_busy" ||
     errorCode === "agent_directory_busy" ||
     errorCode === "workspace_runtime_updating" ||
+    errorCode === "workspace_runtime_capacity_unavailable" ||
     errorCode === "runner_revision_mismatch"
   ) {
     return null;
@@ -2639,6 +2838,18 @@ function invalidateActivityQueries(
     queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
   }
 
+  if (
+    entityType === "company_secret_proposal" ||
+    action?.startsWith("secret.proposal.") ||
+    (action?.startsWith("issue.thread_interaction_") &&
+      readString(details?.serverOwnedPayload) === "secretProposal")
+  ) {
+    queryClient.invalidateQueries({ queryKey: ["secret-proposals", companyId] });
+    if (action === "secret.proposal.approved") {
+      queryClient.invalidateQueries({ queryKey: queryKeys.secrets.list(companyId) });
+    }
+  }
+
   if (action?.startsWith("primary_agent.") || action?.startsWith("agent.") || action?.startsWith("resource_membership.")) {
     queryClient.invalidateQueries({ queryKey: ["primary-agent", companyId] });
   }
@@ -2671,6 +2882,7 @@ function invalidateActivityQueries(
       queryKey: queryKeys.issues.list(companyId),
       predicate: excludingQueryKeys(...issueListBroadcastExclusions(companyId)),
     });
+    refreshProjectIssueListsForActivity(queryClient, companyId, payload, ownActorActivity);
     // Refresh only cached routine history queries that already list this issue,
     // leaving routine history untouched on unrelated company-wide issue updates
     // (new runs invalidate ["routines"] via routine_run events).
@@ -3221,6 +3433,9 @@ function handleLiveEvent(
     markNonVisibleIssueRunQueriesStale(queryClient, expectedCompanyId, payload, visibleRefs);
     if (event.type === "heartbeat.run.status") {
       const runStatus = String(payload.status);
+      if (TERMINAL_RUN_STATUSES.has(runStatus)) {
+        refreshUnfocusedChatOnRunEnd(queryClient, pathname, payload);
+      }
       if (!unchangedActiveStatus) {
         invalidateChatDecisionPanels(queryClient, expectedCompanyId, { entityType: "issue", entityId: payload.issueId, action: event.type });
       }

@@ -4,7 +4,7 @@ import { chatCredentialRotationId, connectionIntentService, savedChatSetupPath }
 import { companies } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { requiredConnectionUserAction, filterConnectionManagementRows, connectionManagementGuard, connectionRequestContext, connectionRequestUserId } from "./connection-management-authz.js";
-import { slackTestMessageSchema, slackRegistrationSchema, slackSetupActionSchema, slackManagedProvisionSchema } from "@paperclipai/shared";
+import { slackTestMessageSchema, slackRegistrationSchema, slackSetupActionSchema, slackManagedProvisionSchema, telegramTestMessageSchema } from "@paperclipai/shared";
 import { isCrossSiteOAuthCallbackNavigation, oauthCallbackInterstitialHtml } from "../lib/oauth-browser-return.js";
 import { classifyServerConnectionError, emitConnectionError } from "../services/connector-telemetry.js";
 import {
@@ -350,6 +350,23 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     res.set("Cache-Control", "no-store");
     res.json(await service.sendSlackTestMessage(endpointId(req), slackActor(req), req.body));
   });
+  router.post("/chat-endpoints/:endpointId/telegram/test-message", managementGuard("connections:test", "POST /chat-endpoints/:endpointId/telegram/test-message"), validate(telegramTestMessageSchema), async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
+    if (!(await assertEndpointManagementAccess(req, res))) return;
+    res.set("Cache-Control", "no-store");
+    const actorUserId = req.actor.type === "board" ? req.actor.userId : null;
+    if (!actorUserId) {
+      throw forbidden("A signed-in Paperclip user is required");
+    }
+    res.json(await service.sendTelegramTestMessage(endpointId(req), { userId: actorUserId }, req.body));
+  });
+  router.post("/chat-endpoints/:endpointId/telegram/sync-avatar", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/telegram/sync-avatar"), async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
+    if (!(await assertEndpointManagementAccess(req, res))) return;
+    res.set("Cache-Control", "no-store");
+    const actorUserId = req.actor.type === "board" ? req.actor.userId : null;
+    res.json(await service.syncTelegramAvatar(endpointId(req), actorUserId ?? undefined));
+  });
   router.post("/chat-endpoints/:endpointId/slack/registration", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/slack/registration"), validate(slackRegistrationSchema), async (req, res) => {
     assertSupportSessionMayMintCredentials(req.actor);
     if (!(await assertEndpointManagementAccess(req, res))) return;
@@ -608,6 +625,69 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
       );
       res.set("X-Content-Type-Options", "nosniff");
       res.status(200).send(pkg.zip);
+    },
+  );
+
+  router.post(
+    "/chat-endpoints/:endpointId/discord/channels/refresh",
+    managementGuard(
+      "connections:configure",
+      "POST /chat-endpoints/:endpointId/discord/channels/refresh",
+    ),
+    validate(noFieldsBodySchema),
+    async (req, res) => {
+      if (!(await assertEndpointManagementAccess(req, res))) return;
+      res.set("Cache-Control", "no-store");
+      res.json(
+        await service.refreshDiscordChannels(
+          endpointId(req),
+          actorUserId(req),
+          connectionRequestContext(req),
+        ),
+      );
+    },
+  );
+
+  router.post(
+    "/chat-endpoints/:endpointId/discord/avatar",
+    managementGuard(
+      "connections:configure",
+      "POST /chat-endpoints/:endpointId/discord/avatar",
+    ),
+    validate(noFieldsBodySchema),
+    async (req, res) => {
+      if (!(await assertEndpointManagementAccess(req, res))) return;
+      res.set("Cache-Control", "no-store");
+      res.json(
+        await service.syncDiscordBotAvatar(
+          endpointId(req),
+          actorUserId(req),
+          connectionRequestContext(req),
+        ),
+      );
+    },
+  );
+
+  router.get(
+    "/chat-endpoints/:endpointId/discord/avatar.png",
+    managementGuard(
+      "connections:read",
+      "GET /chat-endpoints/:endpointId/discord/avatar.png",
+    ),
+    async (req, res) => {
+      if (!(await assertEndpointManagementAccess(req, res))) return;
+      const rendered = await service.renderDiscordAvatarForEndpoint(
+        endpointId(req),
+        connectionRequestContext(req),
+      );
+      res.set("Cache-Control", "no-store");
+      res.set("Content-Type", "image/png");
+      res.set(
+        "Content-Disposition",
+        `attachment; filename="${rendered.filename.replace(/"/g, "")}"`,
+      );
+      res.set("X-Content-Type-Options", "nosniff");
+      res.status(200).send(rendered.png);
     },
   );
 

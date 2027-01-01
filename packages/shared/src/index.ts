@@ -550,7 +550,9 @@ export {
   SYSTEM_ISSUE_DOCUMENT_KEYS,
   isSystemIssueDocumentKey,
   ISSUE_REFERENCE_SOURCE_KINDS,
+  DOCUMENT_ANNOTATION_THREAD_KINDS,
   DOCUMENT_ANNOTATION_THREAD_STATUSES,
+  DOCUMENT_SUGGESTION_OUTCOMES,
   DOCUMENT_ANNOTATION_COMMENT_REACTIONS,
   DOCUMENT_ANNOTATION_ANCHOR_STATES,
   DOCUMENT_ANNOTATION_ANCHOR_CONFIDENCES,
@@ -780,7 +782,9 @@ export {
   type IssueTreeHoldStatus,
   type SystemIssueDocumentKey,
   type IssueReferenceSourceKind,
+  type DocumentAnnotationThreadKind,
   type DocumentAnnotationThreadStatus,
+  type DocumentSuggestionOutcome,
   type DocumentAnnotationCommentReactionName,
   type DocumentAnnotationAnchorState,
   type DocumentAnnotationAnchorConfidence,
@@ -1230,10 +1234,14 @@ export type {
   CreateDocumentAnnotationThreadRequest,
   DocumentAnnotationAnchorRemapSnapshot,
   DocumentAnnotationAnchorSelector,
+  DocumentSuggestionPatch,
+  AcceptedDocumentSuggestion,
+  DocumentSuggestionPatchInput,
   DocumentAnnotationAnchorSnapshot,
   DocumentAnnotationComment,
   DocumentAnnotationCommentReactionActor,
   DocumentAnnotationCommentReactionSummary,
+  DocumentQuestion,
   DocumentAnnotationTextPositionSelector,
   DocumentAnnotationTextQuoteSelector,
   DocumentAnnotationThread,
@@ -1652,6 +1660,7 @@ export type {
   SecretProposalKind,
   SecretProposalStatus,
   SecretProposalAgentRef,
+  SecretProposalUserRef,
   SecretProposalIssueRef,
   SecretProposalView,
   ApproveSecretProposalInput,
@@ -1727,6 +1736,9 @@ export type {
   ToolAppAttentionReason,
   ToolAppsAttentionResponse,
   ToolConnectionReviewCounts,
+  ToolActionRequestAgentSummary,
+  ToolActionRequestUserSummary,
+  ToolActionRequestTaskSummary,
   ToolActionRequestListItem,
   ToolActionRequestsResponse,
   ToolConnectionActivityResponse,
@@ -1994,6 +2006,14 @@ export {
 } from "./document-anchors.js";
 
 export {
+  applyDocumentSuggestion,
+  applyDocumentSuggestions,
+  createDocumentSuggestionPatch,
+  locateDocumentSuggestion,
+  type LocateDocumentSuggestionResult,
+} from "./document-suggestions.js";
+
+export {
   formatExternalObjectMentionSourceLabel,
   type ExternalObjectCanonicalIdentity,
   type ExternalObjectCanonicalUrl,
@@ -2010,8 +2030,14 @@ export {
   upsertSidebarPinnedNavigationSchema,
   type UpsertSidebarPinnedNavigation,
   isSidebarPinKeyForCompany,
+  parseAgentChatPinKey,
+  isAgentChatPinKey,
+  pruneStaleAgentChatPins,
+  countAgentChatPins,
+  capAgentChatPins,
   SIDEBAR_PIN_KEY_MAX_LENGTH,
   SIDEBAR_PINS_MAX,
+  SIDEBAR_PINNED_AGENTS_MAX,
 } from "./validators/sidebar-preferences.js";
 export {
   importRecentTasksSchema,
@@ -3202,6 +3228,7 @@ export { isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "./retired
 
 export * from "./slack-tools.js";
 export * from "./microsoft-teams-tools.js";
+export * from "./telegram-tools.js";
 
 export { MEMORY_CONNECTOR_IDS, isMemoryConnectorId, type MemoryConnectorId } from "./memory-connectors.js";
 export * from "./connection-routing.js";
@@ -3387,3 +3414,4 @@ export {
 export { connectionGrantMemberSubjectTypeSchema } from "./validators/tool-access.js";
 
 export * from "./chat-coordination.js";
+export * from "./discord-tools.js";

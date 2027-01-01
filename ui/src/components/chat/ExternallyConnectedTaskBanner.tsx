@@ -556,8 +556,8 @@ function ConnectedTaskComposer({
               Connected to {providerNames[binding.provider]}
             </p>
             <p className={cn("truncate text-xs text-muted-foreground", ANALYTICS_MASK_CLASS)}>
-              {binding.externalLabel} · {binding.provider === "slack"
-                ? "Messages you send here and agent replies are also posted to Slack."
+              {binding.externalLabel} · {binding.provider === "slack" || binding.provider === "telegram"
+                ? `Messages you send here and agent replies are also posted to ${providerNames[binding.provider]}.`
                 : "Agent assignment is fixed for this external task."}
             </p>
           </div>
@@ -909,8 +909,8 @@ function ConnectedTaskComposer({
           )}
           <div className="flex items-center justify-between gap-3">
             <p className="text-xs text-muted-foreground">
-              {binding.provider === "slack"
-                ? "Your message is posted to Slack with your name and starts the agent."
+              {binding.provider === "slack" || binding.provider === "telegram"
+                ? `Your message is posted to ${providerNames[binding.provider]} with your name and starts the agent.`
                 : "Ordinary task comments remain Paperclip-only."}
             </p>
             <Button

@@ -30,6 +30,7 @@ export type AgentDispatchAffinityResolver = {
 export type AgentDispatchPass<R, T> = {
   request: R;
   idle: T;
+  waitForIdleMs?: number;
   merge(current: R, next: R): R;
   run(request: R, signal: AbortSignal): Promise<{ value: T; settle?: () => Promise<void> }>;
   track?(pass: Promise<unknown>): void;
@@ -47,7 +48,7 @@ export type AgentDispatchDbLockResult<T> =
 
 type Deferred<T> = { promise: Promise<T>; resolve(value: T): void; reject(err: unknown): void };
 type FollowUp = { request: unknown; spec: AgentDispatchPass<unknown, unknown>; done: Deferred<unknown> };
-type AgentDispatchState = { followUp: FollowUp | null; startedAtMs: number; expire(): void };
+type AgentDispatchState = { followUp: FollowUp | null; startedAtMs: number; expire(): void; waiters?: Set<() => void> };
 
 const dispatchStates = new Map<string, AgentDispatchState>();
 const dispatchingAgent = new AsyncLocalStorage<string>();
@@ -212,6 +213,21 @@ export function dispatchForAgent<R, T>(agentId: string, spec: AgentDispatchPass<
     state = dispatchStates.get(agentId);
   }
   if (!state) return startPass(agentId, spec, spec.request);
+  if (spec.waitForIdleMs !== undefined) {
+    if (dispatchingAgent.getStore() === agentId || spec.waitForIdleMs <= 0) return Promise.resolve(spec.idle);
+    const waiters = state.waiters ??= new Set<() => void>();
+    return new Promise<boolean>(resolve => {
+      const released = () => {
+        clearTimeout(timer);
+        resolve(true);
+      };
+      const timer = setTimeout(() => {
+        waiters.delete(released);
+        resolve(false);
+      }, spec.waitForIdleMs);
+      waiters.add(released);
+    }).then(released => released && !dispatchStates.has(agentId) ? startPass(agentId, spec, spec.request) : spec.idle);
+  }
   if (state.followUp) {
     state.followUp.request = spec.merge(state.followUp.request as R, spec.request);
     state.followUp.spec = spec as AgentDispatchPass<unknown, unknown>;
@@ -240,6 +256,8 @@ function startPass<R, T>(agentId: string, spec: AgentDispatchPass<R, T>, request
     if (dispatchStates.get(agentId) === state) dispatchStates.delete(agentId);
     const next = state.followUp;
     state.followUp = null;
+    state.waiters?.forEach(notify => notify());
+    state.waiters?.clear();
     if (next) startPass(agentId, next.spec, next.request).then(next.done.resolve, next.done.reject);
   };
   const expire = () => {
