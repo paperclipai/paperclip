@@ -26,6 +26,7 @@ vi.mock("@/api/access", () => ({
 }));
 vi.mock("@/api/agents", () => ({ agentsApi: { list: async () => [{ id: "buyer", name: "Print Buyer", status: "idle" }] } }));
 vi.mock("@/context/ToastContext", () => ({ useToast: () => ({ pushToast: api.pushToast }) }));
+vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ companies: [{ id: "c1", issuePrefix: "ACM" }] }) }));
 vi.mock("@/components/AgentAvatar", () => ({ AgentAvatar: () => null }));
 vi.mock("@/components/MarkdownBody", () => ({ MarkdownBody: ({ children }: { children: string }) => <div>{children}</div> }));
 
