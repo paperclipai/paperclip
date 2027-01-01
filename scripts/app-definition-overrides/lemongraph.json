@@ -27,7 +27,8 @@
     "sourceUrl": "https://www.lemongraph.dev/docs/mcp/reference",
     "read": [
       "task",
-      "today"
+      "today",
+      "ui_contacts"
     ],
     "write": [
       "assign",
@@ -35,11 +36,17 @@
       "create",
       "done",
       "inbox",
-      "message"
+      "message",
+      "ui_assign",
+      "ui_dismiss",
+      "ui_reorder",
+      "ui_snooze"
     ],
     "destructive": [
       "approve",
       "channel",
+      "ui_decide",
+      "ui_delegate",
       "update"
     ],
     "unlisted": "write",
@@ -67,7 +74,7 @@
           "offline_access"
         ]
       },
-      "guidanceMd": "Sign in with your Lemongraph account and approve access. Paperclip discovers OAuth 2.1 metadata and registers its client automatically via CIMD or DCR, so no API key is required. Read tools (`today`, `task`) start Allowed, write and destructive actions default to Ask first, and newly added unlisted tools are quarantined for review in Permissions.",
+      "guidanceMd": "Sign in with your Lemongraph account and approve access. Paperclip discovers OAuth 2.1 metadata and registers its client automatically via CIMD or DCR, so no API key is required. Read tools (`today`, `task`, `ui_contacts`) start Allowed, write and destructive actions default to Ask first, and newly added unlisted tools are quarantined for review in Permissions.",
       "warnings": [
         "Configure a timezone in Lemongraph Settings before calling `today`, or Lemongraph returns a validation error.",
         "`approve` can trigger external actions such as sending email, and `channel` modifies your wakeup notification channel. Both start on Ask first."

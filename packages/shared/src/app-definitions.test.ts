@@ -6857,9 +6857,20 @@ it("includes Lemongraph as a hosted MCP OAuth connector with reviewed tools and 
   expect(app!.reviewedTools).toMatchObject({
     quarantineNewEntries: true,
     unlisted: "write",
-    read: ["task", "today"],
-    write: ["assign", "connect", "create", "done", "inbox", "message"],
-    destructive: ["approve", "channel", "update"],
+    read: ["task", "today", "ui_contacts"],
+    write: [
+      "assign",
+      "connect",
+      "create",
+      "done",
+      "inbox",
+      "message",
+      "ui_assign",
+      "ui_dismiss",
+      "ui_reorder",
+      "ui_snooze",
+    ],
+    destructive: ["approve", "channel", "ui_decide", "ui_delegate", "update"],
   });
   expect(app!.agentInstructions?.id).toBe("lemongraph-default-v1");
   expect(recommendedDefaultsForApp(app!, "mcp-oauth")).toEqual({
