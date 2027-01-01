@@ -119,8 +119,25 @@ const MAX_RPC_TIMEOUT_MS = 15 * 60 * 1_000;
  */
 const MAX_NODE_TIMER_TIMEOUT_MS = 2_147_483_647;
 
-/** Timeout for the initialize RPC call. */
-const INITIALIZE_TIMEOUT_MS = 15_000;
+/**
+ * Default timeout for the `initialize` RPC call in milliseconds.
+ *
+ * `initialize` absorbs the entire cold-start path (`fork()`, Node boot, `tsx`
+ * loader setup, ESM module graph import for heavy provider SDKs, and
+ * `setup(ctx)`). The previous 15s cutoff killed healthy sandbox-provider
+ * workers during boot CPU contention right before they finished loading.
+ */
+export const DEFAULT_INITIALIZE_TIMEOUT_MS = 45_000;
+
+/** Timeout for replaying persisted `configChanged` calls after worker restart. */
+const CONFIG_REPLAY_TIMEOUT_MS = 15_000;
+
+export function resolveInitializeTimeoutMs(requestedMs?: number): number {
+  return Math.min(
+    resolveRpcCallTimeoutMs(requestedMs, DEFAULT_INITIALIZE_TIMEOUT_MS),
+    MAX_RPC_TIMEOUT_MS,
+  );
+}
 
 /** Timeout for the shutdown RPC call before escalating to SIGTERM. */
 const SHUTDOWN_DRAIN_MS = 10_000;
@@ -551,6 +568,11 @@ export interface WorkerStartOptions {
   execArgv?: string[];
   /** Environment variables passed to the child process. */
   env?: Record<string, string>;
+  /**
+   * Optional timeout in milliseconds for the initial `initialize` RPC call.
+   * Defaults to {@link DEFAULT_INITIALIZE_TIMEOUT_MS} (45s).
+   */
+  initializeTimeoutMs?: number;
   /**
    * The process-scoped aggregate route-slot controller for the duplex channel
    * ceiling. The manager injects one shared instance into every worker handle.
@@ -3655,7 +3677,7 @@ export function createPluginWorkerHandle(
       const result = await callInternal(
         "initialize",
         initParams,
-        INITIALIZE_TIMEOUT_MS,
+        resolveInitializeTimeoutMs(options.initializeTimeoutMs),
       ) as { ok?: boolean; supportedMethods?: string[] } | undefined;
       if (!result || !result.ok) {
         throw new Error("Worker initialize returned ok=false");
@@ -3728,7 +3750,7 @@ export function createPluginWorkerHandle(
             throw new Error(`Worker initialize failed for "${pluginId}": ${msg}`);
           }
           try {
-            await callInternal("configChanged", savedConfig, INITIALIZE_TIMEOUT_MS);
+            await callInternal("configChanged", savedConfig, CONFIG_REPLAY_TIMEOUT_MS);
           } catch (configErr) {
             if (intentionalStop) {
               await killProcess();

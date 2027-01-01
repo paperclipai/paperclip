@@ -111,6 +111,9 @@ export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimi
       </div>
     </div>
   );
+  if (!optimistic && presentation?.state === "resolved" && presentation.retryStoppedBeforeStart) {
+    return <p role="status" className={cn("text-sm text-muted-foreground", className)}>Retry stopped before it started.</p>;
+  }
   const step = !optimistic && presentation?.responsibility === "system" && presentation.recoveryStep
     && ["working", "retry_scheduled"].includes(presentation.state) ? recoveryStepText[presentation.recoveryStep] : null;
   const seconds = Math.max(0, Math.ceil((Date.parse(presentation?.nextRetryAt ?? "") - Date.now()) / 1000));
