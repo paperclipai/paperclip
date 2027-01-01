@@ -191,28 +191,32 @@ export function ChatShareComposer({
         await access.refetch();
         throw new Error("Some recipients can no longer be sent this. Check the list and try again.");
       }
-      const toPeople = reachable.filter((person) => person.kind === "user" && !done.people.has(person.id));
+      // One record names every recipient. It delivers to people; an agent
+      // reads the share as the message posted to its chat below.
+      const toRecord = reachable.filter((person) => !done.recorded.has(person.id));
       const toAgents = reachable.filter((person) => person.kind === "agent" && !done.agents.has(person.id));
-      if (toPeople.length) {
-        await chatSharesApi.create(companyId, {
-          issueId,
-          items: refs,
-          recipients: toPeople.map((person) => ({ type: "user" as const, id: person.id })),
-          note: note.trim() || null,
-        });
-        for (const person of toPeople) done.people.add(person.id);
-      }
-      if (!toAgents.length) return;
       const quoted = selectionText()
         .split("\n")
         .map((line) => (line ? `> ${line}` : ">"))
         .join("\n");
       const body = [note.trim(), `Shared from ${taskLabel || "a task"}:`, quoted].filter(Boolean).join("\n\n");
+      if (toRecord.length) {
+        await chatSharesApi.create(companyId, {
+          issueId,
+          items: refs,
+          recipients: toRecord.map((person) => ({ type: person.kind, id: person.id })),
+          note: note.trim() || null,
+        });
+        for (const person of toRecord) {
+          done.recorded.add(person.id);
+          if (person.kind === "agent") done.messages.set(person.id, body);
+        }
+      }
       for (const agent of toAgents) {
         const requestId = done.requestIds.get(agent.id) ?? createUuid();
         done.requestIds.set(agent.id, requestId);
         const chat = await agentChatsApi.ensure(companyId, agent.id);
-        await issuesApi.addComment(chat.id, body, undefined, undefined, undefined, requestId);
+        await issuesApi.addComment(chat.id, done.messages.get(agent.id) ?? body, undefined, undefined, undefined, requestId);
         done.agents.add(agent.id);
       }
     },
@@ -222,7 +226,7 @@ export function ChatShareComposer({
         tone: "success",
         // The link names the company the share was sent in, so it still
         // opens that company's sent shares after the viewer switches company.
-        ...(reachable.some((person) => person.kind === "user") ? { action: { label: "View sent", href: sentSharesHref } } : {}),
+        action: { label: "View sent", href: sentSharesHref },
       });
       void queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.sent(companyId) });
       // A send can finish after Cancel, when the reader may already be writing
@@ -288,7 +292,7 @@ export function ChatShareComposer({
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           aria-label="Add a person or agent"
-          placeholder={recipientsFull ? `Up to ${CHAT_SHARE_MAX_RECIPIENTS} recipients` : recipients.length ? "Add another" : "A person or an agent"}
+          placeholder={recipientsFull ? `Up to ${CHAT_SHARE_MAX_RECIPIENTS} recipients` : recipients.length ? "Add" : "A person or an agent"}
           disabled={recipientsFull}
           autoFocus
           className="h-7 min-w-24 flex-1 bg-transparent px-1 text-sm text-foreground outline-none placeholder:text-muted-foreground"

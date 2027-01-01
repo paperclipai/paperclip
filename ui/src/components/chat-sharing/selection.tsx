@@ -23,19 +23,24 @@ const EMPTY_DRAFT: ChatShareDraft = { recipients: [], note: "" };
 /**
  * What a send has already delivered, so a retry after a partial failure sends
  * only what is still owed. It lives with the selection so Back keeps it.
+ * `recorded` holds everyone already named on a share record, people and agents.
  * Each agent keeps one request id, which the chat route uses to drop a repeat
- * of the same message.
+ * of the same message. `messages` holds, for each recorded agent, the message
+ * as it was when the record was saved: a retry sends that text, so the agent
+ * reads the note the record shows, whatever the sender has typed since.
  */
 export interface ChatShareDelivery {
-  people: Set<string>;
+  recorded: Set<string>;
   agents: Set<string>;
   requestIds: Map<string, string>;
+  messages: Map<string, string>;
 }
 
 const newDelivery = (): ChatShareDelivery => ({
-  people: new Set(),
+  recorded: new Set(),
   agents: new Set(),
   requestIds: new Map(),
+  messages: new Map(),
 });
 
 export type ChatShareStage = "rest" | "selecting" | "share";

@@ -9,7 +9,8 @@ import { ChatSharesSent, describeSentReadState } from "./ChatSharesSent";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const api = vi.hoisted(() => ({ sent: vi.fn(), experimentalSettings: vi.fn(), directory: vi.fn() }));
+const api = vi.hoisted(() => ({ sent: vi.fn(), experimentalSettings: vi.fn(), directory: vi.fn(), agents: vi.fn() }));
+vi.mock("@/api/agents", () => ({ agentsApi: { list: api.agents } }));
 vi.mock("@/api/chatShares", () => ({ chatSharesApi: { listSentPage: api.sent } }));
 vi.mock("@/api/instanceSettings", () => ({ instanceSettingsApi: { getExperimental: api.experimentalSettings } }));
 vi.mock("@/api/access", () => ({ accessApi: { listUserDirectory: api.directory } }));
@@ -72,6 +73,28 @@ describe("ChatSharesSent", () => {
     expect(describeSentReadState([{ readAt: "x" }])).toEqual({ label: "Read", allRead: true });
     expect(describeSentReadState([{ readAt: "x" }, { readAt: null }, { readAt: null }])).toEqual({ label: "Read by 1 of 3", allRead: false });
     expect(describeSentReadState([{ readAt: "x" }, { readAt: "y" }])).toEqual({ label: "Read by everyone", allRead: true });
+    // An agent has no read state: it is left out of the count, and a share to agents only says where it went.
+    expect(describeSentReadState([{ type: "user", readAt: "x" }, { type: "agent", readAt: null }])).toEqual({ label: "Read", allRead: true });
+    expect(describeSentReadState([{ type: "agent", readAt: null }])).toEqual({ label: "Sent to its chat", allRead: false });
+    expect(describeSentReadState([{ type: "agent", readAt: null }, { type: "agent", readAt: null }])).toEqual({ label: "Sent to their chats", allRead: false });
+  });
+
+  it("names agent recipients, and shows a failed agent lookup with a retry", async () => {
+    const toAgent = sent({ recipients: [{ type: "agent", id: "buyer", readAt: null }] });
+    api.sent.mockResolvedValue({ shares: [toAgent], nextBefore: null });
+    api.agents.mockRejectedValueOnce(new Error("offline")).mockResolvedValue([{ id: "other", name: "Other" }]);
+    await render();
+    await vi.waitFor(() => expect(container.querySelector('[data-testid="sent-shares-agents-error"]')).not.toBeNull());
+    const row = () => container.querySelector('[data-sent-share-row="share-1"]')!.textContent;
+    expect(row()).toContain("To An agent");
+    expect(row()).toContain("Sent to its chat");
+
+    // Loaded without this agent: the name stays neutral, because a viewer who
+    // may not read agents also gets a list without it.
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="sent-shares-agents-error"] button')!.click());
+    await vi.waitFor(() => expect(container.querySelector('[data-testid="sent-shares-agents-error"]')).toBeNull());
+    expect(row()).toContain("To An agent");
+    expect(row()).not.toContain("removed");
   });
 
   it("shows a failed lookup of people's names with a retry", async () => {

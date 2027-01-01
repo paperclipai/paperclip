@@ -45,7 +45,7 @@ POST /api/companies/{companyId}/chat-shares
 |-------|-------------|
 | `issueId` | The task the items belong to. The caller must be able to read it. |
 | `items` | 1 to 100 items. `type` is `comment`, `document`, `work_product` or `attachment`. |
-| `recipients` | 1 to 25 recipients. `type` must be `user`; a request that names an agent returns `422`. |
+| `recipients` | 1 to 25 recipients. `type` is `user` or `agent`. An agent is recorded on the share and has no read state; the caller posts the excerpt to the agent's chat as a separate message. |
 | `note` | Optional. Up to 4000 characters. |
 
 Returns `201` with the share, its items and its recipients. Returns `422` with code `chat_share_recipients_blocked` and the blocked recipients when a recipient cannot open the task, and `422` when an item is no longer in the task.

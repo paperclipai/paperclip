@@ -114,7 +114,8 @@ describe("chat share composer", () => {
     expect(api.create).toHaveBeenCalledWith("c1", {
       issueId: "i1",
       items: [{ type: "comment", id: COMMENT }],
-      recipients: [{ type: "user", id: "maya" }],
+      // One record names the person and the agent; the agent still gets the excerpt in its chat.
+      recipients: [{ type: "user", id: "maya" }, { type: "agent", id: "buyer" }],
       note: null,
     });
     expect(api.ensure).toHaveBeenCalledWith("c1", "buyer");
@@ -397,5 +398,29 @@ describe("chat share composer", () => {
     expect(api.addComment).toHaveBeenCalledTimes(2);
     expect(api.addComment.mock.calls[1]![5]).toBe(api.addComment.mock.calls[0]![5]);
     expect(api.pushToast).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends an agent the note the record holds when the note is edited before a retry", async () => {
+    api.addComment.mockRejectedValueOnce(new Error("agent paused"));
+    await mount("open");
+    await add("print", "Print Buyer");
+    const noteField = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Note"], [aria-label="Note"]')!;
+    const setNote = async (value: string) => {
+      const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(noteField), "value")!.set!;
+      await act(async () => {
+        setter.call(noteField, value);
+        noteField.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+    await setNote("First note");
+    await click(container.querySelector('button[aria-label="Send"]'));
+    expect(api.create.mock.calls[0]![1].note).toBe("First note");
+    await setNote("Edited note");
+    await click(container.querySelector('button[aria-label="Send"]'));
+
+    expect(api.create).toHaveBeenCalledTimes(1);
+    expect(api.addComment).toHaveBeenCalledTimes(2);
+    expect(api.addComment.mock.calls[1]![1]).toBe(api.addComment.mock.calls[0]![1]);
+    expect(api.addComment.mock.calls[1]![1]).toContain("First note");
   });
 });
