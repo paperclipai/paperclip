@@ -1954,7 +1954,7 @@ function StreamlinedInbox({
     Record<string, PinnedToolActionBatch>
   >({});
   useEffect(() => {
-    setPinnedToolActionBatches({});
+    setPinnedToolActionBatches((prev) => (Object.keys(prev).length === 0 ? prev : {}));
   }, [selectedCompanyId]);
 
   // Memoize grouped display entries per section so keyboard nav and rendering share
