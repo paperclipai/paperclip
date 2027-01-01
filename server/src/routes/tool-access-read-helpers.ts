@@ -239,6 +239,7 @@ export async function loadConnectionGrantsPayload<
     }
     return (
       grant.kind === "organization"
+      || (grant.kind === "agent" && capabilities.canConfigure)
       || capabilities.canViewOtherPersonalIdentities
       || (grantContext.userId !== null && grant.subjectUserId === grantContext.userId)
     );
