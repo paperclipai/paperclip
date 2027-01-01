@@ -507,7 +507,8 @@ export function useEditableDocument<T extends EditableDocument>({
 
   const runSave = useCallback(async ({ overrideBaseRevisionId, ...options }: SaveOptions): Promise<boolean> => {
     const isReconnecting = () => liveRef.current?.getSnapshot().status === "reconnecting";
-    const hasNothingToSave = (isReadOnly ? !liveRef.current?.hasPendingSteps : draftRef.current?.body === draftRef.current?.baseBody)
+    const hasNothingToSave = !liveRef.current?.hasPendingSteps
+      && (isReadOnly || draftRef.current?.body === draftRef.current?.baseBody)
       && options.title === undefined && !options.acceptedSuggestions && !overrideBaseRevisionId;
     if (isReconnecting() && hasNothingToSave) return true;
     await liveRef.current?.resume();

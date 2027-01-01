@@ -188,6 +188,9 @@ describe("an editable document", () => {
     await act(async () => void expect(await editor.changeMode("viewing")).toBe(true));
     expect(session.resume).not.toHaveBeenCalled();
     expect(editor.isWaitingForConnection).toBe(false);
+    Object.assign(session, { hasPendingSteps: true });
+    await act(async () => void expect(await editor.changeMode("suggesting")).toBe(false));
+    expect(editor.isWaitingForConnection).toBe(true);
   });
 
   it("shows a reader no waiting save after a reconnect", async () => {
