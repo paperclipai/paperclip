@@ -48,20 +48,26 @@ it("forwards from the actual proxy open callback instead of losing normal semant
   const body=stripTypeScriptTypes(source.slice(source.indexOf("async function open("),source.indexOf("function threadResponse(")));
   const frames:unknown[]=[],stderr:string[]=[],output=createOpenCodeProxyOutput(frame=>frames.push(frame));
   let diagnostic:(message:string)=>void=()=>{};
+  const added:boolean[]=[];
   class Driver {
-    constructor(options:{onDiagnostic:(message:string)=>void}) { diagnostic=options.onDiagnostic; }
+    constructor(options:{addCompletionTools:boolean;onDiagnostic:(message:string)=>void}) { diagnostic=options.onDiagnostic; added.push(options.addCompletionTools); }
     async openSession() { diagnostic(JSON.stringify(offered));return {ids:()=>({driverSessionId:"actual-session",providerSessionId:"actual-session"})}; }
   }
-  const invoke=new Function("OpenCodeServerDriver","createOpenCodeFinishDiagnosticForwarder","send","process",`
+  const invoke=new Function("OpenCodeServerDriver","createOpenCodeFinishDiagnosticForwarder","send","process","tools",`
     let session=null,driver,eventPump,cwd,activeModel,activeCompletionContract;
     const openCodeProxyCompletionContract=()=>undefined;
     const activeRunId="run",launchBinding={},resolve=x=>x,text=(x,f="")=>typeof x==="string"?x:f,record=x=>x;
     const runtimeDirectory=()=>"/synthetic",withoutAmbientOpenCodeCommand=()=>({}),parseOpenCodeProxyPermissionMode=()=>"allow",openCodeProxyTaskEnvelope=()=>({});
     const openCodeProxyCompletionFeedback=()=>()=>{},requestController=()=>{},pumpEvents=async()=>{},failProxy=()=>{},threadResponse=id=>({thread:{id}});
     ${body}
-    return open({model:"provider/model",cwd:"/synthetic"},false);
+    return open({model:"provider/model",cwd:"/synthetic",...(tools?{dynamicTools:tools}:{})},false);
   `);
-  await invoke(Driver,createOpenCodeFinishDiagnosticForwarder,output.send,{env:{},cwd:()=>"/synthetic",stderr:{write:(message:string)=>stderr.push(message)}});
+  const openWith=(tools:unknown,send:(value:Record<string,unknown>)=>void)=>invoke(Driver,createOpenCodeFinishDiagnosticForwarder,send,{env:{},cwd:()=>"/synthetic",stderr:{write:(message:string)=>stderr.push(message)}},tools);
+  // Only a controller that sends no catalog gets the completion tools added.
+  await openWith(undefined,()=>{});
+  stderr.length=0;
+  await openWith([],output.send);
+  expect(added).toEqual([true,false]);
   expect(frames).toEqual([]);
   diagnostic(JSON.stringify(rejected));
   diagnostic("unrelated private diagnostic");
@@ -150,4 +156,20 @@ it("forwards closed input-coercion records and drops any that could carry values
     { ...record, tool: "x y" },
   ]) forward.diagnostic(JSON.stringify(bad));
   expect(frames.map(frame => JSON.parse(frame.params.message))).toEqual([record]);
+});
+
+it("forwards provider response measurements and drops any record that could carry model output", () => {
+  const frames: { params: { message: string } }[] = [];
+  const forward = createOpenCodeFinishDiagnosticForwarder(frame => frames.push(frame as never));
+  forward.bind("session");
+  const measured = { schema: "paperclip.opencode.provider-response-diagnostic/v1", outcome: "trailing_output_ended",
+    providerRequestId: "gen-1-abc", elapsedMs: 16_000, usableIdleMs: 15_000, frameIdleMs: 3, frames: 900, emptyFrames: 0, keepAlives: 2,
+    reasoningChars: 40, textChars: 0, toolArgumentChars: 300, ignoredArgumentChars: 5_000, whitespaceChars: 5_010,
+    toolCalls: 1, incompleteToolCalls: 0, tailRepeatPercent: 100, finishReason: null, completionTokens: null };
+  const { frames: _frames, ...missing } = measured;
+  for (const bad of [{ ...measured, content: "private" }, { ...measured, outcome: "private" }, { ...measured, textChars: "private" },
+    { ...measured, providerRequestId: "private words" }, { ...measured, finishReason: "private words" }, missing]) forward.diagnostic(JSON.stringify(bad));
+  expect(frames).toEqual([]);
+  forward.diagnostic(JSON.stringify(measured));
+  expect(frames.map(frame => JSON.parse(frame.params.message))).toEqual([measured]);
 });

@@ -30,9 +30,9 @@ describe("workspace preference authorization", () => {
     expect(response.headers["cache-control"]).toBe("private, no-store");
     expect(mocks.get).toHaveBeenCalledWith("alice");
     await request(app()).put(url).send({ coordinatorWorkspaceEnabled: true }).expect(200);
-    expect(mocks.set).toHaveBeenCalledWith(companyId, "alice", { coordinatorWorkspaceEnabled: true, timeZone: undefined });
+    expect(mocks.set).toHaveBeenCalledWith(companyId, "alice", { coordinatorWorkspaceEnabled: true, timeZone: undefined, submitWithModEnter: undefined });
     await request(app()).put(url).send({ timeZone: "America/Chicago" }).expect(200);
-    expect(mocks.set).toHaveBeenLastCalledWith(companyId, "alice", { coordinatorWorkspaceEnabled: undefined, timeZone: "America/Chicago" });
+    expect(mocks.set).toHaveBeenLastCalledWith(companyId, "alice", { coordinatorWorkspaceEnabled: undefined, timeZone: "America/Chicago", submitWithModEnter: undefined });
   });
   it.each([
     { type: "none", source: "none" },
@@ -60,7 +60,21 @@ describe("workspace preference authorization", () => {
   it("accepts the existing local implicit principal", async () => {
     await request(app({ type: "board", source: "local_implicit", userId: "local-board", isInstanceAdmin: true }))
       .put(url).send({ coordinatorWorkspaceEnabled: false }).expect(200);
-    expect(mocks.set).toHaveBeenCalledWith(companyId, "local-board", { coordinatorWorkspaceEnabled: false, timeZone: undefined });
+    expect(mocks.set).toHaveBeenCalledWith(companyId, "local-board", { coordinatorWorkspaceEnabled: false, timeZone: undefined, submitWithModEnter: undefined });
+  });
+  it("replays the read-only company check after a pooled socket drops", async () => {
+    // Sentry PAPERCLIP-BACKEND-DD: postgres.js failed the companies lookup with `write EPIPE`.
+    const epipe = Object.assign(new Error("write EPIPE"), { code: "EPIPE", errno: -32, syscall: "write" });
+    mocks.findCompany.mockRejectedValueOnce(new Error("Failed query: select … from \"companies\"", { cause: epipe }));
+    await request(app()).put(url).send({ coordinatorWorkspaceEnabled: true }).expect(200);
+    expect(mocks.findCompany).toHaveBeenCalledTimes(2);
+    expect(mocks.set).toHaveBeenCalledTimes(1);
+  });
+  it("does not replay the company check after a non-connection failure", async () => {
+    mocks.findCompany.mockRejectedValueOnce(new Error("Failed query", { cause: Object.assign(new Error("syntax"), { code: "42601" }) }));
+    await request(app()).put(url).send({ coordinatorWorkspaceEnabled: true }).expect(500);
+    expect(mocks.findCompany).toHaveBeenCalledTimes(1);
+    expect(mocks.set).not.toHaveBeenCalled();
   });
   it("reports a failed save rather than claiming the shell changed", async () => {
     mocks.set.mockRejectedValue(new Error("Database unavailable"));

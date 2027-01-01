@@ -31,11 +31,26 @@ function isDirectLocalApiRequest(req: Request, hostname: string): boolean {
   return remote === local || remote === "::1" || remote.startsWith("127.");
 }
 
+function isTrustedProxyPeer(req: Request): boolean {
+  const remoteAddress = req.socket?.remoteAddress;
+  const trustProxy = req.app?.get?.("trust proxy fn");
+  return Boolean(
+    remoteAddress
+      && typeof trustProxy === "function"
+      && trustProxy(remoteAddress, 0),
+  );
+}
+
 function extractHostname(req: Request): string | null {
-  const forwardedHost = req.header("x-forwarded-host")?.split(",")[0]?.trim();
+  const forwardedHost = isTrustedProxyPeer(req)
+    ? req.header("x-forwarded-host")?.split(",")[0]?.trim()
+    : undefined;
   const hostHeader = req.header("host")?.trim();
   const raw = forwardedHost || hostHeader;
   if (!raw) return null;
+  if (raw.includes("@") || /[\s/\\?#]/.test(raw)) {
+    return raw.toLowerCase();
+  }
 
   try {
     return new URL(`http://${raw}`).hostname.trim().toLowerCase();

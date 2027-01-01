@@ -1,0 +1,2 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "heartbeat_runs_wake_comment_ids_gin_idx" ON "heartbeat_runs" USING gin (("context_snapshot" -> 'wakeCommentIds')) WHERE jsonb_typeof("heartbeat_runs"."context_snapshot" -> 'wakeCommentIds') = 'array';--> statement-breakpoint
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "issues_company_checkout_run_idx" ON "issues" USING btree ("company_id","checkout_run_id") WHERE "issues"."checkout_run_id" IS NOT NULL;

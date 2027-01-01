@@ -1,0 +1,123 @@
+{
+  "id": "gym-12-outreach-emails",
+  "domain": "Outreach Emails",
+  "scenarioTitle": "Weekly Cloud Cohort Activation Check-Ins",
+  "agentContext": "Pulled 7-day run telemetry, connector health, and credit usage for 4 Paperclip Cloud founder stacks. Drafted tailored check-in emails for 3 teams needing a nudge or upgrade path and pre-skipped 1 founder who replied two days ago.",
+  "payload": {
+    "title": "Weekly Cloud cohort check-in emails",
+    "prompt": "Review 4 founder check-ins drafted from this week's Paperclip Cloud stack activity. Toggle Send or Skip per recipient, edit subject and body inline, or attach a booking link or Loom tip.",
+    "submitLabel": "Send approved emails",
+    "html": "<style>\n.em-tabs{display:flex;align-items:center;gap:2px;overflow-x:auto;scrollbar-width:none}\n.em-tabs::-webkit-scrollbar{display:none}\n.em-tab{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}\n.em-tab--skipped{opacity:.55}\n.em-tab--skipped .em-tab-name{text-decoration:line-through}\n.em-context{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:2px 0}\n.em-signals{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}\n.em-composer{transition:opacity .15s ease}\n.em-composer--skipped{opacity:.48}\n.em-header-row{display:flex;align-items:center;gap:10px;padding:7px 0;min-height:34px}\n.em-field-label{width:54px;flex:0 0 54px;color:var(--pv-muted);font-size:12px}\n.em-to-wrap{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;flex:1}\n.em-recipient-pill{display:inline-flex;align-items:center;gap:6px;padding:2px 8px 2px 3px;border-radius:999px;background:var(--pv-surface);border:1px solid var(--pv-border);font-size:12.5px;color:var(--pv-fg);max-width:100%}\n.em-recipient-pill .pv-avatar{width:20px;height:20px;font-size:10px;flex:0 0 20px}\n.em-email-addr{color:var(--pv-muted);font-size:12px}\n.em-cc-inline{color:var(--pv-muted);font-size:12px;margin-left:4px}\n.em-subject-input{flex:1;min-width:0;border:0;background:transparent;color:var(--pv-fg);font:inherit;font-size:13.5px;font-weight:500;padding:2px 0;outline:none}\n.em-subject-input::placeholder{color:var(--pv-muted);font-weight:400}\n.em-subject-input:focus{box-shadow:inset 0 -1px 0 var(--pv-accent)}\n.em-body-wrap{padding:10px 0 4px}\n.em-body-wrap .pv-prose{width:100%;min-height:176px;line-height:1.55;font-size:13.5px}\n.em-footer-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding-top:4px}\n.em-note-callout{margin-top:2px}\n.em-note-callout .pv-input{width:100%}\n</style>\n<div class=\"pv-root\" id=\"app\"></div>\n<script>\n(function () {\n  const pc = window.paperclip || { data: {}, setDraft: function () {}, readOnly: false };\n  const readOnly = Boolean(pc.readOnly);\n\n  function esc(str) {\n    return String(str == null ? \"\" : str)\n      .replace(/&/g, \"&amp;\")\n      .replace(/</g, \"&lt;\")\n      .replace(/>/g, \"&gt;\")\n      .replace(/\"/g, \"&quot;\");\n  }\n\n  function countWords(text) {\n    const trimmed = String(text || \"\").trim();\n    return trimmed ? trimmed.split(/\\s+/).length : 0;\n  }\n\n  function buildInitialState() {\n    const base = JSON.parse(JSON.stringify(pc.data || {}));\n    const saved = (readOnly ? pc.resolvedValue : pc.initialDraft && pc.initialDraft.value) || null;\n    const savedMap = new Map(\n      Array.isArray(saved && saved.recipients) ? saved.recipients.map(function (r) { return [r.id, r]; }) : []\n    );\n    const recipients = (base.recipients || []).map(function (r) {\n      const ov = savedMap.get(r.id);\n      if (!ov) return r;\n      return Object.assign({}, r, {\n        action: ov.action === \"skip\" ? \"skip\" : \"send\",\n        subject: typeof ov.subject === \"string\" ? ov.subject : r.subject,\n        body: typeof ov.body === \"string\" ? ov.body : r.body,\n        modifiers: {\n          bookingLink: typeof (ov.modifiers && ov.modifiers.bookingLink) === \"boolean\" ? ov.modifiers.bookingLink : Boolean(r.modifiers && r.modifiers.bookingLink),\n          loomTip: typeof (ov.modifiers && ov.modifiers.loomTip) === \"boolean\" ? ov.modifiers.loomTip : Boolean(r.modifiers && r.modifiers.loomTip),\n          ccCs: typeof (ov.modifiers && ov.modifiers.ccCs) === \"boolean\" ? ov.modifiers.ccCs : Boolean(r.modifiers && r.modifiers.ccCs)\n        },\n        note: typeof ov.note === \"string\" ? ov.note : (r.note || \"\")\n      });\n    });\n    const activeId = recipients.some(function (r) { return r.id === (saved && saved.activeId); })\n      ? saved.activeId\n      : (recipients[0] ? recipients[0].id : \"\");\n    return {\n      batchId: base.batchId || \"cs-cohort-batch\",\n      fromAddress: base.fromAddress || \"dotta@paperclip.ing\",\n      ccAddress: base.ccAddress || \"cs@paperclip.ing\",\n      activeId: activeId,\n      recipients: recipients,\n      openNotes: recipients.reduce(function (acc, r) {\n        if (r.note && r.note.trim()) acc[r.id] = true;\n        return acc;\n      }, {})\n    };\n  }\n\n  const state = buildInitialState();\n\n  function activeRecipient() {\n    return state.recipients.find(function (r) { return r.id === state.activeId; }) || state.recipients[0];\n  }\n\n  function syncDraft() {\n    const sending = state.recipients.filter(function (r) { return r.action === \"send\"; });\n    const skipped = state.recipients.filter(function (r) { return r.action === \"skip\"; });\n    const valid = sending.every(function (r) {\n      return r.subject.trim().length > 0 && r.body.trim().length > 0;\n    });\n    let summary;\n    if (sending.length === 0) {\n      summary = \"Skip all \" + state.recipients.length + \" outreach emails\";\n    } else {\n      const names = sending.map(function (r) { return r.firstName || r.name.split(\" \")[0]; }).join(\", \");\n      const bookingCount = sending.filter(function (r) { return r.modifiers.bookingLink; }).length;\n      const loomCount = sending.filter(function (r) { return r.modifiers.loomTip; }).length;\n      const extras = [];\n      if (bookingCount) extras.push(bookingCount + \" booking link\" + (bookingCount > 1 ? \"s\" : \"\"));\n      if (loomCount) extras.push(loomCount + \" Loom tip\" + (loomCount > 1 ? \"s\" : \"\"));\n      summary = \"Send \" + sending.length + \" of \" + state.recipients.length + \" (\" + names + \")\";\n      if (skipped.length) summary += \" · Skip \" + skipped.length;\n      if (extras.length) summary += \" · \" + extras.join(\", \");\n    }\n    pc.setDraft({\n      valid: valid,\n      summary: summary,\n      value: {\n        batchId: state.batchId,\n        activeId: state.activeId,\n        recipients: state.recipients.map(function (r) {\n          return {\n            id: r.id,\n            name: r.name,\n            email: r.email,\n            company: r.company,\n            stack: r.stack,\n            action: r.action,\n            subject: r.subject,\n            body: r.body,\n            modifiers: Object.assign({}, r.modifiers),\n            note: r.note\n          };\n        })\n      }\n    });\n  }\n\n  function applySnippetToggle(recipient, key, enabled) {\n    const snippet = recipient.snippets && recipient.snippets[key];\n    if (!snippet) return;\n    let body = recipient.body || \"\";\n    if (enabled) {\n      if (body.indexOf(snippet) === -1) {\n        body = body.replace(/\\s+$/, \"\") + (body.trim() ? \"\\n\\n\" : \"\") + snippet;\n      }\n    } else {\n      body = body\n        .replace(\"\\n\\n\" + snippet, \"\")\n        .replace(\"\\n\" + snippet, \"\")\n        .replace(snippet, \"\")\n        .replace(/\\n{3,}/g, \"\\n\\n\")\n        .replace(/\\s+$/, \"\");\n    }\n    recipient.body = body;\n  }\n\n  function dotClassFor(r) {\n    if (r.action === \"skip\") return \"pv-dot pv-dot--muted\";\n    if (r.statusTone === \"warn\") return \"pv-dot pv-dot--warn\";\n    if (r.statusTone === \"danger\") return \"pv-dot pv-dot--danger\";\n    return \"pv-dot pv-dot--ok\";\n  }\n\n  function badgeClassFor(r) {\n    if (r.action === \"skip\") return \"pv-badge\";\n    if (r.statusTone === \"warn\") return \"pv-badge pv-badge--warn\";\n    if (r.statusTone === \"ok\") return \"pv-badge pv-badge--ok\";\n    return \"pv-badge pv-badge--info\";\n  }\n\n  function render() {\n    const root = document.getElementById(\"app\");\n    const r = activeRecipient();\n    if (!r) return;\n    const isSkipped = r.action === \"skip\";\n    const noteOpen = Boolean(state.openNotes[r.id]);\n    const words = countWords(r.body);\n    const dis = readOnly ? \" disabled\" : \"\";\n\n    const tabsHtml = state.recipients.map(function (item) {\n      const selected = item.id === r.id ? \"true\" : \"false\";\n      const skippedCls = item.action === \"skip\" ? \" em-tab--skipped\" : \"\";\n      return (\n        '<button type=\"button\" class=\"pv-tab em-tab' + skippedCls + '\" role=\"tab\" aria-selected=\"' + selected + '\" data-tab=\"' + esc(item.id) + '\">' +\n          '<span class=\"' + dotClassFor(item) + '\"></span>' +\n          '<span class=\"em-tab-name\">' + esc(item.firstName) + ' · ' + esc(item.companyShort) + '</span>' +\n        '</button>'\n      );\n    }).join(\"\");\n\n    root.innerHTML =\n      '<div class=\"pv-tabs em-tabs\" role=\"tablist\">' + tabsHtml + '</div>' +\n      '<div class=\"em-context\">' +\n        '<div class=\"em-signals\">' +\n          '<span class=\"' + badgeClassFor(r) + '\">' + esc(isSkipped ? \"Skipped\" : r.signalLabel) + '</span>' +\n          '<span class=\"pv-mono pv-meta\">' + esc(r.stack) + '</span>' +\n          '<span class=\"pv-meta\">·</span>' +\n          '<span class=\"pv-meta\">' + esc(r.activitySummary) + '</span>' +\n        '</div>' +\n        '<div class=\"pv-seg\" role=\"group\" aria-label=\"Send decision\">' +\n          '<button type=\"button\" class=\"pv-seg-btn\" data-action=\"send\" data-tone=\"ok\" aria-pressed=\"' + (!isSkipped ? \"true\" : \"false\") + '\"' + dis + '>Send</button>' +\n          '<button type=\"button\" class=\"pv-seg-btn\" data-action=\"skip\" data-tone=\"warn\" aria-pressed=\"' + (isSkipped ? \"true\" : \"false\") + '\"' + dis + '>Skip</button>' +\n        '</div>' +\n      '</div>' +\n      '<div class=\"pv-list em-composer' + (isSkipped ? \" em-composer--skipped\" : \"\") + '\">' +\n        '<div class=\"pv-row em-header-row\">' +\n          '<span class=\"em-field-label\">To</span>' +\n          '<div class=\"em-to-wrap\">' +\n            '<span class=\"em-recipient-pill\">' +\n              '<span class=\"pv-avatar\">' + esc(r.initials) + '</span>' +\n              '<span>' + esc(r.name) + '</span>' +\n              '<span class=\"em-email-addr\">&lt;' + esc(r.email) + '&gt;</span>' +\n            '</span>' +\n            (r.modifiers.ccCs ? '<span class=\"em-cc-inline\">Cc ' + esc(state.ccAddress) + '</span>' : '') +\n          '</div>' +\n        '</div>' +\n        '<div class=\"pv-row em-header-row\">' +\n          '<label class=\"em-field-label\" for=\"em-subject\">Subject</label>' +\n          '<input id=\"em-subject\" class=\"em-subject-input\" type=\"text\" value=\"' + esc(r.subject) + '\" placeholder=\"Email subject…\"' + dis + ' />' +\n        '</div>' +\n        '<div class=\"pv-row em-body-wrap\">' +\n          '<textarea id=\"em-body\" class=\"pv-prose\" rows=\"8\" placeholder=\"Write email body…\"' + dis + '>' + esc(r.body) + '</textarea>' +\n        '</div>' +\n      '</div>' +\n      '<div class=\"em-footer-bar\">' +\n        '<div class=\"pv-inline\">' +\n          '<button type=\"button\" class=\"pv-chip\" data-mod=\"bookingLink\" aria-pressed=\"' + (r.modifiers.bookingLink ? \"true\" : \"false\") + '\"' + dis + '>+ Booking link</button>' +\n          '<button type=\"button\" class=\"pv-chip\" data-mod=\"loomTip\" aria-pressed=\"' + (r.modifiers.loomTip ? \"true\" : \"false\") + '\"' + dis + '>+ 90s Loom tip</button>' +\n          '<button type=\"button\" class=\"pv-chip\" data-mod=\"ccCs\" aria-pressed=\"' + (r.modifiers.ccCs ? \"true\" : \"false\") + '\"' + dis + '>Cc CS</button>' +\n        '</div>' +\n        '<div class=\"pv-inline\">' +\n          '<span class=\"pv-mono pv-meta\" id=\"em-word-count\">' + words + ' words</span>' +\n          (!readOnly || noteOpen ? '<button type=\"button\" class=\"pv-ghost-btn\" id=\"em-note-toggle\"' + dis + '>' + (noteOpen ? \"Hide note\" : \"+ Add note\") + '</button>' : '') +\n        '</div>' +\n      '</div>' +\n      (noteOpen\n        ? '<div class=\"pv-callout em-note-callout\"><input id=\"em-note\" class=\"pv-input\" type=\"text\" value=\"' + esc(r.note) + '\" placeholder=\"Internal handoff note (not sent to customer)…\"' + dis + ' /></div>'\n        : '');\n\n    root.querySelectorAll(\"[data-tab]\").forEach(function (btn) {\n      btn.addEventListener(\"click\", function () {\n        state.activeId = btn.getAttribute(\"data-tab\");\n        render();\n        syncDraft();\n      });\n    });\n\n    if (!readOnly) {\n      root.querySelectorAll(\"[data-action]\").forEach(function (btn) {\n        btn.addEventListener(\"click\", function () {\n          r.action = btn.getAttribute(\"data-action\") === \"skip\" ? \"skip\" : \"send\";\n          render();\n          syncDraft();\n        });\n      });\n\n      root.querySelectorAll(\"[data-mod]\").forEach(function (btn) {\n        btn.addEventListener(\"click\", function () {\n          const mod = btn.getAttribute(\"data-mod\");\n          const next = !r.modifiers[mod];\n          r.modifiers[mod] = next;\n          if (mod === \"bookingLink\" || mod === \"loomTip\") {\n            applySnippetToggle(r, mod, next);\n          }\n          render();\n          syncDraft();\n        });\n      });\n\n      const subjectEl = document.getElementById(\"em-subject\");\n      if (subjectEl) {\n        subjectEl.addEventListener(\"input\", function () {\n          r.subject = subjectEl.value;\n          syncDraft();\n        });\n      }\n\n      const bodyEl = document.getElementById(\"em-body\");\n      const wordCountEl = document.getElementById(\"em-word-count\");\n      if (bodyEl) {\n        bodyEl.addEventListener(\"input\", function () {\n          r.body = bodyEl.value;\n          if (wordCountEl) wordCountEl.textContent = countWords(r.body) + \" words\";\n          syncDraft();\n        });\n      }\n\n      const noteToggle = document.getElementById(\"em-note-toggle\");\n      if (noteToggle) {\n        noteToggle.addEventListener(\"click\", function () {\n          state.openNotes[r.id] = !state.openNotes[r.id];\n          render();\n          if (state.openNotes[r.id]) {\n            const noteInput = document.getElementById(\"em-note\");\n            if (noteInput) noteInput.focus();\n          }\n        });\n      }\n\n      const noteEl = document.getElementById(\"em-note\");\n      if (noteEl) {\n        noteEl.addEventListener(\"input\", function () {\n          r.note = noteEl.value;\n          syncDraft();\n        });\n      }\n    }\n  }\n\n  render();\n  syncDraft();\n})();\n</script>",
+    "data": {
+      "batchId": "cs-cohort-2026-w51",
+      "fromAddress": "dotta@paperclip.ing",
+      "ccAddress": "cs@paperclip.ing",
+      "recipients": [
+        {
+          "id": "maya",
+          "firstName": "Maya",
+          "name": "Maya Lin",
+          "initials": "ML",
+          "email": "maya@meridianlabs.ai",
+          "company": "Meridian Labs",
+          "companyShort": "Meridian",
+          "stack": "meridian.paperclip.app",
+          "signalLabel": "Connector expired",
+          "statusTone": "warn",
+          "activitySummary": "14 runs wk 1 · 5d idle · GitHub OAuth expired",
+          "action": "send",
+          "subject": "Quick fix for your Meridian GitHub connector on Paperclip",
+          "body": "Hey Maya,\n\nSaw Meridian's PR-triage agent ran 14 solid tasks last week and then went quiet on Tuesday when the GitHub OAuth token expired.\n\nRe-authorizing in Settings → Connections takes about 10 seconds and will automatically pick up the 3 queued review tasks.\n\nRecorded a 90s Loom showing the one-click GitHub reconnect & routine resume: https://loom.com/share/pc-gh-reconnect\n\nHappy to jump on a quick 15m screen-share if helpful: https://cal.com/dotta/paperclip-15m",
+          "modifiers": {
+            "bookingLink": true,
+            "loomTip": true,
+            "ccCs": false
+          },
+          "snippets": {
+            "bookingLink": "Happy to jump on a quick 15m screen-share if helpful: https://cal.com/dotta/paperclip-15m",
+            "loomTip": "Recorded a 90s Loom showing the one-click GitHub reconnect & routine resume: https://loom.com/share/pc-gh-reconnect"
+          },
+          "note": ""
+        },
+        {
+          "id": "tomasz",
+          "firstName": "Tomasz",
+          "name": "Tomasz Kowalski",
+          "initials": "TK",
+          "email": "tomasz@northstarfreight.io",
+          "company": "Northstar Freight",
+          "companyShort": "Northstar",
+          "stack": "northstar.paperclip.app",
+          "signalLabel": "82% credits used",
+          "statusTone": "ok",
+          "activitySummary": "86 runs in 7d · 3 active agents · Starter tier",
+          "action": "send",
+          "subject": "Northstar's 86 runs this week (+ headroom before Starter cap)",
+          "body": "Hey Tomasz,\n\nLove seeing Northstar's ops triage and invoice QA agents humming — 86 completed runs in the last 7 days puts you near the top of the cohort.\n\nHeads up that your stack is at 82% of Starter monthly credits. I bumped your soft buffer so nothing pauses over the weekend, and I'd love to hear what's working well before you hit the cap.\n\nWant to walk through Pro tier + custom runner limits? Grab 15m here: https://cal.com/dotta/paperclip-15m",
+          "modifiers": {
+            "bookingLink": true,
+            "loomTip": false,
+            "ccCs": true
+          },
+          "snippets": {
+            "bookingLink": "Want to walk through Pro tier + custom runner limits? Grab 15m here: https://cal.com/dotta/paperclip-15m",
+            "loomTip": "Here is a 90s walkthrough on setting per-agent daily budget caps so routines never stall mid-run: https://loom.com/share/pc-budget-caps"
+          },
+          "note": ""
+        },
+        {
+          "id": "priya",
+          "firstName": "Priya",
+          "name": "Priya Nair",
+          "initials": "PN",
+          "email": "priya@vervehealth.co",
+          "company": "Verve Health",
+          "companyShort": "Verve",
+          "stack": "verve.paperclip.app",
+          "signalLabel": "No routines yet",
+          "statusTone": "warn",
+          "activitySummary": "2 agents hired 6d ago · 0 scheduled routines",
+          "action": "send",
+          "subject": "Want help wiring Verve's first scheduled routine?",
+          "body": "Hey Priya,\n\nNoticed you spun up two agents in Verve's workspace last week but haven't hooked up a scheduled routine or Slack channel yet.\n\nMost teams get their first real win by putting a single daily morning digest on a 9am routine before expanding to multi-agent handoffs.\n\nQuick 90s Loom on wiring your first morning triage routine into Slack: https://loom.com/share/pc-first-routine",
+          "modifiers": {
+            "bookingLink": false,
+            "loomTip": true,
+            "ccCs": false
+          },
+          "snippets": {
+            "bookingLink": "If you'd like me to pair on your first routine, grab 15m anytime: https://cal.com/dotta/paperclip-15m",
+            "loomTip": "Quick 90s Loom on wiring your first morning triage routine into Slack: https://loom.com/share/pc-first-routine"
+          },
+          "note": ""
+        },
+        {
+          "id": "devon",
+          "firstName": "Devon",
+          "name": "Devon Brooks",
+          "initials": "DB",
+          "email": "devon@kestreldev.com",
+          "company": "Kestrel Dev",
+          "companyShort": "Kestrel",
+          "stack": "kestrel.paperclip.app",
+          "signalLabel": "Replied 2d ago",
+          "statusTone": "muted",
+          "activitySummary": "11 runs wk 1 · Replied Tue: heads-down until Mon",
+          "action": "skip",
+          "subject": "Checking in after Kestrel's launch week",
+          "body": "Hey Devon,\n\nHope the launch goes smoothly this week — no need to reply now. Dropping a quick note so it's at the top of your inbox once you're back on Monday.\n\nWhenever you're ready to wire Kestrel's release-notes agent into your repo, just hit reply and I'll send over our template.",
+          "modifiers": {
+            "bookingLink": false,
+            "loomTip": false,
+            "ccCs": false
+          },
+          "snippets": {
+            "bookingLink": "No rush at all — whenever you're ready next week, grab 15m here: https://cal.com/dotta/paperclip-15m",
+            "loomTip": "Sharing a 90s Loom on async PR review agents for when you're back from launch: https://loom.com/share/pc-pr-agents"
+          },
+          "note": "Pre-skipped: Devon replied Tuesday saying they are in launch freeze until Monday."
+        }
+      ]
+    }
+  }
+}

@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import { expectResults, taskSearchBacklogCheckbox, taskSearchResultIds } from "./product-journeys/task-search-filter.js";
+import { openFilters, expectResults, taskSearchBacklogCheckbox, taskSearchResultIds } from "./product-journeys/task-search-filter.js";
 import type { SearchTask } from "./product-journeys/task-search-evidence.js";
 
 // Reproduce the observed Radix checkbox + StatusIcon + visible text label.
@@ -128,4 +128,25 @@ test("task search snapshot retains the existing visible-link scope", async ({ pa
     <div hidden>${taskLink(searchTasks[2]!)}</div></main>
     ${taskLink({ ...searchTasks[2]!, identifier: "QA-99" })}`);
   expect(await taskSearchResultIds(page, searchTasks)).toEqual(["status-control", "target"]);
+});
+
+test("task search opens the visible filter after the toolbar replaces its trigger", async ({ page }) => {
+  await page.setContent(`
+    <button hidden title="Filter"></button>
+    <button title="Filter" onclick="this.replaceWith(document.querySelector('template').content.cloneNode(true))"></button>
+    <template><button title="Filters: 1" onclick="document.querySelector('dialog').showModal()">1</button></template>
+    <dialog aria-label="Filters"><button>Clear</button></dialog>
+  `);
+  const filters = await openFilters(page);
+  await expect(filters.getByRole("button", { name: "Clear" })).toBeVisible();
+});
+
+test("task search retries when the filter stays disabled past one click timeout", async ({ page }) => {
+  await page.setContent(`
+    <button disabled title="Filter" onclick="document.querySelector('dialog').showModal()"></button>
+    <dialog aria-label="Filters"><button>Clear</button></dialog>
+    <script>setTimeout(() => document.querySelector("button").disabled = false, 3500)</script>
+  `);
+  const filters = await openFilters(page);
+  await expect(filters.getByRole("button", { name: "Clear" })).toBeVisible();
 });

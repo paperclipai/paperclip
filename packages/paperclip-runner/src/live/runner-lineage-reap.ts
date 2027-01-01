@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import { readFile, rename, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 
 /** Report printed by `paperclip-runnerd reap-lineage`. */
 export const RUNNER_LINEAGE_REAP_SCHEMA = "paperclip.runner.process-lineage-reap.v1";
@@ -55,7 +57,42 @@ export async function reapExitedRunnerLineage(input: {
       (_error, output) => resolveOutput(typeof output === "string" ? output : null),
     );
   });
-  return parseRunnerLineageReapReport(stdout);
+  const report = parseRunnerLineageReapReport(stdout);
+  if (report?.verified) await recordReapedRunner(input.stateDirectory, input.runnerPid);
+  return report;
+}
+
+const reapReceiptPath = (stateDirectory: string) => join(stateDirectory, "process-lineage", "reaped.json");
+
+async function recordReapedRunner(stateDirectory: string, runnerPid: number): Promise<void> {
+  const path = reapReceiptPath(stateDirectory);
+  try {
+    await writeFile(`${path}.tmp`, JSON.stringify({ schema: RUNNER_LINEAGE_REAP_SCHEMA, runnerPid, reapedAt: new Date().toISOString() }), { mode: 0o600 });
+    await rename(`${path}.tmp`, path);
+  } catch {
+    return;
+  }
+}
+
+export async function exitedRunnerLineageStopped(input: {
+  runnerBinaryPath: string;
+  stateDirectory: string;
+  runnerPid: number;
+  runnerStartedAt: Date;
+  timeoutMs: number;
+}): Promise<boolean> {
+  if (await hasReapReceipt(input)) return true;
+  return (await reapExitedRunnerLineage(input))?.verified === true;
+}
+
+async function hasReapReceipt(input: { stateDirectory: string; runnerPid: number; runnerStartedAt: Date }): Promise<boolean> {
+  try {
+    const receipt = JSON.parse(await readFile(reapReceiptPath(input.stateDirectory), "utf8")) as Record<string, unknown>;
+    return receipt.schema === RUNNER_LINEAGE_REAP_SCHEMA && receipt.runnerPid === input.runnerPid
+      && typeof receipt.reapedAt === "string" && Date.parse(receipt.reapedAt) >= input.runnerStartedAt.getTime();
+  } catch {
+    return false;
+  }
 }
 
 export function parseRunnerLineageReapReport(stdout: string | null): RunnerLineageReapReport | null {

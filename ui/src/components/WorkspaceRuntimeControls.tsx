@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import type {
   WorkspaceCommandDefinition,
   RuntimeExposureStatus,
@@ -18,6 +19,7 @@ import type {
   WorkspaceServiceControlAction,
   WorkspaceServiceControlEntry,
 } from "@/components/WorkspaceServiceControlBar";
+import { safeExternalHttpUrl } from "../lib/safe-url";
 
 export type WorkspaceRuntimeAction = "start" | "stop" | "restart" | "run";
 
@@ -470,8 +472,8 @@ function CommandSection({
                   />
                 </div>
                 <div className="space-y-1 text-xs text-muted-foreground">
-                  {item.url ? (
-                    <a href={item.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 hover:underline">
+                  {safeExternalHttpUrl(item.url) ? (
+                    <a href={safeExternalHttpUrl(item.url) ?? undefined} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 hover:underline">
                       {item.url}
                       <ExternalLink className="h-3.5 w-3.5" />
                     </a>
@@ -487,7 +489,7 @@ function CommandSection({
                     <Badge variant="outline" className={cn(
                       "px-2.5 py-1 text-(length:--text-micro)",
                       item.healthStatus === "healthy"
-                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                        ? uiStyle("border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300", "border-success/30 bg-success-surface text-success")
                         : item.healthStatus === "unhealthy"
                           ? "border-destructive/30 bg-destructive/10 text-destructive"
                           : "border-border text-muted-foreground",
@@ -531,7 +533,7 @@ export function WorkspaceRuntimeControls({
               className={cn(
                 "gap-1.5 px-2.5 py-1",
                 runningCount > 0
-                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                  ? uiStyle("border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300", "border-success/30 bg-success-surface text-success")
                   : "border-border bg-background text-muted-foreground",
               )}
             >
@@ -605,7 +607,7 @@ export function WorkspaceRuntimeQuickControls({
   iconOnly?: boolean;
 }) {
   const controlItems = sections.services.length > 0 ? sections.services : sections.otherServices;
-  const serviceUrl = getRunningRuntimeServiceUrl(sections);
+  const serviceUrl = safeExternalHttpUrl(getRunningRuntimeServiceUrl(sections));
   const alignEnd = align === "end";
 
   if (controlItems.length === 0 && !serviceUrl) return null;

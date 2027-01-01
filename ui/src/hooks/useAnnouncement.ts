@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { announcementIdSchema, type Announcement } from "@paperclipai/shared";
+import { announcementIdSchema, isConnectorAnnouncement, type Announcement } from "@paperclipai/shared";
+import { useReturningAnnouncementUser } from "@/context/AnnouncementVisitContext";
 import { announcementsApi } from "@/api/announcements";
 import { announcementStoragePrefix, readAnnouncementDismissals, saveAnnouncementDismissal } from "@/lib/announcement-dismissals";
 import { intentionalAbortReason } from "@/lib/intentional-abort";
 
 export const ANNOUNCEMENT_SETTLE_MS = 3000;
+
 interface Options {
   userId: string | null;
   companyId: string | null;
@@ -13,10 +15,11 @@ interface Options {
 }
 
 export function useAnnouncement(options: Options) {
-  const { userId, enabled } = options;
+  const { userId, companyId, enabled } = options;
+  const returningUser = useReturningAnnouncementUser(userId);
   const latest = useRef(options);
   latest.current = options;
-  const [state, setState] = useState<{ userId: string; announcement: Announcement } | null>(null);
+  const [state, setState] = useState<{ userId: string; companyId: string | null; announcement: Announcement } | null>(null);
   const dismissRef = useRef<(id: string) => void>(() => {});
 
   useEffect(() => {
@@ -31,7 +34,7 @@ export function useAnnouncement(options: Options) {
     const prefix = announcementStoragePrefix(userId);
     let channel: BroadcastChannel | null = null;
     try { channel = new BroadcastChannel(prefix); } catch { /* storage events still synchronize tabs */ }
-    const active = () => !disposed && latest.current.userId === userId && latest.current.enabled;
+    const active = () => !disposed && latest.current.userId === userId && latest.current.companyId === companyId && latest.current.enabled;
 
     async function sync(id: string, savedLocally = true) {
       if (!active() || writes.has(id) || !latest.current.companyId) return;
@@ -79,14 +82,15 @@ export function useAnnouncement(options: Options) {
       let candidate: Announcement | null = null;
       const show = () => {
         if (!stillCurrent() || !settled || !loaded) return;
+        if (candidate && isConnectorAnnouncement(candidate) && (!returningUser || !companyId)) return;
         if (candidate && !readAnnouncementDismissals(userId!).has(candidate.id)
           && (!candidate.expiresAt || Date.parse(candidate.expiresAt) > Date.now())) {
-          setState({ userId: userId!, announcement: candidate });
+          setState({ userId: userId!, companyId, announcement: candidate });
         }
       };
       settleTimer = setTimeout(() => { settled = true; show(); }, ANNOUNCEMENT_SETTLE_MS);
       void flush();
-      void announcementsApi.current(controller.signal).then((value) => {
+      void announcementsApi.current(controller.signal, returningUser ? companyId ?? undefined : undefined).then((value) => {
         candidate = value;
         loaded = true;
         show();
@@ -135,9 +139,9 @@ export function useAnnouncement(options: Options) {
       window.removeEventListener("storage", onStorage);
       dismissRef.current = () => {};
     };
-  }, [userId, enabled]);
+  }, [userId, companyId, enabled, returningUser]);
 
-  const announcement = enabled && state?.userId === userId ? state.announcement : null;
+  const announcement = enabled && state?.userId === userId && state.companyId === companyId ? state.announcement : null;
   useEffect(() => {
     if (!announcement?.expiresAt) return;
     let timer: ReturnType<typeof setTimeout>;
@@ -149,5 +153,8 @@ export function useAnnouncement(options: Options) {
     check();
     return () => clearTimeout(timer);
   }, [announcement]);
-  return { announcement, dismiss: useCallback((id: string) => dismissRef.current(id), []) };
+  return {
+    announcement,
+    dismiss: useCallback((id: string) => dismissRef.current(id), []),
+  };
 }

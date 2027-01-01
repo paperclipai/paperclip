@@ -2,6 +2,7 @@ import { and, asc, eq, getTableColumns, lte, sql } from "drizzle-orm";
 import { decisions, type Db } from "@paperclipai/db";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { writeDecisionChange } from "./decision-work-notifications.js";
+import { hasAnyDecisionRow } from "./decision-presence-cache.js";
 
 type Decision = typeof decisions.$inferSelect;
 type ExpiryReason = "ttl" | "target_gone" | "target_completed";
@@ -31,6 +32,7 @@ export function decisionExpiryService(db: Db, deliverContinuation: (id: string) 
   }
 
   async function due(now: Date, limit: number, cursor?: { expiresAt: string; id: string }) {
+    if (!(await hasAnyDecisionRow(db))) return [];
     return db.select({ ...getTableColumns(decisions), cursorExpiresAt: sql<string>`${decisions.expiresAt}::text` })
       .from(decisions).where(and(open, lte(decisions.expiresAt, now), cursor
       ? sql`(${decisions.expiresAt}, ${decisions.id}) > (${cursor.expiresAt}::timestamptz, ${cursor.id}::uuid)` : undefined))
@@ -56,6 +58,7 @@ export function decisionExpiryService(db: Db, deliverContinuation: (id: string) 
   }
 
   async function next(): Promise<number | null> {
+    if (!(await hasAnyDecisionRow(db))) return null;
     const [row] = await db.select({ at: decisions.expiresAt }).from(decisions).where(open)
       .orderBy(asc(decisions.expiresAt), asc(decisions.id)).limit(1);
     return row?.at.getTime() ?? null;

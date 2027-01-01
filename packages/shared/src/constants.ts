@@ -146,13 +146,16 @@ export const AGENT_ICON_NAMES = [
 export type AgentIconName = (typeof AGENT_ICON_NAMES)[number];
 
 /**
- * Curated Lucide icon set for projects (PAP-68 part 3).
+ * Curated Lucide icon set for projects.
  *
  * The first entry, `"folder"`, is the default for any project without an
- * explicit icon. The remaining entries reuse much of the agent icon set plus a
- * handful of folder/structure icons that read well at small tile sizes.
+ * explicit icon. All original 39 icon keys are preserved first for backwards
+ * compatibility, followed by an expanded domain-grouped catalog covering
+ * marketing, business, design, writing, engineering, people, operations, and
+ * everyday/nature/science icons.
  */
 export const PROJECT_ICON_NAMES = [
+  // Core & original icons (preserved in original order)
   "folder",
   "rocket",
   "code",
@@ -192,6 +195,346 @@ export const PROJECT_ICON_NAMES = [
   "radar",
   "telescope",
   "hexagon",
+
+  // Marketing & growth
+  "megaphone",
+  "volume-2",
+  "trending-up",
+  "trending-down",
+  "chart-bar",
+  "chart-column",
+  "chart-pie",
+  "chart-line",
+  "chart-area",
+  "presentation",
+  "share-2",
+  "send",
+  "radio",
+  "podcast",
+  "newspaper",
+  "rss",
+  "tv",
+  "monitor-play",
+  "eye",
+  "mouse-pointer-click",
+  "magnet",
+  "funnel",
+  "percent",
+  "badge-percent",
+  "hash",
+  "at-sign",
+  "link",
+  "external-link",
+  "qr-code",
+  "scan",
+
+  // Business & finance
+  "dollar-sign",
+  "euro",
+  "pound-sterling",
+  "japanese-yen",
+  "bitcoin",
+  "wallet",
+  "credit-card",
+  "landmark",
+  "banknote",
+  "receipt",
+  "receipt-text",
+  "coins",
+  "piggy-bank",
+  "calculator",
+  "building",
+  "building-2",
+  "store",
+  "shopping-bag",
+  "shopping-cart",
+  "tag",
+  "tags",
+  "ticket",
+  "handshake",
+  "scale",
+  "vault",
+  "briefcase-business",
+  "chart-candlestick",
+  "circle-dollar-sign",
+  "hand-coins",
+  "badge-dollar-sign",
+  "file-spreadsheet",
+  "signature",
+
+  // Design & creative
+  "palette",
+  "paintbrush",
+  "pen-tool",
+  "pencil",
+  "brush",
+  "eraser",
+  "scissors",
+  "ruler",
+  "drafting-compass",
+  "image",
+  "images",
+  "camera",
+  "aperture",
+  "video",
+  "film",
+  "clapperboard",
+  "music",
+  "headphones",
+  "mic",
+  "audio-waveform",
+  "wand-sparkles",
+  "shapes",
+  "layout-grid",
+  "layout-dashboard",
+  "layout-template",
+  "component",
+  "pipette",
+  "swatch-book",
+  "blend",
+  "crop",
+  "sticker",
+  "origami",
+
+  // Writing, docs & productivity
+  "book",
+  "book-open",
+  "book-marked",
+  "bookmark",
+  "file-text",
+  "files",
+  "folder-open",
+  "folder-kanban",
+  "notebook",
+  "notebook-pen",
+  "notepad-text",
+  "clipboard",
+  "clipboard-list",
+  "clipboard-check",
+  "scroll",
+  "scroll-text",
+  "feather",
+  "library",
+  "archive",
+  "inbox",
+  "calendar",
+  "calendar-days",
+  "calendar-check",
+  "clock",
+  "timer",
+  "alarm-clock",
+  "hourglass",
+  "bell",
+  "bell-ring",
+  "sticky-note",
+  "paperclip",
+  "pin",
+  "highlighter",
+  "quote",
+  "languages",
+  "spell-check",
+
+  // Engineering, tech & infra
+  "server",
+  "cloud",
+  "cloud-cog",
+  "cloud-upload",
+  "hard-drive",
+  "network",
+  "wifi",
+  "bluetooth",
+  "webhook",
+  "workflow",
+  "binary",
+  "braces",
+  "brackets",
+  "code-xml",
+  "git-commit-horizontal",
+  "git-pull-request",
+  "git-merge",
+  "git-fork",
+  "container",
+  "monitor",
+  "laptop",
+  "smartphone",
+  "tablet",
+  "watch",
+  "bot",
+  "circuit-board",
+  "microchip",
+  "memory-stick",
+  "router",
+  "cable",
+  "plug",
+  "battery-charging",
+  "power",
+  "activity",
+  "gauge",
+  "sliders-horizontal",
+  "settings",
+  "blocks",
+  "cuboid",
+  "test-tube",
+  "variable",
+  "regex",
+  "square-terminal",
+  "command",
+  "keyboard",
+  "mouse",
+  "printer",
+  "usb",
+  "satellite",
+  "satellite-dish",
+  "antenna",
+
+  // People, teams & communication
+  "users",
+  "user",
+  "user-check",
+  "user-plus",
+  "user-cog",
+  "contact",
+  "id-card",
+  "award",
+  "trophy",
+  "medal",
+  "ribbon",
+  "flag",
+  "milestone",
+  "signpost",
+  "map",
+  "map-pin",
+  "navigation",
+  "route",
+  "footprints",
+  "phone",
+  "phone-call",
+  "message-circle",
+  "messages-square",
+  "speech",
+  "smile",
+  "thumbs-up",
+  "hand-heart",
+  "heart-handshake",
+  "graduation-cap",
+  "school",
+
+  // Operations, security & logistics
+  "truck",
+  "plane",
+  "ship",
+  "train-front",
+  "car",
+  "bike",
+  "anchor",
+  "factory",
+  "warehouse",
+  "forklift",
+  "package-check",
+  "package-open",
+  "gavel",
+  "shield-check",
+  "shield-alert",
+  "key",
+  "key-round",
+  "fingerprint",
+  "scan-face",
+  "siren",
+  "circle-check",
+  "list-checks",
+  "list-todo",
+  "kanban",
+  "chart-gantt",
+  "table",
+  "database-zap",
+  "life-buoy",
+  "stethoscope",
+  "pill",
+  "construction",
+  "hard-hat",
+  "recycle",
+  "refresh-cw",
+  "repeat",
+
+  // Nature, science, everyday & fun
+  "sun",
+  "moon",
+  "cloud-sun",
+  "cloud-rain",
+  "snowflake",
+  "wind",
+  "rainbow",
+  "sunrise",
+  "sunset",
+  "leaf",
+  "sprout",
+  "trees",
+  "tree-pine",
+  "tree-palm",
+  "flower",
+  "flower-2",
+  "clover",
+  "mountain",
+  "mountain-snow",
+  "waves",
+  "droplet",
+  "coffee",
+  "cup-soda",
+  "wine",
+  "beer",
+  "pizza",
+  "utensils",
+  "chef-hat",
+  "cake",
+  "cookie",
+  "apple",
+  "cherry",
+  "citrus",
+  "carrot",
+  "egg",
+  "ice-cream-cone",
+  "gamepad-2",
+  "joystick",
+  "dice-5",
+  "ghost",
+  "cat",
+  "dog",
+  "bird",
+  "fish",
+  "rabbit",
+  "turtle",
+  "squirrel",
+  "paw-print",
+  "snail",
+  "shell",
+  "flask-conical",
+  "flask-round",
+  "microscope",
+  "dna",
+  "orbit",
+  "eclipse",
+  "earth",
+  "umbrella",
+  "gift",
+  "party-popper",
+  "tent",
+  "backpack",
+  "luggage",
+  "guitar",
+  "drum",
+  "piano",
+  "dumbbell",
+  "volleyball",
+  "swords",
+  "lamp",
+  "armchair",
+  "bed",
+  "house",
+  "castle",
+  "church",
+  "tower-control",
+  "sailboat",
+  "tractor",
 ] as const;
 export type ProjectIconName = (typeof PROJECT_ICON_NAMES)[number];
 
@@ -228,6 +571,8 @@ export const ISSUE_REVIEW_POLICIES = ["anyone", "not_creator", "human_only"] as 
 export type IssueReviewPolicy = (typeof ISSUE_REVIEW_POLICIES)[number];
 export const ISSUE_WORK_MODES = ["standard", "ask", "planning", "skill_test"] as const;
 export type IssueWorkMode = (typeof ISSUE_WORK_MODES)[number];
+export const ISSUE_SCOPES = ["board", "channel", "agent", "chat"] as const;
+export type IssueScope = (typeof ISSUE_SCOPES)[number];
 export const ISSUE_HARNESS_KINDS = ["skill_test"] as const;
 export type IssueHarnessKind = (typeof ISSUE_HARNESS_KINDS)[number];
 export const MAX_ISSUE_REQUEST_DEPTH = 1024;
@@ -238,18 +583,6 @@ export const MAX_ISSUE_REQUEST_DEPTH = 1024;
  * users are not limited, and existing deeper trees stay valid.
  */
 export const MAX_AGENT_TASK_HIERARCHY_DEPTH = 2;
-
-export const SUMMARY_SLOT_SCOPE_KINDS = [
-  "project",
-  "workspaces_overview",
-  "project_workspace",
-  "execution_workspace",
-] as const;
-export type SummarySlotScopeKind = (typeof SUMMARY_SLOT_SCOPE_KINDS)[number];
-export const SUMMARY_SLOT_KEYS = ["header"] as const;
-export type SummarySlotKey = (typeof SUMMARY_SLOT_KEYS)[number];
-export const SUMMARY_SLOT_STATUSES = ["idle", "generating", "failed"] as const;
-export type SummarySlotStatus = (typeof SUMMARY_SLOT_STATUSES)[number];
 
 export const ISSUE_COMMENT_AUTHOR_TYPES = ["user", "agent", "system"] as const;
 export type IssueCommentAuthorType = (typeof ISSUE_COMMENT_AUTHOR_TYPES)[number];
@@ -273,6 +606,23 @@ export const ISSUE_COMMENT_METADATA_ROW_TYPES = [
 ] as const;
 export type IssueCommentMetadataRowType = (typeof ISSUE_COMMENT_METADATA_ROW_TYPES)[number];
 
+export const MINICHAT_CONTEXT_KINDS = [
+  "document",
+  "record",
+  "database",
+  "agent_config",
+  "routine",
+  "skill",
+  "task",
+  "responsibility",
+  "project",
+  "approval",
+  "costs",
+  "run",
+  "connection",
+] as const;
+export type MinichatContextKind = (typeof MINICHAT_CONTEXT_KINDS)[number];
+
 export function clampIssueRequestDepth(value: number | null | undefined): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return 0;
   return Math.min(MAX_ISSUE_REQUEST_DEPTH, Math.max(0, Math.floor(value)));
@@ -284,11 +634,17 @@ export const ISSUE_THREAD_INTERACTION_KINDS = [
   "request_confirmation",
   "request_checkbox_confirmation",
   "request_item_verdicts",
+  "request_decision_view",
   "connection_intent",
   // Server-authored offer to repeat a finished task as a routine
   // (experimental `enableResponsibilities`). Not creatable through the generic
   // interactions endpoint; see server/src/services/routine-suggestions.ts.
   "suggest_routine",
+  // Server-authored offer recommending a ready-made routine template from the
+  // bundled catalog (experimental `enableInstallableRoutines`). Not creatable
+  // through the generic interactions endpoint; created via the dedicated
+  // routine-template-offers endpoint.
+  "recommend_routine_template",
   // Server-authored bar an agent proposes in a responsibility's bar
   // conversation (experimental `enableResponsibilities`). Not creatable through
   // the generic interactions endpoint; see
@@ -368,6 +724,15 @@ export function legacyIssueThreadInteractionResolverPolicyAlias(
 
 export const REQUEST_CHECKBOX_CONFIRMATION_OPTION_LIMIT = 200;
 export const REQUEST_ITEM_VERDICTS_ITEM_LIMIT = REQUEST_CHECKBOX_CONFIRMATION_OPTION_LIMIT;
+export const REQUEST_DECISION_VIEW_MAX_HTML_BYTES = 256 * 1024;
+export const REQUEST_DECISION_VIEW_MAX_DATA_BYTES = 128 * 1024;
+export const REQUEST_DECISION_VIEW_MAX_MEDIA_COUNT = 24;
+export const REQUEST_DECISION_VIEW_MAX_MEDIA_VALUE_BYTES = 256 * 1024;
+export const REQUEST_DECISION_VIEW_MAX_TOTAL_MEDIA_BYTES = 1024 * 1024;
+export const REQUEST_DECISION_VIEW_MAX_RESULT_VALUE_BYTES = 128 * 1024;
+export const REQUEST_DECISION_VIEW_MAX_SUMMARY_CHARS = 2000;
+export const REQUEST_DECISION_VIEW_MIN_HEIGHT = 160;
+export const REQUEST_DECISION_VIEW_MAX_HEIGHT = 640;
 
 export const ISSUE_THREAD_INTERACTION_STATUSES = [
   "pending",
@@ -420,6 +785,7 @@ export const RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND = "responsibility_status_u
  */
 export const RESPONSIBILITY_DASHBOARD_ORIGIN_KIND = "responsibility_dashboard";
 export const ONBOARDING_CHAT_ORIGIN_KIND = "onboarding_chat";
+export const ONBOARDING_WELCOME_CHOICE_KEY_PREFIX = "onboarding-welcome-choice:";
 
 export const ISSUE_ORIGIN_KINDS = [
   "manual",
@@ -533,6 +899,26 @@ export type IssueReferenceSourceKind = (typeof ISSUE_REFERENCE_SOURCE_KINDS)[num
 
 export const DOCUMENT_ANNOTATION_THREAD_STATUSES = ["open", "resolved"] as const;
 export type DocumentAnnotationThreadStatus = (typeof DOCUMENT_ANNOTATION_THREAD_STATUSES)[number];
+
+export const DOCUMENT_ANNOTATION_COMMENT_REACTIONS = [
+  "done",
+  "check",
+  "thumbs_up",
+  "question",
+  "plus",
+  "heart",
+  "tada",
+  "eyes",
+  "smile",
+  "rocket",
+] as const;
+export type DocumentAnnotationCommentReactionName = (typeof DOCUMENT_ANNOTATION_COMMENT_REACTIONS)[number];
+
+export const DOCUMENT_ANNOTATION_THREAD_KINDS = ["comment", "document", "suggestion"] as const;
+export type DocumentAnnotationThreadKind = (typeof DOCUMENT_ANNOTATION_THREAD_KINDS)[number];
+
+export const DOCUMENT_SUGGESTION_OUTCOMES = ["accepted", "rejected", "withdrawn"] as const;
+export type DocumentSuggestionOutcome = (typeof DOCUMENT_SUGGESTION_OUTCOMES)[number];
 
 export const DOCUMENT_ANNOTATION_ANCHOR_STATES = ["active", "stale", "orphaned"] as const;
 export type DocumentAnnotationAnchorState = (typeof DOCUMENT_ANNOTATION_ANCHOR_STATES)[number];
@@ -845,8 +1231,12 @@ export type RoutineRunSource = (typeof ROUTINE_RUN_SOURCES)[number];
 // "import" marks agents parked by a company import (safety default) so the UI
 // can explain the pause and offer a scoped bulk-resume; "system" remains the
 // reason for platform-managed pauses (plugins, built-ins).
-export const PAUSE_REASONS = ["manual", "budget", "system", "company_archived", "import", "setup"] as const;
+export const PAUSE_REASONS = ["manual", "budget", "budget_unpriced", "emergency_stop", "system", "company_archived", "import", "setup"] as const;
 export type PauseReason = (typeof PAUSE_REASONS)[number];
+
+export const AI_BILLING_POLICIES = ["allow_paid", "subscription_only"] as const;
+export type AiBillingPolicy = (typeof AI_BILLING_POLICIES)[number];
+export const AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE = "ai_billing_policy_subscription_only" as const;
 
 export const PROJECT_COLORS = [
   "#6366f1", // indigo
@@ -907,7 +1297,7 @@ export type SecretProviderConfigHealthStatus =
 export const SECRET_STATUSES = ["active", "disabled", "archived", "deleted"] as const;
 export type SecretStatus = (typeof SECRET_STATUSES)[number];
 
-export const SECRET_SCOPES = ["company", "user", "instance"] as const;
+export const SECRET_SCOPES = ["company", "user", "instance", "team"] as const;
 export type SecretScope = (typeof SECRET_SCOPES)[number];
 
 export const SECRET_MANAGED_MODES = ["paperclip_managed", "external_reference"] as const;
@@ -995,8 +1385,20 @@ export const CLASS3_STATIC_LEASE_ALLOWLIST = [
 ] as const;
 export type Class3StaticLeaseAllowlistKey = (typeof CLASS3_STATIC_LEASE_ALLOWLIST)[number]["key"];
 
-export const STORAGE_PROVIDERS = ["local_disk", "s3"] as const;
+export const INSTANCE_STORAGE_PROVIDERS = ["local_disk", "s3"] as const;
+export type InstanceStorageProvider = (typeof INSTANCE_STORAGE_PROVIDERS)[number];
+
+export const COMPANY_STORAGE_PROVIDERS = ["s3", "azure_blob"] as const;
+export type CompanyStorageProvider = (typeof COMPANY_STORAGE_PROVIDERS)[number];
+
+export const STORAGE_PROVIDERS = ["local_disk", "s3", "azure_blob"] as const;
 export type StorageProvider = (typeof STORAGE_PROVIDERS)[number];
+
+export const COMPANY_STORAGE_BACKEND_STATUSES = ["active", "disabled"] as const;
+export type CompanyStorageBackendStatus = (typeof COMPANY_STORAGE_BACKEND_STATUSES)[number];
+
+export const COMPANY_STORAGE_AZURE_AUTH_MODES = ["shared_key", "entra_service_principal"] as const;
+export type CompanyStorageAzureAuthMode = (typeof COMPANY_STORAGE_AZURE_AUTH_MODES)[number];
 
 export const BILLING_TYPES = [
   "metered_api",
@@ -1047,14 +1449,33 @@ export const FINANCE_UNITS = [
 ] as const;
 export type FinanceUnit = (typeof FINANCE_UNITS)[number];
 
-export const BUDGET_SCOPE_TYPES = ["company", "agent", "project"] as const;
+export const BUDGET_SCOPE_TYPES = ["company", "agent", "project", "team"] as const;
 export type BudgetScopeType = (typeof BUDGET_SCOPE_TYPES)[number];
 
-export const BUDGET_METRICS = ["billed_cents"] as const;
+export const BUDGET_METRICS = ["billed_cents", "attempted_runs"] as const;
 export type BudgetMetric = (typeof BUDGET_METRICS)[number];
 
-export const BUDGET_WINDOW_KINDS = ["calendar_month_utc", "lifetime"] as const;
+export const BUDGET_WINDOW_KINDS = [
+  "calendar_month_utc",
+  "lifetime",
+  "rolling_24h",
+  "rolling_72h",
+  "rolling_7d",
+] as const;
 export type BudgetWindowKind = (typeof BUDGET_WINDOW_KINDS)[number];
+
+export const BUDGET_RUN_ATTEMPT_TRIGGERS = [
+  "manual",
+  "scheduled",
+  "delegated",
+  "webhook",
+  "retried",
+  "pre_lease_failed",
+] as const;
+export type BudgetRunAttemptTrigger = (typeof BUDGET_RUN_ATTEMPT_TRIGGERS)[number];
+
+export const BUDGET_RUN_ATTEMPT_OUTCOMES = ["admitted", "blocked", "pre_lease_failed"] as const;
+export type BudgetRunAttemptOutcome = (typeof BUDGET_RUN_ATTEMPT_OUTCOMES)[number];
 
 export const BUDGET_THRESHOLD_TYPES = ["soft", "hard"] as const;
 export type BudgetThresholdType = (typeof BUDGET_THRESHOLD_TYPES)[number];
@@ -1114,10 +1535,27 @@ export const RUN_LIVENESS_STATES = [
 ] as const;
 export type RunLivenessState = (typeof RUN_LIVENESS_STATES)[number];
 
+/**
+ * Startup steps of a run between its claim and its first agent turn, in the
+ * order they happen on every execution environment. A run moves only forward
+ * through this list within one execution attempt. The board shows the current
+ * step instead of a generic "Thinking" until the agent's turn starts.
+ */
+export const RUN_STARTUP_STAGES = [
+  "getting_ready",
+  "starting_environment",
+  "preparing_workspace",
+  "restoring_session",
+  "connecting_tools",
+  "starting_agent",
+] as const;
+export type RunStartupStage = (typeof RUN_STARTUP_STAGES)[number];
+
 export const LIVE_EVENT_TYPES = [
   "heartbeat.run.queued",
   "heartbeat.run.status",
   "heartbeat.run.progress",
+  "heartbeat.run.startup_stage",
   "heartbeat.run.event",
   "heartbeat.run.log",
   "heartbeat.run.activity",
@@ -1130,6 +1568,10 @@ export const LIVE_EVENT_TYPES = [
   "plugin.ui.updated",
   "plugin.worker.crashed",
   "plugin.worker.restarted",
+  "agent_setup_progress.updated",
+  "ai_provider.budget_exhausted",
+  "cloud_trial.status.updated",
+  "team.break_glass_read",
 ] as const;
 export type LiveEventType = (typeof LIVE_EVENT_TYPES)[number];
 
@@ -1200,7 +1642,9 @@ export const PERMISSION_KEYS = [
   "tasks:assign",
   "tasks:assign_scope",
   "tasks:manage_active_checkouts",
+  "tasks:retry",
   "joins:approve",
+  "teams:create",
 ] as const;
 export type PermissionKey = (typeof PERMISSION_KEYS)[number];
 
@@ -1268,7 +1712,7 @@ export type ToolProfileEntrySelectorType = (typeof TOOL_PROFILE_ENTRY_SELECTOR_T
 export const TOOL_PROFILE_ENTRY_EFFECTS = ["include", "exclude"] as const;
 export type ToolProfileEntryEffect = (typeof TOOL_PROFILE_ENTRY_EFFECTS)[number];
 
-export const TOOL_PROFILE_BINDING_TARGET_TYPES = ["company", "agent", "project", "routine", "issue", "gateway"] as const;
+export const TOOL_PROFILE_BINDING_TARGET_TYPES = ["company", "agent", "project", "routine", "issue", "gateway", "team"] as const;
 export type ToolProfileBindingTargetType = (typeof TOOL_PROFILE_BINDING_TARGET_TYPES)[number];
 
 export const TOOL_MCP_GATEWAY_STATUSES = ["draft", "active", "disabled", "archived"] as const;
@@ -1401,6 +1845,8 @@ export const TOOL_CONNECTION_LIFECYCLE_EVENT_TYPES = [
   "reconnected",
   "disconnected",
   "actions_quarantined",
+  "google_access_ended",
+  "google_access_not_ended",
 ] as const;
 export type ToolConnectionLifecycleEventType = (typeof TOOL_CONNECTION_LIFECYCLE_EVENT_TYPES)[number];
 
@@ -1500,6 +1946,14 @@ export type PluginCategory = (typeof PLUGIN_CATEGORIES)[number];
  */
 export const PLUGIN_CAPABILITIES = [
   "ai.connections.route",
+  "ai.providers.provide",
+  /**
+   * Provide managed starter-trial inference status, ephemeral upstream
+   * credentials, exhaustion notifications, and migration callbacks. Core
+   * validates upstream URLs, enforces model allowlists and per-run proxy
+   * isolation, and restricts selection strictly to operator-trusted plugins.
+   */
+  "ai.trial.provide",
   // Data Read
   "companies.read",
   "projects.read",
@@ -1534,6 +1988,7 @@ export const PLUGIN_CAPABILITIES = [
   "authorization.grants.read",
   "authorization.policies.read",
   "authorization.audit.read",
+  "teams.read",
   "database.namespace.read",
   // Data Write
   "issues.create",
@@ -1566,6 +2021,10 @@ export const PLUGIN_CAPABILITIES = [
   "access.invites.write",
   "authorization.grants.write",
   "authorization.policies.write",
+  "teams.write",
+  "teams.members.write",
+  "teams.grants.write",
+  "teams.policy.provide",
   "agent.sessions.create",
   "agent.sessions.list",
   "agent.sessions.send",
@@ -1573,6 +2032,7 @@ export const PLUGIN_CAPABILITIES = [
   "activity.log.write",
   "metrics.write",
   "telemetry.track",
+  "telemetry.events.subscribe",
   "database.namespace.migrate",
   "database.namespace.write",
   "external.objects.detect",
@@ -1587,15 +2047,41 @@ export const PLUGIN_CAPABILITIES = [
   "events.emit",
   "jobs.schedule",
   "webhooks.receive",
+  /**
+   * Provide an untrusted transport/crypto broker for outbound webhook bindings,
+   * leased event batches, acknowledgements, and channel broker operations.
+   * Core always performs canonical provider byte/signature verification, DB
+   * delivery idempotency, and DB-only idle-wake checks.
+   */
+  "webhooks.broker.provide",
   "api.routes.register",
   "http.outbound",
   "secrets.read-ref",
+  "storage.backends.provide",
   "environment.drivers.register",
   "local.folders",
+  "plugin.availability.notify",
   // Agent Tools
   "agent.tools.register",
   // Connectors
   "connectors.provide",
+  "oauth.broker.provide",
+  /**
+   * Provide a transport/crypto broker for hosted MCP control-plane operations
+   * (client mirror sync, revocation index sync, subscription authority
+   * verification, and broker instance identity). Core validates all receipts,
+   * digests, and authority bindings locally and restricts selection strictly
+   * to operator-trusted plugins.
+   */
+  "mcp.broker.provide",
+  /**
+   * Provide external authorization, replay fencing, and optional response
+   * formatting for read-only operator inspection requests and run-liveness
+   * checks. Core always owns query parsing, read-only database execution,
+   * secret/credential redaction, company-scope enforcement, and response size
+   * bounds, and restricts selection strictly to operator-trusted plugins.
+   */
+  "inspection.authority.provide",
   // UI
   "instance.settings.register",
   "ui.sidebar.register",
@@ -1606,6 +2092,15 @@ export const PLUGIN_CAPABILITIES = [
   "ui.action.register",
 ] as const;
 export type PluginCapability = (typeof PLUGIN_CAPABILITIES)[number];
+
+/** Generic channel identifiers supported by `webhooks.broker.provide` plugins. */
+export const WEBHOOK_BROKER_CHANNELS = [
+  "slack-events",
+  "slack-forms",
+  "github-app",
+  "photon-receiver",
+] as const;
+export type WebhookBrokerChannel = (typeof WEBHOOK_BROKER_CHANNELS)[number];
 
 export const PLUGIN_DATABASE_NAMESPACE_MODES = ["schema"] as const;
 export type PluginDatabaseNamespaceMode = (typeof PLUGIN_DATABASE_NAMESPACE_MODES)[number];
@@ -1670,12 +2165,21 @@ export const PLUGIN_UI_SLOT_TYPES = [
   "globalToolbarButton",
   "appShellOverlay",
   "organizationSwitcher",
+  "companyMembersHeaderAction",
+  "sidebarFooterAction",
+  "sidebarAccountMenuAction",
+  "sidebarAccountMenuHeaderMeta",
+  "chatSetupMethod",
+  "onboardingStepBanner",
+  "trialBlockedBanner",
+  "trialGateOverlay",
   "toolbarButton",
   "contextMenuItem",
   "commentAnnotation",
   "commentContextMenuItem",
   "settingsPage",
   "companySettingsPage",
+  "resourceAccessAudience",
 ] as const;
 export type PluginUiSlotType = (typeof PLUGIN_UI_SLOT_TYPES)[number];
 

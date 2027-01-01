@@ -7,8 +7,9 @@ import type {
 } from "@paperclipai/shared";
 import { describeError } from "@/api/errors";
 import { responsibilitiesApi } from "@/api/responsibilities";
+import { ResponsibilityCoordinationView } from "@/components/coordination/ResponsibilityCoordinationView";
 import { PageSkeleton } from "@/components/PageSkeleton";
-import { QueryView } from "@/components/QueryView";
+import { QueryErrorState, QueryView, isQueryViewSettled, useQueryView } from "@/components/QueryView";
 import { useAgentDirectory } from "@/components/responsibilities/AgentsWorking";
 import { useResponsibilityAreas } from "@/components/responsibilities/AreaDialogs";
 import { ResponsibilityDelegateDialog } from "@/components/responsibilities/ResponsibilityDelegateDialog";
@@ -34,6 +35,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
 import { useCompany } from "@/context/CompanyContext";
 import { Link, useNavigate, useParams } from "@/lib/router";
@@ -243,17 +245,27 @@ function ResponsibilityView({ responsibility, companyId }: { responsibility: Res
   );
 }
 
-/** One responsibility: loads it and hands it to the page layout. */
-export function ResponsibilityDetail() {
-  const { responsibilityId } = useParams<{ responsibilityId: string }>();
-  const { selectedCompanyId } = useCompany();
+export function LegacyResponsibilityDetail({
+  responsibilityId,
+  selectedCompanyId,
+}: {
+  responsibilityId: string;
+  selectedCompanyId: string;
+}) {
   const { setBreadcrumbs } = useBreadcrumbs();
-  const { userId } = useResolvedViewerId();
+  const viewer = useResolvedViewerId();
+  const { userId } = viewer;
   const detailQuery = useQuery({
-    queryKey: [...queryKeys.responsibilities.detail(responsibilityId ?? "__none__"), selectedCompanyId, userId],
-    queryFn: () => responsibilitiesApi.get(responsibilityId!),
+    queryKey: [...queryKeys.responsibilities.detail(responsibilityId), selectedCompanyId, userId],
+    queryFn: () => responsibilitiesApi.get(responsibilityId),
     enabled: !!responsibilityId && !!selectedCompanyId && !!userId,
   });
+  const detailView = useQueryView(detailQuery);
+  usePageContentReady(
+    Boolean(viewer.error) ||
+      (viewer.loaded && !userId) ||
+      (Boolean(userId) && isQueryViewSettled(detailView.kind)),
+  );
   const title = detailQuery.data?.title;
 
   useEffect(() => {
@@ -263,7 +275,16 @@ export function ResponsibilityDetail() {
     ]);
   }, [setBreadcrumbs, title]);
 
-  if (!selectedCompanyId || !responsibilityId) return null;
+  if (viewer.error) {
+    return (
+      <QueryErrorState
+        size="page"
+        error={viewer.error}
+        action="load this responsibility"
+        onRetry={() => { void viewer.retry(); }}
+      />
+    );
+  }
 
   return (
     <QueryView
@@ -294,5 +315,24 @@ export function ResponsibilityDetail() {
         )
       }
     </QueryView>
+  );
+}
+
+/** One responsibility: renders the workflow coordination view. */
+export function ResponsibilityDetail() {
+  const { responsibilityId } = useParams<{ responsibilityId: string }>();
+  const { selectedCompanyId, loading: companiesLoading } = useCompany();
+  const delegatesToChild = Boolean(selectedCompanyId && responsibilityId);
+  usePageContentReady((!selectedCompanyId && !companiesLoading) || !responsibilityId, null, {
+    enabled: !delegatesToChild,
+  });
+
+  if (!selectedCompanyId || !responsibilityId) return null;
+
+  return (
+    <ResponsibilityCoordinationView
+      responsibilityId={responsibilityId}
+      companyId={selectedCompanyId}
+    />
   );
 }

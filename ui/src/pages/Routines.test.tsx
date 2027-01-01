@@ -1,84 +1,79 @@
 // @vitest-environment jsdom
 
-import { useState, type AnchorHTMLAttributes, type ComponentProps, type ReactNode } from "react";
-import { flushSync } from "react-dom";
-import { createRoot } from "react-dom/client";
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { FolderListResult, Issue, RoutineListItem } from "@paperclipai/shared";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { queryKeys } from "../lib/queryKeys";
-import type { RequestOptions } from "../api/client";
-import { Routines, buildRoutineGroups, buildRoutineSections } from "./Routines";
-import { Routines as CurrentRoutines } from "./Routines.production";
-import { sortRoutines } from "../lib/routine-list-data";
-import { routinesApi } from "../api/routines";
-import { accessApi } from "../api/access";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { FolderListResult, RoutineListItem } from "@paperclipai/shared";
+import { queryKeys } from "@/lib/queryKeys";
+import { defaultRoutineView, routineViewStorageKey } from "@/lib/routine-list-view";
+import { routinesApi } from "@/api/routines";
+import { foldersApi } from "@/api/folders";
+import { agentsApi } from "@/api/agents";
+import { projectsApi } from "@/api/projects";
+import { accessApi } from "@/api/access";
+import { instanceSettingsApi } from "@/api/instanceSettings";
+import { mergeRoutineSearchRows, Routines } from "./Routines";
 
-let currentSearch = "";
+vi.mock("@/lib/router", async () => {
+  const router = await import("react-router-dom");
+  return {
+    Link: router.Link,
+    Navigate: router.Navigate,
+    useLocation: router.useLocation,
+    useNavigate: router.useNavigate,
+    useSearchParams: router.useSearchParams,
+  };
+});
 
-async function act(callback: () => void | Promise<void>) {
-  let result: void | Promise<void> = undefined;
-  flushSync(() => {
-    result = callback();
-  });
-  await result;
-}
-
-const navigateMock = vi.fn();
-const routinesListMock = vi.fn<(companyId: string) => Promise<RoutineListItem[]>>();
-const foldersListMock = vi.fn<(companyId: string, kind: string, options?: RequestOptions) => Promise<FolderListResult>>();
-const issuesListMock = vi.fn<(companyId: string, filters?: Record<string, unknown>) => Promise<Issue[]>>();
-const markdownEditorRenderMock = vi.fn((props: { mentions?: Array<{ id: string; name: string }> }) => props);
-const issuesListRenderMock = vi.fn(({ issues }: { issues: Issue[] }) => (
-  <div data-testid="issues-list">{issues.map((issue) => issue.title).join(", ")}</div>
-));
-const inlineEntitySelectorRenderMock = vi.fn((props: { options?: Array<{ id: string }> }) => props);
-const pickerMode = vi.hoisted(() => ({ real: false }));
-
-vi.mock("@/lib/router", () => ({
-  Navigate: ({ to }: { to: string }) => <a data-redirect href={to}>Redirect</a>,
-  Link: ({ to, children, ...props }: AnchorHTMLAttributes<HTMLAnchorElement> & { to: string; children: ReactNode }) => (
-    <a href={to} {...props}>
-      {children}
-    </a>
-  ),
-  useNavigate: () => navigateMock,
-  useLocation: () => ({ pathname: "/routines", search: currentSearch ? `?${currentSearch}` : "", hash: "" }),
-  useSearchParams: () => {
-    const [, rerender] = useState(0);
-    return [new URLSearchParams(currentSearch), (update: URLSearchParams | ((params: URLSearchParams) => URLSearchParams)) => {
-      currentSearch = (typeof update === "function" ? update(new URLSearchParams(currentSearch)) : update).toString();
-      rerender(count => count + 1);
-    }];
-  },
+vi.mock("@/context/CompanyContext", () => ({
+  useCompany: () => ({
+    selectedCompanyId: "company-1",
+    selectedCompany: { id: "company-1", issuePrefix: "PAP", name: "Paperclip" },
+  }),
 }));
 
-vi.mock("../context/CompanyContext", () => ({
-  useCompany: () => ({ selectedCompanyId: "company-1" }),
-}));
-
-vi.mock("../context/BreadcrumbContext", () => ({
+vi.mock("@/context/BreadcrumbContext", () => ({
   useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }),
 }));
 
-vi.mock("../context/ToastContext", () => ({
+vi.mock("@/context/ToastContext", () => ({
   useToastActions: () => ({ pushToast: vi.fn() }),
 }));
 
-vi.mock("../api/auth", () => ({ authApi: { getSession: vi.fn(async () => ({ user: { id: "user-1" } })) } }));
+vi.mock("@/hooks/useStreamlinedUiEnabled", () => ({
+  useStreamlinedUiEnabled: () => ({ enabled: true }),
+}));
 
-vi.mock("../api/routines", () => ({
+vi.mock("@/hooks/useRecordRoutineRunInRecents", () => ({
+  useRecordRoutineRunInRecents: () => vi.fn(),
+}));
+
+vi.mock("@/hooks/useUpdateIssueMutation", () => ({
+  useUpdateIssueMutation: () => ({ mutate: vi.fn() }),
+}));
+
+vi.mock("@/components/routine-page/RoutineCreateDialog", () => ({
+  RoutineCreateDialog: ({ open, folderId }: { open: boolean; folderId: string | null }) =>
+    open ? <div data-testid="create-dialog">{folderId ?? "unfiled"}</div> : null,
+}));
+
+vi.mock("@/components/RoutineRunVariablesDialog", () => ({
+  RoutineRunVariablesDialog: () => null,
+}));
+
+vi.mock("@/api/routines", () => ({
   routinesApi: {
-    list: (companyId: string) => routinesListMock(companyId),
-    create: vi.fn(),
+    list: vi.fn(),
     update: vi.fn(),
     run: vi.fn(),
   },
 }));
 
-vi.mock("../api/folders", () => ({
+vi.mock("@/api/folders", () => ({
   foldersApi: {
-    list: (companyId: string, kind: string, options?: RequestOptions) => foldersListMock(companyId, kind, options),
+    list: vi.fn(),
     create: vi.fn(),
     update: vi.fn(),
     delete: vi.fn(),
@@ -86,1312 +81,489 @@ vi.mock("../api/folders", () => ({
   },
 }));
 
-vi.mock("../api/issues", () => ({
-  issuesApi: {
-    list: (companyId: string, filters?: Record<string, unknown>) => issuesListMock(companyId, filters),
-    update: vi.fn(),
-  },
-}));
-
-vi.mock("../api/agents", () => ({
+vi.mock("@/api/agents", () => ({
   agentsApi: {
-    list: vi.fn(async () => [
-      {
-        id: "agent-1",
-        companyId: "company-1",
-        name: "Agent One",
-        role: "engineer",
-        title: null,
-        status: "active",
-        reportsTo: null,
-        capabilities: null,
-        adapterType: "process",
-        adapterConfig: {},
-        contextMode: "thin",
-        budgetMonthlyCents: 0,
-        spentMonthlyCents: 0,
-        lastHeartbeatAt: null,
-        icon: "code",
-        metadata: null,
-        createdAt: new Date("2026-04-01T00:00:00.000Z"),
-        updatedAt: new Date("2026-04-01T00:00:00.000Z"),
-        urlKey: "agent-one",
-        pauseReason: null,
-        pausedAt: null,
-        permissions: null,
-      },
-      {
-        id: "agent-2",
-        companyId: "company-1",
-        name: "Agent Two",
-        role: "engineer",
-        title: null,
-        status: "active",
-        reportsTo: null,
-        capabilities: null,
-        adapterType: "process",
-        adapterConfig: {},
-        contextMode: "thin",
-        budgetMonthlyCents: 0,
-        spentMonthlyCents: 0,
-        lastHeartbeatAt: null,
-        icon: "code",
-        metadata: null,
-        createdAt: new Date("2026-04-01T00:00:00.000Z"),
-        updatedAt: new Date("2026-04-01T00:00:00.000Z"),
-        urlKey: "agent-two",
-        pauseReason: null,
-        pausedAt: null,
-        permissions: null,
-      },
-    ]),
+    list: vi.fn(),
   },
 }));
 
-vi.mock("../api/projects", () => ({
+vi.mock("@/api/projects", () => ({
   projectsApi: {
-    list: vi.fn(async () => [
-      {
-        id: "project-1",
-        companyId: "company-1",
-        urlKey: "project-alpha",
-        goalId: null,
-        goalIds: [],
-        goals: [],
-        name: "Project Alpha",
-        description: null,
-        status: "in_progress",
-        leadAgentId: null,
-        targetDate: null,
-        color: "#22c55e",
-        pauseReason: null,
-        pausedAt: null,
-        archivedAt: null,
-        executionWorkspacePolicy: null,
-        codebase: null,
-        workspaces: [],
-        primaryWorkspace: null,
-        createdAt: new Date("2026-04-01T00:00:00.000Z"),
-        updatedAt: new Date("2026-04-01T00:00:00.000Z"),
-      },
-      {
-        id: "project-2",
-        companyId: "company-1",
-        urlKey: "project-beta",
-        goalId: null,
-        goalIds: [],
-        goals: [],
-        name: "Project Beta",
-        description: null,
-        status: "in_progress",
-        leadAgentId: null,
-        targetDate: null,
-        color: "#38bdf8",
-        pauseReason: null,
-        pausedAt: null,
-        archivedAt: null,
-        executionWorkspacePolicy: null,
-        codebase: null,
-        workspaces: [],
-        primaryWorkspace: null,
-        createdAt: new Date("2026-04-01T00:00:00.000Z"),
-        updatedAt: new Date("2026-04-01T00:00:00.000Z"),
-      },
-      {
-        id: "project-archived",
-        companyId: "company-1",
-        urlKey: "project-archived",
-        goalId: null,
-        goalIds: [],
-        goals: [],
-        name: "Archived Project",
-        description: null,
-        status: "completed",
-        leadAgentId: null,
-        targetDate: null,
-        color: "#94a3b8",
-        pauseReason: null,
-        pausedAt: null,
-        archivedAt: new Date("2026-04-02T00:00:00.000Z"),
-        executionWorkspacePolicy: null,
-        codebase: null,
-        workspaces: [],
-        primaryWorkspace: null,
-        createdAt: new Date("2026-04-01T00:00:00.000Z"),
-        updatedAt: new Date("2026-04-01T00:00:00.000Z"),
-      },
-    ]),
+    list: vi.fn(),
   },
 }));
 
-vi.mock("../api/access", () => ({
-  accessApi: {
-    listUserDirectory: vi.fn(async () => ({
-      users: [
-        {
-          principalId: "user-1",
-          status: "active",
-          user: {
-            name: "Taylor",
-            email: "taylor@example.com",
-            image: null,
-          },
-        },
-      ],
-    })),
-  },
-}));
-
-vi.mock("../api/secrets", () => ({
-  secretsApi: { list: vi.fn(async () => []), create: vi.fn() },
-}));
-
-vi.mock("../api/instanceSettings", () => ({
+vi.mock("@/api/instanceSettings", () => ({
   instanceSettingsApi: {
-    getExperimental: vi.fn(async () => ({ enableIsolatedWorkspaces: false })),
+    getExperimental: vi.fn(),
   },
 }));
 
-vi.mock("../api/heartbeats", () => ({
-  heartbeatsApi: {
-    liveRunsForCompany: vi.fn(async () => []),
+vi.mock("@/api/access", () => ({
+  accessApi: {
+    listUserDirectory: vi.fn(),
   },
 }));
 
-vi.mock("../components/IssuesList", () => ({
-  IssuesList: (props: { issues: Issue[] }) => issuesListRenderMock(props),
-}));
-
-vi.mock("../components/PageTabBar", () => ({
-  PageTabBar: ({ items }: { items: Array<{ label: string }> }) => (
-    <div>{items.map((item) => item.label).join(", ")}</div>
-  ),
-}));
-
-vi.mock("@/components/ui/tabs", () => ({
-  Tabs: ({ children }: { children: unknown }) => <div>{children as never}</div>,
-  TabsContent: ({ children }: { children: unknown }) => <div>{children as never}</div>,
-}));
-
-vi.mock("../components/MarkdownEditor", () => ({
-  MarkdownEditor: (props: { mentions?: Array<{ id: string; name: string }> }) => {
-    markdownEditorRenderMock(props);
-    return <div data-testid="markdown-editor" />;
-  },
-}));
-
-vi.mock("../components/InlineEntitySelector", async importOriginal => {
-  const actual = await importOriginal<typeof import("../components/InlineEntitySelector")>();
-  const { forwardRef } = await import("react");
-  return { InlineEntitySelector: forwardRef<HTMLButtonElement, ComponentProps<typeof actual.InlineEntitySelector>>((props, ref) => {
-    inlineEntitySelectorRenderMock(props);
-    return pickerMode.real ? <actual.InlineEntitySelector {...props} ref={ref} /> : <button type="button">selector</button>;
-  }) };
+beforeAll(() => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  if (!globalThis.ResizeObserver) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    globalThis.ResizeObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    } as any;
+  }
 });
 
-vi.mock("../components/RoutineRunVariablesDialog", () => ({
-  RoutineRunVariablesDialog: () => null,
-  routineRunNeedsConfiguration: () => false,
-}));
+const mockFolders: FolderListResult = {
+  kind: "routine",
+  folders: [
+    {
+      id: "folder-eng",
+      companyId: "company-1",
+      kind: "routine",
+      name: "Engineering",
+      slug: "engineering",
+      systemKey: null,
+      path: "/engineering",
+      depth: 0,
+      color: "indigo",
+      parentId: null,
+      position: 0,
+      itemCount: 1,
+      createdAt: new Date("2026-01-01T00:00:00Z"),
+      updatedAt: new Date("2026-01-01T00:00:00Z"),
+    },
+    {
+      id: "folder-ops",
+      companyId: "company-1",
+      kind: "routine",
+      name: "Operations",
+      slug: "operations",
+      systemKey: null,
+      path: "/operations",
+      depth: 0,
+      color: "emerald",
+      parentId: null,
+      position: 1,
+      itemCount: 1,
+      createdAt: new Date("2026-01-01T00:00:00Z"),
+      updatedAt: new Date("2026-01-01T00:00:00Z"),
+    },
+  ],
+  allCount: 3,
+  unfiledCount: 1,
+};
 
-vi.mock("../components/RoutineVariablesEditor", () => ({
-  RoutineVariablesEditor: () => null,
-  RoutineVariablesHint: () => null,
-}));
+const baseMockRoutine: Omit<RoutineListItem, "id" | "title" | "description" | "projectId" | "responsibleUserId" | "folderId"> = {
+  companyId: "company-1",
+  goalId: null,
+  parentIssueId: null,
+  assigneeAgentId: "agent-1",
+  priority: "medium",
+  status: "active",
+  concurrencyPolicy: "coalesce_if_active",
+  catchUpPolicy: "skip_missed",
+  variables: [],
+  originKind: "manual",
+  createdByAgentId: null,
+  createdByUserId: "user-1",
+  updatedByAgentId: null,
+  updatedByUserId: "user-1",
+  lastTriggeredAt: null,
+  lastEnqueuedAt: null,
+  createdAt: new Date("2026-01-01T00:00:00Z"),
+  updatedAt: new Date("2026-01-02T00:00:00Z"),
+  triggers: [],
+  lastRun: null,
+  activeIssue: null,
+  activityGatePolicy: "always",
+  activityGateScope: "company",
+  latestRevisionId: null,
+  latestRevisionNumber: 1,
+};
 
-vi.mock("../components/AgentIconPicker", () => ({
-  AgentIcon: () => <span data-testid="agent-icon" />,
-}));
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
-
-function createRoutine(overrides: Partial<RoutineListItem>): RoutineListItem {
-  return {
+const mockRoutines: RoutineListItem[] = [
+  {
+    ...baseMockRoutine,
     id: "routine-1",
-    companyId: "company-1",
-    projectId: "project-1",
-    goalId: null,
-    parentIssueId: null,
+    projectId: "proj-1",
+    title: "Daily check",
+    description: "Short title routine",
+    responsibleUserId: "user-1",
+    folderId: "folder-eng",
+  },
+  {
+    ...baseMockRoutine,
+    id: "routine-2",
+    projectId: "proj-1",
+    title: "Weekly production reliability review and incident postmortem rollup across services",
+    description: "Very long title routine",
+    responsibleUserId: "user-1",
+    folderId: "folder-ops",
+  },
+  {
+    ...baseMockRoutine,
+    id: "routine-3",
+    projectId: null,
+    title: "Unfiled cleanup",
+    description: "Unfiled routine",
     responsibleUserId: null,
-    title: "Routine title",
-    description: null,
-    assigneeAgentId: "agent-1",
-    priority: "medium",
-    status: "active",
-    concurrencyPolicy: "coalesce_if_active",
-    catchUpPolicy: "skip_missed",
-    activityGatePolicy: "always",
-    activityGateScope: "company",
-    variables: [],
-    latestRevisionId: null,
-    latestRevisionNumber: 1,
-    createdByAgentId: null,
-    createdByUserId: null,
-    updatedByAgentId: null,
-    updatedByUserId: null,
-    lastTriggeredAt: null,
-    lastEnqueuedAt: null,
-    createdAt: new Date("2026-04-01T00:00:00.000Z"),
-    updatedAt: new Date("2026-04-01T00:00:00.000Z"),
-    triggers: [],
-    lastRun: null,
-    activeIssue: null,
     folderId: null,
-    ...overrides,
-  };
+  },
+];
+
+const emptyFolder = { ...mockFolders.folders[0]!, id: "folder-empty", name: "Ideas", position: 2, itemCount: 0 };
+
+function LocationProbe() {
+  const location = useLocation();
+  return <output data-testid="location">{location.search}</output>;
 }
 
-function createIssue(overrides: Partial<Issue> = {}): Issue {
-  return {
-    id: "issue-1",
-    identifier: "PAP-1000",
-    companyId: "company-1",
-    projectId: "project-1",
-    projectWorkspaceId: null,
-    goalId: null,
-    parentId: null,
-    title: "Routine execution issue",
-    description: null,
-    status: "todo",
-    priority: "medium",
-    reviewPolicy: null,
-    assigneeAgentId: "agent-1",
-    assigneeUserId: null,
-    responsibleUserId: null,
-    createdByAgentId: null,
-    createdByUserId: null,
-    issueNumber: 1000,
-    originKind: "routine_execution",
-    originId: "routine-1",
-    originRunId: null,
-    requestDepth: 0,
-    billingCode: null,
-    assigneeAdapterOverrides: null,
-    executionWorkspaceId: null,
-    executionWorkspacePreference: null,
-    executionWorkspaceSettings: null,
-    checkoutRunId: null,
-    executionRunId: null,
-    executionAgentNameKey: null,
-    executionLockedAt: null,
-    startedAt: null,
-    completedAt: null,
-    cancelledAt: null,
-    hiddenAt: null,
-    createdAt: new Date("2026-04-01T00:00:00.000Z"),
-    updatedAt: new Date("2026-04-01T00:00:00.000Z"),
-    labels: [],
-    labelIds: [],
-    myLastTouchAt: null,
-    lastExternalCommentAt: null,
-    lastActivityAt: new Date("2026-04-01T00:00:00.000Z"),
-    isUnreadForMe: false,
-    ...overrides,
-    workMode: overrides.workMode ?? "standard",
-  };
-}
-
-async function flush() {
-  await Promise.resolve();
-  await Promise.resolve();
-  await new Promise((resolve) => window.setTimeout(resolve, 0));
-}
-
-describe("Routines page", () => {
+describe("Routines list with folder sections", () => {
   let container: HTMLDivElement;
+  let root: Root;
+  let client: QueryClient;
+  const scrolledTo: string[] = [];
+  const originalScrollIntoView = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
 
   beforeEach(() => {
-    pickerMode.real = false;
+    localStorage.clear();
+    scrolledTo.length = 0;
+    HTMLElement.prototype.scrollIntoView = function scrollIntoView(this: HTMLElement) {
+      scrolledTo.push(this.dataset.routineGroup ?? "");
+    };
+    vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({ enableInstallableRoutines: false } as never);
     container = document.createElement("div");
     document.body.appendChild(container);
-    currentSearch = "";
-    navigateMock.mockReset();
-    routinesListMock.mockReset();
-    foldersListMock.mockReset();
-    foldersListMock.mockResolvedValue({
-      kind: "routine",
-      folders: [],
-      allCount: 0,
-      unfiledCount: 0,
+    root = createRoot(container);
+    client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
     });
-    issuesListMock.mockReset();
-    markdownEditorRenderMock.mockClear();
-    issuesListRenderMock.mockClear();
-    inlineEntitySelectorRenderMock.mockClear();
-    localStorage.clear();
+    client.setQueryData(queryKeys.auth.session, { user: { id: "user-1" } });
+
+    vi.mocked(routinesApi.list).mockResolvedValue(mockRoutines);
+    vi.mocked(foldersApi.list).mockResolvedValue(mockFolders);
+    vi.mocked(agentsApi.list).mockResolvedValue([
+      { id: "agent-1", name: "Ops Bot" } as never,
+    ]);
+    vi.mocked(projectsApi.list).mockResolvedValue([
+      { id: "proj-1", name: "Core", color: null } as never,
+    ]);
+    vi.mocked(accessApi.listUserDirectory).mockResolvedValue({
+      users: [{ principalId: "user-1", status: "active", user: { name: "Dotta", email: "dotta@example.test", image: null } }],
+    } as never);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    client.clear();
     container.remove();
-    document.body.innerHTML = "";
+    if (originalScrollIntoView) Object.defineProperty(HTMLElement.prototype, "scrollIntoView", originalScrollIntoView);
+    else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+    vi.clearAllMocks();
   });
 
-  it("groups routines by project using project names for the section labels", () => {
-    const groups = buildRoutineGroups(
-      [
-        createRoutine({ id: "routine-1", title: "Morning sync", projectId: "project-1" }),
-        createRoutine({ id: "routine-2", title: "Weekly digest", projectId: "project-2", assigneeAgentId: "agent-2" }),
-      ],
-      "project",
-      new Map([
-        ["project-1", { name: "Project Alpha" }],
-        ["project-2", { name: "Project Beta" }],
-      ]),
-      new Map([
-        ["agent-1", { name: "Agent One" }],
-        ["agent-2", { name: "Agent Two" }],
-      ]),
-      new Map(),
+  async function renderPage(initialEntry = "/routines", ready: () => unknown = () => container.querySelector('[role="table"]')) {
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={[initialEntry]}>
+            <Routines />
+            <LocationProbe />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(ready()).toBeTruthy();
+    });
+  }
+
+  const sectionLabels = () =>
+    Array.from(container.querySelectorAll("[data-routine-group]")).map((el) => el.getAttribute("aria-label"));
+  const section = (key: string) => container.querySelector<HTMLElement>(`[data-routine-group="${key}"]`)!;
+  const locationParams = () => new URLSearchParams(container.querySelector('[data-testid="location"]')!.textContent!);
+  const buttonNamed = (name: string, within: ParentNode = document) =>
+    Array.from(within.querySelectorAll<HTMLElement>("button, [role='menuitem']")).find(
+      (el) => el.getAttribute("aria-label") === name || el.textContent === name,
     );
+  async function openMenu(trigger: HTMLElement) {
+    await act(async () => {
+      trigger.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+    });
+  }
+  async function click(element: HTMLElement) {
+    await act(async () => {
+      element.click();
+    });
+  }
 
-    expect(groups.map((group) => group.label)).toEqual(["Project Alpha", "Project Beta"]);
-    expect(groups[0]?.items.map((item) => item.title)).toEqual(["Morning sync"]);
-    expect(groups[1]?.items.map((item) => item.title)).toEqual(["Weekly digest"]);
-  });
+  it("renders grouped routines in a single aligned table with one horizontal scroller and one header row", async () => {
+    await renderPage();
 
-  it("keeps built-in routines in their own section after configured groups", () => {
-    const groups = buildRoutineSections(
-      [
-        createRoutine({
-          id: "routine-1",
-          title: "Reflection review",
-          projectId: "project-1",
-          originKind: "built_in_agent_bundle",
-          originId: "reflection-coach:recent-agent-reflection",
-        }),
-        createRoutine({ id: "routine-2", title: "Morning sync", projectId: "project-1" }),
-      ],
-      "project",
-      new Map([["project-1", { name: "Project Alpha" }]]),
-      new Map([["agent-1", { name: "Agent One" }]]),
-      new Map(),
+    const tables = container.querySelectorAll('[role="table"]');
+    expect(tables).toHaveLength(1);
+
+    const scrollers = container.querySelectorAll(".overflow-x-auto");
+    expect(scrollers).toHaveLength(1);
+
+    const routineHeaders = Array.from(container.querySelectorAll('[role="columnheader"]')).filter(
+      (el) => el.textContent === "Routine",
     );
+    expect(routineHeaders).toHaveLength(1);
 
-    expect(groups.map((group) => group.label)).toEqual(["Project Alpha", "Built-in routines"]);
-    expect(groups[0]?.items.map((item) => item.title)).toEqual(["Morning sync"]);
-    expect(groups[1]?.items.map((item) => item.title)).toEqual(["Reflection review"]);
+    expect(sectionLabels()).toEqual(["Engineering", "Operations", "Unfiled"]);
+
+    // Group headers omit counts and use text-base (one step above text-sm routine rows)
+    expect(container.querySelectorAll(".count-badge")).toHaveLength(0);
+    const engHeaderLabel = section("folder-eng").querySelector("button[aria-expanded] span.truncate");
+    expect(engHeaderLabel?.className).toContain("text-base");
+
+    // Grouped routine item titles are indented to align with group header text
+    const dailyCheckCell = section("folder-eng").querySelector("[data-routine-link]")?.closest('[role="cell"]');
+    expect(dailyCheckCell?.className).toContain("pl-6");
+
+    // Row kebab menu stays pinned to the right edge of each routine row
+    const kebabBtn = section("folder-eng").querySelector('button[aria-label="More actions for Daily check"]');
+    expect(kebabBtn).not.toBeNull();
+    expect(kebabBtn?.closest('[role="cell"]')?.className).toContain("sticky right-0");
+
+    const gridRows = Array.from(container.querySelectorAll<HTMLElement>(".routine-table-grid"));
+    expect(gridRows.length).toBe(4); // 1 header + 3 routines
+    const template = gridRows[0]!.style.gridTemplateColumns;
+    expect(template).toContain("minmax(var(--routine-title-min), 1fr)");
+    for (const row of gridRows) {
+      expect(row.style.gridTemplateColumns).toBe(template);
+    }
+
+    const tableEl = tables[0] as HTMLElement;
+    expect(tableEl.style.minWidth).toContain("var(--routine-title-min)");
+
+    // Collapsing one folder group hides only its routine row
+    await click(section("folder-eng").querySelector<HTMLElement>("button[aria-expanded]")!);
+    expect(tableEl.textContent).not.toContain("Daily check");
+    expect(tableEl.textContent).toContain("Unfiled cleanup");
   });
 
-  it("groups routines by folder using folder names and Unfiled labels", () => {
-    const groups = buildRoutineGroups(
-      [
-        createRoutine({ id: "routine-1", title: "RPI review", folderId: "folder-rpi" }),
-        createRoutine({ id: "routine-2", title: "Unfiled sweep", folderId: null }),
-        createRoutine({ id: "routine-3", title: "Test summary", folderId: "folder-test" }),
-      ],
-      "folder",
-      new Map(),
-      new Map(),
-      new Map([
-        ["folder-rpi", { name: "RPI" }],
-        ["folder-test", { name: "Test" }],
-      ]),
-    );
+  it("renders icons on My routines and Directory tabs when installable routines is enabled", async () => {
+    vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({ enableInstallableRoutines: true } as never);
+    await renderPage();
 
-    expect(groups.map((group) => group.label)).toEqual(["RPI", "Test", "Unfiled"]);
-    expect(groups[0]?.items.map((item) => item.title)).toEqual(["RPI review"]);
-    expect(groups[1]?.items.map((item) => item.title)).toEqual(["Test summary"]);
-    expect(groups[2]?.items.map((item) => item.title)).toEqual(["Unfiled sweep"]);
+    const nav = container.querySelector('nav[aria-label="Routines view"]');
+    expect(nav).not.toBeNull();
+    const tabs = Array.from(nav!.querySelectorAll("a.canonical-tab"));
+    expect(tabs.map((tab) => tab.textContent?.trim())).toEqual(["My routines", "Directory"]);
+    for (const tab of tabs) {
+      expect(tab.querySelector("svg")).not.toBeNull();
+    }
   });
 
-  it("orders folder groups by folder position before label and keeps Unfiled after folders", () => {
-    const groups = buildRoutineGroups(
-      [
-        createRoutine({ id: "routine-1", title: "Beta routine", folderId: "folder-beta" }),
-        createRoutine({ id: "routine-2", title: "Loose routine", folderId: null }),
-        createRoutine({ id: "routine-3", title: "Alpha routine", folderId: "folder-alpha" }),
-      ],
-      "folder",
-      new Map(),
-      new Map(),
-      new Map([
-        ["folder-alpha", { name: "Alpha", position: 20 }],
-        ["folder-beta", { name: "Beta", position: 10 }],
-      ]),
-    );
+  it("shows empty folders until the list is filtered", async () => {
+    vi.mocked(foldersApi.list).mockResolvedValue({ ...mockFolders, folders: [...mockFolders.folders, emptyFolder] });
+    await renderPage();
+    expect(sectionLabels()).toEqual(["Engineering", "Operations", "Ideas", "Unfiled"]);
+    expect(section("folder-empty").textContent).toContain("No routines");
 
-    expect(groups.map((group) => group.label)).toEqual(["Beta", "Alpha", "Unfiled"]);
-    expect(groups.map((group) => group.key)).toEqual(["folder-beta", "folder-alpha", "__unfiled"]);
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await renderPage("/routines?agents=agent-1");
+    expect(sectionLabels()).toEqual(["Engineering", "Operations", "Unfiled"]);
   });
 
-  it("keeps built-in routines in their own section after folder groups", () => {
-    const groups = buildRoutineSections(
-      [
-        createRoutine({ id: "routine-1", title: "RPI review", folderId: "folder-rpi" }),
-        createRoutine({
-          id: "routine-2",
-          title: "Reflection review",
-          folderId: "folder-rpi",
-          originKind: "built_in_agent_bundle",
-          originId: "reflection-coach:recent-agent-reflection",
-        }),
-        createRoutine({ id: "routine-3", title: "Unfiled sweep", folderId: null }),
-      ],
-      "folder",
-      new Map(),
-      new Map(),
-      new Map([["folder-rpi", { name: "RPI" }]]),
-    );
-
-    expect(groups.map((group) => group.label)).toEqual(["RPI", "Unfiled", "Built-in routines"]);
-    expect(groups[0]?.items.map((item) => item.title)).toEqual(["RPI review"]);
-    expect(groups[1]?.items.map((item) => item.title)).toEqual(["Unfiled sweep"]);
-    expect(groups[2]?.items.map((item) => item.title)).toEqual(["Reflection review"]);
+  it("omits headings when the company has no folders", async () => {
+    vi.mocked(foldersApi.list).mockResolvedValue({ ...mockFolders, folders: [], unfiledCount: 3 });
+    vi.mocked(routinesApi.list).mockResolvedValue(mockRoutines.map((routine) => ({ ...routine, folderId: null })));
+    await renderPage();
+    expect(sectionLabels()).toEqual([]);
+    expect(container.textContent).toContain("Daily check");
+    expect(buttonNamed("New folder")).toBeTruthy();
   });
 
-  it("sorts routines by selected field and direction without mutating the source list", () => {
-    const routines = [
-      createRoutine({
-        id: "routine-1",
-        title: "Weekly digest",
-        createdAt: new Date("2026-04-01T00:00:00.000Z"),
-        updatedAt: new Date("2026-04-03T00:00:00.000Z"),
-        lastRun: {
-          id: "run-1",
-          companyId: "company-1",
-          routineId: "routine-1",
-          triggerId: null,
-          source: "manual",
-          status: "succeeded",
-          triggeredAt: new Date("2026-04-02T00:00:00.000Z"),
-          idempotencyKey: null,
-          triggerPayload: null,
-          dispatchFingerprint: null,
-          linkedIssueId: null,
-          coalescedIntoRunId: null,
-          failureReason: null,
-          completedAt: null,
-          createdAt: new Date("2026-04-02T00:00:00.000Z"),
-          updatedAt: new Date("2026-04-02T00:00:00.000Z"),
-          linkedIssue: null,
-          trigger: null,
-        },
-      }),
-      createRoutine({
-        id: "routine-2",
-        title: "Morning sync",
-        createdAt: new Date("2026-04-02T00:00:00.000Z"),
-        updatedAt: new Date("2026-04-04T00:00:00.000Z"),
-        lastRun: null,
-      }),
-    ];
+  it("keeps folders reachable when there are no routines", async () => {
+    vi.mocked(routinesApi.list).mockResolvedValue([]);
+    await renderPage();
+    expect(sectionLabels()).toEqual(["Engineering", "Operations"]);
+    expect(buttonNamed("Folder actions for Engineering")).toBeTruthy();
+  });
 
-    expect(sortRoutines(routines, "title", "asc").map((routine) => routine.title)).toEqual([
-      "Morning sync",
-      "Weekly digest",
+  it("offers the first folder when there are no routines or folders", async () => {
+    vi.mocked(routinesApi.list).mockResolvedValue([]);
+    vi.mocked(foldersApi.list).mockResolvedValue({ ...mockFolders, folders: [], unfiledCount: 0 });
+    await renderPage("/routines", () => container.textContent?.includes("No active routines."));
+    await vi.waitFor(() => expect(buttonNamed("New folder")).toBeTruthy());
+    await click(buttonNamed("New folder")!);
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+  });
+
+  it("lists a filed built-in routine in its folder", async () => {
+    vi.mocked(routinesApi.list).mockResolvedValue([
+      { ...mockRoutines[0]!, originKind: "built_in_agent_bundle" },
+      { ...mockRoutines[2]!, originKind: "built_in_agent_bundle" },
     ]);
-    expect(sortRoutines(routines, "updated", "desc").map((routine) => routine.id)).toEqual([
-      "routine-2",
-      "routine-1",
-    ]);
-    expect(sortRoutines(routines, "lastRun", "desc").map((routine) => routine.id)).toEqual([
-      "routine-1",
-      "routine-2",
-    ]);
-    expect(routines.map((routine) => routine.id)).toEqual(["routine-1", "routine-2"]);
+    await renderPage();
+    expect(sectionLabels()).toEqual(["Engineering", "Operations", "Built-in routines"]);
+    expect(section("folder-eng").textContent).toContain("Daily check");
+    expect(section("__built_in_routines").textContent).toContain("Unfiled cleanup");
   });
 
-  it("renders the routines sort control before the group control", async () => {
-    routinesListMock.mockResolvedValue([]);
-    issuesListMock.mockResolvedValue([]);
+  it("creates a routine in a folder and edits or deletes the folder from its heading", async () => {
+    await renderPage();
+    await openMenu(buttonNamed("Folder actions for Operations")!);
+    await click(buttonNamed("New routine here")!);
+    expect(container.querySelector('[data-testid="create-dialog"]')?.textContent).toBe("folder-ops");
 
-    const root = createRoot(container);
-    const queryClient = new QueryClient({
-      defaultOptions: {
-        queries: { retry: false },
-      },
+    await openMenu(buttonNamed("Folder actions for Operations")!);
+    await click(buttonNamed("Edit folder")!);
+    expect(document.querySelector<HTMLInputElement>("#folder-name")?.value).toBe("Operations");
+    vi.mocked(foldersApi.update).mockResolvedValue({ ...mockFolders.folders[1]!, name: "Operations" });
+    await click(buttonNamed("Save")!);
+    await vi.waitFor(() => {
+      expect(foldersApi.update).toHaveBeenCalledWith("company-1", "folder-ops", { name: "Operations", color: "emerald" });
+      expect(document.querySelector("#folder-name")).toBeNull();
+    });
+
+    await openMenu(buttonNamed("Folder actions for Operations")!);
+    await click(buttonNamed("Delete folder")!);
+    await click(buttonNamed("Delete folder", document.querySelector('[role="alertdialog"]')!)!);
+    await vi.waitFor(() => {
+      expect(foldersApi.delete).toHaveBeenCalledWith("company-1", "folder-ops");
+    });
+  });
+
+  it("opens an old folder link at that folder's section", async () => {
+    localStorage.setItem(
+      routineViewStorageKey("company-1", "user-1"),
+      JSON.stringify({ ...defaultRoutineView, groupBy: "none", collapsedGroups: ["folder-ops"] }),
+    );
+    await renderPage("/routines?folder=folder-ops");
+    await vi.waitFor(() => {
+      expect(scrolledTo).toEqual(["folder-ops"]);
+    });
+    expect(section("folder-ops").textContent).toContain("Weekly production reliability review");
+    expect(sectionLabels()).toEqual(["Engineering", "Operations", "Unfiled"]);
+    expect(locationParams().get("folder")).toBeNull();
+  });
+
+  it("shows the full list for a link to a deleted folder", async () => {
+    await renderPage("/routines?folder=folder-gone");
+    await vi.waitFor(() => {
+      expect(locationParams().get("folder")).toBeNull();
+    });
+    expect(scrolledTo).toEqual([]);
+    expect(sectionLabels()).toEqual(["Engineering", "Operations", "Unfiled"]);
+  });
+
+  it("puts the directory link on the toolbar only when the directory is enabled", async () => {
+    await renderPage();
+    const toolbar = () => container.querySelector('[role="toolbar"]')!;
+    expect(toolbar().querySelector('a[href="/routines/directory"]')).toBeNull();
+
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    client.clear();
+    client.setQueryData(queryKeys.auth.session, { user: { id: "user-1" } });
+    vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({ enableInstallableRoutines: true } as never);
+    await renderPage();
+    await vi.waitFor(() => {
+      expect(toolbar().querySelector('a[href="/routines/directory"]')).not.toBeNull();
+    });
+  });
+
+  it("requests view=list and preserves prefix invalidation on queryKeys.routines.list(companyId)", async () => {
+    await renderPage();
+
+    expect(routinesApi.list).toHaveBeenCalledTimes(1);
+    expect(routinesApi.list).toHaveBeenCalledWith("company-1", { view: "list" });
+
+    // Prefix invalidation against queryKeys.routines.list("company-1") refreshes the view=list query
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: queryKeys.routines.list("company-1") });
+    });
+
+    await vi.waitFor(() => {
+      expect(routinesApi.list).toHaveBeenCalledTimes(2);
+    });
+    expect(routinesApi.list).toHaveBeenLastCalledWith("company-1", { view: "list" });
+  });
+
+  it("preserves description-only search via server q= query while keeping view=list projection", async () => {
+    const slimRoutines = mockRoutines.map((routine) => ({ ...routine, description: null }));
+    vi.mocked(routinesApi.list).mockImplementation(async (_companyId, filters) => {
+      if (filters?.q === "runbook-secret") return [slimRoutines[0]!];
+      return slimRoutines;
+    });
+
+    await renderPage("/routines?q=runbook-secret");
+
+    await vi.waitFor(() => {
+      expect(routinesApi.list).toHaveBeenCalledWith("company-1", { view: "list", q: "runbook-secret" });
+    });
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Daily check");
+    });
+    expect(container.textContent).not.toContain("Unfiled cleanup");
+  });
+
+  it("shows an inline retry error when server routine search fails", async () => {
+    const slimRoutines = mockRoutines.map((routine) => ({ ...routine, description: null }));
+    vi.mocked(routinesApi.list).mockImplementation(async (_companyId, filters) => {
+      if (filters?.q) throw new Error("search backend unavailable");
+      return slimRoutines;
     });
 
     await act(async () => {
       root.render(
-        <QueryClientProvider client={queryClient}>
-          <Routines />
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/routines?q=runbook-secret"]}>
+            <Routines />
+          </MemoryRouter>
         </QueryClientProvider>,
       );
-      await flush();
     });
 
-    let sortButton = container.querySelector<HTMLButtonElement>('button[title="Sort"]');
-    let groupButton = container.querySelector<HTMLButtonElement>('button[title="Group"]');
-    for (let attempts = 0; attempts < 5 && (!sortButton || !groupButton); attempts += 1) {
-      await act(async () => {
-        await flush();
-      });
-      sortButton = container.querySelector<HTMLButtonElement>('button[title="Sort"]');
-      groupButton = container.querySelector<HTMLButtonElement>('button[title="Group"]');
-    }
-
-    expect(sortButton).not.toBeNull();
-    expect(groupButton).not.toBeNull();
-    expect(sortButton!.compareDocumentPosition(groupButton!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-
-    await act(async () => {
-      root.unmount();
-    });
-  });
-
-  it("reveals routines with their folder navigation after a delayed folder read", async () => {
-    routinesListMock.mockResolvedValue([createRoutine({ title: "Delayed folder routine", folderId: "folder-1" })]);
-    let resolveFolders!: (result: FolderListResult) => void;
-    foldersListMock.mockReturnValue(new Promise((resolve) => { resolveFolders = resolve; }));
-    const root = createRoot(container);
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-
-    await act(async () => {
-      root.render(<QueryClientProvider client={queryClient}><Routines /></QueryClientProvider>);
-      await flush();
-    });
-    await act(async () => { await flush(); });
-    expect(container.textContent).not.toContain("Delayed folder routine");
-
-    await act(async () => {
-      resolveFolders({
-        kind: "routine", allCount: 1, unfiledCount: 0,
-        folders: [{
-          id: "folder-1", companyId: "company-1", kind: "routine", parentId: null,
-          name: "Reporting", slug: "reporting", systemKey: null, path: "reporting",
-          depth: 1, color: "indigo", position: 0, itemCount: 1,
-          createdAt: new Date(), updatedAt: new Date(),
-        }],
-      });
-      await flush();
-    });
-    await act(async () => { await flush(); });
-    expect(container.textContent).toContain("Delayed folder routine");
-    expect(container.querySelector('nav[aria-label="routines folders"]')).not.toBeNull();
-    expect(container.textContent).not.toContain("Unknown folder");
-
-    const folderKey = queryKeys.folders.list("company-1", "routine");
-    const cachedFolders = queryClient.getQueryData<FolderListResult>(folderKey)!;
-    const routineLink = container.querySelector('a[href="/routines/routine-1"]');
-    let resolveRefresh!: (result: FolderListResult) => void;
-    foldersListMock.mockReturnValueOnce(new Promise((resolve) => { resolveRefresh = resolve; }));
-    await act(async () => {
-      void queryClient.invalidateQueries({ queryKey: folderKey });
-      await flush();
-    });
-    expect(container.textContent).toContain("Delayed folder routine");
-    expect(container.querySelector('a[href="/routines/routine-1"]')).toBe(routineLink);
-    await act(async () => { resolveRefresh(cachedFolders); await flush(); });
-    foldersListMock.mockRejectedValueOnce(new Error("Folder refresh failed"));
-    await act(async () => {
-      await queryClient.invalidateQueries({ queryKey: folderKey });
-      await flush();
-    });
-    await act(async () => { await flush(); });
-    expect(container.querySelector('a[href="/routines/routine-1"]')).toBe(routineLink);
-    expect(container.querySelector('nav[aria-label="routines folders"]')).not.toBeNull();
-    expect(container.textContent).toContain("Reporting");
-    expect(container.textContent).not.toContain("Unknown folder");
-    await act(async () => { root.unmount(); });
-  });
-
-  it.each(["all", "folder-1", "unfiled"])("keeps routines readable after a folder read fails, then restores the %s filter on retry", async (selection) => {
-    currentSearch = selection === "all" ? "" : `folder=${selection}`;
-    routinesListMock.mockResolvedValue([
-      createRoutine({ title: "Filed routine", folderId: "folder-1" }),
-      createRoutine({ id: "routine-2", title: "Loose routine", folderId: null }),
-    ]);
-    foldersListMock.mockRejectedValueOnce(new Error("Folder read failed"));
-    const root = createRoot(container);
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-
-    try {
-      await act(async () => {
-        root.render(<QueryClientProvider client={queryClient}><Routines /></QueryClientProvider>);
-        await flush();
-      });
-      await act(async () => { await flush(); });
-      expect(container.textContent).toContain("Filed routine");
-      expect(container.textContent).toContain("Loose routine");
-      expect(container.querySelector('[role="alert"]')).not.toBeNull();
-      expect(container.textContent).not.toContain("Unknown folder");
-      expect(container.textContent).not.toContain("Create your first folder");
-      expect(Array.from(container.querySelectorAll("button")).some(button => button.textContent === "New folder")).toBe(false);
-      expect(container.textContent).not.toContain("All routines");
-
-      foldersListMock.mockResolvedValue({
-        kind: "routine", allCount: 2, unfiledCount: 1,
-        folders: [{
-          id: "folder-1", companyId: "company-1", kind: "routine", parentId: null,
-          name: "Reporting", slug: "reporting", systemKey: null, path: "reporting",
-          depth: 1, color: "indigo", position: 0, itemCount: 1,
-          createdAt: new Date(), updatedAt: new Date(),
-        }],
-      });
-      const retry = Array.from(container.querySelectorAll("button")).find(button => button.textContent === "Retry");
-      expect(retry).toBeTruthy();
-      await act(async () => { retry!.click(); await flush(); });
-      await act(async () => { await flush(); });
-      expect(container.querySelector('[role="alert"]')).toBeNull();
-      expect(container.querySelector('nav[aria-label="routines folders"]')).not.toBeNull();
-      expect(container.textContent).toContain("Reporting");
-      if (selection === "unfiled") {
-        expect(container.textContent).not.toContain("Filed routine");
-      } else {
-        expect(container.textContent).toContain("Filed routine");
-      }
-      if (selection === "folder-1") {
-        expect(container.textContent).not.toContain("Loose routine");
-      } else {
-        expect(container.textContent).toContain("Loose routine");
-      }
-    } finally {
-      await act(() => root.unmount());
-      queryClient.clear();
-    }
-  });
-
-  it.each([["classic", Routines], ["current", CurrentRoutines]] as const)("keeps %s routines readable when the people directory fails and restores names on retry", async (_variant, Page) => {
-    routinesListMock.mockResolvedValue([createRoutine({ title: "Owned routine", responsibleUserId: "user-1" })]);
-    vi.mocked(accessApi.listUserDirectory).mockRejectedValueOnce(new Error("Could not load responsible people"));
-    const root = createRoot(container);
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-
-    try {
-      await act(async () => {
-        root.render(<QueryClientProvider client={queryClient}><Page /></QueryClientProvider>);
-        await flush();
-      });
-      await act(async () => { await flush(); });
-      const routineLink = container.querySelector('a[href="/routines/routine-1"]');
-      expect(routineLink).not.toBeNull();
-      const alert = container.querySelector('[role="alert"]');
-      expect(alert?.textContent).toContain("Could not load responsible people");
-      const retry = alert?.querySelector("button");
-      expect(retry?.textContent).toBe("Retry");
-      await act(async () => { retry!.click(); await flush(); });
-      await act(async () => { await flush(); });
-      expect(container.querySelector('[role="alert"]')).toBeNull();
-      expect(container.querySelector('a[href="/routines/routine-1"]')).toBe(routineLink);
-      expect(container.textContent).toContain("Taylor");
-    } finally {
-      await act(() => root.unmount());
-      queryClient.clear();
-    }
-  });
-
-  it("bounds a stalled folder request and leaves routines accessible with a retry", async () => {
-    const actual = await vi.importActual<typeof import("../api/folders")>("../api/folders");
-    routinesListMock.mockResolvedValue([createRoutine({ title: "Accessible after timeout", folderId: "folder-1" })]);
-    foldersListMock.mockImplementation((companyId, _kind, options) => actual.foldersApi.list(companyId, "routine", options));
-    const fetchMock = vi.fn<typeof fetch>(() => new Promise<Response>(() => {}));
-    vi.stubGlobal("fetch", fetchMock);
-    vi.useFakeTimers();
-    const root = createRoot(container);
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    try {
-      await act(() => root.render(<QueryClientProvider client={queryClient}><Routines /></QueryClientProvider>));
-      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
-      expect(container.textContent).not.toContain("Accessible after timeout");
-      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
-      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
-      expect(container.textContent).toContain("Accessible after timeout");
-      expect(container.querySelector('[role="alert"]')).not.toBeNull();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("search backend unavailable");
       expect(container.textContent).toContain("Retry");
-      expect(container.textContent).not.toContain("Unknown folder");
-      expect(container.textContent).not.toContain("Create your first folder");
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-      expect(fetchMock.mock.calls[0][1]?.signal?.aborted).toBe(true);
-    } finally {
-      await act(() => root.unmount());
-      queryClient.clear();
-      vi.useRealTimers();
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it("defaults the routines list to folder mode with inline folder sections", async () => {
-    foldersListMock.mockResolvedValue({
-      kind: "routine",
-      allCount: 3,
-      unfiledCount: 1,
-      folders: [
-        {
-          id: "folder-rpi",
-          companyId: "company-1",
-          kind: "routine",
-          parentId: null,
-          name: "RPI",
-          slug: "rpi",
-          systemKey: null,
-          path: "rpi",
-          depth: 1,
-          color: null,
-          position: 0,
-          itemCount: 1,
-          createdAt: new Date("2026-07-01T00:00:00.000Z"),
-          updatedAt: new Date("2026-07-01T00:00:00.000Z"),
-        },
-        {
-          id: "folder-test",
-          companyId: "company-1",
-          kind: "routine",
-          parentId: null,
-          name: "Test",
-          slug: "test",
-          systemKey: null,
-          path: "test",
-          depth: 1,
-          color: null,
-          position: 1,
-          itemCount: 1,
-          createdAt: new Date("2026-07-01T00:00:00.000Z"),
-          updatedAt: new Date("2026-07-01T00:00:00.000Z"),
-        },
-      ],
-    });
-    routinesListMock.mockResolvedValue([
-      createRoutine({ id: "routine-1", title: "RPI review", folderId: "folder-rpi", projectId: "project-1" }),
-      createRoutine({ id: "routine-2", title: "Unfiled sweep", folderId: null, projectId: "project-1" }),
-      createRoutine({ id: "routine-3", title: "Test summary", folderId: "folder-test", projectId: "project-2" }),
-    ]);
-    issuesListMock.mockResolvedValue([]);
-
-    const root = createRoot(container);
-    const queryClient = new QueryClient({
-      defaultOptions: {
-        queries: { retry: false },
-      },
-    });
-
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <Routines />
-        </QueryClientProvider>,
-      );
-      await flush();
-    });
-
-    for (let attempts = 0; attempts < 5 && !container.textContent?.includes("Unfiled sweep"); attempts += 1) {
-      await act(async () => {
-        await flush();
-      });
-    }
-
-    const sectionLabels = Array.from(container.querySelectorAll("[data-routine-section-label]"))
-      .map((element) => element.textContent);
-    expect(sectionLabels).toEqual(["RPI", "Test", "Unfiled"]);
-
-    const text = container.textContent ?? "";
-    expect(text.indexOf("RPI review")).toBeLessThan(text.indexOf("Test summary"));
-    expect(text.indexOf("Test summary")).toBeLessThan(text.indexOf("Unfiled sweep"));
-
-    await act(async () => {
-      root.unmount();
     });
   });
 
-  it("renders built-in routines in a dedicated section on the routines tab", async () => {
-    routinesListMock.mockResolvedValue([
-      createRoutine({
-        id: "routine-1",
-        title: "Morning sync",
-        projectId: "project-1",
-      }),
-      createRoutine({
-        id: "routine-2",
-        title: "Reflection review",
-        projectId: null,
-        originKind: "built_in_agent_bundle",
-        originId: "reflection-coach:recent-agent-reflection",
-      }),
-    ]);
-    issuesListMock.mockResolvedValue([]);
-    const root = createRoot(container);
-    const queryClient = new QueryClient({
-      defaultOptions: {
-        queries: { retry: false },
-      },
-    });
-
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <Routines />
-        </QueryClientProvider>,
-      );
-      await flush();
-    });
-
-    for (let attempts = 0; attempts < 5 && !container.textContent?.includes("Built-in routines"); attempts += 1) {
-      await act(async () => {
-        await flush();
-      });
-    }
-
-    const text = container.textContent ?? "";
-    expect(text.indexOf("Morning sync")).toBeLessThan(text.indexOf("Built-in routines"));
-    expect(text.indexOf("Built-in routines")).toBeLessThan(text.indexOf("Reflection review"));
-
-    await act(async () => {
-      root.unmount();
-    });
-  });
-
-  it("filters to Unfiled and shows the empty-folder state with a create CTA", async () => {
-    foldersListMock.mockResolvedValue({
-      kind: "routine",
-      allCount: 2,
-      unfiledCount: 1,
-      folders: [
-        {
-          id: "folder-reporting",
-          companyId: "company-1",
-          kind: "routine",
-          parentId: null,
-          name: "Reporting",
-          slug: "reporting",
-          systemKey: null,
-          path: "reporting",
-          depth: 1,
-          color: "#6366f1",
-          position: 0,
-          itemCount: 1,
-          createdAt: new Date("2026-07-01T00:00:00.000Z"),
-          updatedAt: new Date("2026-07-01T00:00:00.000Z"),
-        },
-        {
-          id: "folder-empty",
-          companyId: "company-1",
-          kind: "routine",
-          parentId: null,
-          name: "Empty folder",
-          slug: "empty-folder",
-          systemKey: null,
-          path: "empty-folder",
-          depth: 1,
-          color: null,
-          position: 1,
-          itemCount: 0,
-          createdAt: new Date("2026-07-01T00:00:00.000Z"),
-          updatedAt: new Date("2026-07-01T00:00:00.000Z"),
-        },
-      ],
-    });
-    routinesListMock.mockResolvedValue([
-      createRoutine({ id: "routine-1", title: "Filed digest", folderId: "folder-reporting" }),
-      createRoutine({ id: "routine-2", title: "Loose routine", folderId: null }),
-    ]);
-    issuesListMock.mockResolvedValue([]);
-
-    currentSearch = "folder=unfiled";
-    const root = createRoot(container);
-    const queryClient = new QueryClient({
-      defaultOptions: {
-        queries: { retry: false },
-      },
-    });
-
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <Routines />
-        </QueryClientProvider>,
-      );
-      await flush();
-    });
-    for (let attempts = 0; attempts < 5 && !container.textContent?.includes("Loose routine"); attempts += 1) {
-      await act(async () => {
-        await flush();
-      });
-    }
-
-    // Unfiled filter: only the folderless routine renders; the rail still lists folders.
-    expect(container.textContent).toContain("Loose routine");
-    expect(container.textContent).not.toContain("Filed digest");
-    expect(container.textContent).toContain("Reporting");
-    expect(container.textContent).toContain("Empty folder");
-
-    await act(async () => {
-      root.unmount();
-    });
-
-    // Remount filtered to the empty folder: empty state + create-into-folder CTA.
-    currentSearch = "folder=folder-empty";
-    const secondRoot = createRoot(container);
-    await act(async () => {
-      secondRoot.render(
-        <QueryClientProvider client={queryClient}>
-          <Routines />
-        </QueryClientProvider>,
-      );
-      await flush();
-    });
-    for (let attempts = 0; attempts < 5 && !container.textContent?.includes("This folder is empty"); attempts += 1) {
-      await act(async () => {
-        await flush();
-      });
-    }
-
-    expect(container.textContent).toContain("This folder is empty");
-    expect(container.textContent).toContain("New routine in this folder");
-
-    await act(async () => {
-      secondRoot.unmount();
-    });
-  });
-
-  it("hides archived routines from the routines list", async () => {
-    routinesListMock.mockResolvedValue([
-      createRoutine({ id: "routine-1", title: "Morning sync", status: "active" }),
-      createRoutine({ id: "routine-2", title: "Archived cleanup", status: "archived" }),
-    ]);
-    issuesListMock.mockResolvedValue([]);
-
-    const root = createRoot(container);
-    const queryClient = new QueryClient({
-      defaultOptions: {
-        queries: { retry: false },
-      },
-    });
-
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <Routines />
-        </QueryClientProvider>,
-      );
-      await flush();
-    });
-
-    for (let attempts = 0; attempts < 5 && !container.textContent?.includes("Morning sync"); attempts += 1) {
-      await act(async () => {
-        await flush();
-      });
-    }
-
-    const text = container.textContent ?? "";
-    expect(text).toContain("Morning sync");
-    expect(text).not.toContain("Archived cleanup");
-
-    await act(async () => {
-      root.unmount();
-    });
-  });
-
-  it("searches routine titles and descriptions and restores results when cleared", async () => {
-    routinesListMock.mockResolvedValue([
-      createRoutine({ id: "routine-1", title: "Morning sync", status: "active" }),
-      createRoutine({ id: "routine-2", title: "Weekly digest", description: "Review company activity", status: "active" }),
-    ]);
-    issuesListMock.mockResolvedValue([]);
-
-    const root = createRoot(container);
-    const queryClient = new QueryClient({
-      defaultOptions: {
-        queries: { retry: false },
-      },
-    });
-
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <Routines />
-        </QueryClientProvider>,
-      );
-      await flush();
-    });
-
-    for (let attempts = 0; attempts < 5 && !container.textContent?.includes("Morning sync"); attempts += 1) {
-      await act(async () => {
-        await flush();
-      });
-    }
-
-    const input = container.querySelector<HTMLInputElement>('input[aria-label="Search routines"]')!;
-    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
-    async function search(value: string) {
-      await act(async () => {
-        setValue.call(input, value);
-        input.dispatchEvent(new Event("input", { bubbles: true }));
-      });
-    }
-    await search("company review");
-    expect(container.textContent).toContain("Weekly digest");
-    expect(container.textContent).not.toContain("Morning sync");
-    await search("missing");
-    expect(container.textContent).toContain("No routines match your search.");
-    await search("");
-    expect(container.textContent).toContain("Weekly digest");
-    expect(container.textContent).toContain("Morning sync");
-
-    await act(async () => {
-      root.unmount();
-    });
-  });
-
-  it("shows an outlined row-level run now button on the routines table", async () => {
-    routinesListMock.mockResolvedValue([createRoutine({ id: "routine-1", title: "Morning sync" })]);
-    issuesListMock.mockResolvedValue([]);
-
-    const root = createRoot(container);
-    const queryClient = new QueryClient({
-      defaultOptions: {
-        queries: { retry: false },
-      },
-    });
-
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <Routines />
-        </QueryClientProvider>,
-      );
-      await flush();
-    });
-
-    let runNowButton = Array.from(container.querySelectorAll("button")).find((button) =>
-      button.getAttribute("aria-label") === "Run now: Morning sync",
-    );
-    for (let attempts = 0; attempts < 5 && !runNowButton; attempts += 1) {
-      await act(async () => {
-        await flush();
-      });
-      runNowButton = Array.from(container.querySelectorAll("button")).find((button) =>
-        button.getAttribute("aria-label") === "Run now: Morning sync",
-      );
-    }
-
-    expect(runNowButton).toBeTruthy();
-    expect(runNowButton?.getAttribute("data-variant")).toBe("outline");
-
-    await act(async () => {
-      root.unmount();
-    });
-  });
-
-  it("creates a routine from the shared routine form and opens its page", async () => {
-    routinesListMock.mockResolvedValue([]);
-    issuesListMock.mockResolvedValue([]);
-    vi.mocked(routinesApi.create).mockResolvedValue({ id: "routine-new", responsibleUserId: null } as Awaited<ReturnType<typeof routinesApi.create>>);
-    const root = createRoot(container), queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const buttons = (text: string) => Array.from(document.querySelectorAll<HTMLButtonElement>("button"))
-      .filter(element => element.textContent?.trim() === text);
-    try {
-      await act(async () => { root.render(<QueryClientProvider client={queryClient}><Routines /></QueryClientProvider>); await flush(); });
-      await vi.waitFor(() => expect(buttons("New routine").length).toBeGreaterThan(0));
-      await act(async () => { buttons("New routine")[0]!.click(); await flush(); });
-      const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
-      expect(dialog?.textContent).toContain("New routine");
-      const title = dialog!.querySelector<HTMLInputElement>("input[placeholder='Send the weekly digest']")!;
-      await act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(title, "Weekly digest");
-        title.dispatchEvent(new Event("input", { bubbles: true }));
-        await flush();
-      });
-      const submit = Array.from(dialog!.querySelectorAll<HTMLButtonElement>("button")).find(element => element.textContent?.trim() === "Create routine")!;
-      await act(async () => { submit.click(); await flush(); });
-      await vi.waitFor(() => expect(navigateMock).toHaveBeenCalledWith("/routines/routine-new"));
-      expect(routinesApi.create).toHaveBeenCalledWith("company-1", expect.objectContaining({
-        title: "Weekly digest",
-        description: null,
-        assigneeAgentId: null,
-        projectId: null,
-      }));
-      // Delivery settings and priority have no editor: new routines take the server defaults.
-      const payload = vi.mocked(routinesApi.create).mock.calls[0]![1];
-      expect(payload).not.toHaveProperty("concurrencyPolicy");
-      expect(payload).not.toHaveProperty("priority");
-    } finally { await act(() => root.unmount()); queryClient.clear(); }
-  });
-
-  it("excludes archived projects from the create composer project selector", async () => {
-    routinesListMock.mockResolvedValue([]);
-    issuesListMock.mockResolvedValue([]);
-
-    const root = createRoot(container);
-    const queryClient = new QueryClient({
-      defaultOptions: {
-        queries: { retry: false },
-      },
-    });
-
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <Routines />
-        </QueryClientProvider>,
-      );
-      await flush();
-    });
-
-    let createButton = Array.from(container.querySelectorAll("button")).find((button) =>
-      button.textContent?.includes("New routine"),
-    );
-    for (let attempts = 0; attempts < 5 && !createButton; attempts += 1) {
-      await act(async () => {
-        await flush();
-      });
-      createButton = Array.from(container.querySelectorAll("button")).find((button) =>
-        button.textContent?.includes("New routine"),
-      );
-    }
-
-    await act(async () => {
-      createButton?.click();
-      await flush();
-    });
-
-    const projectSelectorCall = inlineEntitySelectorRenderMock.mock.calls.find(([props]) => {
-      const ids = (props.options ?? []).map((option) => option.id);
-      return ids.includes("project-1") && ids.includes("project-2");
-    });
-
-    expect(projectSelectorCall).toBeTruthy();
-    expect(projectSelectorCall?.[0].options?.map((option) => option.id)).toEqual(["project-1", "project-2"]);
-
-    await act(async () => {
-      root.unmount();
-    });
-  });
-
-  it("passes company mention options to the routine description editor", async () => {
-    routinesListMock.mockResolvedValue([]);
-    issuesListMock.mockResolvedValue([]);
-
-    const root = createRoot(container);
-    const queryClient = new QueryClient({
-      defaultOptions: {
-        queries: { retry: false },
-      },
-    });
-
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <Routines />
-        </QueryClientProvider>,
-      );
-      await flush();
-    });
-
-    let createButton = Array.from(container.querySelectorAll("button")).find((button) =>
-      button.textContent?.includes("New routine"),
-    );
-    for (let attempts = 0; attempts < 5 && !createButton; attempts += 1) {
-      await act(async () => {
-        await flush();
-      });
-      createButton = Array.from(container.querySelectorAll("button")).find((button) =>
-        button.textContent?.includes("New routine"),
-      );
-    }
-
-    expect(createButton).toBeTruthy();
-
-    await act(async () => {
-      createButton?.click();
-      await flush();
-    });
-
-    for (let attempts = 0; attempts < 5; attempts += 1) {
-      const hasMentionOptions = markdownEditorRenderMock.mock.calls.some(([props]) => (props.mentions ?? []).length > 0);
-      if (hasMentionOptions) break;
-      await act(async () => {
-        await flush();
-      });
-    }
-
-    const callsWithMentions = markdownEditorRenderMock.mock.calls
-      .map(([props]) => props.mentions ?? [])
-      .filter((mentions) => mentions.length > 0);
-
-    expect(callsWithMentions.at(-1)?.map((mention) => mention.id)).toEqual([
-      "user:user-1",
-      "agent:agent-1",
-      "agent:agent-2",
-      "project:project-1",
-      "project:project-2",
-    ]);
-
-    await act(async () => {
-      root.unmount();
-    });
-  });
-
-  it("opens linked filters and restores saved columns with responsible people beside agents", async () => {
-    currentSearch = "projects=project-1&responsibleUsers=user-1&statuses=active";
-    localStorage.setItem("paperclip:routines-view:company-1:user:user-1", JSON.stringify({
-      projects: ["project-2"], columns: ["assignee", "responsibleUser"], groupBy: "none",
+  it("merges server search matches linearly across hundreds of routines", () => {
+    const COUNT = 300;
+    const largeRoutines: RoutineListItem[] = Array.from({ length: COUNT }, (_, index) => ({
+      ...baseMockRoutine,
+      id: `routine-${index}`,
+      projectId: "proj-1",
+      title: index % 2 === 0 ? `Routine ${index}` : `Weekly digest ${index}`,
+      description: null,
+      responsibleUserId: "user-1",
+      folderId: index % 2 === 0 ? "folder-eng" : "folder-ops",
     }));
-    routinesListMock.mockResolvedValue([
-      createRoutine({ id: "match", title: "Linked routine", responsibleUserId: "user-1" }),
-      createRoutine({ id: "other", title: "Other routine", projectId: "project-2", responsibleUserId: "user-1" }),
-      createRoutine({ id: "paused", title: "Paused routine", status: "paused", responsibleUserId: "user-1" }),
-    ]);
-    const root = createRoot(container);
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    try {
-      await act(async () => { root.render(<QueryClientProvider client={client}><Routines /></QueryClientProvider>); await flush(); });
-      await vi.waitFor(() => expect(container.textContent).toContain("Linked routine"));
-      const rows = container.querySelectorAll('[role="row"]');
-      expect(container.textContent).not.toContain("Other routine");
-      expect(container.textContent).not.toContain("Paused routine");
-      expect(Array.from(rows[0].querySelectorAll('[role="columnheader"]'), cell => cell.textContent)).toEqual(["Routine", "Agent", "Responsible user", "Actions"]);
-      expect(rows[1].textContent).toContain("Agent One");
-      expect(rows[1].textContent).toContain("Taylor");
-      expect(rows[1].querySelector('a[href="/routines/match"]')?.textContent).toBe("Linked routine");
-      expect(rows[1].querySelector('button[aria-label="Run now: Linked routine"]')?.textContent).toBe("");
-    } finally { await act(() => root.unmount()); client.clear(); }
-  });
+    const serverMatches = largeRoutines.filter((_, index) => index % 3 === 0);
+    let idReads = 0;
+    const trackedRoutines = largeRoutines.map(
+      (routine) =>
+        new Proxy(routine, {
+          get(target, prop, receiver) {
+            if (prop === "id") idReads += 1;
+            return Reflect.get(target, prop, receiver);
+          },
+        }),
+    );
 
-  it("shows a filtered empty state when the enabled filter excludes all routines", async () => {
-    currentSearch = "statuses=paused";
-    routinesListMock.mockResolvedValue([createRoutine({ status: "active" })]);
-    const root = createRoot(container);
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    try {
-      await act(async () => { root.render(<QueryClientProvider client={client}><Routines /></QueryClientProvider>); await flush(); });
-      await vi.waitFor(() => expect(container.textContent).toContain("No routines match this view."));
-      expect(container.textContent).not.toContain("define the first recurring workflow");
-    } finally { await act(() => root.unmount()); client.clear(); }
-  });
+    const result = mergeRoutineSearchRows(
+      trackedRoutines,
+      serverMatches,
+      { ...defaultRoutineView, query: "weekly operations" },
+    );
 
-  it("links View all tasks to the routine-filtered task list", async () => {
-    routinesListMock.mockResolvedValue([]);
-    const root = createRoot(container);
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    await act(async () => {
-      root.render(<QueryClientProvider client={queryClient}><Routines /></QueryClientProvider>);
-      await flush();
-    });
-    await vi.waitFor(() => expect(container.textContent).toContain("View all tasks"));
-    const link = Array.from(container.querySelectorAll("a")).find(anchor => anchor.textContent === "View all tasks");
-    expect(link?.getAttribute("href")).toBe("/issues?view=all&originKind=routine_execution&sortField=created&sortDir=desc");
-    expect(container.textContent).not.toContain("View all runs");
-    await act(() => root.unmount());
-    queryClient.clear();
-  });
-
-  it("keeps the list focused on routines and links run history to Audit", async () => {
-    currentSearch = "tab=runs";
-    routinesListMock.mockResolvedValue([createRoutine({ id: "routine-1" })]);
-
-    const root = createRoot(container);
-    const queryClient = new QueryClient({
-      defaultOptions: {
-        queries: { retry: false },
-      },
-    });
-
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <Routines />
-        </QueryClientProvider>,
-      );
-      await flush();
-    });
-
-    expect(container.querySelector('a[data-redirect][href="/activity/runs"]'))
-      .not.toBeNull();
-    expect(issuesListMock).not.toHaveBeenCalled();
-
-    await act(async () => {
-      root.unmount();
-    });
+    expect(result.sortedRoutines).toHaveLength(serverMatches.length);
+    // Linear work budget: bounded small constant factor of COUNT
+    expect(idReads).toBeLessThanOrEqual(COUNT * 4);
   });
 });

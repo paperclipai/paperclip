@@ -112,7 +112,7 @@ function LooseList<T>({
   return (
     <div className="flex flex-col gap-1" role="group" aria-labelledby={headingId}>
       <h3 id={headingId} className="text-sm font-medium text-muted-foreground">
-        {title} <span className="tabular-nums">{count}</span>
+        {title} <span className="count-badge tabular-nums">{count}</span>
       </h3>
       <ul className="flex flex-col">{shown.map(render)}</ul>
       {items.length > PREVIEW_COUNT ? (

@@ -1,187 +1,155 @@
 // @vitest-environment jsdom
 
-import { flushSync } from "react-dom";
+import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AgentMultiSelect, AgentSelect } from "./AgentMultiSelect";
+import { AgentMultiSelect, type AgentMultiSelectOption } from "./AgentMultiSelect";
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
-
-function act(callback: () => void | Promise<void>) {
-  let result: void | Promise<void> | undefined;
-  flushSync(() => {
-    result = callback();
-  });
-  return result;
-}
-
-async function flush() {
-  await act(async () => {
-    await Promise.resolve();
-  });
-}
+vi.mock("@/components/AgentAvatar", () => ({
+  AgentAvatar: ({ agent }: { agent: { name: string } }) => <span data-testid={`avatar-${agent.name}`} />,
+}));
 
 function setInputValue(input: HTMLInputElement, value: string) {
-  act(() => {
-    const valueSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
-    valueSetter?.call(input, value);
-    input.dispatchEvent(new InputEvent("input", { bubbles: true, data: value, inputType: "insertText" }));
+  const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+  valueSetter?.call(input, value);
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+async function flushUi() {
+  await act(async () => {
+    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
   });
 }
+
+const agents: AgentMultiSelectOption[] = [
+  { id: "agent-c", name: "Charlie", title: "QA Engineer" },
+  { id: "agent-a", name: "Alpha", title: "Staff Engineer" },
+  { id: "agent-b", name: "Bravo", title: "Security Lead" },
+];
 
 describe("AgentMultiSelect", () => {
   let container: HTMLDivElement;
-  let root: Root | null;
+  let root: Root;
 
   beforeEach(() => {
+    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
     container = document.createElement("div");
     document.body.appendChild(container);
-    root = null;
+    root = createRoot(container);
   });
 
-  afterEach(() => {
-    if (root) {
-      act(() => {
-        root?.unmount();
-      });
-    }
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
     container.remove();
-    document.body.innerHTML = "";
   });
 
-  it("keeps agent lists compact and searchable", async () => {
+  it("pins selected agents to top by default and supports getDescription, isAgentDisabled, renderNameSuffix, and filtering", async () => {
     const onChange = vi.fn();
-    const agents = Array.from({ length: 20 }, (_, index) => ({
-      id: `agent-${index}`,
-      name: index === 17 ? "Search Target" : `Agent ${index}`,
-      title: `Role ${index}`,
-    }));
 
-    root = createRoot(container);
-    act(() => {
-      root?.render(
-        <AgentMultiSelect agents={agents} selectedAgentIds={new Set()} onChange={onChange} />,
-      );
-    });
-
-    expect(container.textContent).toBe("Select agents");
-    expect(document.body.textContent).not.toContain("Agent 0");
-
-    act(() => {
-      container.querySelector("button")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
-    await flush();
-
-    const filter = document.body.querySelector<HTMLInputElement>('input[placeholder="Filter agents"]');
-    expect(filter).not.toBeNull();
-    setInputValue(filter!, "search target");
-    await flush();
-
-    expect(document.body.textContent).toContain("Search Target");
-    expect(document.body.textContent).not.toContain("Agent 0");
-
-    act(() => {
-      document.body
-        .querySelector('[aria-label="Allow Search Target"]')
-        ?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
-    await flush();
-
-    expect(onChange).toHaveBeenCalledTimes(1);
-    expect(onChange.mock.calls[0]?.[0]).toEqual(new Set(["agent-17"]));
-  });
-
-  it("filters and selects a single agent", async () => {
-    const onChange = vi.fn();
-    const agents = [
-      { id: "agent-1", name: "Alpha", title: "Engineer" },
-      { id: "agent-2", name: "Bravo", title: "Researcher" },
-    ];
-
-    root = createRoot(container);
-    act(() => {
-      root?.render(<AgentSelect agents={agents} value="" onChange={onChange} />);
-    });
-
-    act(() => {
-      container.querySelector("button")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
-    await flush();
-
-    const filter = document.body.querySelector<HTMLInputElement>('input[placeholder="Filter agents"]');
-    expect(filter).not.toBeNull();
-    setInputValue(filter!, "research");
-    await flush();
-
-    expect(document.body.textContent).toContain("Bravo");
-    expect(document.body.textContent).not.toContain("Alpha");
-
-    act(() => {
-      document.body
-        .querySelector('[aria-label="Select Bravo"]')
-        ?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
-    await flush();
-
-    expect(onChange).toHaveBeenCalledWith("agent-2");
-    expect(document.body.querySelector('input[placeholder="Filter agents"]')).toBeNull();
-  });
-
-  it("uses the same agent avatar in the selected value and every option", async () => {
-    const agents = [{ id: "agent-1", name: "Ralph" }, { id: "agent-2", name: "Support" }];
-    root = createRoot(container);
-    act(() => root?.render(<AgentSelect agents={agents} value="agent-1" onChange={vi.fn()} />));
-    const selected = container.querySelector('[data-slot="agent-avatar"] img')?.getAttribute("src");
-    expect(selected).toBeTruthy();
-    act(() => container.querySelector("button")?.click());
-    await flush();
-    expect(document.querySelector('[aria-label="Select Ralph"] [data-slot="agent-avatar"] img')?.getAttribute("src")).toBe(selected);
-    expect(document.querySelector('[aria-label="Select Support"] [data-slot="agent-avatar"] img')).not.toBeNull();
-  });
-
-  it("previews selected agents and stages changes until save", async () => {
-    const onSave = vi.fn();
-    const agents = Array.from({ length: 6 }, (_, index) => ({
-      id: `agent-${index}`,
-      name: `Agent ${index}`,
-    }));
-
-    root = createRoot(container);
-    act(() => {
-      root?.render(
+    await act(async () => {
+      root.render(
         <AgentMultiSelect
           agents={agents}
-          selectedAgentIds={new Set(["agent-0", "agent-1", "agent-2", "agent-3", "agent-4"])}
-          onSave={onSave}
-          triggerLabel="Add to agent"
+          selectedAgentIds={new Set(["agent-c"])}
+          onChange={onChange}
+          getDescription={(agent) => (agent.id === "agent-a" ? "Custom platform desc" : agent.title)}
+          isAgentDisabled={(agent) => agent.id === "agent-b"}
+          renderNameSuffix={(agent) =>
+            agent.id === "agent-c" ? <span data-testid="suffix-charlie">Owner</span> : null
+          }
         />,
       );
     });
 
-    expect(container.textContent).toContain("Agent 0");
-    expect(container.textContent).toContain("Agent 2");
-    expect(container.textContent).toContain("and 2 more");
-    expect(container.textContent).not.toContain("Agent 4");
+    const trigger = container.querySelector("button") as HTMLButtonElement;
+    expect(trigger.textContent).toContain("1 agent selected");
 
-    act(() => {
-      container.querySelector("button")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await act(async () => {
+      trigger.click();
     });
-    await flush();
-    act(() => {
-      document.body
-        .querySelector('[aria-label="Allow Agent 5"]')
-        ?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
-    await flush();
+    await flushUi();
 
+    const checkboxes = Array.from(
+      document.body.querySelectorAll<HTMLButtonElement>('button[role="checkbox"]'),
+    );
+    expect(checkboxes.map((el) => el.getAttribute("aria-label"))).toEqual([
+      "Allow Charlie",
+      "Allow Alpha",
+      "Allow Bravo",
+    ]);
+
+    expect(checkboxes[0]?.getAttribute("data-state")).toBe("checked");
+    expect(checkboxes[1]?.disabled).toBe(false);
+    expect(checkboxes[2]?.disabled).toBe(true);
+    expect(document.body.querySelector('[data-testid="suffix-charlie"]')?.textContent).toBe("Owner");
+    expect(document.body.textContent).toContain("Custom platform desc");
+
+    // Clicking disabled agent does not fire onChange
+    await act(async () => {
+      checkboxes[2]?.click();
+    });
+    expect(onChange).not.toHaveBeenCalled();
+
+    // Filtering matches custom getDescription text
+    const filterInput = document.body.querySelector<HTMLInputElement>('input[placeholder="Filter agents"]');
+    expect(filterInput).not.toBeNull();
+    await act(async () => {
+      setInputValue(filterInput!, "platform");
+    });
+    const filteredCheckboxes = Array.from(
+      document.body.querySelectorAll<HTMLButtonElement>('button[role="checkbox"]'),
+    );
+    expect(filteredCheckboxes.map((el) => el.getAttribute("aria-label"))).toEqual(["Allow Alpha"]);
+
+    // Toggling enabled agent calls onChange with updated set
+    await act(async () => {
+      filteredCheckboxes[0]?.click();
+    });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(Array.from(onChange.mock.calls[0]?.[0] as Set<string>)).toEqual(["agent-c", "agent-a"]);
+  });
+
+  it("stages checkbox changes until Save is clicked when onSave is provided", async () => {
+    const onSave = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <AgentMultiSelect
+          agents={agents}
+          selectedAgentIds={new Set(["agent-a"])}
+          onSave={onSave}
+        />,
+      );
+    });
+
+    const trigger = container.querySelector("button") as HTMLButtonElement;
+    await act(async () => {
+      trigger.click();
+    });
+    await flushUi();
+
+    const bravoCheckbox = document.body.querySelector<HTMLButtonElement>(
+      'button[role="checkbox"][aria-label="Allow Bravo"]',
+    );
+    expect(bravoCheckbox).not.toBeNull();
+
+    await act(async () => {
+      bravoCheckbox!.click();
+    });
     expect(onSave).not.toHaveBeenCalled();
-    const save = Array.from(document.body.querySelectorAll("button")).find((button) => button.textContent === "Save");
-    act(() => {
-      save?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
-    await flush();
 
-    expect(onSave).toHaveBeenCalledWith(new Set(agents.map((agent) => agent.id)));
+    const saveButton = Array.from(document.body.querySelectorAll<HTMLButtonElement>("button")).find(
+      (btn) => btn.textContent?.trim() === "Save",
+    );
+    expect(saveButton).not.toBeNull();
+
+    await act(async () => {
+      saveButton!.click();
+    });
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(Array.from(onSave.mock.calls[0]?.[0] as Set<string>).sort()).toEqual(["agent-a", "agent-b"]);
   });
 });

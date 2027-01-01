@@ -1,5 +1,7 @@
 # Browser Performance Tracing
 
+> **Retired from Core:** Built-in Cloud browser tracing (`server/src/browser-tracing-config.ts`, `PAPERCLIP_BROWSER_TRACES_*`, `PageLoadTracker`, and `HoneycombRunLink`) has been retired from Paperclip Core. Hosted deployments now provide browser tracing and run trace links through deployment-managed plugins mounted in the `appShellOverlay` and `run` `toolbarButton` plugin slots. Core exposes only the vendor-neutral host page-readiness bridge on `window.__PAPERCLIP_PAGE_READINESS__` (`ui/src/lib/browser-tracing/page-readiness-bridge.ts`, announced via the `paperclip:page-readiness-bridge` `CustomEvent`) so any `appShellOverlay` plugin can read active blocking/content gates, check whether cold primary queries are still fetching, and subscribe to client router transitions without embedding deployment policy in Core. The sections below remain as historical reference for the page-readiness measurement architecture.
+
 The board UI can send real-user page-load measurements, Core Web Vitals, and
 API request spans to Honeycomb (or any OTLP/HTTP collector). The data answers
 questions such as "what is the P95 time to load the all-tasks page?" and can
@@ -162,9 +164,8 @@ Pages with an explicit content signal:
 | Page | Route | Loaded when |
 | --- | --- | --- |
 | Task (issue) page | `/:companyPrefix/issues/:issueId` | The conversation content has painted: the same point as the `issue-detail:navigate→content-paint` User Timing measure. |
-| All-tasks list (plain task list) | `/:companyPrefix/issues` | The first page of task rows has rendered (or the list shows its error state). The combined inbox and coordinator task views use the idle signal. |
-
-An agent chat with no saved task has no content signal and uses the idle rule.
+| Agent chat page | `/:companyPrefix/chats/:agentRef` | Holds a pending content gate across pre-surface agent/session/chat resolution, hands off to `TaskDetailSurface` until conversation content paints when a saved conversation exists, and settles after paint for draft chats, missing agents, or query error states. |
+| All-tasks list (plain task list, combined inbox, and coordinator task views) | `/:companyPrefix/issues` | The primary task rows for the active view have rendered (or the list shows its error state), without waiting for off-list sidebar or metadata queries such as `attention/summary`, `projects`, `agents`, or row-detail enrichment. |
 
 ### Page views
 
@@ -242,11 +243,13 @@ They differ from live fetch spans in three ways:
 - `http.response.status_code` is present only where the browser exposes
   `responseStatus` (Chromium); it is never guessed.
 - No `traceparent` was sent with these requests, so they do not join the
-  server's spans. Use `paperclip.api.area` and the timings; for the server
+  server's spans. Use `paperclip.api.route`, `paperclip.api.server_ms` (from
+  the response's `Server-Timing` header), and the timings; for the server
   side, query server spans by time.
 
 They carry `paperclip.api.timing_source = resource_timing`. The URL is reduced
-to `paperclip.api.area` by the same sanitizer as live fetch spans.
+to `paperclip.api.area` and `paperclip.api.route` by the same sanitizer as live
+fetch spans.
 
 ### Attributes
 
@@ -266,19 +269,22 @@ Attributes (the complete allowlist):
 | `paperclip.web_vital.name` | `web_vital.*` | `LCP`, `INP`, `CLS` |
 | `paperclip.web_vital.value` | `web_vital.*` | ms for LCP and INP; unitless for CLS |
 | `paperclip.web_vital.rating` | `web_vital.*` | `good`, `needs-improvement`, `poor` |
-| `paperclip.api.area` | fetch | First path segment after `/api/` when it is a fixed word (`issues`, `companies`, …), else `other`. Use the joined server span's route for detail. |
+| `paperclip.api.area` | fetch, backfilled `HTTP` | First path segment after `/api/` when it is a fixed word (`issues`, `companies`, …), else `other`. |
+| `paperclip.api.route` | fetch, backfilled `HTTP` | Low-cardinality route template from a closed allowlist (for example `/companies/:id/inbox/mine`, `/companies/:id/attention/summary`, `/companies/:id/issues/summaries`, `/issues/:id/chat-bootstrap`), falling back to `/companies/:id/other`, `/issues/:id/other`, or `/other`. Raw UUIDs, task identifiers, slugs, and query values are never kept. |
+| `paperclip.api.server_ms` | fetch, backfilled `HTTP` | Server processing duration in ms extracted from `Server-Timing` (`paperclip_api`, falling back to `paperclip_inbox`), from `PerformanceResourceTiming.serverTiming` on backfilled spans and the `Server-Timing` response header on live spans; absent when unavailable. |
 | `paperclip.api.timing_source` | backfilled `HTTP` | `resource_timing` |
 | `http.request.method`, `http.response.status_code`, `error.type` | fetch | OpenTelemetry HTTP semantics (backfilled spans: status only, where the browser exposes it) |
 | `SampleRate` | all, when sampling | 1-in-N weight |
 
 Resource: `service.name`, `service.version` (the UI build commit),
-`deployment.environment.name`.
+`deployment.environment.name`, and `paperclip.instance.host` when
+`PAPERCLIP_TRACING_INSTANCE_HOST=true` and a public HTTP(S) URL is configured.
 
 Not sent: URLs, paths with ids, query strings, hashes, referrers, user agent,
 user, company, or task identifiers, titles, or content. Server spans carry no
 company identifier, so browser spans do not either. Uncaught browser errors are
-not sent here because Sentry already reports them
-([observability.md](observability.md#sentry-error-monitoring)).
+not sent here because error monitoring handles them separately
+([observability.md](observability.md#external-error-reporting-hooks)).
 
 Trace headers go only to this origin (`propagateTraceHeaderCorsUrls` is empty),
 and only on requests that start during a measured navigation, so no third
@@ -319,10 +325,10 @@ GROUP BY   paperclip.page.load_type
 **API requests during hard loads of the all-tasks page**
 
 ```text
-VISUALIZE  P95(duration_ms), COUNT
+VISUALIZE  P95(duration_ms), P95(paperclip.api.server_ms), COUNT
 WHERE      paperclip.api.timing_source = resource_timing
            paperclip.page.route = /:companyPrefix/issues
-GROUP BY   paperclip.api.area
+GROUP BY   paperclip.api.route
 ```
 
 Group by `service.version` to compare builds. For a timeout rate, count

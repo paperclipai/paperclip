@@ -22,9 +22,9 @@
  * the same path an operator-created plugin environment takes.
  */
 
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, exists, notExists, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { companies, environments } from "@paperclipai/db";
+import { builtInManagedResources, companies, environments, plugins } from "@paperclipai/db";
 import type { PluginEnvironmentConfig } from "@paperclipai/shared";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { normalizeEnvironmentConfig } from "./environment-config.js";
@@ -32,9 +32,97 @@ import { validatePluginEnvironmentDriverConfig } from "./plugin-environment-driv
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
 export const MANAGED_PLUGIN_ENVIRONMENT_MARKER_KEY = "managedPluginEnvironment";
+export const MANAGED_PLUGIN_INSTANCE_DEFAULT_METADATA_KEY = "managedInstanceDefault";
+export const MANAGED_PLUGIN_DECLARATION_ORDER_METADATA_KEY = "managedDeclarationOrder";
 
 export function managedPluginEnvironmentMarker(input: { pluginKey: string; driverKey: string }): string {
   return `${input.pluginKey}:${input.driverKey}`;
+}
+
+export function isLegacyManagedEnvironmentName(name: string | null | undefined): boolean {
+  return typeof name === "string" && /\(legacy\)/i.test(name);
+}
+
+export function isPlatformManagedPluginEnvironment(environment: {
+  driver: string;
+  status?: string | null;
+  metadata?: Record<string, unknown> | null;
+}): boolean {
+  return (
+    environment.driver === "plugin" &&
+    (environment.status ?? "active") === "active" &&
+    environment.metadata?.managedByPaperclip === true &&
+    typeof environment.metadata?.[MANAGED_PLUGIN_ENVIRONMENT_MARKER_KEY] === "string" &&
+    (environment.metadata[MANAGED_PLUGIN_ENVIRONMENT_MARKER_KEY] as string).length > 0
+  );
+}
+
+export function selectManagedExecutionEnvironment<
+  T extends {
+    id: string;
+    name: string;
+    driver: string;
+    status?: string | null;
+    config?: Record<string, unknown> | null;
+    metadata?: Record<string, unknown> | null;
+  },
+>(
+  candidates: readonly T[],
+  options?: {
+    companyId?: string | null;
+    bindings?: ReadonlyArray<{ environmentId: string; companyId: string }>;
+    pluginSpecs?: ReadonlyArray<{ pluginKey: string; driverKey: string; instanceDefault?: boolean }>;
+  },
+): T | undefined {
+  const accessible = candidates.filter((environment) => {
+    if ((environment.status ?? "active") !== "active") return false;
+    if (!options?.companyId || !options.bindings) return true;
+    const owners = options.bindings.filter((binding) => binding.environmentId === environment.id);
+    return owners.length === 0 || owners.some((binding) => binding.companyId === options.companyId);
+  });
+  const pluginCandidates = accessible.filter(isPlatformManagedPluginEnvironment);
+  if (pluginCandidates.length > 0) {
+    const specs = options?.pluginSpecs ?? [];
+    const findMatchingCandidate = (
+      spec: { pluginKey: string; driverKey: string },
+      predicate?: (candidate: T) => boolean,
+    ): T | undefined => {
+      const marker = managedPluginEnvironmentMarker(spec);
+      return pluginCandidates.find(
+        (candidate) =>
+          candidate.metadata?.[MANAGED_PLUGIN_ENVIRONMENT_MARKER_KEY] === marker &&
+          candidate.config?.pluginKey === spec.pluginKey &&
+          candidate.config?.driverKey === spec.driverKey &&
+          (predicate ? predicate(candidate) : true),
+      );
+    };
+    for (const spec of specs) {
+      if (!spec.instanceDefault) continue;
+      const match = findMatchingCandidate(spec);
+      if (match) return match;
+    }
+    const instanceDefaultMarked = pluginCandidates.find(
+      (candidate) => candidate.metadata?.[MANAGED_PLUGIN_INSTANCE_DEFAULT_METADATA_KEY] === true,
+    );
+    if (instanceDefaultMarked) return instanceDefaultMarked;
+    for (const spec of specs) {
+      if (spec.instanceDefault) continue;
+      const match = findMatchingCandidate(spec, (candidate) => !isLegacyManagedEnvironmentName(candidate.name));
+      if (match) return match;
+    }
+    const nonLegacy = pluginCandidates.find((candidate) => !isLegacyManagedEnvironmentName(candidate.name));
+    if (nonLegacy) return nonLegacy;
+    for (const spec of specs) {
+      if (spec.instanceDefault) continue;
+      const match = findMatchingCandidate(spec);
+      if (match) return match;
+    }
+    return pluginCandidates[0];
+  }
+  return accessible.find(
+    (environment) =>
+      environment.driver === "sandbox" && environment.metadata?.managedByPaperclip === true,
+  );
 }
 
 export interface ManagedPluginEnvironmentInput {
@@ -274,6 +362,23 @@ export async function archiveManagedPluginEnvironment(
   });
   publications.forEach(publishActivity);
   return archived;
+}
+
+/** Active managed entries and any saved plugin default available to this company. */
+export function listManagedPluginEnvironmentRunnerCandidates(db: Db, companyId: string, markers: readonly string[], savedDefaultId?: string | null) {
+  const bindings = and(eq(builtInManagedResources.resourceKind, "environment"), eq(builtInManagedResources.resourceId, environments.id));
+  const bindingQuery = () => db.select({ id: builtInManagedResources.id }).from(builtInManagedResources);
+  const marker = sql<string | null>`${environments.metadata} ->> 'managedPluginEnvironment'`;
+  const declared = and(sql`${environments.metadata} -> 'managedByPaperclip' = 'true'::jsonb`,
+    sql`jsonb_typeof(${environments.metadata} -> 'managedPluginEnvironment') = 'string'`,
+    sql`(${marker}) = any(${sql.param(markers)}::text[])`);
+  return db.select({ id: environments.id, config: environments.config, marker,
+    plugin: { id: plugins.id, manifestJson: plugins.manifestJson },
+  }).from(environments).innerJoin(plugins, eq(plugins.pluginKey, sql`${environments.config} ->> 'pluginKey'`)).where(and(
+    eq(environments.driver, "plugin"), eq(environments.status, "active"),
+    savedDefaultId ? or(eq(environments.id, savedDefaultId), declared) : declared,
+    or(notExists(bindingQuery().where(bindings)), exists(bindingQuery().where(and(bindings, eq(builtInManagedResources.companyId, companyId))))),
+  ));
 }
 
 /** The marked row for one plugin entry, archived or not. */

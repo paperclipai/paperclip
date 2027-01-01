@@ -1,4 +1,4 @@
-import type { Agent } from "@paperclipai/shared";
+import { googleWorkspaceToolTitle, type Agent } from "@paperclipai/shared";
 import type { CompanyUserProfile } from "./company-members";
 import { formatReviewPolicyValue } from "./review-policy";
 
@@ -23,23 +23,6 @@ interface ActivityFormatOptions {
 }
 
 const ACTIVITY_ROW_VERBS: Record<string, string> = {
-  "case.created": "created",
-  "case.updated": "updated",
-  "case.fields_changed": "updated details on",
-  "case.status_changed": "changed status on",
-  "case.issue_linked": "linked a task to",
-  "case.issue_unlinked": "unlinked a task from",
-  "case.child_linked": "linked a child to",
-  "case.attachment_added": "attached a file to",
-  "case.label_added": "added a label to",
-  "case.label_removed": "removed a label from",
-  "case.document_revised": "updated a document on",
-  "case.handoff_requested": "requested a handoff for",
-  "case.handoff_applied": "handed off",
-  "case.handoff_delivered": "delivered a handoff for",
-  "case.handoff_retry_requested": "retried a handoff for",
-  "case.handoff_cancelled": "cancelled a handoff for",
-  "case.handoff_completed": "completed",
   "issue.created": "created",
   "issue.updated": "updated",
   "issue.read_marked": "read",
@@ -52,6 +35,10 @@ const ACTIVITY_ROW_VERBS: Record<string, string> = {
   "issue.queued_comments_reordered": "reordered queued comments on",
   "issue.queued_comment_discarded": "discarded a queued comment on",
   "issue.comment_deleted": "deleted a comment on",
+  "issue.message_undone": "undid their last message on",
+  "issue.comment_reaction_added": "reacted to a message on",
+  "issue.comment_reaction_removed": "removed a reaction on",
+  "issue.chat_settings_updated": "changed the update setting on",
   "issue.attachment_added": "attached file to",
   "issue.attachment_removed": "removed attachment from",
   "issue.document_created": "created document for",
@@ -62,6 +49,10 @@ const ACTIVITY_ROW_VERBS: Record<string, string> = {
   "issue.monitor_scheduled": "scheduled monitor on",
   "issue.monitor_triggered": "triggered monitor for",
   "issue.monitor_cleared": "cleared monitor on",
+  "issue.timer_scheduled": "scheduled timer on",
+  "issue.timer_rescheduled": "rescheduled timer on",
+  "issue.timer_cancelled": "cancelled timer on",
+  "issue.timer_triggered": "triggered timer for",
   "issue.monitor_skipped": "skipped monitor for",
   "issue.monitor_exhausted": "exhausted monitor on",
   "issue.monitor_recovery_wake_queued": "queued monitor recovery for",
@@ -111,6 +102,7 @@ const ACTIVITY_ROW_VERBS: Record<string, string> = {
   "issue.thread_interaction_dismissed": "deferred the request on",
   "issue.thread_interaction_expired": "expired the request on",
   "issue.thread_interaction_item_verdicts_submitted": "submitted verdicts on",
+  "issue.thread_interaction_decision_submitted": "submitted a decision on",
   "issue.stalled_review_decided": "recorded a review verdict on",
   "project.created": "created",
   "project.updated": "updated",
@@ -132,17 +124,26 @@ const ACTIVITY_ROW_VERBS: Record<string, string> = {
   "tool_app.oauth_access_finalized": "finished credential access for",
   "tool_app.finished": "finished setup for",
   "tool_app.reconnected": "reconnected",
+  "tool_application.archived": "removed",
   "tool_connection.created": "created",
   "tool_connection.updated": "updated",
   "tool_connection.archived": "removed",
+  "tool_connection.sign_in_cancelled": "cancelled sign-in for",
   "tool_connection.catalog_refresh": "refreshed actions for",
   "tool_connection.installs_synced": "changed agent installs for",
   "tool_connection.install_access_extended": "extended agent access for",
   "tool_connection.grant_audience_replaced": "changed human access for",
   "tool_connection.grant_added": "added credentials to",
   "tool_connection.grant_revoked": "revoked credentials from",
+  "tool_connection.google_access_ended": "confirmed Google access ended for",
+  "tool_connection.google_access_not_ended": "stopped trying to end Google access for",
   "tool_connection.grant_delegated": "delegated credentials for",
   "tool_connection.grant_delegation_revoked": "revoked credential delegation for",
+  "tool_connection.content_deletion_requested": "asked to delete stored content from",
+  "tool_connection.content_deletion_started": "started deleting stored content from",
+  "tool_connection.content_deleted": "deleted stored content from",
+  "issue.connection_content_deleted": "deleted connected app content from",
+  "issue.connection_content_deletion_incomplete": "partly deleted connected app content from",
 };
 
 const ISSUE_ACTIVITY_LABELS: Record<string, string> = {
@@ -156,6 +157,10 @@ const ISSUE_ACTIVITY_LABELS: Record<string, string> = {
   "issue.queued_comments_reordered": "reordered queued comments",
   "issue.queued_comment_discarded": "discarded a queued comment",
   "issue.comment_deleted": "deleted a comment",
+  "issue.message_undone": "undid their last message",
+  "issue.comment_reaction_added": "reacted to a message",
+  "issue.comment_reaction_removed": "removed a reaction",
+  "issue.chat_settings_updated": "changed the update setting",
   "issue.feedback_vote_saved": "saved feedback on an AI output",
   "issue.attachment_added": "added an attachment",
   "issue.attachment_removed": "removed an attachment",
@@ -167,11 +172,15 @@ const ISSUE_ACTIVITY_LABELS: Record<string, string> = {
   "issue.monitor_scheduled": "scheduled a monitor",
   "issue.monitor_triggered": "triggered a monitor",
   "issue.monitor_cleared": "cleared a monitor",
+  "issue.timer_scheduled": "scheduled a timer",
+  "issue.timer_rescheduled": "rescheduled a timer",
+  "issue.timer_cancelled": "cancelled a timer",
+  "issue.timer_triggered": "triggered a timer",
   "issue.monitor_skipped": "skipped a monitor",
   "issue.monitor_exhausted": "exhausted a monitor",
   "issue.monitor_recovery_wake_queued": "queued a monitor recovery wake",
   "issue.monitor_recovery_issue_created": "created a monitor recovery issue",
-  "issue.monitor_escalated_to_board": "escalated a monitor to the board",
+  "issue.monitor_escalated_to_board": "requested user input on a monitor",
   "issue.deleted": "deleted the issue",
   "issue.successful_run_handoff_required": "Run finished without a clear next step",
   "issue.successful_run_handoff_resolved": "Next step chosen",
@@ -211,8 +220,54 @@ const ISSUE_ACTIVITY_LABELS: Record<string, string> = {
   "issue.thread_interaction_dismissed": "deferred the request",
   "issue.thread_interaction_expired": "expired the request",
   "issue.thread_interaction_item_verdicts_submitted": "submitted verdicts on the request",
+  "issue.thread_interaction_decision_submitted": "submitted a decision on the interactive review",
   "issue.stalled_review_decided": "recorded a review verdict",
+  "issue.connection_content_deleted": "deleted connected app content",
+  "issue.connection_content_deletion_incomplete": "partly deleted connected app content; some is still in use",
 };
+
+const ENTITY_LABELS: Record<string, string> = {
+  company: "the organization",
+  agent: "an agent",
+  goal: "a goal",
+  project: "a project",
+  routine: "a routine",
+  heartbeat_run: "a run",
+  approval: "an approval",
+  tool_connection: "the connection",
+  tool_application: "the app",
+};
+
+function readText(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function googleProviderAccessResult(details: ActivityDetails): string | null {
+  const access = asRecord(details?.providerAccess);
+  return access?.provider === "google" ? readText(access.result) : null;
+}
+
+function formatToolLabel(details: ActivityDetails): string {
+  const name = readText(details?.upstreamToolName)
+    ?? readText(details?.tool)?.replace(/^(?:mcp|app)\.[^:]*:|^(?:mcp|app)\.[a-z0-9-]*-[0-9a-f]{8}\./, "").replace(/-[0-9a-f]{16}$/, "");
+  const title = readText(details?.toolTitle);
+  if (!name) return title ?? "an app action";
+  return googleWorkspaceToolTitle(name, title) ?? name.replace(/[._-]+/g, " ");
+}
+
+export function formatActivityEntityLabel(entityType: string, details?: Record<string, unknown> | null): string {
+  const name = readText(details?.name);
+  if (entityType === "tool_application" && name) return name;
+  if (entityType === "tool_connection" && googleProviderAccessResult(details)) return "the Google Workspace connection";
+  return ENTITY_LABELS[entityType] ?? entityType.replace(/[._]+/g, " ");
+}
+
+export function formatActivityOutcome(action: string, details?: Record<string, unknown> | null): string | null {
+  if (action === "tool_application.archived" && details?.reason === "last_connection_removed") {
+    return "Its last connection was removed.";
+  }
+  return null;
+}
 
 /**
  * `issue.stalled_review_decided` carries the verb the actor chose, so the line
@@ -294,7 +349,8 @@ function readIssueReferences(details: ActivityDetails, key: string): ActivityIss
 }
 
 function formatUserLabel(userId: string | null | undefined, options: ActivityFormatOptions = {}): string {
-  if (!userId || userId === "local-board") return "Board";
+  if (!userId) return "User";
+  if (userId === "local-board") return options.userProfileMap?.get(userId)?.label ?? "Local user";
   if (options.currentUserId && userId === options.currentUserId) return "You";
   const profile = options.userProfileMap?.get(userId);
   if (profile) return profile.label;
@@ -465,23 +521,37 @@ function formatStructuredIssueChange(input: {
   return null;
 }
 
+function connectionActivityVerb(action: string, details: ActivityDetails): string | null {
+  const [key, event, extra] = action.split(".");
+  if (extra !== undefined || (key !== "dot" && key !== "grok" && key !== "duet")) return null;
+  const name = key === "duet" ? "Claude Duet" : key === "grok" ? "Grok Bot" : details?.provider === "openai_dot" ? "Dot" : null;
+  switch (event) {
+    case "pairing_created": return name ? `created a ${name} invitation for` : "created an invitation for";
+    case "paired": return name ? `connected ${name} to` : "connected an external agent to";
+    case "intake_created": return name ? `requested work through ${name} on` : "requested work on";
+    case "assignment_fenced": return name ? `ended ${name} access to an assignment for` : "ended access to an assignment for";
+    case "binding_revoked": return name ? `revoked ${name} access for` : "revoked external access for";
+    case "authority_fence_acknowledged": return name
+      ? `acknowledged that ${name} lost Paperclip access to an assignment for`
+      : "acknowledged the end of Paperclip access to an assignment for";
+    default: return null;
+  }
+}
+
 export function formatActivityVerb(
   action: string,
   details?: Record<string, unknown> | null,
   options: ActivityFormatOptions = {},
 ): string {
   if (action.startsWith("tool_gateway.")) {
-    const rawTool = typeof details?.tool === "string"
-      ? details.tool
-      : typeof details?.upstreamToolName === "string"
-        ? details.upstreamToolName
-        : "an app action";
-    const tool = rawTool.replace(/[._-]+/g, " ");
+    const tool = formatToolLabel(details);
     const isTest = details?.source === "test";
     if (action === "tool_gateway.call_completed") return `${isTest ? "tested" : "used"} ${tool} on`;
     if (action === "tool_gateway.call_allowed") return `${isTest ? "started a test of" : "was allowed to use"} ${tool} on`;
     if (action === "tool_gateway.call_denied") return `was blocked from using ${tool} on`;
     if (action === "tool_gateway.approval_requested") return `asked to use ${tool} on`;
+    if (action === "tool_gateway.call_failed") return `could not ${isTest ? "test" : "use"} ${tool} on`;
+    if (action === "tool_gateway.call_deferred") return `could not finish ${isTest ? "testing" : "using"} ${tool} on`;
     if (action === "tool_gateway.session_created") return "opened an app session for";
     if (action === "tool_gateway.session_rejected") return "was blocked from opening an app session for";
     if (action === "tool_gateway.discovery") return "discovered app actions for";
@@ -509,7 +579,7 @@ export function formatActivityVerb(
   });
   if (structuredChange) return structuredChange;
 
-  return ACTIVITY_ROW_VERBS[action] ?? action.replace(/[._]/g, " ");
+  return ACTIVITY_ROW_VERBS[action] ?? connectionActivityVerb(action, details) ?? action.replace(/[._]/g, " ");
 }
 
 export function formatIssueActivityAction(
@@ -567,5 +637,5 @@ export function formatIssueActivityAction(
     return `${ISSUE_ACTIVITY_LABELS[action] ?? action} ${key}${title}`;
   }
 
-  return ISSUE_ACTIVITY_LABELS[action] ?? action.replace(/[._]/g, " ");
+  return ISSUE_ACTIVITY_LABELS[action] ?? connectionActivityVerb(action, details) ?? action.replace(/[._]/g, " ");
 }

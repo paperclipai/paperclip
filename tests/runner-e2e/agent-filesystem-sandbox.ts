@@ -80,18 +80,24 @@ export function agentFilesystemSandboxApplies(input: {
  * Landlock can only hide a path by leaving its ancestors ungranted, and an
  * ungranted directory accepts no new entries. Hiding the attempt's private
  * children of a root under /tmp would stop agents creating files in /tmp, so a
- * sandboxed attempt keeps its root in /var/tmp instead.
+ * sandboxed attempt keeps its root above the hidden checkout or in /var/tmp instead.
  */
-export function agentTemporaryParent(applies: boolean, sharedTemporary = os.tmpdir()) {
-  if (applies) {
+export function agentTemporaryParent(applies: boolean, repositoryRoot: string, sharedTemporary = os.tmpdir()) {
+  const shared = realpathSync(sharedTemporary);
+  if (!applies) return shared;
+  const ancestors: string[] = [];
+  for (let directory = path.dirname(path.resolve(repositoryRoot)); directory !== path.dirname(directory); directory = path.dirname(directory)) {
+    if (!within(directory, shared) && !within(shared, directory)) ancestors.unshift(directory);
+  }
+  for (const candidate of [...ancestors, "/var/tmp"]) {
     try {
-      accessSync("/var/tmp", constants.W_OK | constants.X_OK);
-      return realpathSync("/var/tmp");
+      accessSync(candidate, constants.W_OK | constants.X_OK);
+      return realpathSync(candidate);
     } catch {
-      // Fall back to the shared directory; its private children stay visible.
+      // Fall back to the next directory; in the shared one, private children stay visible.
     }
   }
-  return realpathSync(sharedTemporary);
+  return shared;
 }
 
 /** Selects the paths hidden from local native agents, or null when not applicable. */

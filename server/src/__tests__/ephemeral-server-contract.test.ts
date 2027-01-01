@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { assertEphemeralServerConfig } from "../services/ephemeral-server-contract.js";
+import { assertEphemeralServerConfig, resolveValidatedDirectDatabaseUrl } from "../services/ephemeral-server-contract.js";
 import { assertEphemeralWorkspaceExecution, assertEphemeralNativeRuntime, shouldUseRemoteWorkspaces } from "../services/remote-workspaces.js";
 import { assertEphemeralAgentInstructions } from "../services/agent-instructions.js";
 
@@ -29,9 +29,15 @@ it("waives an absent listener only for a caller that opts in, and still requires
     { allowMissingListener: true })).toThrow(/direct connection to the same database/);
 });
 it("never connects the listener with migration privileges, another tenant, or through a transaction pooler", () => {
+  expect(resolveValidatedDirectDatabaseUrl(config.databaseUrl, env.PAPERCLIP_DATABASE_LISTEN_URL))
+    .toBe(env.PAPERCLIP_DATABASE_LISTEN_URL);
   for (const url of [env.PAPERCLIP_DATABASE_LISTEN_URL.replace("runtime:", "migration:"),
     env.PAPERCLIP_DATABASE_LISTEN_URL.replace("/tenant", "/neighbor"), config.databaseUrl,
-    env.PAPERCLIP_DATABASE_LISTEN_URL.replace("ep-example.", "ep-neighbor.")]) {
+    env.PAPERCLIP_DATABASE_LISTEN_URL.replace("ep-example.", "ep-neighbor."),
+    `${env.PAPERCLIP_DATABASE_LISTEN_URL}?host=/run/pg-b`,
+    `${env.PAPERCLIP_DATABASE_LISTEN_URL}?port=5433`,
+    `${env.PAPERCLIP_DATABASE_LISTEN_URL}?hostaddr=10.0.0.2`]) {
+    expect(resolveValidatedDirectDatabaseUrl(config.databaseUrl, url)).toBeUndefined();
     expect(() => assertEphemeralServerConfig(config, { ...env, PAPERCLIP_DATABASE_LISTEN_URL: url })).toThrow("runtime role");
   }
 });

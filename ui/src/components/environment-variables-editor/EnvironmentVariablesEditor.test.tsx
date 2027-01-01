@@ -1,12 +1,14 @@
 // @vitest-environment jsdom
 
-import { useState } from "react";
+import { createRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CompanySecret, EnvBinding } from "@paperclipai/shared";
-import { EnvironmentVariablesEditor } from "./index";
+import { EnvironmentVariablesEditor, type EnvironmentVariablesEditorHandle } from "./index";
 import { SecretPicker } from "./SecretPicker";
+import { SecretPopoverForm } from "./CreateSecretPopover";
+import { Popover, PopoverContent } from "@/components/ui/popover";
 
 // Radix (DropdownMenu/Popover) relies on Pointer Capture APIs that jsdom omits.
 const OriginalPointerEvent = globalThis.PointerEvent;
@@ -323,8 +325,8 @@ describe("EnvironmentVariablesEditor", () => {
     const save = saveButton();
     const revert = [...container.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent?.trim() === "Revert")!;
 
-    expect(unsavedBar?.className).toContain("bg-amber-500/10");
-    expect(valueCell?.className).toContain("border-amber-500/70");
+    expect(unsavedBar?.className).toContain("bg-warning-surface");
+    expect(valueCell?.className).toContain("border-warning/70");
     expect(save.className).toContain("h-9");
     expect(save.className).toContain("px-4");
     expect(revert.className).toContain("h-9");
@@ -431,7 +433,7 @@ describe("EnvironmentVariablesEditor", () => {
     nameInput.dispatchEvent(new Event("input", { bubbles: true }));
     await flush();
 
-    expect(nameInput.className).toContain("border-amber-500/70");
+    expect(nameInput.className).toContain("border-warning/70");
     expect(container.textContent).toContain("Unsaved changes");
   });
 
@@ -636,7 +638,7 @@ describe("EnvironmentVariablesEditor", () => {
     const valueInput = container.querySelector<HTMLInputElement>('input[aria-label="Variable value"]')!;
     const valueCell = valueInput.closest<HTMLDivElement>(".relative.flex");
     expect(valueInput.value).toBe("new");
-    expect(valueCell?.className).toContain("border-amber-500/70");
+    expect(valueCell?.className).toContain("border-warning/70");
   });
 
   it("auto-detects a sensitive value and offers a value-preserving Store-as-secret popover", async () => {
@@ -922,5 +924,634 @@ describe("EnvironmentVariablesEditor", () => {
       el.textContent?.includes(cloudMigrationKey),
     );
     expect(match?.querySelector<HTMLElement>("[title]")?.getAttribute("title")).toBe(cloudMigrationKey);
+  });
+
+  it("lets plain-to-secret conversion reuse an existing secret on name collision", async () => {
+    const existing = makeSecret("s-gh", { name: "gh_token", key: "gh_token", latestVersion: 2 });
+    const onChange = vi.fn();
+    const onRotateSecret = vi.fn(async (secretId: string, _value: string) => ({
+      ...existing,
+      id: secretId,
+      latestVersion: 3,
+    }));
+
+    render(
+      <EnvironmentVariablesEditor
+        value={{ GH_TOKEN: { type: "plain", value: ["ghp", "0123456789abcdef0123456789abcdef"].join("_") } }}
+        secrets={[existing]}
+        onChange={onChange}
+        onCreateSecret={async () => existing}
+        onRotateSecret={onRotateSecret}
+      />,
+    );
+    const storeButton = container.querySelector<HTMLButtonElement>('button[title^="This value looks sensitive"]')!;
+    storeButton.click();
+    await flush();
+
+    const useExistingBtn = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes("Use existing secret"),
+    );
+    const saveNewVersionBtn = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes("Save as new version"),
+    );
+    expect(useExistingBtn, "Use existing secret action should render on collision").toBeTruthy();
+    expect(saveNewVersionBtn, "Save as new version action should render on collision").toBeTruthy();
+
+    useExistingBtn!.click();
+    await flush();
+    saveButton().click();
+    await flush();
+    expect(onChange).toHaveBeenLastCalledWith({
+      GH_TOKEN: { type: "secret_ref", secretId: "s-gh", version: "latest" },
+    });
+    expect(onRotateSecret).not.toHaveBeenCalled();
+  });
+
+  it("lets plain-to-secret conversion rotate an existing secret as a new version on name collision", async () => {
+    const existing = makeSecret("s-gh", { name: "gh_token", key: "gh_token", latestVersion: 2 });
+    const onChange = vi.fn();
+    const onRotateSecret = vi.fn(async (secretId: string, _value: string) => ({
+      ...existing,
+      id: secretId,
+      latestVersion: 3,
+    }));
+
+    const nextValue = ["ghp", "fedcba9876543210fedcba9876543210"].join("_");
+    render(
+      <EnvironmentVariablesEditor
+        value={{ GH_TOKEN: { type: "plain", value: nextValue } }}
+        secrets={[existing]}
+        onChange={onChange}
+        onCreateSecret={async () => existing}
+        onRotateSecret={onRotateSecret}
+      />,
+    );
+    const storeButton = container.querySelector<HTMLButtonElement>('button[title^="This value looks sensitive"]')!;
+    storeButton.click();
+    await flush();
+
+    const rotateBtn = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes("Save as new version"),
+    )!;
+    rotateBtn.click();
+    await flush();
+    expect(onRotateSecret).toHaveBeenCalledWith("s-gh", nextValue);
+    saveButton().click();
+    await flush();
+    expect(onChange).toHaveBeenLastCalledWith({
+      GH_TOKEN: { type: "secret_ref", secretId: "s-gh", version: "latest" },
+    });
+  });
+
+  it("disables reusing inactive (disabled or archived) secrets on name collision and explains why", async () => {
+    for (const status of ["disabled", "archived"] as const) {
+      const inactive = makeSecret(`s-gh-${status}`, { name: "gh_token", key: "gh_token", status, latestVersion: 2 });
+      const onChange = vi.fn();
+      const onRotateSecret = vi.fn(async () => inactive);
+
+      render(
+        <EnvironmentVariablesEditor
+          value={{ GH_TOKEN: { type: "plain", value: ["ghp", "0123456789abcdef0123456789abcdef"].join("_") } }}
+          secrets={[inactive]}
+          onChange={onChange}
+          onCreateSecret={async () => inactive}
+          onRotateSecret={onRotateSecret}
+        />,
+      );
+      const storeButton = container.querySelector<HTMLButtonElement>('button[title^="This value looks sensitive"]')!;
+      storeButton.click();
+      await flush();
+
+      const useExistingBtn = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+        b.textContent?.includes("Use existing secret"),
+      );
+      const saveNewVersionBtn = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+        b.textContent?.includes("Save as new version"),
+      );
+      expect(useExistingBtn?.disabled, `Use existing secret must be disabled for ${status}`).toBe(true);
+      expect(saveNewVersionBtn, `Save as new version must not render for ${status}`).toBeUndefined();
+      expect(document.body.textContent).toContain(`it is ${status}`);
+      expect(document.body.textContent?.toLowerCase()).toContain("re-enable");
+
+      // Unmount before next iteration.
+      root?.unmount();
+      root = null;
+    }
+  });
+
+  it("warns immediately, masks input, and blocks save when a secret token is pasted into Variable name", async () => {
+    const onChange = vi.fn();
+    const token = ["ghp", "0123456789abcdef0123456789abcdef"].join("_");
+    render(
+      <EnvironmentVariablesEditor
+        value={{}}
+        secrets={secrets}
+        onChange={onChange}
+        onCreateSecret={async () => secrets[0]}
+      />,
+    );
+    const addButton = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("Add variable"))!;
+    addButton.click();
+    await flush();
+
+    const nameInput = nameInputs()[0]!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    setter.call(nameInput, token);
+    nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await flush();
+
+    // Immediately surfaced without blur, masked, and raw token absent from unsaved banner.
+    expect(container.textContent?.toLowerCase()).toMatch(/looks like a secret/);
+    expect(nameInput.type).toBe("password");
+    expect(container.textContent).not.toContain(token);
+    expect(container.querySelector('button[aria-label="Remove variable"]')).toBeTruthy();
+    expect(container.querySelector(`[aria-label*="${token}"], [title*="${token}"]`)).toBeNull();
+    expect(saveButton().disabled).toBe(true);
+  });
+
+  it("returns a distinct blocked flush result and stops outer form submission when a secret-shaped token is pasted into Variable name", async () => {
+    const onChange = vi.fn();
+    const onFormSubmit = vi.fn((event: React.FormEvent) => event.preventDefault());
+    const editorRef = createRef<EnvironmentVariablesEditorHandle>();
+    const token = ["ghp", "0123456789abcdef0123456789abcdef"].join("_");
+    render(
+      <form onSubmit={onFormSubmit}>
+        <EnvironmentVariablesEditor
+          ref={editorRef}
+          value={{ EXISTING_OK: { type: "plain", value: "keep" } }}
+          secrets={secrets}
+          onChange={onChange}
+          onCreateSecret={async () => secrets[0]}
+        />
+      </form>,
+    );
+
+    // Clean editor returns { status: "clean" } rather than "blocked".
+    expect(editorRef.current?.flushPendingDraft()).toEqual({ status: "clean" });
+
+    const addButton = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("Add variable"))!;
+    addButton.click();
+    await flush();
+
+    const nameInput = nameInputs().at(-1)!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    setter.call(nameInput, token);
+    nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await flush();
+
+    const result = editorRef.current?.flushPendingDraft();
+    expect(result?.status).toBe("blocked");
+    expect(onChange).not.toHaveBeenCalled();
+
+    // Native form submission must also be blocked so outer saves do not discard pending edits.
+    const form = container.querySelector("form")!;
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await flush();
+    expect(onFormSubmit).not.toHaveBeenCalled();
+  });
+
+  it("prefers an exact-case secret match over an earlier case-insensitive secret on collision", async () => {
+    const upper = makeSecret("s-upper", { name: "GH_TOKEN", key: "gh_token_upper", latestVersion: 4 });
+    const exact = makeSecret("s-exact", { name: "gh_token", key: "gh_token_exact", latestVersion: 1 });
+    const onChange = vi.fn();
+    const onRotateSecret = vi.fn(async (secretId: string, _value: string) => ({
+      ...exact,
+      id: secretId,
+      latestVersion: 2,
+    }));
+    const tokenValue = ["ghp", "0123456789abcdef0123456789abcdef"].join("_");
+
+    render(
+      <EnvironmentVariablesEditor
+        value={{ GH_TOKEN: { type: "plain", value: tokenValue } }}
+        secrets={[upper, exact]}
+        onChange={onChange}
+        onCreateSecret={async () => exact}
+        onRotateSecret={onRotateSecret}
+      />,
+    );
+    const storeButton = container.querySelector<HTMLButtonElement>('button[title^="This value looks sensitive"]')!;
+    storeButton.click();
+    await flush();
+
+    const rotateBtn = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes("Save as new version"),
+    )!;
+    rotateBtn.click();
+    await flush();
+    expect(onRotateSecret).toHaveBeenCalledWith("s-exact", tokenValue);
+    saveButton().click();
+    await flush();
+    expect(onChange).toHaveBeenLastCalledWith({
+      GH_TOKEN: { type: "secret_ref", secretId: "s-exact", version: "latest" },
+    });
+  });
+
+  it("asks the user to choose when multiple case-insensitive secrets match with no exact match", async () => {
+    const upper = makeSecret("s-upper", { name: "GH_TOKEN", key: "gh_token_upper", latestVersion: 4 });
+    const mixed = makeSecret("s-mixed", { name: "Gh_Token", key: "gh_token_mixed", latestVersion: 2 });
+    const onChange = vi.fn();
+    const onRotateSecret = vi.fn(async (secretId: string, _value: string) => ({
+      ...mixed,
+      id: secretId,
+      latestVersion: 3,
+    }));
+    const tokenValue = ["ghp", "0123456789abcdef0123456789abcdef"].join("_");
+
+    render(
+      <EnvironmentVariablesEditor
+        value={{ GH_TOKEN: { type: "plain", value: tokenValue } }}
+        secrets={[upper, mixed]}
+        onChange={onChange}
+        onCreateSecret={async () => mixed}
+        onRotateSecret={onRotateSecret}
+      />,
+    );
+    const storeButton = container.querySelector<HTMLButtonElement>('button[title^="This value looks sensitive"]')!;
+    storeButton.click();
+    await flush();
+
+    // Before selecting one, neither action should target a secret blindly and Create/Store must be disabled.
+    expect(document.body.textContent).toContain("Multiple secrets match");
+    expect(
+      [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+        b.textContent?.includes("Use existing secret"),
+      ),
+    ).toBeUndefined();
+    const storeSubmitBtn = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes("Store & bind"),
+    )!;
+    expect(storeSubmitBtn.disabled).toBe(true);
+
+    const mixedChoice = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes("Gh_Token"),
+    )!;
+    mixedChoice.click();
+    await flush();
+
+    const useExistingBtn = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes("Use existing secret"),
+    )!;
+    useExistingBtn.click();
+    await flush();
+    saveButton().click();
+    await flush();
+    expect(onChange).toHaveBeenLastCalledWith({
+      GH_TOKEN: { type: "secret_ref", secretId: "s-mixed", version: "latest" },
+    });
+  });
+
+  it("keeps SecretPopoverForm collision indexing linear across 300 secrets during typing and ambiguous choice selection", async () => {
+    const SECRET_COUNT = 300;
+    const MAX_NAME_READS = SECRET_COUNT * 2;
+    let nameReads = 0;
+
+    function makeCountedSecret(id: string, secretName: string, latestVersion = 1): CompanySecret {
+      const base = makeSecret(id, { name: secretName, key: id, latestVersion });
+      Object.defineProperty(base, "name", {
+        enumerable: true,
+        get() {
+          nameReads += 1;
+          if (nameReads > MAX_NAME_READS) {
+            throw new Error(`Runaway SecretPopoverForm secret scan: ${nameReads} > ${MAX_NAME_READS}`);
+          }
+          return secretName;
+        },
+      });
+      return base;
+    }
+
+    const largeSecrets: CompanySecret[] = [];
+    for (let i = 0; i < SECRET_COUNT - 4; i += 1) {
+      largeSecrets.push(makeCountedSecret(`s-bulk-${i}`, `service_secret_${i}`));
+    }
+    largeSecrets.push(
+      makeCountedSecret("s-exact-upper", "EXACT_KEY", 3),
+      makeCountedSecret("s-exact-lower", "exact_key", 1),
+      makeCountedSecret("s-ambig-1", "AMBIG_KEY", 2),
+      makeCountedSecret("s-ambig-2", "Ambig_Key", 4),
+    );
+
+    const onSelectExisting = vi.fn();
+    const onRotateExisting = vi.fn(async () => {});
+    const tokenValue = ["ghp", "0123456789abcdef0123456789abcdef"].join("_");
+
+    render(
+      <Popover open>
+        <PopoverContent>
+          <SecretPopoverForm
+            mode="store"
+            initialName="exact_key"
+            initialValue={tokenValue}
+            existingSecrets={largeSecrets}
+            onCancel={() => {}}
+            onSubmit={async () => {}}
+            onSelectExisting={onSelectExisting}
+            onRotateExisting={onRotateExisting}
+          />
+        </PopoverContent>
+      </Popover>,
+    );
+    await flush();
+
+    // Exact match selected linearly without scanning multiple times.
+    expect(document.body.textContent).toContain("exact_key already exists (v1)");
+    const readsAfterInitialIndex = nameReads;
+    expect(readsAfterInitialIndex).toBeLessThanOrEqual(SECRET_COUNT + 10);
+
+    // Typing keystrokes into the Name field must hit the memoized Maps in O(1) without re-indexing all 300 secrets.
+    const nameInput = document.querySelector<HTMLInputElement>('input[aria-label="Secret name"]')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    for (const nextName of ["a", "am", "amb", "ambig_key"]) {
+      setter.call(nameInput, nextName);
+      nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+      await flush();
+    }
+
+    expect(document.body.textContent).toContain("Multiple secrets match");
+    const ambigChoice = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes("Ambig_Key"),
+    )!;
+    ambigChoice.click();
+    await flush();
+
+    const useExistingBtn = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes("Use existing secret"),
+    )!;
+    useExistingBtn.click();
+    await flush();
+
+    expect(onSelectExisting).toHaveBeenCalledTimes(1);
+    expect(onSelectExisting.mock.calls[0]?.[0]?.id).toBe("s-ambig-2");
+    // Extra reads across 4 keystrokes + choice selection must be O(1), not O(SECRET_COUNT).
+    expect(nameReads - readsAfterInitialIndex).toBeLessThan(20);
+  });
+
+  it("auto-fills KEY with the selected secret name when KEY is empty or whitespace-only", async () => {
+    const onChange = vi.fn();
+    const youtubeSecret = makeSecret("s-yt", { name: "YOUTUBE_PROXY_URL", key: "youtube_proxy_url" });
+    const githubSecret = makeSecret("s-gh", { name: "github-token", key: "github-token" });
+    render(
+      <EnvironmentVariablesEditor
+        value={{}}
+        secrets={[youtubeSecret, githubSecret]}
+        onChange={onChange}
+        onCreateSecret={async () => youtubeSecret}
+        startWithEmptyRow
+      />,
+    );
+
+    // Switch row 1 from Text to Organization secret while KEY is empty.
+    const sourceButton = container.querySelector<HTMLButtonElement>('button[aria-label="Value source"]')!;
+    pointerClick(sourceButton);
+    await flush();
+    const secretSourceItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes("Organization secret"),
+    )!;
+    pointerClick(secretSourceItem);
+    await flush();
+
+    // Pick YOUTUBE_PROXY_URL from the secret combobox.
+    const combobox = container.querySelector<HTMLElement>('[role="combobox"]')!;
+    combobox.focus();
+    await flush();
+    const ytOption = [...document.querySelectorAll<HTMLElement>("[cmdk-item]")].find((el) =>
+      el.textContent?.includes("YOUTUBE_PROXY_URL"),
+    )!;
+    ytOption.click();
+    await flush();
+
+    expect(nameInputs()[0]!.value).toBe("YOUTUBE_PROXY_URL");
+
+    // Add a second row, type whitespace-only into KEY, switch to Organization secret, and select github-token.
+    const addButton = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("Add variable"))!;
+    addButton.click();
+    await flush();
+    const secondNameInput = nameInputs()[1]!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    setter.call(secondNameInput, "   ");
+    secondNameInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await flush();
+
+    const secondSourceButton = container.querySelectorAll<HTMLButtonElement>('button[aria-label="Value source"]')[1]!;
+    pointerClick(secondSourceButton);
+    await flush();
+    const secretSourceItem2 = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes("Organization secret"),
+    )!;
+    pointerClick(secretSourceItem2);
+    await flush();
+
+    const secondCombobox = container.querySelectorAll<HTMLElement>('[role="combobox"]')[1]!;
+    secondCombobox.focus();
+    await flush();
+    const ghOption = [...document.querySelectorAll<HTMLElement>("[cmdk-item]")].find((el) =>
+      el.textContent?.includes("github-token"),
+    )!;
+    ghOption.click();
+    await flush();
+
+    expect(nameInputs()[1]!.value).toBe("GITHUB_TOKEN");
+
+    saveButton().click();
+    await flush();
+    expect(onChange).toHaveBeenLastCalledWith({
+      YOUTUBE_PROXY_URL: { type: "secret_ref", secretId: "s-yt", version: "latest" },
+      GITHUB_TOKEN: { type: "secret_ref", secretId: "s-gh", version: "latest" },
+    });
+  });
+
+  it("preserves a non-empty KEY when selecting or changing a secret", async () => {
+    const onChange = vi.fn();
+    const youtubeSecret = makeSecret("s-yt", { name: "YOUTUBE_PROXY_URL", key: "youtube_proxy_url" });
+    const githubSecret = makeSecret("s-gh", { name: "GITHUB_TOKEN", key: "github_token" });
+    render(
+      <EnvironmentVariablesEditor
+        value={{ CUSTOM_PROXY: { type: "secret_ref", secretId: "s-yt", version: "latest" } }}
+        secrets={[youtubeSecret, githubSecret]}
+        onChange={onChange}
+        onCreateSecret={async () => youtubeSecret}
+      />,
+    );
+
+    const combobox = container.querySelector<HTMLElement>('[role="combobox"]')!;
+    combobox.focus();
+    await flush();
+    const ghOption = [...document.querySelectorAll<HTMLElement>("[cmdk-item]")].find((el) =>
+      el.textContent?.includes("GITHUB_TOKEN"),
+    )!;
+    ghOption.click();
+    await flush();
+
+    expect(nameInputs()[0]!.value).toBe("CUSTOM_PROXY");
+    saveButton().click();
+    await flush();
+    expect(onChange).toHaveBeenLastCalledWith({
+      CUSTOM_PROXY: { type: "secret_ref", secretId: "s-gh", version: "latest" },
+    });
+  });
+
+  it("auto-fills empty KEY when creating a secret inline, and preserves non-empty KEY", async () => {
+    const onChange = vi.fn();
+    const createdSecret = makeSecret("s-new", { name: "youtube_proxy_url", key: "youtube_proxy_url" });
+    const createdSecret2 = makeSecret("s-new-2", { name: "other_secret", key: "other_secret" });
+    const onCreateSecret = vi
+      .fn<(name: string, value: string) => Promise<CompanySecret>>()
+      .mockResolvedValueOnce(createdSecret)
+      .mockResolvedValueOnce(createdSecret2);
+
+    render(
+      <EnvironmentVariablesEditor
+        value={{}}
+        secrets={[]}
+        onChange={onChange}
+        onCreateSecret={onCreateSecret}
+        startWithEmptyRow
+      />,
+    );
+
+    const sourceButton = container.querySelector<HTMLButtonElement>('button[aria-label="Value source"]')!;
+    pointerClick(sourceButton);
+    await flush();
+    const secretSourceItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes("Organization secret"),
+    )!;
+    pointerClick(secretSourceItem);
+    await flush();
+
+    const combobox = container.querySelector<HTMLElement>('[role="combobox"]')!;
+    combobox.focus();
+    await flush();
+    const createItem = [...document.querySelectorAll<HTMLElement>("[cmdk-item]")].find((el) =>
+      el.textContent?.includes("Create"),
+    )!;
+    createItem.click();
+    await flush();
+
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    const secretNameInput = document.querySelector<HTMLInputElement>('input[aria-label="Secret name"]')!;
+    const secretValueInput = document.querySelector<HTMLInputElement>('input[aria-label="Secret value"]')!;
+    setter.call(secretNameInput, "youtube_proxy_url");
+    secretNameInput.dispatchEvent(new Event("input", { bubbles: true }));
+    setter.call(secretValueInput, "http://proxy.internal:8080");
+    secretValueInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await flush();
+
+    const createSubmit = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes("Create & bind"),
+    )!;
+    createSubmit.click();
+    await flush();
+
+    expect(onCreateSecret).toHaveBeenCalledWith("youtube_proxy_url", "http://proxy.internal:8080");
+    expect(nameInputs()[0]!.value).toBe("YOUTUBE_PROXY_URL");
+
+    // Creating another secret inline on a row that already has a non-empty KEY keeps that KEY.
+    combobox.blur();
+    combobox.focus();
+    await flush();
+    const createItem2 = [...document.querySelectorAll<HTMLElement>("[cmdk-item]")].find((el) =>
+      el.textContent?.includes("Create"),
+    )!;
+    createItem2.click();
+    await flush();
+
+    const secretNameInput2 = document.querySelector<HTMLInputElement>('input[aria-label="Secret name"]')!;
+    const secretValueInput2 = document.querySelector<HTMLInputElement>('input[aria-label="Secret value"]')!;
+    setter.call(secretNameInput2, "other_secret");
+    secretNameInput2.dispatchEvent(new Event("input", { bubbles: true }));
+    setter.call(secretValueInput2, "other-value");
+    secretValueInput2.dispatchEvent(new Event("input", { bubbles: true }));
+    await flush();
+
+    const createSubmit2 = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes("Create & bind"),
+    )!;
+    createSubmit2.click();
+    await flush();
+
+    expect(nameInputs()[0]!.value).toBe("YOUTUBE_PROXY_URL");
+
+    saveButton().click();
+    await flush();
+    expect(onChange).toHaveBeenLastCalledWith({
+      YOUTUBE_PROXY_URL: { type: "secret_ref", secretId: "s-new-2", version: "latest" },
+    });
+  });
+
+  it("skips auto-fill when the suggested KEY already exists on another row, preserving the existing binding", async () => {
+    const onChange = vi.fn();
+    const existingSecret = makeSecret("s-existing", { name: "GITHUB_TOKEN", key: "github_token" });
+    const collidingSecret = makeSecret("s-colliding", { name: "github-token", key: "github-token" });
+    render(
+      <EnvironmentVariablesEditor
+        value={{ GITHUB_TOKEN: { type: "secret_ref", secretId: "s-existing", version: "latest" } }}
+        secrets={[existingSecret, collidingSecret]}
+        onChange={onChange}
+        onCreateSecret={async () => collidingSecret}
+      />,
+    );
+
+    const addButton = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("Add variable"))!;
+    addButton.click();
+    await flush();
+
+    const secondSourceButton = container.querySelectorAll<HTMLButtonElement>('button[aria-label="Value source"]')[1]!;
+    pointerClick(secondSourceButton);
+    await flush();
+    const secretSourceItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes("Organization secret"),
+    )!;
+    pointerClick(secretSourceItem);
+    await flush();
+
+    const secondCombobox = container.querySelectorAll<HTMLElement>('[role="combobox"]')[1]!;
+    secondCombobox.focus();
+    await flush();
+    const collidingOption = [...document.querySelectorAll<HTMLElement>("[cmdk-item]")].find(
+      (el) => el.textContent?.trim() === "github-token",
+    )!;
+    collidingOption.click();
+    await flush();
+
+    // Row 2 KEY stays blank instead of creating a duplicate GITHUB_TOKEN that would overwrite row 1.
+    expect(nameInputs()[0]!.value).toBe("GITHUB_TOKEN");
+    expect(nameInputs()[1]!.value).toBe("");
+    // Existing binding is untouched; no unsaved overwrite was introduced.
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("skips auto-fill when the selected secret normalizes to an invalid env var name (leading digit)", async () => {
+    const onChange = vi.fn();
+    const numericSecret = makeSecret("s-num", { name: "123-token", key: "123-token" });
+    render(
+      <EnvironmentVariablesEditor
+        value={{}}
+        secrets={[numericSecret]}
+        onChange={onChange}
+        onCreateSecret={async () => numericSecret}
+        startWithEmptyRow
+      />,
+    );
+
+    const sourceButton = container.querySelector<HTMLButtonElement>('button[aria-label="Value source"]')!;
+    pointerClick(sourceButton);
+    await flush();
+    const secretSourceItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes("Organization secret"),
+    )!;
+    pointerClick(secretSourceItem);
+    await flush();
+
+    const combobox = container.querySelector<HTMLElement>('[role="combobox"]')!;
+    combobox.focus();
+    await flush();
+    const numericOption = [...document.querySelectorAll<HTMLElement>("[cmdk-item]")].find((el) =>
+      el.textContent?.includes("123-token"),
+    )!;
+    numericOption.click();
+    await flush();
+
+    expect(nameInputs()[0]!.value).toBe("");
   });
 });

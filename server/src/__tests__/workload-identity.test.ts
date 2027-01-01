@@ -34,6 +34,7 @@ import {
   workloadIdentityIssuerOrigin,
   workloadIdentityService,
 } from "../services/workload-identity.js";
+import { uniqueIssuePrefix } from "./helpers/issue-prefix.js";
 
 const ORIGIN = "https://acme.paperclip.app";
 const actor = { actorType: "user" as const, actorId: "board-user" };
@@ -68,7 +69,7 @@ describe("company workload identity issuer", () => {
   async function company() {
     const id = randomUUID();
     await db.insert(companies).values({
-      id, name: `Identity ${id.slice(0, 6)}`, issuePrefix: `W${id.slice(0, 4).toUpperCase()}`,
+      id, name: `Identity ${id.slice(0, 6)}`, issuePrefix: uniqueIssuePrefix("W"),
       defaultResponsibleUserId: "workload-identity-owner",
     });
     return id;
@@ -271,6 +272,28 @@ describe("company workload identity issuer", () => {
     expect(await db.select().from(toolAccessAuditEvents).where(and(
       eq(toolAccessAuditEvents.companyId, companyId), eq(toolAccessAuditEvents.action, "workload_identity.token_issued"),
     ))).toHaveLength(0);
+  });
+
+  it("allows unsaved preflight token signing only when no connection row exists yet", async () => {
+    const companyId = await company();
+    const unsavedId = randomUUID();
+    const unsavedSigned = await service().signConnectionToken({
+      companyId,
+      connectionId: unsavedId,
+      audience: "sts.amazonaws.com",
+      allowUnsavedPreflight: true,
+    });
+    expect(unsavedSigned.subject).toBe(`connection:${unsavedId}`);
+
+    const savedId = await connection(companyId);
+    await expect(
+      service().signConnectionToken({
+        companyId,
+        connectionId: savedId,
+        audience: "sts.amazonaws.com",
+        allowUnsavedPreflight: true,
+      }),
+    ).rejects.toMatchObject({ status: 403 });
   });
 
   it("stops issuing tokens for a disabled, archived or switched-off connection, but lets setup test a draft", async () => {

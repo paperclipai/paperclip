@@ -3,12 +3,12 @@ import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js"
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { preserveAgentInteractionPermissions } from "../lib/agent-interaction-permissions.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
+import { assertExternalBotConfigurationTransition } from "./external-bot-authority.js";
 import { assertEphemeralAgentInstructions } from "./agent-instructions.js";
 import { notifyStrandedAgentStatus } from "./live-run-recovery-notifications.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyAgentConfigurationDispatch } from "./run-dispatch-notifications.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
-import { notifySkillVersionPinChange } from "./skill-version-retention-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
 import { and, eq } from "drizzle-orm";
@@ -25,6 +25,11 @@ import { secretService, assertClaudeOAuthBindingInvariant } from "./secrets.js";
 import { agentCredentialService } from "./agent-credentials.js";
 import { clearPrimaryAgent } from "./primary-agent.js";
 import { budgetServiceInTransaction } from "./budgets.js";
+import { releaseProviderLimitWaits } from "./heartbeat/provider-limit-wait.js";
+import {
+  assertSingleAgentStarterBindingInTransaction,
+  readAgentAiConnectionId,
+} from "./ai-provider-exhaustion-signal.js";
 
 export async function lockAgentConfigurationInteractions(tx: Db, id: string, data: AgentConfigurationPatch, options?: UpdateAgentOptions) {
   const pluginOrigin = currentPluginInteractionOrigin();
@@ -45,7 +50,7 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
     operation: "mention", texts: changedConfigurationText(data, existing) });
   if (data.permissions !== undefined) data = { ...data, permissions: preserveAgentInteractionPermissions(existing.permissions, data.permissions) };
   if (options?.recordRevision?.createdByAgentId && data.budgetMonthlyCents !== undefined && data.budgetMonthlyCents !== existing.budgetMonthlyCents) {
-    throw forbidden("Only board operators can change agent budgets");
+    throw forbidden("Only users can change agent budgets");
   }
   await notifyAttentionRetentionWork(db, { companyId: existing.companyId });
   const id = existing.id;
@@ -53,7 +58,7 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
   if (existing.status === "pending_approval" && !options?.allowPendingApprovalConfigUpdate) {
     const changedFields = changedPendingApprovalConfigFields(agentRecordQueries(db).normalizeAgentRow(existing), data);
     if (changedFields.length > 0) {
-      throw conflict("Pending approval agent configuration cannot be changed before board approval", {
+      throw conflict("Pending approval agent configuration cannot be changed before approval", {
         code: "pending_approval_agent_config_frozen",
         agentId: id,
         fields: changedFields,
@@ -124,17 +129,37 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
       existing.adapterConfig,
     );
   }
+  if (normalizedPatch.adapterType !== undefined || normalizedPatch.adapterConfig !== undefined) {
+    await assertExternalBotConfigurationTransition(db, existing, normalizedPatch);
+  }
   if(normalizedPatch.adapterType!==undefined&&normalizedPatch.adapterType!==existing.adapterType
     ||normalizedPatch.adapterConfig!==undefined&&!jsonEqual(normalizedPatch.adapterConfig,existing.adapterConfig))
     await notifyMuseContactVerification(db,{companyId:existing.companyId,agentId:existing.id});
+  if (normalizedPatch.runtimeConfig !== undefined || normalizedPatch.adapterConfig !== undefined || normalizedPatch.adapterType !== undefined) {
+    await notifyDeliveryWork(db, DELIVERY_QUEUES.connection, existing.companyId);
+  }
   await notifyStrandedAgentStatus(db, { companyId: existing.companyId, agentId: existing.id });
   await notifyAgentConfigurationDispatch(db, { companyId: existing.companyId });
   await notifyDeferredExecutionEligibility(db, { companyId: existing.companyId });
   if (normalizedPatch.runtimeConfig !== undefined || normalizedPatch.reportsTo !== undefined) {
     await notifyDeliveryWork(db, DELIVERY_QUEUES.agentTimers);
   }
-  if (normalizedPatch.adapterConfig !== undefined) {
-    await notifySkillVersionPinChange(db, existing.companyId, existing.adapterConfig ?? {}, normalizedPatch.adapterConfig);
+  if (
+    existing.status !== "terminated" &&
+    Object.prototype.hasOwnProperty.call(normalizedPatch, "runtimeConfig")
+  ) {
+    const nextConnectionId = readAgentAiConnectionId(normalizedPatch.runtimeConfig);
+    const prevConnectionId = readAgentAiConnectionId(existing.runtimeConfig);
+    if (nextConnectionId && nextConnectionId !== prevConnectionId) {
+      await assertSingleAgentStarterBindingInTransaction(db, {
+        companyId: existing.companyId,
+        targetAgentId: existing.id,
+        runtimeConfig: normalizedPatch.runtimeConfig,
+      });
+    }
+  }
+  if (options?.beforeUpdate) {
+    await options.beforeUpdate(db, existing, normalizedPatch);
   }
   assertEphemeralAgentInstructions({ ...existing, ...normalizedPatch });
   return normalizedPatch;
@@ -193,6 +218,19 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
     );
   }
 
+  const priorRuntime = isPlainRecord(existing.runtimeConfig) ? existing.runtimeConfig : {};
+  const nextRuntime = isPlainRecord(updated.runtimeConfig) ? updated.runtimeConfig : {};
+  if (!isDeepStrictEqual(priorRuntime.aiConnection, nextRuntime.aiConnection)) {
+    // A usage limit belongs to the account it was reported on. Work held for
+    // it rechecks now, against the account the agent uses from here on.
+    const actorAgentId = options?.recordRevision?.createdByAgentId;
+    const actorUserId = options?.recordRevision?.createdByUserId;
+    await releaseProviderLimitWaits(txDb, {
+      companyId: existing.companyId, agentId: id, reason: "ai_connection_changed", publications,
+      actor: actorAgentId ? { actorType: "agent", actorId: actorAgentId } : actorUserId ? { actorType: "user", actorId: actorUserId } : undefined,
+    });
+  }
+
   if (normalizedPatch.budgetMonthlyCents !== undefined) {
     await budgetServiceInTransaction(txDb, publications).upsertPolicy(existing.companyId, {
       scopeType: "agent", scopeId: id, amount: normalizedPatch.budgetMonthlyCents,
@@ -220,6 +258,9 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
         afterConfig: afterConfig as unknown as Record<string, unknown>,
       });
     }
+  }
+  if (options?.afterUpdate) {
+    await options.afterUpdate(txDb, normalizedUpdated);
   }
 }
 

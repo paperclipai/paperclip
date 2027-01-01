@@ -1,3 +1,4 @@
+import { RENDERED_TASK_MARKDOWN_KEYS } from "../../../lib/task-markdown-context.js";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import { and, eq, getTableColumns, sql } from "drizzle-orm";
 
@@ -10,9 +11,8 @@ export async function readReleaseRun(db: Db, scope: { companyId: string; runId: 
     contextSnapshot: sql<Run["contextSnapshot"]>`case when ${heartbeatRuns.runtimeMode} = 'native'
       and jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object'
       then ${heartbeatRuns.contextSnapshot} - array['executionContinuation', 'paperclipWake', 'paperclipWakeComment',
-        'paperclipTaskMarkdown', 'paperclipTaskMarkdownCompact', 'paperclipTaskMarkdownAssignment',
-        'paperclipTaskMarkdownAssignmentCompact', 'paperclipWorkspace', 'paperclipEnvironment',
-        'paperclipContinuationSummary']
+        ${sql.join(RENDERED_TASK_MARKDOWN_KEYS.map(key => sql`${key}`), sql`, `)},
+        'paperclipWorkspace', 'paperclipEnvironment', 'paperclipContinuationSummary']::text[]
       else ${heartbeatRuns.contextSnapshot} end`,
     runnerProfileJson: sql<Run["runnerProfileJson"]>`case when ${heartbeatRuns.runtimeMode} = 'native'
       then null else ${heartbeatRuns.runnerProfileJson} end`,

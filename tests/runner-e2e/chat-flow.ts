@@ -1,6 +1,5 @@
-import { prepareChatCatalogRespondent } from "./chat-catalog-respondent.js";
 import type { ChatPrivateInputs } from "./chat-private-inputs.js";
-import { chatCatalogProviderRuns, type ChatCatalogFinalRunVerifier } from "./chat-catalog-run-policy.js";
+import { chatCatalogCountedRuns, chatCatalogProviderRuns, type ChatCatalogFinalRunVerifier } from "./chat-catalog-run-policy.js";
 import { runHiringTemplateFlow } from "./hiring-template-flow.js";
 import { gradeHiringTemplateTurns } from "./hiring-template-turn-accounting.js";
 import type { HiringTemplateEvidence } from "./hiring-template-scoring.js";
@@ -13,7 +12,7 @@ import type {
 } from "../../packages/shared/src/types/issue.js";
 import type { LiveFixtureValues } from "./live-fixtures.js";
 import type { MatrixExecution } from "./types.js";
-import { chatProviderRuns, classifyPreDispatchExecutionWait, isAssigneeChangedUnstartedRun, isBlockedUnstartedWake, verifyChatAdmissionWaitCoverage, type ChatAdmissionWait } from "./non-execution-wake.js";
+import { chatCompletionReportSkipped, chatProviderRuns, classifyPreDispatchExecutionWait, isAssigneeChangedUnstartedRun, isBlockedUnstartedWake, isHeldAnswerUnstartedRun, verifyChatAdmissionWaitCoverage, type ChatAdmissionWait } from "./non-execution-wake.js";
 import { collectRunEvents } from "./run-observations.js";
 import { chatMarker } from "./chat-cases.js";
 import { assertChatRememberedAfterRestart, assertChatStartupStopped, isChatStopReady, runChatHardeningFlow } from "./chat-hardening.js";
@@ -26,6 +25,7 @@ import { CHAT_FEATURE_SUITE } from "./chat-feature-cases.js";
 import { runChatFeatureFlow } from "./chat-feature-flow.js";
 import { needsChatCompletionProof, verifyChatCompletion, type ChatCompletionEvidence } from "./chat-completion-proof.js";
 import { chatRunEvidenceApi, readChatRuns, type OwnedChatRunEvidenceObserver } from "./chat-run-evidence-observer.js";
+import { submitChatComposer } from "./user-actions.js";
 
 export function retryChatCompletionObservation(error: unknown) {
   return !(error instanceof Error && error.message.startsWith("Chat completion proof:"));
@@ -325,16 +325,20 @@ export async function collectChatRunEvidence(
     run.logStore === null && run.logRef === null && ["failed", "interrupted"].includes(run.status) &&
     recovery?.kind === "bootstrap" && recovery.providerWorkStarted === false;
   const reassignedBeforeStart = isAssigneeChangedUnstartedRun(run);
+  const heldBeforeStart = isHeldAnswerUnstartedRun(run);
   const terminalBeforeStart = run.status === "cancelled" && run.errorCode === "issue_terminal_status" &&
     run.startedAt === null && run.logStore === null && run.logRef === null;
+  const reportSkipped = chatCompletionReportSkipped(run) && run.logStore == null && run.logRef == null;
   return {
     runId: run.id,
     ...(providerNeverStarted ? { logOmissionReason: "provider_not_started" } : {}),
     ...(admissionWait ? { logOmissionReason: "pre_dispatch_execution_wait" } : {}),
     ...(reassignedBeforeStart ? { logOmissionReason: "assignee_changed_before_start" } : {}),
+    ...(heldBeforeStart ? { logOmissionReason: "task_held_before_start" } : {}),
     ...(terminalBeforeStart ? { logOmissionReason: "issue_terminal_before_start" } : {}),
+    ...(reportSkipped ? { logOmissionReason: "chat_completion_already_reported" } : {}),
     log: isResetRun(run) || isBlockedUnstartedWake({ ...run }) || providerNeverStarted || admissionWait || reassignedBeforeStart
-      || terminalBeforeStart
+      || heldBeforeStart || terminalBeforeStart || reportSkipped
       ? null
       : await api.get(`/api/heartbeat-runs/${run.id}/log?limitBytes=1048576`),
     events: admissionEvents ?? await collectRunEvents((afterSeq, limit) =>
@@ -360,15 +364,20 @@ export function assertChatHandoff(
     );
   }
 }
-export async function sendChatMessage(page: Page, message: string, remainingBudget?: () => number) {
+export async function sendChatMessage(page: Page, message: string, remainingBudget?: () => number, beforeSubmit?: () => Promise<void>) {
   const options = () => remainingBudget ? { timeout: remainingBudget() } : {};
   const composer = page.getByTestId("task-chat-composer-input").last();
-  await expect(composer).toBeVisible(options());
-  await composer
-    .locator('[contenteditable="true"], textarea')
-    .first()
-    .fill(message, options());
-  await page.getByTestId("task-chat-composer-send").last().click(options());
+  await expect(composer).toBeVisible(remainingBudget ? { timeout: remainingBudget() } : { timeout: 30_000 });
+  const editor = composer.locator('[contenteditable="true"], textarea').first();
+  // Focus starts the lazy editor upgrade. Wait for the fallback textarea to
+  // detach before filling so the upgrade cannot discard the typed message.
+  await editor.focus(options());
+  await composer.getByTestId("lazy-markdown-editor-fallback").waitFor({
+    state: "detached",
+    timeout: remainingBudget ? Math.min(20_000, remainingBudget()) : 20_000,
+  });
+  await editor.fill(message, options());
+  await submitChatComposer(page, remainingBudget, beforeSubmit);
   remainingBudget?.();
 }
 
@@ -410,7 +419,6 @@ export interface ChatFlowInput {
   check?: (id: string, passed: boolean, detail: string) => void;
 }
 export async function runChatFlow(input: ChatFlowInput) {
-  if (input.execution.suite.id === CHAT_FEATURE_SUITE) await prepareChatCatalogRespondent(input, findChatCatalogCase(input.execution.task.id));
   const { page, api, fixtures: f, execution, nonce } = input;
   const chatPath = `/api/companies/${f.company.id}/chats/${f.agent.id}`;
   const route = `/${f.company.issuePrefix}/chats/${f.agent.id}`;
@@ -1184,7 +1192,8 @@ export async function runChatFlow(input: ChatFlowInput) {
     assertChatFlowRunCount({ suiteId: execution.suite.id, task: execution.task,
       profileId: execution.profile.id, environmentId: execution.environment.id, completionEvidence,
       // Hiring must account for every actual company run, including unexpected resets.
-      runs: execution.suite.id === "hiring-templates" || completionAccounting ? runs : providerRuns(),
+      runs: execution.suite.id === "hiring-templates" || completionAccounting ? runs
+        : catalogDescriptor ? chatCatalogCountedRuns(runs.filter(run => !isResetRun(run)), issue!) : providerRuns(),
       hiringEvidence, hiringApiState: execution.suite.id === "hiring-templates"
         ? hiringEvidence!.turnApiState : undefined,
     });

@@ -588,7 +588,7 @@ function localSubscriptionStory(
       }
       await expect(screen.queryByRole("combobox", { name: "Saved subscription" })).not.toBeInTheDocument();
       await expect(screen.queryByText(/Run this in a terminal/)).not.toBeInTheDocument();
-      await expect(screen.queryByRole("button", { name: "Start sign-in again" })).not.toBeInTheDocument();
+      await expect(screen.queryByRole("button", { name: "Restart sign-in" })).not.toBeInTheDocument();
     },
   };
 }

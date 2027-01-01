@@ -514,6 +514,26 @@ describe("decideReleaseRecovery", () => {
       },
       expected: { kind: "queue_review_participant_recovery" },
     },
+    {
+      name: "released: review-participant recovery applies but a pending interaction will wake the assignee",
+      facts: {
+        ...baseReleaseRecoveryFacts,
+        reviewParticipant: { ...baseReleaseRecoveryFacts.reviewParticipant, applies: true, hasPendingWakeInteraction: true },
+      },
+      expected: { kind: "released" },
+    },
+    {
+      name: "released: a review-participant recovery run ends while a pending interaction will wake the assignee",
+      facts: {
+        ...baseReleaseRecoveryFacts,
+        reviewParticipant: {
+          applies: true,
+          isExecutionReviewParticipantRecoveryRun: true,
+          hasPendingWakeInteraction: true,
+        },
+      },
+      expected: { kind: "released" },
+    },
   ];
 
   for (const testCase of cases) {
@@ -582,6 +602,11 @@ describe("decideWakeAdmission", () => {
       name: "coalesce: same execution agent, no defer condition, and a live coalesce target",
       facts: baseWakeAdmissionFacts,
       expected: { kind: "coalesce" },
+    },
+    {
+      name: "defer: a wake that refuses run coalescing, such as a question reaction, waits for its own turn",
+      facts: { ...baseWakeAdmissionFacts, allowRunCoalescing: false },
+      expected: { kind: "defer" },
     },
     {
       name: "defer: same execution agent, but the running agent needs a fresh session",

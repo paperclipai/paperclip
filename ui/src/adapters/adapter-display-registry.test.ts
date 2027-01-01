@@ -19,6 +19,7 @@ describe("adapter display registry", () => {
   it.each([
     ["openai_dot", "OpenAI Dot"],
     ["grok_bot", "Grok Bot"],
+    ["claude_duet", "Claude Duet"],
     ["muse", "Muse — Personal agent"],
   ])("keeps saved %s external runners branded by provider", (provider, label) => {
     const type = agentDisplayAdapterType({ adapterType: "paperclip_runner", adapterConfig: { provider } });
@@ -45,6 +46,12 @@ describe("adapter display registry", () => {
     expect(getAdapterLabel("opencode_local")).toBe("OpenCode");
     expect(getAdapterLabel("pi_local")).toBe("Pi");
     expect(agentDisplayAdapterType({ adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "pi" } })).toBe("pi_local");
+    expect(agentDisplayAdapterType({ adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "copilot" } })).toBe("copilot_runtime");
+    expect(getAdapterLabel(agentDisplayAdapterType({ adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "copilot" } }))).toBe("GitHub Copilot");
+    expect(agentDisplayAdapterType({ adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "grok" } })).toBe("grok_local");
+    expect(agentDisplayAdapterType({ adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "kimi" } })).toBe("kimi_local");
+    expect(agentDisplayAdapterType({ adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "cursor" } })).toBe("cursor");
+    expect(agentDisplayAdapterType({ adapterType: "paperclip_runner", adapterConfig: { provider: "cursor_cloud" } })).toBe("cursor_cloud");
 
     expect(getAdapterLabels()).toMatchObject({
       codex_local: "Codex",

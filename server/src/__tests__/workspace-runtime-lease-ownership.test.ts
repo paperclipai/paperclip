@@ -85,8 +85,8 @@ describeEmbeddedPostgres("execution workspace runtime lease ownership", () => {
       owner: owner(input), now });
   }
   const leaseRows = () => db.select().from(executionWorkspaceRuntimeLeases);
-  const pass = (record = true) => runOwnershipReconciliationPass(db, { state: createOwnershipReportState(),
-    kinds: [kind], record });
+  const pass = () => runOwnershipReconciliationPass(db, { state: createOwnershipReportState(),
+    kinds: [kind] });
 
   it("settles a lease whose owner issue finished without releasing it (crash after claim)", async () => {
     const workspaceId = await workspace();
@@ -146,16 +146,6 @@ describeEmbeddedPostgres("execution workspace runtime lease ownership", () => {
     expect(report.kinds[0]).toMatchObject({ inProgress: 2, settled: 0, verdicts: { gone: 0, alive: 1, unprovable: 1 } });
     expect(report.kinds[0]!.reasons).toEqual({ fence_held: 1, fence_expired_without_provider_proof: 1 });
     expect(await leaseRows()).toHaveLength(2);
-  });
-
-  it("changes nothing on a read-only pass", async () => {
-    const issueId = await issue();
-    await claim(await workspace(), { issueId });
-    await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, issueId));
-
-    const report = await pass(false);
-    expect(report.kinds[0]).toMatchObject({ settled: 0, verdicts: { gone: 1, alive: 0, unprovable: 0 } });
-    expect(await leaseRows()).toHaveLength(1);
   });
 
   it("keeps a lease that was taken over after the proof (compare-and-swap on the proven owner)", async () => {

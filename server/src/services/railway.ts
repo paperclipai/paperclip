@@ -5,6 +5,7 @@ import { initializeMcpHttpSession, mcpHttpRequestInit, parseMcpHttpResponseBody 
 export const RAILWAY_MCP_URL = "https://mcp.railway.com";
 export const RAILWAY_API_URL = "https://backboard.railway.com/graphql/v2";
 export const RAILWAY_TOOL_PREFIX = "paperclip-railway-";
+export const RAILWAY_HOSTED_LOG_TOOL = "get-logs";
 /** Reserve time for target checks while staying inside the gateway's 60s cap. */
 export function railwayCommandBudgetMs(parameters: unknown): number {
   const seconds = parameters && typeof parameters === "object" ? (parameters as Record<string, unknown>).timeoutSeconds : undefined;
@@ -101,7 +102,7 @@ export function railwayRisk(name: string): "read" | "write" | "destructive" {
   if (isRailwayToolBlocked(name)) return "destructive";
   const operation = name.slice(RAILWAY_TOOL_PREFIX.length) as Operation;
   if (name.startsWith(RAILWAY_TOOL_PREFIX) && operation in schema) return reads.has(operation) ? "read" : "destructive";
-  if (["whoami", "list-projects", "list-services", "list-feature-flags", "get-feature-flag"].includes(name)) return "read";
+  if (["whoami", "list-projects", "list-services", "list-feature-flags", "get-feature-flag", RAILWAY_HOSTED_LOG_TOOL].includes(name)) return "read";
   if (["redeploy", "accept-deploy", "railway-agent", "delete-feature-flag"].includes(name)) return "destructive";
   return "write";
 }

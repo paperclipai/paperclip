@@ -7,6 +7,8 @@ import {
   isInlineAttachmentContentType,
   matchesContentType,
   MAX_ATTACHMENT_BYTES,
+  MAX_RECORD_ATTACHMENT_BYTES,
+  MAX_VIDEO_ATTACHMENT_BYTES,
   normalizeContentType,
   normalizeUploadAttachmentContentType,
   parseAllowedTypes,
@@ -94,38 +96,31 @@ describe("matchesContentType", () => {
     expect(matchesContentType("application/zip", patterns)).toBe(false);
   });
 
-  it("handles plain * as allow-all wildcard", () => {
+  it("handles plain * as allow-all wildcard for valid MIME types", () => {
     const patterns = ["*"];
     expect(matchesContentType("image/png", patterns)).toBe(true);
     expect(matchesContentType("application/pdf", patterns)).toBe(true);
     expect(matchesContentType("text/plain", patterns)).toBe(true);
     expect(matchesContentType("application/zip", patterns)).toBe(true);
+    expect(matchesContentType("", patterns)).toBe(false);
+    expect(matchesContentType("not-a-valid-mime", patterns)).toBe(false);
+    expect(matchesContentType("text/plain; charset=utf-8", patterns)).toBe(false);
   });
 
-  it("allows common Office document types by default", () => {
+  it("allows arbitrary file types including text/vtt and octet-stream by default", () => {
+    expect(DEFAULT_ALLOWED_TYPES).toEqual(["*"]);
     for (const contentType of [
+      "text/vtt",
+      "application/octet-stream",
+      "application/x-yaml",
+      "application/javascript",
+      "application/xml",
       "application/msword",
-      "application/vnd.ms-excel",
-      "application/vnd.ms-powerpoint",
       "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-      "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+      "audio/mpeg",
+      "image/png",
     ]) {
       expect(matchesContentType(contentType, [...DEFAULT_ALLOWED_TYPES])).toBe(true);
-    }
-  });
-
-  it("allows common chat audio types by default", () => {
-    for (const contentType of [
-      "audio/mpeg",
-      "audio/mp4",
-      "audio/ogg",
-      "audio/wav",
-      "audio/webm",
-    ]) {
-      expect(matchesContentType(contentType, [...DEFAULT_ALLOWED_TYPES])).toBe(
-        true,
-      );
     }
   });
 });
@@ -164,6 +159,18 @@ describe("inferOfficeAttachmentContentTypeFromFilename", () => {
     expect(inferOfficeAttachmentContentTypeFromFilename("legacy.doc")).toBe("application/msword");
     expect(inferOfficeAttachmentContentTypeFromFilename("legacy.xls")).toBe("application/vnd.ms-excel");
     expect(inferOfficeAttachmentContentTypeFromFilename("legacy.ppt")).toBe("application/vnd.ms-powerpoint");
+  });
+
+  it("infers OpenDocument content types from filenames", () => {
+    expect(inferOfficeAttachmentContentTypeFromFilename("notes.odt")).toBe(
+      "application/vnd.oasis.opendocument.text",
+    );
+    expect(inferOfficeAttachmentContentTypeFromFilename("Budget.ODS")).toBe(
+      "application/vnd.oasis.opendocument.spreadsheet",
+    );
+    expect(inferOfficeAttachmentContentTypeFromFilename("deck.odp")).toBe(
+      "application/vnd.oasis.opendocument.presentation",
+    );
   });
 
   it("does not infer unknown extensions", () => {
@@ -209,26 +216,81 @@ describe("normalizeUploadAttachmentContentType", () => {
       }),
     ).toBe("application/octet-stream");
   });
+
+  it("keeps non-Office generic binary downloads generic unless inferCommonExtensions is enabled", () => {
+    expect(
+      normalizeUploadAttachmentContentType({
+        contentType: "application/octet-stream",
+        originalFilename: "sample.txt",
+      }),
+    ).toBe("application/octet-stream");
+    expect(
+      normalizeUploadAttachmentContentType({
+        contentType: "application/octet-stream",
+        originalFilename: "sample.txt",
+        inferCommonExtensions: true,
+      }),
+    ).toBe("text/plain");
+    expect(
+      normalizeUploadAttachmentContentType({
+        contentType: "application/octet-stream",
+        originalFilename: "diagram.svg",
+        inferCommonExtensions: true,
+      }),
+    ).toBe("image/svg+xml");
+    expect(
+      normalizeUploadAttachmentContentType({
+        contentType: "",
+        originalFilename: "captions.vtt",
+        inferCommonExtensions: true,
+      }),
+    ).toBe("text/vtt");
+  });
 });
 
 describe("isInlineAttachmentContentType", () => {
-  it("allows the configured inline-safe types", () => {
-    for (const contentType of ["image/png", "image/svg+xml", "application/pdf", "text/plain", "video/mp4"]) {
+  it("allows the configured inline-safe types while excluding active web and XML image types", () => {
+    for (const contentType of [
+      "image/png",
+      "image/jpeg",
+      "image/gif",
+      "image/webp",
+      "application/pdf",
+      "text/plain",
+      "text/markdown",
+      "video/mp4",
+    ]) {
       expect(isInlineAttachmentContentType(contentType)).toBe(true);
     }
-  });
-
-  it("rejects potentially unsafe or binary download types", () => {
+    for (const unsafeType of [
+      "image/svg+xml",
+      "image/svg+xml; charset=utf-8",
+      "image/x-svg+xml",
+      "text/html",
+      "application/javascript",
+      "text/javascript",
+      "application/xhtml+xml",
+      "text/xml",
+      "application/xml",
+      "text/vtt",
+      "application/zip",
+      "application/octet-stream",
+    ]) {
+      expect(isInlineAttachmentContentType(unsafeType)).toBe(false);
+    }
+    expect(INLINE_ATTACHMENT_TYPES).not.toContain("image/*");
     expect(INLINE_ATTACHMENT_TYPES).not.toContain("text/html");
-    expect(isInlineAttachmentContentType("text/html")).toBe(false);
-    expect(isInlineAttachmentContentType("application/zip")).toBe(false);
   });
 });
 
 describe("formatAttachmentSize", () => {
-  it("renders the default deployment cap as a round megabyte figure", () => {
-    expect(MAX_ATTACHMENT_BYTES).toBe(10 * 1024 * 1024);
-    expect(formatAttachmentSize(MAX_ATTACHMENT_BYTES)).toBe("10 MB");
+  it("renders the default deployment cap as a round gigabyte figure", () => {
+    expect(MAX_ATTACHMENT_BYTES).toBe(1024 * 1024 * 1024);
+    expect(formatAttachmentSize(MAX_ATTACHMENT_BYTES)).toBe("1 GB");
+    expect(MAX_VIDEO_ATTACHMENT_BYTES).toBe(1024 * 1024 * 1024);
+    expect(formatAttachmentSize(MAX_VIDEO_ATTACHMENT_BYTES)).toBe("1 GB");
+    expect(MAX_RECORD_ATTACHMENT_BYTES).toBe(1024 * 1024 * 1024);
+    expect(formatAttachmentSize(MAX_RECORD_ATTACHMENT_BYTES)).toBe("1 GB");
   });
 
   it("keeps one decimal place for fractional sizes and drops a trailing .0", () => {

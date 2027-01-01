@@ -25,10 +25,9 @@ async function pauseTask(page: Page) {
   await page.getByRole("button", { name: "Pause work", exact: true }).click({ timeout: 10_000 });
 }
 
-async function cleanupFixture(request: APIRequestContext, companyId: string, classic: boolean, primaryFailed: boolean) {
+async function cleanupFixture(request: APIRequestContext, companyId: string, primaryFailed: boolean) {
   const operations = [
     { name: "archive fixture company", run: () => request.patch(`/api/companies/${companyId}`, { data: { status: "archived" } }) },
-    { name: "restore task interface", run: () => request.patch("/api/instance/settings/experimental", { data: { enableClassicTaskInterface: classic } }) },
   ];
   const outcomes = await Promise.allSettled(operations.map(async operation => {
     const response = await operation.run();
@@ -39,24 +38,21 @@ async function cleanupFixture(request: APIRequestContext, companyId: string, cla
   if (!failures.length) return;
   if (!primaryFailed) throw new AggregateError(failures.map(failure => new Error(`${failure.operation}: ${failure.error}`)), "Paused composer fixture cleanup failed");
   // A timeout may have disposed the request fixture. Keep that original
-  // failure while retaining both cleanup outcomes for diagnosis.
+  // failure while retaining cleanup outcomes for diagnosis.
   console.warn("Paused composer fixture cleanup failed after the primary failure", failures);
   await test.info().attach("paused-composer-cleanup-errors", {
     body: Buffer.from(JSON.stringify(failures, null, 2)), contentType: "application/json",
   }).catch(() => {});
 }
 
-for (const classic of [false, true]) {
-  test(`resume preview: ${classic ? "classic" : "task chat"} does not promise to wake blocked work`, async ({ page, request }) => {
+test("resume preview: task chat does not promise to wake blocked work", async ({ page, request }) => {
     test.setTimeout(120_000);
     const company = await json(await request.post("/api/companies", { data: { name: `Resume preview ${Date.now()}` } }));
-    const settings = await json(await request.get("/api/instance/settings/experimental"));
     await page.route("**/api/workspace-preferences/me", route => route.fulfill({ json: {
-      userId: "local-board", coordinatorWorkspaceEnabled: !classic, updatedAt: null,
+      userId: "local-board", coordinatorWorkspaceEnabled: true, updatedAt: null,
     } }));
     let primaryFailed = false;
     try {
-      await json(await request.patch("/api/instance/settings/experimental", { data: { enableClassicTaskInterface: classic } }));
       const agent = await json(await request.post(`/api/companies/${company.id}/agents`, { data: {
         name: "Resume preview fixture", role: "engineer", adapterType: "process",
         adapterConfig: { command: "/usr/bin/true" },
@@ -85,7 +81,7 @@ for (const classic of [false, true]) {
       await expect(dialog).toHaveCount(0);
       await expect(takeover).toHaveCount(0);
       await page.reload();
-      const editor = (classic ? page.getByTestId("issue-chat-composer") : page).getByRole("textbox", { name: "editable markdown" });
+      const editor = page.getByRole("textbox", { name: "editable markdown" });
       await expect(editor).toBeVisible();
       expect((await json(await request.get(`/api/issues/${task.id}`))).status).toBe("blocked");
       expect(await json(await request.get(`/api/companies/${company.id}/heartbeat-runs?agentId=${agent.id}`))).toEqual([]);
@@ -93,20 +89,18 @@ for (const classic of [false, true]) {
       primaryFailed = true;
       throw error;
     } finally {
-      await cleanupFixture(request, company.id, settings.enableClassicTaskInterface, primaryFailed);
+      await cleanupFixture(request, company.id, primaryFailed);
     }
   });
 
-  test(`paused composer: ${classic ? "classic" : "task chat"} preserves drafts and requires resume`, async ({ page, request }) => {
+  test("paused composer: task chat preserves drafts and requires resume", async ({ page, request }) => {
     test.setTimeout(120_000);
     const company = await json(await request.post("/api/companies", { data: { name: `Paused composer ${Date.now()}` } }));
-    const settings = await json(await request.get("/api/instance/settings/experimental"));
     await page.route("**/api/workspace-preferences/me", route => route.fulfill({ json: {
-      userId: "local-board", coordinatorWorkspaceEnabled: !classic, updatedAt: null,
+      userId: "local-board", coordinatorWorkspaceEnabled: true, updatedAt: null,
     } }));
     let primaryFailed = false;
     try {
-      await json(await request.patch("/api/instance/settings/experimental", { data: { enableClassicTaskInterface: classic } }));
       const agent = await json(await request.post(`/api/companies/${company.id}/agents`, { data: {
         name: "Paused composer fixture", role: "engineer", adapterType: "process",
         adapterConfig: { command: "/usr/bin/true" },
@@ -116,8 +110,11 @@ for (const classic of [false, true]) {
         title: "Review the paused composer", status: "backlog", assigneeAgentId: agent.id,
       } }));
       await page.goto(`/${company.issuePrefix}/issues/${task.identifier}`);
-      const editor = (classic ? page.getByTestId("issue-chat-composer") : page).getByRole("textbox", { name: "editable markdown" });
-      await editor.fill("Keep this draft until I resume.");
+      const editor = page.getByRole("textbox", { name: "editable markdown" });
+      await expect(editor).toHaveAttribute("contenteditable", "true");
+      const draft = "Keep this draft until I resume.";
+      await editor.fill(draft);
+      await expect(editor).toHaveText(draft);
       await pauseTask(page);
       const takeover = page.getByTestId("paused-composer-takeover");
       await expect(takeover).toBeVisible();
@@ -138,9 +135,9 @@ for (const classic of [false, true]) {
       const dialog = page.getByRole("dialog");
       await dialog.getByRole("button", { name: "Resume work", exact: true }).click();
       await expect(takeover).toHaveCount(0);
-      await expect(editor).toHaveText("Keep this draft until I resume.");
+      await expect(editor).toHaveText(draft);
       await page.getByRole("button", { name: "Send", exact: true }).click();
-      await expect.poll(async () => (await json(await request.get(`/api/issues/${task.id}/comments`))).map((comment: { body: string }) => comment.body)).toEqual(["Keep this draft until I resume."]);
+      await expect.poll(async () => (await json(await request.get(`/api/issues/${task.id}/comments`))).map((comment: { body: string }) => comment.body)).toEqual([draft]);
 
       // Ancestor pause is effective even when this child was created after it.
       await pauseTask(page);
@@ -173,7 +170,6 @@ for (const classic of [false, true]) {
       primaryFailed = true;
       throw error;
     } finally {
-      await cleanupFixture(request, company.id, settings.enableClassicTaskInterface, primaryFailed);
+      await cleanupFixture(request, company.id, primaryFailed);
     }
   });
-}

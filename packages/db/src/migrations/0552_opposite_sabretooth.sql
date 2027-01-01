@@ -1,0 +1,2 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "records_company_database_active_order_idx" ON "records" USING btree ("company_id","database_id","position","created_at","id") WHERE "records"."archived_at" IS NULL;--> statement-breakpoint
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "tool_call_events_company_connection_created_idx" ON "tool_call_events" USING btree ("company_id","connection_id","created_at" DESC NULLS FIRST);

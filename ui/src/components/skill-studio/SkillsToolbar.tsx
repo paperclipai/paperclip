@@ -1,6 +1,6 @@
 import { ToolbarSearch } from "@/components/ToolbarSearch";
 import type { ReactNode } from "react";
-import { ChevronDown, Compass, FolderSearch, Globe, Pencil, Plus, RefreshCw } from "lucide-react";
+import { ArrowUpDown, ChevronDown, Compass, Filter, FolderSearch, Globe, Pencil, Plus, RefreshCw } from "lucide-react";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { GithubIcon } from "@/components/icons/github-icon";
@@ -51,13 +51,17 @@ export function SkillsToolbar({ viewTitle, viewDescription, searchLabel, search,
         <h1 className="text-lg font-semibold text-foreground">{viewTitle}</h1>
         <p className="text-xs text-muted-foreground">{viewDescription}</p>
       </div>
-      <ToolbarSearch query={search} onQueryChange={onSearchChange} label={searchLabel} placeholder={`${searchLabel}…`} />
+      <ToolbarSearch expandable query={search} onQueryChange={onSearchChange} label={searchLabel} placeholder={`${searchLabel}…`} />
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Button variant="outline" size="sm">
-            <span className="text-muted-foreground">Sort</span>
-            <span>{DISCOVERY_SORT_LABELS[sort]}</span>
-            <ChevronDown className="ml-1 h-3.5 w-3.5" />
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            aria-label={`Sort skills: ${DISCOVERY_SORT_LABELS[sort]}`}
+            title={`Sort: ${DISCOVERY_SORT_LABELS[sort]}`}
+          >
+            <ArrowUpDown aria-hidden="true" />
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
@@ -73,14 +77,19 @@ export function SkillsToolbar({ viewTitle, viewDescription, searchLabel, search,
       {availableSources.length > 1 ? (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <Button variant="outline" size="sm">
-              <span className="text-muted-foreground">Source</span>
-              <span>
-                {sourceBadgeFilter === "all"
-                  ? "All"
-                  : availableSources.find((source) => source.value === sourceBadgeFilter)?.label ?? "All"}
-              </span>
-              <ChevronDown className="ml-1 h-3.5 w-3.5" />
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label="Filter skills by source"
+              title={
+                sourceBadgeFilter === "all"
+                  ? "Filter by source"
+                  : `Source: ${availableSources.find((source) => source.value === sourceBadgeFilter)?.label ?? "All"}`
+              }
+              data-active={sourceBadgeFilter !== "all" || undefined}
+            >
+              <Filter aria-hidden="true" />
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">

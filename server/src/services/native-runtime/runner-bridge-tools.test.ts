@@ -1,11 +1,12 @@
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { createHash } from "node:crypto";
+import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
 import { materializeAsset } from "./runtime-context.js";
+import { DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
 import { taskBridgeApiRequest } from "./paperclip-runner-tool-authority.js";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { afterEach, describe, expect, it } from "vitest";
-import { executeWorkspaceTool, readAssignedSkill, readWorkspaceUploadFile, runnerBridgeDefinitions, workspaceCommandSandboxAvailable, settleRunnerBridgeRead } from "./runner-bridge-tools.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { dotTaskIdentifiersForRun, executeWorkspaceTool, readAssignedSkill, readWorkspaceUploadFile, runnerBridgeDefinitions, runnerBridgeSchema, workspaceCommandSandboxAvailable, settleRunnerBridgeRead } from "./runner-bridge-tools.js";
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
 const root = async () => { const directory = await mkdtemp(join(tmpdir(), "dot-bridge-")); roots.push(directory); return directory; };
@@ -93,18 +94,84 @@ describe("Runner workspace bridge", () => {
     const comment = runnerBridgeDefinitions({ workspace: false, skills: false, api: true, mode: "standard" }).find(tool => tool.name === "comment_on_task");
     expect(comment?.description).toContain("existing task's assignee a new or changed requirement");
     expect(comment?.description).toContain("rather than creating a duplicate task or editing that task's workspace files");
-    expect(comment?.description).toContain("delivers it at the start of the assignee's next turn on that task");
+    expect(comment?.description).toContain("arrives at the start of the assignee's next turn");
     expect(comment?.description).toContain("set resume: true for such a requirement");
     expect(comment?.description).toContain("delivery still happens if the assignee completes the task first");
     expect(comment?.description).toContain("not as already applied");
     expect((comment?.inputSchema as { properties?: Record<string, unknown> }).properties?.resume).toEqual({ type: "boolean" });
   });
+  it("requests posted comment counts only on opted-in task reads", () => {
+    const taskId = randomUUID();
+    expect(taskBridgeApiRequest("get_task", { taskId }, taskId)).not.toHaveProperty("query");
+    for (const ref of [taskId, "ACME-42"]) {
+      expect(taskBridgeApiRequest("get_task", { taskId: ref }, taskId, true)).toMatchObject({
+        pathParams: { id: ref }, query: { includeCommentCount: "true" },
+      });
+    }
+    expect(taskBridgeApiRequest("read_task_document", { taskId, key: "plan" }, taskId, true).query)
+      .toEqual({ includeAnnotationComments: "true" });
+  });
+
   it("forwards a comment's explicit resume intent to the comment API and omits it otherwise", () => {
     const taskId = "8ba8b5a2-066a-4bb2-b591-e396942ecdf5";
-    expect(taskBridgeApiRequest("comment_on_task", { taskId, body: "Set the headline to Launch sooner.", resume: true }).body)
+    expect(taskBridgeApiRequest("comment_on_task", { taskId, body: "Set the headline to Launch sooner.", resume: true }, taskId).body)
       .toEqual({ body: "Set the headline to Launch sooner.", resume: true });
-    expect(taskBridgeApiRequest("comment_on_task", { taskId, body: "FYI only." }).body).toEqual({ body: "FYI only." });
-    expect(taskBridgeApiRequest("comment_on_task", { taskId, body: "FYI only.", resume: false }).body).toEqual({ body: "FYI only." });
+    expect(taskBridgeApiRequest("comment_on_task", { taskId, body: "FYI only." }, taskId).body).toEqual({ body: "FYI only." });
+    expect(taskBridgeApiRequest("comment_on_task", { taskId, body: "FYI only.", resume: false }, taskId).body).toEqual({ body: "FYI only." });
+  });
+
+  it.each([
+    { type: "run.attach", id: "dot_attach", profile: {}, exactReads: false },
+    { type: "run.prepare", id: "dot_prepare", profile: {}, exactReads: false },
+    { type: "run.attach", id: "dot_attach", profile: { dotTaskIdentifierReads: 1 }, exactReads: true },
+  ])("replays $id with its originally admitted catalog (exact reads: $exactReads)", async ({ type, id, profile, exactReads }) => {
+    const options = {
+      stateDirectory: await root(),
+      identity: { runId: randomUUID(), runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(),
+        normalizedSessionId: randomUUID(), turnId: randomUUID(), itemId: randomUUID() },
+      expectedRunnerVersion: "0.3.0",
+      expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+    };
+    const preparation = (dotTaskIdentifiers: boolean) => ({
+      authorizedTools: runnerBridgeDefinitions({ workspace: false, skills: false, api: true, mode: "standard", dotTaskIdentifiers }),
+    });
+    const source = new DurablePrpControlPlane(options);
+    const admitted = source.queueCommand(type, preparation(exactReads), id);
+    await source.flushCheckpoint();
+    await source.stop();
+
+    const recovered = new DurablePrpControlPlane(options);
+    try {
+      expect(() => recovered.queueCommand(type, preparation(!exactReads), id))
+        .toThrow("Durable PRP command replay conflicts with persisted state.");
+      expect(recovered.queueCommand(type, preparation(dotTaskIdentifiersForRun(profile, false)), id))
+        .toEqual(admitted);
+    } finally {
+      await recovered.stop();
+    }
+  });
+
+  it("selects the Dot read schema only for a fresh claim or a known saved version", () => {
+    expect(dotTaskIdentifiersForRun(null, true)).toBe(true);
+    expect(dotTaskIdentifiersForRun(null, false)).toBe(false);
+    expect(dotTaskIdentifiersForRun({ dotTaskIdentifierReads: 1 }, false)).toBe(true);
+    expect(dotTaskIdentifiersForRun({ dotTaskIdentifierReads: 2 }, true)).toBe(false);
+  });
+
+  it("advertises and validates exact identifiers only for the two Dot task reads", () => {
+    const options = { workspace: false, skills: false, api: true, mode: "standard" };
+    const regular = runnerBridgeDefinitions(options);
+    const dot = runnerBridgeDefinitions({ ...options, dotTaskIdentifiers: true });
+    expect(dot.filter((tool, index) => JSON.stringify(tool) !== JSON.stringify(regular[index])).map(tool => tool.name))
+      .toEqual(["get_task", "read_task_document"]);
+    for (const [tool, args] of [
+      ["get_task", { taskId: "ACME-42" }],
+      ["read_task_document", { taskId: "ACME-42", key: "report" }],
+    ] as const) {
+      expect(runnerBridgeSchema(tool)?.safeParse(args).success).toBe(false);
+      expect(runnerBridgeSchema(tool, true)?.safeParse(args).success).toBe(true);
+      expect(runnerBridgeSchema(tool, true)?.safeParse({ ...args, taskId: "ACME-42/documents" }).success).toBe(false);
+    }
   });
 
   it.skipIf(process.platform === "linux")("does not expose or execute commands without descendant containment", async () => {
@@ -176,7 +243,7 @@ if sys.argv[1] != "completion":
     expect(await readFile(join(directory, "output.txt"), "utf8")).toBe("hello");
     const read = await executeWorkspaceTool(directory, "workspace_run", { program: "/bin/cat", args: [secret] }, authorize);
     expect(read).toMatchObject({ exitCode: 1 }); expect(String((read as any).output)).not.toContain("PRIVATE");
-    const write = await executeWorkspaceTool(directory, "workspace_run", { program: "/bin/sh", args: ["-c", 'printf stolen > "$1"', "sh", secret] }, authorize);
+    const write = await executeWorkspaceTool(directory, "workspace_run", { program: "/bin/sh", args: ["-c", 'printf stolen > "$1" || exit 1', "sh", secret] }, authorize);
     expect(await readFile(secret, "utf8")).toBe("PRIVATE");
     expect(write).toMatchObject({ stopped: null, exitCode: expect.any(Number) }); expect((write as { exitCode: number }).exitCode).not.toBe(0);
   });
@@ -192,9 +259,36 @@ if sys.argv[1] != "completion":
     const context = { skills: [{ key: "assigned", runtimeName: "assigned", versionId: "version-1", bundle }] } as any;
     expect(await readAssignedSkill(context, { skill: "assigned" })).toMatchObject({ versionId: "version-1", text: "# Assigned skill\nUse the pinned instructions." });
     await expect(readAssignedSkill(context, { skill: "not-assigned" })).rejects.toThrow("not_assigned");
+    const saved = { skills: [{ key: "company/company-1/qa-saved-skill", runtimeName: "qa-saved-skill--33910b3ce6", versionId: "version-1", bundle }] } as any;
+    expect(await readAssignedSkill(saved, { skill: "qa-saved-skill" })).toMatchObject({ skill: "company/company-1/qa-saved-skill", versionId: "version-1" });
+    expect(await readAssignedSkill(saved, { skill: "/qa-saved-skill" })).toMatchObject({ skill: "company/company-1/qa-saved-skill" });
+    expect(await readAssignedSkill(saved, { skill: " /QA-Saved-Skill " })).toMatchObject({ skill: "company/company-1/qa-saved-skill" });
+    const twins = { skills: [saved.skills[0], { ...saved.skills[0], key: "paperclipai/paperclip/qa-saved-skill", runtimeName: "qa-saved-skill--aa" }] } as any;
+    await expect(readAssignedSkill(twins, { skill: "qa-saved-skill" })).rejects.toThrow("not_assigned");
+    expect(await readAssignedSkill(twins, { skill: "qa-saved-skill--aa" })).toMatchObject({ skill: "paperclipai/paperclip/qa-saved-skill" });
     await expect(readAssignedSkill(context, { skill: "assigned", path: "../private" })).rejects.toThrow();
-    await expect(readAssignedSkill(context, { skill: "assigned", path: "not-pinned.txt" })).rejects.toThrow("not_pinned");
-    await expect(readAssignedSkill({ ...context, skills: [{ ...context.skills[0], bundle: { ...bundle, manifestDigest: createHash("sha256").update("different").digest("hex") } }] }, { skill: "assigned" })).rejects.toThrow("manifest_digest");
+    const restore = vi.fn(async (skill: typeof context.skills[number]) => skill);
+    await expect(readAssignedSkill(context, { skill: "assigned", path: "not-pinned.txt" }, restore)).rejects.toThrow("not_pinned");
+    expect(restore).not.toHaveBeenCalled();
+    await expect(readAssignedSkill({ ...context, skills: [{ ...context.skills[0], bundle: { ...bundle, manifestDigest: createHash("sha256").update("different").digest("hex") } }] }, { skill: "assigned" }, restore)).rejects.toThrow("manifest_digest");
+    expect(restore).toHaveBeenCalledTimes(1);
+  });
+
+  it("repairs a pinned file with invalid UTF-8 before decoding it", async () => {
+    const content = Buffer.from("# Original skill");
+    const bundle = await materializeAsset([{ path: "SKILL.md", content, mode: 0o444 }], "skill");
+    const directory = await root();
+    const rootPath = join(directory, "bundles", bundle.digest);
+    const manifest = join("manifests", `${bundle.digest}.json`);
+    await mkdir(rootPath, { recursive: true });
+    await mkdir(join(directory, "manifests"));
+    await copyFile(join(bundle.rootPath, "..", "..", manifest), join(directory, manifest));
+    await writeFile(join(rootPath, "SKILL.md"), Buffer.alloc(content.length, 0xff));
+    const context = { skills: [{ key: "assigned", runtimeName: "assigned", versionId: "v1", bundle: { ...bundle, rootPath } }] } as Parameters<typeof readAssignedSkill>[0];
+    const restore = vi.fn(async () => ({ ...context.skills[0], bundle }));
+    await expect(readAssignedSkill(context, { skill: "assigned" }, restore)).resolves.toMatchObject({ text: content.toString() });
+    expect(restore).toHaveBeenCalledTimes(1);
+    expect(restore).toHaveBeenCalledWith(context.skills[0], "SKILL.md");
   });
 
   it("settles missing-file reads without disclosing host paths or leaving an unknown effect", async () => {

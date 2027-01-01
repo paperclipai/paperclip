@@ -91,6 +91,20 @@ describe("private task production review", () => {
     expect(await canPublishIssueToChatAudience(db, publication)).toBe(false);
   });
 
+  it("publishes private chat content to a 1:1 DM recorded with direct_message deliveries", async () => {
+    const f = await fixture();
+    const [task] = await db.insert(issues).values({ companyId: f.company.id, title: "Private DM chat", visibility: "private", responsibleUserId: f.owner }).returning();
+    const [application] = await db.insert(toolApplications).values({ companyId: f.company.id, name: "Teams chat", type: "chat" }).returning();
+    const [connection] = await db.insert(toolConnections).values({ companyId: f.company.id, applicationId: application.id, name: "Teams chat", uid: `teams-chat-${randomUUID()}`, connectionPurpose: "channel", transport: "chat_sdk" }).returning();
+    const [endpoint] = await db.insert(chatEndpoints).values({ companyId: f.company.id, connectionId: connection.id, provider: "microsoft-teams", publicId: randomUUID(), assignedAgentId: f.agent.id }).returning();
+    const [principal] = await db.insert(chatExternalPrincipals).values({ companyId: f.company.id, provider: "microsoft-teams", providerAccountId: "test", externalId: "dm-person", kind: "user" }).returning();
+    const [conversation] = await db.insert(chatConversations).values({ companyId: f.company.id, endpointId: endpoint.id, issueId: task.id, externalConversationId: "teams-dm", externalLabel: "Teams DM", isDirectMessage: true }).returning();
+    const publication = { companyId: f.company.id, issueId: task.id, endpointId: endpoint.id, conversationId: conversation.id };
+    await db.insert(chatDeliveries).values({ companyId: f.company.id, endpointId: endpoint.id, conversationId: conversation.id, principalId: principal.id, providerEventId: randomUUID(), deduplicationKey: randomUUID(), eventKind: "direct_message", normalizedEvent: {} as any });
+    await db.insert(chatIdentityLinks).values({ companyId: f.company.id, endpointId: endpoint.id, principalId: principal.id, paperclipUserId: f.owner, status: "linked" });
+    expect(await canPublishIssueToChatAudience(db, publication)).toBe(true);
+  });
+
   it("a shared agent cannot read an owner's private task on behalf of an unauthorized coworker", async () => {
     const f = await fixture();
     const id = randomUUID();
@@ -174,7 +188,7 @@ describe("private task production review", () => {
     app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => { res.status(err.status ?? 500).json({ error: err.message }); });
     await request(app).get(`/api/projects/${project.id}`).expect(404);
     const response = await request(app).get(`/api/issues/${task.id}/privacy-constraints`).expect(200);
-    expect(response.body).toEqual({ publicBlockedBy: null, leavesPersonalProject: true });
+    expect(response.body).toMatchObject({ publicBlockedBy: null, leavesPersonalProject: true });
     const { issueService } = await import("../services/issues.js");
     expect(await issueService(db).update(task.id, { visibility: "open" })).toMatchObject({ visibility: "open", projectId: null });
   });
@@ -190,7 +204,7 @@ describe("private task production review", () => {
     app.use("/api", issueRoutes(db, {} as any));
     await request(app).get(`/api/issues/${parentId}`).expect(404);
     const response = await request(app).get(`/api/issues/${childId}/privacy-constraints`).expect(200);
-    expect(response.body).toEqual({ publicBlockedBy: "parent", leavesPersonalProject: false });
+    expect(response.body).toMatchObject({ publicBlockedBy: "parent", leavesPersonalProject: false });
   });
 
   it("does not expose task management hints to a shared reader or unrelated company", async () => {

@@ -3,11 +3,16 @@ import { useState } from "react";
 import { Pencil } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { FoldCurtain } from "@/components/FoldCurtain";
+import { ImageGalleryModal } from "@/components/ImageGalleryModal";
 import { InlineEditor } from "@/components/InlineEditor";
 import { MarkdownBody, type MarkdownExternalReferenceMap } from "@/components/MarkdownBody";
+import { useMarkdownImageLightbox } from "@/hooks/useMarkdownImageLightbox";
+import { StandaloneSchemaBlockList } from "@/components/SchemaBlockCard";
+import type { SchemaBlock } from "@paperclipai/shared";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import type { MentionOption } from "@/components/MarkdownEditor";
 import { formatTaskChatTimestamp } from "./task-chat-adapter";
+import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
 import { useCoordinatorPresentation } from "../coordinator/CoordinatorPresentation";
 import { CoordinatorRelativeTime } from "../coordinator/CoordinatorRelativeTime";
 
@@ -31,6 +36,7 @@ export interface TaskChatIssueBrief {
   onSave: (description: string) => void | Promise<unknown>;
   mentions?: MentionOption[];
   externalReferences?: MarkdownExternalReferenceMap;
+  schemaBlocks?: readonly SchemaBlock[] | null;
   imageUploadHandler?: (file: File) => Promise<string>;
   onDropFile?: (file: File) => Promise<void>;
 }
@@ -50,21 +56,15 @@ function initialsForName(name: string) {
   return name.slice(0, 2).toUpperCase();
 }
 
-/**
- * The task description as the requester's first chat bubble (PAP-375):
- * human-created tasks get the blue user bubble, agent-created tasks the
- * agent-side card with the avatar header — same chrome as TaskChatBubble. The
- * body is the live issue.description. Human-authored blue bubbles are
- * presentation-only; agent-authored descriptions retain the hover edit
- * affordance. Long descriptions fold at ~12 lines behind a Show more curtain;
- * an empty description renders a muted ghost row that opens the editor — never
- * an empty bubble.
- */
 export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubbleProps) {
   const coordinator = useCoordinatorPresentation();
   const [editing, setEditing] = useState(false);
+  const { containerRef, returnFocusRef, lightbox, openImage, closeLightbox } =
+    useMarkdownImageLightbox();
   const isHuman = brief.author === "human";
-  const hasDescription = brief.description.trim().length > 0;
+  const hasCopyableText = brief.description.trim().length > 0;
+  const hasDescription =
+    hasCopyableText || Boolean(brief.schemaBlocks?.length);
 
   if (editing) {
     return (
@@ -145,17 +145,37 @@ export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubblePr
             // toggle's muted colors need a lift on the solid blue bubble.
             toggleClassName={isHuman ? "text-white/80 hover:text-white hover:bg-white/10" : undefined}
           >
-            <MarkdownBody
-              // On the solid --liveness-blue human bubble, keep prose body text
-              // following the bubble's `text-white` in both themes.
-              className={isHuman ? "paperclip-markdown-on-accent" : undefined}
-              softBreaks
-              linkIssueReferences
-              externalReferences={brief.externalReferences}
-            >
-              {brief.description}
-            </MarkdownBody>
+            <div ref={containerRef}>
+              <MarkdownBody
+                // On the solid --liveness-blue human bubble, keep prose body text
+                // following the bubble's `text-white` in both themes.
+                className={isHuman ? "paperclip-markdown-on-accent" : undefined}
+                softBreaks
+                linkIssueReferences
+                inlineImageLayout="thread"
+                onImageClick={openImage}
+                externalReferences={brief.externalReferences}
+                replayContent="work"
+              >
+                {brief.description}
+              </MarkdownBody>
+            </div>
+            <StandaloneSchemaBlockList
+              markdown={brief.description}
+              schemaBlocks={brief.schemaBlocks}
+            />
           </FoldCurtain>
+          {lightbox ? (
+            <ImageGalleryModal
+              items={lightbox.items}
+              initialIndex={lightbox.index}
+              open
+              onOpenChange={(open) => {
+                if (!open) closeLightbox();
+              }}
+              returnFocusRef={returnFocusRef}
+            />
+          ) : null}
         </div>
         {!isHuman ? (
           <button
@@ -169,7 +189,22 @@ export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubblePr
           </button>
         ) : null}
       </div>
-      {timestamp ? (
+      {isHuman ? (
+        hasCopyableText || timestamp ? (
+          <div className="flex items-center gap-1">
+            {hasCopyableText ? (
+              <div className="transition-opacity motion-reduce:transition-none sm:opacity-0 sm:group-hover/brief:opacity-100 sm:group-focus-within/brief:opacity-100 pointer-coarse:opacity-100">
+                <TaskChatBubbleActions copyText={brief.description} />
+              </div>
+            ) : null}
+            {timestamp ? (
+              <span className="px-1 text-(length:--text-micro) text-muted-foreground">
+                {timestamp}
+              </span>
+            ) : null}
+          </div>
+        ) : null
+      ) : timestamp ? (
         <span className="px-1 text-(length:--text-micro) text-muted-foreground">{timestamp}</span>
       ) : null}
     </div>

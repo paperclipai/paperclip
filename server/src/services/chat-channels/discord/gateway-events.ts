@@ -179,12 +179,21 @@ export function createDiscordGatewayEvents(db: Db, options: DiscordGatewayEvents
             updatedAt: now,
           })
           .where(eq(chatEndpoints.id, current.id));
+        const [currentConnection] = await tx
+          .select({
+            status: toolConnections.status,
+            enabled: toolConnections.enabled,
+            healthStatus: toolConnections.healthStatus,
+          })
+          .from(toolConnections)
+          .where(eq(toolConnections.id, current.connectionId))
+          .limit(1);
         await tx
           .update(toolConnections)
           .set({
-            status: "active",
-            enabled: true,
-            healthStatus: "healthy",
+            ...(!currentConnection || currentConnection.status !== "active" ? { status: "active" } : {}),
+            ...(!currentConnection || currentConnection.enabled !== true ? { enabled: true } : {}),
+            ...(!currentConnection || currentConnection.healthStatus !== "healthy" ? { healthStatus: "healthy" } : {}),
             healthMessage: "Connected",
             lastError: null,
             healthCheckedAt: now,

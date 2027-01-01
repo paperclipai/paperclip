@@ -1,4 +1,5 @@
 import type { McpAppToolUi, McpIcon } from "../mcp-apps.js";
+import type { AgentAppearance } from "../agent-appearance.js";
 import type {
   ConnectionTokenIssuanceOutcome,
   ConnectionTokenIssuancePath,
@@ -77,13 +78,16 @@ export type ToolConnectionOwnership =
 export type ToolConnectionCredentialSource =
   "paperclip_vault" | "vercel_connect";
 export type ToolConnectionStatus = "draft" | "active" | "disabled" | "archived";
-export type ToolConnectionInstallTargetType = "company" | "agent";
-export type ConnectionGrantKind = "organization" | "user" | "agent";
+export const TOOL_CONNECTION_INSTALL_TARGET_TYPES = ["company", "agent", "team"] as const;
+export type ToolConnectionInstallTargetType = (typeof TOOL_CONNECTION_INSTALL_TARGET_TYPES)[number];
+export const CONNECTION_GRANT_KINDS = ["organization", "user", "agent", "team"] as const;
+export type ConnectionGrantKind = (typeof CONNECTION_GRANT_KINDS)[number];
 export type ConnectionGrantStatus =
   "active" | "revoked" | "expired" | "needs_reauthorization";
 export type ToolConnectionCredentialPolicy =
   "shared" | "per_user" | "per_user_with_fallback" | "per_agent";
-export type ConnectionGrantMemberSubjectType = "user";
+export const CONNECTION_GRANT_MEMBER_SUBJECT_TYPES = ["user", "agent", "team"] as const;
+export type ConnectionGrantMemberSubjectType = (typeof CONNECTION_GRANT_MEMBER_SUBJECT_TYPES)[number];
 export type ToolCredentialPlacement = "header" | "env" | "url";
 
 export interface McpConnectionCredentialRef {
@@ -93,6 +97,15 @@ export interface McpConnectionCredentialRef {
   placement: ToolCredentialPlacement;
   key: string;
   prefix?: string | null;
+}
+
+/** Origins that receive a connection's saved credentials. */
+export interface ConnectionCredentialDestinations {
+  endpoint?: string;
+  tokenEndpoint?: string;
+  broker?: string[];
+  /** Connection settings that a provider client turns into its host, such as a cluster or a region. */
+  settings?: Record<string, string>;
 }
 
 export interface ToolCredentialSecretRef {
@@ -114,6 +127,15 @@ export interface ToolRedactedValueSummary {
   redactedFields?: string[];
   artifactId?: string | null;
   contentDeletedAt?: string;
+  structuredDetails?: {
+    targetLabel: string | null;
+    targetSecondary: string | null;
+    targetUrl: string | null;
+    rationale: string | null;
+    contentPreview: { label: string; value: string } | null;
+    parameters: Array<{ label: string; value: string; rawKey: string; isContentBlock?: boolean }>;
+    diffFields: Array<{ label: string; rawKey: string; before: string | null; after: string | null }>;
+  } | null;
 }
 
 export type VercelConnectPrincipalMode = "app" | "user";
@@ -191,6 +213,7 @@ export interface ToolConnection {
   healthStatus: ToolConnectionHealthStatus;
   /** Managed GitHub grant state; transient health failures do not require sign-in. */
   requiresReauthorization?: boolean;
+  firstSignInPending?: boolean;
   healthMessage?: string | null;
   healthCheckedAt: Date | null;
   lastHealthAt?: Date | string | null;
@@ -207,6 +230,42 @@ export interface ToolConnection {
   grants?: ConnectionGrant[];
 }
 
+/**
+ * Narrow `config`/`transportConfig` projection returned by
+ * `GET /api/companies/:companyId/tools/connections?view=permissions`.
+ */
+export interface ToolConnectionPermissionsViewConfig {
+  sourceTemplateKey?: string;
+}
+
+/**
+ * Narrow projection of `ToolConnection` returned by
+ * `GET /api/companies/:companyId/tools/connections?view=permissions`.
+ */
+export type ToolConnectionPermissionsView = Pick<
+  ToolConnection,
+  | "id"
+  | "companyId"
+  | "applicationId"
+  | "name"
+  | "uid"
+  | "connectionKind"
+  | "connectionPurpose"
+  | "ownership"
+  | "transport"
+  | "authKind"
+  | "credentialSource"
+  | "credentialPolicy"
+  | "status"
+  | "enabled"
+  | "healthStatus"
+  | "createdByUserId"
+  | "installs"
+> & {
+  config?: ToolConnectionPermissionsViewConfig;
+  transportConfig: ToolConnectionPermissionsViewConfig;
+};
+
 export interface ConnectionGrant {
   id: string;
   companyId: string;
@@ -214,6 +273,7 @@ export interface ConnectionGrant {
   kind: ConnectionGrantKind;
   subjectUserId: string | null;
   subjectAgentId?: string | null;
+  subjectTeamId?: string | null;
   providerTenant: {
     name?: string;
     externalId?: string;
@@ -255,6 +315,7 @@ export interface ConnectionGrant {
       repositorySelection: "all" | "selected" | "mixed" | "none";
       installationIds: string[];
       installationOwnerLogins: string[];
+      suspendedInstallationOwnerLogins?: string[];
       /** Repository metadata visible to this credential; refreshed from GitHub. */
       repositories?: Array<{
         id: string;
@@ -338,6 +399,8 @@ export interface ConnectionGrantsResponse {
   capabilities: ToolConnectionCapabilities;
   currentUserId: string | null;
   members: ConnectionAudienceMember[];
+  dedicatedAgentIds?: string[];
+  canShareDedicatedIdentity?: boolean;
 }
 
 /** A company member that can appear in an organization grant's audience. */
@@ -345,6 +408,7 @@ export interface ConnectionAudienceMember {
   userId: string;
   name: string | null;
   email: string | null;
+  image?: string | null;
 }
 
 export interface ConnectionGrantDelegation {
@@ -419,6 +483,7 @@ export interface ToolConnectionRemovalSummary {
   gatewayTokensRevoked: number;
   gatewaySessionsRevoked: number;
   applicationArchived: boolean;
+  openToolCallsClosed: number;
   externalCredentialCleanup?: {
     provider: "vercel_connect";
     userSubjectsAttempted: number;
@@ -428,6 +493,13 @@ export interface ToolConnectionRemovalSummary {
     manageUrl: string;
   } | null;
   providerAccess?: ManagedGoogleAccessRemoval | null;
+  signInRemoval?: AiSignInRemoval | null;
+}
+
+export interface AiSignInRemoval {
+  provider: "google";
+  savedSignIn: "deleted" | "kept_shared" | "not_deleted";
+  providerSignIn: "still_valid";
 }
 
 export type ManagedGoogleRevocationOutcome =
@@ -445,12 +517,13 @@ export type ManagedGoogleRevocationOutcome =
 
 export interface ManagedGoogleAccessRemoval {
   provider: "google";
-  result: "ended" | "ended_unconfirmed" | "other_connections_remain" | "not_ended";
+  result: "ended" | "ended_unconfirmed" | "other_connections_remain" | "retrying" | "not_ended";
   outcomes: ManagedGoogleRevocationOutcome[];
 }
 
 export type ConnectionGrantRevocationResult = ConnectionGrant & {
   providerAccess?: ManagedGoogleAccessRemoval | null;
+  signInRemoval?: AiSignInRemoval | null;
 };
 
 export interface ToolConnectionRemovalResult {
@@ -478,9 +551,18 @@ export interface ToolConnectionContentDeletionCounts {
 
 export type ToolConnectionContentDeletionStatus = "pending" | "completed";
 
+export type ToolConnectionContentDeletionReason =
+  | "requested"
+  | "connection_removed"
+  | "access_revoked"
+  | "provider_access_ended"
+  | "member_removed"
+  | "instance_removed";
+
 export interface ToolConnectionContentDeletion {
   id: string;
   status: ToolConnectionContentDeletionStatus;
+  reason: ToolConnectionContentDeletionReason;
   requestedAt: string;
   completedAt: string | null;
   retrying: boolean;
@@ -900,6 +982,18 @@ export interface ToolProfileNewToolsReviewResult {
   reviewedCatalogEntryIds: string[];
 }
 
+export type ToolCatalogSummaryEntry = Pick<
+  ToolCatalogEntry,
+  | "id"
+  | "connectionId"
+  | "toolName"
+  | "title"
+  | "riskLevel"
+  | "isReadOnly"
+  | "isWrite"
+  | "isDestructive"
+>;
+
 export interface ToolProfileEffectiveSummary {
   agentId: string;
   profiles: ToolProfileWithDetails[];
@@ -907,6 +1001,18 @@ export interface ToolProfileEffectiveSummary {
   bindings: ToolProfileBinding[];
   allowedTools: ToolCatalogEntry[];
   allowedToolNames: string[];
+  installedConnections: ToolConnection[];
+}
+
+export interface ToolProfileEffectiveSummaryView
+  extends Omit<ToolProfileEffectiveSummary, "allowedTools"> {
+  allowedTools: ToolCatalogSummaryEntry[];
+}
+
+export interface ToolProfileEffectiveConnectionsView {
+  agentId: string;
+  profileIds: string[];
+  allowedConnectionIds: string[];
   installedConnections: ToolConnection[];
 }
 
@@ -1152,10 +1258,33 @@ export interface ToolConnectionActivityResponse {
   >;
 }
 
+export interface ToolActionRequestAgentSummary {
+  id: string;
+  name: string;
+  urlKey: string;
+  status: string;
+  appearance: AgentAppearance | null;
+  avatarUrl: string | null;
+}
+
+export interface ToolActionRequestUserSummary {
+  id: string;
+  name: string;
+  avatarUrl: string | null;
+}
+
+export interface ToolActionRequestTaskSummary {
+  id: string;
+  identifier: string | null;
+  title: string;
+  status: string | null;
+  projectId?: string | null;
+}
+
 /**
  * A pending (or recently resolved) "Ask first" request, enriched with the
- * connection/app context the review-queue card needs to render a prosumer
- * sentence without extra round-trips.
+ * connection/app and provenance context the review-queue card needs to render
+ * without extra round-trips.
  */
 export interface ToolActionRequestListItem {
   request: ToolActionRequest;
@@ -1166,6 +1295,10 @@ export interface ToolActionRequestListItem {
   applicationName: string | null;
   riskLevel: ToolRiskLevel | null;
   requestedByAgentId: string | null;
+  requestedByAgent?: ToolActionRequestAgentSummary | null;
+  responsibleUser?: ToolActionRequestUserSummary | null;
+  task?: ToolActionRequestTaskSummary | null;
+  runId?: string | null;
 }
 
 export interface ToolActionRequestsResponse {
@@ -1262,10 +1395,14 @@ export interface ToolAppConnectionActionSummary {
 export type ToolOAuthClientRegistrationSource =
   "preconfigured" | "cimd" | "dcr" | "manual";
 
-/** Opaque managed-Cloud exchange; clients never treat the session as a URL. */
+/** Opaque managed-Cloud or plugin same-origin OAuth handoff; clients never treat the session as a URL. */
 export interface ToolOAuthHandoff {
-  kind: "paperclip_cloud";
+  kind: "paperclip_cloud" | "tenant_background";
   session: string;
+  /** Optional server-provided same-origin POST path for exchanging the handoff session. */
+  handoffPath?: string;
+  /** Optional server-provided same-origin path for reauthentication redirects. */
+  reauthPath?: string;
 }
 
 /**
@@ -1282,6 +1419,8 @@ export interface ConnectToolAppAuthChallenge {
   resource?: string | null;
   registrationSource?: ToolOAuthClientRegistrationSource | null;
   manualClientRequired?: boolean;
+  /** Plain-language reason shown with the client fields, when Paperclip has one. */
+  manualClientReason?: string | null;
 }
 
 /** Public half of a key Paperclip holds for machine sign-in. Safe to show and share. */
@@ -1359,6 +1498,24 @@ export interface ToolAppMetadataPreflightAttempt {
   status: number;
   ok: boolean;
   contentType: string | null;
+}
+
+export type GenericMcpProbeAuthKind =
+  | "none"
+  | "oauth_auto"
+  | "oauth_manual"
+  | "bearer";
+
+/** Read-only auto-detection summary for a pasted custom MCP server URL. */
+export interface GenericMcpProbeResult {
+  endpointUrl: string;
+  detectedAuth: GenericMcpProbeAuthKind;
+  registrationMethod: "cimd" | "dcr" | null;
+  authorizationHost: string | null;
+  issuer: string | null;
+  suggestedName: string | null;
+  toolCount: number | null;
+  oauthCallbackUrl: string | null;
 }
 
 /** Credential-free inspection of a curated app's public MCP/OAuth metadata. */
@@ -1480,6 +1637,12 @@ export interface ToolActionRequest {
   updatedAt: Date;
 }
 
+export interface ApproveToolActionRequestResponse extends ToolActionRequest {
+  resultSummary?: string | null;
+  error?: string | null;
+  autoApprovedActionRequestIds?: string[];
+}
+
 export interface ToolCallEvent {
   id: string;
   companyId: string;
@@ -1572,6 +1735,7 @@ export type ToolAccessReasonCode =
   | "deny_policy_block"
   | "deny_run_context_mismatch"
   | "deny_missing_agent"
+  | "github_repo_outside_app_installations"
   | "rate_limited";
 
 export interface ToolAccessSelector {
@@ -1733,6 +1897,7 @@ export interface ToolAccessDecisionInput {
     clientSubjectId?: string | null;
     clientName?: string | null;
     externalClient?: boolean | null;
+    sessionOpenedByUserId?: string | null;
   } | null;
   request: {
     applicationId?: string | null;

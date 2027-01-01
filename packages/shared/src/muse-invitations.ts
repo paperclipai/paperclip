@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { AgentLifecycleState } from "./types/agent-lifecycle.js";
-import type { MuseStopBoundary } from "./muse-protocol.js";
+import { museStopBoundarySchema, type MUSE_ASSET_VERSIONS, type MuseStopBoundary } from "./muse-protocol.js";
 
 /** Only transient pairing responses contain the ticket/setup instruction. */
 export interface MuseBinding {
@@ -17,19 +17,54 @@ export interface MuseBinding {
   stop: { status: "none" | "cannot_confirm" | "worker_reported" | "operator_attested"; nativeEffectsUnknown: boolean; boundary: MuseStopBoundary | null; bindingRevision: number | null };
 }
 export interface MuseInvitation { agent: { id: string; name: string; status: string }; approvalId: string | null; binding: MuseBinding | null }
+export const museFreshSetupReviewSchema = z.object({
+  id: z.uuid(), companyId: z.uuid(), companyName: z.string(), operatorId: z.string().min(1),
+  agentId: z.uuid(), agentName: z.string(), origin: z.string().url(), commit: z.string().regex(/^[0-9a-f]{40}$/),
+  expiresAt: z.iso.datetime(), pendingBindingId: z.uuid().nullable(), pendingRevision: z.number().int().positive().nullable(),
+}).strict();
+export type MuseFreshSetupReview = z.infer<typeof museFreshSetupReviewSchema>;
+export const musePairingInputSchema = z.union([
+  z.object({ replaceBindingId: z.uuid().optional(), expectedRevision: z.number().int().positive().optional() }).strict(),
+  z.object({ freshSetup: museFreshSetupReviewSchema, confirm: z.literal(true) }).strict(),
+]);
 export interface MuseConnection {
+  readReview?: { reviewId: string; documentReads: number; wakeCommentReads: number };
+  freshSetup?: { review: MuseFreshSetupReview | null; pending: boolean; unavailable?: boolean };
   enabled: boolean; publicOrigin: string | null; agentStatus: string; agentLifecycleState: AgentLifecycleState;
   canConfigureConnection: boolean; binding: MuseBinding | null; usage: null; cost: null;
 }
 export interface MusePairing {
   bindingId: string; generation: number; revision: number; ticket: string; expiresAt: string;
-  setupInstruction: string; assetVersion: 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+  setupInstruction: string; assetVersion: Exclude<typeof MUSE_ASSET_VERSIONS[number], 1>;
 }
 export interface MuseVerifyResult { bindingId: string; generation: number; revision: number; expiresAt: string; status: "pending" }
 export interface MuseInvitationInput { name: string; role: string }
 export interface MusePairingInput { replaceBindingId?: string; expectedRevision?: number }
 export interface MuseVerifyInput { bindingId: string; generation: number; expectedRevision: number }
 export interface MuseRevokeInput extends MuseVerifyInput {}
+
+export const musePickupTargetSchema = z.object({ issueId: z.uuid(), runId: z.uuid() }).strict();
+export const musePickupSchema = musePickupTargetSchema.extend({
+  bindingId: z.uuid(),
+  generation: z.number().int().positive(),
+  expectedRevision: z.number().int().positive(),
+  expectedIssueUpdatedAt: z.iso.datetime(),
+  expectedRunUpdatedAt: z.iso.datetime(),
+  confirm: z.literal(true),
+});
+export type MusePickupInput = z.infer<typeof musePickupSchema>;
+export type MusePickupSelection = Omit<MusePickupInput, "confirm">;
+export type MusePickupEligibility =
+  | { selection: null }
+  | { selection: MusePickupSelection; taskTitle: string; taskIdentifier: string | null };
+export type MusePickupReceipt = { runId: string; status: "submitted" };
+
+/** Muse may copy a registered wrapper to a numbered sibling. Match the client's exact filename rules. */
+export function isMuseDetectorHookScript(bindingId: string, value: unknown): value is string {
+  const prefix = `~/hooks/scripts/paperclip-muse-${bindingId}`;
+  return typeof value === "string" && value.startsWith(prefix) && /^(?:-[1-9][0-9]{0,8})?\.sh$/.test(value.slice(prefix.length));
+}
+
 export const museDetectorCleanupAttestationSchema = z.object({
   bindingId: z.uuid(), generation: z.number().int().positive(), expectedRevision: z.number().int().positive(),
   qualificationId: z.uuid().nullable(), hookScript: z.string().min(1).max(160), detectorRemoved: z.literal(true),
@@ -43,6 +78,11 @@ export interface MuseDetectorCleanupEvidence {
   recordedAt: string; observedAt: string; operatorId: string | null; hookId: string | null;
 }
 export interface MuseAttestStopInput { boundary: MuseStopBoundary; expectedRevision: number; workerStopped: true }
+export const museReconcileReadsSchema = z.object({
+  boundary: museStopBoundarySchema, expectedRevision: z.number().int().positive(),
+  reviewId: z.string().regex(/^sha256:[0-9a-f]{64}$/), confirm: z.literal(true),
+}).strict();
+export type MuseReconcileReadsInput = z.infer<typeof museReconcileReadsSchema>;
 
 export interface MuseQualificationBeginResult { qualificationId: string; startedAt: string; expiresAt: string; revision: number }
 export interface MuseQualificationEvidence {
@@ -50,6 +90,6 @@ export interface MuseQualificationEvidence {
   detectorCleanup?: MuseDetectorCleanupEvidence | null;
   authorityRevoked: boolean; persistenceLagMs: number; cadenceEvidenceComplete: boolean;
   contacts: Array<{ trust: "public_untrusted"; replicaId: string; bucketAt: string; firstAt: string; lastAt: string; contacts: number; gapsAtMostSevenSeconds: number; maxGapMs: number; timestamps: string[]; incomplete: boolean }>;
-  assignments: Array<{ id: string; runId: string; issueId: string | null; status: string; offeredAt: string; claimedAt: string | null; nativeAcceptedAt: string | null; acceptedResultAt: string | null; finalizedAt: string | null }>;
+  assignments: Array<{ id: string; runId: string; issueId: string | null; status: string; interventionObserved: boolean; offeredAt: string; claimedAt: string | null; nativeAcceptedAt: string | null; acceptedResultAt: string | null; finalizedAt: string | null }>;
   idleWindows: Array<{ startedAt: string; endedAt: string }>;
 }

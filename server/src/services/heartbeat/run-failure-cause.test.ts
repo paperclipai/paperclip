@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { normalizeRunFailureCause } from "@paperclipai/shared";
-import { failureCauseFromAdapterResult, failureCauseFromError, isNativePreDispatchTransientFailure } from "./run-failure-cause.js";
+import { failureCauseFromAdapterResult, failureCauseFromError, isNativePreDispatchTransientFailure, isVerifiedPreDispatchTaskWaitRun, TRANSIENT_PRE_DISPATCH_FAILURE_CAUSES } from "./run-failure-cause.js";
 
 describe("run failure cause", () => {
   it("reads the first safe code from the error and at most three nested causes", () => {
@@ -26,6 +26,12 @@ describe("run failure cause", () => {
     }
   });
 
+  it("extracts SQLSTATE from Database query failed (<cause>) error message when code property is missing", () => {
+    expect(failureCauseFromError(new Error("Database query failed (40P01)"))).toBe("40P01");
+    expect(failureCauseFromError(new Error("Database query failed (40001)"))).toBe("40001");
+    expect(failureCauseFromError(new Error("Database query failed (55P03)"))).toBe("55P03");
+  });
+
   it("names adapter results by family, signal, cancellation, exit code, or reported error", () => {
     const base = { errorFamily: null, signal: null, exitCode: 0, errorMessage: null };
     expect(failureCauseFromAdapterResult({ ...base, errorFamily: "transient_upstream", exitCode: 1 })).toBe("transient_upstream");
@@ -42,6 +48,9 @@ describe("run failure cause", () => {
       resultJson: { failureCause: "40001", nativePreDispatchFailure: record } };
     expect(isNativePreDispatchTransientFailure(run)).toBe(true);
     expect(isNativePreDispatchTransientFailure({ ...run, errorCode: "setup_failed", resultJson: { failureCause: "57P01", nativePreDispatchFailure: record } })).toBe(true);
+    for (const cause of ["08P01", "EPIPE", "ECONNRESET", "ETIMEDOUT", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "EAI_AGAIN"]) {
+      expect(isNativePreDispatchTransientFailure({ ...run, errorCode: "setup_failed", resultJson: { failureCause: cause, nativePreDispatchFailure: record } })).toBe(true);
+    }
     // A row saved by an older server has no record and keeps the native hold.
     expect(isNativePreDispatchTransientFailure({ ...run, resultJson: { failureCause: "40001" } })).toBe(false);
     expect(isNativePreDispatchTransientFailure({ ...run, resultJson: { failureCause: "40001",
@@ -50,5 +59,31 @@ describe("run failure cause", () => {
     expect(isNativePreDispatchTransientFailure({ ...run, errorCode: "native_session_interrupted" })).toBe(false);
     expect(isNativePreDispatchTransientFailure({ ...run, runtimeMode: "legacy" })).toBe(false);
     expect(isNativePreDispatchTransientFailure({ ...run, status: "cancelled" })).toBe(false);
+  });
+
+  it("verifies preDispatchTaskWait only with both a valid task-wait gate code and zero-provider-work proof", () => {
+    const wait = { version: 1, providerWorkStarted: false, errorCode: "issue_waiting_for_response" };
+    const fallback = { version: 1, providerWorkStarted: false, predecessorRunId: "run-1", replacedProviderLeaseIds: ["lease-1"] };
+    expect(isVerifiedPreDispatchTaskWaitRun({
+      runtimeMode: "native", status: "failed", errorCode: "native_predecessor_retirement_unproven",
+      resultJson: { predecessorRetirementFallback: fallback, preDispatchTaskWait: wait },
+    })).toBe(true);
+    expect(isVerifiedPreDispatchTaskWaitRun({
+      runtimeMode: "native", status: "failed", errorCode: "adapter_failed",
+      resultJson: { failureCause: "40001", nativePreDispatchFailure: { version: 1, providerWorkStarted: false }, preDispatchTaskWait: wait },
+    })).toBe(true);
+    // Fails closed without zero-provider-work proof or with a non-wait gate code.
+    expect(isVerifiedPreDispatchTaskWaitRun({
+      runtimeMode: "native", status: "failed", errorCode: "native_session_interrupted",
+      resultJson: { preDispatchTaskWait: wait },
+    })).toBe(false);
+    expect(isVerifiedPreDispatchTaskWaitRun({
+      runtimeMode: "native", status: "failed", errorCode: "native_predecessor_retirement_unproven",
+      resultJson: { predecessorRetirementFallback: fallback, preDispatchTaskWait: { ...wait, errorCode: "agent_not_invokable" } },
+    })).toBe(false);
+    expect(isVerifiedPreDispatchTaskWaitRun({
+      runtimeMode: "legacy", status: "failed", errorCode: "native_predecessor_retirement_unproven",
+      resultJson: { predecessorRetirementFallback: fallback, preDispatchTaskWait: wait },
+    })).toBe(false);
   });
 });

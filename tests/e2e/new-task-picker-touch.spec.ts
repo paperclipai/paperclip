@@ -124,13 +124,16 @@ test("new-task assignee, model, and project sheets scroll by touch and retain th
   const modelTrigger = page.getByRole("button", { name: "Select model and effort", exact: true });
   await assigneeTrigger.tap();
   const assigneePicker = page.getByRole("dialog", { name: "Select assignee", exact: true });
-  const lastAssignee = await swipeToLastOption(page, assigneePicker);
-  await expect(lastAssignee).toContainText("Touch Agent 22");
-  await lastAssignee.tap();
+  const assigneeList = assigneePicker.getByRole("listbox", { name: "Assignees" });
+  const targetAssignee = assigneeList.getByRole("option", { name: /Touch Agent 22/ });
+  await expect(assigneeList.getByRole("option").last()).toHaveText("No assignee");
+  await swipeToLastOption(page, assigneePicker, assigneeList, targetAssignee);
+  await targetAssignee.tap();
   await expect(assigneePicker).toBeHidden();
   await expect(assigneeTrigger).toBeFocused();
   await modelTrigger.tap();
   const picker = page.getByRole("dialog", { name: "Select model and effort", exact: true });
+  await picker.getByRole("button", { name: "Back to selection" }).tap();
   // The settings view must keep its controls stretched across the mobile sheet.
   await expect.poll(async () => {
     const sheet = (await picker.boundingBox())!;
@@ -174,7 +177,6 @@ test("new-task assignee, model, and project sheets scroll by touch and retain th
 
   // Closing the nested picker preserves the outer composer draft and choices.
   await modelTrigger.tap();
-  await page.getByRole("button", { name: "Choose exact model" }).tap();
   await page.getByRole("searchbox", { name: "Search or paste a model ID" }).press("Escape");
   await expect(picker).toBeHidden();
   await expect(assigneeTrigger).toBeFocused();
@@ -184,7 +186,6 @@ test("new-task assignee, model, and project sheets scroll by touch and retain th
   // The desktop picker uses the same selected values and supports model search.
   await page.setViewportSize({ width: 1280, height: 900 });
   await modelTrigger.click();
-  await page.getByRole("button", { name: "Choose exact model" }).click();
   await page.getByRole("searchbox", { name: "Search or paste a model ID" }).fill("Touch Model 01");
   await page.getByRole("option", { name: "Touch Model 01 touch-model-01", exact: true }).click();
   await page.getByRole("button", { name: "Choose exact model" }).press("Escape");
@@ -236,7 +237,6 @@ test.describe("desktop picker scrolling", () => {
     await expect(assigneeTrigger).toContainText("Wheel Agent 22");
 
     await modelTrigger.click();
-    await page.getByRole("button", { name: "Choose exact model" }).click();
     await wheelToBottom(page.getByRole("listbox", { name: "Models", exact: true }));
     await page.getByRole("option").filter({ hasText: "Wheel Model 24" }).click();
     await page.getByRole("button", { name: "Choose exact model" }).press("Escape");

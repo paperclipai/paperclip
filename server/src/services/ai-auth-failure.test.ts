@@ -3,7 +3,7 @@ import { aiConnectionMetadataSchema, aiRoutingHarness, isAiConnectionCompatible 
 import { aiBindingForAuthRecovery, isAiAuthenticationFailure } from "./ai-auth-failure.js";
 
 describe("AI authentication failure recovery", () => {
-  it.each(["acpx_auth_required", "claude_auth_required", "codex_auth_required", "grok_auth_required", "adapter_auth_missing", "refresh_token_reused", "refresh_token_expired", "refresh_token_invalidated"])("recognizes %s", (code) => {
+  it.each(["acpx_auth_required", "claude_auth_required", "codex_auth_required", "grok_auth_required", "adapter_auth_missing", "provider_invalid_credentials", "refresh_token_reused", "refresh_token_expired", "refresh_token_invalidated"])("recognizes %s", (code) => {
     expect(isAiAuthenticationFailure(code)).toBe(true);
   });
   it.each(["github_auth_required", "native_adopted_runner_authentication_timeout", "rate_limit", "adapter_failed", "permission_denied", undefined])("does not treat %s as model authentication", (code) => {
@@ -16,11 +16,15 @@ describe("AI authentication failure recovery", () => {
     ["paperclip_runner", { provider: "acpx", acpxAgent: "claude" }, "anthropic"],
     ["paperclip_runner", { provider: "acpx", acpxAgent: "grok" }, "xai"],
     ["opencode_local", { model: "openrouter/model" }, "openrouter"],
+    ["opencode_local", { model: "google/gemini-2.5-flash" }, "google"],
+    ["opencode_local", { model: "anthropic/claude" }, "anthropic"],
+    ["opencode_local", { model: "openai/gpt-5" }, "openai"],
+    ["opencode_local", { model: "xai/grok-4" }, "xai"],
   ] as const)("maps %s %j to %s", (adapter, config, provider) => {
     expect(aiBindingForAuthRecovery(adapter, config)).toMatchObject({ provider, mode: "responsible_user" });
   });
   it("does not guess a provider for unsupported harnesses or routes", () => {
-    expect(aiBindingForAuthRecovery("opencode_local", { model: "anthropic/claude" })).toBeUndefined();
+    expect(aiBindingForAuthRecovery("opencode_local", { model: "zai/glm-5" })).toBeUndefined();
     expect(aiBindingForAuthRecovery("paperclip_runner", { provider: "acpx", acpxAgent: "custom" })).toBeUndefined();
   });
   it("offers Google's supported API-key method for Gemini recovery", () => {

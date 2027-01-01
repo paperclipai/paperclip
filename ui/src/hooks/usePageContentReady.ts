@@ -23,7 +23,7 @@ import {
 export function usePageContentReady(
   ready: boolean,
   paintedAt?: number | null,
-  { enabled = true }: { enabled?: boolean } = {},
+  { enabled = true, scopeKey }: { enabled?: boolean; scopeKey?: string | number } = {},
 ): void {
   const gateRef = useRef<number | null>(null);
 
@@ -50,6 +50,7 @@ export function usePageContentReady(
       setPageContentGateReady(id, paintedAt);
       return;
     }
+    setPageContentGateReady(id, null);
     if (typeof requestAnimationFrame !== "function") {
       setPageContentGateReady(id, performance.now());
       return;
@@ -62,7 +63,7 @@ export function usePageContentReady(
       cancelAnimationFrame(first);
       cancelAnimationFrame(second);
     };
-  }, [ready, paintedAt, enabled]);
+  }, [ready, paintedAt, enabled, scopeKey]);
 }
 
 /**

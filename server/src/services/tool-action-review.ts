@@ -1,17 +1,21 @@
+import { notifyApprovalWork } from "./approval-work-notifications.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { notifyToolReviewChange } from "./tool-review-work-notifications.js";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { and, eq } from "drizzle-orm";
 import {
+  approvals,
   issues,
   issueThreadInteractions,
   toolActionRequests,
   toolInvocations,
   toolActionDeliveries,
+  toolPolicies,
   type Db,
 } from "@paperclipai/db";
 import { conflict, forbidden, notFound } from "../errors.js";
-import { assertIssueThreadInteractionResolverAudience } from "./issue-thread-interaction-resolution.js";
+import { resolvableApprovalStatuses } from "../lib/approval-records.js";
+import { assertHumanToolReviewResolution } from "./issue-thread-interaction-resolution.js";
 import { emitConnectionInvoked } from "./connector-telemetry.js";
 import { toolAccessPolicyService } from "./tool-access-policy.js";
 import {
@@ -31,26 +35,37 @@ export async function commitToolActionReview(
     decision: "approved" | "rejected";
     rememberAction?: boolean;
     reason?: string;
+    prefetchedActionRequest?: typeof toolActionRequests.$inferSelect;
+    onTrustRuleCreated?: (policy: typeof toolPolicies.$inferSelect) => void;
     actor: { agentId?: string | null; userId?: string | null };
   },
 ) {
-  if (input.actor.agentId)
-    throw forbidden("Only a human can resolve a tool review");
-  const [source] = await db
-    .select()
-    .from(toolActionRequests)
-    .where(
-      and(
-        eq(toolActionRequests.id, input.actionRequestId),
-        eq(toolActionRequests.companyId, input.companyId),
-      ),
-    )
-    .limit(1);
+  if (input.actor.agentId || !input.actor.userId)
+    throw forbidden("Only a human can resolve a tool review", { code: "human_review_required" });
+  const userId = input.actor.userId;
+  const source =
+    input.prefetchedActionRequest &&
+    input.prefetchedActionRequest.id === input.actionRequestId &&
+    input.prefetchedActionRequest.companyId === input.companyId
+      ? input.prefetchedActionRequest
+      : (
+          await db
+            .select()
+            .from(toolActionRequests)
+            .where(
+              and(
+                eq(toolActionRequests.id, input.actionRequestId),
+                eq(toolActionRequests.companyId, input.companyId),
+              ),
+            )
+            .limit(1)
+        )[0];
   if (!source) throw notFound("Tool action request not found");
   if ((input.issueId || input.interactionId) && (!input.issueId || !input.interactionId || source.issueId !== input.issueId || source.interactionId !== input.interactionId)) {
     throw conflict("Tool action request does not belong to this interaction");
   }
   const publications: ActivityPublication[] = [];
+  let createdTrustRule: typeof toolPolicies.$inferSelect | null = null;
   const result = await db.transaction(async (tx) => {
     const [issue] = source.issueId
       ? await tx
@@ -133,23 +148,118 @@ export async function commitToolActionReview(
         payload.toolAction.invocationId !== current.invocationId
       )
         throw conflict("Tool review context does not match");
-      assertIssueThreadInteractionResolverAudience({
-        actor: { type: "user", userId: input.actor.userId ?? "board" },
+      if (!issue) throw conflict("Tool review context does not match");
+      assertHumanToolReviewResolution({
+        userId,
+        issue,
         interaction,
-        governedAction: true,
       });
       if (interaction.status !== "pending")
         throw conflict("This review has already been resolved");
     }
     const now = new Date();
+    if (current.approvalId) {
+      const [formalApproval] = await tx
+        .select()
+        .from(approvals)
+        .where(
+          and(
+            eq(approvals.id, current.approvalId),
+            eq(approvals.companyId, input.companyId),
+          ),
+        )
+        .for("update");
+      if (input.decision === "approved") {
+        if (!formalApproval) {
+          throw conflict("Tool action request requires formal approval before execution", {
+            code: "formal_approval_required",
+            approvalId: current.approvalId,
+          });
+        }
+        if (formalApproval.status !== "approved") {
+          if (!(resolvableApprovalStatuses as readonly string[]).includes(formalApproval.status)) {
+            throw conflict("Linked formal approval is no longer approvable", {
+              code: "formal_approval_unavailable",
+              approvalId: current.approvalId,
+            });
+          }
+          await notifyApprovalWork(tx, input.companyId, { approvalId: formalApproval.id });
+          await tx
+            .update(approvals)
+            .set({
+              status: "approved",
+              decidedByUserId: userId,
+              decisionNote: "Approved from tool action review",
+              decidedAt: now,
+              updatedAt: now,
+            })
+            .where(eq(approvals.id, formalApproval.id));
+          await logActivity(
+            tx as unknown as Db,
+            {
+              companyId: input.companyId,
+              actorType: "user",
+              actorId: userId,
+              action: "approval.approved",
+              entityType: "approval",
+              entityId: formalApproval.id,
+              details: {
+                type: formalApproval.type,
+                requestedByAgentId: formalApproval.requestedByAgentId,
+                actionRequestId: current.id,
+                issueId: issue?.id ?? current.issueId ?? null,
+                source: "tool_action_review",
+              },
+            },
+            publications,
+          );
+        }
+      } else if (
+        formalApproval &&
+        (resolvableApprovalStatuses as readonly string[]).includes(formalApproval.status)
+      ) {
+        const decisionNote = input.reason?.trim() || "Declined from tool action review";
+        await notifyApprovalWork(tx, input.companyId, { approvalId: formalApproval.id });
+        await tx
+          .update(approvals)
+          .set({
+            status: "rejected",
+            decidedByUserId: userId,
+            decisionNote,
+            decidedAt: now,
+            updatedAt: now,
+          })
+          .where(eq(approvals.id, formalApproval.id));
+        await logActivity(
+          tx as unknown as Db,
+          {
+            companyId: input.companyId,
+            actorType: "user",
+            actorId: userId,
+            action: "approval.rejected",
+            entityType: "approval",
+            entityId: formalApproval.id,
+            details: {
+              type: formalApproval.type,
+              requestedByAgentId: formalApproval.requestedByAgentId,
+              actionRequestId: current.id,
+              issueId: issue?.id ?? current.issueId ?? null,
+              reason: input.reason ?? null,
+              source: "tool_action_review",
+            },
+          },
+          publications,
+        );
+      }
+    }
     if (interaction && issue) await notifyChatRunMilestones(tx, interaction);
     await notifyToolReviewChange(tx, current.companyId);
     const [updated] = await tx
       .update(toolActionRequests)
       .set({
         status: input.decision,
-        resolvedByUserId: input.actor.userId ?? "board",
-        decidedByUserId: input.actor.userId ?? "board",
+        resolvedByUserId: userId,
+        decidedByUserId: userId,
         decidedAt: now,
         resolvedAt: now,
         updatedAt: now,
@@ -159,13 +269,15 @@ export async function commitToolActionReview(
     if (input.rememberAction) {
       if (input.decision !== "approved")
         throw conflict("Only an approval can remember permission");
-      await toolAccessPolicyService(
+      if (current.approvalId)
+        throw conflict("Destructive actions cannot be remembered for automatic approval");
+      createdTrustRule = await toolAccessPolicyService(
         tx as unknown as Db,
       ).createTrustRuleFromActionRequest({
         companyId: input.companyId,
         actionRequestId: current.id,
         body: { approvalThreshold: 1, priority: 40, argumentMode: "action" },
-        actor: { userId: input.actor.userId ?? "board" },
+        actor: { userId: userId },
       });
     }
     await tx
@@ -193,7 +305,7 @@ export async function commitToolActionReview(
         .update(issueThreadInteractions)
         .set({
           status: input.decision === "approved" ? "accepted" : "rejected",
-          resolvedByUserId: input.actor.userId ?? "board",
+          resolvedByUserId: userId,
           resolvedAt: now,
           updatedAt: now,
           result:
@@ -226,7 +338,7 @@ export async function commitToolActionReview(
         {
           companyId: input.companyId,
           actorType: "user",
-          actorId: input.actor.userId ?? "board",
+          actorId: userId,
           action:
             input.decision === "approved"
               ? "issue.thread_interaction_accepted"
@@ -250,5 +362,6 @@ export async function commitToolActionReview(
   if (input.decision === "rejected")
     void emitConnectionInvoked(db, source.invocationId);
   for (const publication of publications) publishActivity(publication);
+  if (createdTrustRule) input.onTrustRuleCreated?.(createdTrustRule);
   return result;
 }

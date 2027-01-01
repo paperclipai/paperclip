@@ -1,6 +1,10 @@
 import { digestPaperclipSemanticContent } from "../semantic-tools/receipts.js";
 
-export type ExternalBotProviderKind = "openai_dot" | "grok_bot";
+export type ExternalBotProviderKind = "openai_dot" | "grok_bot" | "claude_duet";
+export function isExternalBotProvider(value: unknown): value is ExternalBotProviderKind {
+  return value === "openai_dot" || value === "grok_bot" || value === "claude_duet";
+}
+export const DUET_BRIDGE_REVISION = "claude-duet-mcp-v1" as const;
 export const GROK_BRIDGE_REVISION = "grok-bot-mcp-v1" as const;
 export const DOT_BRIDGE_REVISION = "dot-mcp-v1" as const;
 export const MUSE_BRIDGE_REVISION = "muse-v1" as const;
@@ -38,7 +42,12 @@ export interface ExternalProviderPort {
   settle(event: { sourceEventId: string; payload: Record<string, unknown> }): Promise<void>;
   /** Persist the exact answer delivery before acknowledging the Runner event. */
   inputAvailable?(event: { sourceEventId: string; payload: Record<string, unknown> }): Promise<void>;
-  attach(send: (operation: ExternalProviderOperation) => Promise<void>, revoke?: () => Promise<void>, hasProviderCheckpoint?: boolean): Promise<() => Promise<void>>;
+  attach(
+    send: (operation: ExternalProviderOperation) => Promise<void>,
+    revoke?: () => Promise<void>,
+    hasProviderCheckpoint?: boolean,
+    isRunnerConnected?: () => boolean,
+  ): Promise<() => Promise<void>>;
 }
 export function externalOperationDigest(action: ExternalProviderOperation["action"], input: Record<string, unknown>): string {
   return digestPaperclipSemanticContent({ action, input });

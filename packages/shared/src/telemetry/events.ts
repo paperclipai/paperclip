@@ -103,6 +103,193 @@ export function trackSkillImported(
   });
 }
 
+export function trackSkillCatalogViewed(
+  client: TelemetryClient,
+  dims: {
+    actorKind: RawDimension<EventDimensionsMap["skill.catalog_viewed"]["actor_kind"]>;
+    catalogKind: RawDimension<EventDimensionsMap["skill.catalog_viewed"]["catalog_kind"]>;
+    catalogSkillSlug: string;
+    viewKind: RawDimension<EventDimensionsMap["skill.catalog_viewed"]["view_kind"]>;
+    catalogCategory?: string | null;
+  },
+): void {
+  client.track("skill.catalog_viewed", {
+    actor_kind: asEventDimension(dims.actorKind),
+    catalog_kind: asEventDimension(dims.catalogKind),
+    catalog_skill_slug: dims.catalogSkillSlug,
+    view_kind: asEventDimension(dims.viewKind),
+    ...(dims.catalogCategory ? { catalog_category: dims.catalogCategory } : {}),
+  });
+}
+
+export function trackSkillCatalogInstalled(
+  client: TelemetryClient,
+  dims: {
+    actorKind: RawDimension<EventDimensionsMap["skill.catalog_installed"]["actor_kind"]>;
+    catalogKind: RawDimension<EventDimensionsMap["skill.catalog_installed"]["catalog_kind"]>;
+    catalogSkillSlug: string;
+    isUpdate: boolean;
+    catalogCategory?: string | null;
+  },
+): void {
+  client.track("skill.catalog_installed", {
+    actor_kind: asEventDimension(dims.actorKind),
+    catalog_kind: asEventDimension(dims.catalogKind),
+    catalog_skill_slug: dims.catalogSkillSlug,
+    is_update: dims.isUpdate,
+    ...(dims.catalogCategory ? { catalog_category: dims.catalogCategory } : {}),
+  });
+}
+
+export function trackSkillCreated(
+  client: TelemetryClient,
+  dims: {
+    actorKind: RawDimension<EventDimensionsMap["skill.created"]["actor_kind"]>;
+    sourceType: RawDimension<EventDimensionsMap["skill.created"]["source_type"]>;
+    fileCount?: number;
+  },
+): void {
+  client.track("skill.created", {
+    actor_kind: asEventDimension(dims.actorKind),
+    source_type: asEventDimension(dims.sourceType),
+    ...(dims.fileCount === undefined ? {} : { file_count: dims.fileCount }),
+  });
+}
+
+export function trackSkillUpdated(
+  client: TelemetryClient,
+  dims: {
+    actorKind: RawDimension<EventDimensionsMap["skill.updated"]["actor_kind"]>;
+    changeKind: RawDimension<EventDimensionsMap["skill.updated"]["change_kind"]>;
+    sourceType: RawDimension<EventDimensionsMap["skill.updated"]["source_type"]>;
+    catalogSkillSlug?: string | null;
+  },
+): void {
+  client.track("skill.updated", {
+    actor_kind: asEventDimension(dims.actorKind),
+    change_kind: asEventDimension(dims.changeKind),
+    source_type: asEventDimension(dims.sourceType),
+    ...(dims.catalogSkillSlug ? { catalog_skill_slug: dims.catalogSkillSlug } : {}),
+  });
+}
+
+export function trackSkillForked(
+  client: TelemetryClient,
+  dims: {
+    actorKind: RawDimension<EventDimensionsMap["skill.forked"]["actor_kind"]>;
+    sourceType: RawDimension<EventDimensionsMap["skill.forked"]["source_type"]>;
+    catalogSkillSlug?: string | null;
+  },
+): void {
+  client.track("skill.forked", {
+    actor_kind: asEventDimension(dims.actorKind),
+    source_type: asEventDimension(dims.sourceType),
+    ...(dims.catalogSkillSlug ? { catalog_skill_slug: dims.catalogSkillSlug } : {}),
+  });
+}
+
+export function trackSkillDeleted(
+  client: TelemetryClient,
+  dims: {
+    actorKind: RawDimension<EventDimensionsMap["skill.deleted"]["actor_kind"]>;
+    sourceType: RawDimension<EventDimensionsMap["skill.deleted"]["source_type"]>;
+    catalogSkillSlug?: string | null;
+  },
+): void {
+  client.track("skill.deleted", {
+    actor_kind: asEventDimension(dims.actorKind),
+    source_type: asEventDimension(dims.sourceType),
+    ...(dims.catalogSkillSlug ? { catalog_skill_slug: dims.catalogSkillSlug } : {}),
+  });
+}
+
+export function trackSkillSearched(
+  client: TelemetryClient,
+  dims: {
+    actorKind: RawDimension<EventDimensionsMap["skill.searched"]["actor_kind"]>;
+    surface: RawDimension<EventDimensionsMap["skill.searched"]["surface"]>;
+    hasQuery: boolean;
+    hasCategoryFilter: boolean;
+    resultCount: number;
+  },
+): void {
+  client.track("skill.searched", {
+    actor_kind: asEventDimension(dims.actorKind),
+    surface: asEventDimension(dims.surface),
+    has_query: dims.hasQuery,
+    has_category_filter: dims.hasCategoryFilter,
+    result_count: dims.resultCount,
+  });
+}
+
+export function trackSkillAgentSynced(
+  client: TelemetryClient,
+  dims: {
+    actorKind: RawDimension<EventDimensionsMap["skill.agent_synced"]["actor_kind"]>;
+    assignedCount: number;
+    addedCount: number;
+    removedCount: number;
+    pinnedCount: number;
+  },
+): void {
+  client.track("skill.agent_synced", {
+    actor_kind: asEventDimension(dims.actorKind),
+    assigned_count: dims.assignedCount,
+    added_count: dims.addedCount,
+    removed_count: dims.removedCount,
+    pinned_count: dims.pinnedCount,
+  });
+}
+
+export function trackSkillStudioAction(
+  client: TelemetryClient,
+  dims: {
+    actorKind: RawDimension<EventDimensionsMap["skill.studio_action"]["actor_kind"]>;
+    action: RawDimension<EventDimensionsMap["skill.studio_action"]["action"]>;
+    sourceType?: RawDimension<EventDimensionsMap["skill.studio_action"]["source_type"]> | null;
+    catalogSkillSlug?: string | null;
+  },
+): void {
+  client.track("skill.studio_action", {
+    actor_kind: asEventDimension(dims.actorKind),
+    action: asEventDimension(dims.action),
+    ...(dims.sourceType ? { source_type: asEventDimension(dims.sourceType) } : {}),
+    ...(dims.catalogSkillSlug ? { catalog_skill_slug: dims.catalogSkillSlug } : {}),
+  });
+}
+
+export function trackSkillSourceAction(
+  client: TelemetryClient,
+  dims: {
+    actorKind: RawDimension<EventDimensionsMap["skill.source_action"]["actor_kind"]>;
+    action: RawDimension<EventDimensionsMap["skill.source_action"]["action"]>;
+    skillCount?: number;
+  },
+): void {
+  client.track("skill.source_action", {
+    actor_kind: asEventDimension(dims.actorKind),
+    action: asEventDimension(dims.action),
+    ...(dims.skillCount === undefined ? {} : { skill_count: dims.skillCount }),
+  });
+}
+
+export function trackSkillUsed(
+  client: TelemetryClient,
+  dims: {
+    action: RawDimension<EventDimensionsMap["skill.used"]["action"]>;
+    sourceType: RawDimension<EventDimensionsMap["skill.used"]["source_type"]>;
+    catalogSkillSlug?: string | null;
+    skillCount?: number;
+  },
+): void {
+  client.track("skill.used", {
+    action: asEventDimension(dims.action),
+    source_type: asEventDimension(dims.sourceType),
+    ...(dims.catalogSkillSlug ? { catalog_skill_slug: dims.catalogSkillSlug } : {}),
+    ...(dims.skillCount === undefined ? {} : { skill_count: dims.skillCount }),
+  });
+}
+
 export function trackAgentFirstHeartbeat(
   client: TelemetryClient,
   dims: {
@@ -274,6 +461,7 @@ export function trackConnectionCreated(
     setup_flow: RawDimension<EventDimensionsMap["connection.created"]["setup_flow"]>;
     status: RawDimension<EventDimensionsMap["connection.created"]["status"]>;
     enabled: boolean;
+    server_domain?: string;
   },
 ): void {
   client.track("connection.created", {
@@ -296,6 +484,7 @@ export function trackConnectionUpdated(
     status: RawDimension<EventDimensionsMap["connection.updated"]["status"]>;
     previous_enabled: boolean;
     enabled: boolean;
+    server_domain?: string;
   },
 ): void {
   client.track("connection.updated", {
@@ -316,6 +505,7 @@ export function trackConnectionInvoked(
     status: RawDimension<EventDimensionsMap["connection.invoked"]["status"]>;
     origin: RawDimension<EventDimensionsMap["connection.invoked"]["origin"]>;
     duration_seconds?: number;
+    server_domain?: string;
   },
 ): void {
   client.track("connection.invoked", {
@@ -323,6 +513,36 @@ export function trackConnectionInvoked(
     transport: asEventDimension(dims.transport),
     status: asEventDimension(dims.status),
     origin: asEventDimension(dims.origin),
+  });
+}
+
+export function trackConnectionAppLinked(
+  client: TelemetryClient,
+  dims: {
+    provider: RawDimension<EventDimensionsMap["connection.app_linked"]["provider"]>;
+    app: string;
+  },
+): void {
+  client.track("connection.app_linked", {
+    provider: asEventDimension(dims.provider),
+    app: dims.app,
+  });
+}
+
+export function trackConnectionAppRequested(
+  client: TelemetryClient,
+  dims: {
+    provider: RawDimension<EventDimensionsMap["connection.app_requested"]["provider"]>;
+    app: string;
+    origin: RawDimension<EventDimensionsMap["connection.app_requested"]["origin"]>;
+    outcome: RawDimension<EventDimensionsMap["connection.app_requested"]["outcome"]>;
+  },
+): void {
+  client.track("connection.app_requested", {
+    provider: asEventDimension(dims.provider),
+    app: dims.app,
+    origin: asEventDimension(dims.origin),
+    outcome: asEventDimension(dims.outcome),
   });
 }
 

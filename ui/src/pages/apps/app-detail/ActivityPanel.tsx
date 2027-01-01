@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useMemo } from "react";
 import {
   humanizeConnectionDisplayName,
@@ -11,6 +12,7 @@ import { cn } from "@/lib/utils";
 import { timeAgo } from "@/lib/timeAgo";
 import { appTabHref } from "../app-tabs";
 import type { ActivityPanelProps } from "./types";
+import { googleAccessRetrySummary } from "../../../features/connections/googleAccessRemoval";
 
 export function ActivityPanel(props: ActivityPanelProps) {
   return <RecentActivity {...props} />;
@@ -151,7 +153,7 @@ export function resolveActorLabel(
   if (actorId) {
     const label = userLabelById?.get(actorId);
     if (label) return label;
-    if (actorId === "local-board") return "Board";
+    if (actorId === "local-board") return "Local user";
   }
   return "Someone";
 }
@@ -229,6 +231,9 @@ function humanizeLifecycleEvent(
       const count = numberFrom(event.details?.count);
       return `${count} new ${count === 1 ? "action" : "actions"} need review`;
     }
+    case "google_access_ended":
+    case "google_access_not_ended":
+      return googleAccessRetrySummary(event.type, event.details);
     default:
       return `${who} updated this app`;
   }
@@ -264,15 +269,16 @@ function lower(who: string): string {
 
 function dotColor(event: ToolCallEvent): string {
   if (event.eventType === "call_failed" || event.outcome === "failure" || event.outcome === "timeout") {
-    return "bg-red-400";
+    return uiStyle("bg-red-400", "bg-destructive");
   }
-  if (event.eventType === "call_denied" || event.outcome === "denied") return "bg-amber-400";
-  if (event.eventType === "approval_requested") return "bg-amber-400";
-  return "bg-emerald-400";
+  if (event.eventType === "call_denied" || event.outcome === "denied") return uiStyle("bg-amber-400", "bg-warning");
+  if (event.eventType === "approval_requested") return uiStyle("bg-amber-400", "bg-warning");
+  return uiStyle("bg-emerald-400", "bg-success");
 }
 
 function lifecycleDotColor(event: ToolConnectionLifecycleEvent): string {
-  if (event.type === "disconnected") return "bg-red-400";
-  if (event.type === "app_paused" || event.type === "actions_quarantined") return "bg-amber-400";
-  return "bg-emerald-400";
+  if (event.type === "disconnected") return uiStyle("bg-red-400", "bg-destructive");
+  if (event.type === "app_paused" || event.type === "actions_quarantined") return uiStyle("bg-amber-400", "bg-warning");
+  if (event.type === "google_access_not_ended" && event.details?.result !== "other_connections_remain") return uiStyle("bg-amber-400", "bg-warning");
+  return uiStyle("bg-emerald-400", "bg-success");
 }

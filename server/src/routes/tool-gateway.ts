@@ -1,4 +1,5 @@
 import { filterConnectionManagementRows, connectionManagementGuard, connectionRequestContext, connectionRequestUserId, requiredConnectionUserAction } from "./connection-management-authz.js";
+import { assertSupportSessionMayMintCredentials, isCloudSupportSession, SUPPORT_SESSION_GOOGLE_DATA_CODE } from "../services/cloud-support-session.js";
 import { Router, type Request, type Response } from "express";
 import { and, desc, eq, gte, ilike, inArray, lt, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -13,11 +14,14 @@ import {
   createToolMcpGatewayTokenSchema,
   updateToolMcpGatewaySchema,
 } from "@paperclipai/shared/validators/tool-access";
-import { assertBoard, assertBoardOrAgent, assertCompanyAccess, getActorInfo } from "./authz.js";
+import { assertBoard, assertBoardOrAgent, assertCompanyAccess, getActorInfo, resolveBoardFormalApprovalAuthority } from "./authz.js";
 import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-gateway.js";
+import { isGitHubAccessErrorCode } from "../services/tool-access/github-access-errors.js";
 import { forbidden, HttpError } from "../errors.js";
 import { accessService } from "../services/index.js";
+import { authorizationDeniedDetails } from "../services/authorization.js";
 import { listConnectionLifecycleEvents } from "../services/tool-connection-activity.js";
+import { logger } from "../middleware/logger.js";
 
 const TOOL_ACTIVITY_EVENT_TYPES = [
   "call_completed",
@@ -245,7 +249,7 @@ async function handleMcpGatewayProtocol(
       // Provider tool failures are MCP tool results, not successful calls or
       // protocol errors. The service has already recorded the failed invocation.
       if (req.body?.method === "tools/call" &&
-          (err.reasonCode === "tool_error" || err.reasonCode === "github_access_denied")) {
+          (err.reasonCode === "tool_error" || isGitHubAccessErrorCode(err.reasonCode))) {
         res.json({
           jsonrpc: "2.0",
           id,
@@ -364,8 +368,8 @@ function sendGatewayError(res: import("express").Response, err: unknown) {
     res.status(err.status).json({ error: err.message, ...details });
     return;
   }
-  const message = err instanceof Error ? err.message : String(err);
-  res.status(500).json({ error: message });
+  logger.error({ err }, "Tool gateway request failed");
+  res.status(500).json({ error: "Internal server error" });
 }
 
 export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
@@ -524,6 +528,7 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
           "Final: only a person can reveal a gateway client token value, on the gateway's Tokens page. Do not ask for or repeat token values in chat.",
           "gateway_token_requires_person");
       }
+      assertSupportSessionMayMintCredentials(req.actor);
       await assertBoardPermission(req, companyId, "tools:admin");
       res.json(await toolGateway.revealNamedGatewayToken({ companyId, tokenId: req.params.tokenId as string, userId: req.actor.userId }));
     } catch (err) {
@@ -575,6 +580,25 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
         return;
       }
       assertCompanyAccess(req, companyId);
+      // A gateway session acts with the agent's full tool access, the owner's
+      // Google Workspace grants included, so a support session gets none.
+      if (isCloudSupportSession(req.actor)) {
+        throw forbidden(
+          "Paperclip support sessions can't open tool gateway sessions in this workspace.",
+          { code: SUPPORT_SESSION_GOOGLE_DATA_CODE },
+        );
+      }
+      if (req.actor.type === "board") {
+        const decision = await access.decide({
+          actor: req.actor,
+          action: "agent:wake",
+          resource: { type: "agent", companyId, agentId },
+        });
+        if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+      }
+      const createdByUserId = req.actor.type === "board" && req.actor.source !== "local_implicit"
+        ? req.actor.userId ?? null
+        : null;
 
       const session = await toolGateway.createSession({
         companyId,
@@ -585,6 +609,7 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
         ttlMs: body.ttlMs,
         actorType: actor.actorType,
         actorId: actor.actorId,
+        createdByUserId,
       });
 
       res.status(201).json({
@@ -689,8 +714,9 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
   router.post("/tool-gateway/action-requests/:id/approve", async (req, res) => {
     try {
       assertBoard(req);
-      const body = (req.body ?? {}) as { companyId?: string; rememberAction?: boolean };
+      const body = (req.body ?? {}) as { companyId?: string; rememberAction?: boolean; deferExecution?: boolean };
       if (body.rememberAction !== undefined && typeof body.rememberAction !== "boolean") { res.status(400).json({ error: "rememberAction must be a boolean" }); return; }
+      if (body.deferExecution !== undefined && typeof body.deferExecution !== "boolean") { res.status(400).json({ error: "deferExecution must be a boolean" }); return; }
       const companyId = body.companyId ?? (typeof req.query.companyId === "string" ? req.query.companyId : null);
       if (!companyId) {
         res.status(400).json({ error: "companyId is required" });
@@ -698,13 +724,17 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
       }
       assertBoardMutationAccess(req, companyId);
       const actor = getActorInfo(req);
+      const canApproveFormalApproval = resolveBoardFormalApprovalAuthority(req, companyId);
       const actionRequest = await toolGateway.approveActionRequest({
         companyId,
         actionRequestId: req.params.id,
         rememberAction: body.rememberAction,
+        deferExecution: body.deferExecution,
         actor: {
           agentId: actor.agentId,
           userId: req.actor.type === "board" ? req.actor.userId : null,
+          ...(isCloudSupportSession(req.actor) ? { supportSession: true } : {}),
+          ...(canApproveFormalApproval !== undefined ? { canApproveFormalApproval } : {}),
         },
       });
       res.json(actionRequest);
@@ -716,7 +746,8 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
   router.post("/tool-gateway/action-requests/:id/decline", async (req, res) => {
     try {
       assertBoard(req);
-      const body = (req.body ?? {}) as { companyId?: string; reason?: string };
+      const body = (req.body ?? {}) as { companyId?: string; reason?: string; deferExecution?: boolean };
+      if (body.deferExecution !== undefined && typeof body.deferExecution !== "boolean") { res.status(400).json({ error: "deferExecution must be a boolean" }); return; }
       const companyId = body.companyId ?? (typeof req.query.companyId === "string" ? req.query.companyId : null);
       if (!companyId) {
         res.status(400).json({ error: "companyId is required" });
@@ -725,13 +756,16 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
       if (body.reason !== undefined && (typeof body.reason !== "string" || body.reason.length > 4000)) { res.status(400).json({ error: "reason must be a string up to 4000 characters" }); return; }
       assertBoardMutationAccess(req, companyId);
       const actor = getActorInfo(req);
+      const canApproveFormalApproval = resolveBoardFormalApprovalAuthority(req, companyId);
       const actionRequest = await toolGateway.declineActionRequest({
         companyId,
         actionRequestId: req.params.id,
         reason: body.reason,
+        deferExecution: body.deferExecution,
         actor: {
           agentId: actor.agentId,
           userId: req.actor.type === "board" ? req.actor.userId : null,
+          ...(canApproveFormalApproval !== undefined ? { canApproveFormalApproval } : {}),
         },
       });
       res.json(actionRequest);

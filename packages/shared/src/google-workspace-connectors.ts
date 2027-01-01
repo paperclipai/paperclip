@@ -1,3 +1,38 @@
+export const GOOGLE_WORKSPACE_OFFICIAL_SLUG = "google-workspace";
+export const GOOGLE_WORKSPACE_CLOSED_BETA_SLUG = "google-workspace-closed-beta";
+export const GOOGLE_WORKSPACE_UNIFIED_SLUGS = [
+  GOOGLE_WORKSPACE_OFFICIAL_SLUG,
+  GOOGLE_WORKSPACE_CLOSED_BETA_SLUG,
+] as const;
+
+export function isGoogleWorkspaceUnifiedSlug(slug: unknown): boolean {
+  return slug === GOOGLE_WORKSPACE_OFFICIAL_SLUG || slug === GOOGLE_WORKSPACE_CLOSED_BETA_SLUG;
+}
+
+export const GOOGLE_WORKSPACE_CLOSED_BETA_ALPHA_NOTICE =
+  "This connector is in alpha, you will have to reconnect when the official Paperclip Google Connector is released.";
+
+const WORKSPACE_GROUP_APIS: Record<keyof GoogleWorkspaceServiceSelection, readonly string[]> = {
+  gmail: ["Gmail API", "Gmail MCP API"],
+  drive: [
+    "Google Drive API",
+    "Drive MCP API",
+    "Google Docs API",
+    "Docs MCP API",
+    "Google Sheets API",
+    "Sheets MCP API",
+    "Google Slides API",
+    "Slides MCP API",
+  ],
+  calendar: ["Google Calendar API", "Calendar MCP API"],
+};
+
+export function googleWorkspaceApisForSelection(selection: GoogleWorkspaceServiceSelection): string[] {
+  return GOOGLE_WORKSPACE_SERVICE_GROUPS.flatMap((group) =>
+    selection[group.id] ? [...WORKSPACE_GROUP_APIS[group.id]] : [],
+  );
+}
+
 export const GOOGLE_WORKSPACE_CONNECTOR_PROFILE_IDS = [
   "gmail.read", "gmail.draft", "gmail.archive", "drive.read", "drive.write", "docs.read", "docs.write",
   "sheets.read", "sheets.write", "slides.read", "slides.write", "calendar.read",
@@ -198,6 +233,21 @@ export function googleWorkspaceToolTarget(name: string) {
     transport: GOOGLE_WORKSPACE_TOOL_TRANSPORT[service] };
 }
 
+const GOOGLE_WORKSPACE_SERVICE_TITLES: Record<GoogleWorkspaceService, string> = {
+  gmail: "Gmail", drive: "Drive", docs: "Docs", sheets: "Sheets", slides: "Slides",
+  calendar: "Calendar", chat: "Chat", people: "People", search: "Workspace search",
+};
+
+export function googleWorkspaceToolTitle(name: string, title?: string | null): string | null {
+  const target = googleWorkspaceToolTarget(name);
+  const given = title?.trim() || null;
+  if (!target) return given;
+  const service = GOOGLE_WORKSPACE_SERVICE_TITLES[target.service];
+  if (given?.startsWith(`${service}: `)) return given;
+  const leaf = target.leaf.replace(/_/g, " ");
+  return `${service}: ${given ?? leaf.charAt(0).toUpperCase() + leaf.slice(1)}`;
+}
+
 export function googleWorkspaceServiceToolNames(service: GoogleWorkspaceService): string[] {
   return Object.keys(toolScopes[service]);
 }
@@ -229,6 +279,30 @@ export function googleWorkspaceGrantedScopes(grant: { providerTenant?: unknown }
 
 export function isGoogleWorkspaceConnectorProfileId(value: string): value is GoogleWorkspaceConnectorProfileId {
   return Object.prototype.hasOwnProperty.call(GOOGLE_WORKSPACE_CONNECTOR_PROFILES, value);
+}
+
+export const GOOGLE_WORKSPACE_APP_SLUGS: readonly string[] = Object.freeze([
+  ...new Set([
+    ...Object.values(GOOGLE_WORKSPACE_CONNECTOR_PROFILES).map((profile) => profile.appSlug),
+    GOOGLE_WORKSPACE_CLOSED_BETA_SLUG,
+  ]),
+]);
+
+export function isGoogleWorkspaceSourceTemplateKey(key: unknown): boolean {
+  return typeof key === "string" && GOOGLE_WORKSPACE_APP_SLUGS.includes(key);
+}
+
+function asConfigRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+export function isGoogleWorkspaceConnectionConfig(config: unknown, transportConfig?: unknown, applicationMetadata?: unknown): boolean {
+  const record = asConfigRecord(config);
+  const metadata = asConfigRecord(applicationMetadata);
+  const key = record.sourceTemplateKey ?? asConfigRecord(transportConfig).sourceTemplateKey ?? metadata.sourceTemplateKey ?? metadata.source;
+  if (isGoogleWorkspaceSourceTemplateKey(key)) return true;
+  const profile = asConfigRecord(record.oauth).connectorProfile;
+  return typeof profile === "string" && isGoogleWorkspaceConnectorProfileId(profile);
 }
 
 function def(appSlug: string, serverUrl: string, scopes: readonly string[], writeTools: readonly string[] = []) {

@@ -45,7 +45,7 @@ import { fileURLToPath } from "node:url";
 import v8 from "node:v8";
 import vm from "node:vm";
 import { eq, sql as drizzleSql } from "drizzle-orm";
-import { companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issues,
+import { companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issues, runEventsDb,
   startEmbeddedPostgresTestDatabase } from "../../packages/db/src/index.js";
 import { createAgentLifecycle } from "../src/services/agent-lifecycle.js";
 import * as currentEvents from "../src/services/heartbeat-run-events.js";
@@ -70,10 +70,12 @@ const temporary = await startEmbeddedPostgresTestDatabase("run-event-append-");
 const db = createDb(temporary.connectionString);
 // postgres.js reads this hook for every statement it sends, on every connection.
 const sent = { statements: 0, control: 0 };
-(db.$client.options as { debug?: unknown }).debug = (_connection: number, text: string) => {
+const recordStatement = (_connection: number, text: string) => {
   sent.statements += 1;
   if (/^\s*(begin|commit|rollback|savepoint|release)\b/i.test(text)) sent.control += 1;
 };
+(db.$client.options as { debug?: unknown }).debug = recordStatement;
+(runEventsDb(db).$client.options as { debug?: unknown }).debug = recordStatement;
 // Collections are attributed by their own start time, not by when the
 // observer delivers them: delivery is asynchronous and can lag the append.
 let collections: PerformanceEntry[] = [];

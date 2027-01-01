@@ -390,10 +390,67 @@ describe("Codex selected native account verification", () => {
     expect(sshExecute.mock.calls.some(([value]) => value.command === "rm")).toBe(false);
     expect((await stat(nativeProbe.mock.calls[0][0].runtimeDirectory)).isDirectory()).toBe(true);
   });
-  it("fails SSH transport eligibility before staging or opening the native provider", async () => {
-    vi.stubEnv("PAPERCLIP_RUNNER_PUBLIC_URL", "");
+  it("fails invalid SSH public URL before staging or opening the native provider", async () => {
+    vi.stubEnv("PAPERCLIP_RUNNER_PUBLIC_URL", "ws://insecure.example.test");
     expect((await testNativeRunnerAuthentication(sshContext, "codex", null)).status).toBe("fail");
     expect(sshExecute).not.toHaveBeenCalled(); expect(nativeArtifacts).not.toHaveBeenCalled(); expect(nativeProbe).not.toHaveBeenCalled();
+  });
+  it("allows SSH native setup without PAPERCLIP_RUNNER_PUBLIC_URL by preparing listen_ws_loopback", async () => {
+    vi.stubEnv("PAPERCLIP_RUNNER_PUBLIC_URL", "");
+    vi.stubEnv("PAPERCLIP_PUBLIC_URL", "https://paperclip.example.test");
+    nativeProbe.mockImplementation(async input => {
+      expect(input.transportOptions.controlPlaneRegistration).toBeTypeOf("function");
+      await input.onCleanupConfirmed();
+      return receipt("codex", "gpt-6.1-sol");
+    });
+    expect((await testNativeRunnerAuthentication({ ...sshContext, config: { env: { OPENAI_API_KEY: "company-account" } } }, "codex", "gpt-6.1-sol")).status).toBe("pass");
+    expect(nativeProbe).toHaveBeenCalledOnce();
+    expect(registerPrp).not.toHaveBeenCalled();
+  });
+  it("fails SSH transport eligibility without a tunnel spec even when PAPERCLIP_PUBLIC_URL is HTTPS", async () => {
+    vi.stubEnv("PAPERCLIP_RUNNER_PUBLIC_URL", "");
+    vi.stubEnv("PAPERCLIP_PUBLIC_URL", "https://paperclip.example.test");
+    const untunnelableSshContext = {
+      ...sshContext,
+      executionTarget: {
+        ...sshContext.executionTarget,
+        spec: { ...sshContext.executionTarget.spec, host: "" },
+      },
+    };
+    const result = await testNativeRunnerAuthentication(untunnelableSshContext, "codex", null);
+    expect(result.status).toBe("fail");
+    expect(sshExecute).not.toHaveBeenCalled();
+    expect(nativeArtifacts).not.toHaveBeenCalled();
+    expect(nativeProbe).not.toHaveBeenCalled();
+  });
+  it("derives dial_wss from HTTPS PAPERCLIP_PUBLIC_URL for remote non-ingress sandbox targets when PAPERCLIP_RUNNER_PUBLIC_URL is unset", async () => {
+    vi.stubEnv("PAPERCLIP_RUNNER_PUBLIC_URL", "");
+    vi.stubEnv("PAPERCLIP_PUBLIC_URL", "https://paperclip.example.test");
+    let released = false;
+    registerPrp.mockResolvedValue({ release: async () => { released = true; } });
+    nativeProbe.mockImplementation(async input => {
+      const registration = await input.transportOptions.controlPlaneRegistration({ marker: "native-authority" });
+      expect(registration.connection).toMatchObject({
+        mode: "connect",
+        connectUrl: expect.stringMatching(/^wss:\/\/paperclip\.example\.test\/api\/runner\/v1\/connect\//),
+      });
+      await registration.release();
+      await input.onCleanupConfirmed();
+      return receipt("codex", "gpt-6.1-sol");
+    });
+    const target = {
+      ...context.executionTarget,
+      providerKey: "azure-foundry",
+      runner: { execute: sshExecute },
+    };
+    const result = await testNativeRunnerAuthentication(
+      { ...context, executionTarget: target, config: { env: { OPENAI_API_KEY: "company-account" } } },
+      "codex",
+      "gpt-6.1-sol",
+    );
+    expect(result.status).toBe("pass");
+    expect(nativeArtifacts.mock.results[0]!.value.prepare).toHaveBeenCalledWith("dial_wss");
+    expect(released).toBe(true);
   });
   it("reports an unavailable SSH target daemon before probing credentials or switching runtimes", async () => {
     selectedRemoteRunner.mockRejectedValue(new Error("runner_remote_artifact_unavailable: install the matching linux-arm64 Paperclip release"));
@@ -456,6 +513,25 @@ describe("Codex selected native account verification", () => {
     expect(JSON.stringify(result)).not.toContain("bound-account");
     expect(nativeProbe).toHaveBeenCalledOnce();
     expect(execute).not.toHaveBeenCalled();
+  });
+  it.each(["local", "ssh"].flatMap(transport =>
+    ["model_unavailable", "authentication", "permission", "quota_exhausted"].map(category => [transport, category]),
+  ))("preserves structured %s probe failures for subscription recovery (%s)", async (transport, category) => {
+    const providerFailure = { schema: "paperclip.provider-failure.v1", provider: "codex", phase: "turn", category,
+      retryability: "requires_action", message: "private provider diagnostic bound-account" };
+    nativeProbe.mockImplementation(async input => {
+      await input.onCleanupConfirmed();
+      throw new Error("native probe failed", { cause: Object.assign(new Error(providerFailure.message), { providerFailure }) });
+    });
+    const selectedContext = transport === "ssh" ? sshContext : { companyId: "company", adapterType: "paperclip_runner", config: {} };
+    const result = await testNativeRunnerAuthentication({ ...selectedContext, config: { env: { OPENAI_API_KEY: "bound-account" } } }, "codex", "gpt-6.1-sol");
+    expect(result.status).toBe("fail");
+    expect(result.checks[0]).toMatchObject({ code: `runner_hello_probe_${category === "authentication" ? "auth_required" : category}`, level: "error" });
+    expect(result.checks.some(check => check.code === ADAPTER_AUTH_MISSING_CHECK_CODE)).toBe(category === "authentication");
+    expect(JSON.stringify(result)).not.toMatch(/private provider diagnostic|bound-account/);
+    expect(nativeProbe).toHaveBeenCalledOnce();
+    expect(transport === "ssh" ? selectedRemoteRunner : selectedRunner).toHaveBeenCalledOnce();
+    await expect(stat(nativeProbeRuntimeDirectories[0]!)).rejects.toMatchObject({ code: "ENOENT" });
   });
   it("names the ChatGPT retirement when the backend rejects a retired model", async () => {
     nativeProbe.mockRejectedValue(new Error(JSON.stringify({ type: "error", status: 400,

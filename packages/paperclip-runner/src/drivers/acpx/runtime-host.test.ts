@@ -10,6 +10,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ANTIGRAVITY_PAPERCLIP_MCP_SERVER, antigravityPlanModeAllows } from "./antigravity-plan-mode.js";
+import { canonicalRunnerToolName } from "../runner-tool-bridge.js";
 
 import {
   NATIVE_RUNTIME_ASSET_SCHEMA,
@@ -27,7 +29,7 @@ import type {
   VerifiedAcpxCommandLease,
   VerifiedAcpxInstallation,
 } from "./installation-integrity.js";
-import { resolveQualifiedAcpxProfile } from "./qualified-profiles.js";
+import { acpxProfileSupportsHostParking, resolveQualifiedAcpxProfile } from "./qualified-profiles.js";
 import type { AcpxExpectedSessionIdentity } from "./sidecar-protocol.js";
 import { acpxProviderSessionIdentity } from "./recovery-identity.js";
 import {
@@ -604,7 +606,7 @@ describe("ACPX runtime host", () => {
         launches.push({
           env: options.launchEnvironment,
           settings: JSON.parse(await readFile(join(options.launchEnvironment.CLAUDE_CONFIG_DIR!, "settings.json"), "utf8")),
-          restoring: options.restoringSession === true,
+          restoring: options.resumeIdentity !== undefined,
         });
         return runtimePort({ getStatus: async () => ({ models: { currentModelId: "claude-sonnet-5" } }) });
       },
@@ -627,6 +629,9 @@ describe("ACPX runtime host", () => {
     await mkdir(join(claudeHome, "projects", "workspace"), { recursive: true });
     await writeFile(transcript, "{\"type\":\"user\",\"message\":\"saved by the previous release\"}\n");
 
+    await expect(open({ ...savedIdentity, providerLifetimeFenceCandidates: [51000, 51001, 51002] }))
+      .rejects.toMatchObject({ code: "ACPX_PERSISTED_SESSION_IDENTITY_MISMATCH" });
+    expect(launches).toHaveLength(1);
     const resumed = await open(savedIdentity);
     try {
       expect(resumed.identity()).toEqual(first.identity());
@@ -1111,6 +1116,36 @@ describe("ACPX runtime host", () => {
     } finally { await host.close({ reason: "tool preload verified" }); }
   });
 
+  it("gives the Antigravity Plan-mode gate the bridge's served catalog, finish and block included", async () => {
+    const fixture = await hostFixture();
+    let opened: AcpxRuntimePortOpenOptions | undefined;
+    const host = await AcpxRuntimeHost.open({
+      ...fixture.options, agent: "codex", model: "gpt-5.6-sol", permissionMode: "deny-all",
+      environment: { PAPERCLIP_ACPX_CODEX_AUTH_JSON_SECRET: "{}" },
+      semanticTools: { tools: [{ name: "write_document", inputSchema: { type: "object", properties: {} } }],
+        privateTools: [{ name: "report_private_progress", inputSchema: { type: "object", properties: {} } }], handler: async () => ({}) },
+    }, fixture.dependencies({ openRuntime: async options => { opened = options; return runtimePort(); } }));
+    try {
+      const bridge = urlBridge(opened!.mcpServers.find(server => server.runnerOwned)!);
+      const response = await fetch(bridge.url, { method: "POST", headers: { Authorization: `Bearer ${bridge.bearerToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
+      const served = ((await response.json()) as { result: { tools: Array<{ name: string }> } }).result.tools.map(tool => tool.name);
+      expect(served).toEqual(expect.arrayContaining(["paperclip_finish", "paperclip_block"]));
+      // Production derives the policy from the bridge's admitted names: the
+      // served catalog plus private tools, finish and block included.
+      expect([...opened!.paperclipTools!].sort()).toEqual([...served, "report_private_progress"].map(canonicalRunnerToolName).sort());
+      const policy = { paperclipServerOwned: bridge.name === ANTIGRAVITY_PAPERCLIP_MCP_SERVER, paperclipTools: new Set(opened!.paperclipTools) };
+      const call = (tool: string, server = bridge.name) => ({ raw: { toolCall: { title: `${server}_${tool}`, kind: "other",
+        _meta: { mcp: { tool, server }, is_mcp_tool_call: true } } } });
+      expect(antigravityPlanModeAllows(call("paperclip_finish"), policy)).toBe(true);
+      expect(antigravityPlanModeAllows(call("paperclip_block"), policy)).toBe(true);
+      expect(antigravityPlanModeAllows(call("write_document"), policy)).toBe(true);
+      expect(antigravityPlanModeAllows(call("report_private_progress"), policy)).toBe(true);
+      expect(antigravityPlanModeAllows(call("delete_company"), policy)).toBe(false);
+      expect(antigravityPlanModeAllows({ raw: { toolCall: { title: "Run write_to_file?", kind: "edit" } } }, policy)).toBe(false);
+    } finally { await host.close({ reason: "plan catalog verified" }); }
+  });
+
   it("forwards semantic receipt capture through the real runtime host and authenticated bridge", async () => {
     const fixture = await hostFixture();
     const events: CanonicalProviderEvent[] = [];
@@ -1484,6 +1519,102 @@ describe("ACPX runtime host", () => {
       await expect(readFile(join(home, filename))).rejects.toMatchObject({ code: "ENOENT" });
     }
     expect(fixture.commandClose).toHaveBeenCalledOnce();
+  });
+
+  it("seeds Antigravity from its private host file and keeps both the secret and source path out of the harness environment", async () => {
+    const fixture = await hostFixture();
+    const source = join(fixture.root, "host-auth.json");
+    const credential = {
+      client_id: "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com",
+      client_secret: "fixture-client", refresh_token: "fixture-refresh", token_uri: "https://oauth2.googleapis.com/token",
+      scopes: ["https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/aicode"],
+    };
+    await writeFile(source, JSON.stringify(credential), { mode: 0o600 });
+    const openRuntime = vi.fn(async (options: Parameters<AcpxRuntimeHostDependencies["openRuntime"]>[0]) => {
+      const home = options.launchEnvironment.GEMINI_HOME!;
+      const unified = options.launchEnvironment.AGY_CLI_FORCE_FILE_TOKEN_STORAGE === "1";
+      const file = unified ? join(home, "antigravity-cli", "antigravity-oauth-token") : join(home, "antigravity-acp", "acp_token.json");
+      const saved = JSON.parse(await readFile(file, "utf8"));
+      expect((unified ? saved.token : saved).refresh_token).toBe(credential.refresh_token);
+      expect((await stat(file)).mode & 0o777).toBe(0o600);
+      expect(JSON.stringify(options.launchEnvironment)).not.toContain(source);
+      expect(JSON.stringify(options.launchEnvironment)).not.toContain(credential.refresh_token);
+      throw new Error("fixture finished");
+    });
+    await expect(AcpxRuntimeHost.open({ ...fixture.options, agent: "antigravity", model: "gemini-3.8-flash-low",
+      permissionMode: "approve-all", providerPolicy: { readOnly: false },
+      environment: { PAPERCLIP_ACPX_AUTH_JSON_FILE: source }, managedCredentialSourcePath: source,
+    }, fixture.dependencies({ openRuntime }))).rejects.toThrow("fixture finished");
+    expect(openRuntime).toHaveBeenCalledOnce();
+  });
+
+  const hostCredentialFiles = {
+    codex: { model: "gpt-5.6-sol", permissionMode: "approve-all" as const, home: "CODEX_HOME",
+      document: JSON.stringify({ tokens: { account_id: "account-1", access_token: "host-access", refresh_token: "host-refresh" }, last_refresh: "2026-01-01T00:00:00Z" }),
+      refreshed: JSON.stringify({ tokens: { account_id: "account-1", access_token: "startup-access", refresh_token: "startup-refresh" }, last_refresh: "2026-01-02T00:00:00Z" }),
+      inline: "PAPERCLIP_ACPX_CODEX_AUTH_JSON_SECRET", apiKey: "OPENAI_API_KEY",
+      malformed: JSON.stringify({ tokens: { access_token: "no-account" } }) },
+    grok: { model: "grok-4.7", permissionMode: "approve-reads" as const, home: "GROK_HOME",
+      document: JSON.stringify({ "https://accounts.x.ai::11111111-1111-4111-8111-111111111111": { key: "host-access", refresh_token: "host-refresh", expires_at: 1_767_225_600 } }),
+      refreshed: JSON.stringify({ "https://accounts.x.ai::11111111-1111-4111-8111-111111111111": { key: "startup-access", refresh_token: "startup-refresh", expires_at: 1_767_312_000 } }),
+      inline: "PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET", apiKey: "XAI_API_KEY",
+      malformed: JSON.stringify({ "https://accounts.x.ai::11111111-1111-4111-8111-111111111111": { key: "host-access" } }) },
+  } as const;
+
+  it.each(["codex", "grok"] as const)("seeds the isolated %s home from a host credential file without exposing its path, and keeps a startup refresh for write-back across the next start", async agent => {
+    const fixture = await hostFixture();
+    const profile = hostCredentialFiles[agent];
+    const source = join(fixture.root, "host-auth.json");
+    await writeFile(source, profile.document, { mode: 0o600 });
+    let home = "";
+    await expect(AcpxRuntimeHost.open({
+      ...fixture.options, agent, model: profile.model, permissionMode: profile.permissionMode,
+      environment: { PAPERCLIP_ACPX_AUTH_JSON_FILE: source }, managedCredentialSourcePath: source,
+    }, fixture.dependencies({ openRuntime: async options => {
+      home = options.launchEnvironment[profile.home]!;
+      expect(await readFile(join(home, "auth.json"), "utf8")).toBe(profile.document);
+      expect((await stat(join(home, "auth.json"))).mode & 0o777).toBe(0o600);
+      expect(options.launchEnvironment).not.toHaveProperty("PAPERCLIP_ACPX_AUTH_JSON_FILE");
+      expect(JSON.stringify(options.launchEnvironment)).not.toContain(source);
+      await writeFile(join(home, "auth.json"), profile.refreshed, { mode: 0o600 });
+      throw new Error("provider stopped after seeding");
+    } }))).rejects.toThrow("provider stopped after seeding");
+    await expect(readFile(join(home, "auth.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(join(home, "auth-refresh.json"), "utf8")).toBe(profile.refreshed);
+    expect(await readFile(source, "utf8")).toBe(profile.document);
+    await expect(AcpxRuntimeHost.open({
+      ...fixture.options, agent, model: profile.model, permissionMode: profile.permissionMode,
+      environment: { PAPERCLIP_ACPX_AUTH_JSON_FILE: source }, managedCredentialSourcePath: source,
+    }, fixture.dependencies({ openRuntime: async options => {
+      const next = options.launchEnvironment[profile.home]!;
+      expect(next).toBe(home);
+      expect(await readFile(join(next, "auth.json"), "utf8")).toBe(profile.document);
+      expect(await readFile(join(next, "auth-refresh.json"), "utf8")).toBe(profile.refreshed);
+      throw new Error("successor stopped after seeding");
+    } }))).rejects.toThrow("successor stopped after seeding");
+  });
+
+  it.each(["codex", "grok"] as const)("fails %s admission for an ambiguous, relative or malformed host credential file", async agent => {
+    const profile = hostCredentialFiles[agent];
+    const fixture = await hostFixture();
+    const source = join(fixture.root, "host-auth.json");
+    const malformed = join(fixture.root, "malformed-auth.json");
+    await writeFile(source, profile.document, { mode: 0o600 });
+    await writeFile(malformed, profile.malformed, { mode: 0o600 });
+    const cases: [string, NodeJS.ProcessEnv, RegExp][] = [
+      [source, { [profile.inline]: profile.document }, /ambiguous/],
+      [source, { [profile.apiKey]: "test-key" }, /ambiguous/],
+      ["relative/auth.json", {}, /external absolute path/],
+      [malformed, {}, /malformed/],
+    ];
+    for (const [path, environment, error] of cases) {
+      const openRuntime = vi.fn();
+      await expect(AcpxRuntimeHost.open({
+        ...fixture.options, agent, model: profile.model, permissionMode: profile.permissionMode,
+        environment, managedCredentialSourcePath: path,
+      }, fixture.dependencies({ openRuntime }))).rejects.toThrow(error);
+      expect(openRuntime).not.toHaveBeenCalled();
+    }
   });
 
   it.each(["subscription", "api_key"])("retains only the final subscription snapshot after Codex exits: %s", async mode => {
@@ -2416,6 +2547,259 @@ describe("ACPX runtime host", () => {
     providerCleanup.resolve(undefined);
     await waitForAcpxOperation(() => expect(credentialClose).toHaveBeenCalledOnce());
   }, ACPX_LONG_WAIT_TEST_TIMEOUT_MS);
+
+  it("prefetches openCommand after environment admission for non-Pi agents and closes it fail-closed if post-credential setup fails", async () => {
+    const fixture = await hostFixture();
+    const commandClose = vi.fn(async () => undefined);
+    const openCommand = vi.fn(async () => ({
+      spawn: () => {
+        throw new Error("must not spawn");
+      },
+      close: commandClose,
+    }));
+    const openRuntime = vi.fn(async () => runtimePort());
+
+    // Fail during post-credential skill materialization (missing skill bundle root)
+    // after environment and lifetime admission have already succeeded.
+    await expect(
+      AcpxRuntimeHost.open(
+        {
+          ...fixture.options,
+          agent: "claude",
+          model: "claude-sonnet-4-6",
+          permissionMode: "approve-all",
+          environment: { ANTHROPIC_API_KEY: "test-key" },
+          runtimeContext: {
+            schemaVersion: "paperclip.native.runtime-context.v1",
+            aggregateDigest: "sha256:" + "a".repeat(64),
+            instructions: {
+              bundle: null,
+              workingCopy: null,
+            },
+            skills: [
+              {
+                key: "paperclip/missing-skill",
+                runtimeName: "missing-skill",
+                bundle: {
+                  rootPath: join(fixture.root, "nonexistent-skill-bundle"),
+                  digest: "sha256:" + "b".repeat(64),
+                  files: [{ path: "SKILL.md", sha256: "sha256:" + "c".repeat(64), size: 10 }],
+                },
+              },
+            ],
+            mcp: { bindingId: null, servers: [] },
+          } as unknown as Parameters<typeof AcpxRuntimeHost.open>[0]["runtimeContext"],
+        },
+        fixture.dependencies({
+          openRuntime,
+          verifyInstallation: async (profile) => ({
+            commandDigest: profile.commandDigest,
+            agentServerPackageJsonPath: join(fixture.root, "package.json"),
+            agentRuntimePackageJsonPath: null,
+            openCommand,
+          }),
+        }),
+      ),
+    ).rejects.toThrow();
+
+    expect(openCommand).toHaveBeenCalledOnce();
+    expect(commandClose).toHaveBeenCalledOnce();
+    expect(openRuntime).not.toHaveBeenCalled();
+  });
+
+  it("retries retained cleanup for a delayed prefetched command lease when its first close fails", async () => {
+    const fixture = await hostFixture();
+    const firstCloseError = new Error("transient EBUSY during command cleanup");
+    const commandClose = vi
+      .fn<() => Promise<void>>()
+      .mockRejectedValueOnce(firstCloseError)
+      .mockResolvedValueOnce(undefined);
+    const delayedCommand = deferred<VerifiedAcpxCommandLease>();
+    const openCommand = vi.fn(() => delayedCommand.promise);
+    const reportRetainedCleanupFailure = vi.fn();
+    const openRuntime = vi.fn(async () => runtimePort());
+
+    await expect(
+      AcpxRuntimeHost.open(
+        {
+          ...fixture.options,
+          agent: "claude",
+          model: "claude-sonnet-4-6",
+          permissionMode: "approve-all",
+          environment: { ANTHROPIC_API_KEY: "test-key" },
+          runtimeContext: {
+            schemaVersion: "paperclip.native.runtime-context.v1",
+            aggregateDigest: "sha256:" + "a".repeat(64),
+            instructions: {
+              bundle: null,
+              workingCopy: null,
+            },
+            skills: [
+              {
+                key: "paperclip/missing-skill",
+                runtimeName: "missing-skill",
+                bundle: {
+                  rootPath: join(fixture.root, "nonexistent-skill-bundle"),
+                  digest: "sha256:" + "b".repeat(64),
+                  files: [{ path: "SKILL.md", sha256: "sha256:" + "c".repeat(64), size: 10 }],
+                },
+              },
+            ],
+            mcp: { bindingId: null, servers: [] },
+          } as unknown as Parameters<typeof AcpxRuntimeHost.open>[0]["runtimeContext"],
+        },
+        fixture.dependencies({
+          openRuntime,
+          reportRetainedCleanupFailure,
+          verifyInstallation: async (profile) => ({
+            commandDigest: profile.commandDigest,
+            agentServerPackageJsonPath: join(fixture.root, "package.json"),
+            agentRuntimePackageJsonPath: null,
+            openCommand,
+          }),
+        }),
+      ),
+    ).rejects.toThrow();
+
+    expect(openCommand).toHaveBeenCalledOnce();
+    expect(commandClose).not.toHaveBeenCalled();
+
+    delayedCommand.resolve({
+      spawn: () => {
+        throw new Error("must not spawn");
+      },
+      close: commandClose,
+    });
+
+    await waitForAcpxOperation(() => expect(commandClose).toHaveBeenCalledTimes(2));
+    expect(reportRetainedCleanupFailure).toHaveBeenCalledWith({
+      resource: "command",
+      attempt: 1,
+      error: firstCloseError,
+    });
+    expect(openRuntime).not.toHaveBeenCalled();
+  });
+
+  it("overlaps Antigravity openCommand with credential staging and owned configuration, closing fail-closed on configuration error", async () => {
+    const fixture = await hostFixture();
+    const commandClose = vi.fn(async () => undefined);
+    let openCommandStarted = false;
+    const openCommand = vi.fn(async () => {
+      openCommandStarted = true;
+      return {
+        spawn: () => {
+          throw new Error("must not spawn");
+        },
+        close: commandClose,
+      };
+    });
+    const openRuntime = vi.fn(async () => runtimePort());
+    let sawOpenCommandBeforeConfig = false;
+
+    await expect(
+      AcpxRuntimeHost.open(
+        {
+          ...fixture.options,
+          agent: "antigravity",
+          model: "gemini-4-neon-medium",
+          permissionMode: "approve-all",
+          environment: { GEMINI_API_KEY: "test-gemini-key" },
+        },
+        fixture.dependencies({
+          openRuntime,
+          verifyInstallation: async (profile) => ({
+            commandDigest: profile.commandDigest,
+            agentServerPackageJsonPath: join(fixture.root, "package.json"),
+            agentRuntimePackageJsonPath: null,
+            openCommand,
+          }),
+          prepareSandbox: async (sandboxInput) => {
+            const sandbox = await prepareAcpxRuntimeSandbox(sandboxInput);
+            return {
+              ...sandbox,
+              initializeOwnedConfiguration: async () => {
+                sawOpenCommandBeforeConfig = openCommandStarted;
+                throw new Error("antigravity_owned_config_failed");
+              },
+            };
+          },
+        }),
+      ),
+    ).rejects.toThrow("antigravity_owned_config_failed");
+
+    expect(sawOpenCommandBeforeConfig).toBe(true);
+    expect(openCommand).toHaveBeenCalledOnce();
+    expect(commandClose).toHaveBeenCalledOnce();
+    expect(openRuntime).not.toHaveBeenCalled();
+
+    // Also prove openCommand starts before stageManagedAntigravityCredential
+    // completes (failing inside credential staging with malformed OAuth JSON)
+    // and closes the prefetched command lease fail-closed.
+    openCommand.mockClear();
+    commandClose.mockClear();
+    await expect(
+      AcpxRuntimeHost.open(
+        {
+          ...fixture.options,
+          agent: "antigravity",
+          model: "gemini-4-neon-medium",
+          permissionMode: "approve-all",
+          environment: { PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: "not-valid-json" },
+        },
+        fixture.dependencies({
+          openRuntime,
+          verifyInstallation: async (profile) => ({
+            commandDigest: profile.commandDigest,
+            agentServerPackageJsonPath: join(fixture.root, "package.json"),
+            agentRuntimePackageJsonPath: null,
+            openCommand,
+          }),
+        }),
+      ),
+    ).rejects.toThrow();
+
+    expect(openCommand).toHaveBeenCalledOnce();
+    expect(commandClose).toHaveBeenCalledOnce();
+    expect(openRuntime).not.toHaveBeenCalled();
+  });
+
+  it("overlaps Grok openCommand with credential staging, closes fail-closed on credential error, and enables Grok host parking", async () => {
+    expect(acpxProfileSupportsHostParking("grok")).toBe(true);
+    const fixture = await hostFixture();
+    const commandClose = vi.fn(async () => undefined);
+    const openCommand = vi.fn(async () => ({
+      spawn: () => {
+        throw new Error("must not spawn");
+      },
+      close: commandClose,
+    }));
+    const openRuntime = vi.fn(async () => runtimePort());
+
+    await expect(
+      AcpxRuntimeHost.open(
+        {
+          ...fixture.options,
+          agent: "grok",
+          model: "grok-4.7",
+          permissionMode: "approve-all",
+          environment: {},
+        },
+        fixture.dependencies({
+          openRuntime,
+          verifyInstallation: async (profile) => ({
+            commandDigest: profile.commandDigest,
+            agentServerPackageJsonPath: join(fixture.root, "package.json"),
+            agentRuntimePackageJsonPath: null,
+            openCommand,
+          }),
+        }),
+      ),
+    ).rejects.toThrow();
+
+    expect(openCommand).toHaveBeenCalledOnce();
+    expect(commandClose).toHaveBeenCalledOnce();
+    expect(openRuntime).not.toHaveBeenCalled();
+  });
 });
 
 // Runtime lifecycle tests exercise admission and cleanup, not kernel lease

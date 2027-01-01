@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isUniqueViolation } from "../db-errors.js";
+import { isForeignKeyViolation, isUniqueViolation } from "../db-errors.js";
 
 const CONSTRAINT = "issues_open_routine_execution_uq";
 
@@ -47,5 +47,42 @@ describe("isUniqueViolation", () => {
     const looped: { cause?: unknown } = {};
     looped.cause = looped;
     expect(isUniqueViolation(looped, CONSTRAINT)).toBe(false);
+  });
+});
+
+const FK_CONSTRAINT = "issues_checkout_run_id_heartbeat_runs_id_fk";
+
+describe("isForeignKeyViolation", () => {
+  it("matches any foreign-key violation when no constraint is named", () => {
+    expect(isForeignKeyViolation({ cause: { code: "23503" } })).toBe(true);
+  });
+
+  it("matches the named constraint on the error Drizzle wraps around the driver failure", () => {
+    const wrapped = new Error("Failed query: update \"issues\" set \"checkout_run_id\" = $1");
+    (wrapped as { cause?: unknown }).cause = { code: "23503", constraint_name: FK_CONSTRAINT };
+    expect(isForeignKeyViolation(wrapped, FK_CONSTRAINT)).toBe(true);
+  });
+
+  it("matches the node-postgres constraint field and the driver message", () => {
+    expect(isForeignKeyViolation({ code: "23503", constraint: FK_CONSTRAINT }, FK_CONSTRAINT)).toBe(true);
+    expect(isForeignKeyViolation({
+      cause: {
+        code: "23503",
+        message: `insert or update on table "issues" violates foreign key constraint "${FK_CONSTRAINT}"`,
+      },
+    }, FK_CONSTRAINT)).toBe(true);
+  });
+
+  it("ignores a foreign-key violation on a different constraint", () => {
+    expect(isForeignKeyViolation(
+      { cause: { code: "23503", constraint_name: "issues_assignee_agent_id_agents_id_fk" } },
+      FK_CONSTRAINT,
+    )).toBe(false);
+  });
+
+  it("ignores errors that are not foreign-key violations", () => {
+    expect(isForeignKeyViolation({ cause: { code: "23505", constraint_name: FK_CONSTRAINT } }, FK_CONSTRAINT)).toBe(false);
+    expect(isForeignKeyViolation(new Error("boom"), FK_CONSTRAINT)).toBe(false);
+    expect(isForeignKeyViolation(null)).toBe(false);
   });
 });

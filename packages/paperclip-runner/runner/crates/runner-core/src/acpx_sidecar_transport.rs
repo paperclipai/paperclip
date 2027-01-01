@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::credential_write_back::ACPX_AUTH_JSON_FILE_ENV;
 use crate::generated_acpx_sidecar_contract::{
     GeneratedAcpxSidecarCommand, GeneratedAcpxSidecarEventType,
     GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,
@@ -142,10 +143,10 @@ pub struct AcpxSidecarTransport {
 
 // A fresh Pi process verifies and copies its native closure before ACP admission.
 // Reopen/recovery uses the same path. Ordinary sidecar requests retain their bound.
-// A cold Claude session.open exceeded 30 s on a loaded host; it shares Pi's
-// 60 s bound, matching the controller's cold admission budget.
+// Cold Claude and Antigravity session.open handshakes exceeded 30 s on loaded hosts;
+// they share Pi's 60 s bound, matching the controller's cold admission budget.
 fn session_open_timeout(agent: &str, ordinary: Duration) -> Duration {
-    if agent == "pi" || agent == "claude" {
+    if agent == "pi" || agent == "claude" || agent == "antigravity" {
         Duration::from_secs(60)
     } else {
         ordinary
@@ -359,6 +360,7 @@ impl AcpxSidecarTransport {
                 "AWS_DEFAULT_REGION",
                 "AWS_EC2_METADATA_DISABLED",
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+                "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT",
                 "ANTHROPIC_MODEL",
                 "ANTHROPIC_DEFAULT_OPUS_MODEL",
                 "ANTHROPIC_DEFAULT_SONNET_MODEL",
@@ -394,11 +396,41 @@ impl AcpxSidecarTransport {
                 "XDG_CONFIG_HOME",
                 "XDG_DATA_HOME",
                 "XDG_CACHE_HOME",
+                "USER",
+                "LOGNAME",
             ]);
         }
         if agent == "claude" && std::env::var_os("PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME").is_some()
         {
-            keys.push("PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME");
+            keys.extend_from_slice(&["PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME", "USER", "LOGNAME"]);
+        }
+        if std::env::var_os(ACPX_AUTH_JSON_FILE_ENV).is_some_and(|value| !value.is_empty()) {
+            let conflicting: &[&str] = match agent {
+                "codex" => &[
+                    "PAPERCLIP_ACPX_CODEX_AUTH_JSON_SECRET",
+                    "OPENAI_API_KEY",
+                    "CODEX_API_KEY",
+                ],
+                "antigravity" => &[
+                    "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET",
+                    "GEMINI_API_KEY",
+                ],
+                "grok" => &["PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET", "XAI_API_KEY"],
+                _ => {
+                    return Err(LocalRunnerError::invalid(
+                        "Managed credential files require a supported ACPX profile",
+                    ))
+                }
+            };
+            if conflicting
+                .iter()
+                .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+            {
+                return Err(LocalRunnerError::invalid(
+                    "Managed credential file source is ambiguous",
+                ));
+            }
+            keys.push(ACPX_AUTH_JSON_FILE_ENV);
         }
         keys.extend_from_slice(credential_keys);
         // Pi owns a native distribution copy, including a pending refresh at
@@ -461,8 +493,12 @@ impl AcpxSidecarTransport {
         }
     }
 
-    pub(crate) fn bound_requests_by(&mut self, deadline: Option<Instant>) {
-        self.request_deadline = deadline;
+    pub(crate) fn bound_requests_by(&mut self, deadline: Option<Instant>) -> Option<Instant> {
+        std::mem::replace(&mut self.request_deadline, deadline)
+    }
+
+    pub(crate) fn request_deadline(&self) -> Option<Instant> {
+        self.request_deadline
     }
 
     pub fn process_id(&self) -> u32 {
@@ -471,6 +507,30 @@ impl AcpxSidecarTransport {
 
     pub(crate) fn buffered_events(&self) -> impl ExactSizeIterator<Item = &AcpxSidecarEvent> {
         self.buffered_events.iter().map(|(event, _)| event)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffer_events_for_test(&mut self, count: usize) -> Result<(), LocalRunnerError> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.buffered_events.len() < count {
+            let line = self
+                .receive_stdout_line(
+                    deadline.saturating_duration_since(Instant::now()),
+                    "test event readiness",
+                )?
+                .ok_or_else(|| {
+                    LocalRunnerError::invalid("test sidecar frames were not received")
+                })?;
+            match parse_frame(&line)? {
+                ParsedFrame::Event(event) => self.buffer_event(event, line.len())?,
+                ParsedFrame::Response(_) => {
+                    return Err(LocalRunnerError::invalid(
+                        "test sidecar responded before its first request",
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn request(
@@ -627,6 +687,29 @@ impl AcpxSidecarTransport {
         command: GeneratedAcpxSidecarCommand,
         deadline: Instant,
     ) -> Result<Option<Value>, LocalRunnerError> {
+        match self.observe_outcome(command, deadline, false)? {
+            ObservationOutcome::Success(value) => Ok(Some(value)),
+            ObservationOutcome::Rejected(_) | ObservationOutcome::TimedOut(_) => Ok(None),
+        }
+    }
+
+    /// Sends a read-only observation bounded by `deadline`, settling any
+    /// earlier abandoned observation within the same budget without poisoning
+    /// a healthy transport when `deadline` expires.
+    pub(crate) fn observe_within(
+        &mut self,
+        command: GeneratedAcpxSidecarCommand,
+        deadline: Instant,
+    ) -> Result<ObservationOutcome, LocalRunnerError> {
+        self.observe_outcome(command, deadline, true)
+    }
+
+    fn observe_outcome(
+        &mut self,
+        command: GeneratedAcpxSidecarCommand,
+        deadline: Instant,
+        settle_abandoned: bool,
+    ) -> Result<ObservationOutcome, LocalRunnerError> {
         if self.poisoned {
             return Err(LocalRunnerError::invalid(
                 "ACPX sidecar transport is unavailable",
@@ -641,8 +724,38 @@ impl AcpxSidecarTransport {
                 "ACPX observation must be read-only",
             ));
         }
-        if self.abandoned_observation.is_some() || Instant::now() >= deadline {
-            return Ok(None);
+        let deadline = self
+            .request_deadline
+            .map_or(deadline, |bound| bound.min(deadline));
+        if settle_abandoned {
+            if let Some(request_id) = self.abandoned_observation.take() {
+                match self.receive_response(
+                    GeneratedAcpxSidecarCommand::SessionSnapshot,
+                    request_id,
+                    deadline,
+                ) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        self.abandoned_observation = Some(request_id);
+                        return Ok(ObservationOutcome::TimedOut(
+                            self.request_timeout_error(command),
+                        ));
+                    }
+                    Err(error) => {
+                        self.poison();
+                        return Err(error);
+                    }
+                }
+            }
+        } else if self.abandoned_observation.is_some() {
+            return Ok(ObservationOutcome::TimedOut(
+                self.request_timeout_error(command),
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Ok(ObservationOutcome::TimedOut(
+                self.request_timeout_error(command),
+            ));
         }
         let result = self
             .send_request(command, json!({}))
@@ -654,9 +767,13 @@ impl AcpxSidecarTransport {
                 Ok(result)
             });
         match result {
-            Ok(Some(CommandOutcome::Success(value))) => Ok(Some(value)),
-            Ok(Some(CommandOutcome::Rejected { .. })) => Ok(None),
-            Ok(None) => Ok(None),
+            Ok(Some(CommandOutcome::Success(value))) => Ok(ObservationOutcome::Success(value)),
+            Ok(Some(CommandOutcome::Rejected { error, .. })) => {
+                Ok(ObservationOutcome::Rejected(error))
+            }
+            Ok(None) => Ok(ObservationOutcome::TimedOut(
+                self.request_timeout_error(command),
+            )),
             Err(error) => {
                 self.poison();
                 Err(error)
@@ -719,7 +836,11 @@ impl AcpxSidecarTransport {
             return Ok(());
         };
         let command = GeneratedAcpxSidecarCommand::SessionSnapshot;
-        match self.receive_response(command, request_id, Instant::now() + self.request_timeout) {
+        let timeout_at = Instant::now() + self.request_timeout;
+        let deadline = self
+            .request_deadline
+            .map_or(timeout_at, |bound| bound.min(timeout_at));
+        match self.receive_response(command, request_id, deadline) {
             Ok(Some(_)) => Ok(()),
             result => {
                 self.poison();
@@ -829,6 +950,7 @@ impl AcpxSidecarTransport {
                     let tool_call_retired = command == GeneratedAcpxSidecarCommand::ToolResolve
                         && error.code == "ACPX_TOOL_CALL_STALE";
                     let classification = response_error_classification(&error);
+                    let sidecar_rejection = sidecar_rejection_detail(command.as_str(), &error);
                     return Ok(Some(CommandOutcome::Rejected { tool_call_retired, error: LocalRunnerError::invalid(
                         format!(
                             "ACPX sidecar command {} was rejected (retryable={}, classification={})",
@@ -840,7 +962,8 @@ impl AcpxSidecarTransport {
                     .with_command_rejection(Some(CommandRejection {
                         command: command.as_str(),
                         classification,
-                    })), resume_required }));
+                    }))
+                    .with_sidecar_rejection(Some(sidecar_rejection)), resume_required }));
                 }
             }
         }
@@ -973,6 +1096,10 @@ impl AcpxSidecarTransport {
         }
     }
 
+    pub(crate) fn is_usable(&mut self) -> bool {
+        !self.poisoned && self.exited_error("session check").is_none()
+    }
+
     fn closed_error(&mut self, stage: &str) -> LocalRunnerError {
         self.drain_diagnostics(Duration::from_millis(20));
         let suffix = self.diagnostic_suffix();
@@ -1053,6 +1180,12 @@ impl AcpxSidecarTransport {
         self.buffered_event_bytes = 0;
         let _ = self.process.terminate_group();
     }
+}
+
+pub(crate) enum ObservationOutcome {
+    Success(Value),
+    Rejected(LocalRunnerError),
+    TimedOut(LocalRunnerError),
 }
 
 enum CommandOutcome {
@@ -1289,6 +1422,50 @@ fn typed_provider_classification(error: &ResponseError) -> Option<&'static str> 
 pub(crate) const ANTIGRAVITY_SAVED_STATE_INCOMPATIBLE: &str =
     "antigravity_saved_state_incompatible";
 
+const SIDECAR_REJECTION_MESSAGE_CHARS: usize = 512;
+
+/// The sidecar's own code and its (sidecar-redacted) message, for operators
+/// reading the failed command. The rejection text itself stays closed; a
+/// provider cause travels only in `providerFailure`, so its message is never
+/// copied here. A sidecar message that differs from that cause is operator
+/// detail (for example the models a provider offered) and is kept.
+fn sidecar_rejection_detail(command: &str, error: &ResponseError) -> Value {
+    let code = if !error.code.is_empty()
+        && error.code.len() <= 96
+        && error
+            .code
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+    {
+        error.code.as_str()
+    } else {
+        "invalid_code"
+    };
+    let mut detail = json!({ "command": command, "code": code });
+    let cause_message =
+        validated_provider_failure(error.provider_failure.clone()).and_then(|cause| {
+            cause
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    if cause_message.as_deref() != Some(error.message.as_str()) {
+        let message: String = crate::durable::redact_sensitive_text_values(&error.message)
+            .chars()
+            .filter(|character| {
+                !character.is_control()
+                    && !matches!(character, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+            .take(SIDECAR_REJECTION_MESSAGE_CHARS)
+            .collect();
+        let message = message.trim();
+        if !message.is_empty() {
+            detail["message"] = json!(message);
+        }
+    }
+    detail
+}
+
 fn response_error_classification(error: &ResponseError) -> &'static str {
     match error.code.as_str() {
         "GROK_EFFORT_ACKNOWLEDGEMENT_MISSING" => return "grok_effort_acknowledgement_missing",
@@ -1324,6 +1501,7 @@ fn response_error_classification(error: &ResponseError) -> &'static str {
         "AGENT_STARTUP_FAILED.OTHER" => return "agent_startup_other",
         "AGENT_DISCONNECTED" => return "agent_disconnected",
         "ACPX_TOOL_CALL_STALE" => return "provider_tool_call_retired",
+        "ACPX_TURN_SETTLED" => return "active_turn_settled",
         "AUTH_REQUIRED" => return "authentication_required",
         "COPILOT_AUTH_REQUIRED" => return "authentication_required",
         "COPILOT_INSTALLATION_INVALID" => return "agent_installation_invalid",
@@ -1359,6 +1537,15 @@ fn response_error_classification(error: &ResponseError) -> &'static str {
         "ACPX_MODEL_SELECTION_UNAVAILABLE" => return "model_selection_unavailable",
         "ACPX_EFFECTIVE_MODEL_MISMATCH" => return "effective_model_mismatch",
         "ANTIGRAVITY_SAVED_STATE_INCOMPATIBLE" => return ANTIGRAVITY_SAVED_STATE_INCOMPATIBLE,
+        // A typed /swarm refusal: the request cannot run as sent, so it waits for the user.
+        "ANTIGRAVITY_SWARM_UNAVAILABLE" => return "antigravity_swarm_unavailable",
+        "ANTIGRAVITY_SWARM_SIGN_IN_REQUIRED" => return "antigravity_swarm_sign_in_required",
+        "ANTIGRAVITY_SWARM_RECEIPT_MISMATCH" => return "antigravity_swarm_receipt_mismatch",
+        "ANTIGRAVITY_SWARM_WORKSPACE_ESCAPE" => return "antigravity_swarm_workspace_escape",
+        "ANTIGRAVITY_SWARM_HELPERS_TIMEOUT" => return "antigravity_swarm_helpers_timeout",
+        "ACPX_CANDIDATE_ADMISSION_INVALID" => return "candidate_admission_invalid",
+        // Runner and sidecar disagree on the request contract (a version skew or a missing field).
+        "ACPX_SIDECAR_REQUEST_INVALID" => return "sidecar_request_invalid",
         _ => {}
     }
     match error.message.as_str() {
@@ -1532,9 +1719,9 @@ mod tests {
     }
 
     #[test]
-    fn only_pi_and_claude_cold_open_get_the_longer_admission_budget() {
+    fn only_pi_claude_and_antigravity_cold_open_get_the_longer_admission_budget() {
         let ordinary = Duration::from_secs(30);
-        for agent in ["pi", "claude"] {
+        for agent in ["pi", "claude", "antigravity"] {
             assert_eq!(
                 session_open_timeout(agent, ordinary),
                 Duration::from_secs(60)
@@ -1595,6 +1782,7 @@ mod tests {
             ("ACPX_RUNTIME_PACKAGE_MISSING", "runtime_package_missing"),
             ("ACPX_TOOL_CALL_STALE", "provider_tool_call_retired"),
             ("ACPX_TOOL_CALL_STALE_EXTRA", "unclassified"),
+            ("ACPX_TURN_SETTLED", "active_turn_settled"),
             ("COPILOT_AUTH_REQUIRED", "authentication_required"),
             ("COPILOT_ENTITLEMENT_DENIED", "provider_entitlement_denied"),
             ("COPILOT_MODEL_UNAVAILABLE", "requested_model_unsupported"),

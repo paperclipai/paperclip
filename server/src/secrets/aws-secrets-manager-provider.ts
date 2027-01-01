@@ -873,6 +873,17 @@ function awsProviderSafeMessage(code: SecretProviderClientErrorCode): string {
   }
 }
 
+export function readAwsSecretsManagerOutage(error: unknown): { message: string; operation: string } | null {
+  if (
+    error instanceof SecretProviderClientError &&
+    error.provider === "aws_secrets_manager" &&
+    error.code === "provider_unavailable"
+  ) {
+    return { message: awsProviderSafeMessage("provider_unavailable"), operation: error.operation };
+  }
+  return null;
+}
+
 function normalizeAwsError(operation: string, error: unknown): never {
   if (error instanceof SecretProviderClientError) {
     throw error;

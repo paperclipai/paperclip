@@ -6,7 +6,6 @@ import {
   issues,
   type Db,
 } from "@paperclipai/db";
-import { redactQuarantinedBodyForHigherTrust } from "./source-trust.js";
 
 /** Read the task's durable plan before constructing any provider's assignment. */
 export async function getTaskPlanContext(input: {
@@ -49,7 +48,5 @@ export async function getTaskPlanContext(input: {
       ),
     )
     .then((rows) => rows[0] ?? null);
-  return plan && !input.exposeLowTrustRaw
-    ? redactQuarantinedBodyForHigherTrust(plan)
-    : plan;
+  return plan;
 }

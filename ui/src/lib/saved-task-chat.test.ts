@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import type { Issue, IssueRecentComments } from "@paperclipai/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/api/client";
@@ -12,6 +12,7 @@ import {
   clearPersistedQueryCache,
   isRestoredSavedRead,
   QUERY_CACHE_MAX_AGE,
+  recordTaskOpen,
   QUERY_CACHE_PREFIX,
   SAVED_TASK_CHAT_MAX_BYTES,
   SAVED_TASK_CHAT_MAX_COMMENTS,
@@ -117,6 +118,35 @@ describe("saved first chat frame of a recently opened task", () => {
     }
   });
 
+  it("retains settled history and retry details while waiting for current run presence", () => {
+    const liveKey = queryKeys.issues.liveRuns("ABC-1");
+    const activeKey = queryKeys.issues.activeRun("ABC-1");
+    const historyKey = recentIssueRunWindowQueryKey("ABC-1");
+    const done = { runId: "done", status: "succeeded" };
+    const retry = { runId: "retry", status: "scheduled_retry" };
+    const queued = { runId: "queued", status: "queued" };
+    const running = { id: "current", status: "running" };
+    const storage = savedPage((client) => {
+      openTask(client, 1);
+      client.setQueryData(liveKey, [running]);
+      client.setQueryData(activeKey, running);
+      client.setQueryData(historyKey, {
+        runs: [{ runId: running.id, status: running.status }, done],
+        omittedRecentRuns: [queued, retry], hasEarlierRuns: true, earlierRun: queued,
+      });
+    });
+    const { client } = page(storage);
+    expect(client.getQueryData(liveKey)).toEqual([]);
+    expect(client.getQueryData(activeKey)).toBeNull();
+    expect(client.getQueryData(historyKey)).toEqual({
+      runs: [done], omittedRecentRuns: [retry], hasEarlierRuns: true, earlierRun: null,
+    });
+    for (const key of [liveKey, activeKey, historyKey]) {
+      expect(isRestoredSavedRead(client, key)).toBe(true);
+      expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+    }
+  });
+
   it("recognises exactly the first-frame reads", () => {
     expect(taskChatFirstFrameRef(commentsKey("ABC-1"))).toBe("ABC-1");
     expect(taskChatFirstFrameRef([...issueCommentInputFactsQueryKey("ABC-1"), "batch", ["c"]])).toBe("ABC-1");
@@ -147,6 +177,69 @@ describe("saved first chat frame of a recently opened task", () => {
       for (const n of [2, 21]) expect(client.getQueryData(commentsKey(`ABC-${n}`))).toBeDefined();
     });
 
+    it("keeps a task the user opened over newer tasks a list only preloaded, across loads", async () => {
+      const storage = new MemoryStorage();
+      const first = page(storage);
+      signIn(first.client);
+      openTask(first.client, 1, { updatedAt: Date.now() - 30_000 });
+      recordTaskOpen(first.client, task(1));
+      const stops = Array.from({ length: 25 }, (_, index) => {
+        const preloaded = openTask(first.client, 100 + index);
+        return new QueryObserver(first.client, { queryKey: coreKey(preloaded.identifier), enabled: false }).subscribe(() => {});
+      });
+      first.handle.flush();
+      for (const stop of stops) stop();
+      expect(storage.text()).toContain("comment-1-0");
+
+      const second = page(storage);
+      await second.client.fetchQuery({ queryKey: queryKeys.auth.session, queryFn: async () => session("alice") });
+      signIn(second.client);
+      for (let n = 200; n < 225; n += 1) openTask(second.client, n);
+      second.handle.flush();
+      expect(storage.text()).toContain("comment-1-0");
+      expect(page(storage).client.getQueryData(commentsKey("ABC-1"))).toBeDefined();
+    });
+
+    it("ranks a task opened by a lowercase identifier as opened", () => {
+      const storage = new MemoryStorage();
+      const first = page(storage);
+      signIn(first.client);
+      const opened = task(1);
+      first.client.setQueryData(coreKey("abc-1"), opened, { updatedAt: Date.now() - 30_000 });
+      first.client.setQueryData(commentsKey("abc-1"), recentComments(1), { updatedAt: Date.now() - 30_000 });
+      recordTaskOpen(first.client, opened);
+      for (let n = 100; n < 125; n += 1) openTask(first.client, n);
+      first.handle.flush();
+      expect(page(storage).client.getQueryData(commentsKey("abc-1"))).toBeDefined();
+    });
+
+    it("never carries one user's opened tasks into another user's record", async () => {
+      const storage = new MemoryStorage();
+      const { client, handle } = page(storage);
+      signIn(client, "alice");
+      recordTaskOpen(client, openTask(client, 1));
+      handle.flush();
+      expect(JSON.parse(storage.getItem(`${QUERY_CACHE_PREFIX}alice:${COMPANY}`)!).visits).toHaveProperty(task(1).id);
+      await client.fetchQuery({ queryKey: queryKeys.auth.session, queryFn: async () => session("bob") });
+      signIn(client, "bob");
+      openTask(client, 1);
+      handle.flush();
+      expect(JSON.parse(storage.getItem(`${QUERY_CACHE_PREFIX}bob:${COMPANY}`)!).visits).toEqual({});
+    });
+
+    it("forgets when a refused task was opened", async () => {
+      const storage = new MemoryStorage();
+      const { client, handle } = page(storage);
+      signIn(client);
+      recordTaskOpen(client, openTask(client, 1));
+      recordTaskOpen(client, openTask(client, 2));
+      await client.fetchQuery({ queryKey: coreKey("ABC-1"), queryFn: async () => { throw new ApiError("Forbidden", 403, null); } }).catch(() => {});
+      handle.flush();
+      const visits = JSON.parse(storage.getItem(`${QUERY_CACHE_PREFIX}alice:${COMPANY}`)!).visits;
+      expect(visits).not.toHaveProperty(task(1).id);
+      expect(visits).toHaveProperty(task(2).id);
+    });
+
     it("skips a task whose chat exceeds the per-task budget and keeps its record", () => {
       const huge = recentComments(1, 3, "x".repeat(SAVED_TASK_CHAT_MAX_TASK_BYTES));
       const storage = savedPage((client) => { openTask(client, 1, { comments: huge }); openTask(client, 2); });
@@ -154,6 +247,51 @@ describe("saved first chat frame of a recently opened task", () => {
       expect(client.getQueryData(coreKey("ABC-1"))).toBeDefined();
       expect(client.getQueryData(commentsKey("ABC-1"))).toBeUndefined();
       expect(client.getQueryData(commentsKey("ABC-2"))).toBeDefined();
+    });
+
+    it("trims verbose multi-comment conversations to the newest tail that fits the byte budget", () => {
+      // 40 comments x 6 KB = ~240 KB (> 144 KB comments budget), but each comment is small.
+      // Trimming from the oldest end keeps the newest tail for frame-0 warm-reload paint.
+      const verbose = recentComments(1, 40, "m".repeat(6 * 1024));
+      const storage = savedPage((client) => { openTask(client, 1, { comments: verbose }); });
+      const { client } = page(storage);
+      const restored = client.getQueryData<{ comments: Array<{ id: string }>; hasMore: boolean; oldestCommentId: string | null }>(commentsKey("ABC-1"));
+      expect(restored).toBeDefined();
+      expect(restored!.comments.length).toBeGreaterThan(10);
+      expect(restored!.comments.length).toBeLessThan(40);
+      expect(restored!.comments.at(-1)?.id).toBe("comment-1-39");
+      expect(restored!.hasMore).toBe(true);
+      expect(restored!.oldestCommentId).toBe(restored!.comments[0]?.id);
+    });
+
+    it("saves a full comment window beside heavy run and interaction data", () => {
+      const interactions = [{ id: "interaction-1", detail: "i".repeat(120 * 1024) }];
+      const storage = savedPage((client) => {
+        openTask(client, 1, { comments: recentComments(1, 40, "m".repeat(3 * 1024)) });
+        client.setQueryData(queryKeys.issues.interactions("ABC-1"), interactions);
+      });
+      const { client } = page(storage);
+      expect(client.getQueryData(queryKeys.issues.interactions("ABC-1"))).toEqual(interactions);
+      expect(client.getQueryData<{ comments: unknown[] }>(commentsKey("ABC-1"))!.comments).toHaveLength(40);
+    });
+
+    it("keeps the newest comments when the other reads leave too little room for all of them", () => {
+      const interactions = [{ id: "interaction-1", detail: "i".repeat(SAVED_TASK_CHAT_MAX_TASK_BYTES - 100 * 1024) }];
+      const omitted = [{ id: "omitted-run", detail: "o".repeat(20 * 1024) }];
+      const storage = savedPage((client) => {
+        openTask(client, 1, { comments: recentComments(1, 40, "m".repeat(3 * 1024)) });
+        client.setQueryData(queryKeys.issues.interactions("ABC-1"), interactions);
+        client.setQueryData(recentIssueRunWindowQueryKey("ABC-1"), { runs: [{ id: "run-1" }], omittedRecentRuns: omitted });
+      });
+      const { client } = page(storage);
+      const restored = client.getQueryData<{ comments: Array<{ id: string }>; hasMore: boolean; oldestCommentId: string | null }>(commentsKey("ABC-1"))!;
+      expect(restored.comments.length).toBeGreaterThan(10);
+      expect(restored.comments.length).toBeLessThan(40);
+      expect(restored.comments.at(-1)?.id).toBe("comment-1-39");
+      expect(restored.hasMore).toBe(true);
+      expect(restored.oldestCommentId).toBe(restored.comments[0]?.id);
+      expect(client.getQueryData(queryKeys.issues.interactions("ABC-1"))).toEqual(interactions);
+      expect(client.getQueryData(recentIssueRunWindowQueryKey("ABC-1"))).toEqual({ runs: [{ id: "run-1" }] });
     });
 
     it("stops at the total budget, newest tasks first", () => {

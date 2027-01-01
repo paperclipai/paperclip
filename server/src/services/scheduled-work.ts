@@ -11,8 +11,12 @@ export function registerScheduledWork(
     nextAgentTimerAt: () => Promise<number | null>;
     tickIssueMonitors: (signal: AbortSignal) => Promise<unknown>;
     nextIssueMonitorAt: () => Promise<number | null>;
+    tickIssueTimers?: (signal: AbortSignal) => Promise<unknown>;
+    nextIssueTimerAt?: () => Promise<number | null>;
     tickRoutines: (signal: AbortSignal) => Promise<unknown>;
     nextRoutineRunAt: () => Promise<number | null>;
+    tickCoordinationDeadlines?: (signal: AbortSignal) => Promise<unknown>;
+    nextCoordinationDeadlineAt?: () => Promise<number | null>;
     canRun: () => boolean;
   },
 ) {
@@ -22,6 +26,15 @@ export function registerScheduledWork(
     canRun: options.canRun,
     retryMs: options.retryMs,
   });
+  const coordination =
+    options.tickCoordinationDeadlines && options.nextCoordinationDeadlineAt
+      ? registerDeadlineWork(coordinator, DELIVERY_QUEUES.coordinationDeadlines, {
+          run: options.tickCoordinationDeadlines,
+          next: options.nextCoordinationDeadlineAt,
+          canRun: options.canRun,
+          retryMs: options.retryMs,
+        })
+      : null;
   const monitors = registerDeadlineWork(coordinator, DELIVERY_QUEUES.issueMonitors, {
     run: options.tickIssueMonitors,
     next: options.nextIssueMonitorAt,
@@ -29,6 +42,16 @@ export function registerScheduledWork(
     retryMs: options.retryMs,
     notificationCoalesceMs: options.retryMs,
   });
+  const issueTimers =
+    options.tickIssueTimers && options.nextIssueTimerAt
+      ? registerDeadlineWork(coordinator, DELIVERY_QUEUES.issueTimers, {
+          run: options.tickIssueTimers,
+          next: options.nextIssueTimerAt,
+          canRun: () => options.canRun() && readTaskDrain(new Date()) === null,
+          retryMs: options.retryMs,
+          notificationCoalesceMs: options.retryMs,
+        })
+      : null;
   const timers = registerDeadlineWork(coordinator, DELIVERY_QUEUES.agentTimers, {
     run: options.tickAgentTimers,
     next: options.nextAgentTimerAt,
@@ -37,5 +60,5 @@ export function registerScheduledWork(
     notificationCoalesceMs: options.retryMs,
     minimumSpacingMs: options.retryMs,
   });
-  return { routines, monitors, timers };
+  return { routines, monitors, issueTimers, timers, coordination };
 }

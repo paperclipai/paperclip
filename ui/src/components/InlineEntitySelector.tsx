@@ -26,7 +26,9 @@ interface InlineEntitySelectorProps {
   emptyMessage: string;
   onChange: (id: string) => void;
   onConfirm?: () => void;
+  id?: string;
   className?: string;
+  contentClassName?: string;
   renderTriggerValue?: (option: InlineEntityOption | null) => ReactNode;
   renderOption?: (option: InlineEntityOption, isSelected: boolean) => ReactNode;
   recentOptionIds?: string[];
@@ -46,6 +48,8 @@ interface InlineEntitySelectorProps {
   mobileTitle?: string;
   /** Own the scroll lock when this picker portals outside a parent dialog. */
   modal?: boolean;
+  /** Optional callback notified when the popover open state changes. */
+  onOpenChange?: (open: boolean) => void;
 }
 
 const EMPTY_RECENT_OPTION_IDS: string[] = [];
@@ -83,7 +87,9 @@ export const InlineEntitySelector = forwardRef<HTMLButtonElement, InlineEntitySe
       emptyMessage,
       onChange,
       onConfirm,
+      id,
       className,
+      contentClassName,
       renderTriggerValue,
       renderOption,
       recentOptionIds = EMPTY_RECENT_OPTION_IDS,
@@ -95,10 +101,21 @@ export const InlineEntitySelector = forwardRef<HTMLButtonElement, InlineEntitySe
       contentStyle,
       mobileTitle,
       modal = false,
+      onOpenChange,
     },
     ref,
   ) {
     const [open, setOpen] = useState(false);
+    const openRef = useRef(false);
+    const updateOpen = useCallback(
+      (next: boolean) => {
+        if (openRef.current === next) return;
+        openRef.current = next;
+        setOpen(next);
+        onOpenChange?.(next);
+      },
+      [onOpenChange],
+    );
     const [query, setQuery] = useState("");
     const [highlightedIndex, setHighlightedIndex] = useState(0);
     const mobileSelectorModal = useMobileSelectorModal();
@@ -150,7 +167,7 @@ export const InlineEntitySelector = forwardRef<HTMLButtonElement, InlineEntitySe
       const option = filteredOptions[index] ?? filteredOptions[0];
       if (option) onChange(option.id);
       shouldPreventCloseAutoFocusRef.current = moveNext;
-      setOpen(false);
+      updateOpen(false);
       setQuery("");
       if (moveNext && onConfirm) {
         requestAnimationFrame(() => {
@@ -167,13 +184,14 @@ export const InlineEntitySelector = forwardRef<HTMLButtonElement, InlineEntitySe
         open={open}
         onOpenChange={(next) => {
           if (disabled) return;
-          setOpen(next);
+          updateOpen(next);
           if (!next) setQuery("");
         }}
       >
         <PopoverTrigger asChild>
           <button
             ref={ref}
+            id={id}
             type="button"
             disabled={disabled}
             data-testid={triggerTestId}
@@ -185,7 +203,7 @@ export const InlineEntitySelector = forwardRef<HTMLButtonElement, InlineEntitySe
             onPointerDown={() => { isPointerDownRef.current = true; }}
             onFocus={() => {
               if (disabled) return;
-              if (openOnFocus && !isPointerDownRef.current && !suppressNextTriggerFocusRef.current) setOpen(true);
+              if (openOnFocus && !isPointerDownRef.current && !suppressNextTriggerFocusRef.current) updateOpen(true);
               isPointerDownRef.current = false;
               suppressNextTriggerFocusRef.current = false;
             }}
@@ -201,7 +219,7 @@ export const InlineEntitySelector = forwardRef<HTMLButtonElement, InlineEntitySe
           align="start"
           side="bottom"
           collisionPadding={16}
-          className="w-(--sz-calc-6) p-1"
+          className={cn("w-(--sz-calc-6) p-1", contentClassName)}
           disablePortal={disablePortal && !mobileSelectorModal}
           style={{ ...mobileViewportStyle, ...contentStyle }}
           onOpenAutoFocus={(event) => {
@@ -230,7 +248,7 @@ export const InlineEntitySelector = forwardRef<HTMLButtonElement, InlineEntitySe
               aria-label="Close selector"
               onClick={() => {
                 shouldPreventCloseAutoFocusRef.current = true;
-                setOpen(false);
+                updateOpen(false);
               }}
             >
               <X className="size-5" />
@@ -279,7 +297,7 @@ export const InlineEntitySelector = forwardRef<HTMLButtonElement, InlineEntitySe
                 if (event.key === "Escape") {
                   event.preventDefault();
                   event.stopPropagation();
-                  setOpen(false);
+                  updateOpen(false);
                 }
               }}
             />

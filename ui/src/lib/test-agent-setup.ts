@@ -1,10 +1,8 @@
-import type { AdapterEnvironmentTestResult } from "@paperclipai/shared";
-import { ADAPTER_AUTH_MISSING_CHECK_CODE } from "@paperclipai/shared";
+import type { AdapterEnvironmentTestResult, Environment } from "@paperclipai/shared";
+import { ADAPTER_AUTH_MISSING_CHECK_CODE, isEnvironmentDriverSupportedForAdapter } from "@paperclipai/shared";
 import { agentsApi } from "../api/agents";
 
-/** Readiness alone does not authenticate a provider. Reuse the provider's key
- * verification when present, otherwise retain the existing CLI hello probe. */
-export async function testAgentSetup(input: {
+export type TestAgentSetupInput = {
   companyId: string;
   agentId?: string;
   adapterType: string;
@@ -14,7 +12,36 @@ export async function testAgentSetup(input: {
   aiConnection?: import("@paperclipai/shared").AiRuntimeConnectionBinding;
   testCredentials?: Record<string, string>;
   environmentId: string | null;
-}): Promise<AdapterEnvironmentTestResult> {
+  environmentDriver?: Environment["driver"] | null;
+};
+
+function shouldSkipLegacyProviderProbe(
+  input: Pick<TestAgentSetupInput, "aiConnection" | "environmentDriver" | "providerAdapter">,
+  runtime: AdapterEnvironmentTestResult,
+): boolean {
+  if (input.aiConnection?.mode === "router") return true;
+  if (!["claude_local", "codex_local", "grok_local"].includes(input.providerAdapter)) return true;
+  if (
+    input.environmentDriver &&
+    !isEnvironmentDriverSupportedForAdapter(input.providerAdapter, input.environmentDriver)
+  ) {
+    return true;
+  }
+  if (runtime.status === "fail") return true;
+  return runtime.checks.some(
+    (check) =>
+      check.code.startsWith("environment_") ||
+      check.code === ADAPTER_AUTH_MISSING_CHECK_CODE ||
+      check.code.includes("hello_probe") ||
+      check.code === "ai_connection_api_key_reverified",
+  );
+}
+
+/** Readiness alone does not authenticate a provider. Reuse the provider's key
+ * verification when present, otherwise retain the existing CLI hello probe. */
+export async function testAgentSetup(
+  input: TestAgentSetupInput,
+): Promise<AdapterEnvironmentTestResult> {
   const payload = {
     ...(input.runner ? { runner: input.runner } : {}),
     ...(input.agentId ? { agentId: input.agentId } : {}),
@@ -28,17 +55,7 @@ export async function testAgentSetup(input: {
     input.adapterType,
     payload,
   );
-  if (
-    input.aiConnection?.mode === "router" ||
-    runtime.checks.some(check => check.code.startsWith("environment_agent_")) ||
-    runtime.status === "fail" ||
-    runtime.checks.some(
-      (check) => check.code === ADAPTER_AUTH_MISSING_CHECK_CODE,
-    ) ||
-    runtime.checks.some((check) => check.code.includes("hello_probe") || check.code === "ai_connection_api_key_reverified") ||
-    !["claude_local", "codex_local", "grok_local"].includes(input.providerAdapter)
-  )
-    return runtime;
+  if (shouldSkipLegacyProviderProbe(input, runtime)) return runtime;
   const provider = await agentsApi.testEnvironment(
     input.companyId,
     input.providerAdapter,

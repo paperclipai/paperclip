@@ -17,6 +17,8 @@ export const folderSchema = z.object({
   path: z.string().min(1),
   depth: z.number().int().min(1),
   color: z.string().nullable(),
+  visibility: z.enum(["open", "private"]).optional(),
+  ownerTeamId: z.string().guid().nullable().optional(),
   position: z.number().int(),
   createdAt: z.coerce.date(),
   updatedAt: z.coerce.date(),
@@ -39,6 +41,8 @@ export const createFolderSchema = z.object({
   name: z.string().trim().min(1).max(120),
   slug: folderSlugSchema.optional().nullable(),
   color: z.string().trim().min(1).max(80).optional().nullable(),
+  visibility: z.enum(["open", "private"]).optional(),
+  ownerTeamId: z.string().guid().optional().nullable(),
   position: z.number().int().min(0).optional().nullable(),
 });
 
@@ -46,6 +50,8 @@ export const updateFolderSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
   slug: folderSlugSchema.optional(),
   color: z.string().trim().min(1).max(80).optional().nullable(),
+  visibility: z.enum(["open", "private"]).optional(),
+  ownerTeamId: z.string().guid().optional().nullable(),
   position: z.number().int().min(0).optional(),
 }).refine((value) => Object.keys(value).length > 0, {
   message: "At least one folder field is required",

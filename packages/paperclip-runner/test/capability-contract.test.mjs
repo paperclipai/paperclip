@@ -18,10 +18,10 @@ test("generated Capability inventory has full source coverage", async () => {
     readRows("eval-traceability.yaml"),
   ]);
 
-  assert.equal(capabilities.length, 161);
-  assert.equal(capabilities.filter(row => row.sourceAnchor.startsWith("skills/paperclip/references/issue-documents.md#")).length, 3);
-  assert.equal(tools.length, 42);
-  assert.equal(evals.length, 106);
+  assert.equal(capabilities.length, 165);
+  assert.equal(capabilities.filter(row => row.sourceAnchor.startsWith("skills/paperclip/references/issue-documents.md#")).length, 5);
+  assert.equal(tools.length, 43);
+  assert.equal(evals.length, 103);
   assert.equal(new Set(evals.map((row) => row.group)).size, 16);
   for (const row of [...capabilities, ...tools, ...evals]) {
     assert.match(row.sourceAnchor, /\S/);
@@ -62,5 +62,5 @@ test("both capability inventories cover every declared skill source", async () =
     assert.ok(generated.some(row => row.sourceAnchor.startsWith(`${source}#`)), `Missing generated source ${source}`);
     assert.ok(normative.rows.some(row => row.sourceAnchor.startsWith(`${source}:`)), `Missing normative source ${source}`);
   }
-  assert.equal(normative.rows.filter(row => row.sourceAnchor.startsWith("skills/paperclip/references/issue-documents.md:")).length, 3);
+  assert.equal(normative.rows.filter(row => row.sourceAnchor.startsWith("skills/paperclip/references/issue-documents.md:")).length, 5);
 });

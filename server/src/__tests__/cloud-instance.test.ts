@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  cloudTenantServerCallHeaders,
   getCloudStackContext,
   isCloudManagedInstance,
-  isCloudStagingInstance,
   type CloudInstanceEnv,
 } from "../services/cloud-instance.js";
 
@@ -34,29 +34,25 @@ describe("isCloudManagedInstance", () => {
   });
 });
 
-describe("isCloudStagingInstance", () => {
-  it("requires both a managed instance and a provisioner-owned staging hostname", () => {
-    expect(isCloudStagingInstance({
-      PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token",
-      PAPERCLIP_PRIMARY_HOST: " team.staging.paperclip.app ",
-    })).toBe(true);
-    expect(isCloudStagingInstance({
-      PAPERCLIP_MANAGED_CONFIG: "managed-document",
-      PAPERCLIP_PRIMARY_HOST: "team.staging.paperclip.app",
-    })).toBe(true);
-    expect(isCloudStagingInstance({ PAPERCLIP_PRIMARY_HOST: "team.staging.paperclip.app" })).toBe(false);
+describe("cloudTenantServerCallHeaders", () => {
+  it("presents the shared token and, when issued, this workspace's own credential", () => {
+    expect(cloudTenantServerCallHeaders({})).toBeNull();
+    expect(cloudTenantServerCallHeaders({ PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "shared" })).toEqual({
+      authorization: "Bearer shared",
+    });
+    expect(cloudTenantServerCallHeaders({
+      PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "shared",
+      PAPERCLIP_CLOUD_TENANT_STACK_TOKEN: " own ",
+    })).toEqual({ authorization: "Bearer shared", "x-paperclip-cloud-tenant-stack-token": "own" });
+    expect(cloudTenantServerCallHeaders({ PAPERCLIP_CLOUD_TENANT_STACK_TOKEN: "own" })).toEqual({
+      authorization: "Bearer own",
+      "x-paperclip-cloud-tenant-stack-token": "own",
+    });
   });
 
-  it.each([undefined, "", "team.paperclip.app", "localhost", "staging.example.com", "team.staging.paperclip.app.evil.com"])(
-    "keeps production restrictions with primary host %s",
-    (primaryHost) => {
-      expect(isCloudStagingInstance({
-        PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token",
-        PAPERCLIP_PRIMARY_HOST: primaryHost,
-        NODE_ENV: "development",
-      })).toBe(false);
-    },
-  );
+  it("treats a per-workspace credential alone as a managed Cloud signal", () => {
+    expect(isCloudManagedInstance({ PAPERCLIP_CLOUD_TENANT_STACK_TOKEN: "own" })).toBe(true);
+  });
 });
 
 describe("getCloudStackContext", () => {

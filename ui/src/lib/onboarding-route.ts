@@ -211,6 +211,30 @@ export function shouldRedirectCompanylessRouteToOnboarding(params: {
 export function isOnboardingWizardActive(params: {
   onboardingOpen: boolean;
   routeDismissed: boolean;
+  /**
+   * Whether the onboarding wizard can actually open for the current route
+   * (`resolveRouteOnboardingOptions(...) !== null`). Defaults to `true` when
+   * omitted. When `false` (for example on `/onboarding` with 0 companies and
+   * `companyCreation.mode !== "local"`), the wizard renders nothing so the
+   * route launcher stays visible instead of showing a blank page.
+   */
+  routeWizardWillOpen?: boolean;
 }): boolean {
-  return params.onboardingOpen || !params.routeDismissed;
+  return params.onboardingOpen || (!params.routeDismissed && params.routeWizardWillOpen !== false);
+}
+
+/**
+ * Whether the full-screen onboarding wizard overlay is currently covering the
+ * viewport — either opened explicitly via DialogContext or auto-opened on an
+ * onboarding route and not yet dismissed.
+ */
+export function isOnboardingOverlayVisible(params: {
+  onboardingOpen: boolean;
+  onboardingRouteDismissed: boolean;
+  pathname: string;
+}): boolean {
+  return (
+    params.onboardingOpen ||
+    (!params.onboardingRouteDismissed && isOnboardingPath(params.pathname))
+  );
 }

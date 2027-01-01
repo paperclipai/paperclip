@@ -1,3 +1,4 @@
+import type { CompanyArtifactMediaKind } from "./artifact.js";
 import type { IssueDisplayStatus, IssuePriority, IssueStatus } from "../constants.js";
 import type { IssueBlockerAttention } from "./issue.js";
 
@@ -53,7 +54,7 @@ export interface CompanySearchIssueSummary {
 export interface CompanySearchArtifactSummary {
   id: string;
   source: "document" | "attachment" | "work_product";
-  mediaKind: "image" | "video" | "text" | "document" | "file" | "empty";
+  mediaKind: CompanyArtifactMediaKind;
   issueId: string;
   issueIdentifier: string;
   issueTitle: string;

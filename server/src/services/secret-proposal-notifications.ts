@@ -9,6 +9,7 @@ type ProposalResolutionNotification = {
   originIssueId: string | null;
   kind: string;
   proposedName: string | null;
+  selfEnvVarName?: string | null;
   configPath: string | null;
 };
 
@@ -27,8 +28,15 @@ export async function notifySecretProposalResolution(input: {
     const subject = input.proposal.kind === "secret"
       ? `secret proposal \`${input.proposal.proposedName ?? "unnamed"}\``
       : `binding proposal \`${input.proposal.configPath ?? "unknown"}\``;
-    const configPath = input.proposal.kind === "binding"
-      ? `\n- New config path: \`${input.proposal.configPath ?? "unknown"}\`\n- Verify: \`GET /api/agents/me/secrets\``
+    const resolvedConfigPath = input.status === "approved"
+      ? input.proposal.kind === "binding"
+        ? (input.proposal.configPath ?? "unknown")
+        : input.proposal.selfEnvVarName
+          ? `env.${input.proposal.selfEnvVarName}`
+          : null
+      : null;
+    const configPath = resolvedConfigPath
+      ? `\n- New config path: \`${resolvedConfigPath}\`\n- Verify: \`GET /api/agents/me/secrets\``
       : "";
     const reason = input.reason ? `\n\nReason: ${input.reason}` : "";
     try {

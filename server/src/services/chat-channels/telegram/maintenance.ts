@@ -47,8 +47,10 @@ import { classifyChatPublicationError } from "../../chat-publication-errors.js";
 import type { EndpointRecord } from "../runtime-types.js";
 
 export const TELEGRAM_COMMANDS = [
+  { command: "connect", description: "Link your Telegram account to Paperclip" },
   { command: "task", description: "Start or continue a Paperclip task" },
   { command: "status", description: "Show the active Paperclip task" },
+  { command: "stop", description: "Stop the active agent run" },
   { command: "new", description: "Start a new task after the current one" },
   { command: "close", description: "Close the active chat conversation" },
 ] as const;
@@ -666,6 +668,7 @@ export function createTelegramMaintenance(db: Db, options: TelegramMaintenanceOp
   ) {
     if (
       endpoint.provider !== "telegram" ||
+      endpoint.setup.telegramTransport === "long_polling" ||
       !endpoint.botExternalId ||
       !getWebhookPublicBaseUrl()
     )
@@ -688,6 +691,14 @@ export function createTelegramMaintenance(db: Db, options: TelegramMaintenanceOp
     endpoint: EndpointRow,
     context: LifecycleRuntimeFence,
   ): Promise<boolean> {
+    if (
+      endpoint.provider === "telegram" &&
+      endpoint.setup.telegramTransport === "long_polling" &&
+      Boolean(endpoint.botExternalId) &&
+      Boolean(endpoint.setup.webhookVerifiedAt)
+    ) {
+      return true;
+    }
     const scope = telegramStopSubscriptionScope(endpoint, context);
     if (!scope) return false;
     const [receipt] = await db

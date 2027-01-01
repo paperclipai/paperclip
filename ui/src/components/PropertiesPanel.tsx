@@ -1,14 +1,12 @@
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { X } from "lucide-react";
 import { usePanel } from "../context/PanelContext";
-import { useClassicTaskInterfaceEnabled } from "../hooks/useClassicTaskInterfaceEnabled";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { cn } from "../lib/utils";
-import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { SidePanelFrame, SidePanelWindowControls } from "@/components/side-panel";
+import { SidePanelFrame, SidePanelWindowControls } from "@/components/side-panel/SidePanelFrame";
 import { useDesignSandbox } from "@/context/DesignSandboxContext";
+import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
 export function PropertiesPanel({ taskDetailLayout = false }: { taskDetailLayout?: boolean }) {
   const {
@@ -19,7 +17,6 @@ export function PropertiesPanel({ taskDetailLayout = false }: { taskDetailLayout
     panelMaximizeRequested,
     clearPanelMaximizeRequest,
   } = usePanel();
-  const { enabled: classicTaskInterfaceEnabled } = useClassicTaskInterfaceEnabled();
   const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
   const designSandbox = useDesignSandbox();
   const { enabled: coordinatorWorkspaceEnabled } = useCoordinatorWorkspaceEnabled();
@@ -27,29 +24,6 @@ export function PropertiesPanel({ taskDetailLayout = false }: { taskDetailLayout
   // Keep the zero-width host mounted while route data loads. Inserting an
   // already-open pane skips its width transition and snaps the thread sideways.
   const visible = panelVisible && panelContent != null;
-
-  if (classicTaskInterfaceEnabled && !coordinatorWorkspaceEnabled) {
-    return (
-      <aside
-        inert={!visible}
-        aria-hidden={!visible}
-        className={cn("hidden md:flex border-border bg-card flex-col shrink-0 overflow-hidden h-full", panelContent != null && "properties-panel-docked", visible && "border-l")}
-        style={{ width: visible ? 320 : 0, opacity: visible ? 1 : 0 }}
-      >
-        <div className="w-80 flex-1 flex flex-col min-w-(--sz-320px) min-h-0">
-          <div className="flex items-center justify-between px-4 py-2 border-b border-border">
-            <span className="text-sm font-medium">Properties</span>
-            <Button variant="ghost" size="icon-xs" onClick={() => setPanelVisible(false)}>
-              <X className="h-4 w-4" />
-            </Button>
-          </div>
-          <ScrollArea className="flex-1">
-            <div className="p-4">{panelContent}</div>
-          </ScrollArea>
-        </div>
-      </aside>
-    );
-  }
 
   return (
     <ResizablePropertiesPanel
@@ -67,9 +41,8 @@ export function PropertiesPanel({ taskDetailLayout = false }: { taskDetailLayout
 }
 
 /* ------------------------------------------------------------------------- *
- * Production chat-style resizable/maximizable variant. Streamlined UI only
- * changes its task-detail dimensions; Classic Task Interface selects the
- * fixed panel above.
+ * Production chat-style resizable/maximizable properties panel. Streamlined
+ * UI only adjusts its task-detail dimensions.
  * ------------------------------------------------------------------------- */
 
 /**
@@ -87,13 +60,16 @@ export const PROPERTIES_PANE_HEADER_SLOT_ID = "properties-pane-header-slot";
 export const PROPERTIES_PANE_FOOTER_SLOT_ID = "properties-pane-footer-slot";
 
 const WIDTH_STORAGE_KEY = "taskChatRedesign.propertiesPaneWidth";
-const TASK_DETAIL_WIDTH_STORAGE_KEY = "taskChatRedesign.taskDetailPropertiesPaneWidth";
-const PROPOSAL_WIDTH_STORAGE_KEY = "paperclip.design-proposal.properties-pane-width";
+const TASK_DETAIL_WIDTH_STORAGE_KEY = DEVICE_STORAGE_KEYS.taskDetailPropertiesPaneWidth;
+const PROPOSAL_WIDTH_STORAGE_KEY = DEVICE_STORAGE_KEYS.designPropertiesPaneWidth;
 const DEFAULT_PANE_WIDTH = 322;
 const TASK_DETAIL_DEFAULT_PANE_WIDTH = 434;
 const MIN_PANE_WIDTH = 260;
 /** ~236px sidebar + ~420px minimum center column stay usable while resizing. */
 const RESERVED_LAYOUT_WIDTH = 656;
+/** Fallback when `--sz-420px` is unavailable (e.g. non-browser test environments). */
+const MIN_CENTER_WIDTH_TOKEN = "--sz-420px";
+const MIN_CENTER_WIDTH_FALLBACK = 420;
 /** Content cap while maximized so text doesn't span the full viewport. */
 const MAXIMIZED_CONTENT_MAX_WIDTH = 840;
 /**
@@ -103,18 +79,35 @@ const MAXIMIZED_CONTENT_MAX_WIDTH = 840;
  */
 const RESTORE_FALLBACK_DELAY = 400;
 
-function readProposalPaneWidth(fallback: number): number {
+function readCssPxToken(tokenName: string, fallback: number): number {
   if (typeof window === "undefined") return fallback;
-  const tokenWidth = Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--design-page-aside-width"));
+  const tokenWidth = Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue(tokenName));
   return Number.isFinite(tokenWidth) && tokenWidth > 0 ? tokenWidth : fallback;
 }
 
-function clampPaneWidth(width: number): number {
+function readProposalPaneWidth(fallback: number): number {
+  return readCssPxToken("--design-page-aside-width", fallback);
+}
+
+function clampPaneWidth(width: number, fittedMax: number | null = null): number {
   const max =
-    typeof window === "undefined"
+    fittedMax ??
+    (typeof window === "undefined"
       ? Number.POSITIVE_INFINITY
-      : Math.max(MIN_PANE_WIDTH, window.innerWidth - RESERVED_LAYOUT_WIDTH);
+      : Math.max(MIN_PANE_WIDTH, window.innerWidth - RESERVED_LAYOUT_WIDTH));
   return Math.min(Math.max(Math.round(width), MIN_PANE_WIDTH), max);
+}
+
+function measureFittedPaneMax(aside: HTMLElement | null): number | null {
+  const row = aside?.parentElement;
+  const main = row?.querySelector<HTMLElement>("#main-content");
+  if (!row || !main) return null;
+  const rowRight = row.getBoundingClientRect().right;
+  const centerLeft = main.getBoundingClientRect().left;
+  if (rowRight <= centerLeft) return null;
+  const available = Math.floor(rowRight - centerLeft);
+  const minCenterWidth = readCssPxToken(MIN_CENTER_WIDTH_TOKEN, MIN_CENTER_WIDTH_FALLBACK);
+  return Math.max(Math.min(MIN_PANE_WIDTH, available), available - minCenterWidth);
 }
 
 function readStoredPaneWidth(storageKey: string, defaultWidth: number): number {
@@ -207,8 +200,30 @@ function ResizablePropertiesPanel({
   }, [panelVisible]);
 
   const asideRef = useRef<HTMLElement | null>(null);
+  const [fittedMax, setFittedMax] = useState<number | null>(null);
+  const fittedMaxRef = useRef(fittedMax);
+  fittedMaxRef.current = fittedMax;
+  const displayWidth = fittedMax === null ? width : Math.min(width, fittedMax);
   const widthRef = useRef(width);
   widthRef.current = width;
+  const displayWidthRef = useRef(displayWidth);
+  displayWidthRef.current = displayWidth;
+
+  useLayoutEffect(() => {
+    if (!panelVisible) return;
+    const row = asideRef.current?.parentElement;
+    const main = row?.querySelector<HTMLElement>("#main-content");
+    const update = () => setFittedMax(measureFittedPaneMax(asideRef.current));
+    update();
+    window.addEventListener("resize", update);
+    const observer = (row || main) && typeof ResizeObserver !== "undefined" ? new ResizeObserver(update) : null;
+    if (row) observer?.observe(row);
+    if (main) observer?.observe(main);
+    return () => {
+      window.removeEventListener("resize", update);
+      observer?.disconnect();
+    };
+  }, [panelVisible]);
   const dragStateRef = useRef<{ pointerId: number; startX: number; startWidth: number } | null>(
     null,
   );
@@ -262,7 +277,7 @@ function ResizablePropertiesPanel({
     dragStateRef.current = {
       pointerId: event.pointerId,
       startX: event.clientX,
-      startWidth: widthRef.current,
+      startWidth: displayWidthRef.current,
     };
     previousBodyUserSelectRef.current = document.body.style.userSelect;
     document.body.style.userSelect = "none";
@@ -273,7 +288,9 @@ function ResizablePropertiesPanel({
     const drag = dragStateRef.current;
     if (drag === null || drag.pointerId !== event.pointerId) return;
     // The grip sits on the panel's LEFT border: moving left widens the panel.
-    setWidth(clampPaneWidth(drag.startWidth + (drag.startX - event.clientX)));
+    const next = clampPaneWidth(drag.startWidth + (drag.startX - event.clientX), fittedMaxRef.current);
+    widthRef.current = next;
+    setWidth(next);
   }, []);
 
   const handleGripPointerUp = useCallback(
@@ -335,7 +352,7 @@ function ResizablePropertiesPanel({
       const rowRight = row
         ? row.getBoundingClientRect().right
         : window.innerWidth - pane.rightInset;
-      return { ...pane, left: rowRight - widthRef.current };
+      return { ...pane, left: rowRight - displayWidthRef.current };
     });
     clearRestoreTimer();
     restoreTimerRef.current = window.setTimeout(finishRestore, RESTORE_FALLBACK_DELAY);
@@ -347,8 +364,22 @@ function ResizablePropertiesPanel({
   // handleMaximize measures live geometry, which needs a committed DOM.
   useEffect(() => {
     if (!maximizeRequested || !panelVisible) return;
-    clearMaximizeRequest();
-    if (!maximized) handleMaximize();
+    const consumeRequest = () => {
+      clearMaximizeRequest();
+      if (!maximized) handleMaximize();
+    };
+    const row = asideRef.current?.parentElement;
+    if (row?.checkVisibility?.() !== false) {
+      consumeRequest();
+      return;
+    }
+    const observer = new ResizeObserver(() => {
+      if (!row.checkVisibility()) return;
+      observer.disconnect();
+      consumeRequest();
+    });
+    observer.observe(row);
+    return () => observer.disconnect();
   }, [maximizeRequested, panelVisible, maximized, handleMaximize, clearMaximizeRequest]);
 
   const handleTransitionEnd = useCallback(
@@ -372,13 +403,14 @@ function ResizablePropertiesPanel({
         <div
           aria-hidden
           className="hidden md:block shrink-0"
-          style={{ width: panelVisible ? width : 0 }}
+          style={{ width: panelVisible ? displayWidth : 0 }}
         />
       ) : null}
       <aside
         ref={asideRef}
         inert={!panelVisible}
         aria-hidden={!panelVisible}
+        data-panel-open={panelVisible ? "true" : "false"}
         className={cn(
           "hidden md:flex bg-card flex-col",
           isFixed
@@ -399,7 +431,7 @@ function ResizablePropertiesPanel({
                 left: fixedPane.left,
                 right: fixedPane.rightInset,
               }
-            : { width: panelVisible ? width : 0, opacity: panelVisible ? 1 : 0 }
+            : { width: panelVisible ? displayWidth : 0, opacity: panelVisible ? 1 : 0 }
         }
         onTransitionEnd={handleTransitionEnd}
       >
@@ -428,8 +460,13 @@ function ResizablePropertiesPanel({
         ) : null}
         <div className="flex min-h-0 flex-1 overflow-hidden">
           <div
-            className={cn("flex shrink-0 flex-col min-h-0", !maximized && "border-l border-border", isFixed && "w-full")}
-            style={isFixed ? undefined : { width, minWidth: width }}
+            className={cn(
+              "flex shrink-0 flex-col min-h-0",
+              !isFixed && !dragging && "properties-panel-docked-inner",
+              !maximized && "border-l border-border",
+              isFixed && "w-full",
+            )}
+            style={isFixed ? undefined : { width: displayWidth, minWidth: displayWidth }}
           >
             <SidePanelFrame
               presentation="docked"

@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 pub const TOOL_SET_SCHEMA: &str = "paperclip.runner.authorized-tools.v1";
 pub const TOOL_CALL_SCHEMA: &str = "paperclip.prp.semantic_tool.v1";
 pub const TOOL_RESULT_COMMAND: &str = "semantic_tool.result";
-const MAX_AUTHORIZED_TOOLS: usize = 256;
+pub(crate) const MAX_AUTHORIZED_TOOLS: usize = 256;
 const MAX_DESCRIPTION_BYTES: usize = 16 * 1024;
 const MAX_SCHEMA_BYTES: usize = 512 * 1024;
 // Leave room for the authenticated PRP command or event envelope inside the
@@ -293,6 +293,16 @@ impl ProviderBridgeError {
                         jsonschema::error::ValidationErrorKind::MaxLength { limit } => {
                             format!("{location} (maximum {limit} characters)")
                         }
+                        jsonschema::error::ValidationErrorKind::Maximum { limit }
+                            if limit.is_number() =>
+                        {
+                            format!("{location} (maximum {limit})")
+                        }
+                        jsonschema::error::ValidationErrorKind::Minimum { limit }
+                            if limit.is_number() =>
+                        {
+                            format!("{location} (minimum {limit})")
+                        }
                         _ => location,
                     }
                 })
@@ -369,6 +379,22 @@ impl ProviderToolBridge {
         // authoritative result. `attach_run` remains the boundary that rejects
         // carrying pending calls into a different run.
         self.validate_recovered()?;
+        self.retained_result_bytes =
+            retained_result_bytes(self.settled_results.iter().chain(self.completed.iter()))?;
+        Ok(())
+    }
+
+    pub(crate) fn update_retained_results(
+        &mut self,
+        mut update: impl FnMut(&mut ToolResult) -> Result<(), ProviderBridgeError>,
+    ) -> Result<(), ProviderBridgeError> {
+        for call in self
+            .completed
+            .values_mut()
+            .chain(self.settled_results.values_mut())
+        {
+            update(&mut call.result)?;
+        }
         self.retained_result_bytes =
             retained_result_bytes(self.settled_results.iter().chain(self.completed.iter()))?;
         Ok(())
@@ -621,6 +647,22 @@ impl ProviderToolBridge {
         self.retained_result_bytes = 0;
         self.durable_run_receipt_limit_reached = self.replay_history_blocks_admission();
         Ok(())
+    }
+
+    pub fn prepare_turn_with_closed_expiry(
+        &mut self,
+        expire_closed_calls: bool,
+    ) -> Result<Vec<ToolResult>, ProviderBridgeError> {
+        if expire_closed_calls && self.turn_closed && !self.pending.is_empty() {
+            let mut next = self.clone();
+            let expired = next.expire_closed_turn_calls()?;
+            next.prepare_turn()?;
+            *self = next;
+            Ok(expired)
+        } else {
+            self.prepare_turn()?;
+            Ok(Vec::new())
+        }
     }
 
     /// Start a receipt epoch after the process that owned the previous epoch
@@ -2465,7 +2507,7 @@ mod tests {
     }
 
     fn parallel_read_bridge() -> ProviderToolBridge {
-        let operations = ["list_documents", "list_workflows"]
+        let operations = ["list_documents", "list_agents"]
             .map(|operation_id| AuthorizedTool {
                 operation_id: operation_id.to_owned(),
                 version: 1,
@@ -2483,7 +2525,7 @@ mod tests {
                 operations,
             })
             .unwrap();
-        for (call_id, operation_id) in [("4", "list_documents"), ("5", "list_workflows")] {
+        for (call_id, operation_id) in [("4", "list_documents"), ("5", "list_agents")] {
             bridge
                 .begin_call(call_id.to_owned(), operation_id.to_owned(), json!({}))
                 .unwrap();
@@ -2493,9 +2535,8 @@ mod tests {
 
     #[test]
     fn a_rejected_result_in_a_parallel_pair_still_settles_its_own_call() {
-        // Chat-eval cohort 13 issued list_documents and list_workflows together.
-        // The workflow result named its REST route as `operationId`, which the
-        // bridge reads as a mismatched semantic envelope.
+        // When a parallel read result names its REST route as `operationId`,
+        // the bridge reads it as a mismatched semantic envelope and settles that call.
         let mut bridge = parallel_read_bridge();
         bridge
             .apply_result(ToolResult {
@@ -2507,9 +2548,9 @@ mod tests {
             .unwrap();
         let rejected = ToolResult {
             call_id: "5".to_owned(),
-            operation_id: "list_workflows".to_owned(),
+            operation_id: "list_agents".to_owned(),
             result: json!({"ok": true, "status": 200,
-                "operationId": "GET /api/companies/{companyId}/workflows", "data": []}),
+                "operationId": "GET /api/companies/{companyId}/agents", "data": []}),
             is_error: false,
         };
         let error = bridge.apply_result(rejected.clone()).unwrap_err();
@@ -2521,7 +2562,7 @@ mod tests {
             .unwrap()
             .expect("the pending call settles");
         assert!(settlement.is_error);
-        assert_eq!(settlement.operation_id, "list_workflows");
+        assert_eq!(settlement.operation_id, "list_agents");
         assert_eq!(
             settlement.result["error"]["code"],
             UNDELIVERABLE_RESULT_CODE
@@ -2681,5 +2722,26 @@ mod tests {
                 json!({}),
             )
             .expect("the fresh process generation remains live after bounded rotation");
+    }
+
+    #[test]
+    fn prepare_turn_with_closed_expiry_preserves_active_and_live_guards() {
+        let mut active = parallel_read_bridge();
+        let active_snapshot = active.clone();
+        assert!(active.prepare_turn_with_closed_expiry(true).is_err());
+        assert_eq!(active, active_snapshot);
+
+        active.settle_turn("provider_turn_terminated").unwrap();
+        let closed_snapshot = active.clone();
+        assert!(active.prepare_turn_with_closed_expiry(false).is_err());
+        assert_eq!(active, closed_snapshot);
+
+        let expired = active.prepare_turn_with_closed_expiry(true).unwrap();
+        assert_eq!(expired.len(), 2);
+        assert!(active.pending.is_empty());
+        assert!(!active.turn_closed());
+        assert_eq!(active.retained_result_bytes_for_test(), 0);
+        assert!(active.has_completed_call("4"));
+        assert!(active.has_completed_call("5"));
     }
 }

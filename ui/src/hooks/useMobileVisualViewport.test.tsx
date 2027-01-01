@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { useMobileVisualViewport } from "./useMobileVisualViewport";
+import { useMobileVisualViewport, useMobileVisualViewportElement } from "./useMobileVisualViewport";
 
 function Host({ mobile = true, conversation = true }: { mobile?: boolean; conversation?: boolean }) {
   const ref = useMobileVisualViewport(mobile);
@@ -137,4 +137,56 @@ it("releases keyboard sizing when zoom starts and the keyboard closes while zoom
     viewport.dispatchEvent(new Event("resize"));
   });
   expect(shell.style.getPropertyValue("--mobile-chat-viewport-height")).toBe("695px");
+});
+
+it("reveals the mobile question field after keyboard resize and lets the user scroll afterwards", () => {
+  act(() => root.render(<Host />));
+  const shell = container.firstElementChild as HTMLElement;
+  shell.dataset.mobile = "true";
+  const page = document.createElement("div");
+  page.className = "tc-question-page";
+  const input = document.createElement("textarea");
+  input.scrollIntoView = vi.fn();
+  page.append(input);
+  shell.append(page);
+  input.focus();
+  viewport.height = 358;
+  viewport.dispatchEvent(new Event("resize"));
+  expect(input.scrollIntoView).toHaveBeenCalledWith({ block: "nearest", inline: "nearest" });
+  page.dispatchEvent(new Event("scroll"));
+  expect(input.scrollIntoView).toHaveBeenCalledTimes(1);
+  input.blur();
+  input.focus();
+  expect(input.scrollIntoView).toHaveBeenCalledTimes(2);
+  delete shell.dataset.mobile;
+  viewport.height = 340;
+  viewport.dispatchEvent(new Event("resize"));
+  expect(input.scrollIntoView).toHaveBeenCalledTimes(2);
+});
+
+it("tracks visualViewport and cleans up when bound to a dynamically mounted sheet element", () => {
+  function SheetHost({ open }: { open: boolean }) {
+    const [sheetEl, setSheetEl] = useState<HTMLDivElement | null>(null);
+    useMobileVisualViewportElement(sheetEl, open);
+    return open ? <div ref={setSheetEl} data-mobile="true"><div data-task-chat-shell="">Sheet chat</div></div> : null;
+  }
+
+  act(() => root.render(<SheetHost open={false} />));
+  expect(container.firstElementChild).toBeNull();
+
+  act(() => root.render(<SheetHost open />));
+  const sheet = container.firstElementChild as HTMLElement;
+  expect(sheet.style.getPropertyValue("--mobile-chat-viewport-height")).toBe("695px");
+  expect(sheet.dataset.keyboardOpen).toBeUndefined();
+
+  act(() => {
+    viewport.height = 358;
+    viewport.dispatchEvent(new Event("resize"));
+  });
+  expect(sheet.style.getPropertyValue("--mobile-chat-viewport-height")).toBe("358px");
+  expect(sheet.dataset.keyboardOpen).toBe("true");
+
+  act(() => root.render(<SheetHost open={false} />));
+  expect(sheet.style.getPropertyValue("--mobile-chat-viewport-height")).toBe("");
+  expect(sheet.dataset.keyboardOpen).toBeUndefined();
 });

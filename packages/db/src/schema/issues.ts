@@ -21,7 +21,8 @@ import { companies } from "./companies.js";
 import { heartbeatRuns } from "./heartbeat_runs.js";
 import { projectWorkspaces } from "./project_workspaces.js";
 import { executionWorkspaces } from "./execution_workspaces.js";
-import type { IssueReviewPolicy, IssueUnblockDescriptor, SourceTrustMetadata, TaskWorkspaceIntent, TaskWorkspacePendingSelection } from "@paperclipai/shared";
+import { channels } from "./channels.js";
+import type { IssueReviewPolicy, IssueScope, IssueUnblockDescriptor, SchemaBlock, SourceTrustMetadata, TaskWorkspaceIntent, TaskWorkspacePendingSelection } from "@paperclipai/shared";
 
 export const issues = pgTable(
   "issues",
@@ -34,7 +35,9 @@ export const issues = pgTable(
     conversationState: text("conversation_state").$type<"active" | "waiting">(),
     conversationSessionGeneration: integer("conversation_session_generation").notNull().default(0),
     conversationBoundaryCommentId: uuid("conversation_boundary_comment_id"),
+    conversationProjectId: uuid("conversation_project_id").references(() => projects.id),
     projectId: uuid("project_id").references(() => projects.id),
+    channelId: uuid("channel_id").references(() => channels.id, { onDelete: "set null" }),
     projectWorkspaceId: uuid("project_workspace_id").references(() => projectWorkspaces.id, { onDelete: "set null" }),
     goalId: uuid("goal_id").references(() => goals.id),
     parentId: uuid("parent_id").references((): AnyPgColumn => issues.id),
@@ -45,6 +48,7 @@ export const issues = pgTable(
     titleNeedsGeneration: boolean("title_needs_generation").notNull().default(false),
     description: text("description"),
     status: text("status").notNull().default("backlog"),
+    scope: text("scope").$type<IssueScope>().notNull().default("board"),
     statusVersion: bigint("status_version", { mode: "number" }).notNull().default(0),
     lastStatusDecisionId: uuid("last_status_decision_id"),
     workMode: text("work_mode").notNull().default("standard"),
@@ -59,7 +63,19 @@ export const issues = pgTable(
     executionLockedAt: timestamp("execution_locked_at", { withTimezone: true }),
     createdByAgentId: uuid("created_by_agent_id").references(() => agents.id),
     createdByUserId: text("created_by_user_id"),
+    createdByProfile: text("created_by_profile"),
     responsibleUserId: text("responsible_user_id"),
+    kvLabels: jsonb("kv_labels").$type<Record<string, string>>().notNull().default({}),
+    schemaBlocks: jsonb("schema_blocks").$type<SchemaBlock[]>().notNull().default([]),
+    resultSchemaRef: text("result_schema_ref"),
+    claimEpoch: bigint("claim_epoch", { mode: "number" }).notNull().default(0),
+    claimTokenHash: text("claim_token_hash"),
+    claimHolderAgentId: uuid("claim_holder_agent_id").references(() => agents.id, { onDelete: "set null" }),
+    claimHolderUserId: text("claim_holder_user_id"),
+    claimHolderProfile: text("claim_holder_profile"),
+    claimLeasedAt: timestamp("claim_leased_at", { withTimezone: true }),
+    claimLeaseExpiresAt: timestamp("claim_lease_expires_at", { withTimezone: true }),
+    claimAttemptCount: integer("claim_attempt_count").notNull().default(0),
     issueNumber: integer("issue_number"),
     identifier: text("identifier"),
     originKind: text("origin_kind").notNull().default("manual"),
@@ -102,7 +118,18 @@ export const issues = pgTable(
   },
   (table) => ({
     visibilityCheck: check("issues_visibility_check", sql`${table.visibility} in ('open', 'private')`),
-    conversationIdentityIdx: uniqueIndex("issues_conversation_identity_idx").on(table.companyId, table.conversationAgentId, table.conversationUserId),
+    scopeCheck: check("issues_scope_check", sql`${table.scope} in ('board', 'channel', 'agent', 'chat')`),
+    conversationIdentityIdx: uniqueIndex("issues_direct_conversation_identity_idx")
+      .on(table.companyId, table.conversationAgentId, table.conversationUserId)
+      .where(sql`${table.conversationProjectId} is null`)
+      .concurrently(),
+    projectConversationIdentityIdx: uniqueIndex("issues_project_conversation_identity_idx")
+      .on(table.companyId, table.conversationProjectId, table.conversationAgentId, table.conversationUserId)
+      .where(sql`${table.conversationProjectId} is not null`)
+      .concurrently(),
+    conversationProjectCheck: check("issues_conversation_project_check", sql`${table.conversationProjectId} is null or (
+      ${table.conversationAgentId} is not null and ${table.projectId} is not null and ${table.projectId} = ${table.conversationProjectId}
+    )`),
     conversationIdentityCheck: check("issues_conversation_identity_check", sql`(
       ${table.conversationAgentId} is null and ${table.conversationUserId} is null and ${table.conversationState} is null
     ) or (
@@ -114,6 +141,8 @@ export const issues = pgTable(
     )`),
     companyIdUq: unique("issues_company_id_uq").on(table.companyId, table.id),
     companyStatusIdx: index("issues_company_status_idx").on(table.companyId, table.status),
+    companyScopeStatusIdx: index("issues_company_scope_status_idx").on(table.companyId, table.scope, table.status),
+    companyScopeUpdatedIdx: index("issues_company_scope_updated_idx").on(table.companyId, table.scope, table.updatedAt),
     companyHarnessKindIdx: index("issues_company_harness_kind_idx").on(table.companyId, table.harnessKind),
     assigneeStatusIdx: index("issues_company_assignee_status_idx").on(
       table.companyId,
@@ -131,6 +160,10 @@ export const issues = pgTable(
     privacyRootIdx: index("issues_company_privacy_root_idx").on(table.companyId, table.privacyRootIssueId),
     projectIdx: index("issues_company_project_idx").on(table.companyId, table.projectId),
     originIdx: index("issues_company_origin_idx").on(table.companyId, table.originKind, table.originId),
+    externalIntakeKeyIdx: index("issues_external_intake_key_idx")
+      .on(table.companyId, sql`lower(${table.originId})`)
+      .where(sql`${table.originId} LIKE 'dot-intake:%'`)
+      .concurrently(),
     originIssueIdx: index("issues_company_origin_issue_idx").on(table.companyId, table.originIssueId),
     // Tasks whose creation provenance is only a run. The created-from list
     // probes this set by the source task's runs. The predicate must stay
@@ -221,5 +254,68 @@ export const issues = pgTable(
     onboardingFirstTaskIdx: uniqueIndex("issues_onboarding_first_task_uq")
       .on(table.companyId)
       .where(sql`${table.originKind} = 'onboarding_first_task'`),
+    conversationChannelExclusionCheck: check(
+      "issues_conversation_channel_exclusion_check",
+      sql`(${table.conversationAgentId} is null) or (${table.channelId} is null)`,
+    ),
+    channelCreatedIdx: index("issues_company_channel_created_idx")
+      .on(table.companyId, table.channelId, table.createdAt)
+      .concurrently(),
+    kvLabelsGinIdx: index("issues_kv_labels_gin_idx")
+      .using("gin", table.kvLabels)
+      .concurrently(),
+    readyPoolQueueIdx: index("issues_ready_pool_queue_idx")
+      .on(table.companyId, table.channelId, table.priority, table.createdAt)
+      .where(
+        sql`${table.status} = 'todo'
+          and ${table.assigneeAgentId} is null
+          and ${table.assigneeUserId} is null
+          and ${table.hiddenAt} is null
+          and ${table.conversationAgentId} is null`,
+      )
+      .concurrently(),
+    activeClaimLeaseDueIdx: index("issues_active_claim_lease_due_idx")
+      .on(table.claimLeaseExpiresAt)
+      .where(
+        sql`${table.status} = 'in_progress'
+          and ${table.claimLeaseExpiresAt} is not null
+          and ${table.claimTokenHash} is not null`,
+      )
+      .concurrently(),
+    companyIssueNumberIdx: index("issues_company_issue_number_idx")
+      .on(table.companyId, table.issueNumber)
+      .concurrently(),
+    companyExecutionRunIdx: index("issues_company_execution_run_idx")
+      .on(table.companyId, table.executionRunId)
+      .where(sql`${table.executionRunId} IS NOT NULL`)
+      .concurrently(),
+    companyCheckoutRunIdx: index("issues_company_checkout_run_idx")
+      .on(table.companyId, table.checkoutRunId)
+      .where(sql`${table.checkoutRunId} IS NOT NULL`)
+      .concurrently(),
+    companyHumanCreatorIdx: index("issues_company_human_creator_idx")
+      .on(table.companyId, table.createdByUserId, table.id)
+      .where(sql`${table.createdByAgentId} IS NULL AND ${table.createdByUserId} IS NOT NULL`)
+      .concurrently(),
+    companyHumanOriginCreatorIdx: index("issues_company_human_origin_creator_idx")
+      .on(table.companyId, table.createdByUserId, table.id)
+      .where(
+        sql`${table.createdByAgentId} IS NULL AND ${table.createdByUserId} IS NOT NULL AND ${table.originKind} IN ('manual', 'onboarding_first_task')`,
+      )
+      .concurrently(),
+    companyAgentCreatorIdx: index("issues_company_agent_creator_idx")
+      .on(table.companyId, table.createdByAgentId, table.id)
+      .where(sql`${table.createdByAgentId} IS NOT NULL`)
+      .concurrently(),
+    companyProjectNonConvIdx: index("issues_company_project_non_conv_idx")
+      .on(table.companyId, table.projectId)
+      .where(sql`${table.conversationAgentId} IS NULL AND ${table.projectId} IS NOT NULL`)
+      .concurrently(),
+    companyProjectVisibleUpdatedIdx: index("issues_company_project_visible_updated_idx")
+      .on(table.companyId, table.projectId, table.updatedAt.desc().nullsFirst(), table.id.desc().nullsFirst())
+      .where(
+        sql`${table.hiddenAt} IS NULL AND ${table.conversationAgentId} IS NULL AND ${table.projectId} IS NOT NULL`,
+      )
+      .concurrently(),
   }),
 );

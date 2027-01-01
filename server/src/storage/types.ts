@@ -1,6 +1,12 @@
 import type { StorageProvider as StorageProviderId } from "@paperclipai/shared";
 import type { Readable } from "node:stream";
 
+export function isRemoteObjectStorageProvider(
+  provider: StorageProviderId | string | null | undefined,
+): provider is "s3" | "azure_blob" {
+  return provider === "s3" || provider === "azure_blob";
+}
+
 export interface PutObjectInput {
   objectKey: string;
   signal?: AbortSignal;
@@ -59,13 +65,32 @@ export interface HeadObjectResult {
   lastModified?: Date;
 }
 
+export interface PresignObjectInput {
+  objectKey: string;
+  expiresInSeconds: number;
+  contentType?: string;
+  contentLength?: number;
+}
+
+export interface PresignedUrlResult {
+  url: string;
+  method: "PUT" | "GET";
+  headers: Record<string, string>;
+  expiresAt: Date;
+}
+
 export interface StorageProvider {
   id: StorageProviderId;
   readonly immutableObjectNamespace?: string;
+  /** Distinct cache identity per bucket/container/prefix (including AWS S3 without custom endpoint). */
+  readonly destinationCacheKey?: string;
   putObject(input: PutObjectInput): Promise<void | PutObjectReceipt>;
   getObject(input: GetObjectInput): Promise<GetObjectResult>;
   headObject(input: GetObjectInput): Promise<HeadObjectResult>;
   deleteObject(input: DeleteObjectInput): Promise<void>;
+
+  presignPutObject?(input: PresignObjectInput): Promise<PresignedUrlResult>;
+  presignGetObject?(input: PresignObjectInput): Promise<PresignedUrlResult>;
 
   putObjectConditional?(input: PutObjectInput & (
     | { ifNoneMatch: "*"; ifMatch?: never }
@@ -104,9 +129,12 @@ export interface PutFileResult {
 export interface StorageService {
   provider: StorageProviderId;
   readonly immutableObjectNamespace?: string;
+  readonly destinationCacheKey?: string;
   putFile(input: PutFileInput): Promise<PutFileResult>;
   getObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "range" | "signal">): Promise<GetObjectResult>;
   headObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "signal">): Promise<HeadObjectResult>;
   deleteObject(companyId: string, objectKey: string, options?: Pick<DeleteObjectInput, "signal" | "allVersions">): Promise<void>;
   abortIncompleteUploads?(companyId: string, objectKey: string, options?: { signal?: AbortSignal }): Promise<number>;
+  presignPutObject?(companyId: string, objectKey: string, options: Omit<PresignObjectInput, "objectKey">): Promise<PresignedUrlResult>;
+  presignGetObject?(companyId: string, objectKey: string, options: Omit<PresignObjectInput, "objectKey">): Promise<PresignedUrlResult>;
 }

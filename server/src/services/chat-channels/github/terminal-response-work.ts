@@ -8,6 +8,9 @@ import { githubResponseExecution } from "./response-execution.js";
 import { readGitHubResponseRuns, type GitHubResponseRunRead } from "./response-run-state.js";
 import { githubResponseReconstructionIntervalMs, type GitHubResponseSweepScope as Scope } from "./response-sweep-scope.js";
 import { HttpError } from "../../../errors.js";
+// Bump when the decision changes, so requests parked by an older rule are read
+// again. v4: a run answers the request it took as its continuation objective.
+export const GITHUB_TERMINAL_RESPONSE_DECISION_VERSION = "v4";
 type Entry = { id: string; companyId: string; endpointId: string; deliveryId: string;
   issueId: string; conversationId: string; repositoryId: string | null; number: number | null; dueAt: number };
 
@@ -48,13 +51,46 @@ export function registerGitHubTerminalResponseWork(
   // the request's own row changes. Such a request records this key, and a broad
   // rebuild skips it until one of them changes. A targeted load still reads it.
   const actionVersion = sql<string>`extract(epoch from ${chatActions.updatedAt})::text`;
-  const waitKey = sql<string>`coalesce(${latestIssueRun.version}, 'none') || '|' || ${issues.status} || '|' || ${actionVersion}`;
+  const latestPublication = sql<string>`coalesce((select extract(epoch from max(p.updated_at))::text from ${chatActions} p
+    where p.company_id = ${chatActions.companyId} and p.endpoint_id = ${chatActions.endpointId}
+      and p.kind = 'github_review_publication' and p.status = 'processed'
+      and p.payload->'session'->>'issueId' = ${issues.id}::text), 'none')`;
+  const waitKey = sql<string>`${GITHUB_TERMINAL_RESPONSE_DECISION_VERSION} || '|' || coalesce(${latestIssueRun.version}, 'none')
+    || '|' || ${issues.status} || '|' || ${actionVersion} || '|' || ${latestPublication}`;
   async function page(scope?: Scope, cursor?: string, actionId?: string) {
+    let issueConversationIds: string[] | undefined;
+    if (scope?.issueId && !actionId) {
+      // Short-circuit run-milestone wakes for issues with no GitHub
+      // conversations before scanning open github_response_comment actions
+      // and joining chat_deliveries/chat_message_links/heartbeat_runs.
+      const conversations = await db
+        .select({ id: chatConversations.id })
+        .from(chatConversations)
+        .innerJoin(
+          chatEndpoints,
+          and(
+            eq(chatEndpoints.id, chatConversations.endpointId),
+            eq(chatEndpoints.companyId, chatConversations.companyId),
+          ),
+        )
+        .where(
+          and(
+            eq(chatConversations.companyId, scope.companyId),
+            eq(chatConversations.issueId, scope.issueId),
+            sql`${chatEndpoints.provider} = 'github'`,
+            scope.endpointId ? eq(chatConversations.endpointId, scope.endpointId) : undefined,
+            scope.conversationId ? eq(chatConversations.id, scope.conversationId) : undefined,
+          ),
+        );
+      if (conversations.length === 0) return [];
+      issueConversationIds = conversations.map((c) => c.id);
+    }
     return db.select({
       id: chatActions.id, companyId: chatActions.companyId, endpointId: chatActions.endpointId,
       deliveryId: chatActions.deliveryId, conversationId: chatConversations.id, issueId: issues.id,
       agentId: chatEndpoints.assignedAgentId, issueStatus: issues.status,
-      deliveryCreatedAt: chatDeliveries.createdAt, repositoryId, number, result: chatActions.result, actionVersion, waitKey,
+      deliveryCreatedAt: chatDeliveries.createdAt, repositoryId, number,
+      threadId: chatConversations.externalThreadId, result: chatActions.result, actionVersion, waitKey,
       sourceMessageId: sql<string | null>`(select l.comment_id from ${chatMessageLinks} l
         where l.company_id = ${chatActions.companyId} and l.endpoint_id = ${chatActions.endpointId}
           and l.delivery_id = ${chatActions.deliveryId} and l.direction = 'inbound' limit 1)`,
@@ -68,13 +104,14 @@ export function registerGitHubTerminalResponseWork(
       .innerJoin(issues, and(eq(issues.id, chatConversations.issueId), eq(issues.companyId, chatActions.companyId)))
       .leftJoin(chatEndpointResources, and(eq(chatEndpointResources.id, chatConversations.resourceId), eq(chatEndpointResources.companyId, chatActions.companyId)))
       .leftJoinLateral(latestIssueRun, sql`true`)
-      .where(and(eq(chatActions.kind, "github_response_comment"), eq(chatActions.status, "processed"),
+      .where(and(sql`${chatActions.kind} = 'github_response_comment'`, sql`${chatActions.status} = 'processed'`,
         isNotNull(chatActions.deliveryId), isNotNull(chatEndpoints.assignedAgentId),
         sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`,
         sql`(${issues.status} = 'blocked' or ${latestIssueRun.status} in ('succeeded', 'failed', 'interrupted', 'timed_out', 'cancelled'))`,
         broad(scope) && !actionId ? sql`${chatActions.result}->>'terminalWaitKey' is distinct from ${waitKey}` : undefined,
         scope ? eq(chatActions.companyId, scope.companyId) : undefined,
         scope?.issueId ? eq(issues.id, scope.issueId) : undefined,
+        issueConversationIds ? sql`${chatActions.conversationId} = any(${sql.param(issueConversationIds)}::uuid[])` : undefined,
         scope?.conversationId ? eq(chatActions.conversationId, scope.conversationId) : undefined,
         scope?.deliveryId ? eq(chatActions.deliveryId, scope.deliveryId) : undefined,
         scope?.endpointId ? eq(chatActions.endpointId, scope.endpointId) : undefined,
@@ -91,6 +128,10 @@ export function registerGitHubTerminalResponseWork(
   async function entry(row: Row, read: GitHubResponseRunRead): Promise<Entry | { parkable: boolean }> {
     try {
       const execution = await githubResponseExecution(db, { ...row, agentId: row.agentId!, deliveryId: row.deliveryId! }, read);
+      if (execution.continuationDeadline !== undefined) {
+        const entry = pending(row);
+        return { ...entry, dueAt: Math.max(entry.dueAt, execution.continuationDeadline) };
+      }
       if (execution.body === undefined || execution.reply === "unsettled" ||
           (execution.paused && row.result?.pausedVersion === execution.version))
         return { parkable: !execution.presentationPending && execution.reply === "none" };

@@ -1,12 +1,11 @@
-import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, is, isNull, sql } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
-import type { SourceTrustMetadata } from "@paperclipai/shared";
-
+import { executeUnsafeSql, getUnsafeSqlClient } from "../prepared-statements.js";
 import { queuedCommentIdsFromWakePayload } from "../issue-queued-comment-queue.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
-import { sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./provider-attempt-outcome.js";
 
 /**
@@ -109,6 +108,9 @@ export function deferredWakeJoinsFirstTurn(
     reason !== null && COMMENT_WAKE_REASONS.has(reason) &&
     !payload.interactionId && !context.interactionId && !context.interactionStatus &&
     !payload.queuedCommentInterrupt && context.resumeIntent !== true &&
+    // A /swarm request selects its own run (a different provider route).
+    // (Lean projections carry an absent marker as JSON null.)
+    context.antigravitySwarmCommentId == null &&
     !deferredWakeIsChatRequest(payload) &&
     queuedCommentIdsFromWakePayload(payload).length > 0;
 }
@@ -191,7 +193,6 @@ async function readQueuedMessages(
   if (input.commentIds.length === 0) return [];
   const rows = await tx.select({
     id: issueComments.id, body: issueComments.body, createdAt: issueComments.createdAt,
-    sourceTrust: issueComments.sourceTrust,
   }).from(issueComments).where(and(inArray(issueComments.id, input.commentIds), firstTurnEligibleComment(input)));
   const delivered = input.excludeDelivered
     ? await deliveredQueuedCommentIds(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId,
@@ -201,8 +202,7 @@ async function readQueuedMessages(
   return input.commentIds.flatMap((id) => {
     const row = byId.get(id);
     if (!row || delivered.has(id)) return [];
-    const safe = sanitizeQuarantinedCommentForHigherTrust({ ...row, sourceTrust: row.sourceTrust as SourceTrustMetadata | null });
-    return [{ id, body: safe.body, createdAt: row.createdAt }];
+    return [{ id, body: row.body, createdAt: row.createdAt }];
   });
 }
 
@@ -211,10 +211,82 @@ async function readQueuedMessages(
  * that turn, or null. Called once per turn start, immediately before
  * `turn.start`; repeated calls for the same run return the same messages.
  */
+const FAST_SEAL_EMPTY_FIRST_TURN_QUEUED_INPUT_SQL = `
+  with locked_issue as (
+    select id, conversation_agent_id, execution_run_id
+    from issues
+    where id = $2::uuid and company_id = $1::uuid
+    for update
+  ), locked_run as (
+    select r.id, r.status, r.runtime_mode, r.responsible_user_id, r.context_snapshot
+    from heartbeat_runs r
+    where r.id = $3::uuid and r.company_id = $1::uuid and r.agent_id = $4::uuid
+    for update
+  ), eligible_empty as (
+    select r.id
+    from locked_run r
+    left join locked_issue i on true
+    where r.status = 'running'
+      and r.runtime_mode = 'native'
+      and r.responsible_user_id is not null
+      and (r.context_snapshot -> $5::text) is null
+      and (
+        i.id is null
+        or i.conversation_agent_id is not null
+        or i.execution_run_id is distinct from r.id
+        or (r.context_snapshot ->> 'antigravitySwarmCommentId') is not null
+      )
+  ), updated_run as (
+    update heartbeat_runs r
+    set context_snapshot = coalesce(r.context_snapshot, '{}'::jsonb) || $6::jsonb,
+        updated_at = $7::timestamptz
+    from eligible_empty e
+    where r.id = e.id
+    returning 1
+  )
+  select
+    (select count(*)::int from updated_run) as sealed_empty,
+    (select count(*)::int from locked_run where status != 'running' or runtime_mode != 'native' or responsible_user_id is null) as ineligible_run`;
+
 export async function claimFirstTurnQueuedInput(
   db: Db,
   binding: { companyId: string; runId: string; issueId: string; agentId: string },
 ): Promise<string | null> {
+  if (
+    !is(db, PgTransaction) &&
+    UUID.test(binding.companyId) &&
+    UUID.test(binding.issueId) &&
+    UUID.test(binding.runId) &&
+    UUID.test(binding.agentId)
+  ) {
+    const unsafeClient = getUnsafeSqlClient(db);
+    if (unsafeClient) {
+      const now = new Date();
+      const emptyReceipt: FirstTurnQueuedInputReceipt = {
+        schema: FIRST_TURN_QUEUED_INPUT_SCHEMA,
+        runId: binding.runId,
+        wakeupRequestIds: [],
+        commentIds: [],
+        claimedAt: now.toISOString(),
+      };
+      const [fast] = await executeUnsafeSql<{ sealed_empty: number; ineligible_run: number }>(
+        unsafeClient,
+        FAST_SEAL_EMPTY_FIRST_TURN_QUEUED_INPUT_SQL,
+        [
+          binding.companyId,
+          binding.issueId,
+          binding.runId,
+          binding.agentId,
+          FIRST_TURN_QUEUED_INPUT_KEY,
+          JSON.stringify({ [FIRST_TURN_QUEUED_INPUT_KEY]: emptyReceipt }),
+          now.toISOString(),
+        ],
+      );
+      if (fast?.sealed_empty === 1 || fast?.ineligible_run === 1) {
+        return null;
+      }
+    }
+  }
   return db.transaction(async (tx) => {
     // Redact on this transaction's own connection: a second pool connection
     // while the seal holds its locks can wait forever on a one-connection pool.
@@ -245,7 +317,8 @@ export async function claimFirstTurnQueuedInput(
     }
     // Only the run that holds the task takes its queue. Conversations keep
     // their own turn-boundary contract.
-    const joining = !issue || issue.conversationAgentId || issue.executionRunId !== run.id
+    // A swarm run's instruction is only its recorded request; nothing joins it.
+    const joining = !issue || issue.conversationAgentId || issue.executionRunId !== run.id || isAntigravitySwarmRun(run)
       ? [] : wakes.filter(wake => deferredWakeJoinsFirstTurn(wake, run));
     const commentIds = [...new Set(joining.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))];
     const taken = await readQueuedMessages(tx as unknown as Db, { ...binding, responsibleUserId: run.responsibleUserId,
@@ -270,6 +343,11 @@ export async function claimFirstTurnQueuedInput(
   });
 }
 
+/** A trusted /swarm run (services/antigravity-swarm.ts records the request on the run). */
+function isAntigravitySwarmRun(run: { contextSnapshot?: unknown }): boolean {
+  return record(run.contextSnapshot).antigravitySwarmCommentId != null;
+}
+
 /**
  * True while a running native run can still take queued input into its first
  * turn: it has not sealed that input and no provider turn was accepted. A run
@@ -286,6 +364,9 @@ export async function runAcceptsFirstTurnQueuedInput(
     record(record(run.runnerProfileJson).adapterDispatch).adapterType === "paperclip_runner";
   if (run.runtimeMode !== "native" && !preparingNative) return false;
   if (readFirstTurnQueuedInputReceipt(run)) return false;
+  // A swarm run's only instruction is its recorded request: it never takes
+  // queued input, so Interrupt must stop it and deliver the message instead.
+  if (isAntigravitySwarmRun(run)) return false;
   const [accepted] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
     inArray(heartbeatRunEvents.eventType, [...PROVIDER_TURN_ACCEPTED_EVENT_TYPES]))).limit(1);
@@ -313,7 +394,8 @@ export function firstTurnWakeContextFields(payload: typeof agentWakeupRequests.p
     'interactionId', ${payload}->'_paperclipWakeContext'->'interactionId',
     'interactionStatus', ${payload}->'_paperclipWakeContext'->'interactionStatus',
     'resumeIntent', ${payload}->'_paperclipWakeContext'->'resumeIntent',
-    'chatConversationId', ${payload}->'_paperclipWakeContext'->'chatConversationId'`;
+    'chatConversationId', ${payload}->'_paperclipWakeContext'->'chatConversationId',
+    'antigravitySwarmCommentId', ${payload}->'_paperclipWakeContext'->'antigravitySwarmCommentId'`;
 }
 
 /**
@@ -345,13 +427,15 @@ export async function firstTurnQueuedCommentIds(
     runtimeModeResolvedAt: heartbeatRuns.runtimeModeResolvedAt, responsibleUserId: heartbeatRuns.responsibleUserId,
     dispatchAdapterType: sql<string | null>`${heartbeatRuns.runnerProfileJson}->'adapterDispatch'->>'adapterType'`,
     receipt: sql<unknown>`${heartbeatRuns.contextSnapshot}->${FIRST_TURN_QUEUED_INPUT_KEY}`,
+    swarmCommentId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'antigravitySwarmCommentId'`,
     executionRunId: issues.executionRunId, conversationAgentId: issues.conversationAgentId,
   }).from(heartbeatRuns)
     .leftJoin(issues, and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)))
     .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).limit(1);
   if (!row || row.status !== "running" || row.agentId !== wake.agentId) return [];
   const run = { ...row, runnerProfileJson: { adapterDispatch: { adapterType: row.dispatchAdapterType } },
-    contextSnapshot: { [FIRST_TURN_QUEUED_INPUT_KEY]: row.receipt } };
+    contextSnapshot: { [FIRST_TURN_QUEUED_INPUT_KEY]: row.receipt,
+      ...(row.swarmCommentId == null ? {} : { antigravitySwarmCommentId: row.swarmCommentId }) } };
   const receipt = readFirstTurnQueuedInputReceipt(run);
   if (receipt) {
     const sealed = new Set(receipt.commentIds);

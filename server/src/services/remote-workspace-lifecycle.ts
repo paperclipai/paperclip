@@ -1,7 +1,9 @@
 import { and, eq, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, executionWorkspaces, executionWorkspaceSnapshots, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type EnvironmentLease } from "@paperclipai/shared";
+import { preparedStatement, supportsPreparedStatements } from "./prepared-statements.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
+import { readWorkspaceFilesUnavailable, WORKSPACE_FILES_UNAVAILABLE_MESSAGE } from "./workspace-files-unavailable.js";
 
 type Workspace = Pick<typeof executionWorkspaces.$inferSelect, "id" | "companyId" | "metadata">;
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -63,15 +65,36 @@ export function matchPreparedRemoteWorkspaceSource<T extends PreparedSourceBindi
   return { ...bound, workspace, reference, issueId };
 }
 
+const committedSnapshotByIdStatement = preparedStatement((db: Db | Transaction) =>
+  db.select({ id: executionWorkspaceSnapshots.id })
+    .from(executionWorkspaceSnapshots)
+    .where(and(
+      eq(executionWorkspaceSnapshots.companyId, sql.placeholder("companyId")),
+      eq(executionWorkspaceSnapshots.executionWorkspaceId, sql.placeholder("workspaceId")),
+      eq(executionWorkspaceSnapshots.id, sql.placeholder("snapshotId")),
+      eq(executionWorkspaceSnapshots.status, "committed"),
+    ))
+    .prepare("remote_workspace_committed_snapshot_by_id"),
+);
+
 export async function inspectRemoteWorkspacePersistence(db: Db | Transaction, workspace: Workspace) {
   const authority = readRemoteWorkspaceAuthority(workspace.metadata);
+  if (authority && !authority.snapshotId && readWorkspaceFilesUnavailable(workspace.metadata)) {
+    return { ready: false, reason: WORKSPACE_FILES_UNAVAILABLE_MESSAGE, authority, filesUnavailable: true };
+  }
   if (!authority || authority.dirty || authority.writerRunId || !authority.snapshotId) {
     return { ready: false, reason: "The workspace still has unsaved work or an unfinished writer.", authority };
   }
-  const [snapshot] = await db.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots).where(and(
-    eq(executionWorkspaceSnapshots.companyId, workspace.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id),
-    eq(executionWorkspaceSnapshots.id, authority.snapshotId), eq(executionWorkspaceSnapshots.status, "committed"),
-  ));
+  const [snapshot] = supportsPreparedStatements(db)
+    ? await committedSnapshotByIdStatement(db).execute({
+        companyId: workspace.companyId,
+        workspaceId: workspace.id,
+        snapshotId: authority.snapshotId,
+      })
+    : await db.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots).where(and(
+        eq(executionWorkspaceSnapshots.companyId, workspace.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id),
+        eq(executionWorkspaceSnapshots.id, authority.snapshotId), eq(executionWorkspaceSnapshots.status, "committed"),
+      ));
   return { ready: Boolean(snapshot), reason: snapshot ? null : "The saved workspace is unavailable. Its remote files were retained.", authority };
 }
 
@@ -84,6 +107,9 @@ export async function cleanupRemoteWorkspaceAllocation(input: {
   ));
   if (!workspace || !["archived", "cleanup_failed"].includes(workspace.status)) throw new Error("remote_workspace_cleanup_binding_changed");
   const persistence = await inspectRemoteWorkspacePersistence(input.db, workspace);
+  if ("filesUnavailable" in persistence && !persistence.authority?.location && !persistence.authority?.writerRunId) {
+    return { cleaned: true, warnings: [] as string[] };
+  }
   if (!persistence.ready || !persistence.authority) throw new Error(persistence.reason ?? "remote_workspace_saved_state_required");
   const location = persistence.authority.location;
   if (location) {

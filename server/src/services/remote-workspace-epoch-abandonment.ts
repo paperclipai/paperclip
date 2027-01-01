@@ -5,7 +5,7 @@ import { persistActivity } from "./activity-log.js";
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export const REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA = "paperclip.remote-workspace-abandoned-epoch.v1";
-export const ABANDONED_WORKSPACE_FILES_RETENTION_DAYS = 7;
+export const ABANDONED_WORKSPACE_FILES_RETENTION_DAYS = 30;
 export const ABANDONED_WORKSPACE_FILES_RETENTION_MS = ABANDONED_WORKSPACE_FILES_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 
 /**

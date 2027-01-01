@@ -5,6 +5,7 @@ import type { Db } from "@paperclipai/db";
 import { companies, companyMemberships, instanceUserRoles } from "@paperclipai/db";
 import type { DeploymentMode } from "@paperclipai/shared";
 import { ensureHumanRoleDefaultGrants } from "./services/principal-access-compatibility.js";
+import { invalidateInstanceAdminReadCache, invalidateMembershipReadCache } from "./services/membership-read-cache.js";
 import { notifyChatCompanyAuthorityChange } from "./services/chat-run-milestone-notifications.js";
 
 const LOCAL_BOARD_USER_ID = "local-board";
@@ -148,6 +149,8 @@ export async function claimBoardOwnership(
       }
     }
   });
+  invalidateInstanceAdminReadCache(db);
+  invalidateMembershipReadCache(db, { userId: opts.userId });
 
   for (const companyId of claimedCompanyIds) {
     await ensureHumanRoleDefaultGrants(db, {

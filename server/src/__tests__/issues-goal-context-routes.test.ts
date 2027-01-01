@@ -112,6 +112,11 @@ vi.mock("../services/task-interruption-presentation.js", () => ({
   taskRetryRefusal: vi.fn(async () => null),
 }));
 
+vi.mock("../services/execution-blocker.js", () => ({
+  getExecutionBlocker: vi.fn(async () => null),
+  listExecutionBlockersForIssues: vi.fn(async () => new Map()),
+}));
+
 vi.mock("../services/index.js", () => ({
   companyService: () => ({
     getById: vi.fn(async () => ({ id: "company-1" })),

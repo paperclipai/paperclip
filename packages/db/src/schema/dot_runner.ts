@@ -11,7 +11,7 @@ export const dotAgentBindings = pgTable("dot_agent_bindings", {
   agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
   operatorId: text("operator_id").notNull(),
   grantId: uuid("grant_id").references(() => mcpOauthGrants.id, { onDelete: "set null" }),
-  providerKind: text("provider_kind").$type<"openai_dot" | "grok_bot">().notNull().default("openai_dot"),
+  providerKind: text("provider_kind").$type<"openai_dot" | "grok_bot" | "claude_duet">().notNull().default("openai_dot"),
   generation: integer("generation").notNull().default(1),
   status: text("status").$type<"pairing" | "connected" | "ready" | "revoked">().notNull().default("pairing"),
   pairingCodeHash: text("pairing_code_hash"),
@@ -77,7 +77,7 @@ export const dotMailboxItems = pgTable("dot_mailbox_items", {
   bindingId: uuid("binding_id").notNull().references(() => dotAgentBindings.id, { onDelete: "cascade" }),
   bindingGeneration: integer("binding_generation").notNull(),
   assignmentId: uuid("assignment_id").references(() => dotRunnerAssignments.id, { onDelete: "cascade" }),
-  kind: text("kind").$type<"assignment" | "operation_result" | "authority_revoked" | "readiness_challenge" | "follow_up">().notNull(),
+  kind: text("kind").$type<"assignment" | "operation_result" | "authority_revoked" | "readiness_challenge" | "follow_up" | "pickup">().notNull(),
   sourceEventId: text("source_event_id").notNull(),
   // References only. Task content and tool results stay in authorized projections.
   references: jsonb("references").$type<Record<string, unknown>>().notNull(),
@@ -85,4 +85,5 @@ export const dotMailboxItems = pgTable("dot_mailbox_items", {
 }, t => [
   uniqueIndex("dot_mailbox_event_uq").on(t.bindingId, t.bindingGeneration, t.sourceEventId),
   index("dot_mailbox_binding_cursor_idx").on(t.bindingId, t.bindingGeneration, t.id),
+  index("dot_mailbox_assignment_cursor_idx").on(t.assignmentId, t.id).where(sql`${t.assignmentId} is not null`),
 ]);

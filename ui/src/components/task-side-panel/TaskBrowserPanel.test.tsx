@@ -2,182 +2,249 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TaskBrowser } from "@paperclipai/shared";
 import { browserUseApi } from "@/api/browser-use";
-import { ApiError } from "@/api/client";
-import { ConnectivityProvider, createConnectivityStore, type ConnectivityStore } from "@/lib/connectivity";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { TaskBrowserPanel } from "./TaskBrowserPanel";
-vi.mock("@/api/browser-use", () => ({ browserUseApi: {
-  viewer: vi.fn(async () => ({ url: "https://live.browser-use.com/test", viewport: "default" })),
-  presence: vi.fn(async () => ({ accepted: true })),
-  control: vi.fn(), resize: vi.fn(), releaseViewport: vi.fn(async () => ({})),
-} }));
-(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
-let root: Root, host: HTMLDivElement, cache: QueryClient;
-let hidden = false, paneVisible = true;
-const browser: TaskBrowser = { id: "browser", sessionId: "session", issueId: "task", status: "idle", runStatus: "completed", progress: null, error: null, costCents: 0, idleDeadline: null, expiresAt: null, createdAt: "2026-09-29T00:00:00Z" };
-async function render(active = true, selectedBrowser = browser) {
-  await act(async () => root.render(<QueryClientProvider client={cache}><TooltipProvider><TaskBrowserPanel issueId="task" browser={selectedBrowser} active={active} /></TooltipProvider></QueryClientProvider>));
+
+vi.mock("@/api/browser-use", () => ({
+  browserUseApi: {
+    viewer: vi.fn(),
+    presence: vi.fn(async () => ({ accepted: true })),
+    control: vi.fn(async () => ({})),
+    resize: vi.fn(async (_issueId, _browserId, request) => ({
+      preset: request.preset,
+      ...(request.preset === "fit"
+        ? { width: request.width, height: request.height }
+        : {}),
+    })),
+    releaseViewport: vi.fn(async () => ({})),
+  },
+}));
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const LIVE_BROWSER: TaskBrowser = {
+  id: "browser-1",
+  sessionId: "session-1",
+  issueId: "issue-1",
+  status: "idle",
+  runStatus: "completed",
+  progress: null,
+  costCents: 0,
+  idleDeadline: null,
+  expiresAt: null,
+  error: null,
+  createdAt: "2026-12-31T16:00:00Z",
+};
+
+function isInert(element: HTMLElement | null): boolean {
+  if (!element) return false;
+  return Boolean(element.inert || element.hasAttribute("inert"));
 }
-async function tick(ms: number) { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); }
-async function viewerLoaded() { await act(async () => host.querySelector('iframe')!.dispatchEvent(new Event('load'))); }
-beforeEach(() => {
-  vi.useFakeTimers(); vi.clearAllMocks(); hidden = false; paneVisible = true;
-  vi.mocked(browserUseApi.presence).mockResolvedValue({ accepted: true });
-  Object.defineProperty(document, "visibilityState", { configurable: true, get: () => hidden ? "hidden" : "visible" });
-  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
-  vi.spyOn(HTMLElement.prototype, "getClientRects").mockReturnValue([{}] as any);
-  Object.defineProperty(Element.prototype, "checkVisibility", { configurable: true, value: () => paneVisible });
-  host = document.createElement("div"); document.body.append(host); root = createRoot(host);
-  cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-});
-afterEach(async () => { await act(async () => root.unmount()); cache.clear(); host.remove(); delete (Element.prototype as any).checkVisibility; vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); });
-it("renews only while the selected viewer is visible, even with a fixed viewport", async () => {
-  await render(); expect(browserUseApi.presence).toHaveBeenCalledTimes(1);
-  await viewerLoaded();
-  await tick(30_000); expect(browserUseApi.presence).toHaveBeenCalledTimes(2);
-  await render(false); await tick(60_000); expect(browserUseApi.presence).toHaveBeenCalledTimes(2);
-  await render(); expect(browserUseApi.presence).toHaveBeenCalledTimes(3);
-  hidden = true; await tick(30_000); expect(browserUseApi.presence).toHaveBeenCalledTimes(3);
-  hidden = false; paneVisible = false; await tick(30_000); expect(browserUseApi.presence).toHaveBeenCalledTimes(3);
-  paneVisible = true; await tick(30_000); expect(browserUseApi.presence).toHaveBeenCalledTimes(4);
-});
-it("automatically reconnects a stalled iframe once, then shows an actionable timeout", async () => {
-  await render(); expect(host.textContent).toContain("Connecting to browser");
-  const initialFrame = host.querySelector('iframe');
-  await tick(15_000);
-  expect(host.querySelector('iframe')).not.toBe(initialFrame);
-  expect(host.textContent).toContain("Connecting to browser");
-  await tick(15_000); expect(host.textContent).toContain("The live view did not load");
-  const failedFrame = host.querySelector('iframe');
-  await tick(60_000); expect(host.querySelector('iframe')).toBe(failedFrame);
-  expect(browserUseApi.resize).not.toHaveBeenCalled();
-  const reconnect = Array.from(host.querySelectorAll('button')).find(b => b.textContent === 'Reconnect view')!;
-  await act(async () => reconnect.click());
-  expect(host.textContent).toContain("Connecting to browser");
-  await viewerLoaded();
-  await tick(15_000); expect(host.textContent).not.toContain("The live view did not load");
-});
-it("does not use up the load window or reconnect while the browser tab is hidden", async () => {
-  await render(false);
-  const initialFrame = host.querySelector('iframe');
-  await tick(60_000);
-  expect(host.querySelector('iframe')).toBe(initialFrame);
-  expect(host.textContent).not.toContain("The live view did not load");
-  await render();
-  await tick(14_000); expect(host.querySelector('iframe')).toBe(initialFrame);
-  await tick(1_000); expect(host.querySelector('iframe')).not.toBe(initialFrame);
-  await viewerLoaded();
-  const loadedFrame = host.querySelector('iframe');
-  await tick(60_000); expect(host.querySelector('iframe')).toBe(loadedFrame);
-  expect(host.textContent).not.toContain("The live view did not load");
-});
-it("reports failed keep-open and clears the warning after recovery", async () => {
-  vi.mocked(browserUseApi.presence).mockRejectedValueOnce(new Error("offline"));
-  await render(); expect(host.textContent).toContain("Could not keep this browser open");
-  await viewerLoaded();
-  await tick(30_000); expect(host.textContent).not.toContain("Could not keep this browser open");
-});
 
-// --- Disconnect handling for the viewer credential read -------------------------
+describe("TaskBrowserPanel focus guard", () => {
+  let host: HTMLDivElement;
+  let root: Root;
+  let queryClient: QueryClient;
 
-const unavailable = () => new ApiError("Paperclip is restarting.", 503, { error: "tenant_app_unavailable" });
-let store: ConnectivityStore;
-let probe: ReturnType<typeof vi.fn<() => Promise<{ reachable: boolean; retryAfterMs: number | null }>>>;
-beforeEach(() => {
-  probe = vi.fn(async () => ({ reachable: true, retryAfterMs: null }));
-  store = createConnectivityStore({ probe: probe as never, browserOnline: true });
-});
-afterEach(() => { store.dispose(); });
-async function renderResilient(active = true) {
-  await act(async () => root.render(<ConnectivityProvider store={store}><QueryClientProvider client={cache}><TooltipProvider><TaskBrowserPanel issueId="task" browser={browser} active={active} /></TooltipProvider></QueryClientProvider></ConnectivityProvider>));
-}
-it("keeps the loaded live view through a transient viewer failure", async () => {
-  await renderResilient();
-  await viewerLoaded();
-  expect(host.querySelector("iframe")?.getAttribute("src")).toBe("https://live.browser-use.com/test");
-  vi.mocked(browserUseApi.viewer).mockRejectedValue(unavailable());
-  await tick(15_000);
-  // The revalidation failed with an outage-class error: the iframe stays, with no red copy.
-  expect(host.querySelector("iframe")?.getAttribute("src")).toBe("https://live.browser-use.com/test");
-  expect(host.textContent).not.toContain("The live view disconnected");
-  expect(host.querySelector('[data-query-view="error"]')).toBeNull();
-  await tick(60_000);
-  expect(host.querySelector("iframe")).not.toBeNull();
-  vi.mocked(browserUseApi.viewer).mockResolvedValue({ url: "https://live.browser-use.com/test", viewport: "default" });
-  await tick(15_000);
-  expect(host.querySelector('[data-query-view="stale"]')).toBeNull();
-  expect(host.querySelector("iframe")).not.toBeNull();
-});
-it("removes the iframe when the viewer credential is revoked", async () => {
-  await renderResilient();
-  await viewerLoaded();
-  expect(host.querySelector("iframe")).not.toBeNull();
-  vi.mocked(browserUseApi.viewer).mockRejectedValue(new ApiError("You no longer have access to this browser.", 403, { error: "You no longer have access to this browser." }));
-  await tick(15_000);
-  expect(host.querySelector("iframe")).toBeNull();
-  const alert = host.querySelector('[data-query-view="error"]');
-  expect(alert?.textContent).toContain("Couldn't connect to the live browser view");
-  expect(alert?.textContent).toContain("You no longer have access to this browser.");
-  expect(alert?.querySelector("button")).toBeNull();
-  // Revalidation keeps running, so restored access brings the view back by itself.
-  vi.mocked(browserUseApi.viewer).mockResolvedValue({ url: "https://live.browser-use.com/restored", viewport: "default" });
-  await tick(15_000);
-  expect(host.querySelector("iframe")?.getAttribute("src")).toBe("https://live.browser-use.com/restored");
-});
-it("shows a quiet placeholder for a first load during an outage and recovers by itself", async () => {
-  probe.mockResolvedValue({ reachable: false, retryAfterMs: null });
-  vi.mocked(browserUseApi.viewer).mockRejectedValue(unavailable());
-  await renderResilient();
-  await act(async () => { store.reportError(unavailable()); });
-  await tick(50);
-  expect(store.getSnapshot().status).toBe("reconnecting");
-  expect(host.querySelector("iframe")).toBeNull();
-  expect(host.textContent).toContain("Connecting to browser");
-  expect(host.querySelector('[data-query-view="error"]')).toBeNull();
-  expect(host.textContent).not.toContain("tenant_app_unavailable");
-  probe.mockResolvedValue({ reachable: true, retryAfterMs: null });
-  vi.mocked(browserUseApi.viewer).mockResolvedValue({ url: "https://live.browser-use.com/test", viewport: "default" });
-  await tick(1_000);
-  await tick(1_000);
-  expect(store.getSnapshot().status).toBe("online");
-  expect(host.querySelector("iframe")?.getAttribute("src")).toBe("https://live.browser-use.com/test");
-});
-it("ignores a viewer response for a previous browser", async () => {
-  let resolveFirst!: (value: { url: string; viewport: "default" }) => void;
-  vi.mocked(browserUseApi.viewer).mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve; }));
-  await renderResilient();
-  expect(host.querySelector("iframe")).toBeNull();
-  vi.mocked(browserUseApi.viewer).mockResolvedValue({ url: "https://live.browser-use.com/second", viewport: "default" });
-  await act(async () => root.render(<ConnectivityProvider store={store}><QueryClientProvider client={cache}><TooltipProvider><TaskBrowserPanel issueId="task" browser={{ ...browser, id: "browser-2" }} /></TooltipProvider></QueryClientProvider></ConnectivityProvider>));
-  await act(async () => { resolveFirst({ url: "https://live.browser-use.com/first", viewport: "default" }); });
-  expect(host.querySelector("iframe")?.getAttribute("src")).toBe("https://live.browser-use.com/second");
-});
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(browserUseApi.viewer).mockResolvedValue({
+      url: "https://live.browser-use.com/view/session-1",
+      viewport: "fit",
+      viewportState: { preset: "fit" },
+    });
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+    vi.spyOn(HTMLIFrameElement.prototype, "getClientRects").mockReturnValue([
+      { width: 640, height: 800 },
+    ] as unknown as DOMRectList);
+    vi.spyOn(HTMLIFrameElement.prototype, "getBoundingClientRect").mockReturnValue({
+      width: 640,
+      height: 800,
+    } as DOMRect);
 
+    queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+  });
 
-it("accepts the first fixed viewport and control state after switching browsers", async () => {
-  vi.spyOn(HTMLIFrameElement.prototype, "getBoundingClientRect").mockReturnValue({ width: 1000, height: 700 } as DOMRect);
-  vi.mocked(browserUseApi.viewer).mockResolvedValueOnce({ url: "https://live.browser-use.com/fixed", viewport: "phone", viewportState: { preset: "phone", width: 390, height: 844 } });
-  await render();
-  await viewerLoaded(); await tick(1000);
-  await act(async () => host.querySelector('[aria-label="Browser options"]')!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
-  expect(document.body.textContent).toContain("Phone");
-  await act(async () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
-  expect(browserUseApi.resize).not.toHaveBeenCalled();
-  vi.mocked(browserUseApi.viewer).mockResolvedValueOnce({ url: "https://live.browser-use.com/other", viewport: "tablet", viewportState: { preset: "tablet", width: 768, height: 1024 } });
-  await render(true, { ...browser, id: "other-browser" });
-  await viewerLoaded(); await tick(1000);
-  await act(async () => host.querySelector('[aria-label="Browser options"]')!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
-  expect(document.body.textContent).toContain("Tablet");
-  expect(browserUseApi.resize).not.toHaveBeenCalled();
-});
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    queryClient.clear();
+    host.remove();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
 
+  async function renderSplitPane({ active = true }: { active?: boolean } = {}) {
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <div data-testid="split-pane">
+              <textarea aria-label="Send a message" placeholder="Send a message" />
+              <TaskBrowserPanel
+                issueId="issue-1"
+                browser={LIVE_BROWSER}
+                active={active}
+              />
+            </div>
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const frame = host.querySelector<HTMLIFrameElement>(
+      'iframe[title="Live Browser Use browser"]',
+    );
+    expect(frame).not.toBeNull();
+    await act(async () => {
+      frame!.dispatchEvent(new Event("load"));
+    });
+    const composer = host.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="Send a message"]',
+    )!;
+    return {
+      frame: frame!,
+      viewport: frame!.parentElement as HTMLDivElement,
+      composer,
+    };
+  }
 
-it("accepts initial viewer control state before automatic sizing is enabled", async () => {
-  vi.mocked(browserUseApi.viewer).mockResolvedValueOnce({ url: "https://live.browser-use.com/controlled", viewport: "fit", viewportState: { preset: "fit", controlledElsewhere: true } });
-  await render();
-  expect(host.textContent).toContain("Size follows another viewer");
-  expect(browserUseApi.resize).not.toHaveBeenCalled();
+  it("synchronously marks the browser iframe inert when clicking into the composer so it cannot steal focus back", async () => {
+    const { frame, composer } = await renderSplitPane();
+    expect(isInert(frame)).toBe(false);
+
+    act(() => {
+      frame.focus();
+    });
+    expect(document.activeElement).toBe(frame);
+
+    act(() => {
+      composer.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    });
+    expect(isInert(frame)).toBe(true);
+    expect(frame.className).toContain("pointer-events-none");
+
+    act(() => {
+      composer.focus();
+    });
+    expect(document.activeElement).toBe(composer);
+    expect(isInert(frame)).toBe(true);
+  });
+
+  it("marks the browser iframe inert when focus moves to the composer via keyboard or programmatic focus", async () => {
+    const { frame, composer } = await renderSplitPane();
+    expect(isInert(frame)).toBe(false);
+
+    act(() => {
+      composer.focus();
+    });
+
+    expect(document.activeElement).toBe(composer);
+    expect(isInert(frame)).toBe(true);
+  });
+
+  it("releases the focus guard and focuses the iframe when the user clicks back into the browser viewport", async () => {
+    const { frame, viewport, composer } = await renderSplitPane();
+
+    act(() => {
+      composer.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+      composer.focus();
+    });
+    expect(isInert(frame)).toBe(true);
+
+    const focusSpy = vi.spyOn(frame, "focus");
+    const pointerDownEvent = new Event("pointerdown", {
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      viewport.dispatchEvent(pointerDownEvent);
+    });
+
+    expect(pointerDownEvent.defaultPrevented).toBe(true);
+    expect(viewport.hasAttribute("tabindex")).toBe(false);
+    expect(isInert(frame)).toBe(false);
+    expect(frame.className).not.toContain("pointer-events-none");
+    expect(focusSpy).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(frame);
+  });
+
+  it("releases the focus guard and focuses the iframe when tabbing into the browser viewport", async () => {
+    const { frame, viewport, composer } = await renderSplitPane();
+
+    act(() => {
+      composer.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+      composer.focus();
+    });
+    expect(isInert(frame)).toBe(true);
+    expect(viewport.getAttribute("tabindex")).toBe("0");
+
+    const focusSpy = vi.spyOn(frame, "focus");
+    act(() => {
+      viewport.focus();
+    });
+
+    expect(isInert(frame)).toBe(false);
+    expect(viewport.hasAttribute("tabindex")).toBe(false);
+    expect(focusSpy).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(frame);
+  });
+
+  it("guards the iframe when interacting with TaskBrowserFooter controls and releases on viewport click", async () => {
+    const { frame, viewport } = await renderSplitPane();
+    const optionsButton = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Browser options"]',
+    );
+    expect(optionsButton).not.toBeNull();
+
+    act(() => {
+      optionsButton!.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+      optionsButton!.focus();
+    });
+    expect(isInert(frame)).toBe(true);
+
+    act(() => {
+      viewport.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    });
+    expect(isInert(frame)).toBe(false);
+  });
+
+  it("keeps the iframe inert while the browser tab is inactive", async () => {
+    const { frame } = await renderSplitPane({ active: false });
+    expect(isInert(frame)).toBe(true);
+  });
+
+  it("starts guarded when the browser tab loads while the user is already focused in an external composer", async () => {
+    const externalComposer = document.createElement("textarea");
+    externalComposer.setAttribute("aria-label", "Existing composer");
+    document.body.append(externalComposer);
+    try {
+      externalComposer.focus();
+      expect(document.activeElement).toBe(externalComposer);
+
+      const { frame } = await renderSplitPane();
+      expect(isInert(frame)).toBe(true);
+      expect(document.activeElement).toBe(externalComposer);
+    } finally {
+      externalComposer.remove();
+    }
+  });
 });

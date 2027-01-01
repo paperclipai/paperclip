@@ -1,6 +1,11 @@
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { isSandboxDiskFullFailure } from "../../vendor/paperclip-runner/index.js";
 import { isSandboxDiskFullText } from "./remote-runner-disk-reserve.js";
+import { NATIVE_RUN_PAYLOAD_TOO_LARGE } from "./native-run-payload-too-large.js";
+import {
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
+} from "./native-staged-attachment-diagnostics.js";
 
 export const NATIVE_SANDBOX_DISK_FULL = "sandbox_disk_full" as const;
 
@@ -10,6 +15,9 @@ export const NATIVE_SANDBOX_DISK_FULL_ACTION =
   + "for example by deleting build output, caches or dependencies it no longer needs, then press Retry.";
 
 const CODES_THAT_KEEP_THEIR_MEANING: ReadonlySet<string> = new Set([
+  NATIVE_RUN_PAYLOAD_TOO_LARGE,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
   "native_permission_declined",
   "native_provider_approval_required",
   "native_provider_usage_limit",

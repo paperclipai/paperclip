@@ -8,6 +8,7 @@ import {
   createDb,
   heartbeatRunEvents,
   heartbeatRuns,
+  runEventsDb,
 } from "@paperclipai/db";
 import {
   allocateHeartbeatRunEventSeq,
@@ -65,6 +66,7 @@ describe("P6-11..13 / P6-17 canonical event allocator", () => {
       const events: Array<Record<string, unknown>> = [], now = Date.now();
       const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
       installDatabaseResponseCapture(db, { heartbeatRunEvents }, capture);
+      installDatabaseResponseCapture(runEventsDb(db), { heartbeatRunEvents }, capture);
       try { expect((await append(5002)).highestContiguousSourceSeq).toBe(5000); }
       finally { capture.flush(); }
       const reads = events.filter(event => event.event === "paperclip.test_db_response_capture.entry.v1"

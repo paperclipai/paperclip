@@ -77,8 +77,18 @@ const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_00
     await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 2 } } }).where(eq(agents.id, f.agentId));
     expect((await executionProjectionsForRuns(db, f.companyId, [runId], now)).get(runId)).toMatchObject({
       label: "Waiting for Codie",
-      agentQueue: { maxConcurrentRuns: 2, runningCount: 2, position: 1, queuedCount: 1 },
+      agentQueue: { maxConcurrentRuns: 2, concurrencyConfigurable: true, runningCount: 2, position: 1, queuedCount: 1 },
     });
+  });
+
+  it("reports the provider's fixed limit for a queued Dot run", async () => {
+    const f = await fixture({ maxConcurrentRuns: 20, running: 1 });
+    await db.update(agents).set({ name: "Dot", adapterType: "paperclip_runner", adapterConfig: { provider: "openai_dot" } })
+      .where(eq(agents.id, f.agentId));
+    const runId = await f.queue({ priority: "medium", createdMinutesAgo: 1 });
+
+    const projection = (await executionProjectionsForRuns(db, f.companyId, [runId], now)).get(runId);
+    expect(projection?.agentQueue).toMatchObject({ maxConcurrentRuns: 1, concurrencyConfigurable: false, position: 1 });
   });
 
   it("names the routine's open execution that holds a queued routine task, before the agent's limit", async () => {

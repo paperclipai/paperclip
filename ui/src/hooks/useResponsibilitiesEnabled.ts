@@ -1,7 +1,6 @@
 import { useContext } from "react";
 import { QueryClient, QueryClientContext, useQuery } from "@tanstack/react-query";
-import { instanceSettingsApi } from "@/api/instanceSettings";
-import { queryKeys } from "@/lib/queryKeys";
+import { experimentalSettingsQueryOptions } from "@/api/companies-query";
 
 /** Keeps `useQuery` mountable without a provider; never fetches (query disabled). */
 let detachedClient: QueryClient | null = null;
@@ -38,8 +37,7 @@ export function useResponsibilitiesEnabled(): ResponsibilitiesFlag {
   const contextClient = useContext(QueryClientContext);
   const { data, error, refetch } = useQuery(
     {
-      queryKey: queryKeys.instance.experimentalSettings,
-      queryFn: () => instanceSettingsApi.getExperimental(),
+      ...experimentalSettingsQueryOptions,
       enabled: contextClient != null,
     },
     contextClient ?? getDetachedClient(),
