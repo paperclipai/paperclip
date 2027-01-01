@@ -10966,7 +10966,7 @@ registry.registerPath({
 registry.registerPath({
   method: "post", path: "/api/agent-setup-progress/{id}/oauth-client", tags: ["agent-setup-progress"],
   summary: "Submit OAuth client credentials from the setup agent",
-  description: "Called by the person's own agent with Authorization: Bearer <token> for google_oauth_connection setups. Encrypts and stores the OAuth Client ID and optional Client secret without exposing them in progress responses.",
+  description: "Called by the person's own agent with Authorization: Bearer <token> for google_oauth_connection or oauth_connection setups. Encrypts and stores the OAuth Client ID and optional Client secret without exposing them in progress responses.",
   request: { params: agentSetupProgressId, body: { content: { "application/json": { schema: submitAgentSetupOAuthClientSchema } } } },
   responses: { 200: r.ok(agentSetupProgressDoc), ...agentSetupAgentErrors },
 });
@@ -10974,7 +10974,7 @@ registry.registerPath({
 registry.registerPath({
   method: "get", path: "/api/agent-setup-progress/{id}/oauth-client", tags: ["agent-setup-progress"],
   summary: "Read submitted OAuth client credentials for a setup checklist",
-  description: "Users only, for the person who started the google_oauth_connection setup; anyone else gets 404. Returns the decrypted OAuth Client ID and optional Client secret with Cache-Control: no-store.",
+  description: "Users only, for the person who started the google_oauth_connection or oauth_connection setup; anyone else gets 404. Returns the decrypted OAuth Client ID and optional Client secret with Cache-Control: no-store.",
   request: { params: agentSetupProgressId },
   responses: {
     200: r.ok(z.object({ clientId: z.string(), clientSecret: z.string().nullable() }).strict()),

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { createIssueThreadInteractionSchema, pluginOperationIssueOriginKind } from "@paperclipai/shared";
+import { pluginOperationIssueOriginKind } from "@paperclipai/shared/constants";
+import { createIssueThreadInteractionSchema } from "@paperclipai/shared/validators/issue";
 import type {
   RunStartupStage,
   PaperclipPluginManifestV1,

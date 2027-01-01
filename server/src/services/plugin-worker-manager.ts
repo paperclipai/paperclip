@@ -937,6 +937,12 @@ export interface WorkerDiagnostics {
 // PluginWorkerManager — manages all plugin workers
 // ---------------------------------------------------------------------------
 
+export type PluginActivationTimeoutRecovery = (plugin: {
+  id: string;
+  status: string;
+  lastError: string | null;
+}) => "in_flight" | "cooldown" | "unavailable";
+
 /**
  * The top-level manager that holds all plugin worker handles.
  *
@@ -945,9 +951,8 @@ export interface WorkerDiagnostics {
  */
 export interface PluginWorkerManager {
   /** Installs the loader's on-demand re-activation for plugins errored by activation timeouts. */
-  setActivationTimeoutRecovery?(handler: ((plugin: { id: string; status: string; lastError: string | null }) => boolean) | null): void;
-  /** Whether a re-activation of a plugin errored by activation timeouts is now in flight. */
-  requestActivationTimeoutRecovery?(plugin: { id: string; status: string; lastError: string | null }): boolean;
+  setActivationTimeoutRecovery?(handler: PluginActivationTimeoutRecovery | null): void;
+  requestActivationTimeoutRecovery?: PluginActivationTimeoutRecovery;
   drainStartup?(contextId: string): Promise<void>;
   recoverStartupAcquisition?(contextId: string, creationOperationId: string): void;
   retireStartup?(contextId: string): Promise<void>;
@@ -4546,13 +4551,13 @@ export function createPluginWorkerManager(
   const idleWorkerManifests = new WeakMap<PluginWorkerHandle, string>();
   const idleManagerGeneration = randomUUID();
   let nextIdleWorkerIdentity = 0;
-  let activationTimeoutRecovery: ((plugin: { id: string; status: string; lastError: string | null }) => boolean) | null = null;
+  let activationTimeoutRecovery: PluginActivationTimeoutRecovery | null = null;
   return {
     setActivationTimeoutRecovery(handler) {
       activationTimeoutRecovery = handler;
     },
     requestActivationTimeoutRecovery(plugin) {
-      return activationTimeoutRecovery?.(plugin) ?? false;
+      return activationTimeoutRecovery?.(plugin) ?? "unavailable";
     },
     onConfigApplied(listener) {
       configApplied.add(listener);

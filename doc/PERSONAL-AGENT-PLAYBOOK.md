@@ -191,6 +191,16 @@ authorize the replacement connection.
    the admitted assignment across calls. Honor Stop and revocation before
    late effects. Record exactly which remote actions can still be running.
 
+If the sandbox plugin worker is unavailable before dispatch, Paperclip can
+retry setup for a single direct chat message to Dot, Muse or Claude Duet.
+The usual limit is two retries. Paperclip must confirm the original message
+and connection are current and that no provider work began. The retry
+remains automated. Paperclip checks the original sender again for a
+direct reply, including after a correction. Stop targets one run. If that attempt ended before Stop arrived, refresh the chat and
+stop the current run when it queues or starts. Claude Duet still requires
+pickup of the new run. A scheduled retry does not mean the provider
+received a request.
+
 See [Grok's direct operations](../server/src/modules/external-agents/grok-direct.ts),
 [tool selection](../server/src/modules/external-agents/dot.ts),
 [Muse's receiver](../server/src/modules/external-agents/muse.ts) and

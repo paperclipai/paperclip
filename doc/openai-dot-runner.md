@@ -257,8 +257,10 @@ any other action. Existing permission and approval requirements apply.
 Pass the assignment ID, the completed `paperclip_finish` report for
 the exact completion contract, a stable `reportRequestId` and a distinct
 finish `requestId`. Paperclip binds acceptance to that exact proposal.
-Runner records acceptance, the report and finish separately. After a
-lost response, repeat the same call with identical arguments. For a
+Runner records acceptance, the report and finish separately. When the Runner
+is connected to the server handling the request, Paperclip shares one
+12-second receipt wait budget across all three phases.
+After a lost response, repeat the same call with identical arguments. For a
 pending phase, check the returned request ID with
 `paperclip_dot_operation_status`. After acceptance or report success,
 repeat the identical call. A successful finish ends the turn. If the

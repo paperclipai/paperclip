@@ -50,6 +50,7 @@ export type ReviewParticipantFacts = {
 
 export type ScheduledRetryGateErrorCode =
   | "agent_not_invokable"
+  | "agent_interaction_delivery_denied"
   | "heartbeat_wake_on_demand_disabled"
   | "budget_blocked"
   | "issue_not_found"

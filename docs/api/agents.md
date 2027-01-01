@@ -208,13 +208,20 @@ Omit `expectedBindingId` to disconnect the agent's current Dot binding. The rout
 PATCH /api/agents/{agentId}/permissions
 {
   "canCreateAgents": true,
+  "canCreateSkills": true,
+  "canAssignTasks": true,
   "canManageRecordDatabases": false
 }
 ```
 
-Board callers require company agent-management access. Agent callers must be a company CEO targeting a different agent, must hold `agent_config:update` on that agent, and must hold hiring authority when changing `canCreateAgents`.
+Board callers require company agent-management access. Agent callers must be a company CEO targeting a different agent, must hold `agent_config:update` on that agent, must hold hiring authority when changing `canCreateAgents`, and must hold both `canCreateSkills: true` and an active `skills:create` grant when transitioning `canCreateSkills` from `false` to `true` (otherwise returns `403`).
 
-`canManageRecordDatabases` is an optional boolean that defaults to `false`. Only human board users can grant or change `canManageRecordDatabases` (agent callers, including CEOs, receive `403` across agent create, hire, import, and permissions update endpoints). Demoting an agent from standard trust to `low_trust_review` unconditionally resets `canManageRecordDatabases` to `false`. When enabled for a low-trust agent, it allows creating new `restricted` Record Databases (never `company_open`, never owned by teams containing standard-trust agents, and never inside explicitly configured `company_open` or standard-trust-accessible namespaces; unconfigured folders without an explicit namespace policy remain allowed for private `restricted` databases) and editing schemas on `restricted` databases where the agent holds `manage_schema` and no standard-trust agents have access.
+Permission updates and their corresponding principal grant changes run atomically in a single transaction while holding the agent row lock:
+
+- `canCreateAgents` (required boolean): controls whether the agent can hire or create agents. Setting it to `false` also revokes any explicit `agents:create` grant.
+- `canCreateSkills` (optional boolean, default `true`): controls whether the agent can create company skills. Setting it to `false` revokes the `skills:create` grant; transitioning from `false` to `true` restores `skills:create`. Omitting `canCreateSkills` preserves the existing saved value.
+- `canAssignTasks` (optional boolean): controls whether the agent can assign tasks. Effective task assignment is `true` for CEOs, agents with `canCreateAgents: true`, or when `canAssignTasks: true`. When effective task assignment is `false`, both `tasks:assign` and `tasks:assign_scope` grants are revoked and `GET /api/agents/{agentId}` reports `access.canAssignTasks: false` (`taskAssignSource: "none"`).
+- `canManageRecordDatabases` (optional boolean, default `false`): only human board users can grant or change `canManageRecordDatabases` (agent callers, including CEOs, receive `403` across agent create, hire, import, and permissions update endpoints). Demoting an agent from standard trust to `low_trust_review` unconditionally resets `canManageRecordDatabases` to `false`. When enabled for a low-trust agent, it allows creating new `restricted` Record Databases (never `company_open`, never owned by teams containing standard-trust agents, and never inside explicitly configured `company_open` or standard-trust-accessible namespaces; unconfigured folders without an explicit namespace policy remain allowed for private `restricted` databases) and editing schemas on `restricted` databases where the agent holds `manage_schema` and no standard-trust agents have access.
 
 ### Protected environment variables
 

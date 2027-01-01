@@ -37,9 +37,10 @@ import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { readNativeMonitorSource } from "./native-runtime/native-monitor-delivery.js";
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
-import { automaticReadRecoveryCleanupCondition, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
+import { automaticReadRecoveryCleanupCondition, buildUnreadActivityFromWatermarksCondition, buildUserTouchWatermarkExprs, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
 import { ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS, inboxArchiveReactivatedCondition } from "./issue-participation-candidates.js";
 import { selectIssueListCandidatePage } from "./issue-list-candidates.js";
+import { countUnreadParticipationCandidates } from "./issue-unread-participation-ctes.js";
 import {
   ISSUE_BATCH_CHUNK_CONCURRENCY,
   mapWithConcurrency,
@@ -3376,19 +3377,6 @@ function myLastReadAtExpr(companyId: string, userId: string) {
   `;
 }
 
-function myLastTouchAtExpr(companyId: string, userId: string, facts?: UnreadCommentFacts) {
-  const myLastCommentAt = facts?.lastCommentAt ?? myLastCommentAtExpr(companyId, userId);
-  const myLastReadAt = facts?.lastReadAt ?? myLastReadAtExpr(companyId, userId);
-  return sql<Date | null>`
-    GREATEST(
-      COALESCE(${myLastCommentAt}, to_timestamp(0)),
-      COALESCE(${myLastReadAt}, to_timestamp(0)),
-      COALESCE(CASE WHEN ${issues.createdByUserId} = ${userId} AND ${humanCreatedIssueCondition()} THEN ${issues.createdAt} ELSE NULL END, to_timestamp(0)),
-      COALESCE(CASE WHEN ${issues.assigneeUserId} = ${userId} THEN ${issues.createdAt} ELSE NULL END, to_timestamp(0))
-    )
-  `;
-}
-
 function issueLatestCommentAtExpr(companyId: string) {
   return sql<Date | null>`
     (
@@ -3451,24 +3439,18 @@ export function unreadForUserCondition(
         facts ? sql<boolean>`${facts.lastCommentAt} is not null` : undefined,
         options,
       );
-  const myLastTouchAt = myLastTouchAtExpr(companyId, userId, facts);
-  const myLastRequestReadAt = sql`GREATEST(
-    COALESCE(${facts?.lastCommentAt ?? myLastCommentAtExpr(companyId, userId)}, to_timestamp(0)),
-    COALESCE(${facts?.lastReadAt ?? myLastReadAtExpr(companyId, userId)}, to_timestamp(0))
-  )`;
-  const unreadActivityCondition = sql<boolean>`(${facts ? sql`${facts.lastExternalCommentAt} > ${myLastTouchAt}` : sql`EXISTS (
-        SELECT 1
-        FROM ${issueComments}
-        WHERE ${issueComments.issueId} = ${issues.id}
-          AND ${issueComments.companyId} = ${companyId}
-          AND ${issueComments.deletedAt} IS NULL
-          AND (
-            ${issueComments.authorUserId} IS NULL
-            OR ${issueComments.authorUserId} <> ${userId}
-          )
-          AND ${issueComments.createdAt} > ${myLastTouchAt}
-      )`} OR ${pendingUserRequestCondition(companyId, userId, myLastRequestReadAt)}
-      OR ${withdrawnForUserCondition(companyId, userId, myLastRequestReadAt)})`;
+  const { myLastTouchAt, myLastRequestReadAt } = buildUserTouchWatermarkExprs({
+    userId,
+    lastCommentAt: facts?.lastCommentAt ?? myLastCommentAtExpr(companyId, userId),
+    lastReadAt: facts?.lastReadAt ?? myLastReadAtExpr(companyId, userId),
+  });
+  const unreadActivityCondition = buildUnreadActivityFromWatermarksCondition({
+    companyId,
+    userId,
+    myLastTouchAt,
+    myLastRequestReadAt,
+    lastExternalCommentAt: facts?.lastExternalCommentAt,
+  });
   if (!touchedCondition) return unreadActivityCondition;
   return sql<boolean>`(
       ${touchedCondition}
@@ -3502,23 +3484,6 @@ export function mineParticipationIssueIds(db: Db, companyId: string, userId: str
       .where(pendingUserRequestRowCondition(companyId, userId)),
   ).as("mine_participation_sources");
   return db.selectDistinct({ id: participationSources.id }).from(participationSources).as("mine_participants");
-}
-
-/**
- * A different person withdrew a request on this task that was for this user
- * after they last read it (PAP-749 plan §6, Rule 12): the task shows unread in
- * their Mine list. Reads the receipt on the activity entry; no extra state.
- */
-function withdrawnForUserCondition(companyId: string, userId: string, readAt: SQL) {
-  return sql<boolean>`EXISTS (
-    SELECT 1
-    FROM ${activityLog}
-    WHERE ${activityLog.companyId} = ${companyId}
-      AND (${activityLog.details} ->> 'handledForUserId') = ${userId}
-      AND ${activityLog.details} -> 'receipt' ->> 'outcome' = 'withdrawn'
-      AND ${activityLog.details} -> 'receipt' ->> 'issueId' = ${issues.id}::text
-      AND ${activityLog.createdAt} > ${readAt}
-  )`;
 }
 
 export function inboxVisibleForUserCondition(companyId: string, userId: string) {
@@ -10679,12 +10644,11 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           inboxVisibleForUserCondition(companyId, inboxArchivedByUserId),
         );
       }
-      if (unreadForUserId) {
-        conditions.push(
-          unreadForUserCondition(companyId, unreadForUserId, undefined, {
-            alreadyTouched: participationCandidates && participationUserId === unreadForUserId,
-          }),
-        );
+      const participationUnreadOnly = Boolean(
+        participationCandidates && unreadForUserId && participationUserId === unreadForUserId,
+      );
+      if (unreadForUserId && !participationUnreadOnly) {
+        conditions.push(unreadForUserCondition(companyId, unreadForUserId));
       }
       if (filters?.projectId)
         conditions.push(eq(issues.projectId, filters.projectId));
@@ -10812,6 +10776,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         participantAgentId: filters?.participantAgentId,
         createdFromIssueId: filters?.createdFromIssueId,
         touchedByUserId: participationUserId,
+        unreadOnly: participationUnreadOnly,
         inboxArchivedByUserId,
         hasSearch,
         taskSearch,
@@ -11331,23 +11296,22 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       userId: string,
       status?: string | readonly string[],
     ) => {
-      const conditions = [
+      const conditions: SQL[] = [
         eq(issues.companyId, companyId),
         visibleIssueCondition(),
         nonPluginOperationIssueCondition(),
-        unreadForUserCondition(companyId, userId),
       ];
       const statuses = parseStatusFilter(status);
       if (statuses.length === 1) {
-        conditions.push(eq(issues.status, statuses[0]));
+        conditions.push(eq(issues.status, statuses[0]!));
       } else if (statuses.length > 1) {
         conditions.push(inArray(issues.status, statuses));
       }
-      const [row] = await db
-        .select({ count: sql<number>`count(*)` })
-        .from(issues)
-        .where(and(...conditions));
-      return Number(row?.count ?? 0);
+      return countUnreadParticipationCandidates(db, {
+        companyId,
+        touchedByUserId: userId,
+        baseConditions: conditions,
+      });
     },
 
     markRead: async (
