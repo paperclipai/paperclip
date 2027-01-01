@@ -53,6 +53,7 @@ import { currentNativeControllerIdentity } from "../services/native-runtime/nati
 import { setNativeExecutionActive } from "../services/native-runtime/native-active-runs.js";
 import { consumeDotHistoryReceipt, publishActiveDotComment } from "../services/dot-assignment-follow-up.js";
 import { dotReplyAcceptanceId, dotShortReply } from "../modules/external-agents/dot-short-reply.js";
+import { CONNECTED_RECEIPT_WAIT_MS } from "../modules/external-agents/native-broker.js";
 import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
 import { createReleaseIssueExecution } from "../modules/wake-queue/application/use-cases.js";
 import { classifyAdapterFailureForRecovery, classifyContinuationFailure } from "../services/recovery/service.js";
@@ -4178,12 +4179,18 @@ describe("durable Dot Runner integration", () => {
     }, 70_000,
   );
 
-  it.each(["one call", "inbox offer", "pending with correction", "late correction", "lost response", "Stop", "managed task"] as const)(
+  it.each(["one call", "inbox offer", "slow connected report", "slow connected finish", "shared deadline", "nonlocal report",
+    "pending with correction", "late correction", "lost response", "Stop", "Stop while reporting",
+    "revoke while reporting", "unknown report", "managed task"] as const)(
     "handles an inline Dot reply through MCP and Runner (%s)",
     async scenario => {
       const reportRequestId = randomUUID();
-      const held = holdDotRunnerOperation(reportRequestId);
+      const requestId = randomUUID();
+      const sharedDeadline = scenario === "shared deadline";
+      const held = holdDotRunnerOperation(scenario === "slow connected finish" || sharedDeadline ? requestId : reportRequestId);
+      const slowConnected = scenario === "slow connected report" || scenario === "slow connected finish";
       const holdReport = scenario === "pending with correction" || scenario === "late correction";
+      const interruptReport = scenario === "Stop while reporting" || scenario === "revoke while reporting" || scenario === "unknown report";
       const ids = [randomUUID(), randomUUID()].sort();
       const taskId = ids[1]!;
       const foreignPrefix = uniqueIssuePrefix("FT");
@@ -4220,8 +4227,8 @@ describe("durable Dot Runner integration", () => {
           }
           return `Read the saved report on task ${identifier} and reply with its result.`;
         } : "Reply with ten plus one.", scenario === "managed task" ? "task" : "paperclip",
-          undefined, scenario === "inbox offer", false, 25_000, holdReport ? held.install : undefined);
-      const requestId = randomUUID();
+          undefined, scenario === "inbox offer", false, 25_000,
+          holdReport || slowConnected || sharedDeadline || interruptReport || scenario === "nonlocal report" ? held.install : undefined);
       const input = (summary: string, feedbackReceipts?: string[]) => ({
         assignmentId, requestId, reportRequestId, feedbackReceipts,
         report: { name: "paperclip_finish", arguments: { summary, reportedWorkDisposition: "completed",
@@ -4458,17 +4465,91 @@ describe("durable Dot Runner integration", () => {
         }
 
         let response;
-        if (scenario === "lost response") {
+        if (interruptReport) {
+          const reporting = call.send("paperclip_dot_finish", input(summary)).then(result => result);
+          await held.waitForForward();
+          if (scenario === "unknown report") {
+            const changed = await f.db.update(dotRunnerOperations).set({ status: "unknown" }).where(and(
+              eq(dotRunnerOperations.assignmentId, assignmentId), eq(dotRunnerOperations.requestId, reportRequestId),
+            )).returning({ requestId: dotRunnerOperations.requestId });
+            expect(changed).toEqual([{ requestId: reportRequestId }]);
+            const unknown = { phase: "report", status: "unknown", requestId: reportRequestId, canReplay: false };
+            expect((await reporting).body.result.structuredContent.result).toMatchObject(unknown);
+            expect(await finish(summary)).toMatchObject(unknown);
+            await heartbeat.cancelRun(assignment.runId, "Stop after an unknown inline report", { suppressImmediateRecovery: true });
+          } else if (scenario === "Stop while reporting") {
+            await heartbeat.cancelRun(assignment.runId, "Stop while reporting", { suppressImmediateRecovery: true });
+            expect((await call.send("paperclip_dot_finish", input(summary))).body.result).toMatchObject({ isError: true });
+          } else {
+            await f.broker.revoke(f.company.id, f.agent.id, f.userId);
+            expect((await call.send("paperclip_dot_finish", input(summary))).status).toBe(401);
+          }
+          const interrupted = await reporting;
+          expect(interrupted.status).toBe(200);
+          if (scenario !== "unknown report" && interrupted.body.result.isError !== true) {
+            expect(interrupted.body.result.structuredContent.result).toMatchObject({ phase: "report", status: "pending" });
+          }
+          held.release();
+          await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
+          expect(await outcomes()).toEqual([{ requestId: reportRequestId }]);
+          expect(await replies()).toEqual([]);
+          return;
+        } else if (scenario === "nonlocal report") {
+          const remote = grokTestClient({ ...f, db });
+          const pending = await remote.send("paperclip_dot_finish", input(summary)).timeout(5_000);
+          expect(pending.body.result.structuredContent.result).toMatchObject({
+            phase: "report", status: "pending", requestId: reportRequestId, finishRequestId: requestId,
+          });
+          expect(await outcomes()).toEqual([{ requestId: reportRequestId }]);
+          held.release();
+          response = await finish(summary);
+        } else if (sharedDeadline) {
+          const operation = f.broker.dotFeedbackAwareOperation.bind(f.broker);
+          const now = performance.now.bind(performance);
+          const clock = vi.spyOn(performance, "now");
+          const spendBudget = vi.spyOn(f.broker, "dotFeedbackAwareOperation").mockImplementationOnce(async (...args) => {
+            const completedReport = await operation(...args);
+            expect(completedReport).toMatchObject({ status: "completed" });
+            clock.mockImplementation(() => now() + CONNECTED_RECEIPT_WAIT_MS);
+            return completedReport;
+          });
+          try {
+            const [pending] = await Promise.all([
+              call.send("paperclip_dot_finish", input(summary)).timeout(5_000), held.waitForForward(),
+            ]);
+            expect(pending.body.result.structuredContent.result).toMatchObject({ phase: "finish", status: "pending", requestId });
+            expect(await replies()).toEqual([]);
+          } finally {
+            spendBudget.mockRestore();
+            clock.mockRestore();
+          }
+          held.release();
+          await receipt(requestId, { status: "completed" });
+          response = await finish(summary);
+        } else if (slowConnected) {
+          const reply = finish(summary);
+          await held.waitForForward();
+          await delay(1_650); // test-budget:allow-sleep: Hold a connected Runner past the original inline reply receipt deadline.
+          held.release();
+          response = await reply;
+          expect(response).toMatchObject({ phase: "finish", status: "completed" });
+        } else if (scenario === "lost response") {
           await expect(call.send("paperclip_dot_finish", input(summary)).set("x-test-drop-response", "1")).rejects.toThrow();
           response = await finish(summary);
         } else if (holdReport) {
-          const request = finish(summary, feedbackReceipts);
-          const [pending] = await Promise.all([request, held.waitForForward()]);
-          expect(pending).toMatchObject({ phase: "report", status: "pending", requestId: reportRequestId, finishRequestId: requestId });
+          if (scenario === "pending with correction") held.setDisconnected(true);
+          const request = call.send("paperclip_dot_finish", input(summary, feedbackReceipts)).timeout(5_000).then(result => result);
+          await held.waitForForward();
+          held.setDisconnected(true);
+          const pending = await request;
+          expect(pending.body.result.structuredContent.result).toMatchObject({
+            phase: "report", status: "pending", requestId: reportRequestId, finishRequestId: requestId,
+          });
           expect(await outcomes()).toEqual([{ requestId: reportRequestId }]);
           expect(await replies()).toEqual([]);
           held.release();
           await receipt(reportRequestId, { status: "completed", isError: false });
+          held.setDisconnected(false);
           if (scenario === "late correction") await correct();
           response = await finish(summary, feedbackReceipts);
         } else {
