@@ -1495,6 +1495,7 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
 
 .paperclip-app-shell {
   --tc-mobile-interaction-card-max-h: calc(var(--mobile-chat-viewport-height) * 0.5);
+  --tc-mobile-interaction-card-field-max-h: calc(var(--mobile-chat-viewport-height) * 0.8);
 }
 
 html[data-fixed-task-viewport],
@@ -2388,6 +2389,7 @@ html[data-fixed-task-viewport] #root {
 .tc-enter-status { animation: tc-status-in var(--motion-status-enter) var(--motion-ease-out-expo) both; }
 .mobile-task-side-panel {
   --tc-mobile-interaction-card-max-h: calc(var(--mobile-chat-viewport-height) * 0.5);
+  --tc-mobile-interaction-card-field-max-h: calc(var(--mobile-chat-viewport-height) * 0.8);
   animation-duration: var(--motion-duration-fast);
   height: var(--mobile-chat-viewport-height);
   max-height: var(--mobile-chat-viewport-height);

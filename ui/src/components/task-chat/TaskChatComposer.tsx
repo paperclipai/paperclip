@@ -1879,7 +1879,7 @@ export function TaskChatComposer({
             scrubbedCompact && "cursor-pointer hover:border-foreground/25",
             onWelcomeChoicesRevealed && (revealChoices ? "tc-onboarding-choices" : "invisible"),
             mobile || takeover.selfScrolling ? "flex flex-col overflow-hidden" : "overflow-y-auto scrollbar-auto-hide",
-            mobile && takeoverFieldOpen && "in-data-[keyboard-open=true]:px-3 in-data-[keyboard-open=true]:py-2 [--tc-mobile-interaction-card-max-h:calc(var(--mobile-chat-viewport-height)*0.8)]",
+            mobile && takeoverFieldOpen && "in-data-[keyboard-open=true]:px-3 in-data-[keyboard-open=true]:py-2 [--tc-mobile-interaction-card-max-h:var(--tc-mobile-interaction-card-field-max-h)]",
             mobile ? "max-h-(--tc-mobile-interaction-card-max-h) overscroll-y-contain" : "max-h-(--tc-interaction-card-max-h) overscroll-y-contain",
           )}
           ref={takeoverElement}
