@@ -10,7 +10,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type { AgentConnectionSubject, MuseCommand } from "@paperclipai/shared";
-import { and, eq, isNull, or, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { isCanonicalUuid } from "../../database-id-filter.js";
 import { conflict, forbidden, HttpError } from "../../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../../services/activity-log.js";
@@ -26,6 +26,7 @@ import {
   museIdentity,
 } from "../../services/muse-identity.js";
 import { externalOperationDigest } from "../../vendor/paperclip-runner/index.js";
+import { externalWorkReceiptCondition, workRequestIdentity } from "./external-work-receipts.js";
 import { withExternalAdmissionGuard, type ExternalAdmissionTransaction } from "./admission.js";
 import {
   assertMuseBudget,
@@ -49,34 +50,8 @@ type TaskCommand = Extract<
   { command: "task.create" | "task.comment" | "task.update" | "work.request" | "turn.request" }
 >;
 
-function requestIdentity(id: string) {
-  const lower = id.toLowerCase();
-  return isCanonicalUuid(lower) ? lower : id;
-}
-
-function workReceiptCondition(binding: typeof bindings.$inferSelect, requestId: string) {
-  const key = agentWakeupRequests.idempotencyKey;
-  const prefix = `muse-work:${binding.id}:${binding.generation}:`;
-  if (!isCanonicalUuid(requestId)) return and(
-    eq(agentWakeupRequests.companyId, binding.companyId), eq(agentWakeupRequests.agentId, binding.agentId),
-    eq(key, prefix + requestId),
-  );
-  const variants = (digit: string) => new Set([digit, digit.toUpperCase()]);
-  const ranges = [];
-  for (const first of variants(requestId[0]!)) {
-    for (const second of variants(requestId[1]!)) {
-      const start = prefix + first + second;
-      ranges.push(sql`(${key} >= ${start} and ${key} < ${start + "g"})`);
-    }
-  }
-  return sql`${agentWakeupRequests.id} in (
-    select id from (
-      select ${agentWakeupRequests.id}, ${agentWakeupRequests.agentId} from ${agentWakeupRequests}
-      where ${agentWakeupRequests.companyId} = ${binding.companyId} and ${or(...ranges)}
-        and lower(${key}) = ${prefix + requestId}
-      offset 0
-    ) matching_keys where agent_id = ${binding.agentId} limit 2
-  )`;
+function workKey(binding: typeof bindings.$inferSelect, id: string) {
+  return `muse-work:${binding.id}:${binding.generation}:${id}`;
 }
 
 async function originalMutationId(
@@ -95,7 +70,7 @@ async function originalMutationId(
       eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId),
       sql`${activityLog.details}->>'authorizingUserId' = ${subject.authorizingUserId}`))
     .limit(2);
-  if (!duplicate && event?.id && requestIdentity(event.id) === old.requestId) return event.id;
+  if (!duplicate && event?.id && workRequestIdentity(event.id) === old.requestId) return event.id;
   return null;
 }
 
@@ -128,7 +103,7 @@ export async function admitMuseTask(
 ): Promise<Record<string, unknown>> {
   const { connectionResource, subjectContext, directTask, taskUrl, heartbeat } = authority;
   const identity = museIdentity(db);
-  const requestId = requestIdentity(command.requestId);
+  const requestId = workRequestIdentity(command.requestId);
   return command.command === "work.request" || command.command === "turn.request"
     ? requestWork(subject, command)
     : (await idleMutation(subject, command)).outcome;
@@ -359,7 +334,7 @@ export async function admitMuseTask(
         const [legacy] = await tx
           .select({ id: agentWakeupRequests.id })
           .from(agentWakeupRequests)
-          .where(workReceiptCondition(b, requestId))
+          .where(externalWorkReceiptCondition(b, workKey(b, requestId)))
           .limit(1);
         if (legacy) throw conflict("Request ID reused with changed input.");
         if (c.command === "work.request") {
@@ -466,9 +441,8 @@ export async function admitMuseTask(
     c: Extract<MuseCommand, { command: "work.request" | "turn.request" }>,
   ) {
     const { binding: b, agent } = await subjectContext(s);
-    const keyFor = (id: string) => `muse-work:${b.id}:${b.generation}:${id}`;
     const digestFor = (id: string) => externalOperationDigest("tool", { command: { ...c, requestId: id } });
-    const condition = workReceiptCondition(b, requestId);
+    const condition = externalWorkReceiptCondition(b, workKey(b, requestId));
     const receipt = async () => {
       const [row, duplicate] = await db.select().from(agentWakeupRequests).where(condition).limit(2);
       if (duplicate) throw conflict("Multiple Muse receipts match this request ID. Check the original runs in Paperclip.");
@@ -484,8 +458,8 @@ export async function admitMuseTask(
         row.requestedByActorType !== "agent" ||
         row.requestedByActorId !== s.agentId ||
         row.payload?.issueId !== issueId ||
-        typeof savedId !== "string" || requestIdentity(savedId) !== requestId ||
-        row.idempotencyKey !== keyFor(savedId) ||
+        typeof savedId !== "string" || workRequestIdentity(savedId) !== requestId ||
+        row.idempotencyKey !== workKey(b, savedId) ||
         row.payload?.museBindingId !== b.id ||
         row.payload?.museBindingGeneration !== b.generation ||
         row.payload?.museRequestDigest !== digestFor(savedId)
@@ -540,7 +514,7 @@ export async function admitMuseTask(
     if (concurrent) return replay(concurrent);
     const issue = await directTask(s, issueId);
     assertWorkTarget(s, issue);
-    const requestKey = keyFor(reservation.requestId);
+    const requestKey = workKey(b, reservation.requestId);
     const requestDigest = digestFor(reservation.requestId);
     const hex = createHash("sha256").update(requestKey).digest("hex");
     const receiptId = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-${((parseInt(hex[16]!, 16) & 3) | 8).toString(16)}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;

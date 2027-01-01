@@ -22,7 +22,7 @@ import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.j
 import { registerMusePickupCases } from "./helpers/muse-foreground-cases.js";
 import { preparationFailureFixture } from "./helpers/recovery-preparation-failure.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
-import { captureTransactionQueries, explainGenericPlan } from "./helpers/query-plan.js";
+import { captureClientQueries, captureTransactionQueries, explainGenericPlan } from "./helpers/query-plan.js";
 import { canStartNewExternalBotWork } from "../services/heartbeat/external-bot-admission.js";
 import { museOAuth } from "../services/muse-oauth.js";
 import { createPublicMcpOAuth, hashMcpSecret } from "../services/public-mcp/oauth.js";
@@ -2920,9 +2920,16 @@ describe("personal Muse control plane",()=>{
     });
     await save(requestId);
     const retry = { ...command, requestId: requestId.toLowerCase() };
-    const result = await f.broker.act(f.subject, retry);
-    expect(await db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests)
-      .where(eq(agentWakeupRequests.agentId, f.agent.id))).toEqual([{ status: "cancelled" }]);
+    await db.execute(sql`insert into agent_wakeup_requests (company_id, agent_id, source, status, idempotency_key)
+      select ${f.company.id}, ${f.agent.id}, 'assignment', 'completed',
+        ${`muse-work:${f.binding.id}:1:fe`} || substr(gen_random_uuid()::text, 3) from generate_series(1, 4096)`);
+    await db.execute(sql`analyze agent_wakeup_requests`);
+    const { result, queries } = await captureClientQueries(db, () => f.broker.act(f.subject, retry));
+    const lookup = queries.find(({ query }) => query.includes('from "agent_wakeup_requests"') && query.includes("idempotency_key"));
+    expect(lookup).toBeDefined();
+    const plan = await explainGenericPlan(db, lookup!);
+    expect(plan).toContainEqual(expect.objectContaining({ index: "agent_wakeup_requests_external_work_key_idx" }));
+    expect(plan.every(node => node.removed < 10)).toBe(true);
     expect(result).toEqual({
       status: "admission_failed", admissionStatus: "cancelled", issueId: task.id, runId: null,
     });
@@ -2932,6 +2939,7 @@ describe("personal Muse control plane",()=>{
     await save(requestId.toUpperCase());
     await expect(f.broker.act(f.subject, command)).rejects.toMatchObject({ status: 409 });
     expect(wakeup).not.toHaveBeenCalled();
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agent.id))).toHaveLength(0);
     expect(await db.select().from(museIdleReceipts).where(eq(museIdleReceipts.bindingId, f.binding.id))).toHaveLength(0);
   });
   it("keeps the saved Muse work key when an older reservation is interrupted before enqueue", async () => {
