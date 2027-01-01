@@ -318,6 +318,11 @@ const acceptedCompletionReportReceipt = z.object({
   result: z.object({ accepted: z.literal(true), completionReport: z.record(z.string(), z.unknown()) }),
 });
 
+type DotReplyIds = { reportRequestId: string; finishRequestId: string } & (
+  | { kind: "separate" }
+  | { kind: "combined"; acceptRequestId: string }
+);
+
 const GROK_DIRECT_CHAT_INSTRUCTIONS =
   "Answer self-contained requests from the supplied current message. After the final inbox drain, if there is no new follow_up for this assignment, make one paperclip_grok_finish call with report.name set to paperclip_finish and the exact reply in report.arguments.summary. Use the completion instructions below if inline reporting is unavailable. " +
   "Paperclip publishes the summary when you finish the turn. Do not post a separate reply, comment or progress message for this short answer.";
@@ -635,6 +640,32 @@ function createBroker(db: Db) {
       throw fail("Expected an accepted Grok assignment.");
     }
     return authority;
+  }
+
+  async function readSettledDotReply(
+    principal: McpPrincipal, assignmentId: string, ids: DotReplyIds, report: z.infer<typeof directChatReplyReportSchema>,
+  ) {
+    const requestIds = [ids.reportRequestId, ids.finishRequestId];
+    if (ids.kind === "combined") requestIds.push(ids.acceptRequestId);
+    const saved = await db.select({ requestId: operations.requestId, digest: operations.digest, outcome: operations.outcome })
+      .from(operations).where(and(
+        eq(operations.assignmentId, assignmentId), eq(operations.companyId, principal.grant.companyId),
+        inArray(operations.requestId, requestIds),
+      ));
+    if (ids.kind === "combined") {
+      const acceptance = saved.find(row => row.requestId === ids.acceptRequestId);
+      if (acceptance?.digest !== externalOperationDigest("accept", {}) || acceptance.outcome?.status !== "accepted") {
+        throw fail("No matching acceptance. Use the original short reply and request IDs.");
+      }
+    }
+    const savedReport = saved.find(row => row.requestId === ids.reportRequestId);
+    const savedFinish = saved.find(row => row.requestId === ids.finishRequestId);
+    const accepted = acceptedCompletionReportReceipt.safeParse(savedReport?.outcome);
+    if (!accepted.success || savedReport?.digest !== externalOperationDigest("tool", report) ||
+        savedFinish?.digest !== externalOperationDigest("finish", { result: accepted.data.result.completionReport })) {
+      throw fail("No matching report and finish receipts. Reuse both request IDs and the original report.");
+    }
+    return { ...await nativeBroker.operationStatus(principal, assignmentId, ids.finishRequestId), phase: "finish" };
   }
 
   async function readSettledGrokShortReply(principal: McpPrincipal, assignmentId: string, finishRequestId: string,
@@ -1307,7 +1338,9 @@ function createBroker(db: Db) {
           return { ...acceptance, phase: "accept", requestId: acceptRequestId, ...(acceptance.status === "pending" ? pending : {}) };
         }
       }
-      const outcome = await this.dotFinishInline(principal, assignmentId, requestId, reportRequestId, report, [], acceptRequestId);
+      const outcome = await this.dotFinishInline(principal, assignmentId, {
+        kind: "combined", acceptRequestId, reportRequestId, finishRequestId: requestId,
+      }, report, []);
       if (outcome.status === "pending" && outcome.phase === "report") return { ...outcome, ...pending };
       if (outcome.status === "feedback_required") {
         return { ...outcome, message: `Already accepted. ${outcome.message} Use paperclip_dot_finish with the same IDs, corrected report and feedbackReceipts. Do not accept again.` };
@@ -1317,40 +1350,18 @@ function createBroker(db: Db) {
     async dotFinishInline(
       principal: McpPrincipal,
       assignmentId: string,
-      requestId: string,
-      reportRequestId: string,
+      ids: DotReplyIds,
       report: z.infer<typeof directChatReplyReportSchema>,
       feedbackReceipts: string[],
-      acceptRequestId?: string,
     ): Promise<Record<string, unknown>> {
+      const { finishRequestId: requestId, reportRequestId } = ids;
       const { binding, assignment } = await authorizeAssignment(principal, assignmentId, true);
       if (binding.providerKind !== "openai_dot") throw fail("Expected a Dot connection.");
       if (requestId === reportRequestId) throw fail("Use separate request IDs for the report and finish.");
       if (!matchesDirectChatReplyContract(report, assignment.projection.completionContract)) {
         throw fail("Use the completion contract from the current assignment.");
       }
-      if (assignment.status === "settled") {
-        const ids = acceptRequestId ? [acceptRequestId, reportRequestId, requestId] : [reportRequestId, requestId];
-        const saved = await db.select({ requestId: operations.requestId, digest: operations.digest, outcome: operations.outcome })
-          .from(operations).where(and(
-            eq(operations.assignmentId, assignmentId), eq(operations.companyId, binding.companyId),
-            inArray(operations.requestId, ids),
-          ));
-        if (acceptRequestId) {
-          const acceptance = saved.find(row => row.requestId === acceptRequestId);
-          if (acceptance?.digest !== externalOperationDigest("accept", {}) || acceptance.outcome?.status !== "accepted") {
-            throw fail("No matching acceptance. Use the original short reply and request IDs.");
-          }
-        }
-        const savedReport = saved.find(row => row.requestId === reportRequestId);
-        const savedFinish = saved.find(row => row.requestId === requestId);
-        const accepted = acceptedCompletionReportReceipt.safeParse(savedReport?.outcome);
-        if (!accepted.success || savedReport?.digest !== externalOperationDigest("tool", report) ||
-            savedFinish?.digest !== externalOperationDigest("finish", { result: accepted.data.result.completionReport })) {
-          throw fail("No matching report and finish receipts. Reuse both request IDs and the original report.");
-        }
-        return { ...await nativeBroker.operationStatus(principal, assignmentId, requestId), phase: "finish" };
-      }
+      if (assignment.status === "settled") return readSettledDotReply(principal, assignmentId, ids, report);
       const receipt = await this.dotFeedbackAwareOperation(principal, assignmentId, reportRequestId, "tool", report, feedbackReceipts, true);
       const accepted = acceptedCompletionReportReceipt.safeParse(receipt);
       if (!accepted.success) {
@@ -2079,7 +2090,9 @@ export function createDotRunnerMcpTools(
       if (name === "paperclip_dot_finish") {
         const { assignmentId, requestId, reportRequestId, report, feedbackReceipts, result } = dotFinish.parse(raw);
         const receipt = report && reportRequestId
-          ? await broker.dotFinishInline(principal, assignmentId, requestId, reportRequestId, report, feedbackReceipts ?? [])
+          ? await broker.dotFinishInline(principal, assignmentId, {
+            kind: "separate", reportRequestId, finishRequestId: requestId,
+          }, report, feedbackReceipts ?? [])
           : await broker.dotFeedbackAwareOperation(principal, assignmentId, requestId, "finish", { result }, []);
         return { outcome: "completed", result: receipt };
       }

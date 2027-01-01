@@ -4152,6 +4152,9 @@ describe("durable Dot Runner integration", () => {
         expect(await f.db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns)
           .where(eq(heartbeatRuns.agentId, f.agent.id))).toEqual([{ id: assignment.runId, status: "succeeded" }]);
         expect(await finish(summary, feedbackReceipts)).toMatchObject({ phase: "finish", status: "completed" });
+        if (scenario === "inbox offer") {
+          expect((await call.send("paperclip_dot_accept_and_reply", input(summary))).body.result).toMatchObject({ isError: true });
+        }
         expect((await call.send("paperclip_dot_finish", input("Changed reply."))).body.result).toMatchObject({ isError: true });
         expect(await replies()).toHaveLength(1);
       } finally {
