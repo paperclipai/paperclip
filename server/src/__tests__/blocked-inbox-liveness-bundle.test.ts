@@ -85,6 +85,11 @@ describeEmbeddedPostgres("blocked inbox liveness bundle, reachable pending-final
     const blockedParentWithHarnessChildId = randomUUID();
     const harnessChildId = randomUUID();
 
+    // 3b. Covered parent -> open harness child -> hidden explicit blocker with queued wake (no wake on harness child itself!)
+    const blockedParentViaHarnessHiddenWakeId = randomUUID();
+    const harnessChildBlockedByHiddenId = randomUUID();
+    const hiddenBlockerWithWakeUnderHarnessId = randomUUID();
+
     // 4. Blocked by hidden non-done explicit blocker (unassigned -> needs_attention)
     const hiddenBlockerId = randomUUID();
     const blockedByHiddenId = randomUUID();
@@ -248,6 +253,45 @@ describeEmbeddedPostgres("blocked inbox liveness bundle, reachable pending-final
         assigneeAgentId: workerId,
         createdAt: now,
         updatedAt: new Date("2026-12-31T10:21:00.000Z"),
+      },
+      {
+        id: blockedParentViaHarnessHiddenWakeId,
+        companyId,
+        issueNumber: 25,
+        identifier: "BLB-25",
+        title: "Parent covered by wake on hidden blocker behind harness child",
+        status: "blocked",
+        priority: "medium",
+        assigneeAgentId: workerId,
+        createdAt: now,
+        updatedAt: new Date("2026-12-31T10:22:00.000Z"),
+      },
+      {
+        id: harnessChildBlockedByHiddenId,
+        companyId,
+        issueNumber: 26,
+        identifier: "BLB-26",
+        title: "Harness child blocked by hidden task with wake",
+        status: "blocked",
+        priority: "medium",
+        parentId: blockedParentViaHarnessHiddenWakeId,
+        harnessKind: "subagent",
+        assigneeAgentId: workerId,
+        createdAt: now,
+        updatedAt: new Date("2026-12-31T10:22:30.000Z"),
+      },
+      {
+        id: hiddenBlockerWithWakeUnderHarnessId,
+        companyId,
+        issueNumber: 27,
+        identifier: "BLB-27",
+        title: "Hidden leaf with queued wake discovered via harness child",
+        status: "todo",
+        priority: "medium",
+        hiddenAt: now,
+        assigneeAgentId: workerId,
+        createdAt: now,
+        updatedAt: new Date("2026-12-31T10:23:00.000Z"),
       },
       {
         id: hiddenBlockerId,
@@ -476,6 +520,7 @@ describeEmbeddedPostgres("blocked inbox liveness bundle, reachable pending-final
       { companyId, issueId: cyclicMidBId, relatedIssueId: blockedRootStalledId, type: "blocks" },
       { companyId, issueId: liveLeafId, relatedIssueId: blockedRootCoveredRunId, type: "blocks" },
       { companyId, issueId: hiddenBlockerId, relatedIssueId: blockedByHiddenId, type: "blocks" },
+      { companyId, issueId: hiddenBlockerWithWakeUnderHarnessId, relatedIssueId: harnessChildBlockedByHiddenId, type: "blocks" },
       { companyId, issueId: donePendingFinalizeBlockerId, relatedIssueId: intermediateBlockedId, type: "blocks" },
       { companyId, issueId: intermediateBlockedId, relatedIssueId: blockedByPendingFinalizeId, type: "blocks" },
       { companyId, issueId: doneSettledBlockerId, relatedIssueId: blockedAfterSettledId, type: "blocks" },
@@ -527,16 +572,28 @@ describeEmbeddedPostgres("blocked inbox liveness bundle, reachable pending-final
     await db.execute(sql`UPDATE ${issues} SET execution_run_id = ${liveRunId}::uuid WHERE id = ${liveLeafId}::uuid`);
     await db.execute(sql`UPDATE ${issues} SET execution_run_id = ${finalizeRunId}::uuid WHERE id = ${donePendingFinalizeBlockerId}::uuid`);
 
-    await db.insert(agentWakeupRequests).values({
-      id: randomUUID(),
-      companyId,
-      agentId: workerId,
-      source: "assignment",
-      reason: "subagent_turn",
-      status: "queued",
-      payload: { issueId: harnessChildId },
-      requestedAt: now,
-    });
+    await db.insert(agentWakeupRequests).values([
+      {
+        id: randomUUID(),
+        companyId,
+        agentId: workerId,
+        source: "assignment",
+        reason: "subagent_turn",
+        status: "queued",
+        payload: { issueId: harnessChildId },
+        requestedAt: now,
+      },
+      {
+        id: randomUUID(),
+        companyId,
+        agentId: workerId,
+        source: "assignment",
+        reason: "hidden_blocker_turn",
+        status: "queued",
+        payload: { issueId: hiddenBlockerWithWakeUnderHarnessId },
+        requestedAt: now,
+      },
+    ]);
 
     await db.insert(workspaceOperations).values([
       {
@@ -699,6 +756,7 @@ describeEmbeddedPostgres("blocked inbox liveness bundle, reachable pending-final
       { id: cyclicMidBId, companyId, parentId: blockedRootStalledId, identifier: "BLB-4", title: "Cyclic intermediate B", status: "blocked", assigneeAgentId: workerId, assigneeUserId: null },
       { id: blockedRootCoveredRunId, companyId, parentId: null, identifier: "BLB-6", title: "Blocked on live run", status: "blocked", assigneeAgentId: workerId, assigneeUserId: null },
       { id: blockedParentWithHarnessChildId, companyId, parentId: null, identifier: "BLB-7", title: "Parent waiting on harness child", status: "blocked", assigneeAgentId: workerId, assigneeUserId: null },
+      { id: blockedParentViaHarnessHiddenWakeId, companyId, parentId: null, identifier: "BLB-25", title: "Parent covered by wake on hidden blocker behind harness child", status: "blocked", assigneeAgentId: workerId, assigneeUserId: null },
       { id: blockedByHiddenId, companyId, parentId: null, identifier: "BLB-10", title: "Blocked by hidden task", status: "blocked", assigneeAgentId: workerId, assigneeUserId: null },
       { id: intermediateBlockedId, companyId, parentId: null, identifier: "BLB-12", title: "Intermediate task waiting on workspace finalize", status: "blocked", assigneeAgentId: workerId, assigneeUserId: null },
       { id: blockedByPendingFinalizeId, companyId, parentId: null, identifier: "BLB-13", title: "Root waiting on depth-2 workspace finalize", status: "blocked", assigneeAgentId: workerId, assigneeUserId: null },
@@ -713,14 +771,14 @@ describeEmbeddedPostgres("blocked inbox liveness bundle, reachable pending-final
     // 2. Metered statement and wait-wave budget:
     expect(countStatements).toBe(countCapture.queries.length);
     expect(countStatements).toBeGreaterThanOrEqual(6);
-    expect(countStatements).toBeLessThanOrEqual(10);
-    expect(countWaits).toBeLessThanOrEqual(5);
+    expect(countStatements).toBeLessThanOrEqual(11);
+    expect(countWaits).toBeLessThanOrEqual(6);
     expect(countWaits).toBeLessThan(countStatements);
 
     expect(listStatements).toBe(listCapture.queries.length);
     expect(listStatements).toBeGreaterThanOrEqual(8);
-    expect(listStatements).toBeLessThanOrEqual(16);
-    expect(listWaits).toBeLessThanOrEqual(7);
+    expect(listStatements).toBeLessThanOrEqual(17);
+    expect(listWaits).toBeLessThanOrEqual(8);
     expect(listWaits).toBeLessThan(listStatements);
 
     // 3. Every executed query on BOTH count and list plans cleanly under SET plan_cache_mode = force_generic_plan
@@ -756,6 +814,7 @@ describeEmbeddedPostgres("blocked inbox liveness bundle, reachable pending-final
     // Covered cases MUST NOT appear:
     expect(byId.has(blockedRootCoveredRunId)).toBe(false);
     expect(byId.has(blockedParentWithHarnessChildId)).toBe(false);
+    expect(byId.has(blockedParentViaHarnessHiddenWakeId)).toBe(false);
     expect(byId.has(intermediateBlockedId)).toBe(false);
     expect(byId.has(blockedByPendingFinalizeId)).toBe(false);
     expect(byId.has(blockedByRecoveryCoveredId)).toBe(false);

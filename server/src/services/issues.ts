@@ -99,6 +99,7 @@ import {
   validateBlockerGraphEdgesWithinCaps,
   type BlockerAttentionGraphNode,
   type BlockerAttentionResolvedNode,
+  type PreloadedBlockerAttentionGraph,
 } from "./issue-blocker-attention-probe.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
 import {
@@ -4610,9 +4611,7 @@ export type PreloadedBlockerAttentionFacts = {
   agents?: readonly IssueBlockerAttentionAgentRow[];
 };
 
-export type PreloadedBlockerAttentionGraph =
-  | { status: "loaded"; edges: Array<IssueBlockerAttentionQueryRow & { pendingFinalize: boolean }> }
-  | { status: "capped" };
+export type { PreloadedBlockerAttentionGraph };
 
 export type ListBlockerAttentionOptions = {
   preloaded?: PreloadedBlockerAttentionFacts;
@@ -7898,7 +7897,13 @@ async function listIssueBlockedInboxAttentionWithFacts(
     if (row.payloadIssueId) baseActiveBlockerWakeIssueIds.add(row.payloadIssueId);
   }
 
-  let harnessChildWakesPromise: Promise<typeof livenessFacts.wakeRows> | null = null;
+  const queriedWakeCandidateIds = new Set<string>(issuesById.keys());
+  for (const row of livenessFacts.extraExplicitBlockerCandidateRows) {
+    queriedWakeCandidateIds.add(row.id);
+  }
+  const accumulatedWakeById = new Map(
+    livenessFacts.wakeRows.map((row) => [row.id, row]),
+  );
   const extraCandidateById = new Map<string, BlockerAttentionGraphNode>(
     livenessFacts.extraExplicitBlockerCandidateRows.map((row) => [row.id, row]),
   );
@@ -7906,42 +7911,44 @@ async function listIssueBlockedInboxAttentionWithFacts(
   const pendingFinalizeDoneIds = new Set<string>();
 
   const getPreloadedBlockerFacts = async (requestedRootIds: readonly string[] = []) => {
-    if (!harnessChildWakesPromise) {
-      const missingHarnessWakeIds = [
-        ...new Set(
-          livenessFacts.openHarnessChildrenRows
-            .map((row) => row.id)
-            .filter((id) => !issuesById.has(id)),
-        ),
-      ].sort();
-      harnessChildWakesPromise =
-        missingHarnessWakeIds.length > 0
-          ? loadBlockedInboxActiveWakes(dbOrTx, companyId, missingHarnessWakeIds)
-          : Promise.resolve([]);
-    }
-
-    // If an open harness child introduces newly-reachable explicit blockers missing from
-    // `issuesById` and `extraCandidateById`, fetch only those newly-reachable rows.
+    // Synchronously compute both harness-child wake targets and any missing explicit
+    // blockers newly reachable through open harness children so both DB reads start
+    // together inside a single `Promise.all` (zero floating unawaited promises) and
+    // newly discovered explicit blockers have their active wakes loaded too.
+    let newlyReachableMissingIds: string[] = [];
     if (requestedRootIds.length > 0 && livenessFacts.openHarnessChildrenRows.length > 0) {
       const knownAndExtraById = new Map<string, { id: string; parentId: string | null; status: string }>();
       for (const [id, issue] of issuesById) knownAndExtraById.set(id, issue);
       for (const [id, extra] of extraCandidateById) knownAndExtraById.set(id, extra);
-      const newlyReachableMissingIds = collectReachableMissingExplicitBlockerIds({
+      newlyReachableMissingIds = collectReachableMissingExplicitBlockerIds({
         rootIds: requestedRootIds,
         knownIssuesById: knownAndExtraById,
         additionalOpenChildren: livenessFacts.openHarnessChildrenRows,
         relations: graphRelations,
       });
-      if (newlyReachableMissingIds.length > 0) {
-        const fetchedExtras = await loadMissingExplicitBlockerCandidatesById(
-          dbOrTx,
-          companyId,
-          newlyReachableMissingIds,
-        );
-        for (const extra of fetchedExtras) {
-          extraCandidateById.set(extra.id, extra);
-        }
-      }
+    }
+
+    const additionalWakeIds = [
+      ...new Set(
+        [
+          ...livenessFacts.openHarnessChildrenRows.map((row) => row.id),
+          ...newlyReachableMissingIds,
+        ].filter((id) => !queriedWakeCandidateIds.has(id)),
+      ),
+    ].sort();
+
+    if (additionalWakeIds.length > 0 || newlyReachableMissingIds.length > 0) {
+      const [additionalWakes, fetchedExtras] = await Promise.all([
+        additionalWakeIds.length > 0
+          ? loadBlockedInboxActiveWakes(dbOrTx, companyId, additionalWakeIds)
+          : Promise.resolve([]),
+        newlyReachableMissingIds.length > 0
+          ? loadMissingExplicitBlockerCandidatesById(dbOrTx, companyId, newlyReachableMissingIds)
+          : Promise.resolve([]),
+      ]);
+      for (const id of additionalWakeIds) queriedWakeCandidateIds.add(id);
+      for (const wake of additionalWakes) accumulatedWakeById.set(wake.id, wake);
+      for (const extra of fetchedExtras) extraCandidateById.set(extra.id, extra);
     }
 
     const reachableDonePairs = collectReachableDoneWorkspaceBlockerPairs({
@@ -7952,25 +7959,23 @@ async function listIssueBlockedInboxAttentionWithFacts(
       graphRelations,
     }).filter((pair) => !checkedDoneWorkspaceBlockerIds.has(pair.blockerIssueId));
 
-    const [harnessChildWakes, newlyPendingDoneIds] = await Promise.all([
-      harnessChildWakesPromise,
-      reachableDonePairs.length > 0
-        ? listPendingFinalizeBlockerIssueIds(dbOrTx, companyId, reachableDonePairs)
-        : Promise.resolve(new Set<string>()),
-    ]);
-    for (const pair of reachableDonePairs) {
-      checkedDoneWorkspaceBlockerIds.add(pair.blockerIssueId);
-    }
-    for (const id of newlyPendingDoneIds) {
-      pendingFinalizeDoneIds.add(id);
+    if (reachableDonePairs.length > 0) {
+      const newlyPendingDoneIds = await listPendingFinalizeBlockerIssueIds(
+        dbOrTx,
+        companyId,
+        reachableDonePairs,
+      );
+      for (const pair of reachableDonePairs) {
+        checkedDoneWorkspaceBlockerIds.add(pair.blockerIssueId);
+      }
+      for (const id of newlyPendingDoneIds) {
+        pendingFinalizeDoneIds.add(id);
+      }
     }
 
-    const allPreloadedWakes =
-      harnessChildWakes.length > 0
-        ? [...livenessFacts.wakeRows, ...harnessChildWakes]
-        : livenessFacts.wakeRows;
+    const allPreloadedWakes = [...accumulatedWakeById.values()];
     const activeBlockerWakeIssueIds = new Set(baseActiveBlockerWakeIssueIds);
-    for (const row of harnessChildWakes) {
+    for (const row of allPreloadedWakes) {
       if (row.companyId !== companyId) continue;
       if (row.status !== "queued" && row.status !== "deferred_issue_execution") continue;
       if (row.runId !== null && !baseLiveBlockerRunIdSet.has(row.runId)) continue;

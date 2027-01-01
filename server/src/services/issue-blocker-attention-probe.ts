@@ -17,8 +17,8 @@ export type BlockerAttentionGraphNode = {
   identifier: string | null;
   title: string;
   status: string;
-  executionRunId: string | null;
-  executionWorkspaceId: string | null;
+  executionRunId?: string | null;
+  executionWorkspaceId?: string | null;
   assigneeAgentId: string | null;
   assigneeUserId: string | null;
 };
@@ -40,6 +40,110 @@ export type BlockerGraphCaps = {
   maxEdges: number;
   walkRowCap: number;
 };
+
+type MinimalChildNode = {
+  id: string;
+  parentId: string | null;
+  status: string;
+};
+
+type IndexedBlockerGraphAdjacency = {
+  explicitBlockersByBlockedId: Map<string, string[]>;
+  openChildrenByParentId: Map<string, string[]>;
+};
+
+/**
+ * Single canonical adjacency indexer for explicit `blocks` relations and open
+ * child-blocker edges (`id !== parentId` and `status NOT IN ('done', 'cancelled')`),
+ * deduplicating `(blockedIssueId, blockerIssueId)` and child IDs identically across
+ * reachability scoping and preloaded graph construction.
+ */
+export function indexBlockerGraphAdjacency(params: {
+  relations: ReadonlyArray<{ blockerIssueId: string; blockedIssueId: string }>;
+  openChildSources: ReadonlyArray<Iterable<MinimalChildNode>>;
+  allowExplicitTarget?: (blockerId: string) => boolean;
+}): IndexedBlockerGraphAdjacency {
+  const { relations, openChildSources, allowExplicitTarget } = params;
+  const explicitBlockersByBlockedId = new Map<string, string[]>();
+  const seenExplicitPairs = new Set<string>();
+  for (const rel of relations) {
+    if (rel.blockerIssueId === rel.blockedIssueId) continue;
+    if (allowExplicitTarget && !allowExplicitTarget(rel.blockerIssueId)) continue;
+    const pairKey = `${rel.blockedIssueId}:${rel.blockerIssueId}`;
+    if (seenExplicitPairs.has(pairKey)) continue;
+    seenExplicitPairs.add(pairKey);
+    const list = explicitBlockersByBlockedId.get(rel.blockedIssueId);
+    if (list) list.push(rel.blockerIssueId);
+    else explicitBlockersByBlockedId.set(rel.blockedIssueId, [rel.blockerIssueId]);
+  }
+
+  const openChildrenByParentId = new Map<string, string[]>();
+  const seenChildIds = new Set<string>();
+  for (const source of openChildSources) {
+    for (const child of source) {
+      if (!child.parentId || child.id === child.parentId) continue;
+      if (child.status === "done" || child.status === "cancelled") continue;
+      if (seenChildIds.has(child.id)) continue;
+      seenChildIds.add(child.id);
+      const list = openChildrenByParentId.get(child.parentId);
+      if (list) list.push(child.id);
+      else openChildrenByParentId.set(child.parentId, [child.id]);
+    }
+  }
+
+  return { explicitBlockersByBlockedId, openChildrenByParentId };
+}
+
+/**
+ * Shared level-by-level bounded graph walk up to `maxDepth`, supporting both
+ * deduplicated reachability closure (`dedupeAcrossLevels: true`) and exact
+ * `(node_id, depth)` row-cap counting (`walkRowCap`, matching SQL `WITH RECURSIVE ... UNION`).
+ */
+function walkBlockerGraphLevels(params: {
+  rootIds: readonly string[];
+  adjacency: IndexedBlockerGraphAdjacency;
+  maxDepth: number;
+  walkRowCap?: number;
+  dedupeAcrossLevels: boolean;
+  onExplicitEdge?: (nodeId: string, blockerId: string) => void;
+}): { status: "completed"; expandableNodes: Set<string> } | { status: "capped" } {
+  const { rootIds, adjacency, maxDepth, walkRowCap, dedupeAcrossLevels, onExplicitEdge } = params;
+  let currentLevel = new Set(rootIds);
+  let walkRowCount = currentLevel.size;
+  if (walkRowCap !== undefined && walkRowCount >= walkRowCap) {
+    return { status: "capped" };
+  }
+
+  const visitedAcrossLevels = dedupeAcrossLevels ? new Set(currentLevel) : null;
+  const expandableNodes = new Set<string>();
+
+  for (let depth = 0; depth < maxDepth && currentLevel.size > 0; depth += 1) {
+    const nextLevel = new Set<string>();
+    for (const nodeId of currentLevel) {
+      expandableNodes.add(nodeId);
+      for (const blockerId of adjacency.explicitBlockersByBlockedId.get(nodeId) ?? []) {
+        onExplicitEdge?.(nodeId, blockerId);
+        if (!visitedAcrossLevels || !visitedAcrossLevels.has(blockerId)) {
+          visitedAcrossLevels?.add(blockerId);
+          nextLevel.add(blockerId);
+        }
+      }
+      for (const childId of adjacency.openChildrenByParentId.get(nodeId) ?? []) {
+        if (!visitedAcrossLevels || !visitedAcrossLevels.has(childId)) {
+          visitedAcrossLevels?.add(childId);
+          nextLevel.add(childId);
+        }
+      }
+    }
+    walkRowCount += nextLevel.size;
+    if (walkRowCap !== undefined && walkRowCount >= walkRowCap) {
+      return { status: "capped" };
+    }
+    currentLevel = nextLevel;
+  }
+
+  return { status: "completed", expandableNodes };
+}
 
 /**
  * Canonical cap math shared between `readBlockerGraphSingleQuery` (SQL recursive CTE)
@@ -135,8 +239,8 @@ export function blockerAttentionActiveWakeStatusCondition() {
  */
 export function collectReachableMissingExplicitBlockerIds(params: {
   rootIds: readonly string[];
-  knownIssuesById: ReadonlyMap<string, { id: string; parentId: string | null; status: string }>;
-  additionalOpenChildren?: ReadonlyArray<{ id: string; parentId: string | null; status: string }>;
+  knownIssuesById: ReadonlyMap<string, MinimalChildNode>;
+  additionalOpenChildren?: ReadonlyArray<MinimalChildNode>;
   relations: ReadonlyArray<{ blockerIssueId: string; blockedIssueId: string }>;
   maxDepth?: number;
 }): string[] {
@@ -149,52 +253,25 @@ export function collectReachableMissingExplicitBlockerIds(params: {
   } = params;
   if (rootIds.length === 0 || relations.length === 0) return [];
 
-  const explicitByBlockedId = new Map<string, string[]>();
-  for (const rel of relations) {
-    if (rel.blockerIssueId === rel.blockedIssueId) continue;
-    const list = explicitByBlockedId.get(rel.blockedIssueId);
-    if (list) list.push(rel.blockerIssueId);
-    else explicitByBlockedId.set(rel.blockedIssueId, [rel.blockerIssueId]);
-  }
+  const adjacency = indexBlockerGraphAdjacency({
+    relations,
+    openChildSources: [knownIssuesById.values(), additionalOpenChildren],
+  });
 
-  const openChildrenByParentId = new Map<string, string[]>();
-  const registerChild = (child: { id: string; parentId: string | null; status: string }) => {
-    if (!child.parentId || child.id === child.parentId) return;
-    if (child.status === "done" || child.status === "cancelled") return;
-    const list = openChildrenByParentId.get(child.parentId);
-    if (list) list.push(child.id);
-    else openChildrenByParentId.set(child.parentId, [child.id]);
-  };
-  for (const issue of knownIssuesById.values()) registerChild(issue);
-  for (const child of additionalOpenChildren) registerChild(child);
-
-  const visited = new Set<string>(rootIds);
-  let frontier = [...visited];
   const missingIds: string[] = [];
   const seenMissing = new Set<string>();
-
-  for (let depth = 0; depth < maxDepth && frontier.length > 0; depth += 1) {
-    const nextFrontier: string[] = [];
-    for (const nodeId of frontier) {
-      for (const blockerId of explicitByBlockedId.get(nodeId) ?? []) {
-        if (!knownIssuesById.has(blockerId) && !seenMissing.has(blockerId)) {
-          seenMissing.add(blockerId);
-          missingIds.push(blockerId);
-        }
-        if (!visited.has(blockerId)) {
-          visited.add(blockerId);
-          nextFrontier.push(blockerId);
-        }
+  walkBlockerGraphLevels({
+    rootIds,
+    adjacency,
+    maxDepth,
+    dedupeAcrossLevels: true,
+    onExplicitEdge: (_nodeId, blockerId) => {
+      if (!knownIssuesById.has(blockerId) && !seenMissing.has(blockerId)) {
+        seenMissing.add(blockerId);
+        missingIds.push(blockerId);
       }
-      for (const childId of openChildrenByParentId.get(nodeId) ?? []) {
-        if (!visited.has(childId)) {
-          visited.add(childId);
-          nextFrontier.push(childId);
-        }
-      }
-    }
-    frontier = nextFrontier;
-  }
+    },
+  });
 
   return missingIds;
 }
@@ -240,62 +317,36 @@ export function collectReachableDoneWorkspaceBlockerPairs(params: {
   }
   if (doneCandidateById.size === 0) return [];
 
-  const explicitByBlockedId = new Map<string, string[]>();
-  for (const rel of graphRelations) {
-    if (rel.blockerIssueId === rel.blockedIssueId) continue;
-    if (!traversableIds.has(rel.blockerIssueId)) continue;
-    const list = explicitByBlockedId.get(rel.blockedIssueId);
-    if (list) list.push(rel.blockerIssueId);
-    else explicitByBlockedId.set(rel.blockedIssueId, [rel.blockerIssueId]);
-  }
+  const adjacency = indexBlockerGraphAdjacency({
+    relations: graphRelations,
+    openChildSources: [graphIssues, openHarnessChildrenRows],
+    allowExplicitTarget: (blockerId) => traversableIds.has(blockerId),
+  });
 
-  const openChildrenByParentId = new Map<string, string[]>();
-  const registerChild = (child: BlockerAttentionGraphNode) => {
-    if (!child.parentId || child.id === child.parentId) return;
-    if (child.status === "done" || child.status === "cancelled") return;
-    const list = openChildrenByParentId.get(child.parentId);
-    if (list) list.push(child.id);
-    else openChildrenByParentId.set(child.parentId, [child.id]);
-  };
-  for (const issue of graphIssues) registerChild(issue);
-  for (const child of openHarnessChildrenRows) registerChild(child);
-
-  const visited = new Set<string>(rootIds);
-  let frontier = [...visited];
   const matchedPairs: Array<{ blockerIssueId: string; executionWorkspaceId: string }> = [];
   const seenDoneIds = new Set<string>();
-
-  for (let depth = 0; depth < maxDepth && frontier.length > 0; depth += 1) {
-    const nextFrontier: string[] = [];
-    for (const nodeId of frontier) {
-      for (const blockerId of explicitByBlockedId.get(nodeId) ?? []) {
-        const workspaceId = doneCandidateById.get(blockerId);
-        if (workspaceId && !seenDoneIds.has(blockerId)) {
-          seenDoneIds.add(blockerId);
-          matchedPairs.push({ blockerIssueId: blockerId, executionWorkspaceId: workspaceId });
-        }
-        if (!visited.has(blockerId)) {
-          visited.add(blockerId);
-          nextFrontier.push(blockerId);
-        }
+  walkBlockerGraphLevels({
+    rootIds,
+    adjacency,
+    maxDepth,
+    dedupeAcrossLevels: true,
+    onExplicitEdge: (_nodeId, blockerId) => {
+      const workspaceId = doneCandidateById.get(blockerId);
+      if (workspaceId && !seenDoneIds.has(blockerId)) {
+        seenDoneIds.add(blockerId);
+        matchedPairs.push({ blockerIssueId: blockerId, executionWorkspaceId: workspaceId });
       }
-      for (const childId of openChildrenByParentId.get(nodeId) ?? []) {
-        if (!visited.has(childId)) {
-          visited.add(childId);
-          nextFrontier.push(childId);
-        }
-      }
-    }
-    frontier = nextFrontier;
-  }
+    },
+  });
 
   return matchedPairs;
 }
 
 /**
- * Canonical in-memory blocker-graph builder consuming the exact same cap policy
- * (`computeBlockerGraphCaps`, `validateBlockerGraphEdgesWithinCaps`) and edge
- * ordering (`compareBlockerGraphEdges`) as `readBlockerGraphSingleQuery`.
+ * Canonical in-memory blocker-graph builder consuming the exact same adjacency
+ * indexer (`indexBlockerGraphAdjacency`), bounded walker (`walkBlockerGraphLevels`),
+ * cap policy (`computeBlockerGraphCaps`, `validateBlockerGraphEdgesWithinCaps`),
+ * and edge ordering (`compareBlockerGraphEdges`) as `readBlockerGraphSingleQuery`.
  */
 export function createPreloadedBlockerGraphBuilder(params: {
   companyId: string;
@@ -348,32 +399,11 @@ export function createPreloadedBlockerGraphBuilder(params: {
     }
   }
 
-  const explicitBlockersByBlockedId = new Map<string, string[]>();
-  const seenExplicitPairs = new Set<string>();
-  for (const rel of graphRelations) {
-    if (rel.blockerIssueId === rel.blockedIssueId) continue;
-    if (!blockerNodesById.has(rel.blockerIssueId)) continue;
-    const pairKey = `${rel.blockedIssueId}:${rel.blockerIssueId}`;
-    if (seenExplicitPairs.has(pairKey)) continue;
-    seenExplicitPairs.add(pairKey);
-    const list = explicitBlockersByBlockedId.get(rel.blockedIssueId);
-    if (list) list.push(rel.blockerIssueId);
-    else explicitBlockersByBlockedId.set(rel.blockedIssueId, [rel.blockerIssueId]);
-  }
-
-  const openChildrenByParentId = new Map<string, string[]>();
-  const seenChildIds = new Set<string>();
-  const registerOpenChild = (child: BlockerAttentionGraphNode) => {
-    if (!child.parentId || child.id === child.parentId) return;
-    if (child.status === "done" || child.status === "cancelled") return;
-    if (seenChildIds.has(child.id)) return;
-    seenChildIds.add(child.id);
-    const list = openChildrenByParentId.get(child.parentId);
-    if (list) list.push(child.id);
-    else openChildrenByParentId.set(child.parentId, [child.id]);
-  };
-  for (const issue of graphIssues) registerOpenChild(issue);
-  for (const child of openHarnessChildrenRows) registerOpenChild(child);
+  const adjacency = indexBlockerGraphAdjacency({
+    relations: graphRelations,
+    openChildSources: [graphIssues, openHarnessChildrenRows],
+    allowExplicitTarget: (blockerId) => blockerNodesById.has(blockerId),
+  });
 
   return (roots) => {
     const admittedRootIds = roots
@@ -387,33 +417,22 @@ export function createPreloadedBlockerGraphBuilder(params: {
     if (!caps) return { status: "capped" };
     const { maxEdges, walkRowCap } = caps;
 
-    let currentLevel = new Set(admittedRootIds);
-    let walkRowCount = currentLevel.size;
-    if (walkRowCount >= walkRowCap) return { status: "capped" };
-
-    const expandableNodes = new Set<string>();
-    for (let depth = 0; depth < maxDepth && currentLevel.size > 0; depth += 1) {
-      const nextLevel = new Set<string>();
-      for (const nodeId of currentLevel) {
-        expandableNodes.add(nodeId);
-        for (const blockerId of explicitBlockersByBlockedId.get(nodeId) ?? []) {
-          nextLevel.add(blockerId);
-        }
-        for (const childId of openChildrenByParentId.get(nodeId) ?? []) {
-          nextLevel.add(childId);
-        }
-      }
-      walkRowCount += nextLevel.size;
-      if (walkRowCount >= walkRowCap) return { status: "capped" };
-      currentLevel = nextLevel;
-    }
+    const walkResult = walkBlockerGraphLevels({
+      rootIds: admittedRootIds,
+      adjacency,
+      maxDepth,
+      walkRowCap,
+      dedupeAcrossLevels: false,
+    });
+    if (walkResult.status === "capped") return { status: "capped" };
+    const { expandableNodes } = walkResult;
 
     type InternalEdge = BlockerAttentionGraphEdgeRow & { edgeKind: 0 | 1 };
     const dedupedByPair = new Map<string, InternalEdge>();
     let rawEdgeCount = 0;
 
     for (const nodeId of expandableNodes) {
-      for (const blockerId of explicitBlockersByBlockedId.get(nodeId) ?? []) {
+      for (const blockerId of adjacency.explicitBlockersByBlockedId.get(nodeId) ?? []) {
         const blockerNode = blockerNodesById.get(blockerId);
         if (!blockerNode) continue;
         rawEdgeCount += 1;
@@ -431,7 +450,7 @@ export function createPreloadedBlockerGraphBuilder(params: {
     }
 
     for (const nodeId of expandableNodes) {
-      for (const childId of openChildrenByParentId.get(nodeId) ?? []) {
+      for (const childId of adjacency.openChildrenByParentId.get(nodeId) ?? []) {
         const childNode = blockerNodesById.get(childId);
         if (!childNode) continue;
         rawEdgeCount += 1;
