@@ -111,16 +111,12 @@ export async function controllerCheckpointHasNoCurrentRunTurn(
     for (const [part, rawJson] of records) {
       if (part.startsWith("command:")) {
         const command = asRecord(JSON.parse(rawJson));
-        if (
-          command.type === "turn.start" &&
-          (stateIdentityRunId === binding.runId ||
-            asRecord(asRecord(command.payload).identity).runId === binding.runId)
-        ) {
+        if (command.type === "turn.start" && stateIdentityRunId === binding.runId) {
           return false;
         }
       } else if (part.startsWith("event:")) {
         const event = asRecord(JSON.parse(rawJson));
-        if (event.runId === binding.runId || asRecord(event.envelope).runId === binding.runId) {
+        if (asRecord(event.envelope).runId === binding.runId) {
           return false;
         }
       }

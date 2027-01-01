@@ -517,5 +517,32 @@ describe("executeEnvironmentTask RPC timeouts", () => {
     } finally {
       unrenewedContext.finish();
     }
+
+    const leaseLostContext = new NativeExecutionContext(
+      { binding: { companyId: "company", agentId: "agent", runId: "run" } } as never,
+      60_000,
+    );
+    leaseLostContext.pluginSupported = true;
+    try {
+      const leaseLostWorkers = makeTimedWorker(45_000);
+      const lostCall = executeEnvironmentTask(makeDb(), leaseLostWorkers as never, {
+        companyId: "company",
+        leaseId,
+        operation: authOperation,
+        executionContext: leaseLostContext,
+      }).catch((err) => err);
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      leaseLostContext.abort(new Error("native_session_lease_lost"));
+      const lostErr = await lostCall;
+      expect(lostErr.pluginTaskError).toEqual({ operation: "check_project_auth" });
+      expect(lostErr.pluginTaskError.retryable).toBeUndefined();
+      expect(leaseLostContext.pending).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(41_000);
+      expect(leaseLostContext.pending).toBe(false);
+    } finally {
+      leaseLostContext.finish();
+    }
   });
 });

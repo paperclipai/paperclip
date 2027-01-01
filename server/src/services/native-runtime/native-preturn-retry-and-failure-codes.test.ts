@@ -21,6 +21,7 @@ import { buildPluginTaskOperationError, PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE }
 import * as controllerRecovery from "./native-controller-recovery.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { encryptNativeRunnerCheckpointParts } from "./native-runner-checkpoint.js";
+import { nativeCheckpointRetirement } from "./native-runner-checkpoint-retirement.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import {
   closeIdleWarmNativeSessionsForRestart,
@@ -225,6 +226,7 @@ describe("Bug A: pre-turn plugin_task_operation_unavailable on multi-turn contin
           }),
         ],
         ["command:0", JSON.stringify({ type: "run.prepare", payload: { identity: { runId: "run-turn-2" } } })],
+        ["event:0", JSON.stringify({ eventType: "session.resumed", envelope: { runId: "run-turn-1" } })],
       ]),
     );
     await expect(
@@ -441,6 +443,62 @@ describe("Bug A: pre-turn plugin_task_operation_unavailable on multi-turn contin
           checkpointRows: turnStartCheckpointParts,
         }),
         runId: "run-turn-2",
+        executionTargetKind: "remote",
+        sourceFailureCode: PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE,
+        pluginTaskError: retryablePrepareError,
+      }),
+    ).resolves.toMatchObject({ recoveryMode: "ambiguous_state" });
+
+    const currentRunEventCheckpointParts = await encryptNativeRunnerCheckpointParts(
+      { companyId: "company-1", issueId: "issue-1", runId: "run-turn-2" },
+      new Map([
+        [
+          "header",
+          JSON.stringify({
+            schema: "paperclip.runner.controller-checkpoint.v2",
+            state: { identity: { runId: "run-turn-2" } },
+          }),
+        ],
+        ["event:0", JSON.stringify({ eventType: "session.started", envelope: { runId: "run-turn-2" } })],
+      ]),
+    );
+    await expect(
+      nativeProviderRecoveryEvidence({
+        db: makeContinuationRecoveryDb({
+          runId: "run-turn-2",
+          runnerProfileJson: { sessionCheckpoint: baseCheckpoint },
+          checkpointRows: currentRunEventCheckpointParts,
+        }),
+        runId: "run-turn-2",
+        executionTargetKind: "remote",
+        sourceFailureCode: PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE,
+        pluginTaskError: retryablePrepareError,
+      }),
+    ).resolves.toMatchObject({ recoveryMode: "ambiguous_state" });
+
+    const retiredRunId = "20000000-0000-4000-8000-000000000002";
+    const retiredHeaderMaterial = nativeCheckpointRetirement({
+      companyId: "company-1",
+      agentId: "10000000-0000-4000-8000-000000000001",
+      sessionId: "session-1",
+      runIds: [retiredRunId],
+    });
+    await expect(
+      nativeProviderRecoveryEvidence({
+        db: makeContinuationRecoveryDb({
+          runId: retiredRunId,
+          runnerProfileJson: { sessionCheckpoint: baseCheckpoint },
+          checkpointRows: [
+            {
+              companyId: "company-1",
+              issueId: "issue-1",
+              runId: retiredRunId,
+              part: "header",
+              material: retiredHeaderMaterial,
+            },
+          ],
+        }),
+        runId: retiredRunId,
         executionTargetKind: "remote",
         sourceFailureCode: PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE,
         pluginTaskError: retryablePrepareError,

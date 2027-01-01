@@ -621,15 +621,32 @@ async function callWorkerWithinExecutionContext<T>(
     Math.min(timeoutCeilingMs ?? 15_000, context.stageDeadlineAtMs - Date.now()),
   );
   let callPromise: Promise<T> | undefined;
+  let cleanup = () => {};
   try {
-    return await context.wait(() => {
-      callPromise = dispatch(rpcTimeoutMs, settled);
-      void callPromise.catch(() => undefined);
-      return callPromise;
-    });
+    callPromise = dispatch(rpcTimeoutMs, settled);
+    void callPromise.catch(() => undefined);
+    const value = await Promise.race([
+      callPromise,
+      new Promise<never>((_resolve, reject) => {
+        const onAbort = () => reject(context.signal.reason);
+        const removeFinish = context.onFinish(() =>
+          reject(new Error("native_execution_startup_completed")),
+        );
+        context.signal.addEventListener("abort", onAbort, { once: true });
+        cleanup = () => {
+          context.signal.removeEventListener("abort", onAbort);
+          removeFinish();
+        };
+        if (context.signal.aborted) onAbort();
+      }),
+    ]);
+    context.assertOpen();
+    return value;
   } catch (error) {
     if (!callPromise) settled();
     throw error;
+  } finally {
+    cleanup();
   }
 }
 
