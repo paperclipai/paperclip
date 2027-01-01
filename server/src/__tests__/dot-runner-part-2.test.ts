@@ -1735,7 +1735,7 @@ describe("durable Dot Runner integration (part 2)", () => {
     let cancellationObserved = false;
     let runId: string | undefined;
     let lostAck = false;
-    let projections = 0;
+    const decisions: string[] = [];
     const queueCommand = DurablePrpControlPlane.prototype.queueCommand;
     const command = vi.spyOn(DurablePrpControlPlane.prototype, "queueCommand").mockImplementation(function (
       this: DurablePrpControlPlane, ...args: Parameters<typeof queueCommand>
@@ -1759,18 +1759,20 @@ describe("durable Dot Runner integration (part 2)", () => {
         dispatch: async event => {
           if (event.payload.kind === "authority_revoked") {
             allowRevoke.resolve();
-            await port.dispatch(event);
+            const result = await port.dispatch(event);
             cancellationObserved = true;
-            return;
+            return result;
           }
-          projections++;
-          if (stopping) return port.dispatch(event);
-          runId = execution.binding.runId;
-          stopping = broker.stopGrokWork(f.company.id, f.agent.id, f.userId, runId);
-          await Promise.race([revokeStarted.promise, stopping]);
-          expect(await routines.recoveryNeeded(f.company.id, f.agent.id)).toBe(true);
-          expect(await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.runId, runId))).toHaveLength(0);
-          return port.dispatch(event);
+          if (!stopping) {
+            runId = execution.binding.runId;
+            stopping = broker.stopGrokWork(f.company.id, f.agent.id, f.userId, runId);
+            await Promise.race([revokeStarted.promise, stopping]);
+            expect(await routines.recoveryNeeded(f.company.id, f.agent.id)).toBe(true);
+            expect(await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.runId, runId))).toHaveLength(0);
+          }
+          const decision = await port.dispatch(event);
+          decisions.push(decision);
+          return decision;
         },
       };
     });
@@ -1782,7 +1784,7 @@ describe("durable Dot Runner integration (part 2)", () => {
       const receipt = await call("paperclip_grok_request_turn", request);
       await vi.waitFor(() => expect(cancellationObserved).toBe(true), { timeout: 8_000 });
       expect(lostAck).toBe(mode === "lost event acknowledgement");
-      expect(projections).toBe(1);
+      expect(decisions).toEqual(lostAck ? ["cancel", "acknowledge"] : ["cancel"]);
       expect(receipt).toMatchObject({ runId, assignment: null });
       expect(receipt).not.toHaveProperty("offer");
       await expect(broker.requestWork(f.principal, receipt.issueId, request.requestId, { receiptOnly: true }))

@@ -227,11 +227,12 @@ class RunnerdExternalSession implements HarnessSession {
       onProtocolIntegrityError: error => { this.#failure = error; this.#wake(); },
       onCommittedEvent: async event => {
         if (event.eventType === "external_provider.dispatch_requested") {
-          const cancelledOffer = this.codec.provider === "grok_bot" && event.payload.kind !== "authority_revoked"
-            && core.getCommand(this.#cancelCommandId)?.type === "run.cancel";
-          if (!cancelledOffer && await o.port.dispatch(event) === "cancel") {
-            core.queueCommand("run.cancel", {}, this.#cancelCommandId, true);
-          }
+          const cancel = this.#cancelCommand;
+          const decision = await o.port.dispatch({
+            sourceEventId: event.sourceEventId, payload: event.payload,
+            cancellationJournaled: core.getCommand(cancel.id)?.type === cancel.type,
+          });
+          if (decision === "cancel") core.queueCommand(cancel.type, cancel.payload, cancel.id, true);
         }
         if (event.eventType === "external_provider.operation_settled") await o.port.settle(event);
         if (event.eventType === "external_provider.input_available") {
@@ -409,8 +410,11 @@ class RunnerdExternalSession implements HarnessSession {
   async read() { return await this.#command("session.snapshot", {}, `${this.codec.commandPrefix}_snapshot_${randomUUID()}`); }
   async reconcile() { return { ...await this.read(), externalStopConfirmed: false, usage: null, cost: null }; }
   async usage() { return null; }
-  get #cancelCommandId() { return `${this.codec.commandPrefix}_cancel`; }
-  async interrupt() { await this.#command("run.cancel", {}, this.#cancelCommandId); }
+  get #cancelCommand() { return { type: "run.cancel", payload: {}, id: `${this.codec.commandPrefix}_cancel` }; }
+  async interrupt() {
+    const cancel = this.#cancelCommand;
+    await this.#command(cancel.type, cancel.payload, cancel.id);
+  }
   checkProtocolIntegrityIfIdle(): boolean {
     return this.#core?.checkProtocolIntegrityIfIdle() === true && !this.#closed && this.#failure === null;
   }

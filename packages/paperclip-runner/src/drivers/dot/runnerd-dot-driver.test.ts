@@ -109,7 +109,7 @@ it.each([
     identity: { runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(), runId: input.binding.runId,
       normalizedSessionId: input.session.normalizedSessionId!, turnId: "turn-" + input.binding.runId, itemId: "item-" + input.binding.runId },
     runnerBinary: resolve("runner/target/debug/paperclip-runnerd"),
-    port: { dispatch: async () => {}, settle: async () => {}, attach: async () => async () => {} },
+    port: { dispatch: async () => "acknowledge" as const, settle: async () => {}, attach: async () => async () => {} },
   });
   let session: Awaited<ReturnType<typeof driver.openSession>> | undefined;
   try {
@@ -192,7 +192,7 @@ it.each<{
     dynamicTools: [counterTool],
     dynamicToolHandler: async () => ({ count: ++calls }),
     ...(pendingFinish ? { completionFeedback: firstCompletion } : {}),
-    port: { dispatch: async event => { dispatches.push(event); }, settle: async event => { settlements.set(String(event.payload.requestId), event.payload.outcome); },
+    port: { dispatch: async event => { dispatches.push(event); return "acknowledge" as const; }, settle: async event => { settlements.set(String(event.payload.requestId), event.payload.outcome); },
       attach: async callback => { send = callback; return async () => { send = undefined; }; } },
   };
   const runnerState = launch === "local" || pendingFinish ? join(root, "state/runner") : join(root, "external-runtime/runner");

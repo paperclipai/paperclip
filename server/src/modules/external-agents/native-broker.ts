@@ -609,6 +609,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
             }
             return;
           }
+          if (binding.providerKind === "grok_bot" && event.cancellationJournaled) return;
           if(binding.generation!==b.bindingGeneration)throw forbidden("Runner dispatch generation fenced.");
           if (binding.providerKind === "claude_duet" &&
               !(await collectedDuetRuns(tx, b.companyId, b.agentId, b.bindingId, [runId])).has(runId)) {
@@ -648,6 +649,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
           if (offered.providerKind === "grok_bot") grokIntakeOfferSignals(db).committed(runId);
           publishAssignmentProgress();
         }
+        return "acknowledge" as const;
       },
       settle:async event=>{
         const p=event.payload,b=eventBinding(p),requestId=z.uuid().parse(p.requestId),outcome=z.record(z.string(),z.unknown()).parse(p.outcome);
