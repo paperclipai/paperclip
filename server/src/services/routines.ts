@@ -2750,7 +2750,9 @@ export function routineService(
   // accepted delivery; firePublicTrigger keeps the synchronous dispatch for
   // callers that dispatch inline.
   const classifyTriggerFire = async (publicId: string, input: PublicWebhookFireInput): Promise<ClassifiedWebhookFire> => {
-    const accepted = await db.transaction(async (tx) => {
+    // Explicit return type keeps per-statement contextual checking against the
+    // ClassifiedWebhookFire union; an inferred callback union fails assignability.
+    const accepted = await db.transaction(async (tx): Promise<ClassifiedWebhookFire> => {
       const txDb = tx as unknown as Db;
       const found = await txDb.select().from(routineTriggers)
         .where(and(eq(routineTriggers.publicId, publicId), eq(routineTriggers.kind, "webhook")))
