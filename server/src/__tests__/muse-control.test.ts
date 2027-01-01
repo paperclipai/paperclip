@@ -93,9 +93,9 @@ describe("personal Muse control plane",()=>{
     return {...f,binding,ticket,oauth,client,verifier,input,authorizationUrl,tokenInput,tokens,subject};
   }
   registerMusePickupCases(async () => ({ db, ...await oauthFixture(true) }), oauthOrigin);
-  it.each(["recover", "exhaust", "stop preparing", "user Stop preparing", "stale Stop", "stop scheduled", "discard",
+  it.each(["recover", "refresh during backoff", "exhaust", "stop preparing", "user Stop preparing", "stale Stop", "stop scheduled", "discard",
     "grant revoked", "expired credential", "repaired before claim"] as const)("bounded Muse chat retry after a sandbox worker refusal (%s)", async action => {
-    const { company, agent, operatorId, binding } = await oauthFixture(true);
+    const { company, agent, operatorId, binding, oauth, client, tokens } = await oauthFixture(true);
     const companyId = company.id, agentId = agent.id;
     const settings = instanceSettingsService(db);
     const { enableAgentChat } = await settings.getExperimental();
@@ -138,10 +138,32 @@ describe("personal Muse control plane",()=>{
         });
       } else if (action === "stop preparing") {
         await control.preparing.promise;
-        await db.update(heartbeatRuns).set({
-          resultJson: { executionCancellation: { state: "requested", requestedAt: new Date().toISOString() }, cancelledByActorType: "user" },
-        }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "running")));
-        control.unblock();
+        const [preparing] = await runs();
+        const transaction = db.transaction.bind(db);
+        let failure: typeof preparing | undefined;
+        const observe = vi.spyOn(db, "transaction").mockImplementation(async (work, options) => {
+          const result = await transaction(work, options);
+          const [current] = await runs();
+          if (current.status === "failed") failure ??= current;
+          return result;
+        }).mockImplementationOnce(async (work, options) => {
+          const result = await transaction(work, options);
+          expect((await runs())[0]).toMatchObject({ status: "running", resultJson: {
+            cancelledByActorType: "user", cancelledByUserId: operatorId, executionCancellation: { state: "requested" },
+          } });
+          control.unblock();
+          await vi.waitFor(() => expect(failure).toBeDefined(), { timeout: 5_000 });
+          return result;
+        });
+        try {
+          await stop(preparing.id);
+          expect(failure).toMatchObject({ status: "failed", errorCode: "plugin_worker_unavailable", resultJson: {
+            cancelledByActorType: "user", cancelledByUserId: operatorId, executionCancellation: { state: "requested" },
+            executionRecovery: { kind: "bootstrap", providerWorkStarted: false }, autoRetryDecisionPending: true,
+          } });
+        } finally {
+          observe.mockRestore();
+        }
       }
       const source = await wake;
       await heartbeat.drainActiveRunExecutions();
@@ -170,7 +192,14 @@ describe("personal Muse control plane",()=>{
       expect(retry).toMatchObject({ status: "scheduled_retry", retryOfRunId: failed.id, scheduledRetryAttempt: 1 });
       expect(await executionProjectionForRun(db, companyId, retry.id)).toMatchObject({ phase: "retry_scheduled" });
       const promote = () => heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 180000));
-      if (action === "recover") {
+      if (action === "recover" || action === "refresh during backoff") {
+        if (action === "refresh during backoff") {
+          const revision = async () => (await db.select({ value: mcpOauthGrants.revocationRevision })
+            .from(mcpOauthGrants).where(and(eq(mcpOauthGrants.companyId, companyId), eq(mcpOauthGrants.id, binding.grantId!))))[0].value;
+          const before = await revision();
+          await oauth.token({ grant_type: "refresh_token", client_id: client.client_id, refresh_token: tokens!.refresh_token });
+          expect(await revision()).toBeGreaterThan(before);
+        }
         await control.useLocalEnvironment();
         const results = await Promise.all([promote(), promote()]);
         expect(results.flatMap(result => result.runIds)).toEqual([retry.id]);

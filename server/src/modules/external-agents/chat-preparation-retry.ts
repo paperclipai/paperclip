@@ -100,8 +100,7 @@ async function chatAuthority(db: Db, owner: Db, input: {
   const { companyId, agentId, issueId, operatorId, runId, provider, bindingId } = input;
   const key = bindingKey(provider);
   const binding = provider === "muse" ? museAgentBindings : dotAgentBindings;
-  const [chat] = await db.select({ issue: issues, generation: binding.generation, grantId: mcpOauthGrants.id,
-    grantRevision: mcpOauthGrants.revocationRevision }).from(issues)
+  const [chat] = await db.select({ issue: issues, generation: binding.generation, grantId: mcpOauthGrants.id }).from(issues)
     .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
       eq(companyMemberships.principalId, operatorId), eq(companyMemberships.status, "active"), ne(companyMemberships.membershipRole, "viewer")))
     .innerJoin(agents, and(eq(agents.companyId, companyId), eq(agents.id, agentId),
@@ -207,7 +206,7 @@ async function verifyPreparation(db: Db, chat: NonNullable<Awaited<ReturnType<ty
 
   const proof = { companyId, agentId, issueId, operatorId, provider: input.provider, bindingId: input.bindingId, commentId,
     originalRunId: original.source.id, session: chat.issue.conversationSessionGeneration,
-    generation: chat.generation, grantId: chat.grantId, grantRevision: chat.grantRevision };
+    generation: chat.generation, grantId: chat.grantId };
   if (ids.length === 2 && !isDeepStrictEqual(current.source.runnerProfileJson?.externalChatRetry, proof)) return null;
   return proof;
 }
@@ -232,7 +231,7 @@ export async function externalChatRetryIsCurrent(owner: Db, db: Db, run: RetryId
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.id, run.id),
       eq(heartbeatRuns.invocationSource, "automation"), eq(heartbeatRuns.triggerDetail, "system"),
       eq(heartbeatRuns.scheduledRetryReason, "transient_failure"),
-      active?.commentId ? eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId) : undefined,
+      active ? eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId) : undefined,
       active ? and(eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.nativeIssueId, active.issueId))
         : inArray(heartbeatRuns.status, ["scheduled_retry", "queued"]))).limit(2);
   if (rows.length !== 1) return false;

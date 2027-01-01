@@ -14,7 +14,7 @@ import { HttpError } from "../../errors.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
 import { isDirectOperatorChatMessage, readDirectOperatorChatMessage } from "../../modules/external-agents/direct-chat.js";
-import { museExternalAgents } from "../../modules/external-agents/index.js";
+import { externalChatRetryIsCurrent, museExternalAgents } from "../../modules/external-agents/index.js";
 import { collectedDuetRuns, pendingDuetPickup } from "../../modules/external-agents/duet-pickup.js";
 import { createRunDispatch, isResolvedInteractionContinuationWakeContext, type PostCommitEffect } from "../../modules/run-dispatch/index.js";
 import { acknowledgeExternalChatFeedback } from "../dot-assignment-follow-up.js";
@@ -825,6 +825,7 @@ describePostgres("heartbeat retry module database wiring", () => {
       await db.transaction(tx => acknowledgeExternalChatFeedback(tx, binding, assignment, [correction.id]));
       expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id)))
         .toMatchObject([{ status: "coalesced", runId: child.id }]);
+      expect(await externalChatRetryIsCurrent(db, db, child, { binding, issueId })).toBe(true);
       expect(await attribution()).toEqual({ direct: true, message: { id: commentId, plainText: true } });
     });
 
