@@ -60,6 +60,16 @@ export function appConnectionSourceSlug(connection: ToolConnection | null | unde
   return typeof source === "string" && source.trim() ? source.trim() : null;
 }
 
+export function customMcpUrlOf(connection: ToolConnection): string | null {
+  const value = connection.config?.url
+    ?? connection.config?.endpoint
+    ?? connection.config?.remoteUrl
+    ?? connection.transportConfig.url
+    ?? connection.transportConfig.endpoint
+    ?? connection.transportConfig.remoteUrl;
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
 export function galleryEntryFor(
   apps: AppGalleryDisplayEntry[],
   connection: ToolConnection | undefined,

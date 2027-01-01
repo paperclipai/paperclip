@@ -122,6 +122,7 @@ import {
   appDefinitionLogoUrl,
   appDefinitionName,
   appDefinitionSlug,
+  customMcpUrlOf,
   type AppGalleryDisplayEntry,
 } from "./app-definition-display";
 import {
@@ -345,6 +346,14 @@ function additionalConnectionHref(
   return `${path}?${params.toString()}`;
 }
 
+function additionalCustomMcpHref(row: ConnectorRowModel, applicationId: string): string | null {
+  const connection = row.connections.find((candidate) =>
+    candidate.transport === "mcp_remote" && !appConnectionSourceSlug(candidate) && customMcpUrlOf(candidate)
+  );
+  const link = connection && customMcpUrlOf(connection);
+  return link ? `/apps/byo?${new URLSearchParams({ applicationId, name: row.name, link })}` : null;
+}
+
 function connectionState(connection: ToolConnection): ConnectionState {
   if (isRetiredComposioConnection(connection)) {
     return { kind: "attention", label: "Retired", message: RETIRED_COMPOSIO_MESSAGE };
@@ -478,7 +487,9 @@ function connectorAction(
     }
     return {
       label: "Add account",
-      href: applicationId ? `/apps/app/${applicationId}/permissions` : null,
+      href: applicationId
+        ? additionalCustomMcpHref(row, applicationId) ?? `/apps/app/${applicationId}/permissions`
+        : null,
     };
   }
 

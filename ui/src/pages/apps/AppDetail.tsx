@@ -56,6 +56,7 @@ import {
   appDefinitionLogoUrl,
   appDefinitionName,
   appDefinitionSlug,
+  customMcpUrlOf,
   galleryEntryFor,
   type AppGalleryDisplayEntry,
 } from "./app-definition-display";
@@ -1501,16 +1502,6 @@ function unverifiedRemoteHost(connection: ToolConnection): string | null {
   } catch {
     return null;
   }
-}
-
-function customMcpUrlOf(connection: ToolConnection): string | null {
-  const value = connection.config?.url
-    ?? connection.config?.endpoint
-    ?? connection.config?.remoteUrl
-    ?? connection.transportConfig.url
-    ?? connection.transportConfig.endpoint
-    ?? connection.transportConfig.remoteUrl;
-  return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
 function customMcpSetupHref(
