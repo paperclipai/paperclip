@@ -118,7 +118,13 @@ export interface RequestOptions {
   /** The `fetch` cache mode. Use `"no-store"` for a response that must never
    *  come from the browser's HTTP cache. */
   cache?: RequestCache;
+  isLeavingPage?: boolean;
 }
+
+const MAX_KEEPALIVE_BYTES = 60_000;
+
+const keepalive = (body: string, options?: RequestOptions): RequestInit =>
+  options?.isLeavingPage && new TextEncoder().encode(body).length <= MAX_KEEPALIVE_BYTES ? { keepalive: true } : {};
 
 function abortError(): DOMException {
   return new DOMException("The operation was aborted.", "AbortError");
@@ -297,8 +303,10 @@ export const api = {
       // the boundary. Extra headers (e.g. an async opt-in) may still ride along.
       ...(options?.headers ? { headers: options.headers } : {}),
     }),
-  put: <T>(path: string, body: unknown, options?: RequestOptions) =>
-    request<T>(path, { method: "PUT", body: JSON.stringify(body), signal: options?.signal }),
+  put: <T>(path: string, data: unknown, options?: RequestOptions) => {
+    const body = JSON.stringify(data);
+    return request<T>(path, { method: "PUT", body, signal: options?.signal, ...keepalive(body, options) });
+  },
   /** Raw binary upload (e.g. one chunked import-transfer part); the body travels as-is. */
   putRaw: <T>(path: string, body: Blob, options?: RequestOptions) =>
     request<T>(path, {
