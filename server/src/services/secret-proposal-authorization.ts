@@ -6,6 +6,8 @@ import { authorizationDeniedDetails, type AuthorizationActor } from "./authoriza
 type ResolvableSecretProposal = {
   kind: string;
   targetId: string | null;
+  proposedByAgentId?: string | null;
+  selfEnvVarName?: string | null;
 };
 
 type BoardAdminActor = AuthorizationActor & {
@@ -39,39 +41,63 @@ export async function assertCanResolveProposal(input: {
   assertSecretDefinitionAdmin?: () => void;
 }) {
   if (input.proposal.kind === "secret") {
+    let hasAdmin = false;
     if (input.assertSecretDefinitionAdmin) {
       input.assertSecretDefinitionAdmin();
+      hasAdmin = true;
+    } else {
+      const boardActor = input.actor as BoardAdminActor;
+      if (hasSecretDefinitionAdminForActor(boardActor, input.companyId)) {
+        hasAdmin = true;
+      } else if (
+        boardActor.type === "board" &&
+        boardActor.userId &&
+        boardActor.memberships === undefined
+      ) {
+        const access = accessService(input.db);
+        if (
+          !boardActor.ignoreInstanceAdmin &&
+          (await access.isInstanceAdmin(boardActor.userId))
+        ) {
+          hasAdmin = true;
+        } else {
+          const membership = await access.getMembership(
+            input.companyId,
+            "user",
+            boardActor.userId,
+          );
+          if (
+            membership?.status === "active" &&
+            ["owner", "admin"].includes(String(membership.membershipRole))
+          ) {
+            hasAdmin = true;
+          }
+        }
+      }
+    }
+    if (!hasAdmin) {
+      throw forbidden("Company admin access required");
+    }
+    if (!input.proposal.selfEnvVarName) {
       return;
     }
-    const boardActor = input.actor as BoardAdminActor;
-    if (hasSecretDefinitionAdminForActor(boardActor, input.companyId)) {
-      return;
+    if (!input.proposal.proposedByAgentId) {
+      throw unprocessable("Secret proposal agent is missing");
     }
-    if (
-      boardActor.type === "board" &&
-      boardActor.userId &&
-      boardActor.memberships === undefined
-    ) {
-      const access = accessService(input.db);
-      if (
-        !boardActor.ignoreInstanceAdmin &&
-        (await access.isInstanceAdmin(boardActor.userId))
-      ) {
-        return;
-      }
-      const membership = await access.getMembership(
-        input.companyId,
-        "user",
-        boardActor.userId,
-      );
-      if (
-        membership?.status === "active" &&
-        ["owner", "admin"].includes(String(membership.membershipRole))
-      ) {
-        return;
-      }
+    const decision = await accessService(input.db).decide({
+      actor: input.actor,
+      action: "agent_config:update",
+      resource: {
+        type: "agent",
+        companyId: input.companyId,
+        agentId: input.proposal.proposedByAgentId,
+      },
+      scope: { requiresChangeGrant: true },
+    });
+    if (!decision.allowed) {
+      throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
     }
-    throw forbidden("Company admin access required");
+    return;
   }
   if (input.proposal.kind !== "binding" || !input.proposal.targetId) {
     throw unprocessable("Binding proposal target is missing");

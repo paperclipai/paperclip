@@ -163,6 +163,13 @@ function SuggestedSecretItem({
   const isPending = proposal.status === "pending";
   const isBusy = isApproving || isRejecting;
   const isSecret = proposal.kind === "secret";
+  const selfEnvVarName = isSecret ? (proposal.selfEnvVarName ?? null) : null;
+  const grantedSelfEnvVar = isSecret
+    ? (selfEnvVarName ??
+      (proposal.appliedBindingConfigPath?.startsWith("env.")
+        ? proposal.appliedBindingConfigPath.slice(4)
+        : null))
+    : null;
   const needsCascade = !isSecret && Boolean(proposal.secretProposalId);
   const envAlias = !isSecret ? bindingEnvKey(proposal) : null;
   const bindingTargetSecret = !isSecret ? bindingSecretLabel(proposal) : null;
@@ -264,6 +271,21 @@ function SuggestedSecretItem({
                       >
                         Company Secrets
                       </Link>
+                      {grantedSelfEnvVar ? (
+                        <>
+                          {" · granted as "}
+                          <code className="font-mono text-(length:--text-micro)">
+                            {grantedSelfEnvVar}
+                          </code>
+                        </>
+                      ) : null}
+                    </span>
+                  ) : grantedSelfEnvVar ? (
+                    <span>
+                      Saved · granted as{" "}
+                      <code className="font-mono text-(length:--text-micro)">
+                        {grantedSelfEnvVar}
+                      </code>
                     </span>
                   ) : (
                     "Saved"
@@ -298,6 +320,26 @@ function SuggestedSecretItem({
             className="font-medium text-foreground/80"
           />
         </div>
+      ) : null}
+
+      {isPending && selfEnvVarName ? (
+        <p
+          data-testid={`suggested-secret-self-access-${proposal.id}`}
+          className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground"
+        >
+          <Link2 className="size-3.5 shrink-0 text-muted-foreground" />
+          <span>
+            Approving will also grant{" "}
+            <span className="font-medium text-foreground/90">
+              {proposal.proposedBy.name}
+            </span>{" "}
+            access as environment variable{" "}
+            <code className="rounded bg-muted px-1 py-0.5 font-mono text-(length:--text-micro) text-foreground">
+              {selfEnvVarName}
+            </code>
+            .
+          </span>
+        </p>
       ) : null}
 
       {summaryText ? (
@@ -420,7 +462,7 @@ function SuggestedSecretItem({
                   <Loader2 className="mr-1.5 size-3.5 animate-spin" />
                   Approving…
                 </>
-              ) : needsCascade ? (
+              ) : needsCascade || Boolean(selfEnvVarName) ? (
                 "Approve & grant"
               ) : isSecret ? (
                 "Approve"
@@ -640,10 +682,17 @@ export function TaskSuggestedSecretsCard({
     onSuccess: (resolved) => {
       setSessionResolved((prev) => ({ ...prev, [resolved.id]: resolved }));
       toastActions?.pushToast({
-        title: resolved.kind === "secret" ? "Secret approved" : "Access approved",
+        title:
+          resolved.kind === "secret"
+            ? resolved.selfEnvVarName || resolved.appliedBindingConfigPath
+              ? "Secret approved & access granted"
+              : "Secret approved"
+            : "Access approved",
         body:
           resolved.kind === "secret"
-            ? (resolved.proposedName ?? "Secret saved")
+            ? resolved.selfEnvVarName || resolved.appliedBindingConfigPath
+              ? `${resolved.proposedName ?? "Secret saved"} · ${resolved.proposedBy.name} (${resolved.selfEnvVarName ?? resolved.appliedBindingConfigPath})`
+              : (resolved.proposedName ?? "Secret saved")
             : `${resolved.target?.name ?? "Agent"} · ${bindingEnvKey(resolved) || "access"}`,
         tone: "success",
       });

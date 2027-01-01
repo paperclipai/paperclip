@@ -2573,4 +2573,247 @@ describeEmbeddedPostgres("secret proposal routes", () => {
     expect(secretAfterAdminClose?.status).toBe("expired");
     expect(bindingAfterAdminClose?.status).toBe("rejected");
   });
+
+  it("enforces self-only validation and derives default env var name on secret proposals", async () => {
+    const fixture = await seedRun("SEC-SELF-VAL");
+    const reportAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: reportAgentId,
+      companyId: fixture.companyId,
+      name: "Downward Report",
+      role: "engineer",
+      reportsTo: fixture.agentId,
+      adapterType: "codex_local",
+      adapterConfig: {},
+      permissions: {},
+      status: "idle",
+    });
+
+    // Reject specifying another agent via targetAgentId (even a downward report)
+    const otherTargetRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "integrations/vendor/api-token",
+        value: "secret-other-target",
+        justification: "Attempt to grant to another agent",
+        grantSelfAccess: true,
+        envVarName: "VENDOR_API_TOKEN",
+        targetAgentId: reportAgentId,
+      });
+    expect(otherTargetRes.status).toBe(403);
+
+    // Reject specifying multiple agents via targetAgentIds / agentIds / grantAgentIds
+    for (const extraField of [
+      { targetAgentIds: [fixture.agentId, reportAgentId] },
+      { agentIds: [reportAgentId] },
+      { grantAgentIds: [reportAgentId] },
+    ]) {
+      const multiTargetRes = await request(createAgentApp(fixture))
+        .post("/api/agents/me/secret-proposals")
+        .send({
+          kind: "secret",
+          name: "integrations/vendor/api-token",
+          value: "secret-multi-target",
+          justification: "Attempt to grant to multiple agents",
+          grantSelfAccess: true,
+          ...extraField,
+        });
+      expect(multiTargetRes.status).toBe(403);
+    }
+
+    // Reject invalid envVarName and conflicting grantSelfAccess: false
+    const badEnvRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "integrations/vendor/api-token",
+        value: "secret-bad-env",
+        justification: "Bad env var name",
+        envVarName: "123_INVALID",
+      });
+    expect(badEnvRes.status).toBe(422);
+
+    const conflictFlagRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "integrations/vendor/api-token",
+        value: "secret-conflict-flag",
+        justification: "Conflicting flags",
+        grantSelfAccess: false,
+        envVarName: "VENDOR_API_TOKEN",
+      });
+    expect(conflictFlagRes.status).toBe(422);
+
+    // Default env var name derivation from secret leaf name when grantSelfAccess: true
+    const defaultEnvRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "integrations/vendor/api-token",
+        value: "secret-default-env",
+        justification: "Need default env var name",
+        grantSelfAccess: true,
+      });
+    expect(defaultEnvRes.status).toBe(201);
+    expect(defaultEnvRes.body.selfEnvVarName).toBe("API_TOKEN");
+
+    // Explicit targetAgentId matching self is allowed
+    const explicitSelfRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "integrations/vendor/custom-key",
+        value: "secret-explicit-self",
+        justification: "Need custom env var name",
+        envVarName: "CUSTOM_VENDOR_KEY",
+        targetAgentId: fixture.agentId,
+      });
+    expect(explicitSelfRes.status).toBe(201);
+    expect(explicitSelfRes.body.selfEnvVarName).toBe("CUSTOM_VENDOR_KEY");
+  });
+
+  it("creates the secret and binds the proposing agent env var in one single approval", async () => {
+    const fixture = await seedRun("SEC-SELF-EXEC");
+    const createRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "integrations/xai/api-key",
+        description: "xAI API key for research",
+        value: "xai-live-secret-value-123",
+        justification: "Needed to run Grok research queries",
+        grantSelfAccess: true,
+        envVarName: "XAI_API_KEY",
+      });
+    expect(createRes.status).toBe(201);
+    const createdProposal = createRes.body as {
+      id: string;
+      interactionId: string;
+      selfEnvVarName: string;
+    };
+    expect(createdProposal.selfEnvVarName).toBe("XAI_API_KEY");
+
+    // Verify linked interaction payload surfaces selfEnvVarName and combined copy
+    const [interaction] = await db
+      .select()
+      .from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, createdProposal.interactionId));
+    expect(interaction).toBeTruthy();
+    const interactionPayload = interaction!.payload as Record<string, unknown>;
+    expect(interactionPayload.acceptLabel).toBe("Approve & grant");
+    expect((interactionPayload.secretProposal as Record<string, unknown>).selfEnvVarName).toBe("XAI_API_KEY");
+
+    // Approve via the single proposal approve endpoint
+    const approveRes = await request(createBoardApp(fixture.companyId))
+      .post(`/api/companies/${fixture.companyId}/secret-proposals/${createdProposal.id}/approve`)
+      .send({});
+    expect(approveRes.status).toBe(200);
+    expect(approveRes.body.status).toBe("approved");
+    expect(approveRes.body.createdSecretId).toBeTruthy();
+    expect(approveRes.body.appliedBindingConfigPath).toBe("env.XAI_API_KEY");
+    expect(approveRes.body.selfEnvVarName).toBe("XAI_API_KEY");
+
+    const createdSecretId = approveRes.body.createdSecretId as string;
+
+    // Secret exists in company_secrets
+    const [savedSecret] = await db
+      .select()
+      .from(companySecrets)
+      .where(eq(companySecrets.id, createdSecretId));
+    expect(savedSecret?.name).toBe("integrations/xai/api-key");
+
+    // Proposing agent's adapterConfig.env.XAI_API_KEY is bound to the new secret
+    const [updatedAgent] = await db
+      .select()
+      .from(agents)
+      .where(eq(agents.id, fixture.agentId));
+    const adapterEnv = ((updatedAgent?.adapterConfig as Record<string, unknown>)?.env ?? {}) as Record<
+      string,
+      unknown
+    >;
+    expect(adapterEnv.XAI_API_KEY).toMatchObject({
+      type: "secret_ref",
+      secretId: createdSecretId,
+      version: "latest",
+    });
+
+    // company_secret_bindings row is synced for the proposing agent
+    const bindings = await db
+      .select()
+      .from(companySecretBindings)
+      .where(
+        and(
+          eq(companySecretBindings.companyId, fixture.companyId),
+          eq(companySecretBindings.targetType, "agent"),
+          eq(companySecretBindings.targetId, fixture.agentId),
+          eq(companySecretBindings.secretId, createdSecretId),
+        ),
+      );
+    expect(bindings).toHaveLength(1);
+    expect(bindings[0]?.configPath).toBe("env.XAI_API_KEY");
+
+    // Ciphertext scrubbed & interaction marked executed
+    const [dbProposal] = await db
+      .select()
+      .from(companySecretProposals)
+      .where(eq(companySecretProposals.id, createdProposal.id));
+    expect(dbProposal?.valueCiphertext).toBeNull();
+    expect(dbProposal?.appliedBindingConfigPath).toBe("env.XAI_API_KEY");
+
+    const [updatedInteraction] = await db
+      .select()
+      .from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, createdProposal.interactionId));
+    expect(updatedInteraction?.status).toBe("accepted");
+    expect((updatedInteraction?.result as Record<string, Record<string, unknown>>)?.secretProposal?.status).toBe(
+      "executed",
+    );
+  });
+
+  it("rolls back secret creation when self-access env var conflicts with an existing binding", async () => {
+    const fixture = await seedRun("SEC-SELF-CONFLICT");
+    await db
+      .update(agents)
+      .set({
+        adapterConfig: {
+          env: {
+            EXISTING_KEY: { type: "plain", value: "already-configured" },
+          },
+        },
+      })
+      .where(eq(agents.id, fixture.agentId));
+
+    const createRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "integrations/conflict/existing-key",
+        value: "new-secret-value-456",
+        justification: "Try to overwrite existing env var",
+        grantSelfAccess: true,
+        envVarName: "EXISTING_KEY",
+      });
+    expect(createRes.status).toBe(201);
+    const proposalId = createRes.body.id as string;
+
+    const approveRes = await request(createBoardApp(fixture.companyId))
+      .post(`/api/companies/${fixture.companyId}/secret-proposals/${proposalId}/approve`)
+      .send({});
+    expect(approveRes.status).toBe(409);
+
+    // Neither the secret nor the proposal approval should have persisted
+    const secretsAfter = await db
+      .select()
+      .from(companySecrets)
+      .where(eq(companySecrets.companyId, fixture.companyId));
+    expect(secretsAfter).toHaveLength(0);
+
+    const [proposalAfter] = await db
+      .select()
+      .from(companySecretProposals)
+      .where(eq(companySecretProposals.id, proposalId));
+    expect(proposalAfter?.status).toBe("pending");
+  });
 });

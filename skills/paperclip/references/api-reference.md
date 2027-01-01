@@ -1676,11 +1676,15 @@ Full request body fields for a secret proposal:
   "name": "integrations/vendor/api-token",
   "description": "Optional operator-facing description",
   "value": "<pass directly from the secure source; do not paste into a transcript>",
-  "justification": "Credential supplied for the current task"
+  "justification": "Credential supplied for the current task",
+  "grantSelfAccess": true,
+  "envVarName": "VENDOR_API_TOKEN"
 }
 ```
 
 `name` is a slash-separated path without whitespace or empty segments. The value is limited to 64 KiB. The proposal is linked automatically to the authenticated heartbeat run and its origin issue.
+
+To also request access to the new secret as an environment variable on **yourself** in the same single approval, set `grantSelfAccess: true` (and optionally `envVarName`; if omitted, it defaults to an uppercased env var name derived from the secret's leaf name/key). Providing `envVarName` alone also opts into self-access. This single-approval self-access flow is strictly self-only and rejects any attempt to specify another agent; to request access for a reporting agent, use a separate `kind: "binding"` proposal.
 
 The response omits the credential. Use the returned proposal `id` to propose a binding; a binding to the proposing agent omits `targetAgentId`:
 
