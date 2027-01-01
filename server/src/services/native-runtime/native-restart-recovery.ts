@@ -4,7 +4,7 @@ import { hasAcknowledgedNativeRunStopReceipt, hasAcknowledgedNativeRunStopReques
 import { nativeRunHandedOffTask } from "./native-human-self-handoff.js";
 import { CONTROLLER_LEASE_RENEW_MS } from "../controller-instance-lease.js";
 import { currentControllerProcessStamp, UNKNOWN_PROCESS_SPACE } from "../controller-process-identity.js";
-import { readNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
+import { isAuthorizedDoneTaskNativeRun, readNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
 import { getNativeReviewAssignment } from "./native-review-participant.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { NATIVE_PREPARATION_WAIT_CODES, NATIVE_RETAINED_OWNER_WAIT } from "./native-controller-recovery.js";
@@ -1632,8 +1632,20 @@ export async function claimNativeRestartRecoveries(input: {
       const unansweredRunnerReplacement = row.coordinator.failureDetail?.adoptedRunnerUnanswered === true
         && row.coordinator.attempt === NATIVE_PROVIDER_RECOVERY_ATTEMPT_LIMIT;
       const exhaustedRemoteRetry = failedRemoteRetry && row.coordinator.attempt >= 3 && !unansweredRunnerReplacement;
+      const authorizedDoneTaskWake =
+        row.issueStatus === "done" &&
+        row.issueAssigneeAgentId === row.run.agentId &&
+        await isAuthorizedDoneTaskNativeRun(tx as unknown as Db, {
+          companyId: row.run.companyId,
+          issueId: row.coordinator.issueId,
+          agentId: row.run.agentId,
+          contextSnapshot: row.run.contextSnapshot,
+        });
+      const taskClosed =
+        row.issueStatus === "cancelled" ||
+        (row.issueStatus === "done" && !authorizedDoneTaskWake);
       const needsResumptionAdmission = releasedRemoteRetry || exhaustedRemoteRetry ||
-        (failedRemoteRetry && ["done", "cancelled"].includes(issue.status));
+        (failedRemoteRetry && taskClosed);
       const admission = { exhausted: null as { reason: string; policy: SystemRecoveryState } | null };
       const deferRemoteRetry = async (reason: string, permanent = false) => {
         if (input.liveRunExecutions?.has(row.run.id)) {
@@ -1714,7 +1726,7 @@ export async function claimNativeRestartRecoveries(input: {
         ? await readNativeSessionResumptionAgent(tx as unknown as Db, { issue, run: row.run, coordinator: row.coordinator })
         : null;
       if (needsResumptionAdmission && !resumptionAgent && !admission.exhausted) {
-        const deferred = await deferRemoteRetry("native_retry_admission_ineligible", ["done", "cancelled"].includes(issue.status));
+        const deferred = await deferRemoteRetry("native_retry_admission_ineligible", taskClosed);
         if (deferred) return deferred;
       }
       // A person cancelled the task while this run waited for its same-run
@@ -2333,7 +2345,6 @@ export async function claimNativeRestartRecoveries(input: {
       if (stopCleanup && classification.claimKind !== "reattach_remote_runner") {
         return { kind: "blocked", runId: row.run.id, reason: "native_stop_requires_existing_remote_session" } as const;
       }
-      const taskClosed = ["done", "cancelled"].includes(row.issueStatus);
       // A completion reviewer runs on the worker's task, so the task's assignee
       // is never the reviewer. Its still-open review assignment is what lets it
       // run there, as in ordinary session resumption. Only a review the task
@@ -2352,7 +2363,7 @@ export async function claimNativeRestartRecoveries(input: {
         && !(needsResumptionAdmission && resumptionAgent)
         && (remoteBootstrapRetryAdmission || !ownershipChanged)
         && !await readNativeSessionResumptionAgent(tx as unknown as Db, { issue, run: row.run, coordinator: row.coordinator })) {
-        const deferred = await deferRemoteRetry("native_retry_admission_ineligible", ["done", "cancelled"].includes(issue.status));
+        const deferred = await deferRemoteRetry("native_retry_admission_ineligible", taskClosed);
         if (deferred) return deferred;
       }
       if (needsResumptionAdmission && (!durableAuthority || ownershipChanged || classification.claimKind !== "reattach_remote_runner")) {
