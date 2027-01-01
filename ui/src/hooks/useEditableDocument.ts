@@ -81,6 +81,7 @@ interface SaveOptions {
   acceptedSuggestions?: AcceptedDocumentSuggestion[];
   body?: string;
   title?: string;
+  keepsTitle?: boolean;
 }
 
 export function useEditableDocument<T extends EditableDocument>({
@@ -349,6 +350,15 @@ export function useEditableDocument<T extends EditableDocument>({
         await session.settle();
         if (options.acceptedSuggestions) shared = { before, after: merged };
       }
+      if (options.acceptedSuggestions && session.isLive && session.hasPendingSteps) {
+        if (attempt < MAX_LIVE_SAVE_ATTEMPTS - 1) continue;
+        await takeBack();
+        if (!isMountedRef.current) return false;
+        setSaveStatus("error");
+        setSaveError(WAITING_MESSAGE);
+        setFailedSaves((count) => count + 1);
+        return false;
+      }
       const confirmed = session.confirmed();
       const local = draftRef.current;
       const document = currentDocRef.current;
@@ -498,6 +508,7 @@ export function useEditableDocument<T extends EditableDocument>({
   const runSave = useCallback(async ({ overrideBaseRevisionId, ...options }: SaveOptions): Promise<boolean> => {
     const session = liveSession();
     if (!session) return runSoloSave({ overrideBaseRevisionId, ...options });
+    if (isReadOnly && !session.hasPendingSteps) return true;
     const conflicting = conflictDocRef.current;
     if (conflicting?.latestRevisionId && overrideBaseRevisionId) {
       const base = draftRef.current?.baseRevisionId ?? null;
@@ -506,18 +517,29 @@ export function useEditableDocument<T extends EditableDocument>({
       await session.waitForIncluded(base);
     }
     return runLiveSave(session, options);
-  }, [runLiveSave, runSoloSave, setConflictDoc]);
+  }, [isReadOnly, runLiveSave, runSoloSave, setConflictDoc]);
 
-  const saveDraft = useCallback(async (options: SaveOptions = {}): Promise<boolean> => {
+  const unsavedTitleRef = useRef<string | null>(null);
+  const [unsavedTitle, setUnsavedTitle] = useState<string | null>(null);
+  const keepTitle = useCallback((title: string | null) => {
+    unsavedTitleRef.current = title;
+    setUnsavedTitle(title);
+  }, []);
+
+  const saveDraft = useCallback(async ({ keepsTitle, ...options }: SaveOptions = {}): Promise<boolean> => {
+    if (keepsTitle && options.title !== undefined) keepTitle(options.title);
     while (savingRef.current) await savingRef.current;
-    const running = runSave(options);
+    const kept = unsavedTitleRef.current;
+    const running = runSave({ ...options, title: options.title ?? kept ?? undefined });
     savingRef.current = running;
     try {
-      return await running;
+      const hasSaved = await running;
+      if (hasSaved && kept !== null && unsavedTitleRef.current === kept) keepTitle(null);
+      return hasSaved;
     } finally {
       savingRef.current = null;
     }
-  }, [runSave]);
+  }, [keepTitle, runSave]);
 
   const flush = useCallback(async (): Promise<boolean> => {
     if (conflictDocRef.current) return false;
@@ -532,7 +554,10 @@ export function useEditableDocument<T extends EditableDocument>({
     [saveDraft],
   );
 
-  const renameDocument = useCallback((title: string) => saveDraft({ title }), [saveDraft]);
+  const renameDocument = useCallback(
+    (title: string, { keepsTitle }: { keepsTitle?: boolean } = {}) => saveDraft({ title, keepsTitle }),
+    [saveDraft],
+  );
 
   const saveOnLeave = useCallback((isLeavingPage: boolean) => {
     const local = draftRef.current;
@@ -607,7 +632,8 @@ export function useEditableDocument<T extends EditableDocument>({
   }, [conflictDoc, draft?.body, isDirty, isLocked, isSaving, live.isSaver, saveDraft, saveStatus, savesHere]);
 
   useEffect(() => {
-    if (failedSaves === 0 || !isDirty || !savesHere || isLocked || conflictDoc || saveStatus !== "error") return;
+    const needsSave = unsavedTitle !== null || (isDirty && savesHere);
+    if (failedSaves === 0 || !needsSave || isLocked || conflictDoc || saveStatus !== "error") return;
     const retry = () => void saveDraft();
     const timer = setTimeout(retry, RETRY_DELAYS_MS[Math.min(failedSaves, RETRY_DELAYS_MS.length) - 1]);
     window.addEventListener("online", retry);
@@ -615,7 +641,7 @@ export function useEditableDocument<T extends EditableDocument>({
       clearTimeout(timer);
       window.removeEventListener("online", retry);
     };
-  }, [conflictDoc, failedSaves, isDirty, isLocked, saveDraft, saveStatus, savesHere]);
+  }, [conflictDoc, failedSaves, isDirty, isLocked, saveDraft, saveStatus, savesHere, unsavedTitle]);
 
   const updateDraftBody = useCallback((edited: string, previous?: string) => {
     const local = draftRef.current;
@@ -692,6 +718,7 @@ export function useEditableDocument<T extends EditableDocument>({
     isDirty,
     saveStatus,
     saveError,
+    unsavedTitle,
     isWaitingForConnection: saveError === WAITING_MESSAGE || (isDirty && !saveError && live.status === "reconnecting"),
     conflictDoc,
     isSaving,

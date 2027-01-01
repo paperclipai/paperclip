@@ -253,6 +253,33 @@ it.each([
   }
 });
 
+it("keeps the editor open until a new title is saved", async () => {
+  const doc = createIssueDocument({ key: "report", title: "Report", body: "Text" });
+  const section = await openSection([doc]);
+  try {
+    api.upsertDocument
+      .mockRejectedValueOnce(new ApiError("Title refused", 400, null))
+      .mockImplementation(async (_issueId: string, _key: string, { title }: { title: string }) => {
+        const saved = { ...doc, title };
+        api.listDocuments.mockResolvedValue([saved]);
+        return saved;
+      });
+    await section.click("Edit document");
+    await section.type('input[aria-label="Document title"]', "Final report");
+    await section.click("Done");
+    await section.until(() => expect(section.container.querySelector('[data-testid="document-edit-error-banner"]')).not.toBeNull());
+    expect(section.field(BODY)).not.toBeNull();
+    await section.click("Retry");
+    await section.until(() => expect(api.upsertDocument).toHaveBeenCalledTimes(2));
+    expect(api.upsertDocument).toHaveBeenLastCalledWith("issue-1", "report", expect.objectContaining({ title: "Final report", body: "Text" }));
+    await section.click("Done");
+    await section.until(() => expect(section.field(BODY)).toBeNull());
+    expect(api.upsertDocument).toHaveBeenCalledTimes(2);
+  } finally {
+    await section.close();
+  }
+});
+
 it("keeps the next new document when an older one is created", async () => {
   const section = await openSection([]);
   try {

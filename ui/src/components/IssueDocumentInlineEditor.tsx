@@ -30,14 +30,13 @@ export const IssueDocumentInlineEditor = forwardRef<IssueDocumentInlineEditorRef
       currentDoc: currentDocument,
       isHistoricalPreview: false,
     });
-    const { flush } = editor;
     const savedTitle = currentDocument.title ?? "";
     const [title, setTitle] = useState(savedTitle);
     useEffect(() => setTitle(savedTitle), [savedTitle]);
-    const saveTitle = () => {
-      if (title.trim() !== savedTitle) void editor.renameDocument(title.trim());
-    };
-    useImperativeHandle(ref, () => ({ flush }), [flush]);
+    const saveTitle = async () =>
+      title.trim() === (editor.unsavedTitle ?? savedTitle) || editor.renameDocument(title.trim(), { keepsTitle: true });
+    const flush = async () => (await saveTitle()) && editor.flush();
+    useImperativeHandle(ref, () => ({ flush }));
     const close = async () => {
       if (await flush()) onClose();
     };
@@ -64,9 +63,9 @@ export const IssueDocumentInlineEditor = forwardRef<IssueDocumentInlineEditorRef
             placeholder="Optional title"
             disabled={!editor.canEdit}
             onChange={(event) => setTitle(event.target.value)}
-            onBlur={saveTitle}
+            onBlur={() => void saveTitle()}
             onKeyDown={(event) => {
-              if (event.key === "Enter") saveTitle();
+              if (event.key === "Enter") void saveTitle();
             }}
           />
         ) : null}

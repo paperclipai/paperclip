@@ -13,7 +13,8 @@ document. It checks again after a change of members or permissions, and at least
 every 10 seconds while messages arrive. Messages wait until the check is done.
 A person without write access receives the text but cannot send steps.
 For a locked document the room does not ask for a first text, so people see the
-saved document until it is unlocked.
+saved document until it is unlocked. A locked room also takes no shortened copy of its
+text from a window.
 
 Each open document has one room in the server process. The room does not read
 the document. It puts ProseMirror steps in one order and keeps a log for windows

@@ -21,8 +21,8 @@ describe("an editable document", () => {
   let root: Root;
   let editor: ReturnType<typeof useEditableDocument<EditableDocument>>;
 
-  function Editor({ store }: { store: DocumentStore<EditableDocument> }) {
-    editor = useEditableDocument({ store, currentDoc: saved });
+  function Editor({ store, isReader = false }: { store: DocumentStore<EditableDocument>; isReader?: boolean }) {
+    editor = useEditableDocument({ store, currentDoc: saved, isReadOnly: isReader, readersSuggest: isReader });
     return null;
   }
   const show = (store: DocumentStore<EditableDocument>) => act(async () => root.render(<Editor store={store} />));
@@ -96,6 +96,44 @@ describe("an editable document", () => {
     await act(async () => void await editor.acceptSuggestions([{ id: "suggestion", original: "Old", replacement: "New", start: 0 }], "New text"));
     expect(shared).toEqual(["New text", "Old text\n\nTyped meanwhile"]);
     expect(store.onSuggestionsRefused).toHaveBeenCalled();
+  });
+
+  it("does not accept a suggestion before its text is confirmed", async () => {
+    const store = createStore("draft:ann");
+    await show(store);
+    const { session, shared } = goLive();
+    Object.assign(session, { hasPendingSteps: true });
+    const accepted = [{ id: "suggestion", original: "Old", replacement: "New", start: 0 }];
+    await act(async () => void expect(await editor.acceptSuggestions(accepted, "New text")).toBe(false));
+    expect(store.save).not.toHaveBeenCalled();
+    expect(shared).toEqual(["New text", "Old text"]);
+    expect(editor.isWaitingForConnection).toBe(true);
+    Object.assign(session, { hasPendingSteps: false });
+    await act(async () => void await editor.acceptSuggestions(accepted, "New text"));
+    expect(store.save).toHaveBeenCalledWith(expect.objectContaining({ body: "New text", acceptedSuggestions: accepted }));
+  });
+
+  it("keeps a title that could not be saved and sends it again", async () => {
+    const store = createStore("draft:ann");
+    vi.mocked(store.save).mockRejectedValueOnce(new ApiError("Too long", 400, null)).mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await show(store);
+    await act(async () => void expect(await editor.renameDocument("New title", { keepsTitle: true })).toBe(false));
+    expect(editor.unsavedTitle).toBe("New title");
+    await act(async () => void expect(await editor.flush()).toBe(false));
+    await act(async () => void await vi.advanceTimersByTimeAsync(2_000));
+    expect(store.save).toHaveBeenCalledTimes(3);
+    expect(store.save).toHaveBeenLastCalledWith(expect.objectContaining({ title: "New title" }));
+    expect(editor.unsavedTitle).toBeNull();
+  });
+
+  it("lets a reader suggest while someone else has unsaved text", async () => {
+    const store = createStore("draft:ann");
+    await act(async () => root.render(<Editor store={store} isReader />));
+    const { session } = goLive();
+    act(() => session.changeText("Text that someone else types"));
+    await act(async () => void expect(await editor.changeMode("suggesting")).toBe(true));
+    expect(editor.mode).toBe("suggesting");
+    expect(store.save).not.toHaveBeenCalled();
   });
 
   it("reads another revision again after a failed read, also without unsaved text", async () => {

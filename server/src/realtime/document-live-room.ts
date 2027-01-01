@@ -67,6 +67,7 @@ export class DocumentLiveRoom {
   private contributions = new Map<string, { first: number; last: number }>();
   private unsavedBefore = new Map<string, { first: number; last: number }>();
   private readonly members = new Map<string, DocumentLiveMember>();
+  private readonly windowOwners = new Map<string, string>();
   private seederId: string | null = null;
   private seedTimer: ReturnType<typeof setTimeout> | null = null;
   private gatherTimer: ReturnType<typeof setTimeout> | null = null;
@@ -106,6 +107,7 @@ export class DocumentLiveRoom {
     member.isWaiting = isBound(peer.mode);
     const peers = [...this.members.values()].map((other) => other.peer);
     this.members.set(peer.id, member);
+    this.windowOwners.set(peer.id, peer.userId);
     this.creditUnsaved(member);
     this.send(member, { type: "welcome", self: peer, peers, canWrite: member.canWrite });
     this.broadcast({ type: "peer", peer }, peer.id);
@@ -254,7 +256,7 @@ export class DocumentLiveRoom {
   }
 
   takeSnapshot(member: DocumentLiveMember, version: number, doc: Record<string, unknown>): void {
-    if (!this.isSeeded || !member.canWrite || !this.isAdmitted(member)) return;
+    if (!this.isSeeded || !member.canWrite || this.isLocked || !this.isAdmitted(member)) return;
     if (this.snapshotAskedAt === null || version < this.docVersion || version > this.version) return;
     this.snapshotAskedAt = null;
     this.doc = doc;
@@ -275,6 +277,7 @@ export class DocumentLiveRoom {
 
   noteDocument({ revisionNumber, revisionId, isLocked }: { revisionNumber: number; revisionId?: string | null; isLocked: boolean }): void {
     this.isLocked = isLocked;
+    if (isLocked) this.snapshotAskedAt = null;
     if (isLocked && !this.isSeeded) this.stopSeeding();
     else this.askForSeed();
     if (revisionNumber <= this.knownRevisionNumber) return;
@@ -286,10 +289,11 @@ export class DocumentLiveRoom {
 
   private noteTypedText(revisionNumber: number, save: DocumentLiveTypedSave | null): void {
     if (!save || save.epoch !== this.epoch || save.version > this.version) return;
-    const { version, windowId } = save;
+    const { version, windowId, userId } = save;
+    if (this.windowOwners.get(windowId) !== userId) return;
     this.typed = { revisionNumber, version, windowId };
     const member = this.members.get(windowId);
-    if (member?.peer.userId !== save.userId) return;
+    if (!member) return;
     this.leave(member);
     member.close("saved its last text");
   }

@@ -113,6 +113,22 @@ describe("a live document room", () => {
     expect(ben.of("state")).toHaveLength(1);
   });
 
+  it("takes no shortened text while the document is locked", () => {
+    const { room, ann } = openRoom();
+    for (let version = 0; version <= 401; version += 1) type(room, ann, version);
+    expect(ann.of("snapshot")).toHaveLength(1);
+    const forged = { type: "doc", content: [] };
+    room.noteDocument({ revisionNumber: 1, isLocked: true });
+    room.takeSnapshot(ann, 402, forged);
+    room.noteDocument({ revisionNumber: 1, isLocked: false });
+    room.takeSnapshot(ann, 402, forged);
+    const cleo = member("Cleo");
+    room.join(cleo);
+    expect(cleo.of("state")[0]?.doc).toEqual({ type: "doc" });
+    type(room, ann, 402);
+    expect(ann.of("snapshot")).toHaveLength(2);
+  });
+
   it("asks another writer for the text when the one it asked may no longer write", () => {
     const room = new DocumentLiveRoom(() => now);
     const [ann, ben] = [member("Ann"), member("Ben")];
@@ -162,7 +178,7 @@ describe("a live document room", () => {
     expect(ann!.close).toHaveBeenCalled();
     room.noteDocument({ revisionNumber: 5, revisionId: "an agent's", isLocked: false });
     const typed = { revisionNumber: 4, version: 1, windowId: "Ann" };
-    expect(ben!.of("changed").map((message) => message.typed)).toEqual([null, { ...typed, revisionNumber: 3, windowId: "Ben" }, typed, typed]);
+    expect(ben!.of("changed").map((message) => message.typed)).toEqual([null, null, typed, typed]);
     room.include(ben!, 1, revision(5));
     room.noteDocument({ revisionNumber: 6, isLocked: false });
     room.join(cat!);
