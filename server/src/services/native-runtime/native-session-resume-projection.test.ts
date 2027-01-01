@@ -32,7 +32,7 @@ const supported = Boolean(externalUrl) || (await getEmbeddedPostgresTestSupport(
     runtimeMode: "native", status: "failed", createdAt: at(second), runnerProfileJson: {}, ...overrides,
   });
   const select = () => findNativeSessionResumeRun(db, input);
-  const source = () => run(0, { runnerInstanceId: randomUUID(), processPid: 17, processGroupId: 19, processStartedAt: at(0),
+  const source = () => run(0, { runnerInstanceId: randomUUID(), processPid: 17, processGroupId: 19, processStartedAt: at(0), processHostHash: "process-space",
     errorCode: "native_session_interrupted",
     runnerProfileJson: profile, contextSnapshot: { paperclipWake, paperclipIssue: { ...paperclipIssue, unrelated: "Omit" }, prompt: "Omit" } });
   const writeProfile = (id: string, value: unknown) => db.execute(sql`update ${heartbeatRuns}

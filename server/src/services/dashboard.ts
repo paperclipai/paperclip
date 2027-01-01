@@ -61,10 +61,14 @@ export function dashboardService(db: Db) {
             return rows[0] ?? null;
           },
           () => db
-            .select({ status: agents.status, count: sql<number>`count(*)` })
+            .select({
+              status: agents.status,
+              pauseReason: agents.pauseReason,
+              count: sql<number>`count(*)`,
+            })
             .from(agents)
             .where(eq(agents.companyId, companyId))
-            .groupBy(agents.status),
+            .groupBy(agents.status, agents.pauseReason),
           () => db
             .select({ status: issues.status, count: sql<number>`count(*)` })
             .from(issues)
@@ -140,10 +144,14 @@ export function dashboardService(db: Db) {
         paused: 0,
         error: 0,
       };
+      let setupPausedCount = 0;
       for (const row of agentRows) {
         const count = Number(row.count);
         const bucket = row.status === "idle" ? "active" : row.status;
         agentCounts[bucket] = (agentCounts[bucket] ?? 0) + count;
+        if (row.status === "paused" && row.pauseReason === "setup") {
+          setupPausedCount += count;
+        }
       }
 
       const taskCounts: Record<string, number> = {
@@ -217,6 +225,7 @@ export function dashboardService(db: Db) {
           running: agentCounts.running,
           paused: agentCounts.paused,
           error: agentCounts.error,
+          setupPaused: setupPausedCount,
         },
         tasks: taskCounts,
         costs: {

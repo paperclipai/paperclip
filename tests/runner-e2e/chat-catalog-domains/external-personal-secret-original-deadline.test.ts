@@ -2,8 +2,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { ChatCatalogContext } from "../chat-catalog-contract.js";
 const port = vi.hoisted(() => ({ observation: {} as Record<string, unknown>, linked: true }));
 // The rendered-link follower is a browser step with its own test; here it only reports whether the reply had a link.
-vi.mock("./external-personal-secret-link.js", () => ({ followPersonalSecretReplyLink: async (_page: unknown, input: { commentId: string }) => port.linked
-  ? { commentId: input.commentId, route: "http://paperclip.test/ACORN/company/settings/secrets", linkText: "My secrets", reachedOwnValueEntry: true, definitionKey: "PERSONAL_PUBLISHING_KEY" } : undefined }));
+vi.mock("./external-personal-secret-link.js", () => ({ followPersonalSecretReplyLink: async (_page: unknown, input: { source: { commentId: string } }) => port.linked
+  ? { commentId: input.source.commentId, route: "http://paperclip.test/ACORN/company/settings/secrets", linkText: "My secrets", reachedOwnValueEntry: true, definitionKey: "PERSONAL_PUBLISHING_KEY" } : undefined }));
 vi.mock("../codex-subscription-fixture.js", () => ({ codexSubscriptionAgentConfig: (value: unknown) => value }));
 vi.mock("./external-support.js", async original => ({ ...await original<typeof import("./external-support.js")>(), observeExternal: async () => port.observation }));
 import { personalSecretExternalCases } from "./external-personal-secret.js";

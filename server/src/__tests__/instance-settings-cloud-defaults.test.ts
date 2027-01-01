@@ -29,6 +29,24 @@ describe("Artifacts V1 defaults", () => {
   });
 });
 
+describe("Combined Inbox + Task List defaults", () => {
+  it("is on for self-hosted and Cloud instances that never stored it and respects explicit opt-out", () => {
+    expect(INSTANCE_FEATURE_CATALOG.enableCombinedInboxTasks).toMatchObject({
+      cloudDefault: true,
+      selfHostedDefault: true,
+    });
+    expect(applyCloudCatalogDefaults(normalizeExperimentalSettings({}), {}, null).enableCombinedInboxTasks).toBe(true);
+    expect(applyCloudCatalogDefaults(normalizeExperimentalSettings({}), {}, managedConfig()).enableCombinedInboxTasks).toBe(true);
+    expect(
+      applyCloudCatalogDefaults(
+        normalizeExperimentalSettings({ enableCombinedInboxTasks: false }),
+        { enableCombinedInboxTasks: false },
+        managedConfig(),
+      ).enableCombinedInboxTasks,
+    ).toBe(false);
+  });
+});
+
 describe("Paperclip Runner defaults", () => {
   it("is on for self-hosted and Cloud instances that never stored it", () => {
     expect(INSTANCE_FEATURE_CATALOG.enableNativeRunner).toMatchObject({ cloudDefault: true, selfHostedDefault: true });

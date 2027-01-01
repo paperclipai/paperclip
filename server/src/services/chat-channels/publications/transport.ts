@@ -1,3 +1,4 @@
+import { discordPublicationCard } from "../discord/cards.js";
 import { teamsPublicationCard } from "../microsoft-teams/cards.js";
 import { slackPublicationCard } from "../slack/cards.js";
 import { isTelegramMessageNotModifiedError } from "../telegram/callback-dedupe.js";
@@ -6,7 +7,10 @@ import type { PublicationTransportInput } from "./types.js";
 import { createPhotonPublicationDelivery } from "../imessage-photon/publications.js";
 import { createOutboundAttachments } from "../outbound-attachments.js";
 import { discordMarkdownAttachment } from "../discord/messages.js";
-import { telegramMarkdownAttachment } from "../telegram/messages.js";
+import {
+  telegramMarkdownAttachment,
+  telegramMessageMatchesThread,
+} from "../telegram/messages.js";
 
 import type { EndpointRow, DbOrTransaction } from "../runtime-types.js";
 
@@ -133,6 +137,7 @@ function safeCardForPublication(
   provider: ChatProvider,
 ) {
   if (provider === "slack") return slackPublicationCard(payload);
+  if (provider === "discord") return discordPublicationCard(payload);
   if (provider === "telegram") return telegramPublicationCard(payload);
   if (provider === "microsoft-teams") return teamsPublicationCard(payload);
   if (!payload.card) return null;
@@ -318,21 +323,27 @@ function safeCardForPublication(
           ? "Complete response attached."
           : "Paperclip attached the complete response to preserve its Markdown formatting.";
     }
+    const effectiveReplaceProviderMessageId =
+      input.replaceProviderMessageId &&
+      (input.endpoint.provider !== "telegram" ||
+        telegramMessageMatchesThread(thread.id, input.replaceProviderMessageId))
+        ? input.replaceProviderMessageId
+        : null;
     const existingEditResult = () =>
       ({
-        id: input.replaceProviderMessageId!,
+        id: effectiveReplaceProviderMessageId!,
         threadId: thread.id,
         raw: {},
       }) as Awaited<ReturnType<typeof thread.post>>;
     if (card && CAPABILITIES[input.endpoint.provider].cards) {
       return await attemptProviderPublication(async () =>
-        input.replaceProviderMessageId
+        effectiveReplaceProviderMessageId
           ? await editOrPostProviderPublication(
               input.endpoint.provider,
               () =>
                 thread.adapter.editMessage(
                   thread.id,
-                  input.replaceProviderMessageId!,
+                  effectiveReplaceProviderMessageId,
                   {
                     card,
                     fallbackText: text,
@@ -360,13 +371,13 @@ function safeCardForPublication(
         markdown: text,
       };
       return await attemptProviderPublication(async () =>
-        input.replaceProviderMessageId
+        effectiveReplaceProviderMessageId
           ? await editOrPostProviderPublication(
               input.endpoint.provider,
               () =>
                 thread.adapter.editMessage(
                   thread.id,
-                  input.replaceProviderMessageId!,
+                  effectiveReplaceProviderMessageId,
                   attachmentMessage,
                 ),
               () => thread.post(attachmentMessage),
@@ -389,7 +400,7 @@ function safeCardForPublication(
       };
       if (
         input.endpoint.provider === "slack" &&
-        !input.replaceProviderMessageId &&
+        !effectiveReplaceProviderMessageId &&
         !input.payload.card &&
         !input.payload.interactionId &&
         !input.publication.idempotencyKey.startsWith("control:") &&
@@ -406,13 +417,13 @@ function safeCardForPublication(
         );
       }
       return await attemptProviderPublication(async () =>
-        input.replaceProviderMessageId
+        effectiveReplaceProviderMessageId
           ? await editOrPostProviderPublication(
               input.endpoint.provider,
               () =>
                 thread.adapter.editMessage(
                   thread.id,
-                  input.replaceProviderMessageId!,
+                  effectiveReplaceProviderMessageId,
                   fileMessage,
                 ),
               () => thread.post(fileMessage),
@@ -422,7 +433,7 @@ function safeCardForPublication(
       );
     }
     if (
-      !input.replaceProviderMessageId &&
+      !effectiveReplaceProviderMessageId &&
       !input.payload.transportPart &&
       CAPABILITIES[input.endpoint.provider].nativeStreaming &&
       (input.endpoint.provider !== "telegram" ||
@@ -440,13 +451,13 @@ function safeCardForPublication(
       );
     }
     return await attemptProviderPublication(async () =>
-      input.replaceProviderMessageId
+      effectiveReplaceProviderMessageId
         ? await editOrPostProviderPublication(
             input.endpoint.provider,
             () =>
               thread.adapter.editMessage(
                 thread.id,
-                input.replaceProviderMessageId!,
+                effectiveReplaceProviderMessageId,
                 { markdown: text },
               ),
             () => thread.post({ markdown: text }),

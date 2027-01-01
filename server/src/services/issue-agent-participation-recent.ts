@@ -6,6 +6,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import {
+  indexedIssueActivityLogFilter,
   lowercaseUuidTextCondition,
   PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP,
 } from "./issue-participation-candidates.js";
@@ -121,8 +122,9 @@ export async function queryAdaptiveRecentExtraRows(
   const scanCap = Math.max(1, params.scanCap ?? PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP);
   const maxSlices = Math.max(1, params.maxSlices ?? MAX_ADAPTIVE_RECENT_SLICES);
   const scanProbeLimit = scanCap + 1;
+  const indexedLogFilter = indexedIssueActivityLogFilter(params.companyId);
   const validRecentUuid = lowercaseUuidTextCondition(
-    sql`recent_log_issues.entity_id`,
+    sql`recent_log_page.entity_id`,
     params.usePgInputIsValid,
   );
   const priorityPredicate = params.priorityFilter
@@ -180,6 +182,7 @@ export async function queryAdaptiveRecentExtraRows(
           SELECT
             NULL::uuid AS row_id,
             NULL::text AS entity_id,
+            NULL::text AS action,
             NULL::timestamptz AS created_at
           WHERE FALSE
         `
@@ -187,9 +190,10 @@ export async function queryAdaptiveRecentExtraRows(
           SELECT
             ${activityLog.id} AS row_id,
             ${activityLog.entityId} AS entity_id,
+            ${activityLog.action} AS action,
             ${activityLog.createdAt} AS created_at
           FROM ${activityLog}
-          WHERE ${params.canonicalLogFilter}
+          WHERE ${indexedLogFilter}
             AND ${activityLog.createdAt} >= ${params.tCutoffIso}::timestamptz
             ${logCursorFilter}
           ORDER BY ${activityLog.createdAt} DESC, ${activityLog.id} DESC
@@ -212,7 +216,7 @@ export async function queryAdaptiveRecentExtraRows(
             LIMIT ${scanCap}
           ),
           recent_log_page AS MATERIALIZED (
-            SELECT row_id, entity_id, created_at
+            SELECT row_id, entity_id, action, created_at
             FROM recent_log_scan
             ORDER BY created_at DESC, row_id DESC
             LIMIT ${scanCap}
@@ -253,25 +257,44 @@ export async function queryAdaptiveRecentExtraRows(
             FROM recent_comment_page
             GROUP BY id
           ),
-          recent_log_issues AS MATERIALIZED (
-            SELECT
-              entity_id,
-              MAX(created_at) AS latest_log_at
-            FROM recent_log_page
-            GROUP BY entity_id
+          agent_ids AS MATERIALIZED (
+            ${params.agentIdsSubquery}
           ),
           recent_log_uuids AS MATERIALIZED (
             SELECT
-              CASE
-                WHEN ${validRecentUuid}
-                THEN entity_id::uuid
-              END AS id,
-              latest_log_at
-            FROM recent_log_issues
-            WHERE ${validRecentUuid}
-          ),
-          agent_ids AS MATERIALIZED (
-            ${params.agentIdsSubquery}
+              matched.id,
+              MAX(matched.created_at) AS latest_log_at
+            FROM (
+              SELECT
+                valid_logs.row_id,
+                valid_logs.id,
+                valid_logs.action,
+                valid_logs.created_at
+              FROM (
+                SELECT
+                  recent_log_page.row_id,
+                  CASE
+                    WHEN ${validRecentUuid}
+                    THEN recent_log_page.entity_id::uuid
+                  END AS id,
+                  recent_log_page.action,
+                  recent_log_page.created_at
+                FROM recent_log_page
+                WHERE ${validRecentUuid}
+              ) valid_logs
+              INNER JOIN agent_ids a ON a.id = valid_logs.id
+              OFFSET 0
+            ) matched
+            WHERE CASE
+              WHEN matched.action = 'issue.recovery_action_resolved' THEN EXISTS (
+                SELECT 1
+                FROM ${activityLog}
+                WHERE ${activityLog.id} = matched.row_id
+                  AND ${params.canonicalLogFilter}
+              )
+              ELSE true
+            END
+            GROUP BY matched.id
           ),
           matched_recent AS MATERIALIZED (
             SELECT

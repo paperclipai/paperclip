@@ -8,7 +8,9 @@ import { Transform } from "node:stream";
 import { and, eq } from "drizzle-orm";
 import { agentFileRoots, agents, type Db, type DurableAgentFileEntry } from "@paperclipai/db";
 import { HttpError, notFound, unprocessable } from "../errors.js";
-import { getStorageService } from "../storage/index.js";
+import { resolveEffectiveStorageProvider } from "../storage/company-storage-router.js";
+import { getStorageService, type StorageService } from "../storage/index.js";
+import { isRemoteObjectStorageProvider } from "../storage/types.js";
 import { assertInstructionPathSafe, instructionPath, isBinaryInstructionBuffer, MAX_INSTRUCTION_BYTES } from "./agent-instruction-files.js";
 import { cachedAgentFileManifest } from "./agent-file-checkpoints.js";
 import { AgentFileLimitError, MAX_AGENT_DIRECTORY_BYTES, MAX_AGENT_DIRECTORY_ENTRIES, MAX_AGENT_FILE_BYTES } from "./agent-file-store.js";
@@ -175,19 +177,40 @@ export const durableAgentFilesEnabled = () => process.env.PAPERCLIP_DURABLE_AGEN
  * authority with the agent row, before any API can acknowledge file mutations. */
 export async function initializeDurableAgentFiles(tx: Db, owner: { companyId: string; id: string }) {
   if (!durableAgentFilesEnabled()) return;
-  storage();
+  await storageForCompany(owner.companyId);
   await tx.insert(agentFileRoots).values({ companyId: owner.companyId, agentId: owner.id,
     generation: randomUUID(), entries: [] }).onConflictDoNothing();
 }
 
-function storage() {
+async function storageForCompany(companyId: string): Promise<StorageService> {
   const service = getStorageService();
-  if (service.provider !== "s3") throw new HttpError(503, "Durable agent files require shared object storage");
+  const effectiveProvider = await resolveEffectiveStorageProvider(service, companyId);
+  if (!isRemoteObjectStorageProvider(effectiveProvider)) {
+    throw new HttpError(503, "Durable agent files require shared object storage");
+  }
   return service;
 }
 
 /** Call before changing a projection: a failed write must not leave a valid cache marker. */
+const managedInstructionsChangeListeners = new Set<(companyId?: string, agentId?: string) => void>();
+
+export function onManagedAgentInstructionsChanged(
+  listener: (companyId?: string, agentId?: string) => void,
+): () => void {
+  managedInstructionsChangeListeners.add(listener);
+  return () => {
+    managedInstructionsChangeListeners.delete(listener);
+  };
+}
+
+export function notifyManagedAgentInstructionsChanged(companyId?: string, agentId?: string): void {
+  for (const listener of managedInstructionsChangeListeners) {
+    listener(companyId, agentId);
+  }
+}
+
 export async function invalidateAgentFileProjection(root: string) {
+  notifyManagedAgentInstructionsChanged();
   await fs.rm(marker(root), { force: true });
 }
 async function mark(root: string, generation: string) {
@@ -301,7 +324,7 @@ export async function readDurableAgentFileBytes(
       return Buffer.from(localBytes);
     }
   }
-  const service = storage();
+  const service = await storageForCompany(owner.companyId);
   const signal = options?.signal
     ? AbortSignal.any([AbortSignal.timeout(30_000), options.signal])
     : AbortSignal.timeout(30_000);
@@ -472,7 +495,7 @@ export async function restoreDurableAgentFiles(tx: Tx, owner: Owner, root: strin
     }
   }
   if (!head) return false;
-  const service = storage();
+  const service = await storageForCompany(owner.companyId);
   const generation = await fs.readFile(marker(root), "utf8").catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return null;
     throw error;
@@ -507,7 +530,7 @@ export async function restoreDurableAgentFiles(tx: Tx, owner: Owner, root: strin
   } finally { await fs.rm(temporary, { recursive: true, force: true }); }
 }
 
-async function downloadAgentFiles(service: ReturnType<typeof storage>, owner: Pick<Owner, "companyId">,
+async function downloadAgentFiles(service: StorageService, owner: Pick<Owner, "companyId">,
   entries: DurableAgentFileEntry[], temporary: string) {
   await fs.mkdir(temporary, { recursive: true, mode: 0o700 });
   const failed = new AbortController();
@@ -603,7 +626,8 @@ export async function withAgentFilesRestoredBeforeLock<T>(
           };
           created.promise = (async () => {
             try {
-              await downloadAgentFiles(storage(), error.owner, error.head.entries, directory);
+              const svc = await storageForCompany(error.owner.companyId);
+              await downloadAgentFiles(svc, error.owner, error.head.entries, directory);
             } finally {
               if (singleflight && inFlightRestores.get(restoreKey) === created) {
                 inFlightRestores.delete(restoreKey);
@@ -634,7 +658,7 @@ const contentKey = (sha256: string, size: number) => `${sha256}:${size}`;
 
 /** Stream one file to object storage. The upload fails unless the bytes match
  * the expected size and digest, so a stored object always has that content. */
-async function uploadAgentFile(service: ReturnType<typeof storage>, owner: { companyId: string; id: string },
+async function uploadAgentFile(service: StorageService, owner: { companyId: string; id: string },
   filename: string, size: number, sha256: string, signal: AbortSignal): Promise<{ objectKey: string; binary: boolean }> {
   const handle = await fs.open(filename, constants.O_RDONLY | constants.O_NOFOLLOW);
   const source = handle.createReadStream();
@@ -674,7 +698,7 @@ export async function uploadAgentFilesBeforeCommit(db: Db, owner: { companyId: s
   try {
     const [head] = await db.select({ entries: agentFileRoots.entries }).from(agentFileRoots).where(where(owner));
     if (!head && !durableAgentFilesEnabled()) return prepared;
-    const service = storage();
+    const service = await storageForCompany(owner.companyId);
     const committed = new Map(head?.entries.map(entry => [entry.path, entry]));
     const signal = AbortSignal.timeout(30_000);
     for (const file of files) {
@@ -798,7 +822,7 @@ export async function persistDurableAgentFiles(tx: Tx, owner: Owner, root: strin
   prepared: PreparedAgentFileObjects = new Map()) {
   const [previous] = await tx.select().from(agentFileRoots).where(where(owner));
   if (!previous && !durableAgentFilesEnabled()) return;
-  const service = storage();
+  const service = await storageForCompany(owner.companyId);
   const manifest = await cachedAgentFileManifest(root);
   if (!importingLegacy) {
     if (manifest.entries.length > MAX_AGENT_DIRECTORY_ENTRIES) throw new AgentFileLimitError("Agent directory exceeds the 100,000-entry limit (files and folders)");

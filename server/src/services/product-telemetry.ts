@@ -19,7 +19,7 @@ import {
   type TelemetryClient,
 } from "@paperclipai/shared/telemetry";
 import { logger } from "../middleware/logger.js";
-import { getTelemetryClient, trackCloudPostHogEvent } from "../telemetry.js";
+import { emitServerTelemetryPluginEvent, getTelemetryClient } from "../telemetry.js";
 import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";
 
 export type TelemetryActorKind = "user" | "agent" | "system";
@@ -130,7 +130,7 @@ export async function emitChatStartedIfFirstOwnerTurn(
   const context = { userId: person.userId, companyId: chat.companyId };
   afterTransactionCommit(() => {
     try {
-      trackCloudPostHogEvent(CHAT_STARTED_EVENT, properties, context);
+      void emitServerTelemetryPluginEvent(CHAT_STARTED_EVENT, properties, context);
     } catch (err) {
       logger.warn({ err, event: CHAT_STARTED_EVENT }, "failed to emit product telemetry");
     }

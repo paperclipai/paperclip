@@ -108,6 +108,8 @@ export type ActiveRecoveryReadinessTarget = {
   actionId: string;
   companyId: string;
   issueId: string;
+  succeededAfter?: Date | null;
+  latestRunId?: string | null;
 };
 
 export type ActiveRecoveryReadinessFacts = DurableWaitingFacts & {
@@ -150,14 +152,18 @@ export async function readActiveRecoveryReadinessBatch(
   const actionIds = targets.map((target) => target.actionId);
   const companyIds = targets.map((target) => target.companyId);
   const issueIds = targets.map((target) => target.issueId);
+  const succeededAfters = targets.map((target) => target.succeededAfter ? target.succeededAfter.toISOString() : "");
+  const latestRunIds = targets.map((target) => target.latestRunId ?? "");
 
   const rows = await db.execute<ActiveRecoveryReadinessFacts>(sql`with targets as (
     select *
     from unnest(
       ${sql.param(actionIds)}::uuid[],
       ${sql.param(companyIds)}::uuid[],
-      ${sql.param(issueIds)}::uuid[]
-    ) as t(action_id, company_id, issue_id)
+      ${sql.param(issueIds)}::uuid[],
+      ${sql.param(succeededAfters)}::text[],
+      ${sql.param(latestRunIds)}::text[]
+    ) as t(action_id, company_id, issue_id, succeeded_after, latest_run_id)
   ),
   null_issue_active_wakes as materialized (
     select
@@ -224,6 +230,29 @@ export async function readActiveRecoveryReadinessBatch(
         where wake.company_id = target.company_id
           and wake.task_id = target.issue_id::text
           and wake.recovery_action_id <> target.action_id::text
+      )
+      or (
+        target.succeeded_after <> ''
+        and exists (
+          select 1 from ${heartbeatRuns}
+          where ${heartbeatRuns.companyId} = target.company_id
+            and ${heartbeatRuns.issueId} = target.issue_id
+            and ${heartbeatRuns.status} = 'succeeded'
+            and ${heartbeatRuns.createdAt} > greatest(
+              target.succeeded_after::timestamptz,
+              coalesce(
+                (
+                  select latest_failed.created_at
+                  from ${heartbeatRuns} as latest_failed
+                  where target.latest_run_id <> ''
+                    and latest_failed.company_id = target.company_id
+                    and latest_failed.id = target.latest_run_id::uuid
+                ),
+                '-infinity'::timestamptz
+              )
+            )
+            and coalesce(${heartbeatRuns.contextSnapshot} ->> 'recoveryActionId', '') <> target.action_id::text
+        )
       )
     ) as "hasNewSourcePath"
   from targets as target`);

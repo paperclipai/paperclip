@@ -52,7 +52,6 @@ import { MANAGED_CONFIG_ENV_KEY } from "../services/managed-config.js";
 import { responsibilitySummaryModelGenerator } from "../services/responsibility-summary-generator.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { settleConversationTurn } from "../services/agent-conversations.js";
-import { buildLowTrustSourceTrust, LOW_TRUST_QUARANTINED_BODY } from "../services/source-trust.js";
 import { deliverBudgetEnforcement, flushBudgetEvaluationWork } from "../services/budgets.js";
 import { withAccountingTransaction } from "../services/accounting-transaction.js";
 import { deleteAgentDependencies } from "../services/agent-deletion.js";
@@ -191,30 +190,6 @@ async function fixture() {
   };
 }
 describe("fast response accepted turns", () => {
-  it.each(["openai_dot", "grok_bot", "muse"])("leaves personal chat replies to the paired %s agent", async provider => {
-    const f = await fixture();
-    await db.update(agents).set({
-      adapterType: "paperclip_runner",
-      adapterConfig: { provider },
-    }).where(eq(agents.id, f.agentId));
-    await db.update(issues).set({
-      conversationAgentId: f.agentId,
-      conversationUserId: "alice",
-      conversationState: "active",
-      conversationSessionGeneration: 0,
-    }).where(eq(issues.id, f.issueId));
-    const source = { ...f.source, sessionGeneration: 0, acceptedAt: new Date() };
-
-    await db.transaction((tx) => enqueueFastResponse(tx as unknown as typeof db, source));
-    const requests = () => db.select().from(fastResponseRequests).where(eq(fastResponseRequests.companyId, f.companyId));
-    expect(await requests()).toHaveLength(0);
-
-    await db.insert(fastResponseRequests).values({ ...source, expiresAt: new Date(Date.now() + 30_000) });
-    await f.service.sweepPending();
-    expect(await requests()).toMatchObject([{ publicationStatus: "suppressed" }]);
-    expect(f.provider).not.toHaveBeenCalled();
-  });
-
   it("returns acknowledgement text and a committed charge before slow budget stop delivery", async () => {
     const f = await fixture();
     await db.insert(budgetPolicies).values({ companyId: f.companyId, scopeType: "company", scopeId: f.companyId,
@@ -384,25 +359,6 @@ describe("fast response accepted turns", () => {
     }
   });
 
-  it.each(["recent", "source"] as const)("keeps quarantined %s text out of the acknowledgement prompt", async location => {
-    const f = await fixture();
-    const untrusted = "QUARANTINED_PRIVATE_FINDING_DO_NOT_PROMOTE";
-    const sourceTrust = buildLowTrustSourceTrust({ issueId: f.issueId, agentId: f.agentId });
-    if (location === "source") {
-      await db.update(issueComments).set({ body: untrusted, sourceTrust }).where(eq(issueComments.id, f.comment.id));
-    } else {
-      await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorAgentId: f.agentId,
-        body: untrusted, sourceTrust, createdAt: new Date(f.source.acceptedAt.getTime() - 1) });
-    }
-    await f.service.process(await f.enqueue());
-    expect(f.provider).toHaveBeenCalledTimes(1);
-    const prompt = f.provider.mock.calls[0][0].prompt as string;
-    expect(prompt).not.toContain(untrusted);
-    expect(prompt).toContain(LOW_TRUST_QUARANTINED_BODY);
-    const [receipt] = await db.select().from(issueComments).where(and(eq(issueComments.issueId, f.issueId), eq(issueComments.origin, "fast_response")));
-    expect(receipt.body).not.toContain(untrusted);
-    expect(receipt.sourceTrust).toEqual(location === "source" ? sourceTrust : null);
-  });
   it("distinguishes the current turn's running agent from older or queued work", async () => {
     const f = await fixture();
     expect(await fastResponseTurnQueued(db, f.source)).toBe(false);
@@ -640,6 +596,31 @@ describe("fast response accepted turns", () => {
       expired = await g.enqueue();
     await g.service.process({ ...expired, expiresAt: new Date(0) });
     expect(g.provider).not.toHaveBeenCalled();
+  });
+  it("gives fast responses a 5-second deadline from acceptedAt", async () => {
+    const f = await fixture();
+    const withinFiveSeconds = new Date(Date.now() - 3_500);
+    await db.transaction((tx) =>
+      enqueueFastResponse(tx as unknown as typeof db, {
+        ...f.source,
+        sourceKey: `deadline-ok:${randomUUID()}`,
+        acceptedAt: withinFiveSeconds,
+      }),
+    );
+    const pastFiveSeconds = new Date(Date.now() - 5_500);
+    await db.transaction((tx) =>
+      enqueueFastResponse(tx as unknown as typeof db, {
+        ...f.source,
+        sourceKey: `deadline-expired:${randomUUID()}`,
+        acceptedAt: pastFiveSeconds,
+      }),
+    );
+    const rows = await db
+      .select()
+      .from(fastResponseRequests)
+      .where(eq(fastResponseRequests.companyId, f.companyId));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.expiresAt.getTime() - rows[0]!.acceptedAt.getTime()).toBe(5_000);
   });
   it("never regenerates interrupted attempts and keeps unknown charges reserved", async () => {
     const f = await fixture(),
@@ -1307,6 +1288,7 @@ describe("fast response accepted turns", () => {
       PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-hosted-test",
       PAPERCLIP_CLOUD_STACK_ID: "stack-hosted-fr",
       PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
+      PAPERCLIP_HIDDEN_SETTINGS: "company.connections.fastResponses",
       [BUNDLED_CATALOG_ROOT_ENV_VAR]: catalogRoot,
       [MANAGED_CONFIG_ENV_KEY]: JSON.stringify({
         v: 1,
@@ -1335,8 +1317,8 @@ describe("fast response accepted turns", () => {
       }),
     } as unknown as PluginWorkerManager;
 
-    const prevToken = process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
-    process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = hostedEnv.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", hostedEnv.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN);
+    vi.stubEnv("PAPERCLIP_HIDDEN_SETTINGS", hostedEnv.PAPERCLIP_HIDDEN_SETTINGS);
     try {
       const provider = vi.fn().mockResolvedValue(structuredClone(outcome));
       const authorizeExternal = vi.fn().mockResolvedValue({
@@ -1591,8 +1573,7 @@ describe("fast response accepted turns", () => {
         }),
       ).toBe(false);
     } finally {
-      if (prevToken === undefined) delete process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
-      else process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = prevToken;
+      vi.unstubAllEnvs();
       await rm(catalogRoot, { recursive: true, force: true });
       await db.delete(plugins).where(eq(plugins.id, pluginId));
     }
@@ -1661,6 +1642,7 @@ describe("fast response accepted turns", () => {
       PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-silent-test",
       PAPERCLIP_CLOUD_STACK_ID: "stack-silent-1",
       PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
+      PAPERCLIP_HIDDEN_SETTINGS: "company.connections.fastResponses",
     };
 
     const resolveHandler = vi.fn().mockResolvedValue(null);
@@ -2122,6 +2104,7 @@ describe("fast response accepted turns", () => {
       PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-plugin-fr-test",
       PAPERCLIP_CLOUD_STACK_ID: "stack-plugin-fr-1",
       PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
+      PAPERCLIP_HIDDEN_SETTINGS: "company.connections.fastResponses",
       [BUNDLED_CATALOG_ROOT_ENV_VAR]: catalogRoot,
       [MANAGED_CONFIG_ENV_KEY]: JSON.stringify({
         v: 1,
@@ -2910,6 +2893,7 @@ describe("fast response accepted turns", () => {
       PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-budget-test",
       PAPERCLIP_CLOUD_STACK_ID: "stack-budget-1",
       PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
+      PAPERCLIP_HIDDEN_SETTINGS: "company.connections.fastResponses",
     };
 
     const resolveHandler = vi.fn();
@@ -3265,6 +3249,7 @@ describe("fast response accepted turns", () => {
               PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-midflight-disable",
               PAPERCLIP_CLOUD_STACK_ID: "stack-midflight-1",
               PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
+              PAPERCLIP_HIDDEN_SETTINGS: "company.connections.fastResponses",
             }
           : {};
 
@@ -3450,6 +3435,347 @@ describe("fast response accepted turns", () => {
         status: "skipped",
         errorCode: "not_admitted",
       });
+    } finally {
+      await db.delete(pluginConfig).where(eq(pluginConfig.pluginId, pluginId));
+      await db.delete(plugins).where(eq(plugins.id, pluginId));
+    }
+  });
+
+  it("honors saved disable and shared-connection settings on a managed instance when company.connections.fastResponses is exposed, and enforces operator-managed plugin default when hidden", async () => {
+    const f = await fixture();
+    const pluginId = randomUUID();
+    const pluginKey = `paperclip.exposed-fr-${randomUUID().slice(0, 8)}`;
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey,
+      packageName: pluginKey,
+      version: "0.1.0",
+      status: "ready",
+      manifestJson: {
+        id: pluginKey,
+        apiVersion: 1,
+        version: "0.1.0",
+        displayName: "Fixture Managed AI Provider",
+        description: "Fixture plugin for operator-exposed fast-response test",
+        author: "Tests",
+        categories: ["connector"],
+        capabilities: ["ai.providers.provide", "http.outbound"],
+        aiProvider: {
+          name: "Managed AI",
+          description: "Managed AI",
+          protocol: "chat",
+          harnesses: ["opencode_local"],
+        },
+        entrypoints: { worker: "worker.js" },
+      },
+    });
+    await db.insert(pluginConfig).values({
+      pluginId,
+      companyId: f.companyId,
+      configJson: {},
+    });
+
+    const exposedEnv = {
+      PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-exposed-fr",
+      PAPERCLIP_CLOUD_STACK_ID: "stack-exposed-fr",
+      PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
+    };
+    const hiddenEnv = {
+      ...exposedEnv,
+      PAPERCLIP_HIDDEN_SETTINGS: "company.connections.fastResponses",
+    };
+
+    const mockWorkerManager = {
+      isRunning: vi.fn((id: string) => id === pluginId),
+      getWorker: vi.fn((id: string) =>
+        id === pluginId ? { supportedMethods: ["resolveFastResponseRuntime"] } : undefined,
+      ),
+      call: vi.fn(async (_id: string, method: string) => {
+        if (method === "resolveFastResponseRuntime") {
+          return {
+            baseUrl: "https://cloud.example.test/v1/tenant/paperclip-ai/v1",
+            apiKey: "plugin-runtime-key",
+            model: "plugin-fast-model",
+            sponsored: false,
+            expiresAt: "2099-01-01T00:00:00.000Z",
+          };
+        }
+        throw new Error(`Unexpected method: ${method}`);
+      }),
+    } as unknown as PluginWorkerManager;
+
+    const provider = vi.fn().mockResolvedValue(structuredClone(outcome));
+    const exposedService = fastResponseService(db, {
+      provider,
+      pluginWorkerManager: mockWorkerManager,
+      env: exposedEnv,
+    });
+    const hiddenService = fastResponseService(db, {
+      provider,
+      pluginWorkerManager: mockWorkerManager,
+      env: hiddenEnv,
+    });
+
+    try {
+      // 1. With company.connections.fastResponses exposed, saving disabled is honored by settings(), availability(), and enqueueFastResponse()
+      await exposedService.configure(f.companyId, "alice", {
+        enabled: false,
+        connectionId: null,
+        grantId: null,
+        model: null,
+        allowSponsored: true,
+      });
+      expect(await exposedService.settings(f.companyId)).toMatchObject({
+        companyId: f.companyId,
+        enabled: false,
+        connectionId: null,
+      });
+      expect(await exposedService.availability(f.companyId, "alice")).toEqual({
+        available: false,
+        reason: "disabled",
+      });
+      await db.transaction((tx) =>
+        enqueueFastResponse(
+          tx as unknown as typeof db,
+          { ...f.source, sourceKey: `exposed-disabled:${randomUUID()}`, acceptedAt: new Date() },
+          { env: exposedEnv, pluginWorkerManager: mockWorkerManager },
+        ),
+      );
+      expect(
+        await db
+          .select()
+          .from(fastResponseRequests)
+          .where(eq(fastResponseRequests.companyId, f.companyId)),
+      ).toHaveLength(0);
+
+      // 2. With company.connections.fastResponses exposed, saving a shared connection is honored by settings(), enqueueFastResponse(), and process()
+      await exposedService.configure(f.companyId, "alice", {
+        enabled: true,
+        connectionId: f.config.connectionId,
+        grantId: f.config.grantId,
+        model: "openai/gpt-oss-120b",
+        allowSponsored: true,
+      });
+      expect(await exposedService.settings(f.companyId)).toMatchObject({
+        companyId: f.companyId,
+        enabled: true,
+        connectionId: f.config.connectionId,
+        grantId: f.config.grantId,
+        model: "openai/gpt-oss-120b",
+      });
+      const sharedSourceKey = `exposed-shared:${randomUUID()}`;
+      await db.transaction((tx) =>
+        enqueueFastResponse(
+          tx as unknown as typeof db,
+          { ...f.source, sourceKey: sharedSourceKey, acceptedAt: new Date() },
+          { env: exposedEnv, pluginWorkerManager: mockWorkerManager },
+        ),
+      );
+      const [sharedReq] = await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.sourceKey, sharedSourceKey));
+      expect(sharedReq).toBeTruthy();
+      const sharedResult = await exposedService.process(sharedReq!);
+      expect(sharedResult.status).toBe("succeeded");
+      expect(provider).toHaveBeenCalledTimes(1);
+      expect(provider.mock.calls[0]![0]).toMatchObject({
+        model: "openai/gpt-oss-120b",
+        credential: "fixture-key",
+      });
+
+      // 3. When PAPERCLIP_HIDDEN_SETTINGS hides company.connections.fastResponses, the service ignores the saved DB config and uses the operator-managed plugin default
+      provider.mockClear();
+      expect(await hiddenService.settings(f.companyId)).toMatchObject({
+        companyId: f.companyId,
+        enabled: true,
+        connectionId: null,
+        grantId: null,
+        managedByCloud: true,
+        usingPluginDefault: true,
+      });
+      const hiddenSourceKey = `hidden-plugin:${randomUUID()}`;
+      await db.transaction((tx) =>
+        enqueueFastResponse(
+          tx as unknown as typeof db,
+          { ...f.source, sourceKey: hiddenSourceKey, acceptedAt: new Date() },
+          { env: hiddenEnv, pluginWorkerManager: mockWorkerManager },
+        ),
+      );
+      const [hiddenReq] = await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.sourceKey, hiddenSourceKey));
+      expect(hiddenReq).toBeTruthy();
+      const hiddenResult = await hiddenService.process(hiddenReq!);
+      expect(hiddenResult.status).toBe("succeeded");
+      expect(provider).toHaveBeenCalledTimes(1);
+      expect(provider.mock.calls[0]![0]).toMatchObject({
+        model: "plugin-fast-model",
+        credential: "plugin-runtime-key",
+      });
+    } finally {
+      await db.delete(pluginConfig).where(eq(pluginConfig.pluginId, pluginId));
+      await db.delete(plugins).where(eq(plugins.id, pluginId));
+    }
+  });
+
+  it("keeps honoring saved self-hosted shared connection and enable flag when PAPERCLIP_HIDDEN_SETTINGS hides company.connections.fastResponses (with and without a plugin)", async () => {
+    const f = await fixture();
+    const selfHostedHiddenEnv = {
+      PAPERCLIP_HIDDEN_SETTINGS: "company.connections.fastResponses",
+    };
+
+    // 1. Self-hosted + hidden + NO plugin: saved shared connection keeps working at runtime
+    const providerNoPlugin = vi.fn().mockResolvedValue(structuredClone(outcome));
+    const serviceNoPlugin = fastResponseService(db, {
+      provider: providerNoPlugin,
+      env: selfHostedHiddenEnv,
+    });
+    expect(await serviceNoPlugin.settings(f.companyId)).toMatchObject({
+      companyId: f.companyId,
+      enabled: true,
+      connectionId: f.config.connectionId,
+      grantId: f.config.grantId,
+      model: "openai/gpt-oss-120b",
+    });
+    const noPluginSourceKey = `self-hosted-hidden-no-plugin:${randomUUID()}`;
+    await db.transaction((tx) =>
+      enqueueFastResponse(
+        tx as unknown as typeof db,
+        { ...f.source, sourceKey: noPluginSourceKey, acceptedAt: new Date() },
+        { env: selfHostedHiddenEnv },
+      ),
+    );
+    const [noPluginReq] = await db
+      .select()
+      .from(fastResponseRequests)
+      .where(eq(fastResponseRequests.sourceKey, noPluginSourceKey));
+    expect(noPluginReq).toBeTruthy();
+    const noPluginResult = await serviceNoPlugin.process(noPluginReq!);
+    expect(noPluginResult.status).toBe("succeeded");
+    expect(providerNoPlugin).toHaveBeenCalledTimes(1);
+    expect(providerNoPlugin.mock.calls[0]![0]).toMatchObject({
+      model: "openai/gpt-oss-120b",
+      credential: "fixture-key",
+    });
+
+    // 2. Self-hosted + hidden + WITH an active plugin: saved shared connection and saved disable flag remain honored (not replaced by plugin runtime)
+    const pluginId = randomUUID();
+    const pluginKey = `paperclip.self-hosted-hidden-fr-${randomUUID().slice(0, 8)}`;
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey,
+      packageName: pluginKey,
+      version: "0.1.0",
+      status: "ready",
+      manifestJson: {
+        id: pluginKey,
+        apiVersion: 1,
+        version: "0.1.0",
+        displayName: "Fixture Self-Hosted AI Plugin",
+        description: "Fixture plugin for self-hosted hidden fast-response test",
+        author: "Tests",
+        categories: ["connector"],
+        capabilities: ["ai.providers.provide", "http.outbound"],
+        aiProvider: {
+          name: "Plugin AI",
+          description: "Plugin AI",
+          protocol: "chat",
+          harnesses: ["opencode_local"],
+        },
+        entrypoints: { worker: "worker.js" },
+      },
+    });
+    await db.insert(pluginConfig).values({
+      pluginId,
+      companyId: f.companyId,
+      configJson: {},
+    });
+    const mockWorkerManager = {
+      isRunning: vi.fn((id: string) => id === pluginId),
+      getWorker: vi.fn((id: string) =>
+        id === pluginId ? { supportedMethods: ["resolveFastResponseRuntime"] } : undefined,
+      ),
+      call: vi.fn(async (_id: string, method: string) => {
+        if (method === "resolveFastResponseRuntime") {
+          return {
+            baseUrl: "https://plugin.example.test/v1",
+            apiKey: "plugin-runtime-key",
+            model: "plugin-fast-model",
+            sponsored: false,
+            expiresAt: "2099-01-01T00:00:00.000Z",
+          };
+        }
+        throw new Error(`Unexpected method: ${method}`);
+      }),
+    } as unknown as PluginWorkerManager;
+
+    try {
+      const providerWithPlugin = vi.fn().mockResolvedValue(structuredClone(outcome));
+      const serviceWithPlugin = fastResponseService(db, {
+        provider: providerWithPlugin,
+        pluginWorkerManager: mockWorkerManager,
+        env: selfHostedHiddenEnv,
+      });
+
+      // Saved shared connection wins over plugin runtime
+      expect(await serviceWithPlugin.settings(f.companyId)).toMatchObject({
+        companyId: f.companyId,
+        enabled: true,
+        connectionId: f.config.connectionId,
+        grantId: f.config.grantId,
+        model: "openai/gpt-oss-120b",
+      });
+      const withPluginSourceKey = `self-hosted-hidden-with-plugin:${randomUUID()}`;
+      await db.transaction((tx) =>
+        enqueueFastResponse(
+          tx as unknown as typeof db,
+          { ...f.source, sourceKey: withPluginSourceKey, acceptedAt: new Date() },
+          { env: selfHostedHiddenEnv, pluginWorkerManager: mockWorkerManager },
+        ),
+      );
+      const [withPluginReq] = await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.sourceKey, withPluginSourceKey));
+      expect(withPluginReq).toBeTruthy();
+      const withPluginResult = await serviceWithPlugin.process(withPluginReq!);
+      expect(withPluginResult.status).toBe("succeeded");
+      expect(providerWithPlugin).toHaveBeenCalledTimes(1);
+      expect(providerWithPlugin.mock.calls[0]![0]).toMatchObject({
+        model: "openai/gpt-oss-120b",
+        credential: "fixture-key",
+      });
+
+      // Saved disable flag also stays honored even with an active plugin
+      await db
+        .update(companyFastResponses)
+        .set({ enabled: false, connectionId: null, grantId: null, model: null })
+        .where(eq(companyFastResponses.companyId, f.companyId));
+      expect(await serviceWithPlugin.settings(f.companyId)).toMatchObject({
+        companyId: f.companyId,
+        enabled: false,
+        connectionId: null,
+      });
+      expect(await serviceWithPlugin.availability(f.companyId, "alice")).toEqual({
+        available: false,
+        reason: "disabled",
+      });
+      const disabledSourceKey = `self-hosted-hidden-disabled:${randomUUID()}`;
+      await db.transaction((tx) =>
+        enqueueFastResponse(
+          tx as unknown as typeof db,
+          { ...f.source, sourceKey: disabledSourceKey, acceptedAt: new Date() },
+          { env: selfHostedHiddenEnv, pluginWorkerManager: mockWorkerManager },
+        ),
+      );
+      expect(
+        await db
+          .select()
+          .from(fastResponseRequests)
+          .where(eq(fastResponseRequests.sourceKey, disabledSourceKey)),
+      ).toHaveLength(0);
     } finally {
       await db.delete(pluginConfig).where(eq(pluginConfig.pluginId, pluginId));
       await db.delete(plugins).where(eq(plugins.id, pluginId));

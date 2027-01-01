@@ -726,8 +726,8 @@ describe("mcp-broker-plugin security, trust, caching, and error normalization", 
         expect.any(Number),
       );
 
-      // 4. With legacy fallback configured: disabled company falls back to legacy cloud-stack-jws
-      //    without calling the disabled plugin worker.
+      // 4. Even when legacy PAPERCLIP_CLOUD_CONNECTOR_* env vars are set: disabled company
+      //    fails closed and never invokes either the disabled plugin worker or direct-env HTTP.
       call.mockClear();
       const signKey = generateKeyPairSync("ed25519").privateKey.export({ format: "pem", type: "pkcs8" }).toString();
       const sealKey = generateKeyPairSync("x25519").privateKey.export({ format: "pem", type: "pkcs8" }).toString();
@@ -736,26 +736,12 @@ describe("mcp-broker-plugin security, trust, caching, and error normalization", 
       vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY", sealKey);
       vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT", "test");
       vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_BASE_URL", "https://legacy-dot.example.test");
-      const legacyFetcher = vi.fn(async () => new Response(
-        JSON.stringify({
-          dotSubscriptionAuthority: {
-            version: 1,
-            stackId: "stack-disable-1",
-            instanceId: "inst-legacy-dot",
-            userId: disabledPrincipal.grant.userId,
-            companyId: COMPANY_DISABLED,
-            grantId: disabledPrincipal.grant.id,
-            clientId: "cloud-client",
-            upstreamClientId: disabledPrincipal.grant.clientId,
-            resource,
-            expiresAt: proof.expiresAt,
-          },
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      ));
-      await authorizeDotCloudEvent(disabledOauth, disabledPrincipal, proof, legacyFetcher, () => Date.parse("2098-12-31T00:00:00.000Z"), { db });
-      expect(legacyFetcher).toHaveBeenCalledTimes(1);
-      expect(disabledOauth.authorizeGrant).toHaveBeenCalledTimes(1);
+      const legacyFetcher = vi.fn();
+      await expect(
+        authorizeDotCloudEvent(disabledOauth, disabledPrincipal, proof, legacyFetcher, () => Date.parse("2098-12-31T00:00:00.000Z"), { db }),
+      ).rejects.toMatchObject({ code: -32602 });
+      expect(legacyFetcher).not.toHaveBeenCalled();
+      expect(disabledOauth.authorizeGrant).not.toHaveBeenCalled();
       expect(call).not.toHaveBeenCalled();
     } finally {
       unregisterDbPluginWorkerManager(db);

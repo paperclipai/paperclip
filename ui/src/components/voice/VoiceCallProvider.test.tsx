@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
 import { VoiceCallContext } from "./VoiceCallContext";
 import { VoiceCallProvider } from "./VoiceCallProvider";
+import { hasPendingWrites } from "@/lib/reload-safety";
 
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
@@ -62,6 +63,33 @@ describe("VoiceCallProvider", () => {
       expect(classes).toContain("md:max-h-(--sz-calc-18)");
       expect(classes).toContain("sm:left-auto");
       expect(classes).toContain("sm:w-96");
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+    }
+  });
+
+  it("blocks a release reload until the call ends", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(
+          <VoiceCallProvider companyId="company-1" userId="user-1">
+            <TriggerCall />
+          </VoiceCallProvider>,
+        );
+      });
+      expect(hasPendingWrites()).toBe(false);
+      await act(async () => {
+        container.querySelector("button")!.click();
+      });
+      expect(hasPendingWrites()).toBe(true);
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('[data-testid="mock-voice-conversation"] button')!.click();
+      });
+      expect(hasPendingWrites()).toBe(false);
     } finally {
       act(() => root.unmount());
       container.remove();

@@ -146,7 +146,9 @@ async function resolveAssigneeExecutionEnvironment(
     issue: { companyId: input.companyId, executionPolicy: input.executionPolicy },
   });
   const managedSandboxEnvironment = managedSandboxOnly
-    ? await envsSvc.findManagedSandboxEnvironment(input.companyId)
+    ? typeof envsSvc.findManagedExecutionEnvironment === "function"
+      ? await envsSvc.findManagedExecutionEnvironment(input.companyId)
+      : await envsSvc.findManagedSandboxEnvironment(input.companyId)
     : null;
   let environmentId: string;
   try {

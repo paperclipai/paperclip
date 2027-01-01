@@ -8,7 +8,9 @@ import { githubResponseExecution } from "./response-execution.js";
 import { readGitHubResponseRuns, type GitHubResponseRunRead } from "./response-run-state.js";
 import { githubResponseReconstructionIntervalMs, type GitHubResponseSweepScope as Scope } from "./response-sweep-scope.js";
 import { HttpError } from "../../../errors.js";
-export const GITHUB_TERMINAL_RESPONSE_DECISION_VERSION = "v3";
+// Bump when the decision changes, so requests parked by an older rule are read
+// again. v4: a run answers the request it took as its continuation objective.
+export const GITHUB_TERMINAL_RESPONSE_DECISION_VERSION = "v4";
 type Entry = { id: string; companyId: string; endpointId: string; deliveryId: string;
   issueId: string; conversationId: string; repositoryId: string | null; number: number | null; dueAt: number };
 

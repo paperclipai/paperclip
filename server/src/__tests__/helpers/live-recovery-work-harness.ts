@@ -25,6 +25,7 @@ import { startEmbeddedPostgresTestDatabase } from "./embedded-postgres.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { heartbeatService } from "../../services/heartbeat.js";
 import { idleWorkSnapshot } from "../../services/task-admission.js";
+import { resetTables } from "./reset-tables.js";
 
 let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
 export let db: ReturnType<typeof createDb>;
@@ -73,7 +74,7 @@ export function useLiveRecoveryWorkHarness() {
   });
 
   beforeEach(async () => {
-    await db.execute(sql`truncate companies cascade`);
+    await resetTables(db, "companies");
     errors.length = 0;
     deadlines.clear();
     timeline.length = 0;

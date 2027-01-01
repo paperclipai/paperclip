@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { Globe, Lock } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -10,7 +9,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { RadioCardGroup } from "@/components/ui/radio-card";
+import { TeamPrivacyField } from "./TeamPrivacyField";
 import type {
   CreateTeamInput,
   TeamDefaultVisibility,
@@ -79,29 +78,10 @@ export function CreateEditTeamDialog({
             />
           </div>
 
-          <div className="space-y-1.5">
-            <Label>Privacy</Label>
-            <RadioCardGroup
-              ariaLabel="Privacy"
-              value={defaultVisibility}
-              onValueChange={(v) => setDefaultVisibility(v as TeamDefaultVisibility)}
-              className="grid gap-2"
-              options={[
-                {
-                  value: "team_private",
-                  title: "Private",
-                  description: "Only team members",
-                  icon: <Lock className="size-4" />,
-                },
-                {
-                  value: "company_open",
-                  title: "Open to company",
-                  description: "Everyone in the company",
-                  icon: <Globe className="size-4" />,
-                },
-              ]}
-            />
-          </div>
+          <TeamPrivacyField
+            value={defaultVisibility}
+            onValueChange={setDefaultVisibility}
+          />
 
           <div className="flex items-center justify-between pt-2">
             <Button

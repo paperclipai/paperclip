@@ -58,8 +58,9 @@ describe("default lifecycle for an agent that never chose one", () => {
   it.each<{ name: string; change: Partial<Input>; expected: NativeLifecyclePolicy }>([
     { name: "local Codex keeps a warm runner for the default idle window", change: {}, expected: defaultWarm },
     { name: "local OpenCode is warm", change: { backend: "opencode_server" }, expected: defaultWarm },
-    // ACPX relaunches its provider every follow-up turn, so warm buys Claude no TTFT.
-    { name: "local Claude stays per-turn", change: { backend: "acpx_runtime", acpxAgent: "claude" }, expected: perTurn },
+    { name: "local Claude is warm", change: { backend: "acpx_runtime", acpxAgent: "claude" }, expected: defaultWarm },
+    { name: "local Claude with a managed API key is warm", change: { backend: "acpx_runtime", acpxAgent: "claude", managedAiSelected: true, managedAiAttribution: { provider: "anthropic", method: "api_key" } }, expected: defaultWarm },
+    { name: "local Claude with a managed subscription stays per-turn", change: { backend: "acpx_runtime", acpxAgent: "claude", managedAiSelected: true, managedAiAttribution: { provider: "anthropic", method: "subscription" } }, expected: perTurn },
     { name: "an explicit per-turn choice is honored", change: { agentMode: "per_turn" }, expected: perTurn },
     { name: "an explicit warm idle window is honored", change: { agentMode: "warm", agentIdleTimeoutMs: 900_000 }, expected: warm },
     { name: "a remote target stays per-turn", change: { localTarget: false }, expected: perTurn },
@@ -82,7 +83,8 @@ describe("default lifecycle for an agent that never chose one", () => {
       remoteSandboxTarget: { reusableLease: true, idleTimeoutMs: 600_000 }, agentIdleTimeoutMs: 900_000 }, expected: warm },
     { name: "a remote-sandbox environment that pins per-turn wins", change: { localTarget: false, remoteSandboxTarget: reusable, environmentPolicy: perTurn }, expected: perTurn },
     { name: "a remote-sandbox session admitted per-turn stays per-turn", change: { localTarget: false, remoteSandboxTarget: reusable, persistedPolicy: perTurn }, expected: perTurn },
-    { name: "remote-sandbox managed Claude stays per-turn", change: { localTarget: false, remoteSandboxTarget: reusable, backend: "acpx_runtime", acpxAgent: "claude", managedAiSelected: true, managedAiAttribution: { provider: "anthropic", method: "subscription" } }, expected: perTurn },
+    { name: "remote-sandbox Claude with a managed API key is warm", change: { localTarget: false, remoteSandboxTarget: reusable, backend: "acpx_runtime", acpxAgent: "claude", managedAiSelected: true, managedAiAttribution: { provider: "anthropic", method: "api_key" } }, expected: defaultWarm },
+    { name: "remote-sandbox managed Claude subscription stays per-turn", change: { localTarget: false, remoteSandboxTarget: reusable, backend: "acpx_runtime", acpxAgent: "claude", managedAiSelected: true, managedAiAttribution: { provider: "anthropic", method: "subscription" } }, expected: perTurn },
     { name: "remote-sandbox managed Claude with mismatched credential stays per-turn", change: { localTarget: false, remoteSandboxTarget: reusable, backend: "acpx_runtime", acpxAgent: "claude", managedAiSelected: true, managedAiAttribution: { provider: "openai", method: "api_key" } }, expected: perTurn },
     { name: "remote-sandbox managed Grok stays per-turn", change: { localTarget: false, remoteSandboxTarget: reusable, backend: "acpx_runtime", acpxAgent: "grok", managedAiSelected: true, managedAiAttribution: { provider: "xai", method: "api_key" } }, expected: perTurn },
     { name: "remote-sandbox managed OpenCode stays per-turn", change: { localTarget: false, remoteSandboxTarget: reusable, backend: "opencode_server", managedAiSelected: true, managedAiAttribution: { provider: "openrouter", method: "api_key" } }, expected: perTurn },

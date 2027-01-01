@@ -217,7 +217,7 @@ describe("native Stop accounting after the last usage receipt", () => {
     if (entry === "heartbeat") {
       let reachedSelection = false;
       const factory = vi.fn(() => backend as never);
-      const launchers = vi.spyOn(githubLaunchers, "prepareHeartbeatGitHubLaunchers").mockResolvedValue({ env: {}, cleanupLocation: null });
+      const launchers = vi.spyOn(githubLaunchers, "prepareHeartbeatGitHubExecution").mockResolvedValue({ env: {}, cleanupLocation: null });
       const transport = vi.spyOn(executionTargets, "resolveEnvironmentExecutionTransport").mockResolvedValue(null);
       const remoteIdentity = { runId, normalizedSessionId: native.normalizedSessionId, runnerInstanceId: native.runnerInstanceId,
         environmentLeaseId: native.environmentLeaseId, turnId: native.turnId, itemId: native.itemId };

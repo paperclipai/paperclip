@@ -16,6 +16,8 @@ const mockAgentsList = vi.fn();
 const mockAgentsUpdate = vi.fn();
 const mockAgentsResetSession = vi.fn();
 const mockAgentsAdapterModels = vi.fn();
+const mockIssuesListAll = vi.fn();
+const mockIssuesRetryTask = vi.fn();
 
 let mockIsCloud = false;
 const mockIsCloudHarnessAllowed = vi.fn(() => true);
@@ -42,12 +44,19 @@ vi.mock("@/api/agents", () => ({
   },
 }));
 
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => mockIsCloud,
+vi.mock("@/api/issues", () => ({
+  issuesApi: {
+    listAll: (...args: unknown[]) => mockIssuesListAll(...args),
+    retryTask: (...args: unknown[]) => mockIssuesRetryTask(...args),
+  },
 }));
 
-vi.mock("@/hooks/useCloudHarnessPolicy", () => ({
-  useCloudHarnessPolicy: () => ({
+vi.mock("@/hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => (mockIsCloud ? { status: "ok", features: { managedRuntime: true } } : null),
+}));
+
+vi.mock("@/hooks/useHarnessPolicy", () => ({
+  useHarnessPolicy: () => ({
     isCloudHarnessAllowed: mockIsCloudHarnessAllowed,
     isCloudRunnerProviderAllowed: mockIsCloudRunnerProviderAllowed,
   }),
@@ -171,6 +180,13 @@ describe("AiProviderConnectHostDialog", () => {
     ]);
     mockAgentsUpdate.mockResolvedValue({ id: "agent-1" });
     mockAgentsResetSession.mockResolvedValue(undefined);
+    mockIssuesListAll.mockResolvedValue([]);
+    mockIssuesRetryTask.mockResolvedValue({
+      requestId: "req-1",
+      accepted: true,
+      stale: false,
+      presentation: null,
+    });
     mockAgentsAdapterModels.mockResolvedValue([
       { id: "gemini-3.8-flash-low", label: "Gemini 3.8 Flash (Low)" },
     ]);
@@ -285,6 +301,24 @@ describe("AiProviderConnectHostDialog", () => {
     expect(capturedCredentialProps.environmentId).toBe("env-agent-1");
     expect(capturedCredentialProps.loginAgentId).toBe("agent-1");
     expect(capturedCredentialProps.ownership).toBe("shared");
+    // Must not pass onOtherModels (no "Other Models" tile); top-left Back button returns to provider tiles.
+    expect(capturedCredentialProps.onOtherModels).toBeUndefined();
+    const backBtn = Array.from(document.body.querySelectorAll("[role='dialog'] button")).find(
+      (b) => b.textContent?.trim() === "Back",
+    ) as HTMLButtonElement | undefined;
+    expect(backBtn).toBeDefined();
+    await act(async () => {
+      backBtn!.click();
+    });
+    expect(document.body.querySelector("[data-testid='mock-credential-step']")).toBeNull();
+    expect(document.body.querySelector("button[role='radio']")).not.toBeNull();
+    const claudeTileAgain = Array.from(document.body.querySelectorAll("button[role='radio']")).find((b) =>
+      b.textContent?.includes("Claude"),
+    ) as HTMLButtonElement | undefined;
+    await act(async () => {
+      claudeTileAgain!.click();
+    });
+    expect(document.body.querySelector("[data-testid='mock-credential-step']")).not.toBeNull();
 
     const completeBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("Complete Auth"),

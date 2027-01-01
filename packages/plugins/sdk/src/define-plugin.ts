@@ -44,6 +44,14 @@ import type {
   TrialInferenceOnAgentsMigratedParams,
   TrialInferenceAckResult,
 } from "./trial-inference.js";
+import type {
+  InspectionAuthorizeReadParams,
+  InspectionAuthorizeReadResult,
+  InspectionAuthorizeLivenessParams,
+  InspectionAuthorizeLivenessResult,
+  InspectionFormatResponseParams,
+  InspectionFormatResponseResult,
+} from "./inspection-authority.js";
 /**
  * `definePlugin` — the top-level helper for authoring a Paperclip plugin.
  *
@@ -813,6 +821,33 @@ export interface PluginDefinition {
   onNotifyTrialAgentsMigrated?(
     params: TrialInferenceOnAgentsMigratedParams,
   ): Promise<TrialInferenceAckResult>;
+
+  /**
+   * Authorize an incoming read-only operator inspection request through an
+   * operator-trusted `inspection.authority.provide` plugin.
+   * Security: never log `headers` (may carry single-use permit tokens).
+   */
+  onAuthorizeInspectionRead?(
+    params: InspectionAuthorizeReadParams,
+  ): Promise<InspectionAuthorizeReadResult>;
+
+  /**
+   * Authorize an incoming run-liveness query through an operator-trusted
+   * `inspection.authority.provide` plugin.
+   * Security: never log `headers` (may carry signed liveness tokens).
+   */
+  onAuthorizeInspectionLiveness?(
+    params: InspectionAuthorizeLivenessParams,
+  ): Promise<InspectionAuthorizeLivenessResult>;
+
+  /**
+   * Optionally format an already-redacted, size-bounded read-only inspection
+   * result through an operator-trusted `inspection.authority.provide` plugin.
+   * Return `null` to keep Core's default JSON response.
+   */
+  onFormatInspectionResponse?(
+    params: InspectionFormatResponseParams,
+  ): Promise<InspectionFormatResponseResult | null>;
   /**
    * Evaluate a team management or access-grant policy hook via a `teams.policy.provide` plugin.
    */

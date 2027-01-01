@@ -139,6 +139,7 @@ export {
   PAPERCLIP_RUNNER_CONNECT_PATH_PREFIX,
   PaperclipRunnerTransportError,
   buildDirectRunnerConnectUrl,
+  resolveConfiguredRunnerPublicUrl,
   resolvePaperclipRunnerTransport,
 } from "./runner-connectivity.js";
 export type {

@@ -2,7 +2,6 @@ import { useEffect, useMemo, useSyncExternalStore } from "react";
 import {
   getFeatureFlag,
   getFeatureFlagIdentityVersion,
-  getFeatureFlagPayload,
   getFeatureFlagsVersion,
   subscribeFeatureFlags,
   type FeatureFlagValue,
@@ -63,22 +62,4 @@ export function useFeatureFlag(
   }, [key, rawValue, typeMatches, identityVersion, trackExposure]);
 
   return typeMatches ? rawValue : fallback;
-}
-
-/**
- * Reads the optional JSON payload attached to a PostHog feature flag or
- * experiment variant. Returns `undefined` on self-hosted installs, while
- * loading, or when opted out.
- */
-export function useFeatureFlagPayload<T = unknown>(key: string): T | undefined {
-  const version = useSyncExternalStore(
-    subscribeFeatureFlags,
-    getFeatureFlagsVersion,
-    getFeatureFlagsVersion,
-  );
-  return useMemo(
-    () => getFeatureFlagPayload(key) as T | undefined,
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [key, version],
-  );
 }

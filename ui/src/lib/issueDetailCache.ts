@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
-import type { InstanceExperimentalSettings, InstanceGeneralSettings, Issue, IssueComment } from "@paperclipai/shared";
+import type { InstanceGeneralSettings, Issue, IssueComment } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
 import { getIssueRecentCommentsQueryOptions } from "./issue-comment-window-query";
 import {
@@ -174,6 +174,16 @@ export function getIssueDetailCacheRefs(issue: Pick<Issue, "id" | "identifier">)
   return collectIssueRefs(null, issue);
 }
 
+export function invalidateIssueDetails(queryClient: QueryClient, issueId: string): Promise<void> {
+  const [scope, detail] = queryKeys.issues.detail(issueId);
+  return queryClient.invalidateQueries({
+    predicate: ({ queryKey, state }) =>
+      queryKey[0] === scope
+      && queryKey[1] === detail
+      && (queryKey[2] === issueId || (state.data as Partial<Issue> | undefined)?.id === issueId),
+  });
+}
+
 export function getCachedIssueDetail(
   queryClient: QueryClient,
   issueRef: string | null | undefined,
@@ -186,15 +196,15 @@ export function getCachedIssueDetail(
     if (isCompleteIssueSnapshot(cached)) return cached;
   }
 
-  const cachedEntries = queryClient.getQueriesData<Issue>({ queryKey: ISSUE_DETAIL_QUERY_PREFIX });
-  return cachedEntries
+  const [root, section] = ISSUE_DETAIL_QUERY_PREFIX;
+  for (const { queryKey, state } of queryClient.getQueryCache().getAll()) {
     // Core reads share invalidation/mutation updates with detail, but cannot
     // stand in for its related data or suppress the enrichment request.
-    .filter(([key]) => key.length === ISSUE_DETAIL_QUERY_PREFIX.length + 1)
-    .map(([, cachedIssue]) => cachedIssue)
-    .find((cachedIssue): cachedIssue is Issue =>
-      isCompleteIssueSnapshot(cachedIssue) && matchesIssueRef(cachedIssue, refs)
-    );
+    if (queryKey[0] !== root || queryKey[1] !== section || queryKey.length !== 3) continue;
+    const cached = state.data as Issue | undefined;
+    if (isCompleteIssueSnapshot(cached) && matchesIssueRef(cached, refs)) return cached;
+  }
+  return undefined;
 }
 
 export function seedIssueDetailCache(
@@ -485,8 +495,7 @@ export function prefetchIssueDetailForNavigation(
   issueRef: string,
   options?: { issue?: Issue | null; history?: boolean },
 ) {
-  const fullHistory = queryClient.getQueryData(["issues", "history-expanded", issueRef]) === true
-    || queryClient.getQueryData<InstanceExperimentalSettings>(queryKeys.instance.experimentalSettings)?.enableClassicTaskInterface === true;
+  const fullHistory = queryClient.getQueryData(["issues", "history-expanded", issueRef]) === true;
   if (fullHistory) {
     return Promise.all([
       prefetchIssueDetail(queryClient, issueRef, options),

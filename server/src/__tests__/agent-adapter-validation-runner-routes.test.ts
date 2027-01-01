@@ -359,6 +359,28 @@ describe("agent routes adapter validation: runner rollout and upgrades", () => {
     expect(() => resolvePaperclipRunnerProviderProfile(saved.adapterConfig)).toThrow(expect.objectContaining({ code: "paperclip_runner_dot_config_invalid" }));
   });
 
+  it.each(["create", "hire", "convert", "switch", "rollback"])("gates Claude Duet independently of other providers on %s", async mode => {
+    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableNativeRunner: true, enableOpenAiDot: true });
+    const adapterConfig = { provider: "claude_duet", allowUnmeteredProvider: true };
+    const agentPath = "/api/agents/11111111-1111-4111-8111-111111111111";
+    if (mode === "switch" || mode === "rollback") {
+      mockAgentService.getById.mockResolvedValue({ ...(await mockAgentService.getById()),
+        adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } });
+    }
+    if (mode === "rollback") {
+      mockAgentService.getConfigRevision.mockResolvedValue({ afterConfig: { adapterType: "paperclip_runner", adapterConfig } });
+    }
+    const app = await createApp();
+    const body = { name: "Duet", role: "engineer", adapterType: "paperclip_runner", adapterConfig };
+    const response = await requestApp(app, baseUrl => {
+      if (mode === "convert" || mode === "switch") return request(baseUrl).patch(agentPath).send(body);
+      if (mode === "rollback") return request(baseUrl).post(agentPath + "/config-revisions/33333333-3333-4333-8333-333333333333/rollback").send({});
+      return request(baseUrl).post(`/api/companies/company-1/${mode === "hire" ? "agent-hires" : "agents"}`).send(body);
+    });
+    expect(response.status, JSON.stringify(response.body)).toBe(422);
+    expect(response.body.details).toMatchObject({ code: "paperclip_runner_duet_disabled" });
+  });
+
   it.each(["create", "hire", "convert"])("rejects a new Dot selection when only the general Runner rollout is enabled for %s", async mode => {
     mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableNativeRunner: true, enableOpenAiDot: false });
     const app = await createApp();

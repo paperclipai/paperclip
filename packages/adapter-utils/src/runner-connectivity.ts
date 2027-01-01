@@ -111,6 +111,52 @@ function connectPath(runId: string): string {
   return `${PAPERCLIP_RUNNER_CONNECT_PATH_PREFIX}/${encodeURIComponent(runId)}`;
 }
 
+export function resolveConfiguredRunnerPublicUrl(input: {
+  env: NodeJS.ProcessEnv;
+  target?: AdapterExecutionTarget | null;
+}): string | null {
+  const explicit = input.env.PAPERCLIP_RUNNER_PUBLIC_URL?.trim();
+  if (explicit) {
+    return explicit;
+  }
+
+  if (
+    input.target?.kind !== "remote" ||
+    input.target.transport !== "sandbox" ||
+    input.target.effectiveCapabilities?.runnerWebSocketIngress === true ||
+    input.target.requireRunnerWebSocketIngress === true
+  ) {
+    return null;
+  }
+
+  const publicUrl = input.env.PAPERCLIP_PUBLIC_URL?.trim();
+  if (!publicUrl) {
+    return null;
+  }
+
+  let url: URL;
+  try {
+    url = new URL(publicUrl);
+  } catch {
+    return null;
+  }
+
+  if (
+    url.protocol !== "https:" ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  ) {
+    return null;
+  }
+
+  url.protocol = "wss:";
+  return url.pathname === "/"
+    ? url.origin
+    : `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+}
+
 export function buildDirectRunnerConnectUrl(input: {
   runnerPublicUrl: string;
   runId: string;
@@ -165,12 +211,12 @@ export async function resolvePaperclipRunnerTransport(input: {
 
   if (
     input.target.transport === "sandbox" &&
-    input.target.providerKey === "daytona" &&
+    input.target.requireRunnerWebSocketIngress === true &&
     input.target.effectiveCapabilities?.runnerWebSocketIngress !== true
   ) {
     throw new PaperclipRunnerTransportError(
       "runner_ingress_unavailable",
-      "Daytona runner execution requires provider WebSocket ingress capability.",
+      "Sandbox runner execution requires provider WebSocket ingress capability.",
     );
   }
 

@@ -151,10 +151,7 @@ function partitionLaneScopes(
   disabledByPlugin: ReadonlyMap<string, ReadonlySet<string>>,
   explicitConfigByPlugin: ReadonlyMap<string, ReadonlySet<string>>,
   thirdPartyCompanyIds: ReadonlySet<string>,
-): {
-  scopesByPluginId: Map<string, CompanyScopeFilter>;
-  legacyScope: CompanyScopeFilter | null;
-} {
+): Map<string, CompanyScopeFilter> {
   const emptySet: ReadonlySet<string> = new Set();
   const scopesByPluginId = new Map<string, CompanyScopeFilter>();
   let claimedMode: "finite" | "cofinite" = "finite";
@@ -203,26 +200,13 @@ function partitionLaneScopes(
     }
   }
 
-  let legacyScope: CompanyScopeFilter | null;
-  if (claimedMode === "finite") {
-    const excludedFromLegacy = new Set<string>([...claimedIds, ...thirdPartyCompanyIds]);
-    legacyScope = excludedFromLegacy.size > 0
-      ? { mode: "exclude", companyIds: excludedFromLegacy }
-      : { mode: "all" };
-  } else {
-    legacyScope = unclaimedIds.size > 0
-      ? { mode: "only", companyIds: new Set(unclaimedIds) }
-      : null;
-  }
-
-  return { scopesByPluginId, legacyScope };
+  return scopesByPluginId;
 }
 
 /**
  * Compute per-channel and combined company scopes across ALL running
  * operator-managed webhook-broker plugins (in `resolveAuthorizedWebhookBrokerPlugin`
- * priority order) and any legacy-connector fallback needed for channels or
- * companies outside every managed plugin's scope.
+ * priority order).
  *
  * Partitioning happens independently per `WebhookBrokerChannel` so two managed
  * brokers handling different channels (e.g. broker A for `slack-events` and
@@ -238,23 +222,12 @@ export async function resolveManagedPluginsScopes(
   managedScopes: Array<{ pluginId: string; scope: CompanyScopeFilter }>;
   managedChannelScopes: Map<string, ChannelScopeMap>;
   managedGitHubBindingsScopes: Map<string, CompanyScopeFilter>;
-  legacyFallbackScope: CompanyScopeFilter | null;
-  legacyFallbackChannelScopes: ChannelScopeMap | null;
-  legacyFallbackGitHubBindingsScope: CompanyScopeFilter | null;
 }> {
   if (managedPlugins.length === 0) {
-    const fallback: CompanyScopeFilter = thirdPartyCompanyIds.size > 0
-      ? { mode: "exclude", companyIds: new Set(thirdPartyCompanyIds) }
-      : { mode: "all" };
-    const fallbackChannels: ChannelScopeMap = {};
-    for (const channel of WEBHOOK_BROKER_CHANNELS) fallbackChannels[channel] = fallback;
     return {
       managedScopes: [],
       managedChannelScopes: new Map(),
       managedGitHubBindingsScopes: new Map(),
-      legacyFallbackScope: fallback,
-      legacyFallbackChannelScopes: fallbackChannels,
-      legacyFallbackGitHubBindingsScope: { mode: "all" },
     };
   }
 
@@ -340,11 +313,10 @@ export async function resolveManagedPluginsScopes(
   const managedChannelScopes = new Map<string, ChannelScopeMap>(
     pluginSpecs.map((spec) => [spec.pluginId, {}]),
   );
-  const legacyChannelScopes: ChannelScopeMap = {};
 
   for (const channel of WEBHOOK_BROKER_CHANNELS) {
     const laneSpecs = pluginSpecs.filter((spec) => !spec.channels || spec.channels.includes(channel));
-    const { scopesByPluginId, legacyScope } = partitionLaneScopes(
+    const scopesByPluginId = partitionLaneScopes(
       laneSpecs,
       disabledByPlugin,
       explicitConfigByPlugin,
@@ -355,9 +327,6 @@ export async function resolveManagedPluginsScopes(
         managedChannelScopes.get(pluginId)![channel] = scope;
       }
     }
-    if (legacyScope && !isCompanyScopeEmpty(legacyScope)) {
-      legacyChannelScopes[channel] = legacyScope;
-    }
   }
 
   // Ordinary GitHub grant webhook bindings are routed by `syncGitHubGrantBindings`
@@ -365,10 +334,7 @@ export async function resolveManagedPluginsScopes(
   // `github-app` channel filter), so partition them in their own lane matching that
   // exact selection instead of conflating them with `github-app` setup channels.
   const githubBindingsSpecs = pluginSpecs.filter((spec) => spec.supportsSetWebhookBinding);
-  const {
-    scopesByPluginId: githubBindingsByPlugin,
-    legacyScope: rawLegacyGitHubBindingsScope,
-  } = partitionLaneScopes(
+  const githubBindingsByPlugin = partitionLaneScopes(
     githubBindingsSpecs,
     disabledByPlugin,
     explicitConfigByPlugin,
@@ -380,10 +346,6 @@ export async function resolveManagedPluginsScopes(
       managedGitHubBindingsScopes.set(pluginId, scope);
     }
   }
-  const legacyFallbackGitHubBindingsScope =
-    rawLegacyGitHubBindingsScope && !isCompanyScopeEmpty(rawLegacyGitHubBindingsScope)
-      ? rawLegacyGitHubBindingsScope
-      : null;
 
   const managedScopes = pluginSpecs.map((spec) => {
     const channelMap = managedChannelScopes.get(spec.pluginId)!;
@@ -393,26 +355,17 @@ export async function resolveManagedPluginsScopes(
     return { pluginId: spec.pluginId, scope: combined };
   });
 
-  const legacyFallbackScope = unionCompanyScopes([
-    ...Object.values(legacyChannelScopes),
-    legacyFallbackGitHubBindingsScope,
-  ]);
-
   return {
     managedScopes,
     managedChannelScopes,
     managedGitHubBindingsScopes,
-    legacyFallbackScope,
-    legacyFallbackChannelScopes: legacyFallbackScope ? legacyChannelScopes : null,
-    legacyFallbackGitHubBindingsScope,
   };
 }
 
-export async function buildManagedAndLegacyDrainTargets<TConnector>(
+export async function buildManagedDrainTargets<TConnector>(
   db: Db,
   input: {
     managedConnectors: ReadonlyArray<ManagedPluginScopeInput & { connector: TConnector }>;
-    legacyConnector: TConnector | null;
     companyDrains: ReadonlyArray<{
       key: string;
       connector: TConnector;
@@ -454,9 +407,6 @@ export async function buildManagedAndLegacyDrainTargets<TConnector>(
       managedScopes,
       managedChannelScopes,
       managedGitHubBindingsScopes,
-      legacyFallbackScope,
-      legacyFallbackChannelScopes,
-      legacyFallbackGitHubBindingsScope,
     } = await resolveManagedPluginsScopes(
       db,
       input.managedConnectors,
@@ -486,16 +436,6 @@ export async function buildManagedAndLegacyDrainTargets<TConnector>(
       });
     }
     if (otherManagedDrains.length > 0) secondary.unshift(...otherManagedDrains);
-    if (input.legacyConnector && legacyFallbackScope) {
-      secondary.unshift({
-        key: "legacy",
-        connector: input.legacyConnector,
-        scope: legacyFallbackScope,
-        ...(legacyFallbackChannelScopes ? { channelScopes: legacyFallbackChannelScopes } : {}),
-        githubBindingsScope: legacyFallbackGitHubBindingsScope ?? EMPTY_SCOPE,
-        isPrimary: false,
-      });
-    }
     return {
       primary: {
         key: `managed:${primaryManaged!.pluginId}`,
@@ -510,43 +450,5 @@ export async function buildManagedAndLegacyDrainTargets<TConnector>(
       secondary,
     };
   }
-  if (input.legacyConnector) {
-    return {
-      primary: {
-        key: "legacy",
-        connector: input.legacyConnector,
-        scope: input.thirdPartyCompanyIds.size > 0
-          ? { mode: "exclude", companyIds: input.thirdPartyCompanyIds }
-          : { mode: "all" },
-        isPrimary: true,
-      },
-      secondary,
-    };
-  }
   return { primary: null, secondary };
-}
-
-/**
- * Compute mutually disjoint company scopes for a single active managed
- * webhook-broker plugin and any legacy-connector fallback.
- */
-export async function resolveManagedPluginScopes(
-  db: Db,
-  managedPlugin: ManagedPluginScopeInput,
-  thirdPartyCompanyIds: ReadonlySet<string>,
-  env: NodeJS.ProcessEnv,
-): Promise<{
-  managedScope: CompanyScopeFilter;
-  legacyFallbackScope: CompanyScopeFilter | null;
-}> {
-  const { managedScopes, legacyFallbackScope } = await resolveManagedPluginsScopes(
-    db,
-    [managedPlugin],
-    thirdPartyCompanyIds,
-    env,
-  );
-  return {
-    managedScope: managedScopes[0]!.scope,
-    legacyFallbackScope,
-  };
 }

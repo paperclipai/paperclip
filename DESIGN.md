@@ -81,7 +81,7 @@ Build from the 4px spacing unit. Task rows keep an 8px gap and 16px horizontal p
 
 In the refreshed sidebar, use the production uppercase group style for Recents and the task Properties section headings. Unselected navigation labels and navigation icons share the Connect apps foreground. Keep the selected label at full contrast and preserve status and avatar colors. Center a 24px agent portrait in the 16px navigation slot to match the visible size of a task icon. In dark mode, use a white switch thumb on gray and green tracks.
 
-Keep New task, Chat, Tasks and Inbox above one scroll region for pinned shortcuts, More and Recents in the Coordinator sidebar. Keep the account and Connect apps controls below it. When content scrolls behind Inbox, show a full-width divider using `--border` with six pixels of clearance from the navigation highlight. Fade the scrolling rows into the sidebar surface using the existing edge-fade width. At the top, hide the divider and top fade.
+Keep New task, Chat, Tasks and Inbox above one scroll region for pinned shortcuts, More and Recents in the Coordinator sidebar on desktop. Keep the account and Connect apps controls below it. When content scrolls behind Inbox on desktop, show a full-width divider using `--border` with six pixels of clearance from the navigation highlight. Fade the scrolling rows into the sidebar surface using the existing edge-fade width. At the top, hide the divider and top fade. On mobile (`< 768px`), remove the fixed top split and horizontal divider so the full sidebar navigation scrolls together as one unified scroll region.
 
 Fit the company mark inside a rounded square. In mixed task header pairs, overlap the agent avatar on the right, above the user avatar. Use `--muted-foreground` for the animated page-loading paperclip in both themes.
 
@@ -107,7 +107,7 @@ Let rows share hairlines. Reserve `--shadow-segment` for the active segment, `--
 
 Give each inbox decision one raised surface. Apply `--shadow-decision` to the outer card only. In dark mode, `--decision-surface` is a step lighter than the page and a fine edge replaces the shadow. Use `--decision-inset` for supporting questions and documents. Selected answers use `--selected` and a filled marker.
 
-Task and chat composers keep the production 16px corner, padding and light shadow. The dark composer uses a borderless `--composer-surface` one step above decisions. Keep the send action neutral.
+Task and chat composers keep the production 16px corner, padding and light shadow. The dark composer uses a borderless `--composer-surface` one step above decisions. Keep the send action neutral. A multiline input that sends on Enter uses `useComposerSubmit` or `useComposerSubmitKey`, so it follows the person's send shortcut and adds a line on mobile Return. Text that names a key uses `enterKeyLabel()` (Return on Apple devices, Enter elsewhere) and `commandKeyLabel()`.
 
 ## Shapes
 
@@ -196,10 +196,17 @@ failed request. A background receipt must not clear or close a later draft.
 
 ## Mobile navigation and text fields
 
-The fixed bottom navigation uses an opaque surface so scrolling content cannot
-show through its labels. On touch devices, editable controls use at least the
-16px base typography token to prevent Safari's automatic focus zoom. Larger
-title sizes remain larger.
+The mobile bottom navigation is a floating, pill-shaped Liquid Glass capsule
+suspended above the bottom safe area (`--mobile-nav-pill-height` +
+`--mobile-nav-float-offset` = `--mobile-nav-height`, preserving all overlay and
+composer offsets). It uses clean translucent backdrop refraction, a diagonal
+1px specular optical rim, and a spring-animated sliding glass lens for the
+active destination, falling back to an opaque surface when
+`prefers-reduced-transparency: reduce` is set or `backdrop-filter` is
+unavailable (and disabling the slide/morph animation under
+`prefers-reduced-motion: reduce`). On touch devices, editable controls use at
+least the 16px base typography token to prevent Safari's automatic focus zoom.
+Larger title sizes remain larger.
 
 The bottom navigation responds to accumulated scrolling, ignoring small
 reversals and Safari's edge bounce. It glides out and eases back in with shared
@@ -207,16 +214,18 @@ motion tokens. Keep page padding stable while the navigation moves, and honor
 reduced-motion preferences.
 
 Mobile task conversations size their shell to the visible viewport, with one
-message scroller and a normal flex footer for the composer. Navigation stays at
-the layout viewport bottom, behind the keyboard.
+full-height message scroller and constant bottom padding for the resting
+composer and navigation. Navigation stays at the layout viewport bottom, behind
+the keyboard.
 
-A task conversation is the one exception to stable page padding. Its message
-scroller drives the navigation, measured from the latest message. Reading back
-through the thread slides the composer and the navigation away together, and
-the thread takes the freed height. The chrome hides only after the reader is
-farther back than that freed height, so hiding never snaps the thread to the
-latest message. Moving back toward the latest message, or reaching it, brings
-both back. An open keyboard always keeps the composer on screen.
+The message scroller drives both bars, measured from the latest message. The
+composer overlays the bottom of the thread above the navigation so reading back
+through the thread slides both bars away together on the compositor without
+resizing the scroller or shifting the reading position. Scrolling downward
+mid-thread keeps both bars hidden so they never rise back up over earlier text;
+returning to the latest message brings both back cleanly into the reserved
+bottom space with zero layout jump. An open keyboard keeps the composer in flow
+above the keyboard.
 
 Cold task opens reveal the instruction and recent conversation independently of
 recovery, related metadata, and historical run activity. Saved document cards,
@@ -300,6 +309,16 @@ specific server holds, such as `Waiting for maintenance`, agent setup, or anothe
 open task of the same routine, visible during admission. Admission normally starts a run within seconds,
 so this startup feedback lasts at most 30 seconds: a turn still queued after that
 with no named hold says `Waiting to start`, without spinner or shimmer.
+For a native Runner turn, keep the live `Working` clock counting from the
+run's creation when the worker claims it. Start a new clock at the latest
+steering message's conversation anchor or at the next run's creation.
+Keep provider pickup, connection guidance and reported run durations on
+their own clocks.
+For Grok Bot, show setup help immediately on a named setup hold. After
+30 seconds on the current turn, link to run details during preparation or
+reconnection and to Runtime during pickup or work. Keep that deadline
+through claim, offer delivery and reload. The pickup timer still measures
+time since the offer.
 A queued turn's hold is named once, in the turn header; the turn body adds no
 second line for it. This also applies to `Taking longer than usual…` while
 the submitted message is still waiting for a run.
@@ -325,11 +344,18 @@ Task rows show a quiet `Waiting` instead of the pulsing `Live`, and live counts
 count only started runs.
 This is presentation only; queue and execution authority stay unchanged. A saved
 message that starts this queued turn stays in history, including when it reopens an older
-task. This placement is not a consumption receipt. In Agent Chat, later follow-ups
-stay in the conversation as normal bubbles with a “Waiting for agent…” delivery
-status and their existing edit, order and discard controls. Automatic delivery
-does not require choosing Steer or Interrupt. Regular task threads keep later
-follow-ups in the compact composer queue.
+task. This placement is not a consumption receipt. A message sent while
+a run is working joins that turn when the harness can take it (Codex, Claude and Pi on
+Paperclip Runner), in tasks and in Agent Chat. Show it at once as a normal bubble at the
+point where it was sent, with no countdown, queue row or extra click, and deliver
+messages in the order sent. The turn does not look restarted: its timer keeps
+running, and a tool that is still running stays visible as running below the message.
+Fall back to the queue when the harness cannot take the
+message, when the turn stays unavailable, or when delivery fails; also for `/new`,
+`/swarm` and messages with attachments, which need their own turn. In the queue, regular
+task threads use the compact composer rows with Steer or Interrupt. Agent Chat keeps
+queued messages in the conversation as normal bubbles with a “Waiting for agent…”
+delivery status and their existing edit, order and discard controls.
 
 Queued messages render Markdown and show compact local attachment thumbnails.
 Keep paragraph boundaries and wrap thumbnails and controls within narrow rows.

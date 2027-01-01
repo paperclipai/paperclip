@@ -7,6 +7,8 @@ const { getCommentMock } = vi.hoisted(() => ({
 vi.mock("../api/issues", () => ({
   issuesApi: {
     getComment: getCommentMock,
+    recentComments: vi.fn(),
+    listComments: vi.fn(),
   },
 }));
 
@@ -14,9 +16,14 @@ import { describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
 import { __liveUpdatesTestUtils } from "./LiveUpdatesProvider";
+import { issuesApi } from "../api/issues";
+import { getIssueRecentCommentsQueryOptions, mergeWindowComments } from "../lib/issue-comment-window-query";
+import { chatCommentPositions } from "../lib/chat-session-order";
+import { createConnectivityStore } from "../lib/connectivity";
 import { issueCommentInputFactsQueryKey, recentIssueActivityQueryKey } from "../lib/issue-chat-history-queries";
+import { createLiveInvalidationBatcher } from "../lib/live-invalidation-batcher";
+import { createAppQueryClient } from "../lib/query-client";
 import { issueListOlderPageKey, parseMineOlderPageKey, queryKeys } from "../lib/queryKeys";
-import { replayWorkContentQueryKeys } from "../lib/analytics/replay-work-content-keys";
 
 describe("LiveUpdatesProvider issue invalidation", () => {
   it.each([1, 20])("refreshes history and only the changed comment in %i mounted batches", async count => {
@@ -135,28 +142,6 @@ describe("LiveUpdatesProvider issue invalidation", () => {
       expect(cancel).toHaveBeenCalledWith({ queryKey: queryKeys.attention("company-1") });
       expect(cancel).toHaveBeenCalledWith({ queryKey: ["issues", "interactions"] });
     }
-    client.clear();
-  });
-  it.each([
-    ["tool_connection.created", true],
-    ["tool_app.oauth_connected", true],
-    ["tool_connection.machine_sign_in_created", true],
-    ["ai_connection.connected", true],
-    ["chat_endpoint.created", true],
-    ["tool_connection.health_check", false],
-  ] as const)("masks session replay work content until sources reload after %s", (action, resets) => {
-    const client = new QueryClient();
-    const connections = replayWorkContentQueryKeys.connections("company-1");
-    const endpoints = replayWorkContentQueryKeys.chatEndpoints("company-1");
-    client.setQueryData(connections, { connections: [] });
-    client.setQueryData(endpoints, []);
-    __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", {
-      entityType: "tool_connection", entityId: "connection-1", action,
-    }, { userId: "user-1", agentId: null });
-    // A reset drops the cached "no Google or Slack" answer, so the check
-    // reads as unknown (masked) until the lists load again.
-    expect(client.getQueryData(connections) === undefined).toBe(resets);
-    expect(client.getQueryData(endpoints) === undefined).toBe(resets);
     client.clear();
   });
   it("refreshes cached tasks whose relation summaries embed a changed blocker", () => {
@@ -287,6 +272,26 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     }
     client.clear();
   });
+  it.each([
+    ["join_request", "join.approved", true],
+    ["company_membership", "company_member.access_updated", true],
+    ["company_membership", "company_member.archived", true],
+    ["join_request", "join.rejected", false],
+    ["issue", "issue.comment_added", false],
+  ])("refreshes the cached list of people when who is in the company changes: %s %s", (entityType, action, refresh) => {
+    const client = new QueryClient();
+    const people = queryKeys.access.companyUserDirectory("company-1");
+    const members = queryKeys.access.companyMembers("company-1");
+    const otherCompany = queryKeys.access.companyUserDirectory("company-2");
+    for (const key of [people, members, otherCompany]) client.setQueryData(key, { users: [] });
+    __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", {
+      entityType, entityId: "entity-1", action, actorType: "user", actorId: "user-2",
+    }, { userId: "user-1", agentId: null });
+    expect(client.getQueryState(people)?.isInvalidated).toBe(refresh);
+    expect(client.getQueryState(members)?.isInvalidated).toBe(refresh);
+    expect(client.getQueryState(otherCompany)?.isInvalidated).toBe(false);
+    client.clear();
+  });
   it("refreshes personal membership state when a primary changes on another device", () => {
     const client = new QueryClient();
     const invalidate = vi.spyOn(client, "invalidateQueries");
@@ -381,14 +386,114 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.comments("chat-1") });
     client.clear();
   });
-  it("fetches the open chat's saved comments when its conversation is updated, and not for other tasks", () => {
-    const client = new QueryClient();
+  function openChat(client: QueryClient) {
     client.setQueryData(queryKeys.auth.session, { user: { id: "user-1" } });
     client.setQueryData(queryKeys.companies.list("user-1"), { companies: [{ id: "company-1", issuePrefix: "PAP" }], unauthorized: false });
     client.setQueryData(queryKeys.agents.list("company-1"), [{ id: "agent-1", name: "Coder", urlKey: "coder" }]);
     const chat = { id: "chat-1", companyId: "company-1", identifier: "PAP-1", assigneeAgentId: "agent-1" };
     client.setQueryData(queryKeys.agentChats.detail("company-1", "user-1", "agent-1"), chat);
     client.setQueryData(queryKeys.issues.detail("chat-1"), chat);
+  }
+  it.each([16, 18, 19, 20])("refreshes a retained reset after its prior reply lands behind %i queued messages", async count => {
+    const connectivity = createConnectivityStore({ browserOnline: true });
+    const client = createAppQueryClient({ connectivity }, { defaultOptions: { queries: { staleTime: 30_000 } } });
+    openChat(client);
+    const batcher = createLiveInvalidationBatcher(client, "company-1");
+    const message = (id: string, time: number) => ({
+      id, issueId: "chat-1", companyId: "company-1", body: id, authorType: "user" as const, authorUserId: "user-1",
+      authorAgentId: null, createdAt: new Date(time), updatedAt: new Date(time), presentation: null, metadata: null,
+    });
+    const reset = { ...message("reset", 3), body: "/new" };
+    const applied = { ...reset, conversationSessionGeneration: 1, conversationSessionStartedAt: new Date(51) };
+    const questions = Array.from({ length: count }, (_, i) => message("q" + i, i + 6));
+    const reply = { ...message("prior reply", 50), authorType: "agent" as const, authorAgentId: "agent-1", authorUserId: null };
+    const pending = count === 20 ? { ...reset, conversationSessionGeneration: 1 } : reset;
+    const two = count === 16;
+    const next = { ...message("next", 5), body: "/new" };
+    const middle = [message("b", 4), next];
+    const previous = [message("question", 1), message("correction", 2), pending, ...(two ? middle : []), ...questions];
+    const latest = two ? { ...next, conversationSessionGeneration: 2, conversationSessionStartedAt: new Date(61) } : applied;
+    const replies = two ? [reply, { ...reply, id: "second reply", createdAt: new Date(60) }] : [reply];
+    const options = getIssueRecentCommentsQueryOptions(client, "chat-1");
+    client.setQueryData(options.queryKey, { comments: previous, oldestCommentId: "question", latestCommentId: questions.at(-1)!.id, hasMore: true });
+    const snapshot = { comments: [...replies.slice().reverse(), ...questions.slice().reverse(), latest, middle[0]!].slice(0, 20),
+      latestCommentId: replies.at(-1)!.id, hasMore: true, conversationBoundaryCommentId: latest.id };
+    vi.mocked(issuesApi.recentComments).mockResolvedValue(snapshot);
+    vi.mocked(issuesApi.listComments).mockImplementation(async (_, opts) => opts?.order === "desc" ? [middle[0]!, applied] : replies);
+    getCommentMock.mockReset().mockResolvedValue(applied);
+    const observer = new QueryObserver(client, options);
+    const stop = observer.subscribe(() => {});
+    const deliver = async () => {
+      __liveUpdatesTestUtils.invalidateActivityQueries(batcher.clientForEvent(false), "company-1",
+        { entityType: "issue", entityId: "chat-1", action: "issue.conversation_session_started", actorType: "system" },
+        { userId: "user-1", agentId: null }, { pathname: "/PAP/chats/agent-1", isForegrounded: true });
+      await batcher.flush();
+    };
+    try {
+      await deliver();
+      const data = observer.getCurrentResult().data!;
+      expect(data).toMatchObject({ oldestCommentId: "question", latestCommentId: replies.at(-1)!.id });
+      expect(data.comments.find(row => row.id === reset.id)).toMatchObject(applied);
+      const merged = mergeWindowComments(data.comments, [reset]);
+      const positions = chatCommentPositions(merged, "conversation");
+      expect(merged).toHaveLength(previous.length + replies.length);
+      expect(positions.get(reset.id)!.ms).toBeGreaterThan(positions.get(reply.id)!.ms);
+      expect(positions.get("q0")!.order).toBeGreaterThan(positions.get(latest.id)!.order);
+      await deliver();
+      expect(getCommentMock).toHaveBeenCalledTimes(count <= 18 ? 0 : 1);
+      expect(vi.mocked(issuesApi.listComments).mock.calls.filter(([, opts]) => opts?.order === "desc")).toHaveLength(two ? 1 : 0);
+      if (count > 18) expect(getCommentMock).toHaveBeenCalledWith("chat-1", "reset", expect.objectContaining({ fresh: true }));
+    } finally {
+      batcher.dispose();
+      stop();
+      client.clear();
+      connectivity.dispose();
+      getCommentMock.mockReset();
+      vi.mocked(issuesApi.recentComments).mockReset();
+      vi.mocked(issuesApi.listComments).mockReset();
+    }
+  });
+
+  it.each([true, false])("keeps a message sent from another tab after the queue clears (focused: %s)", async isForegrounded => {
+    const connectivity = createConnectivityStore({ browserOnline: true });
+    const client = createAppQueryClient({ connectivity }, { defaultOptions: { queries: { staleTime: 30_000 } } });
+    openChat(client);
+    const batcher = createLiveInvalidationBatcher(client, "company-1");
+    const previous = [{ id: "first" }, { id: "reply" }];
+    const question = { id: "question", body: "Full saved question" };
+    const recentKey = [...queryKeys.issues.comments("chat-1"), "recent"];
+    const queueKey = queryKeys.issues.queuedComments("chat-1");
+    const readHistory = vi.fn(async () => ({ comments: [...previous, question], latestCommentId: question.id, hasMore: false }));
+    client.setQueryData(recentKey, { comments: previous, oldestCommentId: "first", latestCommentId: "reply", hasMore: false });
+    client.setQueryData(queueKey, { entries: [{ comment: question }] });
+    const stopHistory = new QueryObserver(client, { queryKey: recentKey, queryFn: readHistory }).subscribe(() => {});
+    const stopQueue = new QueryObserver(client, { queryKey: queueKey, queryFn: async () => ({ entries: [] }) }).subscribe(() => {});
+    const deliver = (commentId: string) => __liveUpdatesTestUtils.invalidateActivityQueries(batcher.clientForEvent(false), "company-1", {
+      entityType: "issue", entityId: "chat-1", action: "issue.comment_added", actorType: "user", actorId: "user-1",
+      notificationDetails: { commentId, bodySnippet: "Full…" },
+    }, { userId: "user-1", agentId: null }, { pathname: "/PAP/chats/agent-1", isForegrounded });
+    try {
+      deliver(question.id);
+      await batcher.flush();
+      expect(client.getQueryData(queueKey)).toEqual({ entries: [] });
+      expect(client.getQueryData(recentKey)).toMatchObject({ comments: [...previous, question] });
+      expect(readHistory).toHaveBeenCalledOnce();
+      deliver(question.id);
+      client.setQueryData(queryKeys.issues.acknowledgedComments("chat-1"), [{ id: "local" }]);
+      deliver("local");
+      await batcher.flush();
+      expect(readHistory).toHaveBeenCalledOnce();
+    } finally {
+      batcher.dispose();
+      stopHistory();
+      stopQueue();
+      client.clear();
+      connectivity.dispose();
+    }
+  });
+  it("fetches the open chat's saved comments when its conversation is updated, and not for other tasks", () => {
+    const client = new QueryClient();
+    openChat(client);
     const invalidate = vi.spyOn(client, "invalidateQueries");
     const deliver = (path: string, entityId: string, action: string) => __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1",
       { entityType: "issue", entityId, action, actorType: "system", actorId: "system" }, { userId: "user-1", agentId: null }, { pathname: path, isForegrounded: true });
@@ -730,6 +835,33 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     ]);
   });
 
+  it("leaves cached runs alone when streamed output only moves the activity time a little", () => {
+    const client = new QueryClient();
+    const keys = [queryKeys.liveRuns("company-1"), queryKeys.issues.liveRuns("issue-1")];
+    const activeRunKey = queryKeys.issues.activeRun("issue-1");
+    const run = { id: "run-1", status: "running", currentToolName: null, lastEventAt: "2026-04-06T12:00:00.000Z" };
+    for (const key of keys) client.setQueryData(key, [run]);
+    client.setQueryData(activeRunKey, run);
+    const read = () => [...keys, activeRunKey].map((key) => client.getQueryData(key));
+    const patch = (second: number, currentToolName: string | null = null) =>
+      __liveUpdatesTestUtils.applyRunLiveStatusPatchToCaches(client, "company-1", "/", {
+        runId: "run-1", agentId: "agent-1", issueId: "issue-1", currentToolName,
+        lastEventAt: `2026-04-06T12:00:0${second}.000Z`,
+      });
+
+    const before = read();
+    expect(patch(4)).toBe(true);
+    read().forEach((value, index) => expect(value).toBe(before[index]));
+
+    expect(patch(4, "bash")).toBe(true);
+    expect(client.getQueryData(activeRunKey)).toMatchObject({ currentToolName: "bash" });
+
+    patch(9, "bash");
+    expect(client.getQueryData(activeRunKey)).toMatchObject({ lastEventAt: "2026-04-06T12:00:09.000Z" });
+    expect(client.getQueryData(keys[0])).toEqual([expect.objectContaining({ lastEventAt: "2026-04-06T12:00:09.000Z" })]);
+    client.clear();
+  });
+
   it("refreshes the task's execution projection when assignment progress changes", () => {
     const client = new QueryClient();
     const companyId = "company-1";
@@ -970,6 +1102,17 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     expect(invalidations).not.toContainEqual({
       queryKey: queryKeys.issues.documents("issue-1"),
     });
+  });
+
+  it("refreshes the comments of record notes when a suggestion changes", () => {
+    const invalidateQueries = vi.fn();
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      { invalidateQueries, getQueryData: () => undefined } as never,
+      "company-1",
+      { entityType: "record", entityId: "record-1", action: "record.document_suggestion_updated", actorType: "user", actorId: "user-2" },
+      { userId: "user-1", agentId: null },
+    );
+    expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: queryKeys.records.documentAnnotations("record-1", "notes") });
   });
 
   it("refreshes routine description annotation caches when routine annotation activity arrives", () => {
@@ -1516,6 +1659,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     ]);
     const queryClient = {
       getQueryCache: () => ({ findAll: () => [] }),
+      getQueryState: () => undefined,
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },
@@ -2027,8 +2171,8 @@ describe("LiveUpdatesProvider run lifecycle toasts", () => {
     });
   });
 
-  it("suppresses error toasts for routine computer and Runner update waits", () => {
-    for (const errorCode of ["workspace_runtime_updating", "runner_revision_mismatch"]) {
+  it("suppresses error toasts for routine computer, capacity and Runner update waits", () => {
+    for (const errorCode of ["workspace_runtime_updating", "workspace_runtime_capacity_unavailable", "runner_revision_mismatch"]) {
       expect(
         __liveUpdatesTestUtils.buildRunStatusToast(
           {

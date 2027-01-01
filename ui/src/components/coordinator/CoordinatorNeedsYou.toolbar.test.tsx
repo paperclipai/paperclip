@@ -9,6 +9,7 @@ import { CoordinatorNeedsYou } from "./CoordinatorNeedsYou";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const fixture = vi.hoisted(() => ({
+  resolverRendered: vi.fn(),
   byView: {} as Record<string, AttentionItem[]>,
   listCalls: [] as Array<{ view?: string }>,
   agents: [] as Agent[] | null,
@@ -57,7 +58,10 @@ vi.mock("motion/react", () => ({
 }));
 vi.mock("@/components/PropertiesPanel", () => ({ PROPERTIES_PANE_HEADER_SLOT_ID: "test-sidebar" }));
 vi.mock("@/components/DecisionResolver", () => ({ DecisionResolver: () => null }));
-vi.mock("@/components/AttentionInteractionResolver", () => ({ AttentionInteractionResolver: ({ interactionId }: { interactionId: string }) => <span>{interactionId}</span> }));
+vi.mock("@/components/AttentionInteractionResolver", () => ({ AttentionInteractionResolver: ({ interactionId }: { interactionId: string }) => {
+  fixture.resolverRendered(interactionId);
+  return <span>{interactionId}</span>;
+} }));
 
 function Location() { return <output data-location>{useLocation().search}</output>; }
 
@@ -84,7 +88,7 @@ beforeEach(() => {
 });
 afterEach(async () => { await act(async () => root.unmount()); client?.clear(); client = null; container.remove(); vi.restoreAllMocks(); });
 async function flush() { await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); }); }
-async function visit(url: string) {
+async function visit(url: string, threeColumn = false) {
   if (client) {
     await act(async () => root.unmount());
     client.clear();
@@ -92,7 +96,7 @@ async function visit(url: string) {
   }
   fixture.listCalls = [];
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  await act(async () => root.render(<QueryClientProvider client={client!}><MemoryRouter initialEntries={[url]}><CoordinatorNeedsYou /><Location /></MemoryRouter></QueryClientProvider>));
+  await act(async () => root.render(<QueryClientProvider client={client!}><MemoryRouter initialEntries={[url]}><CoordinatorNeedsYou threeColumn={threeColumn} /><Location /></MemoryRouter></QueryClientProvider>));
   await flush(); await flush();
 }
 const filterTrigger = () => container.querySelector<HTMLButtonElement>("button[data-decisions-filter-trigger]")!;
@@ -146,6 +150,48 @@ const location = () => container.querySelector("[data-location]")?.textContent;
 const listedViews = () => fixture.listCalls.map((call) => call.view);
 
 describe("Needs You keeps its toolbar between visits", () => {
+  it("bounds resolver work when paging through 320 requests and changing rows", async () => {
+    fixture.byView = { mine: Array.from({ length: 320 }, (_, i) => card(String(i), i)) };
+    let renders = 0;
+    fixture.resolverRendered.mockImplementation(() => {
+      if (++renders > 32) throw new Error("Inactive decision rows mounted resolvers");
+    });
+    try {
+      await visit("/decisions", true);
+      const rows = () => container.querySelectorAll<HTMLButtonElement>("[data-decision-row]");
+      await vi.waitFor(() => expect(rows()).toHaveLength(40));
+      for (let page = 2; page <= 8; page++) {
+        const more = Array.from(container.querySelectorAll("button")).find(el => el.textContent === "Show more decisions");
+        await act(async () => more!.click());
+        expect(rows()).toHaveLength(40 * page);
+      }
+      await act(async () => rows()[319].click());
+      expect(cards()).toEqual([rows()[319].dataset.decisionRow]);
+      expect(renders).toBeGreaterThan(0);
+      expect(renders).toBeLessThanOrEqual(32);
+    } finally {
+      fixture.resolverRendered.mockReset();
+    }
+  });
+
+  it("lists the authorized feed and opens only the selected card in the experimental inbox", async () => {
+    fixture.byView = { mine: [card("one", 1), card("two", 2)] };
+    await visit("/decisions", true);
+    const rows = () => Array.from(container.querySelectorAll<HTMLButtonElement>("[data-decision-row]"));
+    await vi.waitFor(() => expect(rows()).toHaveLength(2));
+    expect(cards()).toEqual([rows()[0].dataset.decisionRow]);
+    await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "j" })); });
+    expect(cards()).toEqual([rows()[1].dataset.decisionRow]);
+    await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "k" })); });
+    expect(cards()).toEqual([rows()[0].dataset.decisionRow]);
+    await act(async () => rows()[1].click());
+    expect(cards()).toEqual([rows()[1].dataset.decisionRow]);
+    expect(rows()[1].getAttribute("aria-current")).toBe("true");
+    await visit("/decisions");
+    await vi.waitFor(() => expect(cards()).toHaveLength(2));
+    expect(rows()).toHaveLength(0);
+  });
+
   it("opens Assigned to you for a board member with no kept choice, and keeps the chosen assignee, agent, project and grouping on the next visit", async () => {
     fixture.boardAccess = member("admin");
     const ours = card("ours", 1, { agentId: "agent-cos", project: website });
@@ -468,7 +514,7 @@ describe("Needs You keeps its toolbar between visits", () => {
     expect(waitingTab.getAttribute("href")).toBe("/decisions?folder=waiting");
     await act(async () => waitingTab.click()); await flush();
     await vi.waitFor(() => expect(cards()).toEqual(["waiting-1"]));
-    expect(folderDescription()).toContain("snoozed");
+    expect(folderDescription()).toBeNull();
 
     const needsTab = [...container.querySelectorAll<HTMLAnchorElement>('[aria-label="Inbox views"] a')].find((link) => link.textContent === "Needs attention")!;
     expect(needsTab.getAttribute("href")).toBe("/decisions");
@@ -628,5 +674,116 @@ describe("Needs You keeps its toolbar between visits", () => {
     expect(optionLabels("projects").map((label) => label.textContent?.trim())).toEqual(["Project 123"]);
 
     expect(lowerCalls).toBeLessThanOrEqual(MAX_LOWER_CALLS);
+  });
+
+  it("uses no grouping by default, unified folder dropdown, foldable group headers, and no View menu in experimental three-column mode", async () => {
+    window.localStorage.removeItem("paperclip:decision-inbox:group-by:v1");
+    window.localStorage.removeItem("paperclip:decision-inbox:list-width:v1");
+    const first = { ...card("one", 1, { agentId: "agent-cos" }), originAgentName: "Chief of Staff" };
+    const second = { ...card("two", 2, { agentId: "agent-qa" }), originAgentName: "QA Runner" };
+    const staleCard = { ...card("stale-1", 3), stale: { reason: "aged" as const } };
+    fixture.byView = { mine: [first, second, staleCard], archived: [first] };
+
+    await visit("/decisions", true);
+    const rows = () => Array.from(container.querySelectorAll<HTMLButtonElement>("[data-decision-row]"));
+    await vi.waitFor(() => expect(rows()).toHaveLength(2));
+
+    // Default grouping is "none" with no group headers and no false active filter badge.
+    expect(container.querySelectorAll("[data-decision-group-header]")).toHaveLength(0);
+    expect(filterTrigger().querySelector("[data-decisions-filter-count]")).toBeNull();
+    // Unified folder dropdown replaces the horizontal folder tabs and View dropdown.
+    expect(container.querySelector("[data-inbox-folder-dropdown]")).not.toBeNull();
+    expect(container.querySelector("[data-attention-view-menu]")).toBeNull();
+    expect(container.querySelector("[data-needs-you-summary]")).toBeNull();
+    expect(container.querySelector("[data-decision-paginator]")?.textContent).toContain("1 of 2");
+    expect(container.querySelector("[data-decision-columns-resizer]")).not.toBeNull();
+    // Stale group is omitted in 3-column mode.
+    expect(container.textContent).not.toContain("Withdraw all stale");
+
+    // Switching grouping via the dedicated Group popover renders foldable headers.
+    const groupTrigger = container.querySelector<HTMLButtonElement>("[data-decisions-group-trigger]")!;
+    expect(groupTrigger).not.toBeNull();
+    await act(async () => groupTrigger.click());
+    await flush();
+    const byAgent = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-group-options="three-column"] button'))
+      .find((button) => button.textContent?.includes("By agent"));
+    expect(byAgent).toBeDefined();
+    await act(async () => byAgent!.click());
+    await flush();
+
+    const headers = Array.from(container.querySelectorAll<HTMLButtonElement>("[data-decision-group-header]"));
+    expect(headers.map((el) => el.dataset.decisionGroupHeader)).toEqual(["Chief of Staff", "QA Runner"]);
+    expect(window.localStorage.getItem("paperclip:decision-inbox:group-by:v1")).toBe("agent");
+
+    // Clicking a group header folds its rows.
+    await act(async () => headers[0].click());
+    expect(headers[0].getAttribute("aria-expanded")).toBe("false");
+    expect(rows()).toHaveLength(1);
+
+    // Archived view keeps the same 3-column layout without a giant Archived heading.
+    await visit("/decisions?view=archived", true);
+    await vi.waitFor(() => expect(container.querySelector("[data-inbox-folder-dropdown]")?.textContent).toContain("Archived"));
+    expect(container.querySelector("h1")).toBeNull();
+  });
+
+  it("indexes agents by name once for originAgentName sender fallback and clamps saved list width to preserve the reading pane", async () => {
+    window.localStorage.setItem("paperclip:decision-inbox:list-width:v1", "640");
+    const agentCount = 120;
+    fixture.agents = Array.from({ length: agentCount }, (_, i) => ({
+      id: `agent-${i}`,
+      name: `Worker ${i}`,
+      icon: "code",
+    })) as Agent[];
+    fixture.byView = {
+      mine: Array.from({ length: 80 }, (_, i) => ({
+        ...card(`row-${i}`, i),
+        requester: null,
+        originAgentName: `Worker ${i % agentCount}`,
+      })),
+    };
+
+    const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get() {
+        return (this as HTMLElement).hasAttribute("data-decision-columns") ? 800 : 0;
+      },
+    });
+
+    const originalValues = Map.prototype.values;
+    let agentMapScans = 0;
+    const valuesSpy = vi.spyOn(Map.prototype, "values").mockImplementation(function (this: Map<unknown, unknown>) {
+      if (this.size === agentCount && this.has("agent-0")) {
+        agentMapScans += 1;
+        if (agentMapScans > 4) {
+          throw new Error("Exceeded agent map scan budget (4)");
+        }
+      }
+      return originalValues.call(this);
+    });
+
+    try {
+      await visit("/decisions", true);
+      await vi.waitFor(() =>
+        expect(container.querySelectorAll("[data-decision-row]")).toHaveLength(40),
+      );
+
+      // Sender resolution uses a memoized name index instead of scanning agentMap per row.
+      expect(agentMapScans).toBeLessThanOrEqual(4);
+      expect(container.querySelector("[data-decision-row]")?.textContent).toContain("Worker 0");
+
+      // Saved 640px list width clamps to containerWidth (800) - MIN_DETAIL_WIDTH (380) = 420px.
+      const columns = container.querySelector<HTMLElement>("[data-decision-columns]");
+      const resizer = container.querySelector<HTMLElement>("[data-decision-columns-resizer]");
+      expect(columns?.style.getPropertyValue("--inbox-list-width")).toBe("420px");
+      expect(resizer?.getAttribute("aria-valuenow")).toBe("420");
+    } finally {
+      valuesSpy.mockRestore();
+      if (originalClientWidth) {
+        Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
+      } else {
+        delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
+      }
+    }
   });
 });

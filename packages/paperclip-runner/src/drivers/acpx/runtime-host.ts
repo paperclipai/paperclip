@@ -11,6 +11,7 @@ import { withAcpxTurnCancellation } from "./turn-cancellation.js";
 import type { AcpxTerminalSessionFailure } from "./provider-failure.js";
 import type { ClaudeBackgroundTaskState } from "./claude-background-tasks.js";
 import type { ClaudeProviderCycleItem } from "./claude-provider-turns.js";
+import type { CanonicalProviderEvent } from "../../provider-events.js";
 import { resolveAcpxProviderMode } from "./provider-mode.js";
 import { resolvePiThinkingLevel, type PiThinkingLevel } from "./pi-thinking.js";
 import { preparedHarnessHome, preconfiguredHomeEnvironment, usesPreconfiguredHome } from "../preconfigured-home.js";
@@ -84,6 +85,7 @@ import {
   type AcpxProviderRuntimePolicy,
 } from "./runtime-sandbox.js";
 import type { AcpxExpectedSessionIdentity } from "./sidecar-protocol.js";
+import { AcpxTurnSettledError } from "./turn-controls.js";
 
 export const ACPX_TURN_CANCELLATION_SHUTDOWN_BOUND_MS = 2_000;
 const RUNTIME_ADMISSION_VERIFICATION_TIMEOUT_MS = 8_000;
@@ -180,6 +182,8 @@ export interface AcpxProviderCycleStream {
   drop(): void;
   cancel(): boolean;
   decisionFor(toolCallId: unknown): Promise<boolean> | null;
+  /** Background workflow updates. They also arrive while no turn is active. */
+  onWorkflow?(publish: (event: CanonicalProviderEvent) => void): void;
 }
 
 export interface AcpxRuntimePort {
@@ -1184,7 +1188,7 @@ export class AcpxRuntimeHost {
   async steerActiveTurn(text: string, turnId?: string): Promise<void> {
     const turn = this.#activeTurn;
     if (this.#closed || this.#closingStarted || !turn || (turnId !== undefined && turn.requestId !== turnId)) {
-      throw new Error("ACPX steering does not own an active turn");
+      throw new AcpxTurnSettledError();
     }
     if (!this.steeringCapability()?.steering || !this.#runtime.steerActiveTurn) {
       throw new Error("ACPX active steering is unavailable");

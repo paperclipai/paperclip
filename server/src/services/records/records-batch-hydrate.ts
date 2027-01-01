@@ -313,7 +313,6 @@ export async function batchHydrateRecords(
               latestBody: documents.latestBody,
               latestRevisionId: documents.latestRevisionId,
               latestRevisionNumber: documents.latestRevisionNumber,
-              sourceTrust: documents.sourceTrust,
               updatedAt: documents.updatedAt,
               updatedByUserId: documents.updatedByUserId,
               updatedByAgentId: documents.updatedByAgentId,

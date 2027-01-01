@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -601,7 +601,7 @@ describeEmbeddedPostgres("Teams Phase 3 — Connectors, Secrets, Skills, Routine
         .expect(200);
       expect(engList.body.some((s: { id: string }) => s.id === secretId)).toBe(false);
 
-      // Non-member cannot rotate or delete the team secret
+      // Non-member cannot rotate or delete the team secret (with or without ?breakGlass=true)
       const engRotate = await request(engApp)
         .post(`/api/secrets/${secretId}/rotate`)
         .send({ value: "hacked" });
@@ -609,6 +609,42 @@ describeEmbeddedPostgres("Teams Phase 3 — Connectors, Secrets, Skills, Routine
 
       const engDelete = await request(engApp).delete(`/api/secrets/${secretId}`);
       expect([403, 404]).toContain(engDelete.status);
+
+      const engListBreakGlass = await request(engApp)
+        .get(`/api/companies/${company.id}/secrets?breakGlass=true`)
+        .expect(200);
+      expect(engListBreakGlass.body.some((s: { id: string }) => s.id === secretId)).toBe(false);
+
+      const engCreateBreakGlass = await request(engApp)
+        .post(`/api/companies/${company.id}/secrets?breakGlass=true`)
+        .send({
+          name: "UNAUTHORIZED_BREAK_GLASS_SECRET",
+          value: "nope",
+          scope: "team",
+          ownerTeamId: salesTeam.id,
+        });
+      expect(engCreateBreakGlass.status).toBe(403);
+
+      const engRotateBreakGlass = await request(engApp)
+        .post(`/api/secrets/${secretId}/rotate?breakGlass=true`)
+        .send({ value: "hacked" });
+      expect(engRotateBreakGlass.status).toBe(404);
+
+      const engDeleteBreakGlass = await request(engApp).delete(
+        `/api/secrets/${secretId}?breakGlass=true`,
+      );
+      expect(engDeleteBreakGlass.status).toBe(404);
+
+      const secretBreakGlassLogs = await db
+        .select()
+        .from(activityLog)
+        .where(
+          and(
+            eq(activityLog.companyId, company.id),
+            inArray(activityLog.action, ["secret.break_glass_read", "secret.break_glass_access"]),
+          ),
+        );
+      expect(secretBreakGlassLogs).toHaveLength(0);
 
       // Team member binds and resolves the secret; non-member is denied
       await secretsSvc.createBinding({

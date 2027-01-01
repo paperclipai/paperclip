@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
   ArrowDown,
   ArrowLeft,
@@ -33,7 +33,6 @@ import type {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { NativeSelect } from "@/components/ui/select";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
@@ -42,6 +41,84 @@ import { RecordColumnIcon } from "./RecordPrimitives";
 import type { NormalizedRecordViewSettings } from "./record-utils";
 
 type SettingsPanel = "root" | "layout" | "properties" | "group";
+
+function SettingsRadioGroup<T extends string>({
+  ariaLabel,
+  value,
+  options,
+  columns,
+  onChange,
+}: {
+  ariaLabel: string;
+  value: T;
+  options: readonly { value: T; label: string }[];
+  columns: 2 | 3;
+  onChange: (next: T) => void;
+}) {
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const activeIndex = options.findIndex((opt) => opt.value === value);
+
+  const selectAndFocus = (index: number) => {
+    const nextOption = options[index];
+    if (!nextOption) return;
+    onChange(nextOption.value);
+    optionRefs.current[index]?.focus();
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    const total = options.length;
+    if (total === 0) return;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      event.preventDefault();
+      selectAndFocus((index + 1) % total);
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      event.preventDefault();
+      selectAndFocus((index - 1 + total) % total);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      selectAndFocus(0);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      selectAndFocus(total - 1);
+    }
+  };
+
+  return (
+    <div
+      role="radiogroup"
+      aria-label={ariaLabel}
+      className={cn("grid gap-1.5", columns === 2 ? "grid-cols-2" : "grid-cols-3")}
+    >
+      {options.map((opt, idx) => {
+        const active = value === opt.value;
+        const isTabbable = active || (activeIndex < 0 && idx === 0);
+        return (
+          <button
+            key={opt.value}
+            ref={(el) => {
+              optionRefs.current[idx] = el;
+            }}
+            type="button"
+            role="radio"
+            aria-checked={active}
+            tabIndex={isTabbable ? 0 : -1}
+            onKeyDown={(e) => handleKeyDown(e, idx)}
+            onClick={() => onChange(opt.value)}
+            className={cn(
+              "rounded-md border py-1.5 text-center text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              columns === 2 ? "px-2" : "px-1.5",
+              active
+                ? "border-primary bg-accent/60 text-foreground"
+                : "border-border text-muted-foreground hover:bg-muted/50 hover:text-foreground",
+            )}
+          >
+            {opt.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
 
 export interface RecordViewSettingsPopoverProps {
   viewName: string;
@@ -99,18 +176,27 @@ export function RecordViewSettingsPopover({
   const [nameDraft, setNameDraft] = useState(viewName);
   const [propQuery, setPropQuery] = useState("");
   const [copiedLink, setCopiedLink] = useState(false);
+  const skipCloseAutoFocusRef = useRef(false);
 
   useEffect(() => {
     setNameDraft(viewName);
   }, [viewName]);
 
   useEffect(() => {
-    if (!open) {
+    if (open) {
+      skipCloseAutoFocusRef.current = false;
+    } else {
       setPanel("root");
       setPropQuery("");
       setCopiedLink(false);
     }
   }, [open]);
+
+  const handoffOverlay = (openNext: () => void) => {
+    skipCloseAutoFocusRef.current = true;
+    setOpen(false);
+    openNext();
+  };
 
   const visibleIdSet = useMemo(
     () => new Set(visibleColumns.map((col) => col.id)),
@@ -201,6 +287,12 @@ export function RecordViewSettingsPopover({
 
       <PopoverContent
         align="end"
+        onCloseAutoFocus={(e) => {
+          if (skipCloseAutoFocusRef.current) {
+            skipCloseAutoFocusRef.current = false;
+            e.preventDefault();
+          }
+        }}
         className={cn(
           "w-80 max-h-(--sz-record-popover-max-h) max-w-(--sz-record-popover-max-w) overflow-y-auto p-0 text-xs",
           ANALYTICS_WORK_CONTENT_CLASS,
@@ -291,10 +383,7 @@ export function RecordViewSettingsPopover({
 
             <button
               type="button"
-              onClick={() => {
-                setOpen(false);
-                onOpenFilters();
-              }}
+              onClick={() => handoffOverlay(onOpenFilters)}
               className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
             >
               <span className="inline-flex items-center gap-2">
@@ -309,10 +398,7 @@ export function RecordViewSettingsPopover({
 
             <button
               type="button"
-              onClick={() => {
-                setOpen(false);
-                onOpenSorts();
-              }}
+              onClick={() => handoffOverlay(onOpenSorts)}
               className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
             >
               <span className="inline-flex items-center gap-2">
@@ -365,10 +451,7 @@ export function RecordViewSettingsPopover({
                 {onOpenExport ? (
                   <button
                     type="button"
-                    onClick={() => {
-                      setOpen(false);
-                      onOpenExport();
-                    }}
+                    onClick={() => handoffOverlay(onOpenExport)}
                     className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
                   >
                     <span className="inline-flex items-center gap-2">
@@ -381,10 +464,7 @@ export function RecordViewSettingsPopover({
                 {onOpenShare ? (
                   <button
                     type="button"
-                    onClick={() => {
-                      setOpen(false);
-                      onOpenShare();
-                    }}
+                    onClick={() => handoffOverlay(onOpenShare)}
                     className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
                   >
                     <span className="inline-flex items-center gap-2">
@@ -397,10 +477,7 @@ export function RecordViewSettingsPopover({
                 {onToggleDetailsPanel ? (
                   <button
                     type="button"
-                    onClick={() => {
-                      setOpen(false);
-                      onToggleDetailsPanel();
-                    }}
+                    onClick={() => handoffOverlay(onToggleDetailsPanel)}
                     className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
                   >
                     <span className="inline-flex items-center gap-2">
@@ -525,54 +602,51 @@ export function RecordViewSettingsPopover({
                 </>
               ) : null}
 
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-foreground">Open records in</span>
-                <NativeSelect
-                  aria-label="Open records in"
+              <div className="space-y-1.5">
+                <span className="block text-foreground">Open records in</span>
+                <SettingsRadioGroup<RecordViewOpenMode>
+                  ariaLabel="Open records in"
                   value={settings.openMode}
-                  onChange={(e) =>
-                    onUpdateSettings({ openMode: e.target.value as RecordViewOpenMode })
-                  }
-                  className="h-7 w-auto shrink-0 py-0.5 text-base whitespace-nowrap md:text-xs"
-                >
-                  <option value="side_peek">Side peek</option>
-                  <option value="full_page">Full page</option>
-                </NativeSelect>
+                  columns={2}
+                  options={[
+                    { value: "side_peek", label: "Side peek" },
+                    { value: "full_page", label: "Full page" },
+                  ]}
+                  onChange={(openMode) => onUpdateSettings({ openMode })}
+                />
               </div>
             </div>
 
             {layout === "board" ? (
               <div className="space-y-2.5 border-t border-border pt-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-foreground">Card preview</span>
-                  <NativeSelect
-                    aria-label="Card preview"
+                <div className="space-y-1.5">
+                  <span className="block text-foreground">Card preview</span>
+                  <SettingsRadioGroup<RecordViewCardPreview>
+                    ariaLabel="Card preview"
                     value={settings.cardPreview}
-                    onChange={(e) =>
-                      onUpdateSettings({ cardPreview: e.target.value as RecordViewCardPreview })
-                    }
-                    className="h-7 w-auto shrink-0 py-0.5 text-base whitespace-nowrap md:text-xs"
-                  >
-                    <option value="none">None</option>
-                    <option value="document">Document content</option>
-                    <option value="files">Files &amp; media</option>
-                  </NativeSelect>
+                    columns={3}
+                    options={[
+                      { value: "none", label: "None" },
+                      { value: "document", label: "Document" },
+                      { value: "files", label: "Files" },
+                    ]}
+                    onChange={(cardPreview) => onUpdateSettings({ cardPreview })}
+                  />
                 </div>
 
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-foreground">Card size</span>
-                  <NativeSelect
-                    aria-label="Card size"
+                <div className="space-y-1.5">
+                  <span className="block text-foreground">Card size</span>
+                  <SettingsRadioGroup<RecordViewCardSize>
+                    ariaLabel="Card size"
                     value={settings.cardSize}
-                    onChange={(e) =>
-                      onUpdateSettings({ cardSize: e.target.value as RecordViewCardSize })
-                    }
-                    className="h-7 w-auto shrink-0 py-0.5 text-base whitespace-nowrap md:text-xs"
-                  >
-                    <option value="small">Small</option>
-                    <option value="medium">Medium</option>
-                    <option value="large">Large</option>
-                  </NativeSelect>
+                    columns={3}
+                    options={[
+                      { value: "small", label: "Small" },
+                      { value: "medium", label: "Medium" },
+                      { value: "large", label: "Large" },
+                    ]}
+                    onChange={(cardSize) => onUpdateSettings({ cardSize })}
+                  />
                 </div>
 
                 <div className="space-y-1.5 rounded-md bg-muted/30 p-2">
@@ -678,7 +752,7 @@ export function RecordViewSettingsPopover({
                       size="icon-xs"
                       aria-label={`Move ${col.name} up`}
                       onClick={() => moveVisibleColumn(col.id, -1)}
-                      className="opacity-0 group-hover/prop:opacity-100 focus-visible:opacity-100"
+                      className="opacity-0 group-hover/prop:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100"
                     >
                       <ArrowUp className="size-3" />
                     </Button>
@@ -688,7 +762,7 @@ export function RecordViewSettingsPopover({
                       size="icon-xs"
                       aria-label={`Move ${col.name} down`}
                       onClick={() => moveVisibleColumn(col.id, 1)}
-                      className="opacity-0 group-hover/prop:opacity-100 focus-visible:opacity-100"
+                      className="opacity-0 group-hover/prop:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100"
                     >
                       <ArrowDown className="size-3" />
                     </Button>

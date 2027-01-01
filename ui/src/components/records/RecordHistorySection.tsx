@@ -18,7 +18,9 @@ import type {
 } from "@paperclipai/shared";
 import { recordsApi } from "@/api/records";
 import { Button } from "@/components/ui/button";
+import { joinNames } from "@/lib/document-revisions";
 import { queryKeys } from "@/lib/queryKeys";
+import { groupRecordHistory } from "@/lib/record-history";
 import { Link } from "@/lib/router";
 import { cn, relativeTime } from "@/lib/utils";
 
@@ -157,6 +159,14 @@ function renderDiffItem(params: {
               className="rounded bg-muted px-1.5 py-0.5 text-xs text-foreground"
             >
               + {att.filename}
+            </span>
+          ))}
+          {(diff.updated ?? []).map((att) => (
+            <span
+              key={`upd-${att.assetId}`}
+              className="rounded bg-muted px-1.5 py-0.5 text-xs text-foreground"
+            >
+              ~ {att.filename} (metadata)
             </span>
           ))}
           {diff.removed.map((att) => (
@@ -356,10 +366,10 @@ export function RecordHistorySection({
     enabled: Boolean(expanded && companyId && recordId),
   });
 
-  const entries = useMemo(() => {
+  const items = useMemo(() => {
     const all = historyQuery.data?.pages.flatMap((p) => p.entries) ?? [];
     if (activeTab === "properties") {
-      return all.filter(
+      return groupRecordHistory(all.filter(
         (entry) =>
           entry.eventKind === "created" ||
           entry.eventKind === "updated" ||
@@ -375,9 +385,9 @@ export function RecordHistorySection({
                   d.field === "archived" ||
                   d.field === "position")),
           ),
-      );
+      ));
     }
-    return all;
+    return groupRecordHistory(all);
   }, [activeTab, historyQuery.data]);
 
   return (
@@ -423,14 +433,17 @@ export function RecordHistorySection({
 
       {expanded ? (
         <div className="space-y-2 px-1.5">
-          {entries.length > 0 ? (
+          {items.length > 0 ? (
             <ol className="space-y-2 border-l border-border/60 pl-3">
-              {entries.map((entry) => (
+              {items.map(({ entry, editorIds }) => (
                 <li key={entry.id} className="space-y-1 py-0.5">
                   <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
                     <ActorIcon actorType={entry.actorType} />
                     <span className="font-medium text-foreground">
-                      {entry.actorLabel ?? "System"}
+                      {editorIds.length > 0
+                        ? joinNames(editorIds.map((userId) =>
+                          userLabels?.get(userId) ?? (userId === entry.actorUserId ? entry.actorLabel : null) ?? "User"))
+                        : entry.actorLabel ?? "System"}
                     </span>
                     <span>· {EVENT_KIND_LABELS[entry.eventKind]}</span>
                     {entry.actorRunId ? (

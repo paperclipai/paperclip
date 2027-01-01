@@ -62,6 +62,12 @@
       "measuredMs": 17018
     },
     {
+      "path": "server/src/__tests__/search-blazing-fast-perf.test.ts",
+      "category": "integration-soak",
+      "reason": "Large-scale /search and /issues search benchmark and EXPLAIN/statement-meter suite (4k issues, 12k comments, 1.5k documents; ~47s)",
+      "measuredMs": 46538
+    },
+    {
       "path": "server/src/__tests__/controller-instance-lease.test.ts",
       "category": "restart-lease-soak",
       "reason": "Heavy native-runtime continuation, lease, handoff, or multi-turn soak (26.8s in run 45238253588)",
@@ -470,10 +476,16 @@
       "measuredMs": 89949
     },
     {
+      "path": "server/src/services/heartbeat/run-completion-part-2.test.ts",
+      "category": "recovery-idle-maintenance-soak",
+      "reason": "Heartbeat run completion boundary soak part 2 (split from run-completion.test.ts)",
+      "measuredMs": 76000
+    },
+    {
       "path": "server/src/services/heartbeat/run-completion.test.ts",
       "category": "recovery-idle-maintenance-soak",
       "reason": "Real-clock soak, watchdog, drain, sweep, archive, or heavy lifecycle integration (151.9s in run 45238253588)",
-      "measuredMs": 151888
+      "measuredMs": 76000
     },
     {
       "path": "server/src/services/heartbeat/runtime-selection.test.ts",
@@ -584,10 +596,16 @@
       "measuredMs": 61717
     },
     {
+      "path": "server/src/services/native-runtime/native-session-executor-part-2.test.ts",
+      "category": "restart-lease-soak",
+      "reason": "Heavy native-runtime continuation, lease, handoff, or multi-turn soak part 2 (split from native-session-executor.test.ts)",
+      "measuredMs": 73000
+    },
+    {
       "path": "server/src/services/native-runtime/native-session-executor.test.ts",
       "category": "restart-lease-soak",
       "reason": "Heavy native-runtime continuation, lease, handoff, or multi-turn soak (145.5s in run 45238253588)",
-      "measuredMs": 145454
+      "measuredMs": 73000
     },
     {
       "path": "server/src/services/native-runtime/native-stop-accounting.integration.test.ts",
@@ -680,10 +698,16 @@
       "measuredMs": 1860
     },
     {
+      "path": "server/src/services/remote-workspace-migration-part-2.test.ts",
+      "category": "workspace-recovery-soak",
+      "reason": "Offline/online remote workspace migration soak part 2 (split from remote-workspace-migration.test.ts)",
+      "measuredMs": 62500
+    },
+    {
       "path": "server/src/services/remote-workspace-migration.test.ts",
       "category": "workspace-recovery-soak",
       "reason": "Offline/online remote workspace migration soak (86 cases, 125s)",
-      "measuredMs": 124839
+      "measuredMs": 62500
     },
     {
       "path": "server/src/services/remote-workspace-transport.test.ts",
@@ -744,6 +768,18 @@
       "category": "workspace-recovery-soak",
       "reason": "Heavy git/worktree workspace preparation, rotation, or cleanup soak (24.5s in run 45238253588)",
       "measuredMs": 24475
+    },
+    {
+      "path": "server/src/__tests__/perf/warm-turn-staging-rtt.perf.test.ts",
+      "category": "integration-soak",
+      "reason": "Real-clock staging-RTT 4-turn warm runner E2E benchmark (dbRttMs=50, pluginRpcRttMs=80; ~139s on unoptimized master)",
+      "measuredMs": 139325
+    },
+    {
+      "path": "server/src/__tests__/unattended-work-stress.test.ts",
+      "category": "recovery-idle-maintenance-soak",
+      "reason": "Simulated unattended night across 13 retry loops with the real heartbeat service (125s locally); unattended-work-limit.test.ts covers the limit on every PR",
+      "measuredMs": 125000
     }
   ]
 }

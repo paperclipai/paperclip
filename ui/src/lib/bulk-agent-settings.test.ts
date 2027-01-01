@@ -4,11 +4,11 @@ import { createCloudHarnessPolicy } from "./cloud-harness-policy";
 import { sampleHarnesses } from "@/test-support/harness-availability";
 import { bulkAgentDisabledReason, bulkModelCatalog, groupBulkProblems, mapBulkAgents, sameBinding } from "./bulk-agent-settings";
 
-it("withholds Cloud bulk model edits for unsupported saved native profiles", () => {
+it("withholds bulk model edits for harnesses excluded by deployment policy", () => {
   const agent = { adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "antigravity" }, runtimeConfig: {}, status: "idle" } as unknown as Agent;
   expect(bulkAgentDisabledReason(agent)).toBeUndefined();
-  expect(bulkAgentDisabledReason(agent, true, createCloudHarnessPolicy(sampleHarnesses))).toContain("not available on Paperclip Cloud");
-  expect(bulkAgentDisabledReason({ ...agent, adapterConfig: { provider: "acpx", acpxAgent: "copilot" } }, true, createCloudHarnessPolicy(sampleHarnesses))).toBeUndefined();
+  expect(bulkAgentDisabledReason(agent, createCloudHarnessPolicy(sampleHarnesses))).toContain("not enabled on this instance");
+  expect(bulkAgentDisabledReason({ ...agent, adapterConfig: { provider: "acpx", acpxAgent: "copilot" } }, createCloudHarnessPolicy(sampleHarnesses))).toBeUndefined();
 });
 
 describe("bulk agent writes", () => {

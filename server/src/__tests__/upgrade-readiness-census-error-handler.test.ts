@@ -7,7 +7,7 @@ import { CENSUS_MISS_REPORT_AFTER_MS, readUpgradeReadiness } from "../services/h
 
 const captureExceptionMock = vi.hoisted(() => vi.fn());
 
-vi.mock("../sentry.js", () => ({ captureException: captureExceptionMock }));
+vi.mock("../error-reporter.js", () => ({ reportServerError: captureExceptionMock }));
 vi.mock("../telemetry.js", () => ({ getTelemetryClient: () => null }));
 
 function createApp() {

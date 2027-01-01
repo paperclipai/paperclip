@@ -1,6 +1,7 @@
 import { inTextArray, inUuidArray, isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
+import { externalChatRetryMayContinue } from "../../modules/external-agents/index.js";
 import { preparedStatement } from "../prepared-statements.js";
-import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
+import { executionRecoveryWait, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { observeStoppedWorkspaceRecovery } from "../workspace-recovery.js";
 import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
@@ -33,6 +34,7 @@ import {
   nativeRetryCancellationCommitCondition,
   nativeRetryCancellationEligible,
   claimCancellationRequest,
+  interruptedDuetStop,
   rethrowNativeCancellationLockConflict,
 } from "../native-runtime/native-cancellation-request.js";
 import {
@@ -82,7 +84,7 @@ import { isTransientLockContention, postgresErrorCode } from "../transient-lock-
 import { pendingBudgetRunCancellationPredicate, pendingBudgetRunIdsForScopeQuery } from "./budget-cancellation.js";
 import { notifyBudgetStopsSettled } from "../budget-resume-continuation.js";
 import { withBudgetSpan } from "../budget-tracing.js";
-import { captureException } from "../../sentry.js";
+import { reportServerError } from "../../error-reporter.js";
 import { randomUUID } from "node:crypto";
 import {
   and,
@@ -285,10 +287,13 @@ export async function cancelHeartbeatNativeRun(input: {
   cancellationRequestId?: string;
   /** See CancelRunOptions.nativeStopRecovery. */
   localExecutorExitedBeforeDispatch?: boolean;
+  /** See CancelRunOptions.nativeStopRecovery. */
+  localExecutorExitedBeforeProviderTurn?: boolean;
   cancel?: (
     runId: string,
     reason: string,
-    options: { db: Db; scope: "run"; cancellationRequestId?: string; localExecutorExitedBeforeDispatch?: boolean },
+    options: { db: Db; scope: "run"; cancellationRequestId?: string; localExecutorExitedBeforeDispatch?: boolean;
+      localExecutorExitedBeforeProviderTurn?: boolean },
   ) => Promise<{ decision: unknown | null; auditId: string | null }>;
 }) {
   if (input.runtimeMode !== "native") {
@@ -299,6 +304,7 @@ export async function cancelHeartbeatNativeRun(input: {
     scope: "run" as const,
     ...(input.cancellationRequestId ? { cancellationRequestId: input.cancellationRequestId } : {}),
     ...(input.localExecutorExitedBeforeDispatch ? { localExecutorExitedBeforeDispatch: true } : {}),
+    ...(input.localExecutorExitedBeforeProviderTurn ? { localExecutorExitedBeforeProviderTurn: true } : {}),
   };
   const cancellation = input.cancel
     ? await input.cancel(input.runId, input.reason, options)
@@ -746,6 +752,7 @@ export async function steerRunViaPeer(
 }
 
 export type CancelRunOptions = {
+    beforeNativeCancellationFence?: (tx: Parameters<Parameters<Db["transaction"]>[0]>[0]) => Promise<void>;
     /** Cancel only the run in the state the caller authorized. */
     expectedStatus?: "scheduled_retry" | "running";
     budgetEnforcement?: BudgetEnforcementScope;
@@ -760,9 +767,11 @@ export type CancelRunOptions = {
     terminationGraceMs?: number;
     /** Caller is immediately scheduling an explicit successor path. */
     suppressImmediateRecovery?: boolean;
-    /** Settle a durable Stop. Only a fresh executor that exited before dispatch
-     * can acknowledge it without waiting for another controller. */
-    nativeStopRecovery?: { exitedBeforeDispatch: boolean };
+    /** Settle a durable Stop. Only a fresh executor that exited before dispatch,
+     * or one whose startup the Stop aborted before any provider turn while this
+     * process still coordinates the run, can acknowledge it without waiting for
+     * another controller. */
+    nativeStopRecovery?: { exitedBeforeDispatch: boolean; exitedBeforeProviderTurn?: boolean };
   };
 
 /** The same durable fence protects both individual Stop and budget fan-out.
@@ -1261,7 +1270,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         ));
         if (!comment?.body.trim()) continue;
       } else {
-        let wait = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." };
+        let wait = executionRecoveryWait();
         const admitted = await admitExplicitNativeContinuation({ db, companyId: run.companyId, issueId,
           agentId: run.agentId, actorType: wake.requestedByActorType, actorId: requestedByActorId,
           reason, commentId, successorRunId: randomUUID(), dryRun: true,
@@ -1934,6 +1943,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     };
     const stopIssueId = run.nativeIssueId ?? run.issueId ?? (typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null);
     const revokesTaskRunWrites = options.resultJson?.cancelledByActorType === "user" || options.errorCode === "issue_reassigned";
+    if (options.beforeNativeCancellationFence && (run.runtimeMode !== "native" || options.expectedStatus !== "running" ||
+      revokesTaskRunWrites || options.cancellationRequestId || options.budgetEnforcement || committedBudgetCancellation || options.nativeStopRecovery)) {
+      throw conflict("A conditional native cancellation requires an active run and an independent cancellation request.");
+    }
     let cancellationClaimed = false;
     let stopRetryClaimed = false;
     if (stopIssueId && revokesTaskRunWrites) {
@@ -1952,6 +1965,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         const [current] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
           eq(heartbeatRuns.companyId, run!.companyId))).for("update");
         if (!current || (options.expectedStatus && current.status !== options.expectedStatus)) return false;
+        if (attribution.cancelledByActorType === "user" && await externalChatRetryMayContinue(tx, current)) {
+          throw conflict("This attempt ended before Stop arrived. Setup can still retry. Refresh the chat and stop the current run when it queues or starts.", {
+            code: "chat_retry_stop_target_changed", runId,
+          });
+        }
         run = current;
         if (options.cancellationRequestId) {
           run = await claimCancellationRequest(tx as unknown as Db, runId, run!.companyId, options.cancellationRequestId,
@@ -2067,7 +2085,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       return run;
     }
     let errorCode = options.errorCode ?? "cancelled";
-    let cancellation = ((options.expectedStatus || committedBudgetCancellation) && run.resultJson?.startupCancellation
+    let cancellation = (options.nativeStopRecovery ? interruptedDuetStop(run) : null) ?? ((options.expectedStatus || committedBudgetCancellation) && run.resultJson?.startupCancellation
       ? readRunCancellation(run.resultJson) : null) ?? requestedRunCancellation(options.resultJson ?? {}, reason);
 
     const pendingProcessCancellation = processRunCancellationSettlements.get(
@@ -2117,13 +2135,17 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         }).where(and(eq(heartbeatRuns.id, runId), inArray(heartbeatRuns.status,
           options.expectedStatus ? [options.expectedStatus] : pendingNativeRetry ? [...CANCELLABLE_HEARTBEAT_RUN_STATUSES, "failed"] : [...CANCELLABLE_HEARTBEAT_RUN_STATUSES],
         ))).returning();
+        if (!fenced && options.beforeNativeCancellationFence) throw conflict("Run changed before cancellation.");
         return fenced ?? null;
       };
       let fenced: typeof run | null;
       try {
         fenced = options.budgetEnforcement
           ? await withCurrentBudgetEnforcement(db, options.budgetEnforcement, fence)
-          : await db.transaction(tx => fence(tx as unknown as Db));
+          : await db.transaction(async tx => {
+            await options.beforeNativeCancellationFence?.(tx);
+            return fence(tx as unknown as Db);
+          });
       } catch (error) {
         stopOwnership?.release();
         throw error;
@@ -2250,6 +2272,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                   runtimeMode: run.runtimeMode,
                   ...(options.cancellationRequestId ? { cancellationRequestId: options.cancellationRequestId } : {}),
                   ...(options.nativeStopRecovery?.exitedBeforeDispatch ? { localExecutorExitedBeforeDispatch: true } : {}),
+                  ...(options.nativeStopRecovery?.exitedBeforeProviderTurn ? { localExecutorExitedBeforeProviderTurn: true } : {}),
                 });
               } catch (error) {
                 // The durable Stop intent is recorded, but its owner (a native
@@ -2306,7 +2329,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
               // The owned adapter is still settling (for example copying the
               // workspace back) and keeps its Stop proof requirements. Answer
               // this request honestly; report only a Stop that never settles.
-              reportAdapterStopIfUnsettled(control.settled, captureException, stopDiagnostics, control, {
+              reportAdapterStopIfUnsettled(control.settled, reportServerError, stopDiagnostics, control, {
                 stopRequestedAt,
               });
               throw conflict(error.message, { code: "adapter_stop_pending", runId: run.id });

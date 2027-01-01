@@ -18,6 +18,24 @@ describe("derivePausedAgentBanner", () => {
     expect(derivePausedAgentBanner([])).toBeNull();
   });
 
+  it("derives the all-paused banner immediately from dashboard summary counts while excluding setup drafts", () => {
+    expect(
+      derivePausedAgentBanner(undefined, { active: 0, running: 0, paused: 4, error: 0, setupPaused: 0 }),
+    ).toEqual({ kind: "all-paused" });
+    expect(
+      derivePausedAgentBanner(undefined, { active: 0, running: 0, paused: 2, error: 0, setupPaused: 2 }),
+    ).toBeNull();
+    expect(
+      derivePausedAgentBanner(undefined, { active: 0, running: 0, paused: 4, error: 0 }),
+    ).toBeNull();
+    expect(
+      derivePausedAgentBanner(undefined, { active: 1, running: 0, paused: 3, error: 0, setupPaused: 0 }),
+    ).toBeNull();
+    expect(
+      derivePausedAgentBanner(undefined, { active: 0, running: 0, paused: 0, error: 0, setupPaused: 0 }),
+    ).toBeNull();
+  });
+
   it("prefers the imported banner and lists only import-paused agents", () => {
     const banner = derivePausedAgentBanner([
       agent({ id: "a", status: "paused", pauseReason: "import" }),

@@ -33,6 +33,7 @@ import { toolAccessService } from "../../services/tool-access.js";
 import { toolAccessRoutes } from "../../routes/tool-access.js";
 import { errorHandler } from "../../middleware/index.js";
 import type { PaperclipCloudConnector } from "../../services/oauth-broker-types.js";
+import { pluginOAuthBrokerId } from "../../services/oauth-broker-plugin.js";
 
 export const REFRESH_TOKEN = "gmail-refresh-token-do-not-log";
 
@@ -53,6 +54,7 @@ export function fakeConnector(companyId: string, userId: string) {
     profile: "gmail.draft" as const,
   };
   return {
+    brokerId: pluginOAuthBrokerId("paperclip.cloud-connectors"),
     getCapabilities: vi.fn(async () => ["gmail.draft" as const]),
     startAuthorization: vi.fn(async ({ returnState }: { returnState: string }) => ({
       authorizationUrl: `https://accounts.google.com/o/oauth2/v2/auth?state=${encodeURIComponent(returnState)}`,

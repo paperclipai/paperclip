@@ -22,6 +22,7 @@ type WireTeam = SharedTeam & {
   agentCount?: number;
   lowTrustAgentCount?: number;
   currentActorRole?: "lead" | "member" | null;
+  subjectRole?: "lead" | "member" | null;
 };
 
 type WireTeamMember = SharedTeamMember & {
@@ -43,20 +44,36 @@ function toNullableIsoString(value: Date | string | null | undefined): string | 
 }
 
 function toTeamSummary(row: WireTeam): TeamSummary {
-  const humanCount = row.humanCount ?? 0;
-  const agentCount = row.agentCount ?? 0;
+  const hasBreakdown = row.humanCount !== undefined || row.agentCount !== undefined;
+  const humanCount = hasBreakdown ? (row.humanCount ?? 0) : (row.memberCount ?? 0);
+  const agentCount = hasBreakdown ? (row.agentCount ?? 0) : 0;
   const lowTrustAgentCount = row.lowTrustAgentCount ?? 0;
-  const memberCount = row.memberCount ?? humanCount + agentCount;
+  const standardTrustAgentCount =
+    row.standardTrustAgentCount ?? Math.max(0, agentCount - lowTrustAgentCount);
+  const agentTrustPosture =
+    row.agentTrustPosture ??
+    (standardTrustAgentCount === 0 && lowTrustAgentCount === 0
+      ? "empty"
+      : standardTrustAgentCount > 0 && lowTrustAgentCount > 0
+        ? "mixed"
+        : lowTrustAgentCount > 0
+          ? "low_trust"
+          : "standard");
   return {
     id: row.id,
     companyId: row.companyId,
     name: row.name,
     slug: row.slug,
+    description: row.description ?? null,
     defaultVisibility: row.defaultResourceVisibility,
     isLowTrustPod: lowTrustAgentCount > 0,
-    humanCount: humanCount || memberCount,
+    agentTrustPosture,
+    humanCount,
     agentCount,
+    standardTrustAgentCount,
     lowTrustAgentCount,
+    currentActorRole: row.currentActorRole ?? null,
+    subjectRole: row.subjectRole ?? null,
     archivedAt: toNullableIsoString(row.archivedAt),
     createdAt: toIsoString(row.createdAt),
     updatedAt: toIsoString(row.updatedAt),
@@ -87,11 +104,18 @@ function encodeCompanyTeamsBase(companyId: string): string {
 export const teamsApi = {
   list: async (
     companyId: string,
-    opts?: { includeArchived?: boolean; breakGlass?: boolean } & RequestOptions,
+    opts?: {
+      includeArchived?: boolean;
+      subjectType?: "user" | "agent";
+      subjectId?: string;
+    } & RequestOptions,
   ): Promise<TeamsListResponse> => {
     const params = new URLSearchParams();
     if (opts?.includeArchived) params.set("includeArchived", "true");
-    if (opts?.breakGlass) params.set("breakGlass", "true");
+    if (opts?.subjectType && opts?.subjectId) {
+      params.set("subjectType", opts.subjectType);
+      params.set("subjectId", opts.subjectId);
+    }
     const qs = params.toString();
     const rows = await api.get<WireTeam[]>(
       `${encodeCompanyTeamsBase(companyId)}${qs ? `?${qs}` : ""}`,
@@ -112,15 +136,12 @@ export const teamsApi = {
   get: async (
     companyId: string,
     teamId: string,
-    opts?: { breakGlass?: boolean } & RequestOptions,
+    opts?: RequestOptions,
   ): Promise<TeamDetail> => {
-    const params = new URLSearchParams();
-    if (opts?.breakGlass) params.set("breakGlass", "true");
-    const qs = params.toString();
     const base = `${encodeCompanyTeamsBase(companyId)}/${encodeURIComponent(teamId)}`;
     const [teamRow, memberRows] = await Promise.all([
-      api.get<WireTeam>(`${base}${qs ? `?${qs}` : ""}`, opts),
-      api.get<WireTeamMember[]>(`${base}/members${qs ? `?${qs}` : ""}`, opts),
+      api.get<WireTeam>(base, opts),
+      api.get<WireTeamMember[]>(`${base}/members`, opts),
     ]);
     const members = Array.isArray(memberRows) ? memberRows.map(toTeamMember) : [];
     const humanCount = members.filter((member) => member.principalType === "user").length;
@@ -190,11 +211,10 @@ export const teamsApi = {
   listMembers: async (
     companyId: string,
     teamId: string,
-    opts?: { breakGlass?: boolean } & RequestOptions,
+    opts?: RequestOptions,
   ): Promise<TeamMember[]> => {
-    const query = opts?.breakGlass ? "?breakGlass=true" : "";
     const rows = await api.get<WireTeamMember[]>(
-      `${encodeCompanyTeamsBase(companyId)}/${encodeURIComponent(teamId)}/members${query}`,
+      `${encodeCompanyTeamsBase(companyId)}/${encodeURIComponent(teamId)}/members`,
       opts,
     );
     return Array.isArray(rows) ? rows.map(toTeamMember) : [];

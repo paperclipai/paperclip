@@ -5,13 +5,15 @@ import { activityLog, companies, companySkills, companySkillSources, documents, 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
 import { documentService } from "../documents.js";
+import { documentAnnotationService } from "../document-annotations.js";
+import { createDocumentAnchorSelector, projectMarkdownToText, resolveProjectionRange } from "@paperclipai/shared";
 import { createArtifactInstaller, createPluginArtifactInstaller } from "./artifact-transfer.js";
 import { SemanticToolOutcomeUnknownError } from "../../vendor/paperclip-runner/index.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 
 // The authority binds the run with one joined heartbeat_runs/issues/agents read.
 const RUN_BIND = /from "heartbeat_runs" inner join "issues"/;
-const isAuthorityBind = (query: string) => RUN_BIND.test(query) && !/ for update/.test(query);
+const isAuthorityBind = (query: string) => RUN_BIND.test(query) && !/ for (?:no key )?update/.test(query);
 
 describe("runner tool query budget", () => {
   let server: Awaited<ReturnType<typeof startRunnerApiTestServer>>;
@@ -286,6 +288,24 @@ describe("runner tool query budget", () => {
     const document = await execute("read_task_document", { taskId: f.issueId, key: "notes" });
     expect(document.result).toMatchObject({ ok: true, status: 200, data: { key: "notes" } });
     expect(document.queries.filter(query => isAuthorityBind(query))).toHaveLength(2);
+  });
+
+  it("gives a task document read the text of its open review comments", async () => {
+    const { f, execute } = await measuredAuthority();
+    const document = (await documentService(server.db).getIssueDocumentByKey(f.issueId, "notes", { companyId: f.companyId }))!;
+    const projection = projectMarkdownToText(document.body!);
+    const start = projection.text.indexOf("silver-wren");
+    await documentAnnotationService(server.db).createThread(f.issueId, "notes", {
+      baseRevisionId: document.latestRevisionId!, baseRevisionNumber: document.latestRevisionNumber!,
+      selector: createDocumentAnchorSelector(projection, resolveProjectionRange(projection, start, start + "silver-wren".length)!),
+      body: "Say that the code is for the whole team, not per person.",
+    }, { actorType: "user", actorId: "reviewer", userId: "reviewer" });
+
+    const { result } = await execute("read_task_document", { taskId: f.issueId, key: "notes" });
+    expect(result.data.annotations).toEqual([expect.objectContaining({
+      selectedText: "silver-wren",
+      comments: [expect.objectContaining({ body: "Say that the code is for the whole team, not per person." })],
+    })]);
   });
 
   it("does not re-bind a saved API read before its immediately granted capture slot", async () => {

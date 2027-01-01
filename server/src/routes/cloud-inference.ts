@@ -10,7 +10,7 @@ import {
   getDefaultCloudTrialInferenceController,
   type CloudTrialInferenceController,
 } from "../services/cloud-trial-inference.js";
-import { trackCloudPostHogEvent, trackCloudTrialExposure } from "../telemetry.js";
+import { emitServerTelemetryPluginEvent, trackCloudTrialExposure } from "../telemetry.js";
 import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
 
 /**
@@ -83,7 +83,7 @@ export function cloudInferenceRoutes(
           err instanceof HttpError
             ? `http_${err.status}`
             : "unexpected_error";
-        trackCloudPostHogEvent(
+        void emitServerTelemetryPluginEvent(
           "cloud_trial.migration_failed",
           {
             provider: req.body?.provider ?? "unknown",
@@ -118,7 +118,7 @@ export function cloudInferenceRoutes(
           onboardingVariantOverride: effective.onboardingVariant,
         });
       } else if (body.event === "modal_shown") {
-        trackCloudPostHogEvent(
+        void emitServerTelemetryPluginEvent(
           "cloud_trial.modal_shown",
           {
             trial_agent_count: body.trialAgentCount,

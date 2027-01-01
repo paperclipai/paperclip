@@ -69,6 +69,7 @@ export function installLocalOperatorFetch(target: typeof globalThis = globalThis
 /** The only sockets that authenticate with the operator token. Others never receive it. */
 const OPERATOR_SOCKET_PATHS = [
   /^\/api\/companies\/[^/]+\/events\/ws$/,
+  /^\/api\/companies\/[^/]+\/documents\/[^/]+\/live$/,
   /^\/api\/plugins\/[^/]+\/api\//,
 ];
 

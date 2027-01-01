@@ -23,6 +23,7 @@ import {
   documentAnnotationThreads,
   documentRevisions,
   documents,
+  executionWorkspaces,
   externalObjectMentions,
   externalObjects,
   folders,
@@ -42,6 +43,8 @@ import {
   principalPermissionGrants,
   projects,
   routines,
+  teamMembers,
+  teams,
 } from "@paperclipai/db";
 import {
   ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY,
@@ -71,7 +74,6 @@ import { createCoordinatedTasks } from "../services/coordination/frontier.js";
 import { resolveRecordServiceActorFromAuthorizationActor } from "../services/records/common.js";
 import { routineService } from "../services/routines.js";
 import { heartbeatService } from "../services/heartbeat.js";
-import { LOW_TRUST_QUARANTINED_BODY } from "../services/source-trust.js";
 import { uniqueIssuePrefix } from "./helpers/issue-prefix.js";
 
 const externalTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_LOW_TRUST_TEST_DATABASE_URL");
@@ -398,53 +400,6 @@ async function snapshot(db: Db) {
     runs: runRows,
     activity: activityRows,
   };
-}
-
-async function createQuarantinedContinuationSummary(
-  db: Db,
-  fixture: Fixture,
-  issueId: string,
-) {
-  const sourceTrust = {
-    preset: LOW_TRUST_REVIEW_PRESET,
-    disposition: "quarantined" as const,
-    sourceIssueId: fixture.issues.assignedReview.id,
-    sourceRunId: fixture.runs.lowTrust.id,
-    sourceAgentId: fixture.agents.lowTrust.id,
-  };
-  const [document] = await db
-    .insert(documents)
-    .values({
-      companyId: fixture.company.id,
-      title: "Continuation Summary",
-      latestBody: `Continuation must not leak ${fixture.canaries.raw}`,
-      createdByAgentId: fixture.agents.lowTrust.id,
-      updatedByAgentId: fixture.agents.lowTrust.id,
-      sourceTrust,
-    })
-    .returning();
-  const [revision] = await db
-    .insert(documentRevisions)
-    .values({
-      companyId: fixture.company.id,
-      documentId: document!.id,
-      revisionNumber: 1,
-      title: "Continuation Summary",
-      body: `Continuation must not leak ${fixture.canaries.raw}`,
-      createdByAgentId: fixture.agents.lowTrust.id,
-    })
-    .returning();
-  await db
-    .update(documents)
-    .set({ latestRevisionId: revision!.id })
-    .where(eq(documents.id, document!.id));
-  await db.insert(issueDocuments).values({
-    companyId: fixture.company.id,
-    issueId,
-    documentId: document!.id,
-    key: ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY,
-  });
-  return document!;
 }
 
 async function seedLowTrustFixture(db: Db) {
@@ -957,8 +912,11 @@ describeEmbeddedPostgres(
       await db.delete(companyMemberships);
       await db.delete(authUsers);
       await db.delete(routines);
+      await db.delete(executionWorkspaces);
       await db.delete(folders);
       await db.delete(projects);
+      await db.delete(teamMembers);
+      await db.delete(teams);
       await db.delete(goals);
       await db.delete(agents);
       await deleteCompanySkillsAfterLateHeartbeatWritesDrain(db);
@@ -996,7 +954,6 @@ describeEmbeddedPostgres(
       const reply = await request(directedAgent).post(`/api/issues/${created.body.id}/comments`)
         .send({ body: "I can work on this human-directed task" });
       expect(reply.status, JSON.stringify(reply.body)).toBe(201);
-      expect(reply.body.sourceTrust).toMatchObject({ preset: LOW_TRUST_REVIEW_PRESET, disposition: "quarantined" });
       const updated = await request(directedAgent).patch(`/api/issues/${created.body.id}`)
         .send({ description: "Completed the requested analysis" });
       expect(updated.status, JSON.stringify(updated.body)).toBe(200);
@@ -1102,13 +1059,6 @@ describeEmbeddedPostgres(
         .post(`/api/issues/${fixture.issues.assignedReview.id}/comments`)
         .send({ body: `review note ${fixture.canaries.raw}` });
       expect(comment.status, JSON.stringify(comment.body)).toBe(201);
-      expect(comment.body.sourceTrust).toMatchObject({
-        preset: LOW_TRUST_REVIEW_PRESET,
-        disposition: "quarantined",
-        sourceIssueId: fixture.issues.assignedReview.id,
-        sourceRunId: fixture.runs.lowTrust.id,
-        sourceAgentId: fixture.agents.lowTrust.id,
-      });
 
       const document = await request(app)
         .put(
@@ -1116,10 +1066,6 @@ describeEmbeddedPostgres(
         )
         .send({ format: "markdown", body: `notes ${fixture.canaries.raw}` });
       expect(document.status, JSON.stringify(document.body)).toBe(201);
-      expect(document.body.sourceTrust).toMatchObject({
-        preset: LOW_TRUST_REVIEW_PRESET,
-        disposition: "quarantined",
-      });
 
       const workProduct = await request(app)
         .post(`/api/issues/${fixture.issues.assignedReview.id}/work-products`)
@@ -1131,10 +1077,6 @@ describeEmbeddedPostgres(
           summary: `artifact ${fixture.canaries.raw}`,
         });
       expect(workProduct.status, JSON.stringify(workProduct.body)).toBe(201);
-      expect(workProduct.body.sourceTrust).toMatchObject({
-        preset: LOW_TRUST_REVIEW_PRESET,
-        disposition: "quarantined",
-      });
     });
 
     it("preserves direct-parent reporting while default-opening visible standard-trust writes", async () => {
@@ -2038,253 +1980,7 @@ describeEmbeddedPostgres(
       expect(JSON.stringify(lowTrust.headers)).not.toContain(hiddenId);
     });
 
-    it("redacts quarantined low-trust output from higher-trust wake and continuation contexts", async () => {
-      const fixture = await seedLowTrustFixture(db);
-      const lowTrustApp = createApp(db, agentActor(fixture));
-      const standardApp = createApp(
-        db,
-        agentActor(fixture, fixture.agents.standard.id),
-      );
-      const gateway = await createControlledGatewayServer();
-      const heartbeat = heartbeatService(db, {
-        runtimeEnv: {
-          ...process.env,
-          PAPERCLIP_IN_WORKTREE: "false",
-          PAPERCLIP_DATABASE_RESTORE_IN_PROGRESS: "false",
-          PAPERCLIP_RESTORE_IN_PROGRESS: "false",
-        },
-      });
-
-      try {
-        await db
-          .update(issues)
-          .set({
-            visibility: "private",
-            privacyRootIssueId: fixture.issues.assignedReview.id,
-          })
-          .where(eq(issues.id, fixture.issues.assignedReview.id));
-        const comment = await request(lowTrustApp)
-          .post(`/api/issues/${fixture.issues.assignedReview.id}/comments`)
-          .send({
-            body: `malicious result ${fixture.canaries.raw}`,
-          });
-        expect(comment.status, JSON.stringify(comment.body)).toBe(201);
-        await db
-          .update(issueComments)
-          .set({
-            metadata: canaryCommentMetadata(fixture.canaries.raw),
-            presentation: canaryCommentPresentation(fixture.canaries.raw),
-          })
-          .where(eq(issueComments.id, comment.body.id));
-
-        await createQuarantinedContinuationSummary(
-          db,
-          fixture,
-          fixture.issues.reviewRoot.id,
-        );
-
-        const lowTrustContext = await request(lowTrustApp)
-          .get(
-            `/api/issues/${fixture.issues.assignedReview.id}/heartbeat-context`,
-          )
-          .query({ wakeCommentId: comment.body.id });
-        expect(
-          lowTrustContext.status,
-          JSON.stringify(lowTrustContext.body),
-        ).toBe(200);
-        expect(JSON.stringify(lowTrustContext.body.wakeComment)).toContain(
-          fixture.canaries.raw,
-        );
-
-        // Higher-trust wakes may only hydrate comments on the exact task. Seed a
-        // quarantined same-task comment to preserve the raw-output redaction
-        // assertion without relying on a cross-task comment lookup.
-        const scopedComment = await db
-          .insert(issueComments)
-          .values({
-            companyId: fixture.company.id,
-            issueId: fixture.issues.reviewRoot.id,
-            authorAgentId: fixture.agents.lowTrust.id,
-            createdByRunId: fixture.runs.lowTrust.id,
-            body: `malicious scoped result ${fixture.canaries.raw}`,
-            metadata: canaryCommentMetadata(fixture.canaries.raw),
-            presentation: canaryCommentPresentation(fixture.canaries.raw),
-            sourceTrust: {
-              preset: LOW_TRUST_REVIEW_PRESET,
-              disposition: "quarantined",
-              sourceIssueId: fixture.issues.assignedReview.id,
-              sourceRunId: fixture.runs.lowTrust.id,
-              sourceAgentId: fixture.agents.lowTrust.id,
-            },
-          })
-          .returning()
-          .then((rows) => rows[0]!);
-
-        const higherTrustContext = await request(standardApp).get(
-          `/api/issues/${fixture.issues.reviewRoot.id}/heartbeat-context`,
-        );
-        expect(
-          higherTrustContext.status,
-          JSON.stringify(higherTrustContext.body),
-        ).toBe(200);
-        expect(higherTrustContext.body.continuationSummary).toMatchObject({
-          body: LOW_TRUST_QUARANTINED_BODY,
-          sourceTrust: {
-            preset: LOW_TRUST_REVIEW_PRESET,
-            disposition: "quarantined",
-            sourceIssueId: fixture.issues.assignedReview.id,
-            sourceRunId: fixture.runs.lowTrust.id,
-            sourceAgentId: fixture.agents.lowTrust.id,
-          },
-        });
-        expectNoCanary(higherTrustContext.body, fixture.canaries.raw);
-
-        const bogusRunStandardApp = createApp(db, {
-          ...agentActor(fixture, fixture.agents.standard.id),
-          runId: randomUUID(),
-        });
-        const bogusRunContext = await request(bogusRunStandardApp).get(
-          `/api/issues/${fixture.issues.reviewRoot.id}/heartbeat-context`,
-        );
-        expect(
-          bogusRunContext.status,
-          JSON.stringify(bogusRunContext.body),
-        ).toBe(200);
-        expect(bogusRunContext.body.continuationSummary).toMatchObject({
-          body: LOW_TRUST_QUARANTINED_BODY,
-          sourceTrust: {
-            preset: LOW_TRUST_REVIEW_PRESET,
-            disposition: "quarantined",
-          },
-        });
-        expectNoCanary(bogusRunContext.body, fixture.canaries.raw);
-
-        await db
-          .update(heartbeatRuns)
-          .set({
-            status: "succeeded",
-            finishedAt: new Date(),
-            updatedAt: new Date(),
-          })
-          .where(eq(heartbeatRuns.id, fixture.runs.standard.id));
-        await db
-          .update(agents)
-          .set({
-            status: "idle",
-            adapterType: "openclaw_gateway",
-            adapterConfig: {
-              url: gateway.url,
-              headers: {
-                "x-openclaw-token": "gateway-token",
-              },
-              payloadTemplate: {
-                message: "wake now",
-              },
-              waitTimeoutMs: 2_000,
-            },
-            runtimeConfig: { heartbeat: { wakeOnDemand: true } },
-          })
-          .where(eq(agents.id, fixture.agents.standard.id));
-        await db
-          .update(heartbeatRuns)
-          .set({
-            status: "succeeded",
-            finishedAt: new Date("2026-05-14T12:02:00.000Z"),
-          })
-          .where(eq(heartbeatRuns.id, fixture.runs.standard.id));
-
-        const run = await heartbeat.wakeup(fixture.agents.standard.id, {
-          source: "automation",
-          triggerDetail: "system",
-          reason: "issue_commented",
-          payload: {
-            issueId: fixture.issues.reviewRoot.id,
-            commentId: scopedComment.id,
-          },
-          contextSnapshot: {
-            issueId: fixture.issues.reviewRoot.id,
-            taskId: fixture.issues.reviewRoot.id,
-            wakeCommentId: scopedComment.id,
-            wakeCommentIds: [scopedComment.id],
-            wakeReason: "issue_commented",
-            livenessContinuationAttempt: 1,
-            livenessContinuationMaxAttempts: 2,
-            livenessContinuationSourceRunId: fixture.runs.lowTrust.id,
-            livenessContinuationState: "quarantined_low_trust_handoff",
-            livenessContinuationReason:
-              "Low-trust review output requires sanitized follow-up.",
-            livenessContinuationInstruction:
-              "Continue from the sanitized quarantine stub only.",
-          },
-          requestedByActorType: "system",
-          requestedByActorId: null,
-        });
-
-        expect(run).not.toBeNull();
-        await waitFor(() => gateway.getAgentPayloads().length === 1, 30_000);
-        const payload = gateway.getAgentPayloads()[0] ?? {};
-        // The gateway rejects unknown root params, so the wake context rides in the
-        // generated message rather than a top-level `paperclip` field.
-        expect(payload.paperclip).toBeUndefined();
-        const wake = await readGatewayWakePayload(payload);
-        // Security-critical: low-trust quarantined output is redacted to the sanitized
-        // stub before it reaches the higher-trust wake/continuation context. The raw
-        // body must never appear (asserted by expectNoCanary below). The sourceTrust
-        // provenance is intentionally not carried in the agent-facing message form; its
-        // recording is covered by the route-response assertions earlier in this suite.
-        expect(wake).toMatchObject({
-          reason: "issue_commented",
-          issue: {
-            id: fixture.issues.reviewRoot.id,
-            title: fixture.issues.reviewRoot.title,
-          },
-          latestCommentId: scopedComment.id,
-          commentIds: [scopedComment.id],
-          comments: [
-            {
-              id: scopedComment.id,
-              issueId: fixture.issues.reviewRoot.id,
-              body: LOW_TRUST_QUARANTINED_BODY,
-            },
-          ],
-          continuationSummary: {
-            body: LOW_TRUST_QUARANTINED_BODY,
-          },
-          livenessContinuation: {
-            attempt: 1,
-            maxAttempts: 2,
-            sourceRunId: fixture.runs.lowTrust.id,
-            state: "quarantined_low_trust_handoff",
-            reason: "Low-trust review output requires sanitized follow-up.",
-            instruction: "Continue from the sanitized quarantine stub only.",
-          },
-        });
-        expect(String(payload.message ?? "")).toContain(
-          "## Paperclip Wake Payload",
-        );
-        expect(String(payload.message ?? "")).toContain(LOW_TRUST_QUARANTINED_BODY);
-        expect(String(payload.message ?? "")).toContain("Continue from the sanitized quarantine stub only.");
-        expectNoCanary(payload, fixture.canaries.raw);
-        gateway.releaseFirstWait();
-        await waitFor(async () => {
-          const status = await db
-            .select({ status: heartbeatRuns.status })
-            .from(heartbeatRuns)
-            .where(eq(heartbeatRuns.id, run!.id))
-            .then((rows) => rows[0]?.status ?? null);
-          return (
-            status === "succeeded" ||
-            status === "failed" ||
-            status === "cancelled"
-          );
-        }, 30_000);
-      } finally {
-        gateway.releaseFirstWait();
-        await gateway.close();
-      }
-    }, 120_000);
-
-    it("keeps board positive controls for issue-linked approvals and sanitized promotion", async () => {
+    it("keeps board positive controls for issue-linked approvals", async () => {
       const fixture = await seedLowTrustFixture(db);
       const app = createApp(db, boardActor(fixture));
 
@@ -2295,627 +1991,19 @@ describeEmbeddedPostgres(
       expect(JSON.stringify(approvalsRes.body)).toContain(
         fixture.canaries.approval,
       );
-
-      const [rawProduct] = await db
-        .insert(issueWorkProducts)
-        .values({
-          companyId: fixture.company.id,
-          projectId: fixture.projects.allowed.id,
-          issueId: fixture.issues.assignedReview.id,
-          type: "artifact",
-          provider: "test",
-          title: "Quarantined raw artifact",
-          status: "active",
-          summary: fixture.canaries.raw,
-          sourceTrust: {
-            preset: LOW_TRUST_REVIEW_PRESET,
-            disposition: "quarantined",
-            sourceIssueId: fixture.issues.assignedReview.id,
-            sourceRunId: fixture.runs.lowTrust.id,
-            sourceAgentId: fixture.agents.lowTrust.id,
-          },
-        })
-        .returning();
-
-      const [otherCompany] = await db
-        .insert(companies)
-        .values({
-          name: "Foreign low-trust source",
-          issuePrefix: uniqueIssuePrefix("FGN"),
-          defaultResponsibleUserId: "board-user",
-        })
-        .returning();
-      const [foreignIssue] = await db
-        .insert(issues)
-        .values({
-          companyId: otherCompany!.id,
-          parentId: fixture.issues.assignedReview.id,
-          title: "Foreign quarantined issue",
-          status: "done",
-          priority: "medium",
-          sourceTrust: {
-            preset: LOW_TRUST_REVIEW_PRESET,
-            disposition: "quarantined",
-            sourceIssueId: fixture.issues.assignedReview.id,
-            sourceRunId: fixture.runs.lowTrust.id,
-            sourceAgentId: fixture.agents.lowTrust.id,
-          },
-        })
-        .returning();
-
-      const rejectedPromotion = await request(app)
-        .post(
-          `/api/issues/${fixture.issues.assignedReview.id}/low-trust/promotions`,
-        )
-        .send({
-          sourceArtifactKind: "issue",
-          sourceArtifactId: foreignIssue!.id,
-          title: "Rejected foreign issue",
-          summary: "Should not promote across company boundaries.",
-        });
-      expect(
-        rejectedPromotion.status,
-        JSON.stringify(rejectedPromotion.body),
-      ).toBe(404);
-      expect(rejectedPromotion.body.error).toBe(
-        "Low-trust source artifact not found",
-      );
-
-      const promotion = await request(app)
-        .post(
-          `/api/issues/${fixture.issues.assignedReview.id}/low-trust/promotions`,
-        )
-        .send({
-          sourceArtifactKind: "work_product",
-          sourceArtifactId: rawProduct!.id,
-          title: "Sanitized finding",
-          summary: "Sanitized summary without raw instructions.",
-        });
-      expect(promotion.status, JSON.stringify(promotion.body)).toBe(201);
-      expect(promotion.body.sourceTrust).toMatchObject({
-        preset: LOW_TRUST_REVIEW_PRESET,
-        disposition: "promoted",
-        sourceIssueId: fixture.issues.assignedReview.id,
-        promotedFrom: {
-          artifactKind: "work_product",
-          artifactId: rawProduct!.id,
-          issueId: fixture.issues.assignedReview.id,
-        },
-        promotedByActorType: "user",
-        promotedByActorId: "board-user",
-      });
-      expect(promotion.body).toMatchObject({
-        externalId: rawProduct!.id,
-        metadata: {
-          promotion: {
-            sourceArtifactKind: "work_product",
-            sourceArtifactId: rawProduct!.id,
-          },
-        },
-        createdByRunId: null,
-      });
-      expect(typeof promotion.body.sourceTrust.promotedAt).toBe("string");
-      expectNoCanary(promotion.body, fixture.canaries.raw);
-
-      const [promotedSource] = await db
-        .select({ sourceTrust: issueWorkProducts.sourceTrust })
-        .from(issueWorkProducts)
-        .where(eq(issueWorkProducts.id, rawProduct!.id));
-      expect(promotedSource?.sourceTrust).toMatchObject({
-        preset: LOW_TRUST_REVIEW_PRESET,
-        disposition: "promoted",
-        promotedFrom: {
-          artifactKind: "work_product",
-          artifactId: rawProduct!.id,
-          issueId: fixture.issues.assignedReview.id,
-        },
-        promotedByActorType: "user",
-        promotedByActorId: "board-user",
-      });
-
-      const duplicatePromotion = await request(app)
-        .post(
-          `/api/issues/${fixture.issues.assignedReview.id}/low-trust/promotions`,
-        )
-        .send({
-          sourceArtifactKind: "work_product",
-          sourceArtifactId: rawProduct!.id,
-          title: "Duplicate sanitized finding",
-          summary: "Should not create another promoted artifact.",
-        });
-      expect(
-        duplicatePromotion.status,
-        JSON.stringify(duplicatePromotion.body),
-      ).toBe(422);
-      expect(duplicatePromotion.body.error).toBe(
-        "Source artifact is not quarantined low-trust output",
-      );
-
-      const productsForSource = await db
-        .select({ id: issueWorkProducts.id })
-        .from(issueWorkProducts)
-        .where(eq(issueWorkProducts.externalId, rawProduct!.id));
-      expect(productsForSource).toHaveLength(1);
-    });
-
-    it("outbound quarantine hides quarantined tasks from standard agents until a board user promotes them", async () => {
-      const fixture = await seedLowTrustFixture(db);
-      const standardApp = createApp(
-        db,
-        agentActor(fixture, fixture.agents.standard.id),
-      );
-      const lowTrustApp = createApp(db, agentActor(fixture));
-      const boardApp = createApp(db, boardActor(fixture));
-      const quarantinedIssueId = randomUUID();
-      const canary = `QUARANTINE_OUTBOUND_${randomUUID()}`;
-
-      await db.insert(issues).values({
-        id: quarantinedIssueId,
-        companyId: fixture.company.id,
-        projectId: fixture.projects.allowed.id,
-        title: `Quarantined community bug ${canary}`,
-        description: `Untrusted Discord report ${canary}`,
-        status: "todo",
-        priority: "medium",
-        createdByAgentId: fixture.agents.lowTrust.id,
-        assigneeAgentId: fixture.agents.lowTrust.id,
-        sourceTrust: {
-          preset: LOW_TRUST_REVIEW_PRESET,
-          disposition: "quarantined",
-          sourceIssueId: quarantinedIssueId,
-          sourceRunId: fixture.runs.lowTrust.id,
-          sourceAgentId: fixture.agents.lowTrust.id,
-        },
-      });
-
-      const [quarantinedComment] = await db
-        .insert(issueComments)
-        .values({
-          companyId: fixture.company.id,
-          issueId: quarantinedIssueId,
-          authorAgentId: fixture.agents.lowTrust.id,
-          createdByRunId: fixture.runs.lowTrust.id,
-          body: `Raw low-trust comment ${canary}`,
-          sourceTrust: {
-            preset: LOW_TRUST_REVIEW_PRESET,
-            disposition: "quarantined",
-            sourceIssueId: quarantinedIssueId,
-            sourceRunId: fixture.runs.lowTrust.id,
-            sourceAgentId: fixture.agents.lowTrust.id,
-          },
-        })
-        .returning();
-
-      // Standard agent cannot list, read, inspect comments, comment on, patch, or promote the quarantined task.
-      const standardListBefore = await request(standardApp).get(
-        `/api/companies/${fixture.company.id}/issues`,
-      );
-      expect(standardListBefore.status).toBe(200);
-      expect(
-        standardListBefore.body.map((item: { id: string }) => item.id),
-      ).not.toContain(quarantinedIssueId);
-
-      const standardGetBefore = await request(standardApp).get(
-        `/api/issues/${quarantinedIssueId}`,
-      );
-      expect(standardGetBefore.status).toBe(404);
-
-      const standardCommentsBefore = await request(standardApp).get(
-        `/api/issues/${quarantinedIssueId}/comments`,
-      );
-      expect(standardCommentsBefore.status).toBe(404);
-
-      const standardCommentWriteBefore = await request(standardApp)
-        .post(`/api/issues/${quarantinedIssueId}/comments`)
-        .send({ body: "Standard agent should not be able to comment" });
-      expect([403, 404]).toContain(standardCommentWriteBefore.status);
-
-      const standardPatchBefore = await request(standardApp)
-        .patch(`/api/issues/${quarantinedIssueId}`)
-        .send({ status: "in_progress" });
-      expect([403, 404]).toContain(standardPatchBefore.status);
-
-      const standardPromoteBefore = await request(standardApp)
-        .post(`/api/issues/${quarantinedIssueId}/low-trust/promotions`)
-        .send({
-          sourceArtifactKind: "issue",
-          sourceArtifactId: quarantinedIssueId,
-          title: "Unauthorized promotion",
-          summary: "Standard agent cannot see or promote quarantined tasks",
-        });
-      expect([403, 404]).toContain(standardPromoteBefore.status);
-
-      // Scoped skill_test key for a standard agent cannot bypass quarantine either.
-      const skillTestApp = createApp(db, skillTestActor(fixture, quarantinedIssueId));
-      const skillTestGet = await request(skillTestApp).get(`/api/issues/${quarantinedIssueId}`);
-      expect(skillTestGet.status).toBe(404);
-      const skillTestComment = await request(skillTestApp)
-        .post(`/api/issues/${quarantinedIssueId}/comments`)
-        .send({ body: "Skill test key should not bypass quarantine" });
-      expect([403, 404]).toContain(skillTestComment.status);
-
-      // Low-trust agent within its boundary can still list, read, and inspect raw comments.
-      const lowTrustList = await request(lowTrustApp).get(
-        `/api/companies/${fixture.company.id}/issues`,
-      );
-      expect(lowTrustList.status).toBe(200);
-      expect(
-        lowTrustList.body.map((item: { id: string }) => item.id),
-      ).toContain(quarantinedIssueId);
-
-      const lowTrustGet = await request(lowTrustApp).get(
-        `/api/issues/${quarantinedIssueId}`,
-      );
-      expect(lowTrustGet.status).toBe(200);
-
-      const lowTrustComments = await request(lowTrustApp).get(
-        `/api/issues/${quarantinedIssueId}/comments`,
-      );
-      expect(lowTrustComments.status).toBe(200);
-      expect(lowTrustComments.body[0]?.body).toContain(canary);
-
-      // Board user sees the quarantined issue and promotes it out of quarantine.
-      const boardGet = await request(boardApp).get(
-        `/api/issues/${quarantinedIssueId}`,
-      );
-      expect(boardGet.status).toBe(200);
-      expect(boardGet.body.sourceTrust?.disposition).toBe("quarantined");
-
-      const boardPromote = await request(boardApp)
-        .post(`/api/issues/${quarantinedIssueId}/low-trust/promotions`)
-        .send({
-          sourceArtifactKind: "issue",
-          sourceArtifactId: quarantinedIssueId,
-          title: "Reviewed community bug",
-          summary: "Human reviewed and promoted this task.",
-        });
-      expect(boardPromote.status, JSON.stringify(boardPromote.body)).toBe(201);
-
-      // After human promotion, standard agent can list, read, and comment on the issue,
-      // while unpromoted quarantined comments remain redacted.
-      const standardListAfter = await request(standardApp).get(
-        `/api/companies/${fixture.company.id}/issues`,
-      );
-      expect(standardListAfter.status).toBe(200);
-      expect(
-        standardListAfter.body.map((item: { id: string }) => item.id),
-      ).toContain(quarantinedIssueId);
-
-      const standardGetAfter = await request(standardApp).get(
-        `/api/issues/${quarantinedIssueId}`,
-      );
-      expect(standardGetAfter.status).toBe(200);
-
-      const standardCommentsAfter = await request(standardApp).get(
-        `/api/issues/${quarantinedIssueId}/comments`,
-      );
-      expect(standardCommentsAfter.status).toBe(200);
-      const seenComment = standardCommentsAfter.body.find(
-        (c: { id: string }) => c.id === quarantinedComment!.id,
-      );
-      expect(seenComment?.body).toBe(LOW_TRUST_QUARANTINED_BODY);
-      expectNoCanary(standardCommentsAfter.body, canary);
-
-      const standardCommentWriteAfter = await request(standardApp)
-        .post(`/api/issues/${quarantinedIssueId}/comments`)
-        .send({ body: "Promoted task is now visible to standard agents." });
-      expect(
-        standardCommentWriteAfter.status,
-        JSON.stringify(standardCommentWriteAfter.body),
-      ).toBe(201);
-    });
-
-    it("outbound quarantine preserves quarantine when a board user accepts suggest_tasks proposed by a low-trust agent", async () => {
-      const fixture = await seedLowTrustFixture(db);
-      const standardApp = createApp(
-        db,
-        agentActor(fixture, fixture.agents.standard.id),
-      );
-      const boardApp = createApp(db, boardActor(fixture));
-      const chatIssueId = randomUUID();
-      const interactionId = randomUUID();
-
-      await db.insert(issues).values({
-        id: chatIssueId,
-        companyId: fixture.company.id,
-        projectId: null,
-        title: "Chat with Community Manager",
-        status: "in_progress",
-        priority: "medium",
-        createdByUserId: "board-user",
-        assigneeAgentId: fixture.agents.lowTrust.id,
-        conversationAgentId: fixture.agents.lowTrust.id,
-        conversationUserId: "board-user",
-        conversationState: "active",
-        conversationSessionGeneration: 1,
-      });
-
-      await db.insert(issueThreadInteractions).values({
-        id: interactionId,
-        companyId: fixture.company.id,
-        issueId: chatIssueId,
-        kind: "suggest_tasks",
-        status: "pending",
-        title: "Review Discord follow-up task",
-        summary: "Create this task from Discord feedback?",
-        createdByAgentId: fixture.agents.lowTrust.id,
-        sourceRunId: fixture.runs.lowTrust.id,
-        requestedResolverPolicy: "human_only",
-        effectiveResolverPolicy: "human_only",
-        resolverPolicyProvenance: "explicit",
-        effectiveResolverPolicySource: "requested",
-        payload: {
-          version: 1,
-          tasks: [
-            {
-              clientKey: "discord-shard-flake",
-              title: "Investigate intermittent failures in PR CI shard 3",
-              description: "Untrusted community hypothesis from Discord.",
-              projectId: fixture.projects.allowed.id,
-              assigneeAgentId: fixture.agents.standard.id,
-            },
-          ],
-        },
-      });
-
-      const acceptRes = await request(boardApp)
-        .post(`/api/issues/${chatIssueId}/interactions/${interactionId}/accept`)
-        .send({ selectedClientKeys: ["discord-shard-flake"] });
-      expect(acceptRes.status, JSON.stringify(acceptRes.body)).toBe(200);
-
-      const createdIssueId: string =
-        acceptRes.body.result?.createdTasks?.[0]?.issueId;
-      expect(createdIssueId).toBeTruthy();
-
-      // Standard-trust assignee must NOT be woken before human promotion.
-      const wakesBeforePromotion = await db
-        .select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
-        .from(agentWakeupRequests)
-        .where(eq(agentWakeupRequests.agentId, fixture.agents.standard.id));
-      expect(
-        wakesBeforePromotion.some(
-          (w) => (w.payload as Record<string, unknown> | null)?.issueId === createdIssueId,
-        ),
-      ).toBe(false);
-
-      const [createdRow] = await db
-        .select({ sourceTrust: issues.sourceTrust })
-        .from(issues)
-        .where(eq(issues.id, createdIssueId));
-      expect(createdRow?.sourceTrust).toMatchObject({
-        preset: LOW_TRUST_REVIEW_PRESET,
-        disposition: "quarantined",
-        sourceIssueId: createdIssueId,
-        sourceAgentId: fixture.agents.lowTrust.id,
-      });
-
-      const standardGet = await request(standardApp).get(
-        `/api/issues/${createdIssueId}`,
-      );
-      expect(standardGet.status).toBe(404);
-
-      const standardList = await request(standardApp).get(
-        `/api/companies/${fixture.company.id}/issues`,
-      );
-      expect(standardList.status).toBe(200);
-      expect(
-        standardList.body.map((item: { id: string }) => item.id),
-      ).not.toContain(createdIssueId);
-
-      const promoteRes = await request(boardApp)
-        .post(`/api/issues/${createdIssueId}/low-trust/promotions`)
-        .send({
-          sourceArtifactKind: "issue",
-          sourceArtifactId: createdIssueId,
-          title: "Promoted shard 3 investigation",
-          summary: "Reviewed by human.",
-        });
-      expect(promoteRes.status, JSON.stringify(promoteRes.body)).toBe(201);
-
-      const standardGetAfter = await request(standardApp).get(
-        `/api/issues/${createdIssueId}`,
-      );
-      expect(standardGetAfter.status).toBe(200);
-    });
-
-    it("outbound quarantine redacts quarantined comments on GET /issues/:id/comments for standard agents while keeping raw text for board users", async () => {
-      const fixture = await seedLowTrustFixture(db);
-      const standardApp = createApp(
-        db,
-        agentActor(fixture, fixture.agents.standard.id),
-      );
-      const boardApp = createApp(db, boardActor(fixture));
-      const canary = `COMMENT_REDACT_${randomUUID()}`;
-
-      const [quarantinedComment] = await db
-        .insert(issueComments)
-        .values({
-          companyId: fixture.company.id,
-          issueId: fixture.issues.reviewRoot.id,
-          authorAgentId: fixture.agents.lowTrust.id,
-          createdByRunId: fixture.runs.lowTrust.id,
-          body: `Untrusted low-trust comment ${canary}`,
-          sourceTrust: {
-            preset: LOW_TRUST_REVIEW_PRESET,
-            disposition: "quarantined",
-            sourceIssueId: fixture.issues.reviewRoot.id,
-            sourceRunId: fixture.runs.lowTrust.id,
-            sourceAgentId: fixture.agents.lowTrust.id,
-          },
-        })
-        .returning();
-
-      const quarantinedDocId = randomUUID();
-      const quarantinedRevId = randomUUID();
-      await db.insert(documents).values({
-        id: quarantinedDocId,
-        companyId: fixture.company.id,
-        title: `Untrusted doc title ${canary}`,
-        format: "markdown",
-        latestBody: `Untrusted doc body ${canary}`,
-        latestRevisionId: quarantinedRevId,
-        latestRevisionNumber: 1,
-        sourceTrust: {
-          preset: LOW_TRUST_REVIEW_PRESET,
-          disposition: "quarantined",
-          sourceIssueId: fixture.issues.reviewRoot.id,
-          sourceRunId: fixture.runs.lowTrust.id,
-          sourceAgentId: fixture.agents.lowTrust.id,
-        },
-      });
-      await db.insert(documentRevisions).values({
-        id: quarantinedRevId,
-        companyId: fixture.company.id,
-        documentId: quarantinedDocId,
-        revisionNumber: 1,
-        title: `Untrusted rev title ${canary}`,
-        format: "markdown",
-        body: `Untrusted rev body ${canary}`,
-        changeSummary: `Untrusted change summary ${canary}`,
-        createdByAgentId: fixture.agents.lowTrust.id,
-        createdByRunId: fixture.runs.lowTrust.id,
-      });
-      await db.insert(issueDocuments).values({
-        companyId: fixture.company.id,
-        issueId: fixture.issues.reviewRoot.id,
-        documentId: quarantinedDocId,
-        key: "quarantined-notes",
-      });
-
-      const standardComments = await request(standardApp).get(
-        `/api/issues/${fixture.issues.reviewRoot.id}/comments`,
-      );
-      expect(standardComments.status).toBe(200);
-      expect(
-        standardComments.body.some(
-          (c: { body: string }) => c.body === LOW_TRUST_QUARANTINED_BODY,
-        ),
-      ).toBe(true);
-      expectNoCanary(standardComments.body, canary);
-
-      const standardRecentComments = await request(standardApp).get(
-        `/api/issues/${fixture.issues.reviewRoot.id}/recent-comments`,
-      );
-      expect(standardRecentComments.status).toBe(200);
-      expectNoCanary(standardRecentComments.body, canary);
-
-      const standardSingleComment = await request(standardApp).get(
-        `/api/issues/${fixture.issues.reviewRoot.id}/comments/${quarantinedComment!.id}`,
-      );
-      expect(standardSingleComment.status).toBe(200);
-      expect(standardSingleComment.body.body).toBe(LOW_TRUST_QUARANTINED_BODY);
-      expectNoCanary(standardSingleComment.body, canary);
-
-      const standardDocs = await request(standardApp).get(
-        `/api/issues/${fixture.issues.reviewRoot.id}/documents`,
-      );
-      expect(standardDocs.status).toBe(200);
-      expectNoCanary(standardDocs.body, canary);
-
-      const standardDocByKey = await request(standardApp).get(
-        `/api/issues/${fixture.issues.reviewRoot.id}/documents/quarantined-notes`,
-      );
-      expect(standardDocByKey.status).toBe(200);
-      expect(standardDocByKey.body.body).toBe(LOW_TRUST_QUARANTINED_BODY);
-      expect(standardDocByKey.body.title).toBe(LOW_TRUST_QUARANTINED_BODY);
-      expectNoCanary(standardDocByKey.body, canary);
-
-      const standardDocRevisions = await request(standardApp).get(
-        `/api/issues/${fixture.issues.reviewRoot.id}/documents/quarantined-notes/revisions`,
-      );
-      expect(standardDocRevisions.status).toBe(200);
-      expectNoCanary(standardDocRevisions.body, canary);
-
-      const standardDocRevisionById = await request(standardApp).get(
-        `/api/issues/${fixture.issues.reviewRoot.id}/documents/quarantined-notes/revisions/${quarantinedRevId}`,
-      );
-      expect(standardDocRevisionById.status).toBe(200);
-      expect(standardDocRevisionById.body.body).toBe(LOW_TRUST_QUARANTINED_BODY);
-      expect(standardDocRevisionById.body.title).toBe(LOW_TRUST_QUARANTINED_BODY);
-      expect(standardDocRevisionById.body.changeSummary).toBeNull();
-      expectNoCanary(standardDocRevisionById.body, canary);
-
-      // Even when an issue retains low_trust_review executionPolicy (such as a promoted
-      // low-trust issue), standard-trust agents must still receive redacted quarantined
-      // artifacts across core, chat-bootstrap, and direct comment/document/work-product routes.
-      await db
-        .update(issues)
-        .set({
-          executionPolicy: {
-            authorizationPolicy: {
-              trustPreset: LOW_TRUST_REVIEW_PRESET,
-              trustBoundary: {
-                mode: LOW_TRUST_REVIEW_PRESET,
-                companyId: fixture.company.id,
-                projectIds: [fixture.projects.allowed.id],
-              },
-            },
-          },
-        })
-        .where(eq(issues.id, fixture.issues.reviewRoot.id));
-      await db.insert(issueWorkProducts).values({
-        companyId: fixture.company.id,
-        issueId: fixture.issues.reviewRoot.id,
-        projectId: fixture.projects.allowed.id,
-        type: "artifact",
-        provider: "paperclip",
-        title: `Untrusted work product ${canary}`,
-        summary: `Untrusted work product summary ${canary}`,
-        status: "draft",
-        reviewState: "needs_review",
-        metadata: { secret: canary },
-        sourceTrust: {
-          preset: LOW_TRUST_REVIEW_PRESET,
-          disposition: "quarantined",
-          sourceIssueId: fixture.issues.reviewRoot.id,
-          sourceRunId: fixture.runs.lowTrust.id,
-          sourceAgentId: fixture.agents.lowTrust.id,
-        },
-      });
-
-      const standardCore = await request(standardApp).get(
-        `/api/issues/${fixture.issues.reviewRoot.id}?view=core`,
-      );
-      expect(standardCore.status).toBe(200);
-      expectNoCanary(standardCore.body, canary);
-
-      const standardSingleBootstrap = await request(standardApp).get(
-        `/api/issues/${fixture.issues.reviewRoot.id}/chat-bootstrap`,
-      );
-      expect(standardSingleBootstrap.status).toBe(200);
-      expectNoCanary(standardSingleBootstrap.body, canary);
-
-      const standardBatchBootstrap = await request(standardApp).get(
-        `/api/companies/${fixture.company.id}/issues/chat-bootstrap?ids=${fixture.issues.reviewRoot.id}`,
-      );
-      expect(standardBatchBootstrap.status).toBe(200);
-      expectNoCanary(standardBatchBootstrap.body, canary);
-
-      const standardWorkProducts = await request(standardApp).get(
-        `/api/issues/${fixture.issues.reviewRoot.id}/work-products`,
-      );
-      expect(standardWorkProducts.status).toBe(200);
-      expectNoCanary(standardWorkProducts.body, canary);
-
-      const standardCommentsAfterPolicy = await request(standardApp).get(
-        `/api/issues/${fixture.issues.reviewRoot.id}/comments`,
-      );
-      expect(standardCommentsAfterPolicy.status).toBe(200);
-      expectNoCanary(standardCommentsAfterPolicy.body, canary);
-
-      const boardComments = await request(boardApp).get(
-        `/api/issues/${fixture.issues.reviewRoot.id}/comments`,
-      );
-      expect(boardComments.status).toBe(200);
-      expect(
-        boardComments.body.some((c: { body: string }) =>
-          c.body.includes(canary),
-        ),
-      ).toBe(true);
     });
 
     it("prevents low-trust agents from borrowing human authority to read, hijack, or trigger routines", async () => {
       const fixture = await seedLowTrustFixture(db);
+      await db
+        .update(agents)
+        .set({
+          runtimeConfig: {
+            ...fixture.agents.lowTrust.runtimeConfig,
+            heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 },
+          },
+        })
+        .where(eq(agents.id, fixture.agents.lowTrust.id));
       const routinesSvc = routineService(db);
 
       // Give the board owner tasks:assign (as an active owner) and make the low-trust run
@@ -2971,6 +2059,83 @@ describeEmbeddedPostgres(
           description: "Review untrusted PRs",
           projectId: fixture.projects.allowed.id,
           assigneeAgentId: fixture.agents.lowTrust.id,
+          priority: "medium",
+          status: "active",
+          concurrencyPolicy: "always_enqueue",
+          catchUpPolicy: "skip_missed",
+          variables: [],
+        },
+        { userId: "board-user" },
+      );
+
+      // Low-trust agent's own routine in an out-of-scope project.
+      const ownOutOfScopeRoutine = await routinesSvc.create(
+        fixture.company.id,
+        {
+          title: "Own routine in out-of-scope project",
+          description: "Should not be triggerable by low-trust agent",
+          projectId: fixture.projects.outOfScope.id,
+          assigneeAgentId: fixture.agents.lowTrust.id,
+          priority: "medium",
+          status: "active",
+          concurrencyPolicy: "skip_if_active",
+          catchUpPolicy: "skip_missed",
+          variables: [],
+        },
+        { userId: "board-user" },
+      );
+
+      // Low-trust agent's own routine with no project (projectId == null).
+      const ownNoProjectRoutine = await routinesSvc.create(
+        fixture.company.id,
+        {
+          title: "Own routine without project",
+          description: "Fails closed without project scope",
+          projectId: null,
+          assigneeAgentId: fixture.agents.lowTrust.id,
+          priority: "medium",
+          status: "active",
+          concurrencyPolicy: "skip_if_active",
+          catchUpPolicy: "skip_missed",
+          variables: [],
+        },
+        { userId: "board-user" },
+      );
+
+      // Private project without agent access, plus own routine inside it.
+      const [privateInaccessibleProject] = await db
+        .insert(projects)
+        .values({
+          companyId: fixture.company.id,
+          name: "Private Inaccessible Project",
+          status: "in_progress",
+          visibility: "private",
+        })
+        .returning();
+      const ownPrivateProjectRoutine = await routinesSvc.create(
+        fixture.company.id,
+        {
+          title: "Own routine in private inaccessible project",
+          description: "Must be rejected when agent lacks private project access",
+          projectId: privateInaccessibleProject!.id,
+          assigneeAgentId: fixture.agents.lowTrust.id,
+          priority: "medium",
+          status: "active",
+          concurrencyPolicy: "skip_if_active",
+          catchUpPolicy: "skip_missed",
+          variables: [],
+        },
+        { userId: "board-user" },
+      );
+
+      // Another agent's routine inside the low-trust agent's allowed project.
+      const otherInAllowedProjectRoutine = await routinesSvc.create(
+        fixture.company.id,
+        {
+          title: "Standard agent routine in allowed project",
+          description: "Must remain denied even though project is allowed",
+          projectId: fixture.projects.allowed.id,
+          assigneeAgentId: fixture.agents.standard.id,
           priority: "medium",
           status: "active",
           concurrencyPolicy: "skip_if_active",
@@ -3066,7 +2231,8 @@ describeEmbeddedPostgres(
       const standardAfter = await routinesSvc.get(standardRoutine.id);
       expect(standardAfter?.description).toContain(standardCanary);
 
-      // 4. Low-trust agent CAN read its own in-boundary routine, but CANNOT create/mutate/trigger routines.
+      // 4. Low-trust agent CAN read and trigger its own in-boundary routine,
+      //    but CANNOT create/mutate routines or trigger routines outside its assignment/project access.
       const getOwnRes = await request(lowTrustApp).get(
         `/api/routines/${ownRoutine.id}`,
       );
@@ -3089,9 +2255,270 @@ describeEmbeddedPostgres(
       const runOwnRes = await request(lowTrustApp)
         .post(`/api/routines/${ownRoutine.id}/run`)
         .send({});
-      expect(runOwnRes.status).toBe(403);
+      expect(runOwnRes.status).toBe(202);
+      expect(runOwnRes.body.routineId).toBe(ownRoutine.id);
+      expect(runOwnRes.body.linkedIssueId).toBeTruthy();
 
-      // 5. Positive control: a standard-trust agent directed by board-user can still update board-user's routine.
+      // The created execution issue must be private with low-trust containment policy,
+      // readable/checkoutable by the low-trust assignee, and hidden from standard-trust agents.
+      const [httpTriggeredIssue] = await db
+        .select()
+        .from(issues)
+        .where(eq(issues.id, runOwnRes.body.linkedIssueId))
+        .limit(1);
+      expect(httpTriggeredIssue?.visibility).toBe("private");
+      expect(httpTriggeredIssue?.executionPolicy).toMatchObject({
+        authorizationPolicy: {
+          trustPreset: LOW_TRUST_REVIEW_PRESET,
+          trustBoundary: {
+            projectIds: expect.arrayContaining([fixture.projects.allowed.id]),
+          },
+        },
+      });
+      const lowTrustReadTriggeredIssue = await request(lowTrustApp).get(
+        `/api/issues/${runOwnRes.body.linkedIssueId}`,
+      );
+      expect(lowTrustReadTriggeredIssue.status).toBe(200);
+      const lowTrustUpdateTriggeredIssue = await request(lowTrustApp)
+        .patch(`/api/issues/${runOwnRes.body.linkedIssueId}`)
+        .send({ description: "Updated by low-trust assignee on its own private routine task" });
+      expect(lowTrustUpdateTriggeredIssue.status).toBe(200);
+
+      const standardReadTriggeredIssue = await request(
+        createApp(db, agentActor(fixture, fixture.agents.standard.id)),
+      ).get(`/api/issues/${runOwnRes.body.linkedIssueId}`);
+      expect(standardReadTriggeredIssue.status).toBe(404);
+
+      // Cannot override assigneeAgentId, projectId, or executionWorkspaceId (prevents private branch leaks).
+      const runOwnOverrideAssigneeRes = await request(lowTrustApp)
+        .post(`/api/routines/${ownRoutine.id}/run`)
+        .send({ assigneeAgentId: fixture.agents.standard.id });
+      expect(runOwnOverrideAssigneeRes.status).toBe(403);
+
+      const runOwnOverrideProjectRes = await request(lowTrustApp)
+        .post(`/api/routines/${ownRoutine.id}/run`)
+        .send({ projectId: fixture.projects.outOfScope.id });
+      expect(runOwnOverrideProjectRes.status).toBe(403);
+
+      const secretBranchCanary = `secret-branch-${randomUUID()}`;
+      const [outOfScopeWorkspace] = await db
+        .insert(executionWorkspaces)
+        .values({
+          companyId: fixture.company.id,
+          projectId: fixture.projects.outOfScope.id,
+          mode: "isolated_workspace",
+          strategyType: "git_worktree",
+          name: "Out-of-scope workspace",
+          status: "active",
+          providerType: "git_worktree",
+          branchName: secretBranchCanary,
+        })
+        .returning();
+      const runOwnOverrideWorkspaceRes = await request(lowTrustApp)
+        .post(`/api/routines/${ownRoutine.id}/run`)
+        .send({ executionWorkspaceId: outOfScopeWorkspace!.id });
+      expect(runOwnOverrideWorkspaceRes.status).toBe(403);
+      expectNoCanary(runOwnOverrideWorkspaceRes.body, secretBranchCanary);
+
+      // Cannot trigger its own routine in an out-of-scope project, private inaccessible project, or null project.
+      const runOwnOutOfScopeRes = await request(lowTrustApp)
+        .post(`/api/routines/${ownOutOfScopeRoutine.id}/run`)
+        .send({});
+      expect(runOwnOutOfScopeRes.status).toBe(403);
+
+      const runOwnPrivateRes = await request(lowTrustApp)
+        .post(`/api/routines/${ownPrivateProjectRoutine.id}/run`)
+        .send({});
+      expect([403, 404]).toContain(runOwnPrivateRes.status);
+
+      const runOwnNoProjectRes = await request(lowTrustApp)
+        .post(`/api/routines/${ownNoProjectRoutine.id}/run`)
+        .send({});
+      expect(runOwnNoProjectRes.status).toBe(403);
+
+      // Cannot trigger another agent's routine even inside the allowed project.
+      const runOtherInAllowedRes = await request(lowTrustApp)
+        .post(`/api/routines/${otherInAllowedProjectRoutine.id}/run`)
+        .send({});
+      expect(runOtherInAllowedRes.status).toBe(403);
+
+      // Service-layer runRoutine enforces the exact same low-trust boundary and containment.
+      const serviceOwnRun = await routinesSvc.runRoutine(
+        ownRoutine.id,
+        { source: "manual" },
+        { agentId: fixture.agents.lowTrust.id, runId: fixture.runs.lowTrust.id },
+      );
+      expect(serviceOwnRun.routineId).toBe(ownRoutine.id);
+      expect(serviceOwnRun.linkedIssueId).toBeTruthy();
+      const [serviceTriggeredIssue] = await db
+        .select()
+        .from(issues)
+        .where(eq(issues.id, serviceOwnRun.linkedIssueId!))
+        .limit(1);
+      expect(serviceTriggeredIssue?.visibility).toBe("private");
+      expect(serviceTriggeredIssue?.executionPolicy).toMatchObject({
+        authorizationPolicy: {
+          trustPreset: LOW_TRUST_REVIEW_PRESET,
+          trustBoundary: {
+            projectIds: expect.arrayContaining([fixture.projects.allowed.id]),
+          },
+        },
+      });
+
+      await expect(
+        routinesSvc.runRoutine(
+          ownRoutine.id,
+          { source: "manual", executionWorkspaceId: outOfScopeWorkspace!.id },
+          { agentId: fixture.agents.lowTrust.id, runId: fixture.runs.lowTrust.id },
+        ),
+      ).rejects.toMatchObject({ status: 403 });
+
+      await expect(
+        routinesSvc.runRoutine(
+          ownOutOfScopeRoutine.id,
+          { source: "manual" },
+          { agentId: fixture.agents.lowTrust.id, runId: fixture.runs.lowTrust.id },
+        ),
+      ).rejects.toMatchObject({ status: 403 });
+
+      await expect(
+        routinesSvc.runRoutine(
+          ownNoProjectRoutine.id,
+          { source: "manual" },
+          { agentId: fixture.agents.lowTrust.id, runId: fixture.runs.lowTrust.id },
+        ),
+      ).rejects.toMatchObject({ status: 403 });
+
+      await expect(
+        routinesSvc.runRoutine(
+          ownPrivateProjectRoutine.id,
+          { source: "manual" },
+          { agentId: fixture.agents.lowTrust.id, runId: fixture.runs.lowTrust.id },
+        ),
+      ).rejects.toMatchObject({ status: 403 });
+
+      await expect(
+        routinesSvc.runRoutine(
+          otherInAllowedProjectRoutine.id,
+          { source: "manual" },
+          { agentId: fixture.agents.lowTrust.id, runId: fixture.runs.lowTrust.id },
+        ),
+      ).rejects.toMatchObject({ status: 403 });
+
+      // Team-derived low-trust boundary: a low-trust agent without an explicit agent project boundary
+      // can trigger its own routine in a project owned by its team, and is denied outside that team.
+      const [supportTeam] = await db
+        .insert(teams)
+        .values({
+          companyId: fixture.company.id,
+          name: "Low-Trust Support Team",
+          slug: `low-trust-support-${randomUUID().slice(0, 8)}`,
+        })
+        .returning();
+      const [teamLowTrustAgent] = await db
+        .insert(agents)
+        .values({
+          companyId: fixture.company.id,
+          name: "Team Low-Trust Support",
+          role: "general",
+          status: "idle",
+          adapterType: "process",
+          permissions: { trustPreset: LOW_TRUST_REVIEW_PRESET },
+        })
+        .returning();
+      await db.insert(teamMembers).values({
+        companyId: fixture.company.id,
+        teamId: supportTeam!.id,
+        subjectType: "agent",
+        subjectId: teamLowTrustAgent!.id,
+        role: "member",
+      });
+      const [teamOwnedProject] = await db
+        .insert(projects)
+        .values({
+          companyId: fixture.company.id,
+          name: "Team Owned Project",
+          status: "in_progress",
+          ownerTeamId: supportTeam!.id,
+        })
+        .returning();
+      const teamOwnRoutine = await routinesSvc.create(
+        fixture.company.id,
+        {
+          title: "Team low-trust own routine",
+          description: "Triggerable via team-derived low-trust boundary",
+          projectId: teamOwnedProject!.id,
+          assigneeAgentId: teamLowTrustAgent!.id,
+          priority: "medium",
+          status: "active",
+          concurrencyPolicy: "always_enqueue",
+          catchUpPolicy: "skip_missed",
+          variables: [],
+        },
+        { userId: "board-user" },
+      );
+      const teamOutOfScopeRoutine = await routinesSvc.create(
+        fixture.company.id,
+        {
+          title: "Team low-trust out-of-team routine",
+          description: "Denied outside team-derived project boundary",
+          projectId: fixture.projects.outOfScope.id,
+          assigneeAgentId: teamLowTrustAgent!.id,
+          priority: "medium",
+          status: "active",
+          concurrencyPolicy: "skip_if_active",
+          catchUpPolicy: "skip_missed",
+          variables: [],
+        },
+        { userId: "board-user" },
+      );
+      const teamLowTrustApp = createApp(db, {
+        type: "agent",
+        agentId: teamLowTrustAgent!.id,
+        companyId: fixture.company.id,
+        source: "agent_key",
+      });
+      const teamOwnRunRes = await request(teamLowTrustApp)
+        .post(`/api/routines/${teamOwnRoutine.id}/run`)
+        .send({});
+      expect(teamOwnRunRes.status).toBe(202);
+      expect(teamOwnRunRes.body.linkedIssueId).toBeTruthy();
+      const [teamTriggeredIssue] = await db
+        .select()
+        .from(issues)
+        .where(eq(issues.id, teamOwnRunRes.body.linkedIssueId))
+        .limit(1);
+      expect(teamTriggeredIssue?.visibility).toBe("private");
+      expect(teamTriggeredIssue?.executionPolicy).toMatchObject({
+        authorizationPolicy: {
+          trustPreset: LOW_TRUST_REVIEW_PRESET,
+          trustBoundary: {
+            projectIds: expect.arrayContaining([teamOwnedProject!.id]),
+          },
+        },
+      });
+      const teamOutOfScopeRunRes = await request(teamLowTrustApp)
+        .post(`/api/routines/${teamOutOfScopeRoutine.id}/run`)
+        .send({});
+      expect(teamOutOfScopeRunRes.status).toBe(403);
+
+      // 5. Positive controls: standard-trust agent and board user routine trigger/update behavior remain unchanged.
+      const boardApp = createApp(db, boardActor(fixture));
+      const boardRunRes = await request(boardApp)
+        .post(`/api/routines/${standardRoutine.id}/run`)
+        .send({});
+      expect(boardRunRes.status).toBe(202);
+
+      const standardSelfApp = createApp(db, {
+        type: "agent",
+        agentId: fixture.agents.standard.id,
+        companyId: fixture.company.id,
+        source: "agent_jwt",
+      });
+      const standardRunSelfRes = await request(standardSelfApp)
+        .post(`/api/routines/${otherInAllowedProjectRoutine.id}/run`)
+        .send({});
+      expect(standardRunSelfRes.status).toBe(202);
       await db
         .update(issues)
         .set({ createdByUserId: "board-user", responsibleUserId: "board-user" })
@@ -3191,10 +2618,15 @@ describeEmbeddedPostgres(
       expect(createdIssueId).toBeTruthy();
 
       const [createdIssueRow] = await db
-        .select({ sourceTrust: issues.sourceTrust, executionPolicy: issues.executionPolicy })
+        .select({
+          visibility: issues.visibility,
+          privacyRootIssueId: issues.privacyRootIssueId,
+          executionPolicy: issues.executionPolicy,
+        })
         .from(issues)
         .where(eq(issues.id, createdIssueId));
-      expect((createdIssueRow?.sourceTrust as { disposition?: string } | null)?.disposition).toBe("quarantined");
+      expect(createdIssueRow?.visibility).toBe("private");
+      expect(createdIssueRow?.privacyRootIssueId).toBe(createdIssueId);
       expect(
         (createdIssueRow?.executionPolicy as { authorizationPolicy?: { trustPreset?: string } } | null)
           ?.authorizationPolicy?.trustPreset,
@@ -3203,10 +2635,10 @@ describeEmbeddedPostgres(
       const standardReadCoordIssueRes = await request(standardApp).get(`/api/issues/${createdIssueId}`);
       expect([403, 404]).toContain(standardReadCoordIssueRes.status);
 
-      // 1b. Direct createCoordinatedTasks must also preserve low-trust quarantine when the
+      // 1b. Direct createCoordinatedTasks must also preserve low-trust privacy when the
       //     restriction comes ONLY from the caller's run-bound issue (standard agent, standard
-      //     target project, no executionPolicy on the run snapshot), and must fail closed on
-      //     an unverifiable runId.
+      //     target project, no executionPolicy on the run snapshot), must block assigning to
+      //     a standard-trust agent in a batch, and must fail closed on an unverifiable runId.
       const issueTightenedRunId = randomUUID();
       await db.insert(heartbeatRuns).values({
         id: issueTightenedRunId,
@@ -3227,6 +2659,38 @@ describeEmbeddedPostgres(
         issueTightenedAuthActor,
         fixture.company.id,
       );
+      await expect(
+        createCoordinatedTasks(
+          db,
+          fixture.company.id,
+          {
+            tasks: [
+              {
+                title: "Allowed low-trust sibling in mixed batch",
+                description: "Should roll back when another batch item targets a standard-trust agent",
+                projectId: fixture.projects.allowed.id,
+                parentId: fixture.issues.assignedReview.id,
+                assigneeAgentId: fixture.agents.lowTrust.id,
+                priority: "medium",
+                status: "todo",
+                dedupeOnOpenFulfillment: true,
+              },
+              {
+                title: "Escalated via tightened issue",
+                description: "Cannot assign to a standard-trust agent",
+                projectId: fixture.projects.allowed.id,
+                parentId: fixture.issues.assignedReview.id,
+                assigneeAgentId: fixture.agents.standard.id,
+                priority: "medium",
+                status: "todo",
+                dedupeOnOpenFulfillment: true,
+              },
+            ],
+          },
+          issueTightenedRecordActor,
+        ),
+      ).rejects.toThrow(/standard-trust agents/i);
+
       const issueTightenedCoord = await createCoordinatedTasks(
         db,
         fixture.company.id,
@@ -3234,10 +2698,20 @@ describeEmbeddedPostgres(
           tasks: [
             {
               title: "Escalated via tightened issue",
-              description: "Should still be quarantined",
+              description: "Should be private and low-trust",
               projectId: fixture.projects.allowed.id,
               parentId: fixture.issues.assignedReview.id,
-              assigneeAgentId: fixture.agents.standard.id,
+              assigneeAgentId: fixture.agents.lowTrust.id,
+              priority: "medium",
+              status: "todo",
+              dedupeOnOpenFulfillment: true,
+            },
+            {
+              title: "Second batched low-trust task",
+              description: "Batched creation must also be private",
+              projectId: fixture.projects.allowed.id,
+              parentId: fixture.issues.assignedReview.id,
+              assigneeAgentId: fixture.agents.lowTrust.id,
               priority: "medium",
               status: "todo",
               dedupeOnOpenFulfillment: true,
@@ -3248,15 +2722,25 @@ describeEmbeddedPostgres(
       );
       const issueTightenedTaskId = issueTightenedCoord.tasks[0]?.issueId as string;
       expect(issueTightenedTaskId).toBeTruthy();
+      expect(issueTightenedCoord.tasks).toHaveLength(2);
       const [issueTightenedRow] = await db
-        .select({ sourceTrust: issues.sourceTrust, executionPolicy: issues.executionPolicy })
+        .select({
+          visibility: issues.visibility,
+          privacyRootIssueId: issues.privacyRootIssueId,
+          executionPolicy: issues.executionPolicy,
+        })
         .from(issues)
         .where(eq(issues.id, issueTightenedTaskId));
-      expect((issueTightenedRow?.sourceTrust as { disposition?: string } | null)?.disposition).toBe("quarantined");
+      expect(issueTightenedRow?.visibility).toBe("private");
+      expect(issueTightenedRow?.privacyRootIssueId).toBe(issueTightenedTaskId);
       expect(
         (issueTightenedRow?.executionPolicy as { authorizationPolicy?: { trustPreset?: string } } | null)
           ?.authorizationPolicy?.trustPreset,
       ).toBe(LOW_TRUST_REVIEW_PRESET);
+
+      const ctoApp = createApp(db, agentActor(fixture, fixture.agents.cto.id));
+      const otherStandardReadTightenedRes = await request(ctoApp).get(`/api/issues/${issueTightenedTaskId}`);
+      expect([403, 404]).toContain(otherStandardReadTightenedRes.status);
 
       await expect(
         createCoordinatedTasks(

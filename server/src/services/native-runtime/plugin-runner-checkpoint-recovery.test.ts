@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { inspectPluginRunnerCheckpointSettlement, pendingPluginRunnerSuspend } from "./plugin-runner-checkpoint-recovery.js";
+import { inspectPluginRunnerCheckpointSettlement, isSettledPluginRunnerControlState, pendingPluginRunnerSuspend } from "./plugin-runner-checkpoint-recovery.js";
 import { isSettledRemoteWarmControlState } from "./remote-warm-session-recovery.js";
 
 const identity = { runId: "previous-run", normalizedSessionId: "session", runnerInstanceId: "runner",
@@ -197,5 +197,43 @@ describe("plugin Runner suspension checkpoint recovery", () => {
       expect(pendingPluginRunnerSuspend(control, identity)).toBeNull();
       expect(inspectPluginRunnerCheckpointSettlement(control, identity, runnerState)).toBe("not_settled");
     }
+  });
+
+  function stoppedStartup() {
+    const { suspend, runnerState } = fixture();
+    suspend.status = "completed";
+    const attach = { commandId: "attach", controllerSeq: 1, type: "run.attach", status: "completed", result: null };
+    const control: Record<string, unknown> = { schema: "paperclip.runner.durable.control-plane-state.v1", identity: { ...identity },
+      connectionCount: 1, ackedSourceSeq: 2, commands: [attach, suspend],
+      committedEvents: ["session.resumed", "run.attached"].map((eventType, index) => ({ sourceSeq: index + 1, eventType, envelope: { ...identity } })) };
+    return { control, runnerState, attach, suspend };
+  }
+
+  it("settles a run that was stopped after it attached and before its first turn", () => {
+    const { control, runnerState, suspend } = stoppedStartup();
+    expect(isSettledRemoteWarmControlState(control, identity)).toBe(false);
+    expect(isSettledPluginRunnerControlState(control, identity)).toBe(true);
+    expect(inspectPluginRunnerCheckpointSettlement(control, identity, runnerState)).toBe("settled");
+    suspend.status = "pending";
+    expect(pendingPluginRunnerSuspend(control, identity)).toBe(suspend);
+    expect(inspectPluginRunnerCheckpointSettlement(control, identity, runnerState)).toBe("settled");
+  });
+
+  it.each([
+    ["whose attachment never finished", (value: ReturnType<typeof stoppedStartup>) => { value.attach.status = "pending"; }],
+    ["that never attached", (value: ReturnType<typeof stoppedStartup>) => { value.control.commands = [value.suspend]; }],
+    ["that was sent a turn", (value: ReturnType<typeof stoppedStartup>) => {
+      (value.control.commands as unknown[]).push({ commandId: "turn", controllerSeq: 3, type: "turn.start", status: "completed", result: null });
+    }],
+    ["that recorded turn activity", (value: ReturnType<typeof stoppedStartup>) => {
+      (value.control.committedEvents as Array<{ eventType: string }>)[1]!.eventType = "turn.started";
+    }],
+    ["with unacknowledged events", (value: ReturnType<typeof stoppedStartup>) => { value.control.ackedSourceSeq = 1; }],
+    ["with another identity", (value: ReturnType<typeof stoppedStartup>) => { value.control.identity = { ...identity, turnId: "other" }; }],
+  ] as const)("does not settle a stopped startup %s", (_label, change) => {
+    const value = stoppedStartup();
+    change(value);
+    expect(isSettledPluginRunnerControlState(value.control, identity)).toBe(false);
+    expect(inspectPluginRunnerCheckpointSettlement(value.control, identity, value.runnerState)).not.toBe("settled");
   });
 });

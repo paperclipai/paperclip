@@ -180,7 +180,7 @@ export function CompanyEmergencyStopCard({
               </div>
               <CardTitle className="mt-1 text-base">{companyName}</CardTitle>
               <CardDescription className="mt-1">
-                Blocks all new starts and retries, cancels queued and running work, terminates active Daytona sandboxes, and keeps the UI online so you can verify stop proof.
+                Blocks all new starts and retries, cancels queued and running work, terminates active provider sandboxes, and keeps the UI online so you can verify stop proof.
               </CardDescription>
             </div>
 
@@ -276,7 +276,7 @@ export function CompanyEmergencyStopCard({
                 neutral={!isStopped}
               />
               <VerificationRow
-                label="Provider sandboxes (Daytona environment_leases)"
+                label="Provider sandboxes (environment leases)"
                 value={
                   unconfirmedLeaseCount === 0
                     ? `0 live · ${status.terminationReceipts} termination ${status.terminationReceipts === 1 ? "receipt" : "receipts"}`

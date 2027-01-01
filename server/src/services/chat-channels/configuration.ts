@@ -60,7 +60,7 @@ import type {
 } from "@paperclipai/shared";
 
 import {
-  MAX_ATTACHMENT_BYTES,
+  MAX_BUFFERED_ATTACHMENT_BYTES,
 } from "../../attachment-types.js";
 
 import {
@@ -85,12 +85,18 @@ type ChatConfigurationOptions = Pick<ReturnType<typeof createChatCredentials>, "
   get: (endpointId: string) => Promise<ChatEndpoint>;
   withCredentialMutationLease: ReturnType<typeof chatCredentialMutationLease>;
   getWebhookPublicBaseUrl: () => string | null;
+  hasExplicitWebhookPublicBaseUrl?: () => boolean;
   invalidateRuntime: (endpointId: string) => Promise<boolean>;
   /** Provider-owned durable/resource settlement before destroying credentials. */
   prepareCredentialRemoval?: (endpointId: string, authority: { responsibleUserId?: string | null; preserveQueuedDeliveries?: true; reauthorize(): Promise<void> }) => Promise<"settled" | "unhandled">;
   prepareResume?: (endpointId: string, authority: { responsibleUserId?: string | null; reauthorize(): Promise<void> }) => Promise<void>;
   reconcileProviderResourceRows: ReturnType<typeof createChatResourceReconciliation>["reconcileProviderResourceRows"];
   reconcileDiscordCommands: ReturnType<typeof createDiscordCommands>["reconcileDiscordCommands"];
+  syncDiscordBotAvatarBestEffort?: (
+    endpoint: EndpointRow,
+    botToken: string,
+    credentialLease: CredentialMutationLeaseGuard,
+  ) => Promise<void>;
   runtimeFor: (endpoint: EndpointRow, input?: { requireDiscordOwnership?: boolean; waitForDiscordOwnership?: boolean }) => Promise<ChatEndpointRuntime>;
   runtimeContextForRecord: (record: EndpointRecord) => RuntimeContext;
   stageTelegramMaintenance: ReturnType<typeof createTelegramMaintenance>["stageTelegramMaintenance"];
@@ -639,6 +645,7 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
         ? resolveTelegramTransportMode(
             getWebhookPublicBaseUrl(),
             isSupportedTelegramWebhookBaseUrl,
+            options.hasExplicitWebhookPublicBaseUrl?.() ?? true,
           )
         : null;
     if (
@@ -943,6 +950,8 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
                       telegramTransportMode === "long_polling"
                         ? ("long_polling" as const)
                         : ("webhook" as const),
+                    canReadAllGroupMessages:
+                      identity.canReadAllGroupMessages === true,
                   }
                 : {}),
               runtimeGeneration: nextGeneration,
@@ -987,8 +996,16 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
       if (next.endpoint.provider === "speko") {
         await configureSpekoTools(endpoint, credentials, credentialLease, previousSpekoSigningSecret);
       }
-      if (next.endpoint.provider === "discord")
+      if (next.endpoint.provider === "discord") {
         await reconcileDiscordCommands(endpoint.id, credentialLease, true);
+        if (input.action === "configure" && credentials.botToken) {
+          await options.syncDiscordBotAvatarBestEffort?.(
+            next.endpoint,
+            credentials.botToken,
+            credentialLease,
+          );
+        }
+      }
       if (endpoint.provider === "telegram" && telegramTransportMode === "long_polling") {
         await configureTelegramPolling(endpoint, input, credentials, credentialLease, next);
       }
@@ -1073,7 +1090,7 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
       return {
         provider: "telegram",
         userName,
-        maxDownloadBytes: MAX_ATTACHMENT_BYTES,
+        maxDownloadBytes: MAX_BUFFERED_ATTACHMENT_BYTES,
         transport:
           endpoint.setup.telegramTransport === "long_polling"
             ? "long_polling"

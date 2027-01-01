@@ -91,16 +91,22 @@ load from `blob:` URLs. `<style>` elements need the per-response nonce, which
 the page publishes in `<meta property="csp-nonce">`. The framing, `base-uri`,
 `object-src` and `form-action` directives are locked down. Images may come from
 any https origin. Network access is limited to the same origin, `wss:` for the
-voice media transport, the public npm registry (adapter versions), and the browser error-reporting endpoint from
-`SENTRY_DSN_FRONTEND`/`SENTRY_DSN`.
+voice media transport, the public npm registry (adapter versions), and any
+origins explicitly configured through `PAPERCLIP_UI_CSP_CONNECT_ORIGINS` or
+`PAPERCLIP_UI_CSP_EXTRA_SOURCES`.
 
 Untrusted HTML (HTML previews, MCP app views, announcement animations) renders
 in a sandboxed frame loaded from `/_paperclip/sandboxed-frame`. The frame gets
 that document's own policy as a header, so it does not inherit the board's
 policy.
 
-Operators can change the policy with two variables:
+Operators can change the policy with three variables:
 
+- `PAPERCLIP_UI_CSP_CONNECT_ORIGINS` adds comma- or whitespace-separated
+  `http://` or `https://` origins to `connect-src`, for example
+  `https://o1.ingest.example.io,https://api.example.com`. Non-http(s) schemes,
+  wildcards, and URLs with credentials, paths, query strings, or fragments are
+  ignored with a warning.
 - `PAPERCLIP_UI_CSP_EXTRA_SOURCES` adds sources in policy syntax, for example
   `connect-src https://api.example.com; img-src https://cdn.example.com`. You
   can extend `connect-src`, `font-src`, `form-action`, `frame-src`, `img-src`,

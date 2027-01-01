@@ -7,6 +7,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { routinesApi } from "@/api/routines";
 import { ToastProvider } from "@/context/ToastContext";
+import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
+import { saveDiffLineWrap } from "@/lib/diff-line-wrap";
 
 vi.mock("@/lib/router", async () => {
   const actual = await vi.importActual<typeof import("react-router-dom")>("react-router-dom");
@@ -63,6 +65,8 @@ describe("TaskChatRoutineEditCard", () => {
   let root: Root | null = null;
 
   beforeEach(() => {
+    window.localStorage.removeItem(DEVICE_STORAGE_KEYS.diffLineWrap);
+    saveDiffLineWrap(false);
     container = document.createElement("div");
     document.body.appendChild(container);
   });
@@ -73,6 +77,7 @@ describe("TaskChatRoutineEditCard", () => {
       root = null;
     }
     container.remove();
+    window.localStorage.removeItem(DEVICE_STORAGE_KEYS.diffLineWrap);
     vi.restoreAllMocks();
   });
 
@@ -232,5 +237,24 @@ describe("TaskChatRoutineEditCard", () => {
       retryButton!.click();
     });
     expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it("toggles line wrap on the instructions diff and remembers the preference client-side", () => {
+    renderWithProviders(<RoutineEditDiffCard data={makeCardData()} />);
+
+    const toggles = container.querySelectorAll<HTMLButtonElement>('[data-testid="diff-line-wrap-toggle"]');
+    expect(toggles).toHaveLength(1);
+    const wrapButton = toggles[0]!;
+    const diffView = container.querySelector('[data-testid="task-chat-diff-view"]');
+    expect(wrapButton.getAttribute("aria-pressed")).toBe("false");
+    expect(diffView?.getAttribute("data-wrap-lines")).toBe("false");
+
+    act(() => {
+      wrapButton.click();
+    });
+
+    expect(wrapButton.getAttribute("aria-pressed")).toBe("true");
+    expect(diffView?.getAttribute("data-wrap-lines")).toBe("true");
+    expect(window.localStorage.getItem(DEVICE_STORAGE_KEYS.diffLineWrap)).toBe("true");
   });
 });

@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { Project } from "@paperclipai/shared";
+import { Link } from "@/lib/router";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
-import { EntityRow } from "../components/EntityRow";
 import { NavigationPinButton } from "../components/NavigationPinButton";
 import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
 import { usePageContentReady } from "../hooks/usePageContentReady";
@@ -16,7 +16,7 @@ import { ArtifactEmptyGraphic } from "@/components/artifacts/v1/ArtifactEmptyGra
 import { EmptyState } from "../components/EmptyState";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
-import { formatDate, formatNumber, formatProjectBudget, projectUrl } from "../lib/utils";
+import { cn, projectUrl } from "../lib/utils";
 import {
   isStarred,
   resourceMembershipState,
@@ -24,9 +24,13 @@ import {
   useResourceMemberships,
 } from "../hooks/useResourceMemberships";
 import { ProjectsToolbar, type ProjectSortField, type ProjectSortDir } from "@/components/ProjectsToolbar";
-import { Hexagon } from "lucide-react";
-import { Lock } from "lucide-react";
-import { Card } from "@/components/ui/card";
+import { Hexagon, Lock, MoreVertical, Settings } from "lucide-react";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 
 function compareProjectNames(left: Project, right: Project) {
@@ -73,7 +77,34 @@ function sortProjects(projects: Project[], sortField: ProjectSortField, sortDir:
 export function Projects() {
   const { selectedCompanyId } = useCompany();
   const workspace = useCoordinatorWorkspaceEnabled();
-  const pins = usePinnedNavigation(workspace.enabled && workspace.loaded ? workspace.userId : null);
+  const pins = usePinnedNavigation(selectedCompanyId, workspace.enabled && workspace.loaded ? workspace.userId : null);
+  const pinButtonContainersRef = useRef<Map<string, HTMLSpanElement>>(new Map());
+  const pendingFocusPinKeyRef = useRef<string | null>(null);
+  const togglePin = useCallback(
+    (pinKey: string) => {
+      pendingFocusPinKeyRef.current = pinKey;
+      pins.toggle(pinKey);
+    },
+    [pins.toggle],
+  );
+  const pinControls = useMemo(
+    () => ({
+      keys: pins.keys,
+      canPin: pins.canPin,
+      toggle: togglePin,
+    }),
+    [pins.canPin, pins.keys, togglePin],
+  );
+
+  useLayoutEffect(() => {
+    const pinKey = pendingFocusPinKeyRef.current;
+    if (!pinKey) return;
+    pendingFocusPinKeyRef.current = null;
+    const button = pinButtonContainersRef.current.get(pinKey)?.querySelector<HTMLButtonElement>("button");
+    if (button && document.activeElement !== button) {
+      button.focus();
+    }
+  }, [pins.keys]);
   const { openNewProject } = useDialogActions();
   const { setBreadcrumbs } = useBreadcrumbs();
   const [query, setQuery] = useState("");
@@ -111,19 +142,26 @@ export function Projects() {
     [projects, query, sortDir, sortField],
   );
   const groupedProjects = useMemo(() => {
+    type ProjectEntry = { project: Project; pinKey: string | null };
     const groups = {
-      mine: [] as typeof sortedProjects,
-      other: [] as typeof sortedProjects,
+      pinned: [] as ProjectEntry[],
+      mine: [] as ProjectEntry[],
+      other: [] as ProjectEntry[],
     };
 
     for (const project of sortedProjects) {
+      const pinKey = pins.canPin ? projectPinKey(project) : null;
+      if (pinKey && pins.keys?.has(pinKey)) {
+        groups.pinned.push({ project, pinKey });
+        continue;
+      }
       const state = resourceMembershipState(membershipsQuery.data, "project", project.id);
-      if (state === "left") groups.other.push(project);
-      else groups.mine.push(project);
+      if (state === "left") groups.other.push({ project, pinKey });
+      else groups.mine.push({ project, pinKey });
     }
 
     return groups;
-  }, [membershipsQuery.data, sortedProjects]);
+  }, [membershipsQuery.data, pins.canPin, pins.keys, sortedProjects]);
 
   if (!selectedCompanyId) {
     return <EmptyState icon={Hexagon} message="Select an organization to view projects." />;
@@ -169,21 +207,17 @@ export function Projects() {
       {sortedProjects.length > 0 && (
         <div className="space-y-6">
           {([
+            ["Pinned", groupedProjects.pinned],
             ["My Projects", groupedProjects.mine],
             ["Other Projects", groupedProjects.other],
           ] as const).map(([label, sectionProjects]) => {
             if (sectionProjects.length === 0) return null;
 
             return (
-              <section key={label} className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-medium">{label}</h2>
-                  <span className="text-xs text-muted-foreground">
-                    {sectionProjects.length} project{sectionProjects.length === 1 ? "" : "s"}
-                  </span>
-                </div>
-                <Card className="block py-0 overflow-hidden divide-y divide-border">
-                  {sectionProjects.map((project) => {
+              <section key={label} className="space-y-2.5">
+                <h2 className="text-sm font-medium text-muted-foreground">{label}</h2>
+                <div role="list" className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  {sectionProjects.map(({ project, pinKey }) => {
                     const state = resourceMembershipState(membershipsQuery.data, "project", project.id);
                     const pending = membershipMutation.isPending &&
                       membershipMutation.variables?.resourceType === "project" &&
@@ -191,81 +225,109 @@ export function Projects() {
                     const starPending = pending && membershipMutation.variables?.starred !== undefined;
                     const joinLeavePending = pending && membershipMutation.variables?.starred === undefined;
                     const starred = isStarred(membershipsQuery.data, "project", project.id);
+                    const settingsHref = `${projectUrl(project)}/configuration`;
                     return (
-                      <EntityRow
+                      <div
                         key={project.id}
-                        leading={<ProjectTile color={project.color ?? null} icon={project.icon ?? null} size="sm" />}
-                        title={project.name}
-                        subtitle={project.description?.trim() || undefined}
-                        to={projectUrl(project)}
-                        className={state === "left" ? "group min-h-14 text-foreground/55" : "group min-h-14"}
-                        trailing={
-                          <div className="flex items-center gap-3">
-                            {project.visibility === "private" ? <Lock className="size-4 shrink-0 text-muted-foreground" aria-label="Private project" /> : null}
+                        role="listitem"
+                        className={cn(
+                          "group relative flex min-w-0 items-center gap-3 rounded-xl bg-muted/50 px-4 py-3.5 transition-colors hover:bg-muted",
+                          state === "left" && "text-foreground/55",
+                        )}
+                      >
+                        <ProjectTile color={project.color ?? null} icon={project.icon ?? null} size="md" />
+                        <div className="flex min-w-0 flex-1 items-center gap-2">
+                          <Link
+                            to={projectUrl(project)}
+                            title={project.name}
+                            className="block min-w-0 truncate text-sm font-medium text-inherit no-underline outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:after:ring-2 focus-visible:after:ring-ring"
+                          >
+                            {project.name}
+                          </Link>
+                          {project.visibility === "private" ? (
+                            <Lock className="size-3.5 shrink-0 text-muted-foreground" aria-label="Private project" />
+                          ) : null}
+                        </div>
+                        <div className="relative z-10 flex shrink-0 items-center gap-1">
+                          {pinKey && (
                             <span
-                              className="hidden text-xs text-muted-foreground tabular-nums sm:inline"
-                              title={`${formatNumber(project.taskCount ?? 0)} task${(project.taskCount ?? 0) === 1 ? "" : "s"}`}
+                              className="inline-flex"
+                              ref={(node) => {
+                                if (!node) return;
+                                pinButtonContainersRef.current.set(pinKey, node);
+                                return () => {
+                                  if (pinButtonContainersRef.current.get(pinKey) === node) {
+                                    pinButtonContainersRef.current.delete(pinKey);
+                                  }
+                                };
+                              }}
                             >
-                              {formatNumber(project.taskCount ?? 0)} task{(project.taskCount ?? 0) === 1 ? "" : "s"}
-                            </span>
-                            {project.budget && (
-                              <span className="hidden text-xs text-muted-foreground tabular-nums sm:inline">
-                                {formatProjectBudget(project.budget)}
-                              </span>
-                            )}
-                            {project.targetDate && (
-                              <span className="hidden text-xs text-muted-foreground md:inline">
-                                {formatDate(project.targetDate)}
-                              </span>
-                            )}
-                            {pins.canPin && (
                               <NavigationPinButton
-                                pinKey={projectPinKey(project)}
+                                pinKey={pinKey}
                                 label={project.name}
-                                pins={pins}
-                                className="size-6 shrink-0 hover:bg-accent"
+                                pins={pinControls}
+                                className="size-7 shrink-0 opacity-0 transition-opacity hover:bg-background/60 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100"
                               />
-                            )}
-                            {workspace.loaded && !workspace.enabled && (
-                              <>
-                                <MembershipAction
-                                  state={state}
-                                  pending={joinLeavePending}
-                                  pendingState={joinLeavePending ? membershipMutation.variables?.state : null}
-                                  resourceName={project.name}
-                                  onJoin={() => membershipMutation.mutate({
-                                    resourceType: "project",
-                                    resourceId: project.id,
-                                    resourceName: project.name,
-                                    state: "joined",
-                                  })}
-                                  onLeave={() => membershipMutation.mutate({
-                                    resourceType: "project",
-                                    resourceId: project.id,
-                                    resourceName: project.name,
-                                    state: "left",
-                                  })}
-                                />
-                                <StarToggle
-                                  size="row"
-                                  starred={starred}
-                                  pending={starPending}
-                                  resourceName={project.name}
-                                  onToggle={(next) => membershipMutation.mutate({
-                                    resourceType: "project",
-                                    resourceId: project.id,
-                                    resourceName: project.name,
-                                    starred: next,
-                                  })}
-                                />
-                              </>
-                            )}
-                          </div>
-                        }
-                      />
+                            </span>
+                          )}
+                          {workspace.loaded && !workspace.enabled && (
+                            <>
+                              <MembershipAction
+                                state={state}
+                                pending={joinLeavePending}
+                                pendingState={joinLeavePending ? membershipMutation.variables?.state : null}
+                                resourceName={project.name}
+                                onJoin={() => membershipMutation.mutate({
+                                  resourceType: "project",
+                                  resourceId: project.id,
+                                  resourceName: project.name,
+                                  state: "joined",
+                                })}
+                                onLeave={() => membershipMutation.mutate({
+                                  resourceType: "project",
+                                  resourceId: project.id,
+                                  resourceName: project.name,
+                                  state: "left",
+                                })}
+                              />
+                              <StarToggle
+                                size="row"
+                                starred={starred}
+                                pending={starPending}
+                                resourceName={project.name}
+                                onToggle={(next) => membershipMutation.mutate({
+                                  resourceType: "project",
+                                  resourceId: project.id,
+                                  resourceName: project.name,
+                                  starred: next,
+                                })}
+                              />
+                            </>
+                          )}
+                          <DropdownMenu>
+                            <DropdownMenuTrigger asChild>
+                              <button
+                                type="button"
+                                aria-label={`Project actions for ${project.name}`}
+                                className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none transition-colors hover:bg-background/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:bg-background/60 data-[state=open]:text-foreground"
+                              >
+                                <MoreVertical className="size-4" aria-hidden />
+                              </button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end">
+                              <DropdownMenuItem asChild>
+                                <Link to={settingsHref} className="cursor-pointer">
+                                  <Settings className="size-4" aria-hidden />
+                                  <span>Settings</span>
+                                </Link>
+                              </DropdownMenuItem>
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        </div>
+                      </div>
                     );
                   })}
-                </Card>
+                </div>
               </section>
             );
           })}

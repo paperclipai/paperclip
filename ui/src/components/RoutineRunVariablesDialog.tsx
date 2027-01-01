@@ -7,6 +7,7 @@ import {
   type Agent,
   type ExecutionWorkspace,
   type ExecutionWorkspaceMode,
+  type IssueAssigneeAdapterOverrides,
   type IssueExecutionWorkspaceSettings,
   type Project,
   type RoutineVariable,
@@ -16,6 +17,7 @@ import { instanceSettingsApi } from "../api/instanceSettings";
 import { queryKeys } from "../lib/queryKeys";
 import { IssueWorkspaceCard } from "./IssueWorkspaceCard";
 import { InlineEntitySelector, type InlineEntityOption } from "./InlineEntitySelector";
+import { RoutineAgentRunSettingsPicker } from "./routine-page/RoutineAgentRunSettingsPicker";
 import { getRecentAssigneeIds, sortAgentsByRecency, trackRecentAssignee } from "../lib/recent-assignees";
 import { getRecentProjectIds, trackRecentProject } from "../lib/recent-projects";
 import { Button } from "@/components/ui/button";
@@ -44,10 +46,12 @@ function buildInitialValues(variables: RoutineVariable[]) {
 
 function buildInitialRunSelection(input: {
   defaultAssigneeAgentId?: string | null;
+  defaultAssigneeAdapterOverrides?: IssueAssigneeAdapterOverrides | null;
   defaultProjectId?: string | null;
 }) {
   return {
     assigneeAgentId: input.defaultAssigneeAgentId ?? "",
+    assigneeAdapterOverrides: input.defaultAssigneeAdapterOverrides ?? null,
     projectId: input.defaultProjectId ?? "",
   };
 }
@@ -177,6 +181,7 @@ export function routineRunNeedsConfiguration(input: {
 export interface RoutineRunDialogSubmitData {
   variables?: Record<string, string | number | boolean>;
   assigneeAgentId?: string | null;
+  assigneeAdapterOverrides?: IssueAssigneeAdapterOverrides | null;
   projectId?: string | null;
   executionWorkspaceId?: string | null;
   executionWorkspacePreference?: string | null;
@@ -192,6 +197,7 @@ export function RoutineRunVariablesDialog({
   agents,
   defaultProjectId,
   defaultAssigneeAgentId,
+  defaultAssigneeAdapterOverrides,
   defaultExecutionWorkspace,
   variables,
   isPending,
@@ -205,6 +211,7 @@ export function RoutineRunVariablesDialog({
   agents: Agent[];
   defaultProjectId?: string | null;
   defaultAssigneeAgentId?: string | null;
+  defaultAssigneeAdapterOverrides?: IssueAssigneeAdapterOverrides | null;
   defaultExecutionWorkspace?: ExecutionWorkspace | null;
   variables: RoutineVariable[];
   isPending: boolean;
@@ -213,6 +220,7 @@ export function RoutineRunVariablesDialog({
   const [values, setValues] = useState<Record<string, unknown>>({});
   const [selection, setSelection] = useState(() => buildInitialRunSelection({
     defaultAssigneeAgentId,
+    defaultAssigneeAdapterOverrides,
     defaultProjectId,
   }));
   const selectedProject = useMemo(
@@ -244,6 +252,10 @@ export function RoutineRunVariablesDialog({
   const currentAssignee = selection.assigneeAgentId
     ? agents.find((agent) => agent.id === selection.assigneeAgentId) ?? null
     : null;
+  const selectableAgents = useMemo(
+    () => agents.filter((agent) => agent.status !== "terminated" || agent.id === selection.assigneeAgentId),
+    [agents, selection.assigneeAgentId],
+  );
   const [workspaceConfig, setWorkspaceConfig] = useState(() =>
     buildInitialWorkspaceConfig(selectedProject, defaultExecutionWorkspace));
   const [workspaceConfigValid, setWorkspaceConfigValid] = useState(true);
@@ -263,7 +275,11 @@ export function RoutineRunVariablesDialog({
   useEffect(() => {
     if (!open) return;
     setValues(buildInitialValues(variables));
-    const nextSelection = buildInitialRunSelection({ defaultAssigneeAgentId, defaultProjectId });
+    const nextSelection = buildInitialRunSelection({
+      defaultAssigneeAgentId,
+      defaultAssigneeAdapterOverrides,
+      defaultProjectId,
+    });
     setSelection(nextSelection);
     setWorkspaceConfig(buildInitialWorkspaceConfig(
       projects.find((project) => project.id === nextSelection.projectId) ?? null,
@@ -271,7 +287,7 @@ export function RoutineRunVariablesDialog({
     ));
     setWorkspaceConfigValid(true);
     setWorkspaceBranchName(defaultExecutionWorkspace?.branchName ?? null);
-  }, [defaultAssigneeAgentId, defaultExecutionWorkspace, defaultProjectId, open, projects, variables]);
+  }, [defaultAssigneeAdapterOverrides, defaultAssigneeAgentId, defaultExecutionWorkspace, defaultProjectId, open, projects, variables]);
 
   const workspaceBranchAutoValue = workspaceSelectionEnabled
     ? workspaceBranchName
@@ -359,45 +375,68 @@ export function RoutineRunVariablesDialog({
           <div className="grid gap-4 md:grid-cols-2">
             <div className="space-y-1.5">
               <Label className="text-xs">Agent *</Label>
-              <InlineEntitySelector
-                value={selection.assigneeAgentId}
-                options={assigneeOptions}
-                recentOptionIds={recentAssigneeIds}
-                placeholder="Agent"
-                noneLabel="Select an agent"
-                searchPlaceholder="Search agents..."
-                emptyMessage="No agents found."
-                modal
-                openOnFocus={false}
-                onChange={(assigneeAgentId) => {
-                  if (assigneeAgentId) trackRecentAssignee(assigneeAgentId);
-                  setSelection((current) => ({ ...current, assigneeAgentId }));
-                }}
-                renderTriggerValue={(option) =>
-                  option ? (
-                    currentAssignee ? (
+              {companyId ? (
+                <RoutineAgentRunSettingsPicker
+                  companyId={companyId}
+                  agents={selectableAgents}
+                  assigneeAgentId={selection.assigneeAgentId || null}
+                  overrides={selection.assigneeAdapterOverrides}
+                  unassignedLabel="Select an agent"
+                  hideUnassignedOption
+                  onChange={({ assigneeAgentId, assigneeAdapterOverrides }) => {
+                    if (assigneeAgentId) trackRecentAssignee(assigneeAgentId);
+                    setSelection((current) => ({
+                      ...current,
+                      assigneeAgentId: assigneeAgentId ?? "",
+                      assigneeAdapterOverrides,
+                    }));
+                  }}
+                />
+              ) : (
+                <InlineEntitySelector
+                  value={selection.assigneeAgentId}
+                  options={assigneeOptions}
+                  recentOptionIds={recentAssigneeIds}
+                  placeholder="Agent"
+                  noneLabel="Select an agent"
+                  searchPlaceholder="Search agents..."
+                  emptyMessage="No agents found."
+                  modal
+                  openOnFocus={false}
+                  onChange={(assigneeAgentId) => {
+                    if (assigneeAgentId) trackRecentAssignee(assigneeAgentId);
+                    setSelection((current) => ({
+                      ...current,
+                      assigneeAgentId,
+                      assigneeAdapterOverrides: assigneeAgentId === current.assigneeAgentId ? current.assigneeAdapterOverrides : null,
+                    }));
+                  }}
+                  renderTriggerValue={(option) =>
+                    option ? (
+                      currentAssignee ? (
+                        <>
+                          <AgentAvatar agent={currentAssignee} size={16} className="h-3.5 w-3.5 shrink-0 text-muted-foreground"/>
+                          <span className="truncate">{option.label}</span>
+                        </>
+                      ) : (
+                        <span className="truncate">{option.label}</span>
+                      )
+                    ) : (
+                      <span className="text-muted-foreground">Select an agent</span>
+                    )
+                  }
+                  renderOption={(option) => {
+                    if (!option.id) return <span className="truncate">{option.label}</span>;
+                    const assignee = agents.find((agent) => agent.id === option.id);
+                    return (
                       <>
-                        <AgentAvatar agent={currentAssignee} size={16} className="h-3.5 w-3.5 shrink-0 text-muted-foreground"/>
+                        {assignee ? <AgentAvatar agent={assignee} size={16} className="h-3.5 w-3.5 shrink-0 text-muted-foreground"/> : null}
                         <span className="truncate">{option.label}</span>
                       </>
-                    ) : (
-                      <span className="truncate">{option.label}</span>
-                    )
-                  ) : (
-                    <span className="text-muted-foreground">Select an agent</span>
-                  )
-                }
-                renderOption={(option) => {
-                  if (!option.id) return <span className="truncate">{option.label}</span>;
-                  const assignee = agents.find((agent) => agent.id === option.id);
-                  return (
-                    <>
-                      {assignee ? <AgentAvatar agent={assignee} size={16} className="h-3.5 w-3.5 shrink-0 text-muted-foreground"/> : null}
-                      <span className="truncate">{option.label}</span>
-                    </>
-                  );
-                }}
-              />
+                    );
+                  }}
+                />
+              )}
             </div>
             <div className="space-y-1.5">
               <Label className="text-xs">Project</Label>
@@ -576,6 +615,7 @@ export function RoutineRunVariablesDialog({
               onSubmit({
                 variables: nextVariables,
                 assigneeAgentId: selection.assigneeAgentId,
+                assigneeAdapterOverrides: selection.assigneeAdapterOverrides,
                 projectId: selection.projectId || null,
                 ...(workspaceSelectionEnabled
                   ? {

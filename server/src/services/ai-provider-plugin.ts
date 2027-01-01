@@ -766,6 +766,7 @@ export function aiProviderPluginService(
         companyId: request.companyId,
         agentId: request.agentId,
         pluginKey,
+        connectionId: request.connectionId,
         message:
           currentCatalog.reason || `${descriptor.name} budget has been exhausted. Connect another model provider to continue.`,
       });
@@ -820,6 +821,7 @@ export function aiProviderPluginService(
           companyId: request.companyId,
           agentId: request.agentId,
           pluginKey,
+          connectionId: request.connectionId,
           message,
         });
       }

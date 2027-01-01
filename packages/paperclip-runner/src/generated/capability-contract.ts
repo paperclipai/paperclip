@@ -6,9 +6,9 @@ export type CapabilityPrimaryDisposition =
   | "optional_agent_tool";
 
 export const capabilityInventoryCounts = {
-  "skillReferenceCapabilities": 161,
+  "skillReferenceCapabilities": 164,
   "evalCases": 103,
-  "normativeRows": 264,
+  "normativeRows": 267,
   "legacyMcpAliases": 43
 } as const;
 

@@ -40,19 +40,27 @@ export async function activityToastIdentity(
       actorId === "native-status-committer" && payload.chatTaskPanelsUnchanged === true) {
     return { ...actorIdentity, chatTaskPanelsUnchanged: true };
   }
+  if (issueId && payload.action === "issue.conversation_opened" && typeof details.conversationProjectId === "string") {
+    return { ...actorIdentity, conversationProjectId: details.conversationProjectId };
+  }
   if (!TOAST_ACTIONS.has(String(payload.action))) return actorIdentity;
   let issueIdentifier: string | null = null;
   let issueTitle: string | null = null;
+  let conversationProjectId: string | null = null;
   let chatTaskPanelsUnchanged = false;
   if (issueId) {
     try {
       const [issue] = await db
-        .select({ identifier: issues.identifier, title: issues.title, conversationAgentId: issues.conversationAgentId })
+        .select({
+          identifier: issues.identifier, title: issues.title,
+          conversationAgentId: issues.conversationAgentId, conversationProjectId: issues.conversationProjectId,
+        })
         .from(issues)
         .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
         .limit(1);
       issueIdentifier = issue?.identifier ?? null;
       issueTitle = issue?.title ?? null;
+      conversationProjectId = issue?.conversationProjectId ?? null;
       if (issue?.conversationAgentId && payload.action === "issue.updated") {
         // A chat's own title and status do not feed its linked-task projections.
         // Unknown edits can change access or scope and must still refresh them.
@@ -124,6 +132,7 @@ export async function activityToastIdentity(
     actorId: effectiveActorId,
     ...(issueId ? {
       issueIdentifier, issueTitle, notificationDetails, ...(chatTaskPanelsUnchanged ? { chatTaskPanelsUnchanged: true } : {}),
+      ...(conversationProjectId ? { conversationProjectId } : {}),
     } : {}),
   };
   if (!effectiveActorId) return identity;

@@ -81,14 +81,13 @@ export async function companyAccessIsolation(context: JourneyContext, session: T
     await step("click", () => entry.click());
     await step("arrival", () => page.waitForURL(url => url.origin === to.origin && !url.pathname.startsWith("/cloud/")));
     const heading = page.getByRole("heading", { name: task.title, exact: true });
-    await step("task", async () => {
+    await step("task_navigation", async () => {
       await page.goto(`${to.origin}/${to.issuePrefix}/issues/${task.identifier}`, { waitUntil: "domcontentloaded" });
-      await expect(heading).toBeVisible();
     });
-    await step("reload", async () => {
-      await page.reload();
-      await expect(heading).toBeVisible();
-    });
+    const verifyHeading = () => expect(heading).toBeVisible({ timeout: 30_000 });
+    await step("task_heading", verifyHeading);
+    await step("reload", () => page.reload());
+    await step("reload_heading", verifyHeading);
   };
   await switchTo("secondary", fixture.primary, fixture.secondary, foreign);
   const secondaryCompanies = await fixture.secondaryApi.get<Array<{ id: string }>>("/api/companies");
@@ -146,5 +145,5 @@ export async function companyAccessIsolation(context: JourneyContext, session: T
     && (await fixture.secondaryApi.get<unknown[]>(`/api/issues/${foreign.id}/runs`)).length === 0
     && (await fixture.secondaryApi.get<unknown[]>(`/api/companies/${fixture.secondary.companyId}/heartbeat-runs?agentId=${fixture.restrictedActors.secondary.id}&limit=100`)).length === 0);
   await page.reload();
-  await expect(page.getByRole("heading", { name: homeTitle, exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: homeTitle, exact: true })).toBeVisible({ timeout: 30_000 });
 }

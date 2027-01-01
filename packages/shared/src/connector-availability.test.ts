@@ -12,19 +12,19 @@ import { instanceExperimentalSettingsSchema } from "./validators/instance.js";
 
 describe("connector availability", () => {
   const ordinary = getConnectableAppDefinition("notion")!;
-  const gated = { ...ordinary, slug: "private-research", name: "Private Research", experimentalFeatureKey: "enableSmokeLab" as const };
+  const gated = { ...ordinary, slug: "private-research", name: "Private Research", experimentalFeatureKey: "enableGrokBot" as const };
 
   it("honors feature metadata for an arbitrary connector and leaves ungated connectors alone", () => {
-    for (const settings of [undefined, null, {}, { enableSmokeLab: false }]) {
+    for (const settings of [undefined, null, {}, { enableGrokBot: false }]) {
       expect(isConnectorFeatureEnabled(gated, settings)).toBe(false);
       expect(isConnectorFeatureEnabled(ordinary, settings)).toBe(true);
     }
     expect(isConnectorFeatureEnabled(gated, { enablePaperclipNotebook: true })).toBe(false);
-    expect(isConnectorFeatureEnabled(gated, { enableSmokeLab: true })).toBe(true);
+    expect(isConnectorFeatureEnabled(gated, { enableGrokBot: true })).toBe(true);
   });
 
   it("validates the feature key and declares Notebook's hidden rollout in its manifest", () => {
-    expect(appDefinitionSchema.parse(gated).experimentalFeatureKey).toBe("enableSmokeLab");
+    expect(appDefinitionSchema.parse(gated).experimentalFeatureKey).toBe("enableGrokBot");
     expect(appDefinitionSchema.safeParse({ ...gated, experimentalFeatureKey: "typoFeature" }).success).toBe(false);
     const notebook = getConnectableAppDefinition("paperclip-notebook")!;
     expect(notebook.experimentalFeatureKey).toBe("enablePaperclipNotebook");
@@ -47,7 +47,7 @@ describe("connector availability", () => {
     const dreamdata = getConnectableAppDefinition("dreamdata")!;
     expect(dreamdata.experimentalFeatureKey).toBeUndefined();
     expect(isConnectorFeatureEnabled(dreamdata, instanceExperimentalSettingsSchema.parse({}))).toBe(true);
-    expect(isConnectorFeatureEnabled(dreamdata, { enableDreamdataConnector: false })).toBe(true);
+    expect(isConnectorFeatureEnabled(dreamdata, {})).toBe(true);
   });
 
   it("centralizes chat provider experimental gating so Microsoft Teams Bot never piggybacks on enableChatConnectors", () => {
@@ -66,10 +66,16 @@ describe("connector availability", () => {
       expect(isChatProviderEnabled(teams, { enableChatConnectors: true, enableMicrosoftTeamsBot: false })).toBe(false);
       expect(isChatProviderEnabled(teams, { enableChatConnectors: false, enableMicrosoftTeamsBot: true })).toBe(true);
     }
-    for (const chat of ["slack", "slackbot", "discord", "telegram", "imessage-photon"]) {
+    expect(chatProviderExperimentalFeatureKey("telegram")).toBe("enableTelegramBot");
+    expect(isChatProviderEnabled("telegram", { enableChatConnectors: false, enableTelegramBot: false })).toBe(false);
+    expect(isChatProviderEnabled("telegram", { enableChatConnectors: true, enableTelegramBot: false })).toBe(false);
+    expect(isChatProviderEnabled("telegram", { enableChatConnectors: false, enableTelegramBot: true })).toBe(true);
+    expect(isChatProviderEnabled("telegram", { enableChatConnectors: true })).toBe(true);
+    expect(isChatProviderEnabled("telegram", {})).toBe(false);
+    for (const chat of ["slack", "slackbot", "discord", "imessage-photon"]) {
       expect(chatProviderExperimentalFeatureKey(chat)).toBe("enableChatConnectors");
-      expect(isChatProviderEnabled(chat, { enableChatConnectors: false, enableMicrosoftTeamsBot: true })).toBe(false);
-      expect(isChatProviderEnabled(chat, { enableChatConnectors: true, enableMicrosoftTeamsBot: false })).toBe(true);
+      expect(isChatProviderEnabled(chat, { enableChatConnectors: false, enableMicrosoftTeamsBot: true, enableTelegramBot: true })).toBe(false);
+      expect(isChatProviderEnabled(chat, { enableChatConnectors: true, enableMicrosoftTeamsBot: false, enableTelegramBot: false })).toBe(true);
     }
   });
 });
@@ -105,7 +111,6 @@ describe("native connectors that need a customer-created OAuth app", () => {
     expect(nativeConnectorYieldsToAggregators(customOAuthOnly, {}, { overrides: { "custom-oauth-only": "native" } })).toBe(false);
     const githubBot = getConnectableAppDefinition("github-code-review-bot")!;
     expect(nativeConnectorRequiresCustomerOAuthApp(githubBot, {})).toBe(false);
-    expect(nativeConnectorRequiresCustomerOAuthApp(githubBot, { enableGitHubReviewBots: false })).toBe(false);
     const teamsBot = getConnectableAppDefinition("microsoft-teams-bot")!;
     expect(teamsBot.experimentalFeatureKey).toBe("enableMicrosoftTeamsBot");
     expect(isConnectorFeatureEnabled(teamsBot, { enableChatConnectors: true })).toBe(false);

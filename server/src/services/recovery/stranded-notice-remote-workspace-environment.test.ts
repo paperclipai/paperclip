@@ -16,4 +16,25 @@ describe("remote workspace environment configuration notice", () => {
     });
     expect(JSON.stringify(notice)).not.toMatch(/secret/i);
   });
+
+  it.each([
+    [true, "To continue the saved work, assign the task back to the agent that keeps its saved workspace, then press Retry. "
+      + "Another agent in that environment starts in a new workspace."],
+    [false, "To continue the saved work, change this agent's environment back to the one that keeps its saved workspace, "
+      + "then press Retry."],
+  ])("names a saved plugin workspace kept in another environment (another agent owns it: %s)", (retainedByAnotherAgent, nextAction) => {
+    const notice = buildConfigurationIncompleteRecoveryNoticeSeed({
+      reason: "retained_workspace_environment_incompatible", environmentDriver: "plugin", adapterType: "paperclip_runner",
+      retainedByAnotherAgent,
+    });
+
+    expect(notice).toEqual({
+      title: "Saved workspace is in another environment",
+      body: "The agent did not start because this task's saved workspace is kept in another environment, "
+        + "and the agent's environment cannot use it. The saved workspace was not changed.",
+      nextAction,
+      tone: "danger",
+    });
+    expect(JSON.stringify(notice)).not.toMatch(/secret/i);
+  });
 });

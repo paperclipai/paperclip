@@ -538,8 +538,12 @@ accounts for it in both ordinary PR and release verification.
 
 ## Cloud readiness runner placement
 
-When AWS routing is enabled, Cloud image builds use `paperclip-cloud-build-x64`
-and source verification uses `paperclip-post-merge-x64`. The artifact wait and
+When AWS routing is enabled, source verification uses `paperclip-post-merge-x64`
+(`AWS_POST_MERGE_CI_ENABLED=true`) and canonical standard-image builds use
+`paperclip-core-image-x64` and `paperclip-core-image-arm64`
+(`CORE_RELEASE_AWS_ENABLED=true`); the retired `paperclip-cloud-build` runner
+group no longer routes public image jobs (see
+[doc/cloud-build-readiness.md](cloud-build-readiness.md)). The artifact wait and
 the `Cloud source verified v1` and `Cloud deployable v1` marker jobs run on
 GitHub-hosted runners. These small jobs must not hold or wait for capacity in
 the source-verification fleet. During a merge

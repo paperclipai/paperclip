@@ -11,8 +11,20 @@ export type QuestionPath = "provider" | "semantic" | "api";
 const nonempty = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0;
 const questions = (c?: ContinuationCheckpoint): Row[] =>
   (c?.interactions ?? []).filter((i: any) => i.kind === "ask_user_questions") as Row[];
-export const resumeQuestionFields = (i?: Row): Row[] =>
-  Array.isArray(i?.payload?.questionSet?.questions) ? i.payload.questionSet.questions : [];
+export function resumeQuestionFields(i?: Row): Row[] {
+  const payload = i?.payload;
+  if (payload?.questionSet !== undefined) {
+    return Array.isArray(payload.questionSet?.questions) ? payload.questionSet.questions : [];
+  }
+  if (i?.continuationPolicy !== "wake_assignee" || payload?.runtimeRequestId !== undefined) return [];
+  const parsed = askUserQuestionsPayloadSchema.safeParse(payload);
+  if (!parsed.success) return [];
+  return parsed.data.questions.map(question => ({
+    ...question,
+    answerMode: question.selectionMode === "single" ? "single_select" : "multi_select",
+    options: question.options.filter(option => !option.freeText),
+  }));
+}
 
 function matchesQuestionCreation(original: Row | undefined, observed: Row) {
   if (original?.kind !== "ask_user_questions" || original.status !== "pending"

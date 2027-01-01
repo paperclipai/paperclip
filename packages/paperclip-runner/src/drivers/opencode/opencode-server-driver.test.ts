@@ -3578,7 +3578,7 @@ describe("OpenCodeServerDriver", () => {
     expect(calls.first.result.isError).not.toBe(true);
     expect(completionFeedback).toHaveBeenCalledTimes(1);
     expect(JSON.parse(calls.first.result.content[0].text)).toMatchObject({
-      accepted: true, feedback: "Accepted. Await review.", nextAction: expect.stringContaining("without further tool calls"),
+      accepted: true, feedback: "Accepted. Await review.", nextAction: expect.stringMatching(/withdraw an outdated request.*without further tool calls/),
     });
     expect(calls.repeated.result.content).toEqual(calls.first.result.content);
     expect(calls.repeated.result.isError).not.toBe(true);

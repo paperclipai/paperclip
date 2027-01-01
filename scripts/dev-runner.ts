@@ -83,6 +83,7 @@ const watchedDirectories = [
   "packages/adapter-utils",
   "packages/adapters",
   "packages/db",
+  "packages/routines-catalog",
   "packages/skills-catalog",
   "packages/plugins/sdk",
   "packages/shared",

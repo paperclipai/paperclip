@@ -21,6 +21,7 @@ import { agentInstructionsBundleMode, agentInstructionsService } from "./agent-i
 import { agentService } from "./agents.js";
 import { resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
 import { approvalService } from "./approvals.js";
+import { holdAgentCreatedByAgent } from "./budgets.js";
 import {
   readBuiltInAgentMarker,
   withBuiltInAgentMarker,
@@ -739,7 +740,11 @@ export function builtInAgentService(db: Db) {
       agent.status !== "pending_approval"
     );
     if (rootCeoRows.length !== 1) return 0;
-    return ensureAgentDefaultGrants(companyId, rootCeoRows[0]!.id, ROOT_AGENT_DEFAULT_CHANGE_GRANTS);
+    const rootCeo = rootCeoRows[0]!;
+    const grantKeys = (rootCeo.permissions as Record<string, unknown> | null | undefined)?.canCreateSkills === false
+      ? ROOT_AGENT_DEFAULT_CHANGE_GRANTS.filter((key) => key !== "skills:create")
+      : ROOT_AGENT_DEFAULT_CHANGE_GRANTS;
+    return ensureAgentDefaultGrants(companyId, rootCeo.id, grantKeys);
   }
 
   async function ensureCompanyDefaultAgentGrants(companyId: string) {
@@ -1741,6 +1746,7 @@ export function builtInAgentService(db: Db) {
         status: deriveBuiltInAgentStatus(created),
       },
     });
+    if (options.createdByAgentId) await holdAgentCreatedByAgent(db, options.createdByAgentId, created);
 
     await ensureBuiltInAgentDefaultGrants(created, definition);
     const resources = await reconcileBundleResources(created, definition, "reconcile");

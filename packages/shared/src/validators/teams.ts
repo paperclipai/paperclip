@@ -62,13 +62,16 @@ export const updateTeamMemberSchema = z.object({
 });
 export type UpdateTeamMemberInput = z.infer<typeof updateTeamMemberSchema>;
 
-export const listTeamsQuerySchema = z.object({
-  includeArchived: queryBooleanSchema.optional(),
-  breakGlass: queryBooleanSchema.optional(),
-});
+export const listTeamsQuerySchema = z
+  .object({
+    includeArchived: queryBooleanSchema.optional(),
+    subjectType: teamMemberSubjectTypeSchema.optional(),
+    subjectId: z.string().trim().min(1).max(255).optional(),
+  })
+  .refine(
+    (data) => (data.subjectType === undefined) === (data.subjectId === undefined),
+    {
+      message: "subjectType and subjectId must be provided together",
+    },
+  );
 export type ListTeamsQuery = z.infer<typeof listTeamsQuerySchema>;
-
-export const breakGlassQuerySchema = z.object({
-  breakGlass: queryBooleanSchema.optional(),
-});
-export type BreakGlassQuery = z.infer<typeof breakGlassQuerySchema>;

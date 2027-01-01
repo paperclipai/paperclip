@@ -1,4 +1,5 @@
 import { notifyChatConnectionHealth } from "./connection-health-notifications.js";
+import { assertDiscordReadyToFinishSetup } from "./discord/identity-links.js";
 import { emitChatChannelConnectedAfterCommit } from "./telemetry.js";
 import type { ConnectionManagementContext } from "../connection-management.js";
 import type { EndpointRow, DbOrTransaction } from "./runtime-types.js";
@@ -133,12 +134,23 @@ export function createSetupProbes(db: Db, options: SetupProbesOptions) {
             if (!endpoint.providerAccountId || !endpoint.botExternalId || runtimeGeneration(endpoint.setup) < 1) {
               throw conflict("Verify the Speko connection before finishing setup");
             }
+          } else if (endpoint.provider === "discord") {
+            await assertDiscordReadyToFinishSetup(
+              endpoint,
+              finishOptions!.optionalSlackTestForUser,
+              runtimeGeneration(endpoint.setup),
+              findAuthorizedIdentityLink,
+            );
           } else {
             if (!["slack", "github", "telegram", "microsoft-teams"].includes(endpoint.provider) || !endpoint.setup.webhookVerifiedAt || !endpoint.providerAccountId) {
               throw conflict("Verify the connection before finishing setup");
             }
             const linked = await findAuthorizedIdentityLink(endpoint, finishOptions!.optionalSlackTestForUser);
-            if (!linked) throw forbidden("Connect your account before finishing setup");
+            const allowReconnectedTelegramAdmin =
+              endpoint.provider === "telegram" && endpoint.activatedAt !== null;
+            if (!linked && !allowReconnectedTelegramAdmin) {
+              throw forbidden("Connect your account before finishing setup");
+            }
           }
         }
         if (!optionalSlackTest) {
@@ -324,7 +336,18 @@ export function createSetupProbes(db: Db, options: SetupProbesOptions) {
               const linked = await tx.select({ principalId: chatIdentityLinks.principalId }).from(chatIdentityLinks).where(and(
                 eq(chatIdentityLinks.endpointId, endpoint.id), eq(chatIdentityLinks.paperclipUserId, finishOptions!.optionalSlackTestForUser), eq(chatIdentityLinks.status, "linked"),
               )).limit(1).then((rows) => rows[0]);
-              if (!linked || !(await lockCurrentPrincipalAuthorization(tx, endpoint, linked.principalId)).allowed) throw forbidden("Your connected account is no longer authorized");
+              const allowReconnectedTelegramAdmin =
+                endpoint.provider === "telegram" && endpoint.activatedAt !== null;
+              const allowUnlinkedOrReconnectedDiscord =
+                endpoint.provider === "discord" &&
+                (endpoint.allowUnlinkedPeople || endpoint.activatedAt !== null);
+              if (linked) {
+                if (!(await lockCurrentPrincipalAuthorization(tx, endpoint, linked.principalId)).allowed) {
+                  throw forbidden("Your connected account is no longer authorized");
+                }
+              } else if (!allowReconnectedTelegramAdmin && !allowUnlinkedOrReconnectedDiscord) {
+                throw forbidden("Your connected account is no longer authorized");
+              }
             }
             await notifyChatEndpointWork(tx, endpoint.connectionId, endpoint.companyId);
             const [activated] = await tx

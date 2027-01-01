@@ -426,6 +426,11 @@ export interface PluginOnboardingStepBannerProps {
     dismissed: boolean;
     /** Notify the host when the user dismisses the banner. */
     onDismiss(): void;
+    /**
+     * Optional callback for the plugin banner to report whether it is actively
+     * presenting a handoff/blocking state for the current onboarding step.
+     */
+    onActiveChange?: (active: boolean) => void;
   };
 }
 

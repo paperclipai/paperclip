@@ -39,7 +39,6 @@ import { ProviderQuotaCard } from "../components/ProviderQuotaCard";
 import { StatusBadge } from "../components/StatusBadge";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useCompany } from "../context/CompanyContext";
-import { useCloudInstance } from "../hooks/useCloudInstance";
 import { useDateRange, PRESET_KEYS, PRESET_LABELS } from "../hooks/useDateRange";
 import { useHiddenSettings } from "../hooks/useHiddenSettings";
 import { usePageContentReady } from "../hooks/usePageContentReady";
@@ -220,11 +219,11 @@ export function Costs({
   const { selectedCompanyId, selectedCompany } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
-  const cloudInstance = useCloudInstance();
   const { hidden: hiddenSettings } = useHiddenSettings();
-  const hideFastResponsesTab =
-    cloudInstance?.managed === true ||
-    hidesCompanySection(hiddenSettings, "company.connections.fastResponses");
+  const hideFastResponsesTab = hidesCompanySection(
+    hiddenSettings,
+    "company.connections.fastResponses",
+  );
 
   const [searchParams, setSearchParams] = useSearchParams();
   const scopedAgentId = searchParams.get("agentId");
@@ -233,7 +232,9 @@ export function Costs({
     queryFn: () => agentsApi.get(scopedAgentId!, selectedCompanyId!),
     enabled: Boolean(selectedCompanyId && scopedAgentId),
   });
-  const museUsageUnavailable = scopedAgent?.adapterType === "paperclip_runner" && scopedAgent.adapterConfig.provider === "muse";
+  const unmeteredAgent = scopedAgent?.adapterType === "paperclip_runner"
+    && (scopedAgent.adapterConfig.provider === "muse" || scopedAgent.adapterConfig.provider === "claude_duet");
+  const providerName = scopedAgent?.adapterConfig.provider === "claude_duet" ? "Claude Duet" : "Muse";
   const [mainTab, setMainTab] = useState<CostsMainTab>(() =>
     resolveCostsMainTab({
       tab: searchParams.get("tab"),
@@ -849,9 +850,9 @@ export function Costs({
       {scopedAgentError && (
         <p role="alert" className="text-sm text-destructive">Could not load agent details. Totals below show recorded organization costs.</p>
       )}
-      {museUsageUnavailable && (
+      {unmeteredAgent && (
         <p role="status" className="text-sm text-muted-foreground">
-          {scopedAgent.name}'s Muse activity has no reported usage or cost. Totals below show recorded organization charges only. Paperclip cannot enforce a Muse spend ceiling.
+          {scopedAgent.name}'s {providerName} activity has no reported usage or cost. Totals below show recorded organization charges only. Paperclip cannot enforce a {providerName} spend ceiling.
         </p>
       )}
       {showSummaryChrome ? (

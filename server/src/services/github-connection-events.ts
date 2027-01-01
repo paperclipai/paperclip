@@ -69,7 +69,7 @@ import {
   type NegotiationPass,
   type PollWakeInput,
 } from "./github-connection-events-drains.js";
-import { buildManagedAndLegacyDrainTargets } from "./github-connection-events-scopes.js";
+import { buildManagedDrainTargets } from "./github-connection-events-scopes.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { logger } from "../middleware/logger.js";
 
@@ -234,9 +234,8 @@ export function githubConnectionEventService(
       pluginId: connector.pluginId,
       pluginKey,
     }));
-    return buildManagedAndLegacyDrainTargets(db, {
+    return buildManagedDrainTargets(db, {
       managedConnectors,
-      legacyConnector: null,
       companyDrains: secondary,
       thirdPartyCompanyIds,
       env: options.env ?? process.env,

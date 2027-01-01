@@ -433,6 +433,7 @@ export interface StoppedPluginTaskStatusSummary {
   phase: string;
   exitCode?: number;
   sessionStateAvailable?: boolean;
+  errorCode?: string;
 }
 
 export function formatStoppedPluginTaskStatus(
@@ -444,9 +445,12 @@ export function formatStoppedPluginTaskStatus(
     `phase=${status.phase}`,
     `exitCode=${status.exitCode ?? "unreported"}`,
     `sessionStateAvailable=${status.sessionStateAvailable ?? "unreported"}`,
+    ...(status.errorCode ? [`providerErrorCode=${status.errorCode}`] : []),
     `durableState=${durableState}`,
   ].join("\n");
 }
+
+export const DEFAULT_STOPPED_PLUGIN_TASK_DIAGNOSTIC_TIMEOUT_MS = 1_500;
 
 export async function readStoppedPluginTaskDiagnostics(input: {
   status: StoppedPluginTaskStatusSummary;
@@ -460,23 +464,30 @@ export async function readStoppedPluginTaskDiagnostics(input: {
   readStateRecord?: Record<string, unknown>;
   exitedDiagnostics: Partial<RemoteRunnerRecoveryDiagnostic>;
 }> {
-  if (input.status.sessionStateAvailable !== true) {
+  const cleanCompletedExit =
+    input.status.phase === "completed" &&
+    (input.status.exitCode === undefined || input.status.exitCode === 0);
+  if (input.status.sessionStateAvailable !== true && cleanCompletedExit) {
     return { durableState: "not_retained", exitedDiagnostics: {} };
   }
+  const timeoutMs = input.timeoutMs ?? DEFAULT_STOPPED_PLUGIN_TASK_DIAGNOSTIC_TIMEOUT_MS;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const raw = await (input.timeoutMs !== undefined
+    const raw = await (timeoutMs > 0
       ? Promise.race([
           input.readState(),
           new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error("read_state_timeout")), input.timeoutMs);
+            timer = setTimeout(() => reject(new Error("read_state_timeout")), timeoutMs);
             timer.unref?.();
           }),
         ])
       : input.readState());
     const parsed = input.parseStateResult(raw);
     if (!parsed || parsed.kind !== "state") {
-      return { durableState: "not_state", exitedDiagnostics: {} };
+      return {
+        durableState: input.status.sessionStateAvailable === true ? "not_state" : "not_retained",
+        exitedDiagnostics: {},
+      };
     }
     const stateRecord = (parsed as { kind: "state"; state: Record<string, unknown> }).state;
     if (!input.matchesIdentity(stateRecord)) {
@@ -491,11 +502,16 @@ export async function readStoppedPluginTaskDiagnostics(input: {
       },
     };
   } catch {
-    return { durableState: "read_failed", exitedDiagnostics: {} };
+    return {
+      durableState: input.status.sessionStateAvailable === true ? "read_failed" : "not_retained",
+      exitedDiagnostics: {},
+    };
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
 }
+
+const STOPPED_PLUGIN_TASK_COMPLETION_DIAGNOSTIC_MAX_CHARS = 1_000;
 
 export function formatStoppedPluginTaskCompletionDiagnostic(input: {
   status: StoppedPluginTaskStatusSummary;
@@ -508,15 +524,23 @@ export function formatStoppedPluginTaskCompletionDiagnostic(input: {
     `exitCode=${typeof input.status.exitCode === "number" ? String(input.status.exitCode) : "unreported"}`,
     `sessionStateAvailable=${typeof input.status.sessionStateAvailable === "boolean" ? String(input.status.sessionStateAvailable) : "unknown"}`,
   ];
+  if (input.status.errorCode) parts.push(`providerErrorCode=${input.status.errorCode}`);
   if (input.durableState !== "not_retained" && input.durableState !== "read") {
     parts.push(`durableState=${input.durableState}`);
   }
   if (input.exitedDiagnostics.runnerLifecycle) parts.push(`lifecycle=${input.exitedDiagnostics.runnerLifecycle}`);
   if (input.exitedDiagnostics.runnerRecoverableFailure) parts.push(`recoverableFailure=${input.exitedDiagnostics.runnerRecoverableFailure}`);
-  if (input.exitedDiagnostics.runnerDiagnostics?.length) {
-    parts.push(`diagnostics=${input.exitedDiagnostics.runnerDiagnostics.join(" | ")}`);
-  }
-  return input.redact(parts.join(" ")).slice(-1_000);
+  // Keep the status fields and provider error code intact; only the saved
+  // Runner messages give way (keeping their newest end) when the bound is hit.
+  const head = input.redact(parts.join(" "));
+  const savedMessages = input.exitedDiagnostics.runnerDiagnostics?.length
+    ? input.redact(input.exitedDiagnostics.runnerDiagnostics.join(" | "))
+    : "";
+  if (!savedMessages) return head.slice(-STOPPED_PLUGIN_TASK_COMPLETION_DIAGNOSTIC_MAX_CHARS);
+  const prefix = `${head} diagnostics=`;
+  const room = STOPPED_PLUGIN_TASK_COMPLETION_DIAGNOSTIC_MAX_CHARS - prefix.length;
+  if (room <= 0) return head.slice(-STOPPED_PLUGIN_TASK_COMPLETION_DIAGNOSTIC_MAX_CHARS);
+  return prefix + savedMessages.slice(-room);
 }
 
 export async function readStoppedPluginTaskCompletionDiagnostic(

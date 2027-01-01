@@ -37,8 +37,8 @@ export type TelemetryEventContext = {
   windowId?: string;
 };
 
-export const TELEMETRY_SESSION_ID_HEADER = "x-posthog-session-id";
-export const TELEMETRY_WINDOW_ID_HEADER = "x-posthog-window-id";
+export const TELEMETRY_SESSION_ID_HEADER = "x-telemetry-session-id";
+export const TELEMETRY_WINDOW_ID_HEADER = "x-telemetry-window-id";
 
 const storage = new AsyncLocalStorage<TelemetryRequestStore>();
 const TRACING_ID_RE = /^[A-Za-z0-9-]{1,64}$/;

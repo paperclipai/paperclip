@@ -599,6 +599,7 @@ export function AudienceDialog({
                 userId: member.userId,
                 name: member.name,
                 email: member.email,
+                image: member.image ?? null,
               }))}
               selectedUserIds={selected}
               onChange={setSelected}

@@ -1,8 +1,12 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { documents, issueDocuments, issues } from "@paperclipai/db";
+import { documentRevisions, documents, heartbeatRuns, issueDocuments, issues } from "@paperclipai/db";
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, readRunFailureCause, withoutSqlStatementText, type SourceTrustMetadata } from "@paperclipai/shared";
 import { documentService } from "./documents.js";
+import { assertLowTrustTaskWriteAllowed } from "./low-trust-privacy.js";
+import { HttpError } from "../errors.js";
+import { logger } from "../middleware/logger.js";
+import { latestDocumentBodyOutsideUndoneTurns, undoneRunContentCondition } from "./message-undo.js";
 import { isCommittedToolReceiptResult, semanticResultCandidates, summarizeRunErrorForModel } from "./heartbeat-run-summary.js";
 
 export { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY };
@@ -255,12 +259,15 @@ export function withoutLegacyRunLines(body: string): string {
     .replace(/^## Commands Run\n\n\n(?=## )/m, "");
 }
 
-export async function getIssueContinuationSummaryDocument(
-  db: Db,
-  issueId: string,
-): Promise<IssueContinuationSummaryDocument | null> {
+async function readContinuationSummary(db: Db, issueId: string) {
   const row = await db
     .select({
+      documentId: documents.id,
+      latestIsUndone: sql<boolean>`exists (
+        select 1 from ${documentRevisions}
+        inner join ${heartbeatRuns} on ${heartbeatRuns.id} = ${documentRevisions.createdByRunId}
+        where ${documentRevisions.id} = ${documents.latestRevisionId} and ${undoneRunContentCondition(documentRevisions.createdAt)}
+      )`,
       key: issueDocuments.key,
       title: documents.title,
       body: documents.latestBody,
@@ -275,10 +282,20 @@ export async function getIssueContinuationSummaryDocument(
     .then((rows) => rows[0] ?? null);
 
   if (!row) return null;
+  const body = row.latestIsUndone ? await latestDocumentBodyOutsideUndoneTurns(db, row.documentId) : row.body;
+  return { ...row, body: body === null ? null : withoutLegacyRunLines(body) };
+}
+
+export async function getIssueContinuationSummaryDocument(
+  db: Db,
+  issueId: string,
+): Promise<IssueContinuationSummaryDocument | null> {
+  const row = await readContinuationSummary(db, issueId);
+  if (!row || row.body === null) return null;
   return {
     key: ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY,
     title: row.title,
-    body: withoutLegacyRunLines(row.body),
+    body: row.body,
     latestRevisionId: row.latestRevisionId,
     latestRevisionNumber: row.latestRevisionNumber,
     sourceTrust: row.sourceTrust ?? null,
@@ -297,17 +314,24 @@ export async function refreshIssueContinuationSummary(input: {
     db
       .select({
         id: issues.id,
+        companyId: issues.companyId,
         conversationAgentId: issues.conversationAgentId,
         identifier: issues.identifier,
         title: issues.title,
         description: issues.description,
         status: issues.status,
         priority: issues.priority,
+        visibility: issues.visibility,
+        privacyRootIssueId: issues.privacyRootIssueId,
+        privacyParentIssueId: issues.privacyParentIssueId,
+        assigneeAgentId: issues.assigneeAgentId,
+        projectId: issues.projectId,
+        executionPolicy: issues.executionPolicy,
       })
       .from(issues)
       .where(eq(issues.id, issueId))
       .then((rows) => rows[0] ?? null),
-    getIssueContinuationSummaryDocument(db, issueId),
+    readContinuationSummary(db, issueId),
   ]);
 
   if (!issue || issue.conversationAgentId) return null;
@@ -317,16 +341,44 @@ export async function refreshIssueContinuationSummary(input: {
     agent,
     previousSummaryBody: existing?.body ?? null,
   });
-  const result = await documentService(db).upsertIssueDocument({
-    issueId,
-    key: ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY,
-    title: ISSUE_CONTINUATION_SUMMARY_TITLE,
-    format: "markdown",
-    body,
-    baseRevisionId: existing?.latestRevisionId ?? null,
-    changeSummary: `Refresh continuation summary after run ${run.id}`,
-    createdByAgentId: agent.id,
-    createdByRunId: run.id,
-  });
-  return result.document;
+  try {
+    const result = await documentService(db).upsertIssueDocument({
+      issueId,
+      key: ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY,
+      title: ISSUE_CONTINUATION_SUMMARY_TITLE,
+      format: "markdown",
+      body,
+      baseRevisionId: existing?.latestRevisionId ?? null,
+      changeSummary: `Refresh continuation summary after run ${run.id}`,
+      createdByAgentId: agent.id,
+      createdByRunId: run.id,
+      beforeLockedWrite: async (tx) => {
+        await assertLowTrustTaskWriteAllowed(
+          tx,
+          issue.companyId,
+          issue,
+          {
+            type: "agent",
+            agentId: agent.id,
+            runId: run.id,
+          },
+          { lockForUpdate: true },
+        );
+      },
+    });
+    return result.document;
+  } catch (err) {
+    if (
+      err instanceof HttpError &&
+      err.status === 403 &&
+      (err.details as { code?: string } | undefined)?.code === "low_trust_mixed_trust_write_blocked"
+    ) {
+      logger.warn(
+        { issueId, runId: run.id, agentId: agent.id },
+        "suppressed low-trust continuation summary write on shared or open task",
+      );
+      return null;
+    }
+    throw err;
+  }
 }

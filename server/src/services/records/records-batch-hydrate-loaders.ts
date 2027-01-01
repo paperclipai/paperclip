@@ -13,6 +13,8 @@ import {
 } from "@paperclipai/db";
 import {
   classifyRecordAttachmentMediaKind,
+  normalizeRecordAttachmentMetadata,
+  type RecordAttachmentMetadata,
   type RecordHydratedAttachment,
   type RecordHydratedRelationItem,
   type RecordPermissionAction,
@@ -23,8 +25,6 @@ import {
   type DbOrTx,
   type RecordServiceActor,
 } from "./common.js";
-import { LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
-import { shouldRedactQuarantinedRecordForActor } from "./trust-policy.js";
 
 type AssetSelectRow = typeof assets.$inferSelect;
 type RunBounded = <T>(task: () => Promise<T>) => Promise<T>;
@@ -37,6 +37,7 @@ export function mapHydratedRecordAttachment(params: {
     "id" | "originalFilename" | "contentType" | "byteSize" | "createdAt"
   >;
   columnId: string | null;
+  metadata?: RecordAttachmentMetadata | null;
   createdAt?: Date;
 }): RecordHydratedAttachment {
   const { id, asset, columnId } = params;
@@ -49,6 +50,7 @@ export function mapHydratedRecordAttachment(params: {
     byteSize: asset.byteSize,
     mediaKind: classifyRecordAttachmentMediaKind(asset.contentType),
     contentPath: `/api/assets/${asset.id}/content`,
+    metadata: normalizeRecordAttachmentMetadata(params.metadata),
     createdAt: (params.createdAt ?? asset.createdAt).toISOString(),
   };
 }
@@ -123,7 +125,6 @@ export async function loadBatchHydratedRelations(params: {
               toRecordId: records.id,
               toRecordKey: records.recordKey,
               toTitle: records.title,
-              toSourceTrust: records.sourceTrust,
               toDatabaseId: records.databaseId,
               toDatabasePath: recordDatabases.path,
               toDatabaseAccessMode: recordDatabases.accessMode,
@@ -154,7 +155,6 @@ export async function loadBatchHydratedRelations(params: {
               fromRecordId: records.id,
               fromRecordKey: records.recordKey,
               fromTitle: records.title,
-              fromSourceTrust: records.sourceTrust,
               fromDatabaseId: records.databaseId,
               fromDatabasePath: recordDatabases.path,
               fromDatabaseAccessMode: recordDatabases.accessMode,
@@ -184,7 +184,6 @@ export async function loadBatchHydratedRelations(params: {
     targetId: string;
     targetRecordKey: string | null;
     targetTitle: string;
-    targetSourceTrust: CompanyRecordRow["sourceTrust"];
     targetDatabaseId: string;
     targetDatabasePath: string;
     targetDatabaseAccessMode: RecordDatabaseRow["accessMode"];
@@ -201,7 +200,6 @@ export async function loadBatchHydratedRelations(params: {
       targetId: row.toRecordId,
       targetRecordKey: row.toRecordKey ?? null,
       targetTitle: row.toTitle,
-      targetSourceTrust: row.toSourceTrust ?? null,
       targetDatabaseId: row.toDatabaseId,
       targetDatabasePath: row.toDatabasePath,
       targetDatabaseAccessMode: row.toDatabaseAccessMode,
@@ -220,7 +218,6 @@ export async function loadBatchHydratedRelations(params: {
       targetId: row.fromRecordId,
       targetRecordKey: row.fromRecordKey ?? null,
       targetTitle: row.fromTitle,
-      targetSourceTrust: row.fromSourceTrust ?? null,
       targetDatabaseId: row.fromDatabaseId,
       targetDatabasePath: row.fromDatabasePath,
       targetDatabaseAccessMode: row.fromDatabaseAccessMode,
@@ -284,19 +281,13 @@ export async function loadBatchHydratedRelations(params: {
           databaseId: edge.targetDatabaseId,
           redacted: true,
         }
-      : (() => {
-          const isTargetQuarantined = shouldRedactQuarantinedRecordForActor(
-            edge.targetSourceTrust,
-            actor,
-          );
-          return {
-            id: edge.targetId,
-            recordKey: isTargetQuarantined ? null : edge.targetRecordKey,
-            title: isTargetQuarantined ? LOW_TRUST_QUARANTINED_BODY : edge.targetTitle,
-            databaseId: edge.targetDatabaseId,
-            databasePath: edge.targetDatabasePath,
-          };
-        })();
+      : {
+          id: edge.targetId,
+          recordKey: edge.targetRecordKey,
+          title: edge.targetTitle,
+          databaseId: edge.targetDatabaseId,
+          databasePath: edge.targetDatabasePath,
+        };
     for (const colId of edge.columnIds) {
       const list = byCol[colId] ?? [];
       list.push(item);
@@ -436,6 +427,7 @@ export async function loadBatchHydratedAttachments(params: {
           id: binding?.id ?? asset.id,
           asset,
           columnId: col.id,
+          metadata: binding?.metadata ?? null,
           createdAt: binding?.createdAt ?? asset.createdAt,
         });
         items.push(mapped);
@@ -457,6 +449,7 @@ export async function loadBatchHydratedAttachments(params: {
           id: attachment.id,
           asset,
           columnId: null,
+          metadata: attachment.metadata ?? null,
           createdAt: attachment.createdAt,
         }),
       );

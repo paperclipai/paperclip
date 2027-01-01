@@ -1,4 +1,4 @@
 interface:
   display_name: "Create External Bot Integration"
-  short_description: "Build and qualify external agents in Paperclip"
-  default_prompt: "Use $create-external-bot-integration to build and qualify this external agent through Paperclip Runner, including onboarding and both directions of work."
+  short_description: "Connect personal agents to Paperclip for direct and managed work"
+  default_prompt: "Use $create-external-bot-integration to qualify pairing, direct questions and task changes, managed work through Runner, and replies in both directions."

@@ -107,6 +107,7 @@ describe("native runtime context files", () => {
     for (const description of [PRP_COMPLETION_TOOL_DESCRIPTION, PRP_BLOCK_TOOL_DESCRIPTION]) {
       expect(description).toContain("If rejected, correct the report and retry.");
       expect(description).toContain("After acceptance, read the returned outcome");
+      expect(description).toContain("If the outcome tells you to withdraw an outdated request, do that first");
       expect(description).toContain("end the turn without further tool calls");
     }
     expect(PRP_COMPLETION_TOOL_DESCRIPTION).toContain("do not claim completion while gated");
@@ -117,6 +118,34 @@ describe("native runtime context files", () => {
     expect(constraints).not.toContain(
       "final response exactly once before invoking",
     );
+  });
+
+  it("lets a chat reply skip the report only when the turn allows a direct reply", () => {
+    const base = runtimeInput("/bundle", "AGENTS.md");
+    const direct = nativeTaskConstraints({ ...base, directReply: true } as NativeExecutionInput).join("\n");
+    expect(direct).toContain("without calling paperclip_finish or paperclip_block");
+    expect(direct).toContain("In all other cases");
+    expect(direct).toContain("Obtain one accepted result from paperclip_finish or paperclip_block before writing");
+    expect(nativeTaskConstraints(base).join("\n")).not.toContain("without calling paperclip_finish");
+  });
+
+  it.each([
+    ["codex", undefined, false], ["opencode", undefined, false],
+    ["acpx", "claude", true], ["acpx", "antigravity", true], ["acpx", "grok", false],
+  ])("asks %s %s to answer every message sent during the turn", (kind, agent, movesCommands) => {
+    const constraints = nativeTaskConstraints({
+      ...runtimeInput("/bundle", "AGENTS.md"),
+      provider: { kind, agent },
+    } as unknown as NativeExecutionInput);
+    const live = constraints.findIndex((constraint) => constraint.includes("Answer every new user message right away"));
+    expect(constraints[live]).toContain("when you then only wait for a running command");
+    expect(constraints[live]).toContain("needs no completion report");
+    expect(live).toBeLessThan(constraints.length - 1);
+    expect(constraints[live]!.includes("move your running command or subagent to the background")).toBe(movesCommands);
+    expect(nativeTaskConstraints({
+      ...runtimeInput("/bundle", "AGENTS.md"),
+      provider: { kind: "cursor_cloud" },
+    } as unknown as NativeExecutionInput).join("\n")).not.toContain("The user can send messages while you work.");
   });
 
   it("allows on-demand skill discovery via search_skills and load_skill when runtimeContext is present", () => {

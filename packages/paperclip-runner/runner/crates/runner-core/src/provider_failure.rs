@@ -106,6 +106,9 @@ pub(crate) fn codex_startup_failure(error: &Value) -> Option<Value> {
             | "rateLimitExceeded"
             | "RateLimitReached"
             | "TooManyRequests"
+            | "TooManyRequestsException"
+            | "ThrottlingException"
+            | "throttlingException"
             | "tokens_exceeded",
         ) => "rate_limit",
         Some("serverOverloaded" | "server_is_overloaded") => "overloaded",
@@ -129,6 +132,9 @@ pub(crate) fn codex_startup_failure(error: &Value) -> Option<Value> {
                 | "rateLimitExceeded"
                 | "RateLimitReached"
                 | "TooManyRequests"
+                | "TooManyRequestsException"
+                | "ThrottlingException"
+                | "throttlingException"
                 | "tokens_exceeded"
         )
     );
@@ -195,6 +201,24 @@ mod tests {
         let failure = codex_startup_failure(&error).unwrap();
         assert_eq!(failure["category"], "rate_limit");
         assert_eq!(failure["providerCode"], "rateLimitExceeded");
+        assert_eq!(failure["retryability"], "transient");
+    }
+
+    #[test]
+    fn classifies_aws_throttling_exception_as_transient_rate_limit() {
+        let error = json!({
+            "code": -32603,
+            "message": json!({
+                "status": 429,
+                "error": {
+                    "code": "ThrottlingException",
+                    "message": "Rate exceeded for Bedrock AgentCore runtime invocation."
+                }
+            }).to_string()
+        });
+        let failure = codex_startup_failure(&error).unwrap();
+        assert_eq!(failure["category"], "rate_limit");
+        assert_eq!(failure["providerCode"], "ThrottlingException");
         assert_eq!(failure["retryability"], "transient");
     }
 }

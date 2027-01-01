@@ -13,11 +13,13 @@ import {
 } from "@paperclipai/db";
 import {
   classifyRecordAttachmentMediaKind,
+  normalizeRecordAttachmentMetadata,
   type CompanyRecordDetail,
+  type RecordAttachmentMetadata,
   type RecordHydratedAttachment,
   type UploadRecordAttachmentResponse,
 } from "@paperclipai/shared";
-import { badRequest, forbidden, unprocessable } from "../../errors.js";
+import { badRequest, forbidden, notFound, unprocessable } from "../../errors.js";
 import { canActorReadAssetContent } from "../asset-content-access.js";
 import {
   assertDatabasePermission,
@@ -40,12 +42,12 @@ import {
   hydrateCompanyRecordDetailInTx,
   loadActiveColumnsForDatabase,
 } from "./records-hydrate.js";
+import { isGenerationCurrent } from "./records-generation.js";
 import {
   flushCoordinationUnblocksAfterRecordTx,
   onRecordPatchedInTx,
 } from "../coordination/index.js";
 import { appendRecordChangeInTx } from "./records-history.js";
-import { resolveRecordWriteSourceTrust } from "./trust-policy.js";
 
 type AssetSelectRow = typeof assets.$inferSelect;
 
@@ -237,6 +239,33 @@ export async function validateAndSyncRecordFileColumnsInTx(params: {
     }
   }
 
+  const existingRows = await tx
+    .select({
+      id: recordAttachments.id,
+      columnId: recordAttachments.columnId,
+      assetId: recordAttachments.assetId,
+      metadata: recordAttachments.metadata,
+      createdByUserId: recordAttachments.createdByUserId,
+      createdByAgentId: recordAttachments.createdByAgentId,
+      createdAt: recordAttachments.createdAt,
+    })
+    .from(recordAttachments)
+    .where(
+      and(
+        eq(recordAttachments.companyId, companyId),
+        eq(recordAttachments.recordId, recordId),
+        inArray(
+          recordAttachments.columnId,
+          modifiedCols.map((c) => c.id),
+        ),
+      ),
+    );
+  const existingByColAndAsset = new Map<string, (typeof existingRows)[number]>();
+  for (const existingRow of existingRows) {
+    if (!existingRow.columnId) continue;
+    existingByColAndAsset.set(`${existingRow.columnId}:${existingRow.assetId}`, existingRow);
+  }
+
   const now = new Date();
   for (const col of modifiedCols) {
     const raw = finalValues[col.id];
@@ -273,17 +302,22 @@ export async function validateAndSyncRecordFileColumnsInTx(params: {
 
     if (ids.length > 0) {
       await tx.insert(recordAttachments).values(
-        ids.map((assetId, position) => ({
-          companyId,
-          databaseId: database.id,
-          recordId,
-          columnId: col.id,
-          assetId,
-          position,
-          createdByUserId: actor?.userId ?? null,
-          createdByAgentId: actor?.agentId ?? null,
-          createdAt: now,
-        })),
+        ids.map((assetId, position) => {
+          const prev = existingByColAndAsset.get(`${col.id}:${assetId}`);
+          return {
+            ...(prev ? { id: prev.id } : {}),
+            companyId,
+            databaseId: database.id,
+            recordId,
+            columnId: col.id,
+            assetId,
+            position,
+            metadata: prev ? normalizeRecordAttachmentMetadata(prev.metadata) : {},
+            createdByUserId: prev ? prev.createdByUserId : (actor?.userId ?? null),
+            createdByAgentId: prev ? prev.createdByAgentId : (actor?.agentId ?? null),
+            createdAt: prev ? prev.createdAt : now,
+          };
+        }),
       );
     }
   }
@@ -322,7 +356,7 @@ export async function assertCanUploadToRecord(params: {
 
   if (
     expectedGeneration !== undefined &&
-    recordRow.generation !== expectedGeneration
+    !(await isGenerationCurrent(db, recordRow, expectedGeneration))
   ) {
     const currentDetail = await hydrateCompanyRecordDetailInTx({
       tx: db,
@@ -362,17 +396,18 @@ export async function attachUploadedAssetToRecord(params: {
   recordId: string;
   assetRow: AssetSelectRow;
   columnRef?: string | null;
+  metadata?: RecordAttachmentMetadata;
   expectedGeneration?: number;
   actor?: RecordServiceActor;
 }): Promise<UploadRecordAttachmentResponse> {
-  const { db, companyId, recordId, assetRow, columnRef, expectedGeneration, actor } =
+  const { db, companyId, recordId, assetRow, columnRef, metadata, expectedGeneration, actor } =
     params;
+  const normalizedMetadata =
+    metadata !== undefined ? normalizeRecordAttachmentMetadata(metadata) : undefined;
 
   const newlySatisfiedIds: string[] = [];
   const res = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
-    const prelim = await findRecordWithDatabaseByIdOrThrow(tx, companyId, recordId);
-    await assertDatabasePermission(tx, prelim.databaseRow, actor, "update");
     const { recordRow, databaseRow } = await findRecordWithDatabaseByIdOrThrow(
       tx,
       companyId,
@@ -380,6 +415,7 @@ export async function attachUploadedAssetToRecord(params: {
       { forUpdate: true },
     );
     const permissionRows = await loadDatabasePermissionRows(tx, companyId, databaseRow.id);
+    await assertDatabasePermission(tx, databaseRow, actor, "update", permissionRows);
 
     const activeColumns = await loadActiveColumnsForDatabase(
       tx,
@@ -389,7 +425,7 @@ export async function attachUploadedAssetToRecord(params: {
 
     if (
       expectedGeneration !== undefined &&
-      recordRow.generation !== expectedGeneration
+      !(await isGenerationCurrent(tx, recordRow, expectedGeneration))
     ) {
       const currentDetail = await hydrateCompanyRecordDetailInTx({
         tx,
@@ -407,6 +443,7 @@ export async function attachUploadedAssetToRecord(params: {
 
     if (!trimmedColRef) {
       // Inline Markdown page attachment (`columnId = null`)
+      const inlineMetadata = normalizedMetadata ?? {};
       const [insertedBinding] = await tx
         .insert(recordAttachments)
         .values({
@@ -416,18 +453,17 @@ export async function attachUploadedAssetToRecord(params: {
           columnId: null,
           assetId: assetRow.id,
           position: 0,
+          metadata: inlineMetadata,
           createdByUserId: actor?.userId ?? null,
           createdByAgentId: actor?.agentId ?? null,
           createdAt: now,
         })
         .returning();
 
-      const writeSourceTrust = resolveRecordWriteSourceTrust(actor);
       const [updatedInlineRow] = await tx
         .update(records)
         .set({
           generation: recordRow.generation + 1,
-          ...(writeSourceTrust ? { sourceTrust: writeSourceTrust } : {}),
           updatedByUserId: actor?.userId ?? null,
           updatedByAgentId: actor?.agentId ?? null,
           updatedAt: now,
@@ -474,6 +510,7 @@ export async function attachUploadedAssetToRecord(params: {
               {
                 assetId: assetRow.id,
                 filename: assetRow.originalFilename ?? "attachment",
+                ...(Object.keys(inlineMetadata).length > 0 ? { metadata: inlineMetadata } : {}),
               },
             ],
             removed: [],
@@ -509,6 +546,7 @@ export async function attachUploadedAssetToRecord(params: {
           id: insertedBinding!.id,
           asset: assetRow,
           columnId: null,
+          metadata: insertedBinding!.metadata,
           createdAt: insertedBinding!.createdAt,
         }),
         record: detail,
@@ -548,6 +586,28 @@ export async function attachUploadedAssetToRecord(params: {
           ? prevIds
           : [...prevIds, assetRow.id];
 
+    const existingColumnAttachments = await tx
+      .select({
+        id: recordAttachments.id,
+        assetId: recordAttachments.assetId,
+        metadata: recordAttachments.metadata,
+        createdByUserId: recordAttachments.createdByUserId,
+        createdByAgentId: recordAttachments.createdByAgentId,
+        createdAt: recordAttachments.createdAt,
+      })
+      .from(recordAttachments)
+      .where(
+        and(
+          eq(recordAttachments.companyId, companyId),
+          eq(recordAttachments.recordId, recordRow.id),
+          eq(recordAttachments.columnId, col.id),
+        ),
+      );
+    const existingByAssetId = new Map<string, (typeof existingColumnAttachments)[number]>();
+    for (const row of existingColumnAttachments) {
+      existingByAssetId.set(row.assetId, row);
+    }
+
     await tx
       .delete(recordAttachments)
       .where(
@@ -561,21 +621,29 @@ export async function attachUploadedAssetToRecord(params: {
     const insertedBindings = await tx
       .insert(recordAttachments)
       .values(
-        nextIds.map((id, idx) => ({
-          companyId,
-          databaseId: databaseRow.id,
-          recordId: recordRow.id,
-          columnId: col.id,
-          assetId: id,
-          position: idx,
-          createdByUserId: actor?.userId ?? null,
-          createdByAgentId: actor?.agentId ?? null,
-          createdAt: now,
-        })),
+        nextIds.map((id, idx) => {
+          const prev = existingByAssetId.get(id);
+          const prevMeta = prev ? normalizeRecordAttachmentMetadata(prev.metadata) : {};
+          return {
+            ...(prev ? { id: prev.id } : {}),
+            companyId,
+            databaseId: databaseRow.id,
+            recordId: recordRow.id,
+            columnId: col.id,
+            assetId: id,
+            position: idx,
+            metadata:
+              id === assetRow.id
+                ? (normalizedMetadata ?? prevMeta)
+                : prevMeta,
+            createdByUserId: prev ? prev.createdByUserId : (actor?.userId ?? null),
+            createdByAgentId: prev ? prev.createdByAgentId : (actor?.agentId ?? null),
+            createdAt: prev ? prev.createdAt : now,
+          };
+        }),
       )
       .returning();
 
-    const writeSourceTrust = resolveRecordWriteSourceTrust(actor);
     const [updatedRow] = await tx
       .update(records)
       .set({
@@ -584,7 +652,6 @@ export async function attachUploadedAssetToRecord(params: {
           [col.id]: nextIds,
         },
         generation: recordRow.generation + 1,
-        ...(writeSourceTrust ? { sourceTrust: writeSourceTrust } : {}),
         updatedByUserId: actor?.userId ?? null,
         updatedByAgentId: actor?.agentId ?? null,
         updatedAt: now,
@@ -618,6 +685,8 @@ export async function attachUploadedAssetToRecord(params: {
       insertedBindings.find((b) => b.assetId === assetRow.id) ??
       insertedBindings[insertedBindings.length - 1]!;
 
+    const matchedMetadata = normalizeRecordAttachmentMetadata(matchedBinding.metadata);
+
     await appendRecordChangeInTx({
       tx,
       companyId,
@@ -635,6 +704,7 @@ export async function attachUploadedAssetToRecord(params: {
             {
               assetId: assetRow.id,
               filename: assetRow.originalFilename ?? "attachment",
+              ...(Object.keys(matchedMetadata).length > 0 ? { metadata: matchedMetadata } : {}),
             },
           ],
           removed: [],
@@ -670,6 +740,7 @@ export async function attachUploadedAssetToRecord(params: {
         id: matchedBinding.id,
         asset: assetRow,
         columnId: col.id,
+        metadata: matchedMetadata,
         createdAt: matchedBinding.createdAt,
       }),
       record: detail,
@@ -698,8 +769,6 @@ export async function removeAttachmentFromRecord(params: {
   const newlySatisfiedIds: string[] = [];
   const res = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
-    const prelim = await findRecordWithDatabaseByIdOrThrow(tx, companyId, recordId);
-    await assertDatabasePermission(tx, prelim.databaseRow, actor, "update");
     const { recordRow, databaseRow } = await findRecordWithDatabaseByIdOrThrow(
       tx,
       companyId,
@@ -707,6 +776,7 @@ export async function removeAttachmentFromRecord(params: {
       { forUpdate: true },
     );
     const permissionRows = await loadDatabasePermissionRows(tx, companyId, databaseRow.id);
+    await assertDatabasePermission(tx, databaseRow, actor, "update", permissionRows);
 
     const activeColumns = await loadActiveColumnsForDatabase(
       tx,
@@ -716,7 +786,7 @@ export async function removeAttachmentFromRecord(params: {
 
     if (
       expectedGeneration !== undefined &&
-      recordRow.generation !== expectedGeneration
+      !(await isGenerationCurrent(tx, recordRow, expectedGeneration))
     ) {
       const currentDetail = await hydrateCompanyRecordDetailInTx({
         tx,
@@ -806,13 +876,11 @@ export async function removeAttachmentFromRecord(params: {
     let finalRow = recordRow;
     if (valuesChanged || inlineRemoved) {
       const now = new Date();
-      const writeSourceTrust = resolveRecordWriteSourceTrust(actor);
       const [saved] = await tx
         .update(records)
         .set({
           values: nextValues,
           generation: recordRow.generation + 1,
-          ...(writeSourceTrust ? { sourceTrust: writeSourceTrust } : {}),
           updatedByUserId: actor?.userId ?? null,
           updatedByAgentId: actor?.agentId ?? null,
           updatedAt: now,
@@ -901,3 +969,5 @@ export async function removeAttachmentFromRecord(params: {
   });
   return res;
 }
+
+export { updateAttachmentMetadata } from "./records-attachment-metadata.js";

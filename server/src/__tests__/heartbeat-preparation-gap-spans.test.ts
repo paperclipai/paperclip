@@ -3,8 +3,9 @@ import { context, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { eq } from "drizzle-orm";
-import { agents, authUsers, companyMemberships, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agentWakeupRequests, agents, authUsers, companyMemberships, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { describe, expect, it, vi } from "vitest";
+import { readRunInputClass } from "../services/heartbeat/run-history.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { closeIdleWarmNativeSessionsForRestart } from "../services/native-runtime/native-session-executor.js";
@@ -53,6 +54,7 @@ describe.skipIf(!support.supported)("heartbeat preparation gap spans", () => {
       await provider.forceFlush();
       const attempts = exporter.getFinishedSpans().filter(span => span.name === "task.execution_attempt");
       expect(attempts).toHaveLength(1);
+      expect(attempts[0]!.attributes["paperclip.task.run.input_class"]).toBe("first");
       const attemptTrace = attempts[0]!.spanContext().traceId;
       const spans = exporter.getFinishedSpans().filter(span => span.spanContext().traceId === attemptTrace);
       const names = new Set(spans.map(span => span.name));
@@ -77,6 +79,26 @@ describe.skipIf(!support.supported)("heartbeat preparation gap spans", () => {
       for (const span of spans.filter(span => preparation.includes(span.name))) {
         expect(span.parentSpanContext?.spanId, span.name).toBe(attempts[0]!.spanContext().spanId);
       }
+
+      const scope = { companyId, agentId, issueId: issue!.id, responsibleUserId: userId };
+      const [wake] = await db.insert(agentWakeupRequests).values({
+        companyId, agentId, source: "on_demand", requestedByActorType: "user",
+      }).returning();
+      const [later] = await db.insert(heartbeatRuns).values({
+        ...scope, status: "succeeded", wakeupRequestId: wake!.id,
+      }).returning();
+      const [retry] = await db.insert(heartbeatRuns).values({
+        ...scope, status: "succeeded", retryOfRunId: run!.id,
+      }).returning();
+      expect(await readRunInputClass(db, later!)).toBe("follow_up");
+      expect(await readRunInputClass(db, retry!)).toBe("first");
+      expect(await readRunInputClass(db, { ...retry!, issueId: randomUUID() })).toBe("unknown");
+      expect(await readRunInputClass(db, { ...retry!, companyId: randomUUID() })).toBe("unknown");
+      await db.insert(agentWakeupRequests).values({
+        companyId, agentId, source: "on_demand", status: "coalesced", runId: run!.id,
+      });
+      expect(await readRunInputClass(db, retry!)).toBe("unknown");
+      expect(await readRunInputClass(db, later!)).toBe("follow_up");
     } finally {
       await heartbeat.drainActiveRunExecutions();
       await closeIdleWarmNativeSessionsForRestart();

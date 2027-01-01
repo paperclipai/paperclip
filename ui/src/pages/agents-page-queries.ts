@@ -76,7 +76,8 @@ export function useAgentsPageQueries(
   });
   const orgTree = orgTreeQuery.data;
 
-  const { data: environments } = useQuery(companyEnvironmentsQuery(selectedCompanyId));
+  const environmentsQuery = useQuery(companyEnvironmentsQuery(selectedCompanyId));
+  const environments = environmentsQuery.data;
 
   const { data: environmentCapabilities } = useQuery({
     queryKey: queryKeys.environments.capabilities(selectedCompanyId!),
@@ -89,7 +90,7 @@ export function useAgentsPageQueries(
   const { data: runs } = useCompanyLiveRunsQuery(selectedCompanyId);
 
   return {
-    agentsQuery, orgTreeQuery, builtInAgentsEnabled, builtInAgents, environments,
+    agentsQuery, orgTreeQuery, environmentsQuery, builtInAgentsEnabled, builtInAgents, environments,
     environmentCapabilities, orgTree, runs, instanceDefaultEnvironmentStatus,
     instanceDefaultEnvironmentId: resolvedInstanceSettings?.defaultEnvironmentId ?? null,
   };
@@ -101,16 +102,20 @@ export function useAgentsPageReadiness({
   effectiveView,
   agentsView,
   orgTreeView,
+  environmentsView,
 }: {
   selectedCompanyId: string | null;
   requestedTab: string;
   effectiveView: "list" | "org";
   agentsView: { kind: QueryViewKind };
   orgTreeView: { kind: QueryViewKind };
+  environmentsView?: { kind: QueryViewKind };
 }) {
   const orgReady = effectiveView !== "org" || agentsView.kind === "error" || isQueryViewSettled(orgTreeView.kind);
+  const environmentsReady =
+    !environmentsView || agentsView.kind === "error" || isQueryViewSettled(environmentsView.kind);
   usePageContentReady(
-    !selectedCompanyId || (isQueryViewSettled(agentsView.kind) && orgReady),
+    !selectedCompanyId || (isQueryViewSettled(agentsView.kind) && orgReady && environmentsReady),
     null,
     { enabled: Boolean(selectedCompanyId) && requestedTab === "all" },
   );

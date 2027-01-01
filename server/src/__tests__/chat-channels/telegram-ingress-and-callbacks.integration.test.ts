@@ -571,6 +571,13 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
               headers: { "content-type": "application/json" },
             });
           }
+          if (url.endsWith("/setMyProfilePhoto")) {
+            expect(init?.method).toBe("POST");
+            return new Response(JSON.stringify({ ok: true, result: true }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
           if (url.endsWith("/deleteWebhook")) {
             expect(init?.method).toBe("POST");
             observedWebhookDelete = JSON.parse(String(init?.body)) as Record<
@@ -623,7 +630,9 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
         "owner-user",
       );
 
-      expect(observedUrls).toEqual([
+      expect(
+        observedUrls.filter((u) => !u.endsWith("/setMyProfilePhoto")),
+      ).toEqual([
         `https://api.telegram.org/bot${encodeURIComponent(botToken)}/getMe`,
         `https://api.telegram.org/bot${encodeURIComponent(botToken)}/getWebhookInfo`,
         `https://api.telegram.org/bot${encodeURIComponent(botToken)}/setWebhook`,
@@ -674,6 +683,10 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
           },
           { command: "status", description: "Show the active Paperclip task" },
           {
+            command: "stop",
+            description: "Stop the active agent run",
+          },
+          {
             command: "new",
             description: "Start a new task after the current one",
           },
@@ -712,7 +725,9 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
         status: "verifying",
         setup: { step: "test" },
       });
-      expect(observedUrls).toEqual([
+      expect(
+        observedUrls.filter((u) => !u.endsWith("/setMyProfilePhoto")),
+      ).toEqual([
         `https://api.telegram.org/bot${encodeURIComponent(botToken)}/getMe`,
         `https://api.telegram.org/bot${encodeURIComponent(botToken)}/getWebhookInfo`,
         `https://api.telegram.org/bot${encodeURIComponent(botToken)}/setWebhook`,
@@ -1395,6 +1410,7 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
       { provider: "telegram", assignedAgentId: fixture.replacementAgentId },
       "owner-user",
     );
+    await telegram.service.update(telegramEndpoint.id, { allowUnlinkedPeople: true }, "owner-user");
     await telegram.service.configure(
       telegramEndpoint.id,
       {
@@ -1610,6 +1626,7 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
       { provider: "telegram", assignedAgentId: fixture.assignedAgentId },
       "owner-user",
     );
+    await service.update(endpoint.id, { allowUnlinkedPeople: true }, "owner-user");
     await service.configure(
       endpoint.id,
       {
@@ -1736,6 +1753,7 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
       { provider: "telegram", assignedAgentId: fixture.assignedAgentId },
       "owner-user",
     );
+    await service.update(endpoint.id, { allowUnlinkedPeople: true }, "owner-user");
     await service.configure(
       endpoint.id,
       {

@@ -81,3 +81,67 @@ fn redaction_within_the_bound_leaves_short_tool_output_whole() {
     assert_eq!(stored["output"], "before\ntoken=[REDACTED]\nafter");
     assert_eq!(stored["outputTruncated"], false);
 }
+
+#[test]
+fn context_compacted_null_token_counts_are_not_redacted_while_string_secrets_are() {
+    let config = config(PathBuf::from("unused"));
+    let mut state = DurableState::new(&config);
+    state
+        .enqueue_event(
+            &config,
+            "context.compacted",
+            EventPriority::P1,
+            json!({
+                "schema": "paperclip.context.compacted.v1",
+                "compactionId": "msg_compact_user_1",
+                "reason": "provider",
+                "preTokens": null,
+                "postTokens": null,
+                "sameSession": true
+            }),
+        )
+        .unwrap_or_else(|error| panic!("context.compacted with null token counts was rejected: {error:?}"));
+    let stored = state.outbox[0]
+        .envelope
+        .pointer("/payload/payload")
+        .unwrap();
+    assert_eq!(stored["preTokens"], Value::Null);
+    assert_eq!(stored["postTokens"], Value::Null);
+    assert!(crate::acpx_event_payload::has_bounded_rich_display_shape(
+        "context.compacted",
+        stored
+    ));
+
+    // Positive numeric counts also pass through untouched.
+    state
+        .enqueue_event(
+            &config,
+            "context.compacted",
+            EventPriority::P1,
+            json!({
+                "schema": "paperclip.context.compacted.v1",
+                "compactionId": "msg_compact_user_2",
+                "reason": "context_window",
+                "preTokens": 98_304,
+                "postTokens": 17_062,
+                "sameSession": true
+            }),
+        )
+        .unwrap();
+    let numeric = state.outbox[1]
+        .envelope
+        .pointer("/payload/payload")
+        .unwrap();
+    assert_eq!(numeric["preTokens"], 98_304);
+    assert_eq!(numeric["postTokens"], 17_062);
+
+    // String credentials smuggled under token-counter keys remain redacted.
+    let smuggled = sanitize_value(&json!({
+        "preTokens": "sk-secret-pre",
+        "postTokens": "sk-secret-post",
+        "inputTokens": "sk-secret-input"
+    }));
+    assert_eq!(smuggled["preTokens"], "[REDACTED]");
+    assert_eq!(smuggled["postTokens"], "[REDACTED]");
+    assert_eq!(smuggled["inputTokens"], "[REDACTED]");
+}

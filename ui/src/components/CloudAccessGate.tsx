@@ -320,8 +320,8 @@ export function CloudAccessGate({ allowMembershipRequest = false }: { allowMembe
     return <LocalOperatorSignIn />;
   }
 
-  if (isAuthenticatedMode && healthQuery.data?.cloud && !sessionQuery.data) {
-    return <CloudSignIn cloud={healthQuery.data.cloud} returnTo={`${location.pathname}${location.search}${location.hash}`} />;
+  if (isAuthenticatedMode && healthQuery.data?.auth?.externalSignInUrl !== undefined && !sessionQuery.data) {
+    return <CloudSignIn auth={healthQuery.data.auth} returnTo={`${location.pathname}${location.search}${location.hash}`} />;
   }
 
   if (isBootstrapPending) {

@@ -17,6 +17,7 @@ export function TelegramIdentityStep({
   endpointId,
   botUsername,
   testStartedAt,
+  allowSkipForReconnect = false,
   onLinkedChange,
   onConnected,
   onSaveExit,
@@ -24,6 +25,7 @@ export function TelegramIdentityStep({
   endpointId: string;
   botUsername?: string | null;
   testStartedAt?: string | null;
+  allowSkipForReconnect?: boolean;
   onLinkedChange?: (linked: boolean) => void;
   onConnected: () => void;
   onSaveExit: () => void;
@@ -41,17 +43,28 @@ export function TelegramIdentityStep({
     queryFn: healthApi.get,
   });
   const healthView = useQueryView(health);
-  const identities = useQuery({
-    queryKey: queryKeys.chatEndpoints.principals(endpointId),
-    queryFn: () => chatEndpointsApi.listPrincipals(endpointId),
-    refetchInterval: 1_500,
-  });
-  const identitiesView = useQueryView(identities);
   const local = health.data?.deploymentMode === "local_trusted";
   const userId = local ? "local-board" : session.data?.user.id;
   const userLabel = local
     ? "Local Board"
     : session.data?.user.name || session.data?.user.email;
+
+  const identities = useQuery({
+    queryKey: queryKeys.chatEndpoints.principals(endpointId),
+    queryFn: () => chatEndpointsApi.listPrincipals(endpointId),
+    refetchInterval: (query) => {
+      const list = query.state.data ?? [];
+      const linked =
+        Boolean(userId) &&
+        list.some(
+          (identity) =>
+            identity.status === "linked" && identity.paperclipUserId === userId,
+        );
+      return linked ? false : 1_500;
+    },
+    refetchIntervalInBackground: false,
+  });
+  const identitiesView = useQueryView(identities);
 
   const allIdentities = identities.data ?? [];
   const alreadyLinkedToMe = allIdentities.some(
@@ -246,6 +259,11 @@ export function TelegramIdentityStep({
       ) : null}
 
       <SetupWizardFooter onSaveExit={onSaveExit} disabled={link.isPending}>
+        {allowSkipForReconnect && !linkedToMe && (
+          <Button variant="outline" onClick={onConnected}>
+            Skip for reconnect
+          </Button>
+        )}
         <Button disabled={!linkedToMe} onClick={onConnected}>
           Continue to message test
         </Button>

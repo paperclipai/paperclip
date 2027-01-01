@@ -16,7 +16,7 @@ import { captureInterruptionQuery, seedInterruptionFixture } from "./helpers/tas
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_TASK_INTERRUPTION_TEST_DATABASE_URL");
 const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
 const captureTaskInterruptionFailure = vi.hoisted(() => vi.fn());
-vi.mock("../sentry.js", () => ({ captureTaskInterruptionFailure }));
+vi.mock("../error-reporter.js", () => ({ reportTaskInterruptionFailure: captureTaskInterruptionFailure }));
 
 describe.skipIf(!support.supported)("task interruption latest run query", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -249,7 +249,8 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     expect(held?.retryWait).toMatchObject({ reason: "accounting.unpriced_usage", message: expect.stringContaining("has no price") });
     expect(held?.retryWait?.message).not.toContain("budget to allow");
     const waiting = (await taskInterruptionPresentations(db, companyId, [todo])).get(todo.id);
-    expect(waiting?.retryWait).toMatchObject({ reason: "accounting.unpriced_usage", message: expect.stringContaining("has no price") });
+    expect(waiting).toMatchObject({ state: "waiting_for_user", responsibility: "user", userAction: "budget",
+      retryWait: { reason: "accounting.unpriced_usage", message: expect.stringContaining("has no price") } });
     // A budget hard stop keeps its budget label.
     await db.update(agentWakeupRequests).set({ payload: { issueId: task.id, taskRetry: { sourceRunId: runId },
       executionWait: { reason: "budget.blocked", message: "Company is paused because its budget hard-stop was reached." } } })

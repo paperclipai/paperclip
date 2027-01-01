@@ -18,6 +18,7 @@ const captures = vi.hoisted(() => ({
 }));
 
 vi.mock("@chat-adapter/discord", () => ({
+  DiscordFormatConverter: class {},
   createDiscordAdapter: (config: Record<string, unknown>) => {
     captures.discordConfigs.push(config);
     return {
@@ -125,7 +126,17 @@ vi.mock("@chat-adapter/telegram", () => ({
     captures.telegramConfigs.push(config);
     return {
       name: "telegram",
+      messageCache: new Map(),
+      handleWebhook: async () => new Response("ok", { status: 200 }),
       processUpdate: () => undefined,
+      cacheMessage: () => undefined,
+      processIncomingMediaGroup: async () => undefined,
+      telegramFetch: async () => ({}),
+      throwTelegramApiError: () => {
+        throw new Error("telegram api error");
+      },
+      canFallbackFromRichMessage: () => false,
+      rememberRichMessageFailure: () => undefined,
       parseTelegramMessage:
         config.botToken === "missing-telegram-rich-parser"
           ? undefined

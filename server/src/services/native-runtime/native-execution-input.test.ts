@@ -1,7 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ExecutionContinuationEnvelope, AskUserQuestionsInteraction } from "@paperclipai/shared";
 
 import { formatDurableQuestionResponseSummary } from "../question-response-delivery.js";
+import { COORDINATOR_CHAT_HANDOFF_DIRECTIVE, renderAgentChatDirective } from "../agent-conversations.js";
+import { buildPaperclipTaskMarkdown } from "../heartbeat/task-markdown.js";
 import { nativeCompletionSource, buildNativeCompletionContract } from "./completion-contracts.js";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
@@ -870,6 +872,54 @@ describe("Claude effort and master home-mode compatibility", () => {
     if (grokEffort) expect(value.provider).toHaveProperty("grokEffort", grokEffort);
     if (grokDisableWebSearch !== undefined) expect(value.provider).toHaveProperty("grokDisableWebSearch", grokDisableWebSearch);
     expect(JSON.stringify(buildNativeModelEnvelope(value))).not.toContain("grokEffort");
+  });
+});
+
+describe("Grok chat guides", () => {
+  const chat = (acpxAgent: "grok" | "claude", conversationMode = true, company = "PAP") => buildNativeExecutionInput({
+    companyId: "company", runId: "run", agentId: "agent", conversationMode,
+    issue: { id: "issue", identifier: "PAP-1", title: "Chat", description: null, workMode: "standard" },
+    taskPrompt: buildPaperclipTaskMarkdown({
+      companyPrefix: company, nativeRunner: true, coordinatorWorkspace: true, responsibilitiesEnabled: true,
+      issue: { id: "issue", identifier: "PAP-1", title: "Chat", workMode: "standard", conversationAgentId: "agent", description: null },
+    })!,
+    workspace: { id: "workspace", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+    normalizedSessionId: null, provider: "acpx", acpxAgent, model: acpxAgent === "grok" ? "grok-4.7" : "claude-opus-5-5",
+    acpxPermissionMode: "approve-all",
+    completionContract: { id: "contract", sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
+      contract: { revision: "1", objective: "Answer", criteria: [{ id: "output", requirement: "Answer" }] } },
+    runtimeContext: nativeRuntimeContextFixture(),
+  });
+
+  it("gives Grok the constant guides with the session, so its messages stay below its cut-off", () => {
+    const { text } = renderAgentChatDirective("PAP");
+    const input = chat("grok");
+    expect(input.runtimeContext.prompt.text).toContain(text);
+    expect(input.runtimeContext.prompt.text).toContain(COORDINATOR_CHAT_HANDOFF_DIRECTIVE.slice(0, 200));
+    expect(input.task.prompt).not.toContain(text.slice(0, 200));
+    expect(input.task.prompt).toContain("Current composer mode: standard.");
+    expect(JSON.stringify(buildNativeModelEnvelope(input)).length).toBeLessThan(15_000);
+    expect(chat("grok").runtimeContext.aggregateDigest).toBe(input.runtimeContext.aggregateDigest);
+    expect(chat("grok", true, "OTHER").runtimeContext.aggregateDigest).not.toBe(input.runtimeContext.aggregateDigest);
+  });
+
+  it("also moves the guide of an instance that hides the Secrets page", () => {
+    vi.stubEnv("PAPERCLIP_HIDDEN_SETTINGS", "company.secrets");
+    try {
+      const { text } = renderAgentChatDirective("PAP");
+      const input = chat("grok");
+      expect(text).toContain("the hosting operator controls saved secrets here");
+      expect(input.runtimeContext.prompt.text).toContain(text);
+      expect(input.task.prompt).not.toContain(text.slice(0, 200));
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("leaves other agents and ordinary tasks unchanged", () => {
+    const context = nativeRuntimeContextFixture();
+    for (const input of [chat("claude"), chat("grok", false)]) {
+      expect(input.runtimeContext).toEqual(context);
+      expect(input.task.prompt).toContain(renderAgentChatDirective("PAP").text);
+    }
   });
 });
 

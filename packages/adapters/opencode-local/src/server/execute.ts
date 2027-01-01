@@ -681,10 +681,15 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         });
         const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
           onProcessStopped: providerStop.beginInvocation(),
-          // Keep a long sandbox run off the synchronous command HTTP request.
+          // Keep a long sandbox run off the synchronous command HTTP request
+          // when the provider grants persistent streaming sessions.
           // Probes and preparation keep their existing execution paths.
-          ...(runtimeExecutionTarget?.kind === "remote" && runtimeExecutionTarget.transport === "sandbox"
-            && runtimeExecutionTarget.providerKey === "daytona" ? { useSession: true } : {}),
+          ...(runtimeExecutionTarget?.kind === "remote"
+            && runtimeExecutionTarget.transport === "sandbox"
+            && runtimeExecutionTarget.effectiveCapabilities?.persistentProcessSessions === true
+            && runtimeExecutionTarget.effectiveCapabilities?.incrementalSessionOutput === true
+            ? { useSession: true }
+            : {}),
           cwd,
           env: preparedRuntimeConfig.env,
           stdin: prompt,

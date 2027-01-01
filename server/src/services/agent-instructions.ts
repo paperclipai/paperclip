@@ -1,8 +1,9 @@
 import { adoptAgentFiles, inspectAgentFile, fileHash, agentFilePath, isAgentFilesMigrationRequired, AgentFileLimitError, MAX_AGENT_FILE_BYTES } from "./agent-file-store.js";
-import { backfillLegacyDurableBinaryFlags, createDurableGenerationCache, invalidateAgentFileProjection, persistDurableAgentFiles, readDurableAgentFileBytes, readDurableAgentRoot, resolveDurableAgentFileEntry, restoreDurableAgentFiles, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead, type DurableAgentFileHead } from "./agent-file-durability.js";
+import { backfillLegacyDurableBinaryFlags, createDurableGenerationCache, hasLocalAgentFileProjection, invalidateAgentFileProjection, persistDurableAgentFiles, readDurableAgentFileBytes, readDurableAgentRoot, resolveDurableAgentFileEntry, restoreDurableAgentFiles, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead, type DurableAgentFileHead } from "./agent-file-durability.js";
 import fs from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { activityLog, agentFileRoots, agentInstructionHeads, agentInstructionRevisions, agents, fileStorageDb, type Db, type DurableAgentFileEntry } from "@paperclipai/db";
 import { instructionPath, assertInstructionPathSafe, instructionBytes, isBinaryInstructionBuffer, MAX_INSTRUCTION_BYTES, readInstructionBytes } from "./agent-instruction-files.js";
@@ -1045,6 +1046,33 @@ export function agentInstructionsService(db?: Db) {
     );
   }
 
+  async function readColdManagedRuntimeBundle(agent: AgentLike): Promise<ExportedFiles | null> {
+    const root = resolveManagedInstructionsRoot(agent);
+    if (!db || await hasLocalAgentFileProjection(root)) return null;
+    const row = await readDurableAgentRoot(db, agent);
+    if (!row?.head || row.head.entries.length !== 1 || agentInstructionsBundleMode(row.agent) !== "managed") return null;
+    const { head } = row;
+    const entryFile = deriveBundleState(row.agent).entryFile;
+    const entry = head.entries[0];
+    if (entry?.kind !== "file" || entry.path !== entryFile || entry.size > MAX_INSTRUCTION_BYTES
+      || shouldIgnoreDurableExportPath(entryFile) || deriveBundleState(agent).entryFile !== entryFile) return null;
+    const state = await resolveDurableBundleState(row.agent, head.entries);
+    if (state.rootPath !== root || state.entryFile !== entryFile) return null;
+    await assertInstructionPathSafe(root, entryFile);
+    const bytes = await readDurableAgentFileBytes(row.agent, entry, { maxBytes: MAX_INSTRUCTION_BYTES });
+
+    const unchanged = await db.transaction(async tx => {
+      const [current] = await tx.select({ adapterConfig: agents.adapterConfig }).from(agents)
+        .where(and(eq(agents.companyId, agent.companyId), eq(agents.id, agent.id))).for("share");
+      if (!current || !isDeepStrictEqual(current.adapterConfig, row.agent.adapterConfig)) return false;
+      const [latest] = await tx.select({ generation: agentFileRoots.generation }).from(agentFileRoots)
+        .where(and(eq(agentFileRoots.companyId, agent.companyId), eq(agentFileRoots.agentId, agent.id)));
+      return latest?.generation === head.generation;
+    });
+    if (!unchanged) return null;
+    return { files: { [entryFile]: instructionBytes(bytes).toString("utf8") }, entryFile, warnings: state.warnings };
+  }
+
   async function readDurableExportFiles(
     current: AgentLike,
     head: DurableAgentFileHead,
@@ -1284,6 +1312,7 @@ export function agentInstructionsService(db?: Db) {
     writeFile,
     deleteFile,
     exportFiles: exportFilesForAgent,
+    readColdManagedRuntimeBundle,
     ensureManagedBundle: (agent: AgentLike, options?: Parameters<typeof ensureWritableBundle>[1]) => withProjection(agent, true, current => ensureWritableBundle(current, options)),
     materializeManagedBundle,
   };

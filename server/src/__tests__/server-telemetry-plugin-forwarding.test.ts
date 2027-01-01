@@ -36,6 +36,7 @@ import {
   setServerTelemetryPluginSink,
   shutdownTelemetry,
 } from "../telemetry.js";
+import { serverVersion } from "../version.js";
 import { withTelemetryActor } from "../telemetry-company-scope.js";
 
 const COLLECTOR = "http://collector.test/ingest";
@@ -71,6 +72,7 @@ describe("getTelemetryClient() shared product event plugin forwarding", () => {
       "GITLAB_CI",
       "DO_NOT_TRACK",
       "PAPERCLIP_TELEMETRY_DISABLED",
+      "PAPERCLIP_TELEMETRY_COLLECTOR_DISABLED",
     ]) {
       vi.stubEnv(name, "");
     }
@@ -194,6 +196,7 @@ describe("getTelemetryClient() shared product event plugin forwarding", () => {
       distinctId: "user-product-1",
       companyId: COMPANY_ID,
       properties: {
+        version: serverVersion,
         agent_id: "agent-1",
         state: "succeeded",
         adapter_type: "claude_local",
@@ -354,5 +357,120 @@ describe("getTelemetryClient() shared product event plugin forwarding", () => {
     };
     const collectorRun = collectorEnvelope.events.find((e) => e.name === "agent.task_run");
     expect(collectorRun?.dimensions.task_id).toBe(expectedSingleHash);
+  });
+
+  it.each(["1", "true", " TRUE "])(
+    "suppresses OSS collector delivery when PAPERCLIP_TELEMETRY_COLLECTOR_DISABLED=%s while forwarding events with version to active plugins",
+    async (envValue) => {
+      vi.stubEnv("PAPERCLIP_TELEMETRY_COLLECTOR_DISABLED", envValue);
+      vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "tenant-token");
+      vi.stubEnv("PAPERCLIP_CLOUD_STACK_ID", CLOUD_STACK_ID);
+
+      const telemetryClient = initTelemetry({ enabled: true })!;
+      expect(telemetryClient).toBeInstanceOf(TelemetryClient);
+      expect(telemetryClient.privateRefsHashed).toBe(true);
+
+      const received: TelemetryPluginEvent[] = [];
+      setServerTelemetryPluginSink(
+        createPluginWorkerTelemetrySink(
+          {
+            listRunningWorkers: () => [makeWorker("analytics.plugin")],
+            call: vi.fn(async (_id: string, _method: string, event: TelemetryPluginEvent) => {
+              received.push(event);
+              return null;
+            }) as unknown as Parameters<typeof createPluginWorkerTelemetrySink>[0]["call"],
+          },
+          { isPluginAllowed: () => true },
+        ),
+      );
+      expect(telemetryClient.privateRefsHashed).toBe(false);
+
+      withTelemetryActor(
+        {
+          companyId: COMPANY_ID,
+          person: { userId: "user-plugin-only-1", attributedVia: "task_creator" },
+          runId: "run-plugin-only-1",
+        },
+        () => {
+          trackAgentTaskRun(telemetryClient, {
+            agentId: "agent-1",
+            state: "failed",
+            adapterType: "claude_local",
+            agentRole: "engineer",
+            taskId: "task-plugin-only-1",
+          });
+          trackCompanyImported(telemetryClient, {
+            sourceType: "github",
+            sourceRef: "acme/private-repo",
+            isPrivate: true,
+          });
+          telemetryClient.trackDynamic("question_response.delivery", { outcome: "delivered" });
+          telemetryClient.trackDynamic("plugin.analytics.internal", { ignored: true });
+        },
+      );
+
+      await shutdownTelemetry();
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(received.map((e) => e.event)).toEqual([
+        "agent.task_run",
+        "company.imported",
+        "question_response.delivery",
+      ]);
+      expect(received[0]).toMatchObject({
+        event: "agent.task_run",
+        distinctId: "user-plugin-only-1",
+        companyId: COMPANY_ID,
+        properties: {
+          version: serverVersion,
+          agent_id: "agent-1",
+          state: "failed",
+          adapter_type: "claude_local",
+          agent_role: "engineer",
+          task_id: "task-plugin-only-1",
+          run_id: "run-plugin-only-1",
+          company_id: COMPANY_ID,
+          user_id: "user-plugin-only-1",
+        },
+        groups: { workspace: CLOUD_STACK_ID },
+      });
+      expect(received[1]?.properties).toMatchObject({
+        version: serverVersion,
+        source_type: "github",
+        source_ref_hashed: true,
+      });
+      expect(received[1]?.properties?.source_ref).not.toBe("acme/private-repo");
+      expect(received[2]?.properties).toMatchObject({
+        version: serverVersion,
+        outcome: "delivered",
+      });
+    },
+  );
+
+  it("still honors PAPERCLIP_TELEMETRY_DISABLED=1 when PAPERCLIP_TELEMETRY_COLLECTOR_DISABLED=1 is also set", async () => {
+    vi.stubEnv("PAPERCLIP_TELEMETRY_DISABLED", "1");
+    vi.stubEnv("PAPERCLIP_TELEMETRY_COLLECTOR_DISABLED", "1");
+
+    const received: TelemetryPluginEvent[] = [];
+    setServerTelemetryPluginSink((event) => {
+      received.push(event);
+      return true;
+    });
+
+    expect(initTelemetry({ enabled: true })).toBeNull();
+    await shutdownTelemetry();
+
+    expect(received).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps OSS collector delivery active when PAPERCLIP_TELEMETRY_COLLECTOR_DISABLED=0", async () => {
+    vi.stubEnv("PAPERCLIP_TELEMETRY_COLLECTOR_DISABLED", "0");
+
+    const telemetryClient = initTelemetry({ enabled: true })!;
+    trackTaskCreated(telemetryClient, { createdByKind: "user", isSubtask: false });
+    await shutdownTelemetry();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

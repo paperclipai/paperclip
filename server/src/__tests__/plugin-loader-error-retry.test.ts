@@ -23,8 +23,10 @@ const mockRegistry = vi.hoisted(() => ({
   list: vi.fn(),
   listInstalled: vi.fn(),
   listByStatus: vi.fn(),
+  listConfigs: vi.fn(),
   update: vi.fn(),
   updateStatus: vi.fn(),
+  updateStatusIf: vi.fn(),
   upsertConfig: vi.fn(),
   getConfig: vi.fn(),
   delete: vi.fn(),
@@ -89,16 +91,46 @@ function createLoader(runtimeServices: PluginRuntimeServices) {
 
 describe("pluginLoader.loadAll error retry", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
+  });
+
+  it("reports a timeout cooldown without starting another activation or masking permanent errors", async () => {
+    const loader = createLoader(createRuntimeServices());
+    const timeout = createPluginRecord({ lastError: "Activation timed out after 4 retries: Worker initialize failed" });
+    const update = Promise.withResolvers<null>();
+    mockRegistry.updateStatusIf.mockReturnValue(update.promise);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(100_000);
+    try {
+      expect(loader.requestActivationTimeoutRecovery(timeout)).toBe("in_flight");
+      expect(loader.requestActivationTimeoutRecovery(timeout)).toBe("in_flight");
+      update.resolve(null);
+      await update.promise;
+      clock.mockReturnValue(159_999);
+      expect(loader.requestActivationTimeoutRecovery(timeout)).toBe("cooldown");
+      expect(loader.requestActivationTimeoutRecovery(createPluginRecord())).toBe("unavailable");
+      expect(loader.requestActivationTimeoutRecovery({ ...timeout, status: "disabled" })).toBe("unavailable");
+      expect(mockRegistry.updateStatusIf).toHaveBeenCalledTimes(1);
+      clock.mockReturnValue(160_000);
+      expect(loader.requestActivationTimeoutRecovery(timeout)).toBe("in_flight");
+      expect(mockRegistry.updateStatusIf).toHaveBeenCalledTimes(2);
+      await loader.stopActivationTimeoutRecovery();
+      expect(loader.requestActivationTimeoutRecovery(timeout)).toBe("unavailable");
+    } finally {
+      update.resolve(null);
+      clock.mockRestore();
+      await loader.stopActivationTimeoutRecovery();
+    }
   });
 
   it("flips an errored plugin to ready and retries its activation at boot", async () => {
     const erroredPlugin = createPluginRecord();
+    const flippedPlugin = { ...erroredPlugin, status: "ready", lastError: null };
     mockRegistry.listByStatus.mockImplementation(async (status: string) => {
       if (status === "error") return [erroredPlugin];
       return [];
     });
-    mockRegistry.updateStatus.mockResolvedValue({ ...erroredPlugin, status: "ready", lastError: null });
+    mockRegistry.updateStatus.mockResolvedValue(flippedPlugin);
+    mockRegistry.getById.mockResolvedValue(flippedPlugin);
 
     const runtimeServices = createRuntimeServices();
     const loader = createLoader(runtimeServices);
@@ -132,6 +164,9 @@ describe("pluginLoader.loadAll error retry", () => {
       return [];
     });
     mockRegistry.updateStatus.mockRejectedValue(new Error("db write refused"));
+    mockRegistry.getById.mockImplementation(async (id: string) =>
+      id === readyPlugin.id ? readyPlugin : erroredPlugin,
+    );
 
     const loader = createLoader(createRuntimeServices());
 

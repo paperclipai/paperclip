@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
+import { inUuidArray } from "../database-id-filter.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
-  documentAnnotationAnchorSnapshots,
   documentAnnotationCommentReactions,
   documentAnnotationComments,
   documentAnnotationThreads,
@@ -18,6 +18,7 @@ import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import {
   commentSelect,
+  findRecordThread,
   getThreadForIssueDocumentRead,
   getThreadForRoutineDocumentRead,
   groupReactionSummaries,
@@ -28,11 +29,7 @@ import {
   type ReactionViewer,
 } from "./document-annotations-read.js";
 import {
-  anchorSnapshotToSelector,
-  remapDocumentAnchor,
   selectorToAnchorSnapshot,
-  verifyDocumentAnchorSelector,
-  type DocumentAnnotationAnchorSnapshot,
   type DocumentAnnotationComment,
   type DocumentAnnotationCommentReactionName,
   type DocumentAnnotationCommentReactionSummary,
@@ -41,6 +38,10 @@ import {
   CreateDocumentAnnotationThread,
   UpdateDocumentAnnotationThread,
 } from "@paperclipai/shared";
+import { placeNewThread } from "./document-annotation-anchors.js";
+import { remapOpenThreads } from "./document-annotation-remap.js";
+import { requireAskedAgent } from "./document-questions.js";
+import { acceptSuggestions, changeSuggestion } from "./document-suggestions.js";
 import { conflict, notFound, unprocessable } from "../errors.js";
 
 const ANNOTATION_QUESTION_WAKE_WINDOW_MS = 10 * 60 * 1000;
@@ -57,7 +58,8 @@ type ActorInput = {
 
 export type DocumentAnnotationReactionTarget =
   | { kind: "issue"; issueId: string; key: string }
-  | { kind: "routine"; routineId: string; key: string };
+  | { kind: "routine"; routineId: string; key: string }
+  | { kind: "record"; recordId: string };
 
 type IssueDocumentRow = {
   issueId: string;
@@ -78,18 +80,6 @@ type RoutineDocumentRow = {
   latestRevisionId: string | null;
   latestRevisionNumber: number;
 };
-
-function snapshotFromThread(thread: Pick<DocumentAnnotationThread, "selectedText" | "prefixText" | "suffixText" | "normalizedStart" | "normalizedEnd" | "markdownStart" | "markdownEnd">): DocumentAnnotationAnchorSnapshot {
-  return {
-    selectedText: thread.selectedText,
-    prefixText: thread.prefixText,
-    suffixText: thread.suffixText,
-    normalizedStart: thread.normalizedStart,
-    normalizedEnd: thread.normalizedEnd,
-    markdownStart: thread.markdownStart,
-    markdownEnd: thread.markdownEnd,
-  };
-}
 
 export function documentAnnotationService(db: Db) {
   async function getIssueDocument(issueId: string, key: string, dbOrTx: any = db): Promise<IssueDocumentRow | null> {
@@ -214,6 +204,7 @@ export function documentAnnotationService(db: Db) {
     dbOrTx: any,
   ): Promise<DocumentAnnotationThread | null> {
     if (target.kind === "issue") return getThreadForIssue(target.issueId, target.key, threadId, dbOrTx);
+    if (target.kind === "record") return findRecordThread(dbOrTx, target.recordId, threadId);
     const doc = await getRoutineDocument(target.routineId, target.key, dbOrTx);
     if (!doc) throw notFound("Document not found");
     return getThreadForRoutine(target.routineId, target.key, threadId, doc.companyId, doc.documentId, dbOrTx);
@@ -275,7 +266,8 @@ export function documentAnnotationService(db: Db) {
       const doc = await getIssueDocument(issueId, key, tx);
       if (!doc) throw notFound("Document not found");
       await assertAgentInteraction(tx, { companyId: doc.companyId, actorAgentId: actor.agentId,
-        operation: "comment", issueId, texts: [input.body], lock: true });
+        operation: "comment", issueId,
+        texts: [input.body, input.suggestion?.replacement].filter((text) => text !== undefined), lock: true });
       if (
         input.baseRevisionId !== doc.latestRevisionId
         || input.baseRevisionNumber !== doc.latestRevisionNumber
@@ -286,15 +278,7 @@ export function documentAnnotationService(db: Db) {
         });
       }
 
-      const verification = verifyDocumentAnchorSelector({
-        markdown: doc.latestBody,
-        selector: input.selector,
-      });
-      if (!verification.ok || !verification.anchor) {
-        throw unprocessable("Annotation anchor does not match the current document revision", {
-          reason: verification.reason,
-        });
-      }
+      const placement = placeNewThread(doc.latestBody, input);
 
       const now = new Date();
       const linkedIssueComment = await assertLinkedIssueComment(issueId, input.issueCommentId, tx);
@@ -312,20 +296,15 @@ export function documentAnnotationService(db: Db) {
           originalRevisionNumber: doc.latestRevisionNumber,
           currentRevisionId: doc.latestRevisionId,
           currentRevisionNumber: doc.latestRevisionNumber,
-          selectedText: verification.anchor.selectedText,
-          prefixText: verification.anchor.prefixText,
-          suffixText: verification.anchor.suffixText,
-          normalizedStart: verification.anchor.normalizedStart,
-          normalizedEnd: verification.anchor.normalizedEnd,
-          markdownStart: verification.anchor.markdownStart,
-          markdownEnd: verification.anchor.markdownEnd,
-          anchorSelector: input.selector,
+          ...placement,
           createdByAgentId: actor.agentId ?? null,
           createdByUserId: actor.userId ?? null,
           createdAt: now,
           updatedAt: now,
         })
         .returning(threadSelect);
+
+      if (!input.body) return { ...thread, comments: [] };
 
       const [comment] = await tx
         .insert(documentAnnotationComments)
@@ -340,6 +319,7 @@ export function documentAnnotationService(db: Db) {
           authorUserId: actor.userId ?? null,
           createdByRunId: actor.runId ?? null,
           issueCommentId: linkedIssueComment?.id ?? null,
+          askedAgentId: await requireAskedAgent(doc.companyId, input.askedAgentId, actor, tx),
           createdAt: now,
           updatedAt: now,
         })
@@ -363,6 +343,10 @@ export function documentAnnotationService(db: Db) {
       `);
       const doc = await getRoutineDocument(routineId, key, tx);
       if (!doc) throw notFound("Document not found");
+      if (input.suggestion) {
+        await assertAgentInteraction(tx, { companyId: doc.companyId, actorAgentId: actor.agentId,
+          operation: "mention", texts: [input.suggestion.replacement], lock: true });
+      }
       if (
         input.baseRevisionId !== doc.latestRevisionId
         || input.baseRevisionNumber !== doc.latestRevisionNumber
@@ -373,15 +357,7 @@ export function documentAnnotationService(db: Db) {
         });
       }
 
-      const verification = verifyDocumentAnchorSelector({
-        markdown: doc.latestBody,
-        selector: input.selector,
-      });
-      if (!verification.ok || !verification.anchor) {
-        throw unprocessable("Annotation anchor does not match the current document revision", {
-          reason: verification.reason,
-        });
-      }
+      const placement = placeNewThread(doc.latestBody, input);
 
       const now = new Date();
       const [thread] = await tx
@@ -399,20 +375,15 @@ export function documentAnnotationService(db: Db) {
           originalRevisionNumber: doc.latestRevisionNumber,
           currentRevisionId: doc.latestRevisionId,
           currentRevisionNumber: doc.latestRevisionNumber,
-          selectedText: verification.anchor.selectedText,
-          prefixText: verification.anchor.prefixText,
-          suffixText: verification.anchor.suffixText,
-          normalizedStart: verification.anchor.normalizedStart,
-          normalizedEnd: verification.anchor.normalizedEnd,
-          markdownStart: verification.anchor.markdownStart,
-          markdownEnd: verification.anchor.markdownEnd,
-          anchorSelector: input.selector,
+          ...placement,
           createdByAgentId: actor.agentId ?? null,
           createdByUserId: actor.userId ?? null,
           createdAt: now,
           updatedAt: now,
         })
         .returning(threadSelect);
+
+      if (!input.body) return { ...thread, comments: [] };
 
       const [comment] = await tx
         .insert(documentAnnotationComments)
@@ -462,6 +433,7 @@ export function documentAnnotationService(db: Db) {
           authorUserId: actor.userId ?? null,
           createdByRunId: actor.runId ?? null,
           issueCommentId: linkedIssueComment?.id ?? null,
+          askedAgentId: await requireAskedAgent(thread.companyId, input.askedAgentId, actor, tx),
           createdAt: now,
           updatedAt: now,
         })
@@ -689,9 +661,10 @@ export function documentAnnotationService(db: Db) {
 
     cleanupForIssueCommentDeletion: async (
       issueId: string,
-      issueCommentId: string,
+      issueCommentIds: string | string[],
       actor: ActorInput,
       dbOrTx: any = db,
+      options: { onlyByCommentAuthor?: boolean } = {},
     ) => {
       const runCleanup = async (tx: any) => {
         const linkedComments: Array<Pick<DocumentAnnotationComment, "id" | "threadId">> = await tx
@@ -702,7 +675,13 @@ export function documentAnnotationService(db: Db) {
           .from(documentAnnotationComments)
           .where(and(
             eq(documentAnnotationComments.issueId, issueId),
-            eq(documentAnnotationComments.issueCommentId, issueCommentId),
+            inUuidArray(documentAnnotationComments.issueCommentId, [issueCommentIds].flat()),
+            options.onlyByCommentAuthor
+              ? sql`exists (select 1 from ${issueComments} linked_comment
+                  where linked_comment.id = ${documentAnnotationComments.issueCommentId}
+                    and linked_comment.author_agent_id is not distinct from ${documentAnnotationComments.authorAgentId}
+                    and linked_comment.author_user_id is not distinct from ${documentAnnotationComments.authorUserId})`
+              : undefined,
           ));
         if (linkedComments.length === 0) {
           return { deletedCommentIds: [], resolvedThreadIds: [] };
@@ -714,7 +693,7 @@ export function documentAnnotationService(db: Db) {
 
         await tx
           .delete(documentAnnotationComments)
-          .where(inArray(documentAnnotationComments.id, deletedCommentIds));
+          .where(inUuidArray(documentAnnotationComments.id, deletedCommentIds));
 
         const remainingRows: Array<{ threadId: string; count: number }> = await tx
           .select({
@@ -722,7 +701,7 @@ export function documentAnnotationService(db: Db) {
             count: sql<number>`count(*)::int`,
           })
           .from(documentAnnotationComments)
-          .where(inArray(documentAnnotationComments.threadId, threadIds))
+          .where(inUuidArray(documentAnnotationComments.threadId, threadIds))
           .groupBy(documentAnnotationComments.threadId);
         const remainingByThreadId = new Map(remainingRows.map((row) => [row.threadId, Number(row.count)]));
         const emptyThreadIds = threadIds.filter((threadId) => (remainingByThreadId.get(threadId) ?? 0) === 0);
@@ -738,7 +717,7 @@ export function documentAnnotationService(db: Db) {
               updatedAt: now,
             })
             .where(and(
-              inArray(documentAnnotationThreads.id, emptyThreadIds),
+              inUuidArray(documentAnnotationThreads.id, emptyThreadIds),
               eq(documentAnnotationThreads.status, "open"),
             ))
             .returning({ id: documentAnnotationThreads.id });
@@ -759,10 +738,14 @@ export function documentAnnotationService(db: Db) {
       input: UpdateDocumentAnnotationThread,
       actor: ActorInput,
     ) => db.transaction(async (tx) => {
+      const doc = await getIssueDocument(issueId, key, tx);
       const thread = await getThreadForIssue(issueId, key, threadId, tx);
-      if (!thread) throw notFound("Annotation thread not found");
+      if (!doc || !thread) throw notFound("Annotation thread not found");
       await assertAgentInteraction(tx, { companyId: thread.companyId, actorAgentId: actor.agentId,
-        operation: "edit", issueId, lock: true });
+        operation: "edit", issueId, texts: input.suggestion ? [input.suggestion.replacement] : [], lock: true });
+      if (input.suggestion || input.suggestionOutcome) {
+        return changeSuggestion(tx, thread, input, actor);
+      }
       if (!input.status || input.status === thread.status) return thread;
 
       const now = new Date();
@@ -771,6 +754,7 @@ export function documentAnnotationService(db: Db) {
         .set(input.status === "resolved"
           ? {
             status: "resolved",
+            suggestionOutcome: thread.kind === "suggestion" ? "rejected" : null,
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByUserId: actor.userId ?? null,
             resolvedAt: now,
@@ -778,6 +762,7 @@ export function documentAnnotationService(db: Db) {
           }
           : {
             status: "open",
+            suggestionOutcome: null,
             resolvedByAgentId: null,
             resolvedByUserId: null,
             resolvedAt: null,
@@ -799,6 +784,13 @@ export function documentAnnotationService(db: Db) {
       if (!doc) throw notFound("Document not found");
       const thread = await getThreadForRoutine(routineId, key, threadId, doc.companyId, doc.documentId, tx);
       if (!thread) throw notFound("Annotation thread not found");
+      if (input.suggestion) {
+        await assertAgentInteraction(tx, { companyId: doc.companyId, actorAgentId: actor.agentId,
+          operation: "mention", texts: [input.suggestion.replacement], lock: true });
+      }
+      if (input.suggestion || input.suggestionOutcome) {
+        return changeSuggestion(tx, thread, input, actor);
+      }
       if (!input.status || input.status === thread.status) return thread;
 
       const now = new Date();
@@ -807,6 +799,7 @@ export function documentAnnotationService(db: Db) {
         .set(input.status === "resolved"
           ? {
             status: "resolved",
+            suggestionOutcome: thread.kind === "suggestion" ? "rejected" : null,
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByUserId: actor.userId ?? null,
             resolvedAt: now,
@@ -814,6 +807,7 @@ export function documentAnnotationService(db: Db) {
           }
           : {
             status: "open",
+            suggestionOutcome: null,
             resolvedByAgentId: null,
             resolvedByUserId: null,
             resolvedAt: null,
@@ -824,6 +818,8 @@ export function documentAnnotationService(db: Db) {
       return updated;
     }),
 
+    acceptSuggestions,
+
     remapOpenThreadsForDocument: async (input: {
       issueId: string;
       key: string;
@@ -831,73 +827,7 @@ export function documentAnnotationService(db: Db) {
       nextRevisionId: string | null;
       nextRevisionNumber: number;
       nextBody: string;
-    }) => db.transaction(async (tx) => {
-      const threads: DocumentAnnotationThread[] = await tx
-        .select(threadSelect)
-        .from(documentAnnotationThreads)
-        .where(and(
-          eq(documentAnnotationThreads.issueId, input.issueId),
-          eq(documentAnnotationThreads.documentId, input.documentId),
-          eq(documentAnnotationThreads.status, "open"),
-        ));
-      const changed = [];
-      const now = new Date();
-
-      for (const thread of threads) {
-        if (thread.currentRevisionId === input.nextRevisionId) continue;
-        const previousAnchor = snapshotFromThread(thread);
-        const remap = remapDocumentAnchor({
-          previousAnchor,
-          nextMarkdown: input.nextBody,
-        });
-        const nextAnchor = remap.anchor;
-        const nextSelector = nextAnchor ? anchorSnapshotToSelector(nextAnchor) : thread.anchorSelector;
-        const [updated] = await tx
-          .update(documentAnnotationThreads)
-          .set({
-            currentRevisionId: input.nextRevisionId,
-            currentRevisionNumber: input.nextRevisionNumber,
-            anchorState: remap.anchorState,
-            anchorConfidence: remap.confidence,
-            ...(nextAnchor
-              ? {
-                selectedText: nextAnchor.selectedText,
-                prefixText: nextAnchor.prefixText,
-                suffixText: nextAnchor.suffixText,
-                normalizedStart: nextAnchor.normalizedStart,
-                normalizedEnd: nextAnchor.normalizedEnd,
-                markdownStart: nextAnchor.markdownStart,
-                markdownEnd: nextAnchor.markdownEnd,
-              }
-              : {}),
-            anchorSelector: nextSelector,
-            updatedAt: now,
-          })
-          .where(eq(documentAnnotationThreads.id, thread.id))
-          .returning(threadSelect);
-        const [snapshot] = await tx
-          .insert(documentAnnotationAnchorSnapshots)
-          .values({
-            companyId: thread.companyId,
-            threadId: thread.id,
-            documentId: thread.documentId,
-            fromRevisionId: thread.currentRevisionId,
-            fromRevisionNumber: thread.currentRevisionNumber,
-            toRevisionId: input.nextRevisionId,
-            toRevisionNumber: input.nextRevisionNumber,
-            previousAnchor,
-            nextAnchor,
-            anchorState: remap.anchorState,
-            anchorConfidence: remap.confidence,
-            failureReason: remap.anchor ? null : remap.reason,
-            createdAt: now,
-          })
-          .returning();
-        changed.push({ thread: updated, snapshot });
-      }
-
-      return changed;
-    }),
+    }) => db.transaction((tx) => remapOpenThreads(tx, eq(documentAnnotationThreads.issueId, input.issueId), input)),
 
     remapOpenThreadsForRoutineDocument: async (input: {
       routineId: string;
@@ -906,73 +836,7 @@ export function documentAnnotationService(db: Db) {
       nextRevisionId: string | null;
       nextRevisionNumber: number;
       nextBody: string;
-    }) => db.transaction(async (tx) => {
-      const threads: DocumentAnnotationThread[] = await tx
-        .select(threadSelect)
-        .from(documentAnnotationThreads)
-        .where(and(
-          eq(documentAnnotationThreads.routineId, input.routineId),
-          eq(documentAnnotationThreads.documentId, input.documentId),
-          eq(documentAnnotationThreads.status, "open"),
-        ));
-      const changed = [];
-      const now = new Date();
-
-      for (const thread of threads) {
-        if (thread.currentRevisionId === input.nextRevisionId) continue;
-        const previousAnchor = snapshotFromThread(thread);
-        const remap = remapDocumentAnchor({
-          previousAnchor,
-          nextMarkdown: input.nextBody,
-        });
-        const nextAnchor = remap.anchor;
-        const nextSelector = nextAnchor ? anchorSnapshotToSelector(nextAnchor) : thread.anchorSelector;
-        const [updated] = await tx
-          .update(documentAnnotationThreads)
-          .set({
-            currentRevisionId: input.nextRevisionId,
-            currentRevisionNumber: input.nextRevisionNumber,
-            anchorState: remap.anchorState,
-            anchorConfidence: remap.confidence,
-            ...(nextAnchor
-              ? {
-                selectedText: nextAnchor.selectedText,
-                prefixText: nextAnchor.prefixText,
-                suffixText: nextAnchor.suffixText,
-                normalizedStart: nextAnchor.normalizedStart,
-                normalizedEnd: nextAnchor.normalizedEnd,
-                markdownStart: nextAnchor.markdownStart,
-                markdownEnd: nextAnchor.markdownEnd,
-              }
-              : {}),
-            anchorSelector: nextSelector,
-            updatedAt: now,
-          })
-          .where(eq(documentAnnotationThreads.id, thread.id))
-          .returning(threadSelect);
-        const [snapshot] = await tx
-          .insert(documentAnnotationAnchorSnapshots)
-          .values({
-            companyId: thread.companyId,
-            threadId: thread.id,
-            documentId: thread.documentId,
-            fromRevisionId: thread.currentRevisionId,
-            fromRevisionNumber: thread.currentRevisionNumber,
-            toRevisionId: input.nextRevisionId,
-            toRevisionNumber: input.nextRevisionNumber,
-            previousAnchor,
-            nextAnchor,
-            anchorState: remap.anchorState,
-            anchorConfidence: remap.confidence,
-            failureReason: remap.anchor ? null : remap.reason,
-            createdAt: now,
-          })
-          .returning();
-        changed.push({ thread: updated, snapshot });
-      }
-
-      return changed;
-    }),
+    }) => db.transaction((tx) => remapOpenThreads(tx, eq(documentAnnotationThreads.routineId, input.routineId), input)),
 
     selectorToAnchorSnapshot,
   };

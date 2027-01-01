@@ -17,8 +17,6 @@ import {
 export const RUN_PLATFORM_DIAGNOSTIC_EVENT_TYPE = "platform.diagnostic";
 export const RUN_PLATFORM_DIAGNOSTIC_SOURCE_PREFIX = "platform-diagnostic:";
 const MAX_SCAN_TEXT_BYTES = 256 * 1024;
-export const DEFAULT_DIAGNOSTIC_SINK_TIMEOUT_MS = 5_000;
-const DIAGNOSTIC_SINK_TIMED_OUT = Symbol("diagnostic_sink_timed_out");
 
 function collectTextFragments(value: unknown, out: string[], remaining: { bytes: number }): void {
   if (remaining.bytes <= 0 || value == null) return;
@@ -93,7 +91,7 @@ export interface RecordRunPlatformDiagnosticsInput {
  * Persist deduplicated `platform.diagnostic` rows into `heartbeat_run_events`
  * (idempotent per `(runId, code)` via the existing unique `sourceEventId` index)
  * and emit a bounded, non-blocking, PII-free `platform.diagnostic` event to any
- * registered host sink or `telemetry.events.subscribe` plugin worker.
+ * subscribed `telemetry.events.subscribe` plugin worker.
  */
 export interface RunPlatformDiagnosticDeliveryPayload {
   companyId: string;
@@ -106,68 +104,8 @@ export interface RunPlatformDiagnosticDeliveryPayload {
   occurredAt: string;
 }
 
-export type RunPlatformDiagnosticSinkResult = boolean | { handled: boolean };
-
-export type RunPlatformDiagnosticSink = (
-  payload: RunPlatformDiagnosticDeliveryPayload,
-) => RunPlatformDiagnosticSinkResult | Promise<RunPlatformDiagnosticSinkResult>;
-
 export interface RunPlatformDiagnosticDeliveryOptions {
-  diagnosticSink?: RunPlatformDiagnosticSink | null;
-  diagnosticSinkTimeoutMs?: number;
   emitTelemetryEvent?: typeof emitServerTelemetryPluginEvent;
-}
-
-let runPlatformDiagnosticSink: RunPlatformDiagnosticSink | null = null;
-
-export function setRunPlatformDiagnosticSink(sink: RunPlatformDiagnosticSink | null): void {
-  runPlatformDiagnosticSink = sink;
-}
-
-function isDiagnosticSinkHandled(result: RunPlatformDiagnosticSinkResult): boolean {
-  if (result === true) return true;
-  return typeof result === "object" && result !== null && result.handled === true;
-}
-
-function resolveDiagnosticSinkTimeoutMs(timeoutMs?: number): number {
-  return typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
-    ? timeoutMs
-    : DEFAULT_DIAGNOSTIC_SINK_TIMEOUT_MS;
-}
-
-async function invokeDiagnosticSinkWithTimeout(
-  sink: RunPlatformDiagnosticSink,
-  payload: RunPlatformDiagnosticDeliveryPayload,
-  timeoutMs: number,
-): Promise<RunPlatformDiagnosticSinkResult | typeof DIAGNOSTIC_SINK_TIMED_OUT> {
-  const rawResult = sink(payload);
-  if (
-    rawResult === null ||
-    (typeof rawResult !== "object" && typeof rawResult !== "function") ||
-    typeof (rawResult as PromiseLike<RunPlatformDiagnosticSinkResult>).then !== "function"
-  ) {
-    return rawResult as RunPlatformDiagnosticSinkResult;
-  }
-
-  const sinkPromise = Promise.resolve(rawResult);
-  // Prevent unhandledRejection if the sink rejects after the timeout has already won the race.
-  sinkPromise.catch(() => undefined);
-
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  const timeoutPromise = new Promise<typeof DIAGNOSTIC_SINK_TIMED_OUT>((resolve) => {
-    timer = setTimeout(() => {
-      resolve(DIAGNOSTIC_SINK_TIMED_OUT);
-    }, timeoutMs);
-    timer.unref?.();
-  });
-
-  try {
-    return await Promise.race([sinkPromise, timeoutPromise]);
-  } finally {
-    if (timer !== null) {
-      clearTimeout(timer);
-    }
-  }
 }
 
 export async function recordRunPlatformDiagnostics(
@@ -238,27 +176,6 @@ export async function deliverRunPlatformDiagnostics(
   options: RunPlatformDiagnosticDeliveryOptions = {},
 ): Promise<boolean> {
   if (payload.diagnosticCodes.length === 0) return false;
-
-  const sink = options.diagnosticSink !== undefined ? options.diagnosticSink : runPlatformDiagnosticSink;
-  if (sink) {
-    const sinkTimeoutMs = resolveDiagnosticSinkTimeoutMs(options.diagnosticSinkTimeoutMs);
-    try {
-      const result = await invokeDiagnosticSinkWithTimeout(sink, payload, sinkTimeoutMs);
-      if (result === DIAGNOSTIC_SINK_TIMED_OUT) {
-        logger.warn(
-          { runId: payload.runId, timeoutMs: sinkTimeoutMs },
-          "platform diagnostic sink timed out; falling back to telemetry plugin event",
-        );
-      } else if (isDiagnosticSinkHandled(result)) {
-        return true;
-      }
-    } catch (err) {
-      logger.warn(
-        { err, runId: payload.runId },
-        "platform diagnostic sink failed; falling back to telemetry plugin event",
-      );
-    }
-  }
 
   const telemetryEmitter = options.emitTelemetryEvent ?? emitServerTelemetryPluginEvent;
   let telemetryOutcome: ServerTelemetryPluginDispatchOutcome = "refused";

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, it, vi } from "vitest";
 import { RunnerdMuseDriver, type RunnerdMuseDriverOptions } from "./runnerd-muse-driver.js";
+import { MUSE_EXTERNAL_CODEC, RunnerdExternalDriver } from "../external/runnerd-external-driver.js";
 import { describeRunnerdNativeSessionBackend } from "../../backends/codex-native-backend.js";
 import { createNativeSessionBackend } from "../../backends/native-backend-factory.js";
 import * as controlPlane from "../../control-plane/durable-prp-control-plane.js";
@@ -69,7 +70,7 @@ it("describes Muse without allocating a broker or process", async () => {
     expect(spawnSpy).not.toHaveBeenCalled();
   } finally { spawnSpy.mockRestore(); }
 });
-it("uses the native request, exact question command ID and durable answer receipt across controller recovery", async () => {
+it.each(["combined", "legacy"])("uses the native request, exact question command ID and durable answer receipt across controller recovery (%s startup)", async startupMode => {
   const root = await mkdtemp(join(tmpdir(), "muse-driver-input-"));
   await writeFile(join(root, "AGENTS.md"), "Use only first-party tools.");
   const input = execution(root);
@@ -94,10 +95,19 @@ it("uses the native request, exact question command ID and durable answer receip
     action, input: args, digest: externalOperationDigest(action, args),
   });
   const commandSpy = vi.spyOn(controlPlane.DurablePrpControlPlane.prototype, "queueCommand");
-  let driver = new RunnerdMuseDriver(options);
+  let driver = startupMode === "legacy"
+    ? new RunnerdExternalDriver(options, { ...MUSE_EXTERNAL_CODEC, combinedStartup: false })
+    : new RunnerdMuseDriver(options);
   let session = await driver.openSession({ runId: input.binding.runId, normalizedSessionId: input.session.normalizedSessionId!, workingDirectory: root });
   try {
-    const prepared = commandSpy.mock.calls.find(call => call[0] === "run.prepare");
+    const startup = () => commandSpy.mock.calls.filter(([type]) => ["run.prepare", "session.open", "run.attach"].includes(type));
+    const initial = startup();
+    expect(initial.map(([type, , id]) => [type, id])).toEqual(startupMode === "legacy"
+      ? [["run.prepare", "muse_prepare"], ["session.open", "muse_open"]]
+      : [["run.attach", "muse_attach"]]);
+    const prepared = initial[0];
+    expect(prepared?.[1]).not.toHaveProperty("paperclipNextAuthority");
+    expect(prepared?.[1]).toMatchObject({ provider: { kind: "muse", bindingId: input.provider.binding.bindingId } });
     expect(JSON.stringify(prepared?.[1])).not.toContain("connections_search");
     expect(JSON.stringify(prepared?.[1])).not.toContain("search_api");
     await session.startTurn({ message: { role: "user", text: "Read the selected environment." } });
@@ -117,6 +127,7 @@ it("uses the native request, exact question command ID and durable answer receip
     const waitingRecovery = await driver.recoverSession(waitingSnapshot, { signal: new AbortController().signal });
     expect(waitingRecovery.recovered).toBe(true);
     session = waitingRecovery.session!;
+    expect(startup()).toEqual([...initial, ...initial]);
     expect(session.pendingRuntimeRequests!()).toMatchObject([{ requestId }]);
     expect(session.handoffRuntimeRequest!(handoff).result).toBe("handed_off");
     await expect(session.resolveRuntimeRequest!({ commandId: "invalid_question_answer", requestId, turnId: options.identity.turnId,
@@ -138,6 +149,7 @@ it("uses the native request, exact question command ID and durable answer receip
     const recovered = await driver.recoverSession(snapshot, { signal: new AbortController().signal });
     expect(recovered.recovered).toBe(true);
     session = recovered.session!;
+    expect(startup()).toEqual([...initial, ...initial, ...initial]);
     expect(await session.read!()).toMatchObject({ unconsumedInputs: 1 });
     const consume = operation("consume_input", { requestId, inputDigest });
     await send!(consume);

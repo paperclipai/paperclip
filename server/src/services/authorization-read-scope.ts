@@ -266,7 +266,7 @@ export function actorHasTeamMembershipSql(input: {
   companyIdColumn: SQL | AnyPgColumn;
   teamIdColumn: SQL | AnyPgColumn;
   subjectType: "user" | "agent";
-  subjectId: string;
+  subjectId: string | AnyPgColumn;
 }): SQL<boolean> {
   return sql<boolean>`exists (
     select 1

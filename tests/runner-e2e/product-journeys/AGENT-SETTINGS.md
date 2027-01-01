@@ -63,6 +63,8 @@ The first contains closed IDs, hashes, the synthetic reference, checks, and both
 matched board-save receipts. Each receipt includes its audit ID, actor, agent
 entity, entry path, content hash, and save source. It
 does not contain raw instruction files, account bindings, or provider payloads.
+Once restoration starts, `restoreStep` identifies the last browser or verification step.
+This diagnostic does not affect the grade.
 The last task observation retains the created task ID, requested run IDs and
 observed run status/native phase before checking for a failed run. It survives
 a failed run or detail read without satisfying any result check. Missing run

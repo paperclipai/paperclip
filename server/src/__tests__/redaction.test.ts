@@ -1288,4 +1288,42 @@ describe("short-lived transfer capability separation", () => {
       expect(runnerOut, `runner: ${testCase.label}`).not.toContain(testCase.forbidden);
     }
   });
+
+  it("preserves null and numeric preTokens/postTokens on context.compacted while redacting string values", () => {
+    const nullCompaction = redactEventPayload({
+      schema: "paperclip.context.compacted.v1",
+      compactionId: "msg_compact_user_1",
+      reason: "provider",
+      preTokens: null,
+      postTokens: null,
+      sameSession: true,
+    });
+    expect(nullCompaction).toEqual({
+      schema: "paperclip.context.compacted.v1",
+      compactionId: "msg_compact_user_1",
+      reason: "provider",
+      preTokens: null,
+      postTokens: null,
+      sameSession: true,
+    });
+
+    const numericCompaction = redactEventPayload({
+      schema: "paperclip.context.compacted.v1",
+      compactionId: "msg_compact_user_2",
+      reason: "context_window",
+      preTokens: 98304,
+      postTokens: 17062,
+      sameSession: true,
+    });
+    expect(numericCompaction).toMatchObject({ preTokens: 98304, postTokens: 17062 });
+
+    const smuggled = redactEventPayload({
+      preTokens: "sk-secret-pre",
+      postTokens: "sk-secret-post",
+    });
+    expect(smuggled).toEqual({
+      preTokens: "***REDACTED***",
+      postTokens: "***REDACTED***",
+    });
+  });
 });

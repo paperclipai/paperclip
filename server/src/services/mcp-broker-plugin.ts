@@ -7,10 +7,7 @@ import {
   type HostToWorkerMethods,
 } from "@paperclipai/plugin-sdk";
 import { logger } from "../middleware/logger.js";
-import {
-  cloudStackAuthConfigFromEnv,
-  CloudStackJwsError,
-} from "./cloud-stack-jws.js";
+import { CloudStackJwsError } from "./cloud-stack-jws.js";
 import {
   assertNonEmptyString,
   badBrokerResponse,
@@ -74,7 +71,7 @@ export interface ResolveMcpBrokerOptions {
   method?: McpBrokerMethodName;
   /** Explicit worker manager override; defaults to the process manager registered on `db`. */
   workerManager?: PluginWorkerManager | null;
-  /** Optional environment override (used for `PAPERCLIP_MANAGED_CONFIG` and fallback identity). */
+  /** Optional environment override (used for `PAPERCLIP_MANAGED_CONFIG`). */
   env?: NodeJS.ProcessEnv;
   /** Optional RPC timeout override (clamped to `[MCP_BROKER_MIN_TIMEOUT_MS, MCP_BROKER_MAX_TIMEOUT_MS]`). */
   timeoutMs?: number;
@@ -819,9 +816,9 @@ export async function createMcpBrokerScopedResolver(
 
 /**
  * Resolve the active MCP front-door / client-mirror broker instance ID for this
- * deployment: selects an operator-trusted `mcp.broker.provide` plugin using the
- * same provider choice as mirror publication (`method: "syncMcpClientMirror"` by
- * default) and falls back cleanly to `cloudStackAuthConfigFromEnv()`.
+ * deployment via an operator-trusted `mcp.broker.provide` plugin using the same
+ * provider choice as mirror publication (`method: "syncMcpClientMirror"` by
+ * default). Returns `null` when no authorized broker plugin is configured.
  */
 export async function resolveMcpBrokerInstanceId(
   db: Db | undefined,
@@ -834,5 +831,5 @@ export async function resolveMcpBrokerInstanceId(
     });
     if (resolution.identity) return resolution.identity.instanceId;
   }
-  return cloudStackAuthConfigFromEnv(options.env)?.instanceId ?? null;
+  return null;
 }

@@ -8,7 +8,7 @@ const captureExceptionMock = vi.hoisted(() => vi.fn());
 const trackErrorHandlerCrashMock = vi.hoisted(() => vi.fn());
 const telemetryClient = vi.hoisted(() => ({ track: vi.fn() }));
 
-vi.mock("../sentry.js", () => ({ captureException: captureExceptionMock }));
+vi.mock("../error-reporter.js", () => ({ reportServerError: captureExceptionMock }));
 vi.mock("../telemetry.js", () => ({ getTelemetryClient: () => telemetryClient }));
 vi.mock("@paperclipai/shared/telemetry", () => ({ trackErrorHandlerCrash: trackErrorHandlerCrashMock }));
 

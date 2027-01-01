@@ -16,6 +16,7 @@ import {
 } from "@paperclipai/shared";
 import { z } from "zod";
 import { forbidden, notFound, unauthorized } from "../errors.js";
+import { isDirectSubordinateAgent } from "../services/agent-privacy.js";
 import {
   accessService,
   heartbeatService,
@@ -107,25 +108,56 @@ export function coordinationRoutes(
       routine.assigneeAgentId !== req.actor.agentId &&
       !(await agentActsForRoutinePerson(req, routine))
     ) {
-      throw forbidden(
-        "Agents can only manage routines assigned to themselves, or routines the person they work for is responsible for",
-      );
+      let canManageSubordinate = false;
+      if (
+        routine.assigneeAgentId &&
+        (await isDirectSubordinateAgent(db, routine.companyId, req.actor.agentId, routine.assigneeAgentId))
+      ) {
+        const person = await agentPersonInCompany(db, req, routine.companyId);
+        canManageSubordinate = Boolean(
+          person &&
+            (person.role === "owner" ||
+              person.role === "admin" ||
+              (await access.canUser(routine.companyId, person.userId, "tasks:assign"))),
+        );
+      }
+      if (!canManageSubordinate) {
+        throw forbidden(
+          "Agents can only manage routines assigned to themselves, or routines the person they work for is responsible for",
+        );
+      }
     }
     return routine;
   }
 
   async function assertAgentCanAssign(
     req: Request,
-    routine: { companyId: string; responsibleUserId: string | null },
+    routine: { companyId: string; responsibleUserId: string | null; assigneeAgentId?: string | null },
     runsIt: boolean,
   ) {
     if (req.actor.type !== "agent" || runsIt) return;
     const actsFor = await agentActsForRoutinePerson(req, routine);
-    if (!actsFor || !(await access.canUser(routine.companyId, actsFor, "tasks:assign"))) {
-      throw forbidden(
-        "Agents can change routine triggers only on routines they run, unless the person they act for may assign tasks",
-      );
+    if (actsFor && (await access.canUser(routine.companyId, actsFor, "tasks:assign"))) {
+      return;
     }
+    if (
+      routine.assigneeAgentId &&
+      req.actor.agentId &&
+      (await isDirectSubordinateAgent(db, routine.companyId, req.actor.agentId, routine.assigneeAgentId))
+    ) {
+      const person = await agentPersonInCompany(db, req, routine.companyId);
+      if (
+        person &&
+        (person.role === "owner" ||
+          person.role === "admin" ||
+          (await access.canUser(routine.companyId, person.userId, "tasks:assign")))
+      ) {
+        return;
+      }
+    }
+    throw forbidden(
+      "Agents can change routine triggers only on routines they run, unless the person they act for may assign tasks",
+    );
   }
 
   async function logCoordActivity(

@@ -36,8 +36,8 @@ vi.mock("@/context/BreadcrumbContext", () => ({
 vi.mock("@/context/ToastContext", () => ({
   useToast: () => ({ pushToast: fixture.pushToast }),
 }));
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => false,
+vi.mock("@/hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => null,
 }));
 vi.mock("@/hooks/useChatConnectorsEnabled", () => ({
   useChatConnectorsEnabled: () => ({ enabled: false }),
@@ -188,10 +188,18 @@ describe("ConnectionSetupFlow — Slack customer OAuth error surface and guidanc
     expect(alert?.textContent).toMatch(/Slack MCP access is disabled/i);
   });
 
-  it("shows Slack MCP setup prerequisites alongside the customer OAuth client fields", async () => {
+  it("shows Slack MCP setup prerequisites alongside the customer OAuth client fields under Advanced", async () => {
     fixture.search = "source=slack";
 
     renderFlow();
+    await settle();
+
+    expect(container.textContent).toContain("Set it up with your agent");
+    const advancedButton = [...container.querySelectorAll("button")].find((button) =>
+      button.textContent?.includes("Advanced"),
+    );
+    expect(advancedButton).toBeDefined();
+    flushSync(() => advancedButton!.click());
     await settle();
 
     expect(container.textContent).toContain("User Token Scopes");

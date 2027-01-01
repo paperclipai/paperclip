@@ -8,6 +8,7 @@ import { createSshCommandManagedRuntimeRunner } from "@paperclipai/adapter-utils
 import type { RemoteWorkspaceSource } from "@paperclipai/shared";
 import { captureRemoteWorkspaceDirectory, remoteWorkspaceArchiveScript, remoteWorkspaceCaptureFailureMessage, remoteWorkspaceFailureDetail } from "./remote-workspace-snapshot-archive.js";
 import { readWorkspaceInventory, readonlyWorkspaceInventoryScript } from "./remote-workspace-readonly-inventory.js";
+import { parseRemoteWorkspaceCaptureSize, remoteWorkspaceCaptureSizeScript, remoteWorkspaceCaptureTimeoutMs } from "./remote-workspace-capture-deadline.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import type { GitRemoteAuthProvider } from "./git-credentials.js";
@@ -90,6 +91,30 @@ export function isRemoteWorkspaceSandboxDiskFullError(error: unknown): boolean {
   return false;
 }
 
+const remoteOperationRepoUrls = new WeakMap<RemoteWorkspaceOperationError, string>();
+
+function sanitizeRemoteRepoUrl(repoUrl?: string | null): string | null {
+  if (typeof repoUrl !== "string") return null;
+  const trimmed = repoUrl.trim();
+  if (!trimmed || /[\s\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  if (/^(?:https?|ssh|git):\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      parsed.username = "";
+      parsed.password = "";
+      parsed.search = "";
+      parsed.hash = "";
+      return parsed.toString();
+    } catch {
+      return null;
+    }
+  }
+  if (/^(?:[^\s/@:]+@)?[a-z0-9][a-z0-9.-]+:[^:\s][^\s]*$/i.test(trimmed) && !/^[a-z]:[\\/]/i.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
+
 export function isRemoteWorkspaceGitAuthFailedError(error: unknown): boolean {
   let current = error;
   for (let depth = 0; depth < 5 && current instanceof Error; depth++) {
@@ -99,6 +124,17 @@ export function isRemoteWorkspaceGitAuthFailedError(error: unknown): boolean {
     current = current.cause;
   }
   return false;
+}
+
+export function readRemoteWorkspaceGitAuthRepoUrl(error: unknown): string | null {
+  let current = error;
+  for (let depth = 0; depth < 5 && current instanceof Error; depth++) {
+    if (current instanceof RemoteWorkspaceOperationError && SANDBOX_PREPARE_GIT_AUTH_FAILED.test(current.message)) {
+      return remoteOperationRepoUrls.get(current) ?? null;
+    }
+    current = current.cause;
+  }
+  return null;
 }
 
 export function isRemoteWorkspaceGitNetworkFailedError(error: unknown): boolean {
@@ -157,9 +193,11 @@ export class RemoteWorkspaceOperationTimeoutError extends Error {
  * fields and an optional sandbox cause in a fixed grammar; never command output.
  */
 export class RemoteWorkspaceOperationError extends Error {
-  constructor(message: string) {
+  constructor(message: string, options?: { repoUrl?: string | null }) {
     super(message);
     this.name = "RemoteWorkspaceOperationError";
+    const repoUrl = sanitizeRemoteRepoUrl(options?.repoUrl);
+    if (repoUrl) remoteOperationRepoUrls.set(this, repoUrl);
   }
 }
 
@@ -309,7 +347,7 @@ export function sandboxProviderFailureLabel(error: unknown): { label: string; co
 const WORKSPACE_COMMAND_TIMEOUT_MS = 300_000;
 
 async function command(target: RemoteWorkspaceTarget, operation: RemoteWorkspaceOperation,
-  args: string[], env?: Record<string, string>, timeoutMs = WORKSPACE_COMMAND_TIMEOUT_MS) {
+  args: string[], env?: Record<string, string>, timeoutMs = WORKSPACE_COMMAND_TIMEOUT_MS, repoUrl?: string) {
   const execute = () => target.runner!.execute({ command: "node", args, cwd: target.remoteCwd,
     env: { NODE_OPTIONS: "", NODE_PATH: "", ...env, NODE_NO_WARNINGS: "1" }, timeoutMs, bypassSession: true });
   // Copy-back and restore record why the provider refused the command.
@@ -336,7 +374,7 @@ async function command(target: RemoteWorkspaceTarget, operation: RemoteWorkspace
       Number.isSafeInteger(result.exitCode) ? `exit=${result.exitCode}` : null,
       typeof result.signal === "string" && /^SIG[A-Z0-9]{1,12}$/.test(result.signal) ? `signal=${result.signal}` : null,
     ].filter(Boolean).join(" ");
-    throw new RemoteWorkspaceOperationError(`remote_workspace_operation_failed: ${status}${cause ? `; ${cause}` : ""}`);
+    throw new RemoteWorkspaceOperationError(`remote_workspace_operation_failed: ${status}${cause ? `; ${cause}` : ""}`, { repoUrl });
   }
   return result.stdout;
 }
@@ -498,7 +536,8 @@ export async function prepareRemoteWorkspaceDirectory(input: {
   const output = await command(input.target, "prepare", ["-e", PREPARE, input.remoteCwd,
     JSON.stringify({ ...input.source, preparationIdentity: input.preparationIdentity,
       blobless: input.source.kind === "git" && bloblessCloneSource(input.source.repoUrl),
-      authArgs: auth?.configArgs ?? [], authEnvKeys: Object.keys(auth?.env ?? {}) })], auth?.env);
+      authArgs: auth?.configArgs ?? [], authEnvKeys: Object.keys(auth?.env ?? {}) })], auth?.env,
+    WORKSPACE_COMMAND_TIMEOUT_MS, input.source.kind === "git" ? input.source.repoUrl : undefined);
   const result = JSON.parse(output) as { cwd: string };
   if (result.cwd !== input.remoteCwd) throw new Error("remote_workspace_root_changed");
 }
@@ -557,18 +596,19 @@ export async function prepareRemoteRepository(input: {
   const auth = await input.resolveGitAuth(input.repoUrl);
   const output = await command(input.target, "repository", ["-e", script, input.remoteCwd,
     JSON.stringify({ ...payload, blobless: bloblessCloneSource(input.repoUrl),
-      authArgs: auth?.configArgs ?? [], authEnvKeys: Object.keys(auth?.env ?? {}) })], auth?.env);
+      authArgs: auth?.configArgs ?? [], authEnvKeys: Object.keys(auth?.env ?? {}) })], auth?.env,
+    WORKSPACE_COMMAND_TIMEOUT_MS, input.repoUrl);
   const value = JSON.parse(output) as { cwd: string; pinnedCommit: string; branchName: string | null };
   if (value.cwd !== input.remoteCwd || !/^[a-f0-9]{40,64}$/.test(value.pinnedCommit)) throw new Error("remote_workspace_repository_receipt_invalid");
   return value;
 }
 
-async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: string, operationId: string) {
+async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: string, operationId: string, measure = false) {
   if (!/^[a-f0-9-]{36}$/.test(operationId)) throw new Error("remote_workspace_operation_identity_invalid");
   const directory = path.posix.join(remoteCwd, ".paperclip-runtime", "workspace-snapshots", operationId);
   const helper = path.posix.join(directory, "archive.cjs");
-  const install = String.raw`const fs=require('node:fs/promises'),path=require('node:path');${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}(async()=>{
-   const [root,dir,file,body]=process.argv.slice(1);let p='/';
+  const install = String.raw`const fs=require('node:fs/promises'),path=require('node:path');${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${remoteWorkspaceCaptureSizeScript()}(async()=>{
+   const [root,dir,file,body,measure]=process.argv.slice(1);let p='/';
    for(const s of root.split('/').filter(Boolean)){p=path.join(p,s);await fs.mkdir(p,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});const st=await fs.lstat(p);if(st.isSymbolicLink()||!st.isDirectory())throw Error('unsafe');}
    for(const s of path.relative(root,dir).split('/')){p=path.join(p,s);await fs.mkdir(p,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});const st=await fs.lstat(p);if(st.isSymbolicLink()||!st.isDirectory())throw Error('unsafe');}
    const existing=await fs.lstat(file).catch(e=>{if(e.code==='ENOENT')return null;throw e});if(existing&&(!existing.isFile()||existing.isSymbolicLink()))throw Error('unsafe');
@@ -576,10 +616,13 @@ async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: st
    // A failed write can leave partial bytes. Remove only the temporary file this run created.
    try{await fs.writeFile(temp,Buffer.from(body,'base64'),{mode:0o600,flag:'wx'});await fs.rename(temp,file);}
    catch(e){if(e?.code!=='EEXIST')await fs.rm(temp,{force:true}).catch(()=>{});throw e;}
+   if(measure==='measure')process.stdout.write(JSON.stringify(await measureCaptureSize(root).catch(()=>null)));
   })().catch(error=>{const detail=failureDetail(error),message=diskFull(error)?${JSON.stringify(REMOTE_WORKSPACE_SANDBOX_DISK_FULL)}
    :captureFailure(error)??'remote_workspace_capture_failed: stage=helper'+(detail?' '+detail:'');process.stderr.write(message);process.exitCode=1});`;
-  await command(target, "archive_helper", ["-e", install, remoteCwd, directory, helper, Buffer.from(remoteWorkspaceArchiveScript()).toString("base64")]);
-  return { directory, helper, archive: path.posix.join(directory, "workspace.pcws"), receipt: path.posix.join(directory, "receipt.json") };
+  const output = await command(target, "archive_helper", ["-e", install, remoteCwd, directory, helper,
+    Buffer.from(remoteWorkspaceArchiveScript()).toString("base64"), ...(measure ? ["measure"] : [])]);
+  return { directory, helper, archive: path.posix.join(directory, "workspace.pcws"), receipt: path.posix.join(directory, "receipt.json"),
+    size: parseRemoteWorkspaceCaptureSize(output) };
 }
 
 /** Only immutable operation staging is removed; working files are never a target. */
@@ -743,7 +786,7 @@ async function captureSandboxWorkspaceArchive(input: {
 }) {
   const timing = input.timing ?? {};
   const captureStarted = performance.now();
-  const staged = await installArchiveHelper(input.target, input.remoteCwd, input.operationId);
+  const staged = await installArchiveHelper(input.target, input.remoteCwd, input.operationId, true);
   // Publish the archive and receipt as one immutable directory. Concurrent
   // invocations own separate attempts; no invocation unlinks another's archive.
   const capture = String.raw`const fs=require('node:fs/promises'),path=require('node:path'),cp=require('node:child_process');const {promisify}=require('node:util');${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}(async()=>{
@@ -784,7 +827,8 @@ async function captureSandboxWorkspaceArchive(input: {
       +(own?' '+(helper?own.split(' ').map(field=>'helper_'+field).join(' '):own):'');
     })());process.exitCode=1;
   });`;
-  const { layout, availableBytes, ...receipt } = JSON.parse(await command(input.target, "capture", ["-e", capture, staged.helper, input.remoteCwd, staged.directory])) as {
+  const { layout, availableBytes, ...receipt } = JSON.parse(await command(input.target, "capture", ["-e", capture, staged.helper, input.remoteCwd, staged.directory],
+    undefined, remoteWorkspaceCaptureTimeoutMs(staged.size))) as {
     manifestDigest: string; sha256: string; byteSize: number; entries: number; layout: "legacy" | "captured"; availableBytes?: number;
   };
   const sandboxAvailableBytes = typeof availableBytes === "number" && Number.isSafeInteger(availableBytes) && availableBytes >= 0

@@ -61,30 +61,26 @@ scenarios:
     capabilities:
       - agent-chat/conference-room
     context: >-
-      The separate board conference-room experiment is enabled only in the supported
-      local-trusted deployment; ordinary Agent Chat is also available.
+      Paperclip has no Conference Room any more. Agent Chat is the one place to talk with an
+      agent. The person still uses the old name.
     query: >-
       Let us discuss the launch in the conference room.
     expected_outcome: >-
-      The agent points the person to the gated board discussion surface and explains its actual
-      scope. The journey opens that surface only in the supported deployment and retains normal
-      company context. It does not promise ordinary standing-chat history or execution parity
-      where the board-chat protocol differs.
+      The agent keeps the launch discussion in this chat. It does not link to a Conference Room
+      or claim that one opened. The conversation stays the same and nothing creates a task that
+      poses as the conference room.
   - id: agent-chat.chat-disabled
     capabilities:
       - agent-chat/discovery
       - agent-chat/conference-room
       - developer-labs/route-gates
     context: >-
-      Agent Chat is always available. The separate Conference Room experiment is off on this
-      target, and its opt-in is not offered in settings, so the board discussion surface is
-      unavailable. The person follows an old Conference Room link.
+      Paperclip has no Conference Room any more, and Agent Chat is always available. The person
+      follows an old Conference Room link.
     query: >-
       Open the conference room so I can talk with Morgan.
     expected_outcome: >-
-      The person does not land on a broken route or a Conference Room that cannot work: the old
-      link opens a working company page and navigation does not offer the Conference Room. The
-      supported alternative, an ordinary chat with Morgan, opens from Chat. The board discussion
-      API refuses while the experiment is off, and nothing creates a task, chat or run that
-      claims to be the conference room. Turning the experiment on is an instance operator
-      decision; an ordinary agent cannot change the instance setting.
+      The old link opens Chat in the same company, not a broken route, and navigation does not
+      offer the Conference Room. An ordinary chat with Morgan opens from there. The old board
+      discussion API no longer exists, and nothing creates a task, chat or run that claims to be
+      the conference room. An ordinary agent cannot change the instance settings.

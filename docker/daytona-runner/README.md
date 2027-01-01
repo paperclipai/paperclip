@@ -13,10 +13,9 @@ agents, and the production lockfile. Its manifest digests each executable bridge
 and records the runner source revision as provenance. Its interface declaration
 allows compatible app releases to reuse it without uploading or installing a pack.
 
-The fleet pins are intentionally copied from
-[`paperclip-cloud/fleet-sandbox-image/Dockerfile`](https://github.com/paperclipai/paperclip-cloud/blob/master/fleet-sandbox-image/Dockerfile).
-Update both definitions together until the fleet base is published as a stable
-image that this Dockerfile can extend directly.
+Keep the sandbox base layer and pinned CLI versions aligned with any downstream
+fleet sandbox image until a shared base image is published that this Dockerfile
+can extend directly.
 
 ## Harness versions
 

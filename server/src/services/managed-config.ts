@@ -44,6 +44,7 @@
  * disabled (see `applyManagedExperimentalOverlay` in instance-settings.ts).
  */
 
+import { createHash } from "node:crypto";
 import {
   INSTANCE_FEATURE_CATALOG,
   instanceExperimentalSettingsSchema,
@@ -475,9 +476,18 @@ export function parseManagedConfigEnv(env: ManagedConfigEnv): ManagedInstanceCon
   if (!isPlainObject(doc.features)) {
     fail(`"features" must be an object mapping feature key → boolean (got ${describeJsonValue(doc.features)})`);
   }
+  const retiredManagedKeys = new Set([
+    "enablePipelines",
+    "enableCases",
+    "enableSmokeLab",
+    "enableGitHubReviewBots",
+    "enableMemoryConnectors",
+    "enableDreamdataConnector",
+    "enableSummaries",
+  ]);
   const knownKeys = managedFeatureKeySet();
   for (const [key, value] of Object.entries(doc.features)) {
-    if ((key === "enablePipelines" || key === "enableCases") && typeof value === "boolean") continue;
+    if (retiredManagedKeys.has(key) && typeof value === "boolean") continue;
     if (!knownKeys.has(key)) {
       fail(
         `"features" has unknown feature key "${key}"; known keys are the boolean flags of instanceExperimentalSettingsSchema`,
@@ -658,15 +668,193 @@ export function parseManagedConfigEnv(env: ManagedConfigEnv): ManagedInstanceCon
 }
 
 let cache: { raw: string | undefined; config: ManagedInstanceConfig | null } | null = null;
+let liveOverlay: { raw: string; config: ManagedInstanceConfig; contentHash: string } | null = null;
+let liveOverlayGeneration = 0;
+
+/**
+ * Monotonic generation bumped whenever a live managed-config update is applied
+ * to this process. Downstream caches (such as `settings-visibility.ts`) include
+ * this generation in their cache key so live updates take effect immediately.
+ */
+export function getLiveManagedConfigGeneration(): number {
+  return liveOverlayGeneration;
+}
+
+/** Clears the process-local live overlay. Test-only helper. */
+export function resetLiveManagedInstanceConfigForTests(): void {
+  liveOverlay = null;
+  liveOverlayGeneration += 1;
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, child]) => child !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([key, child]) => `${JSON.stringify(key)}:${canonicalJson(child)}`).join(",")}}`;
+}
+
+export type LiveManagedConfigApplyResult =
+  | { applied: true; liveReloaded: true; contentHash: string; config: ManagedInstanceConfig }
+  | { applied: false; liveReloaded: false; restartRequired: true; reason: "not_managed_instance" }
+  | {
+      applied: false;
+      liveReloaded: false;
+      restartRequired: true;
+      reason: "boot_sections_changed";
+      changedSections: readonly string[];
+    };
+
+/**
+ * Checks whether transitioning from `current` to `next` can be applied in
+ * memory without restarting the container. Only `features`,
+ * `visibleExperimentalSettings`, and `catalogVersion` are read dynamically;
+ * `plugins`, `environments`, and `pluginEnvironments` are reconciled at boot.
+ */
+export function isLiveReloadableManagedConfigChange(
+  current: ManagedInstanceConfig,
+  next: ManagedInstanceConfig,
+): { ok: true } | { ok: false; changedSections: readonly string[] } {
+  const changedSections: string[] = [];
+  if (canonicalJson(current.plugins) !== canonicalJson(next.plugins)) {
+    changedSections.push("plugins");
+  }
+  if (canonicalJson(current.environments) !== canonicalJson(next.environments)) {
+    changedSections.push("environments");
+  }
+  if (canonicalJson(current.pluginEnvironments) !== canonicalJson(next.pluginEnvironments)) {
+    changedSections.push("pluginEnvironments");
+  }
+  return changedSections.length === 0 ? { ok: true } : { ok: false, changedSections };
+}
+
+export type PreparedLiveManagedConfig =
+  | {
+      ok: true;
+      rawJson: string;
+      config: ManagedInstanceConfig;
+      contentHash: string;
+    }
+  | {
+      ok: false;
+      restartRequired: true;
+      reason: "not_managed_instance";
+    }
+  | {
+      ok: false;
+      restartRequired: true;
+      reason: "boot_sections_changed";
+      changedSections: readonly string[];
+    };
+
+/**
+ * Validates a candidate live `PAPERCLIP_MANAGED_CONFIG` update without mutating
+ * process-local state, so callers can commit audit rows before activating the
+ * new overlay. Throws on malformed JSON or schema violations.
+ */
+export function prepareLiveManagedInstanceConfig(
+  rawJson: string,
+  env: ManagedConfigEnv = process.env,
+): PreparedLiveManagedConfig {
+  const next = parseManagedConfigEnv({ [MANAGED_CONFIG_ENV_KEY]: rawJson });
+  if (!next) {
+    fail("must not be empty");
+  }
+  const current = getManagedInstanceConfig(env);
+  if (!current) {
+    return {
+      ok: false,
+      restartRequired: true,
+      reason: "not_managed_instance",
+    };
+  }
+  const check = isLiveReloadableManagedConfigChange(current, next);
+  if (!check.ok) {
+    return {
+      ok: false,
+      restartRequired: true,
+      reason: "boot_sections_changed",
+      changedSections: check.changedSections,
+    };
+  }
+  const contentHash = createHash("sha256").update(rawJson, "utf8").digest("hex");
+  return {
+    ok: true,
+    rawJson,
+    config: next,
+    contentHash,
+  };
+}
+
+/**
+ * Activates a previously prepared live managed-config overlay in memory and
+ * bumps the live-overlay generation so cached views refresh immediately.
+ */
+export function commitLiveManagedInstanceConfig(
+  prepared: Extract<PreparedLiveManagedConfig, { ok: true }>,
+  env: ManagedConfigEnv = process.env,
+): Extract<LiveManagedConfigApplyResult, { applied: true }> {
+  if (env === process.env) {
+    liveOverlay = {
+      raw: prepared.rawJson,
+      config: prepared.config,
+      contentHash: prepared.contentHash,
+    };
+    liveOverlayGeneration += 1;
+  }
+  return {
+    applied: true,
+    liveReloaded: true,
+    contentHash: prepared.contentHash,
+    config: prepared.config,
+  };
+}
+
+/**
+ * Validates and applies a live `PAPERCLIP_MANAGED_CONFIG` update in memory
+ * without persisting to the database (preserving the invariant that a DB
+ * restore cannot revert harness-enforced controls; the harness commits the
+ * same document to provider env before pushing live). Throws on malformed JSON
+ * or schema violations.
+ */
+export function applyLiveManagedInstanceConfig(
+  rawJson: string,
+  env: ManagedConfigEnv = process.env,
+): LiveManagedConfigApplyResult {
+  const prepared = prepareLiveManagedInstanceConfig(rawJson, env);
+  if (!prepared.ok) {
+    if (prepared.reason === "boot_sections_changed") {
+      return {
+        applied: false,
+        liveReloaded: false,
+        restartRequired: true,
+        reason: prepared.reason,
+        changedSections: prepared.changedSections,
+      };
+    }
+    return {
+      applied: false,
+      liveReloaded: false,
+      restartRequired: true,
+      reason: prepared.reason,
+    };
+  }
+  return commitLiveManagedInstanceConfig(prepared, env);
+}
 
 /**
  * Parse-once accessor keyed on the raw env value. Callers that pass a custom
  * env (tests) get a fresh parse whenever the raw value differs; process.env
- * callers share one parsed document for the process lifetime.
+ * callers share one parsed document for the process lifetime (or the latest
+ * live-reloaded overlay applied by Cloud control).
  */
 export function getManagedInstanceConfig(
   env: ManagedConfigEnv = process.env,
 ): ManagedInstanceConfig | null {
+  if (env === process.env && liveOverlay !== null) {
+    return liveOverlay.config;
+  }
   const raw = env[MANAGED_CONFIG_ENV_KEY];
   if (cache && cache.raw === raw) return cache.config;
   const config = parseManagedConfigEnv(env);

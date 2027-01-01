@@ -1,7 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { Response } from "express";
 import { BROWSER_USE_LIVE_VIEW_ORIGIN } from "@paperclipai/shared";
-import { resolveSentryDsns } from "./sentry-dsn.js";
 
 /**
  * Content-Security-Policy for the board UI's HTML shell.
@@ -22,6 +21,8 @@ import { resolveSentryDsns } from "./sentry-dsn.js";
  *
  * Operators extend the policy with `PAPERCLIP_UI_CSP_EXTRA_SOURCES`, written
  * like a policy (`connect-src https://a.example; img-src https://b.example`),
+ * declare additional `connect-src` http(s) origins with
+ * `PAPERCLIP_UI_CSP_CONNECT_ORIGINS` (comma- or whitespace-separated origins),
  * and choose `enforce` (default), `report-only` or `off` with
  * `PAPERCLIP_UI_CSP_MODE`. See doc/DEPLOYMENT-MODES.md.
  */
@@ -49,8 +50,8 @@ export interface UiCspOptions {
   nonce: string;
   /** Extra source expressions by directive, from configuration. */
   extraSources?: Readonly<Record<string, readonly string[]>>;
-  /** Browser error-reporting DSN; its origin is added to connect-src. */
-  sentryDsn?: string | null;
+  /** Additional http(s) origins allowed in connect-src (e.g. external observability endpoints). */
+  connectOrigins?: readonly string[];
   /** Browser performance-tracing OTLP endpoint URL; its origin is added to connect-src. */
   browserTracesUrl?: string | null;
   /** Dev-server origins (Vite HMR websocket). */
@@ -151,9 +152,58 @@ function originOf(url: string | null | undefined): string | undefined {
   }
 }
 
+function strictConnectOrigin(value: string): string | undefined {
+  if (value.includes("?") || value.includes("#")) return undefined;
+  try {
+    const parsed = new URL(value);
+    if (
+      (parsed.protocol !== "https:" && parsed.protocol !== "http:") ||
+      parsed.username ||
+      parsed.password ||
+      parsed.search ||
+      parsed.hash ||
+      parsed.pathname !== "/" ||
+      parsed.origin.includes("*") ||
+      !SOURCE_EXPRESSION.test(parsed.origin)
+    ) {
+      return undefined;
+    }
+    return parsed.origin;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Parses `PAPERCLIP_UI_CSP_CONNECT_ORIGINS` (comma- or whitespace-separated
+ * list of `http://` or `https://` origins). Non-http(s) schemes, wildcards,
+ * URLs with credentials/paths/queries/fragments, and malformed entries are
+ * dropped and reported through `onInvalid`.
+ */
+export function parseUiCspConnectOrigins(
+  value: string | undefined,
+  onInvalid: (entry: string) => void = () => {},
+): string[] {
+  if (!value) return [];
+  const origins = new Set<string>();
+  for (const raw of value.split(/[\s,]+/)) {
+    const entry = raw.trim();
+    if (!entry) continue;
+    const origin = strictConnectOrigin(entry);
+    if (!origin) {
+      onInvalid(entry);
+      continue;
+    }
+    origins.add(origin);
+  }
+  return [...origins];
+}
+
 export function buildUiContentSecurityPolicy(html: string, options: UiCspOptions): string {
   const extra = options.extraSources ?? {};
-  const sentryOrigin = originOf(options.sentryDsn);
+  const connectOrigins = (options.connectOrigins ?? [])
+    .map((entry) => strictConnectOrigin(entry.trim()))
+    .filter((origin): origin is string => Boolean(origin));
   const browserTracesOrigin = originOf(options.browserTracesUrl);
   const directive = (name: string, ...sources: Array<string | undefined | false>) => {
     const values = [...new Set([...sources.filter((s): s is string => Boolean(s)), ...(extra[name] ?? [])])];
@@ -173,7 +223,7 @@ export function buildUiContentSecurityPolicy(html: string, options: UiCspOptions
       "'self'",
       "wss:",
       "https://registry.npmjs.org",
-      sentryOrigin,
+      ...connectOrigins,
       browserTracesOrigin,
       ...(options.devConnectSources ?? []),
     ),
@@ -201,6 +251,7 @@ export function injectUiCspNonceMeta(html: string, nonce: string): string {
 }
 
 let cachedExtra: { raw: string | undefined; parsed: Record<string, string[]> } | undefined;
+let cachedConnectOrigins: { raw: string | undefined; parsed: string[] } | undefined;
 
 function configuredExtraSources(env: NodeJS.ProcessEnv): Record<string, string[]> {
   const raw = env.PAPERCLIP_UI_CSP_EXTRA_SOURCES;
@@ -213,6 +264,19 @@ function configuredExtraSources(env: NodeJS.ProcessEnv): Record<string, string[]
     };
   }
   return cachedExtra.parsed;
+}
+
+function configuredConnectOrigins(env: NodeJS.ProcessEnv): string[] {
+  const raw = env.PAPERCLIP_UI_CSP_CONNECT_ORIGINS;
+  if (!cachedConnectOrigins || cachedConnectOrigins.raw !== raw) {
+    cachedConnectOrigins = {
+      raw,
+      parsed: parseUiCspConnectOrigins(raw, () => {
+        console.warn("[paperclip] Ignoring invalid PAPERCLIP_UI_CSP_CONNECT_ORIGINS entry");
+      }),
+    };
+  }
+  return cachedConnectOrigins.parsed;
 }
 
 /**
@@ -232,7 +296,7 @@ export function applyUiContentSecurityPolicy(
   const policy = buildUiContentSecurityPolicy(withNonce, {
     nonce,
     extraSources: configuredExtraSources(env),
-    sentryDsn: resolveSentryDsns(env).frontend,
+    connectOrigins: configuredConnectOrigins(env),
     devConnectSources: options.devConnectSources,
   });
   res.setHeader(

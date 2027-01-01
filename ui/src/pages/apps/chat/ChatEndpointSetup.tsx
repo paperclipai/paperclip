@@ -14,6 +14,7 @@ import { ChatSetupNavigation } from "@/components/chat/ChatSetupNavigation";
 import { SlackIdentityStep } from "./SlackIdentityStep";
 import { TelegramSetup } from "./telegram/TelegramSetup";
 import { MicrosoftTeamsSetup } from "./microsoft-teams/MicrosoftTeamsSetup";
+import { DiscordSetup } from "./discord/DiscordSetup";
 import { PhotonConnectStep } from "./PhotonConnectStep";
 import { EmailEndpointSetup } from "./EmailEndpointSetup";
 import {
@@ -121,6 +122,7 @@ export function ChatEndpointSetup() {
   if (params.get("provider") === "github") return <GitHubChatSetup />;
   if (params.get("provider") === "telegram") return <TelegramSetup />;
   if (params.get("provider") === "microsoft-teams") return <MicrosoftTeamsSetup />;
+  if (params.get("provider") === "discord") return <DiscordSetup />;
   return params.get("provider") === "agentmail" ? <EmailEndpointSetup /> : <ChatSdkEndpointSetup />;
 }
 

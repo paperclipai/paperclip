@@ -2,7 +2,9 @@ import type {
   DocumentAnnotationAnchorConfidence,
   DocumentAnnotationAnchorState,
   DocumentAnnotationCommentReactionName,
+  DocumentAnnotationThreadKind,
   DocumentAnnotationThreadStatus,
+  DocumentSuggestionOutcome,
   IssueCommentAuthorType,
   IssueThreadInteractionContinuationPolicy,
   IssueThreadInteractionKind,
@@ -56,13 +58,25 @@ export interface DocumentAnnotationAnchorSnapshot {
   markdownEnd: number;
 }
 
+export interface DocumentSuggestionPatch {
+  original: string;
+  replacement: string;
+  prefix: string;
+  suffix: string;
+  start: number;
+}
+
 export interface DocumentAnnotationThread {
   id: string;
   companyId: string;
   issueId: string | null;
   routineId?: string | null;
+  recordId?: string | null;
   documentId: string;
   documentKey: string;
+  kind?: DocumentAnnotationThreadKind;
+  suggestion?: DocumentSuggestionPatch | null;
+  suggestionOutcome?: DocumentSuggestionOutcome | null;
   status: DocumentAnnotationThreadStatus;
   anchorState: DocumentAnnotationAnchorState;
   anchorConfidence: DocumentAnnotationAnchorConfidence;
@@ -87,12 +101,18 @@ export interface DocumentAnnotationThread {
   updatedAt: Date;
 }
 
+export interface DocumentQuestion {
+  agentId: string;
+  state: "working" | "answered" | "unanswered" | "unsent";
+}
+
 export interface DocumentAnnotationComment {
   id: string;
   companyId: string;
   threadId: string;
   issueId: string | null;
   routineId?: string | null;
+  recordId?: string | null;
   documentId: string;
   body: string;
   authorType: IssueCommentAuthorType;
@@ -100,6 +120,10 @@ export interface DocumentAnnotationComment {
   authorUserId: string | null;
   createdByRunId: string | null;
   issueCommentId?: string | null;
+  askedAgentId?: string | null;
+  chatCommentId?: string | null;
+  answerCommentId?: string | null;
+  question?: DocumentQuestion;
   reactions?: DocumentAnnotationCommentReactionSummary[];
   createdAt: Date;
   updatedAt: Date;
@@ -142,18 +166,39 @@ export interface DocumentAnnotationThreadWithComments extends DocumentAnnotation
 export interface CreateDocumentAnnotationThreadRequest {
   baseRevisionId: string;
   baseRevisionNumber: number;
-  selector: DocumentAnnotationAnchorSelector;
-  body: string;
+  kind?: DocumentAnnotationThreadKind;
+  selector?: DocumentAnnotationAnchorSelector;
+  suggestion?: DocumentSuggestionPatchInput;
+  body?: string;
   issueCommentId?: string | null;
+  askedAgentId?: string;
+}
+
+export interface DocumentSuggestionPatchInput {
+  original: string;
+  replacement: string;
+  prefix?: string;
+  suffix?: string;
+  start?: number;
+}
+
+export interface AcceptedDocumentSuggestion {
+  id: string;
+  original: string;
+  replacement: string;
+  start: number;
 }
 
 export interface CreateDocumentAnnotationCommentRequest {
   body: string;
   issueCommentId?: string | null;
+  askedAgentId?: string;
 }
 
 export interface UpdateDocumentAnnotationThreadRequest {
   status?: DocumentAnnotationThreadStatus;
+  suggestion?: DocumentSuggestionPatchInput;
+  suggestionOutcome?: "rejected" | "withdrawn";
 }
 
 export interface PlanReviewContextAuthor {
@@ -180,6 +225,9 @@ export interface PlanReviewContextThread {
   revisionNumber: number;
   anchorState: DocumentAnnotationAnchorState;
   anchorConfidence: DocumentAnnotationAnchorConfidence;
+  kind?: DocumentAnnotationThreadKind;
+  suggestedReplacement?: string;
+  suggestedReplacementTruncated?: boolean;
   selectedText: string;
   selectedTextTruncated: boolean;
   prefixText: string;

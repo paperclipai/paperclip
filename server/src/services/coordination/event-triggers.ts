@@ -7,7 +7,7 @@ import {
 } from "@paperclipai/db";
 import {
   evaluateCelBoolean, humanizeRoutineEventTrigger, type CanonicalRecordView, type RecordEventType,
-  type ReviewEventType, type RoutineEventTriggerDto, type SourceTrustMetadata, type UpsertRoutineEventTriggerInput,
+  type ReviewEventType, type RoutineEventTriggerDto, type UpsertRoutineEventTriggerInput,
 } from "@paperclipai/shared";
 import { filterRecordEventTriggersForTrustInTx } from "./event-trigger-trust.js";
 import { notFound } from "../../errors.js";
@@ -288,7 +288,6 @@ export async function bufferMatchingRecordEventTriggersInTx(params: {
   beforeRelations?: Record<string, CanonicalRecordView | CanonicalRecordView[] | null>;
   afterRelations?: Record<string, CanonicalRecordView | CanonicalRecordView[] | null>;
   afterView: CanonicalRecordView;
-  recordSourceTrust?: SourceTrustMetadata | null;
   now?: Date;
 }): Promise<void> {
   const {
@@ -301,7 +300,6 @@ export async function bufferMatchingRecordEventTriggersInTx(params: {
     beforeRelations,
     afterRelations,
     afterView,
-    recordSourceTrust,
   } = params;
   const now = params.now ?? new Date();
   const nowIso = now.toISOString();
@@ -329,7 +327,6 @@ export async function bufferMatchingRecordEventTriggersInTx(params: {
     companyId,
     databaseId,
     triggers,
-    recordSourceTrust,
   });
 
   for (const { trigger } of eligibleTriggers) {
@@ -397,7 +394,6 @@ export async function bufferMatchingReviewEventTriggersInTx(params: {
   recordRequirementId: string;
   reviewEventType: ReviewEventType;
   afterView: CanonicalRecordView;
-  recordSourceTrust?: SourceTrustMetadata | null;
   note?: string | null;
   now?: Date;
 }): Promise<void> {
@@ -416,13 +412,8 @@ export async function bufferMatchingReviewEventTriggersInTx(params: {
       eq(routines.status, "active"),
     ));
   if (triggers.length === 0) return;
-  const resolvedSourceTrust = params.recordSourceTrust !== undefined
-    ? params.recordSourceTrust
-    : await tx.select({ sourceTrust: records.sourceTrust }).from(records)
-        .where(and(eq(records.companyId, companyId), eq(records.id, recordId))).limit(1)
-        .then((rows) => rows[0]?.sourceTrust ?? null);
   const eligibleTriggers = await filterRecordEventTriggersForTrustInTx({
-    tx, companyId, databaseId, triggers, recordSourceTrust: resolvedSourceTrust,
+    tx, companyId, databaseId, triggers,
   });
   for (const { trigger } of eligibleTriggers) {
     if (trigger.watchRequirementId && trigger.watchRequirementId !== requirementId) continue;

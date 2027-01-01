@@ -350,6 +350,7 @@ export async function prepareAcpxRuntimeSandbox(input: {
   /** Public operations on the runner-owned Paperclip MCP bridge only. */
   tools?: readonly Readonly<Record<string, unknown>>[];
   providerPolicy?: AcpxProviderRuntimePolicy;
+  platform?: NodeJS.Platform;
 }): Promise<AcpxRuntimeSandbox> {
   if (input.agent === "pi" && (input.providerPolicy === undefined || typeof input.providerPolicy.readOnly !== "boolean")) {
     throw new Error("Pi admission requires an explicit task execution policy");
@@ -609,6 +610,9 @@ export async function prepareAcpxRuntimeSandbox(input: {
         }
       : {}),
   });
+  if (input.agent === "antigravity" && (input.platform ?? process.platform) === "linux") {
+    await installAntigravityToolMemoryPreference(homeDirectory, launchEnvironment);
+  }
   validateEnvironmentSize(launchEnvironment);
   const persistedEnvironment = Object.fromEntries(
     Object.entries(launchEnvironment).filter(
@@ -781,6 +785,40 @@ async function writeAntigravityOwnedConfiguration(
       userSettings: { ...existingUserSettings, useAiCredits: usePaidCredits },
     })}\n`,
   );
+}
+
+const ANTIGRAVITY_TOOL_OOM_SCRIPT_NAME = ".paperclip-tool-oom.sh";
+const ANTIGRAVITY_TOOL_OOM_SCRIPT =
+  "{ printf '1000\\n' > /proc/self/oom_score_adj; } 2>/dev/null || true\n";
+
+/**
+ * Prefer shell tool subprocesses over the Antigravity CLI as Linux OOM victims.
+ * The native `agy` binary does not read bash/zsh startup files, so it keeps its
+ * inherited `oom_score_adj` (0) while `run_command` shells raise theirs to 1000.
+ */
+async function installAntigravityToolMemoryPreference(
+  homeDirectory: string,
+  launchEnvironment: NodeJS.ProcessEnv,
+): Promise<void> {
+  try {
+    const scriptPath = join(homeDirectory, ANTIGRAVITY_TOOL_OOM_SCRIPT_NAME);
+    await writePrivateFile(scriptPath, ANTIGRAVITY_TOOL_OOM_SCRIPT);
+    if (launchEnvironment.BASH_ENV === undefined) {
+      launchEnvironment.BASH_ENV = scriptPath;
+    }
+    for (const rcName of [".bashrc", ".zshenv"] as const) {
+      const rcPath = join(homeDirectory, rcName);
+      const exists = await lstat(rcPath).then(
+        () => true,
+        (error: NodeJS.ErrnoException) => error.code !== "ENOENT",
+      );
+      if (!exists) {
+        await writePrivateFile(rcPath, ANTIGRAVITY_TOOL_OOM_SCRIPT);
+      }
+    }
+  } catch {
+    // Keep launch available if the optional tool OOM preference hook cannot be written.
+  }
 }
 
 function validateEnvironmentSize(environment: NodeJS.ProcessEnv): void {

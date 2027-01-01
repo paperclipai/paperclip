@@ -5,6 +5,10 @@ import type { ConnectionManagementContext } from "../connection-management.js";
 import { resolveUpdatedMicrosoftTeamsSetup } from "./microsoft-teams/app-package.js";
 import { slackSetupState } from "./slack/setup.js";
 import {
+  isSupportedTelegramWebhookBaseUrl,
+  resolveTelegramTransportMode,
+} from "./telegram/setup.js";
+import {
   assertChatExecutionDefaultsAccess,
   normalizeChatExecutionDefaultsForProvider,
 } from "../chat-execution-defaults.js";
@@ -73,6 +77,7 @@ type ChatEndpointsOptions = {
   withCredentialMutationLease: ReturnType<typeof chatCredentialMutationLease>;
   getPublicBaseUrl: () => string | null;
   getWebhookPublicBaseUrl: () => string | null;
+  hasExplicitWebhookPublicBaseUrl?: () => boolean;
   slackRegistration: Pick<ReturnType<typeof slackChatRegistrationService>, "cleanup" | "managerGrants">;
 };
 const listActiveEndpointsStatement = preparedStatement((db) =>
@@ -141,6 +146,7 @@ function providerSetupState(
   >,
   publicBaseUrl: string | null,
   assignedAgentName?: string | null,
+  hasExplicitWebhookPublicBaseUrl = true,
 ) {
   const path = endpoint.provider === "speko" ? `/api/voice-webhooks/${endpoint.publicId}/tools` : `/api/chat-webhooks/${endpoint.publicId}/${endpoint.provider}`;
   const webhookUrl = publicBaseUrl ? `${publicBaseUrl}${path}` : null;
@@ -169,6 +175,9 @@ function providerSetupState(
     case "discord":
       return {
         step,
+        testStartedAt: endpoint.setup.testStartedAt ?? null,
+        testSkipped: endpoint.setup.testSkipped,
+        avatarSyncedAt: endpoint.setup.avatarSyncedAt ?? null,
         authorizationUrl: "https://discord.com/developers/applications",
         providerUrl: endpoint.providerAccountId
           ? `https://discord.com/channels/${encodeURIComponent(endpoint.providerAccountId)}`
@@ -188,18 +197,29 @@ function providerSetupState(
         providerUrl: "https://teams.microsoft.com/",
         messagingEndpoint: webhookUrl,
       } as const;
-    case "telegram":
+    case "telegram": {
+      const telegramWebhookUrl =
+        resolveTelegramTransportMode(
+          publicBaseUrl,
+          isSupportedTelegramWebhookBaseUrl,
+          hasExplicitWebhookPublicBaseUrl,
+        ) === "long_polling"
+          ? null
+          : webhookUrl;
       return {
         step,
         testStartedAt: endpoint.setup.testStartedAt ?? null,
         testSkipped: endpoint.setup.testSkipped,
         webhookVerifiedAt: endpoint.setup.webhookVerifiedAt ?? null,
         telegramTransport: endpoint.setup.telegramTransport ?? null,
+        avatarSyncedAt: endpoint.setup.avatarSyncedAt ?? null,
+        canReadAllGroupMessages: endpoint.setup.canReadAllGroupMessages ?? null,
         providerUrl: endpoint.botUsername
           ? `https://t.me/${encodeURIComponent(endpoint.botUsername)}`
           : "https://t.me/BotFather",
-        webhookUrl,
+        webhookUrl: telegramWebhookUrl,
       } as const;
+    }
   }
 }
 
@@ -242,6 +262,7 @@ function providerSetupState(
           endpoint,
           getWebhookPublicBaseUrl(),
           row.assignedAgentName,
+          options.hasExplicitWebhookPublicBaseUrl?.() ?? true,
         ),
         ...(endpoint.provider === "github"
           ? {
@@ -252,6 +273,10 @@ function providerSetupState(
           : endpoint.provider === "speko" ? {
               webhookSecretConfigured: row.credentialSecretRefs.some(
                 (ref) => ref.configPath === "credentials.signingSecret",
+              ),
+            } : endpoint.provider === "telegram" || endpoint.provider === "discord" ? {
+              botTokenConfigured: row.credentialSecretRefs.some(
+                (ref) => ref.configPath === "credentials.botToken",
               ),
             } : {}),
       },
@@ -402,9 +427,9 @@ function providerSetupState(
         // destination toggle. Keep it closed until the operator explicitly
         // enables that surface, even when this process is running against a
         // database created before the column default was hardened.
-        requireAtMention: input.provider === "slack",
+        requireAtMention: ["slack", "discord"].includes(input.provider),
         allowGroupChats: !["microsoft-teams", "speko"].includes(input.provider),
-        allowUnlinkedPeople: !["slack", "imessage-photon", "speko"].includes(input.provider),
+        allowUnlinkedPeople: !["slack", "telegram", "discord", "imessage-photon", "speko"].includes(input.provider),
         capabilities: CAPABILITIES[input.provider],
         setup: {
           step: "provider_setup",
@@ -458,8 +483,8 @@ function providerSetupState(
           updatedAt: new Date(),
         };
         if (input.communicationInstructions !== undefined) {
-          if (!["slack", "telegram", "microsoft-teams"].includes(existing.endpoint.provider)) {
-            throw unprocessable("Communication instructions are currently supported for Slack, Telegram, and Microsoft Teams connections");
+          if (!["slack", "telegram", "microsoft-teams", "discord"].includes(existing.endpoint.provider)) {
+            throw unprocessable("Communication instructions are currently supported for Slack, Telegram, Discord, and Microsoft Teams connections");
           }
           values.communicationInstructions = input.communicationInstructions;
         }
@@ -497,8 +522,8 @@ function providerSetupState(
         if (input.allowDirectMessages !== undefined)
           values.allowDirectMessages = input.allowDirectMessages;
         if (input.requireAtMention !== undefined) {
-          if (existing.endpoint.provider !== "slack")
-            throw unprocessable("Require at-mention only applies to Slack connections");
+          if (!["slack", "discord"].includes(existing.endpoint.provider))
+            throw unprocessable("Require at-mention only applies to Slack and Discord connections");
           values.requireAtMention = input.requireAtMention;
         }
         if (input.allowGroupChats && existing.endpoint.provider === "imessage-photon" && (!existing.endpoint.botExternalId || existing.endpoint.botExternalId.startsWith("photon-project:")))

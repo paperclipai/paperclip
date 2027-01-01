@@ -274,6 +274,9 @@ describe("workspace restore merge", () => {
       "Daytona syncOut refusing tarball link whose target escapes the extraction dir: link -> /private",
       "Daytona sync source path is not a confined absolute path: ../private",
       "Daytona sync source path escapes the workspace remote dir: /private",
+      "Sandbox syncOut refusing tarball member that escapes the extraction dir: ../private",
+      "Sandbox sync source path escapes the workspace remote dir: /private",
+      "Sandbox outbound symlink-escape guard command failed (exit 42): private detail",
       ...[40, 41, 42, 44, 45].map((code) => `Daytona outbound symlink-escape guard command failed (exit ${code}): private detail`),
     ])("holds the deterministic confinement refusal: %s", (message) => {
       expect(classifyWorkspaceRestoreFailure(new Error(message))).toBe("restore_unsafe_archive");

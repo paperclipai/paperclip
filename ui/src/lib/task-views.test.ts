@@ -93,7 +93,7 @@ describe("resolveInitialTaskView", () => {
   it("falls back to the last-used view on a bare /issues", () => {
     expect(resolveInitialTaskView(null, false, "backlog")).toBe("backlog");
     expect(resolveInitialTaskView("nonsense", false, "backlog")).toBe("backlog");
-    expect(resolveInitialTaskView(null, false, DEFAULT_TASK_VIEW)).toBe("all");
+    expect(resolveInitialTaskView(null, false, DEFAULT_TASK_VIEW)).toBe("mine");
   });
 
   it("opens All tasks when an explicit inbox view carries an organization filter", () => {
@@ -146,6 +146,9 @@ describe("resolveStoredBareIssuesView & Mine route detection", () => {
     expect(isLikelyMineRoute("/ACME/issues", "?label=urgent", { storage: mineStorage })).toBe(false);
     expect(isLikelyMineRoute("/ACME/issues", "?sortField=updated", { storage: mineStorage })).toBe(false);
     expect(isLikelyMineRoute("/ACME/issues", "?sortDir=asc", { storage: mineStorage })).toBe(false);
+    expect(isLikelyMineRoute("/ACME/issues", "?updated=7d", { storage: mineStorage })).toBe(false);
+    expect(isLikelyMineRoute("/ACME/issues", "?updatedFrom=2026-01-01", { storage: mineStorage })).toBe(false);
+    expect(isLikelyMineRoute("/ACME/issues", "?updatedTo=2026-01-31", { storage: mineStorage })).toBe(false);
 
     // Switching from coordinator (where Mine was saved) to classic/organization or streamlined All must NOT report Mine.
     const switchedToClassic = makeStorage({
@@ -184,20 +187,36 @@ describe("resolveStoredBareIssuesView & Mine route detection", () => {
     expect(resolveStoredBareIssuesView({ storage: allV2WithStaleLastView })).toBe("all");
     expect(isLikelyMineRoute("/ACME/issues", "", { storage: allV2WithStaleLastView })).toBe(false);
 
-    const legacyV1Inbox = makeStorage({
+    const legacyV1All = makeStorage({
       [TASKS_BARE_ROUTE_CONTEXT_KEY]: coordinatorContext,
-      "paperclip:task-list-view:v1:coordinator:user-1": "inbox",
+      "paperclip:task-list-view:v1:coordinator:user-1": "all",
     });
-    expect(resolveStoredBareIssuesView({ storage: legacyV1Inbox, companyId: "comp-1", userId: "user-1", coordinatorEnabled: true })).toBe("mine");
-    expect(resolveStoredBareIssuesView({ storage: legacyV1Inbox })).toBe("mine");
-    // Another user's legacy key must not bleed into user-2.
-    expect(resolveStoredBareIssuesView({ storage: legacyV1Inbox, companyId: "comp-1", userId: "user-2", coordinatorEnabled: true })).toBe("all");
+    expect(resolveStoredBareIssuesView({ storage: legacyV1All, companyId: "comp-1", userId: "user-1", coordinatorEnabled: true })).toBe("all");
+    expect(resolveStoredBareIssuesView({ storage: legacyV1All })).toBe("all");
+    // Another user's legacy key must not bleed into user-2, who defaults to Mine as a new user.
+    expect(resolveStoredBareIssuesView({ storage: legacyV1All, companyId: "comp-1", userId: "user-2", coordinatorEnabled: true })).toBe("mine");
+
+    // New users in an active coordinator workspace (empty storage) default to Mine.
+    const emptyCoordinator = makeStorage({
+      "paperclip.selectedCompanyId": "comp-1",
+      [TASKS_BARE_ROUTE_CONTEXT_KEY]: coordinatorContext,
+    });
+    expect(resolveStoredBareIssuesView({ storage: emptyCoordinator, companyId: "comp-1", userId: "user-1", coordinatorEnabled: true })).toBe("mine");
+    expect(resolveStoredBareIssuesView({ storage: emptyCoordinator })).toBe("mine");
+    expect(isLikelyMineRoute("/ACME/issues", "", { storage: emptyCoordinator })).toBe(true);
   });
 
-  it("respects streamlined tasks last-view only when combinedInboxTasksEnabled is explicitly enabled", () => {
+  it("respects streamlined tasks last-view and defaults new users to Mine only when combinedInboxTasksEnabled is explicitly enabled", () => {
+    const empty = makeStorage();
+    expect(resolveStoredBareIssuesView({ storage: empty, coordinatorEnabled: false, combinedInboxTasksEnabled: true })).toBe("mine");
+    expect(resolveStoredBareIssuesView({ storage: empty, coordinatorEnabled: false, combinedInboxTasksEnabled: false })).toBe("all");
+
     const streamlinedMine = makeStorage({ [TASK_LAST_VIEW_KEY]: "mine" });
     expect(resolveStoredBareIssuesView({ storage: streamlinedMine, coordinatorEnabled: false, combinedInboxTasksEnabled: true })).toBe("mine");
     expect(resolveStoredBareIssuesView({ storage: streamlinedMine, coordinatorEnabled: false, combinedInboxTasksEnabled: false })).toBe("all");
     expect(resolveStoredBareIssuesView({ storage: streamlinedMine, coordinatorEnabled: false })).toBe("all");
+
+    const streamlinedAll = makeStorage({ [TASK_LAST_VIEW_KEY]: "all" });
+    expect(resolveStoredBareIssuesView({ storage: streamlinedAll, coordinatorEnabled: false, combinedInboxTasksEnabled: true })).toBe("all");
   });
 });

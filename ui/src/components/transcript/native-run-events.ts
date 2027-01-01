@@ -1,3 +1,4 @@
+import { isReplyResult } from "@/lib/reply-result";
 import { PROVIDER_ACTIVITY_PRESENTATIONS, type ProviderActivityEventType } from "@paperclipai/shared/provider-activity-presentations";
 import type { HeartbeatRunEvent } from "@paperclipai/shared";
 import type { TranscriptEntry } from "@/adapters";
@@ -881,6 +882,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
   let usageSinceLastCompaction = false;
   const proposalMarkdownById = new Map<string, string>();
   const completedProposalIds = new Set<string>();
+  const assistantStartedTs = new Map<string, string>();
   let lastAssistantDeltaIndex = -1;
   let lastAssistantDeltaItemId: string | null = null;
   let lastAssistantDeltaMessageId: string | null = null;
@@ -950,6 +952,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     if (event.eventType === "item.delta" && isAssistantItemKind(itemKind)) {
       const value = normalizedItemText(payload);
       if (!value || !itemId) continue;
+      if (!assistantStartedTs.has(itemId)) assistantStartedTs.set(itemId, ts);
       // Once the loss-resistant completion is present, prefer its full text.
       // Before that point the deltas still provide the live streaming view.
       if (completedAgentMessageIds.has(itemId)) continue;
@@ -993,7 +996,9 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       const channel = itemId && truncatedFinalAgentMessageIds.has(itemId)
         ? "final"
         : itemIdentity.assistantChannel;
-      entries.push({ kind: "assistant", ts, text: value, channel, ...(itemId ? { itemId } : {}) });
+      const startedTs = itemId ? assistantStartedTs.get(itemId) : undefined;
+      entries.push({ kind: "assistant", ts, text: value, channel, ...(itemId ? { itemId } : {}),
+        ...(startedTs && startedTs !== ts ? { startedTs } : {}) });
       continue;
     }
 
@@ -1387,6 +1392,8 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       }
       if (!hasRunResult) {
         const entry = runResultEntry(result, ts);
+        if (isReplyResult(result) && (event.eventType === "run.result.accepted" || !/^waiting for\b/i.test(entry.summary.trim())))
+          entry.summaryIsReply = true;
         entries.push(entry);
         const continuation = record(result.continuation);
         const sourceEventId = text(envelope.sourceEventId);

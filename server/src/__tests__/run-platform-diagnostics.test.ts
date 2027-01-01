@@ -8,7 +8,6 @@ import {
   listRunPlatformDiagnostics,
   recordRunPlatformDiagnostics,
   reportFinalizedRunDiagnostics,
-  setRunPlatformDiagnosticSink,
 } from "../services/run-platform-diagnostics.js";
 import type { PluginWorkerHandle } from "../services/plugin-worker-manager.js";
 import {
@@ -56,7 +55,6 @@ describe("run platform diagnostics", () => {
   });
 
   afterEach(() => {
-    setRunPlatformDiagnosticSink(null);
     resetTelemetryForTests();
     vi.unstubAllEnvs();
   });
@@ -367,76 +365,6 @@ describe("run platform diagnostics", () => {
     } finally {
       fetchSpy.mockRestore();
     }
-  });
-
-  it("lets a registered platform diagnostic host sink claim delivery and falls back to telemetry plugin events when refused or throwing", async () => {
-    const receivedEvents: TelemetryPluginEvent[] = [];
-    installTelemetryWorker(receivedEvents);
-    const payload = {
-      companyId,
-      runId: "run-hook-1",
-      agentId,
-      diagnosticCodes: ["git_storage_guard_unavailable" as const],
-      runStatus: "failed",
-      driverKind: "codex",
-      runtimeMode: "native",
-      occurredAt: "2026-11-25T18:00:00.000Z",
-    };
-
-    const claimingSink = vi.fn(async () => ({ handled: true }));
-    setRunPlatformDiagnosticSink(claimingSink);
-    expect(await deliverRunPlatformDiagnostics(payload)).toBe(true);
-    expect(claimingSink).toHaveBeenCalledWith(payload);
-    expect(receivedEvents).toHaveLength(0);
-
-    const refusingSink = vi.fn(async () => ({ handled: false }));
-    setRunPlatformDiagnosticSink(refusingSink);
-    expect(await deliverRunPlatformDiagnostics(payload)).toBe(true);
-    expect(refusingSink).toHaveBeenCalledTimes(1);
-    expect(receivedEvents).toHaveLength(1);
-
-    const failingSink = vi.fn(async () => {
-      throw new Error("sink unavailable");
-    });
-    setRunPlatformDiagnosticSink(failingSink);
-    expect(await deliverRunPlatformDiagnostics(payload)).toBe(true);
-    expect(failingSink).toHaveBeenCalledTimes(1);
-    expect(receivedEvents).toHaveLength(2);
-  });
-
-  it("times out a hanging platform diagnostic sink and falls through to telemetry plugin event emission", async () => {
-    const receivedEvents: TelemetryPluginEvent[] = [];
-    installTelemetryWorker(receivedEvents);
-    const payload = {
-      companyId,
-      runId: "run-hook-hanging",
-      agentId,
-      diagnosticCodes: ["sandbox_disk_full" as const],
-      runStatus: "failed",
-      driverKind: "codex",
-      runtimeMode: "native",
-      occurredAt: "2026-11-25T18:30:00.000Z",
-    };
-
-    const hangingSink = vi.fn(() => new Promise<boolean>(() => {}));
-    setRunPlatformDiagnosticSink(hangingSink);
-
-    const delivered = await deliverRunPlatformDiagnostics(payload, {
-      diagnosticSinkTimeoutMs: 25,
-    });
-
-    expect(delivered).toBe(true);
-    expect(hangingSink).toHaveBeenCalledTimes(1);
-    expect(receivedEvents).toHaveLength(1);
-    expect(receivedEvents[0]).toMatchObject({
-      event: "platform.diagnostic",
-      companyId,
-      properties: {
-        run_id: "run-hook-hanging",
-        diagnostic_codes: "sandbox_disk_full",
-        diagnostic_count: 1,
-      },
-    });
   });
 
   it("never throws if the telemetry emitter rejects and returns false", async () => {

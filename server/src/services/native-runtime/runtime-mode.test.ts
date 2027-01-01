@@ -95,6 +95,26 @@ describe("resolveNativeRuntimeMode", () => {
     })).toMatchObject({ kind: "native", profile: { backend: "grok_bot_mcp" } });
   });
 
+  it("requires a paired and enabled Claude Duet for new work while retaining admitted identity", () => {
+    const adapterConfig = {
+      provider: "claude_duet", externalBindingId: "00000000-0000-4000-8000-000000000001", allowUnmeteredProvider: true,
+    };
+    const input = { ...eligible, adapterConfig, target: { kind: "remote" } };
+    for (const gates of [{}, { enabled: false, duetEnabled: true }, { grokEnabled: true, dotEnabled: true }]) {
+      expect(() => resolveNativeRuntimeMode({ ...input, ...gates })).toThrow(expect.objectContaining({ code: "paperclip_runner_duet_disabled" }));
+    }
+    for (const invalid of [{ externalBindingId: null }, { externalBindingId: "unpaired" }, { allowUnmeteredProvider: false },
+      { lifecycleMode: "warm" }, { dotWorkspaceAccess: true }, { dotAttachmentAccess: true }, { command: "claude" }, { model: "claude" }]) {
+      expect(() => resolveNativeRuntimeMode({ ...input, duetEnabled: true, adapterConfig: { ...adapterConfig, ...invalid } }))
+        .toThrow(expect.objectContaining({ code: "paperclip_runner_duet_config_invalid" }));
+    }
+    const expected = { kind: "native", profile: { backend: "claude_duet_mcp" } };
+    expect(resolveNativeRuntimeMode({ ...input, duetEnabled: true })).toMatchObject(expected);
+    expect(resolveHeartbeatNativeRuntimeMode({ ...eligible, enabled: false, persisted: {
+      runtimeMode: "native", runtimeModeReason: "eligible_opt_in", runtimeModeResolvedAt: new Date(), driverKind: "claude_duet_mcp",
+    } })).toMatchObject(expected);
+  });
+
   it("admits OpenCode without the experimental flag", () => {
     expect(resolveNativeRuntimeMode({ ...eligible, enabled: false,
       adapterConfig: { provider: "opencode", model: "openrouter/anthropic/claude-sonnet-4.6" },

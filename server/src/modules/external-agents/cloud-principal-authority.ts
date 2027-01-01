@@ -5,7 +5,6 @@ import {
   getCloudRuntimeIdentity,
   verifyCloudControlAssertion,
 } from "../../services/cloud-runtime-identity.js";
-import { cloudStackAuthConfigFromEnv } from "../../services/cloud-stack-jws.js";
 import {
   hasRegisteredMcpBrokerManager,
   resolveMcpBrokerIdentity,
@@ -84,28 +83,10 @@ export type DotPrincipalControlAuthority = {
   instanceId: string;
   environment: string;
   baseUrl: string;
-  signPrivateKey: string;
-  sealPrivateKey: string;
   credentialGeneration?: string | null;
   pluginId?: string | null;
   processToken?: symbol | null;
 };
-export function readDotPrincipalControlAuthority(): DotPrincipalControlAuthority | null {
-  const identity = getCloudRuntimeIdentity(),
-    connector = cloudStackAuthConfigFromEnv();
-  return identity && connector
-    ? {
-        stackId: identity.stackId,
-        claimId: identity.claimId,
-        canonicalOrigin: identity.canonicalOrigin,
-        instanceId: connector.instanceId,
-        environment: connector.environment,
-        baseUrl: connector.baseUrl,
-        signPrivateKey: connector.signPrivateKey,
-        sealPrivateKey: connector.sealPrivateKey,
-      }
-    : null;
-}
 export async function resolveDotPrincipalControlAuthority(
   db?: Db,
 ): Promise<DotPrincipalControlAuthority | null> {
@@ -124,15 +105,13 @@ export async function resolveDotPrincipalControlAuthority(
         instanceId: resolution.identity.instanceId,
         environment: resolution.identity.environment,
         baseUrl: resolution.identity.brokerBaseUrl ?? "",
-        signPrivateKey: "",
-        sealPrivateKey: "",
         credentialGeneration: resolution.identity.credentialGeneration,
         pluginId: resolution.identity.pluginId,
         processToken: resolution.identity.processToken,
       };
     }
   }
-  return readDotPrincipalControlAuthority();
+  return null;
 }
 export function sameDotPrincipalControlAuthority(
   left: DotPrincipalControlAuthority,
@@ -146,8 +125,6 @@ export function sameDotPrincipalControlAuthority(
     left.instanceId === right.instanceId &&
     left.environment === right.environment &&
     left.baseUrl === right.baseUrl &&
-    left.signPrivateKey === right.signPrivateKey &&
-    left.sealPrivateKey === right.sealPrivateKey &&
     (left.credentialGeneration ?? null) === (right.credentialGeneration ?? null) &&
     (left.pluginId ?? null) === (right.pluginId ?? null) &&
     (left.processToken ?? null) === (right.processToken ?? null)
