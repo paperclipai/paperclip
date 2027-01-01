@@ -1166,7 +1166,7 @@ describeEmbeddedPostgres("documentAnnotationService", () => {
 
     const message = await send(question.id);
     expect((await readThread()).comments[0]!.question?.state).toBe("working");
-    const [delivered] = await withDocumentQuestions(db, companyId, [{ id: message.id, body: message.body }]);
+    const [delivered] = await withDocumentQuestions(db, companyId, null, [{ id: message.id, body: message.body }]);
     for (const part of ["selected text", "Alpha selected text omega", `document key "plan"`, thread.id, "Your final reply is also posted"]) {
       expect(delivered!.body).toContain(part);
     }
@@ -1192,7 +1192,7 @@ describeEmbeddedPostgres("documentAnnotationService", () => {
     const second = await annotations.addComment(issueId, "plan", thread.id, { body: "And for children?", askedAgentId: agentId }, person);
     const secondMessage = await send(second.id, "And for children?");
     const other = await service.addComment(chatId, "What is the weather?", { userId });
-    const batch = await withDocumentQuestions(db, companyId, [secondMessage, other]);
+    const batch = await withDocumentQuestions(db, companyId, null, [secondMessage, other]);
     expect(batch[0]!.body).toContain(`/annotations/${thread.id}/comments`);
     expect(batch[0]!.body).not.toContain("Your final reply is also posted");
     expect(batch[1]!.body).toBe("What is the weather?");
@@ -1222,7 +1222,7 @@ describeEmbeddedPostgres("documentAnnotationService", () => {
 
     const quarantined = { preset: "low_trust_review", disposition: "quarantined" } as never;
     await db.update(documents).set({ sourceTrust: quarantined }).where(eq(documents.id, document.id));
-    const [untrusted] = await withDocumentQuestions(db, companyId, [message]);
+    const [untrusted] = await withDocumentQuestions(db, companyId, null, [message]);
     expect(untrusted!.body).toContain("comes from an untrusted source");
     for (const part of ["selected text", "omega"]) expect(untrusted!.body).not.toContain(part);
     await db.update(documents).set({ sourceTrust: null }).where(eq(documents.id, document.id));
@@ -1231,7 +1231,7 @@ describeEmbeddedPostgres("documentAnnotationService", () => {
     await db.update(issues).set({
       visibility: "private", assigneeAgentId: null, createdByAgentId: null, createdByUserId: ownerId, responsibleUserId: ownerId, assigneeUserId: null,
     }).where(eq(issues.id, issueId));
-    const [hidden] = await withDocumentQuestions(db, companyId, [message]);
+    const [hidden] = await withDocumentQuestions(db, companyId, null, [message]);
     expect(hidden!.body).toContain("do not have access");
     for (const part of ["selected text", "omega", thread.id]) expect(hidden!.body).not.toContain(part);
   });

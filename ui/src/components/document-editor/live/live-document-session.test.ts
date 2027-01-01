@@ -171,6 +171,20 @@ describe("live documents", () => {
     expect(ann.text).toBe(ben.text);
   });
 
+  it("keep a space that the other person types while a window opens", async () => {
+    const server = new TestServer("One\n\nTwo");
+    const ann = open(server, "Ann");
+    await run();
+    ann.typeAt(" ", "Two");
+    await run();
+    const ben = open(server, "Ben");
+    await run();
+    ann.typeAt("a", "Two ");
+    await run();
+    expect(ann.text).toBe("One\n\nTwo a");
+    expect(ben.text).toBe(ann.text);
+  });
+
   it("keep the caret behind text that was typed before the connection was ready", async () => {
     const server = new TestServer("One");
     const ann = open(server, "Ann");

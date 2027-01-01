@@ -706,6 +706,7 @@ export interface PutRecordDocumentBodyDto {
   expectedGeneration?: number;
   baseRevisionId?: string | null;
   live?: DocumentLiveStamp;
+  includesLive?: DocumentLiveStamp;
   acceptedSuggestions?: AcceptedDocumentSuggestion[];
 }
 

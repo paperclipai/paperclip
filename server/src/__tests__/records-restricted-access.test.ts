@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import express from "express";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -12,9 +12,12 @@ import {
   createDb,
   documentAnnotationComments,
   documentRevisions,
+  heartbeatRuns,
   instanceUserRoles,
   issueComments,
   issues,
+  recordDatabasePermissions,
+  recordDatabases,
   teamMembers,
   teams,
   type Db,
@@ -733,9 +736,24 @@ describeEmbeddedPostgres("Restricted record databases explicit permissions enfor
     }).returning();
     const [message] = await db.insert(issueComments).values({ companyId, issueId: chat!.id, body: "Is this still right?", authorUserId: ownerInTeamId }).returning();
     await db.update(documentAnnotationComments).set({ chatCommentId: message!.id }).where(eq(documentAnnotationComments.id, question.id));
-    const [asked] = await withDocumentQuestions(db, companyId, [{ id: message!.id, body: message!.body }]);
-    expect(asked!.body).toContain(`record ID ${record.id}`);
-    expect(asked!.body).toContain("The hall has 200 seats.");
+    const askInRun = async (contextSnapshot: Record<string, unknown> | null) => {
+      const [run] = contextSnapshot
+        ? await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: chat!.id, status: "running", contextSnapshot }).returning()
+        : [];
+      const [asked] = await withDocumentQuestions(db, companyId, run?.id ?? null, [{ id: message!.id, body: message!.body }]);
+      return asked!.body;
+    };
+    const asked = await askInRun({});
+    expect(asked).toContain(`record ID ${record.id}`);
+    expect(asked).toContain("The hall has 200 seats.");
+    await db.delete(recordDatabasePermissions).where(and(eq(recordDatabasePermissions.databaseId, database.id), eq(recordDatabasePermissions.principalId, agentId)));
+    await db.update(recordDatabases).set({ accessMode: "company_open" }).where(eq(recordDatabases.id, database.id));
+    expect(await askInRun({})).toContain("The hall has 200 seats.");
+    for (const body of [await askInRun(null), await askInRun({ executionPolicy: { authorizationPolicy: { trustPreset: "low_trust_review" } } })]) {
+      expect(body).toContain("do not have access");
+      expect(body).not.toContain("200 seats");
+    }
+    await db.update(recordDatabases).set({ accessMode: "restricted" }).where(eq(recordDatabases.id, database.id));
 
     const live = documentLiveAccessService(db);
     const person = (userId: string) => ({ type: "board" as const, userId, source: "session" as const, companyIds: [companyId] });
@@ -780,12 +798,17 @@ describeEmbeddedPostgres("Restricted record databases explicit permissions enfor
     }).expect(200);
     const [revision] = await db.select().from(documentRevisions).where(eq(documentRevisions.id, typed.document.latestRevisionId));
     expect(revision!.contributorUserIds).toEqual([ownerInTeamId, instanceAdminOutsideId]);
+    const typedBeforeSaving = { body: "Typed together. Last words.", baseRevisionId: saved.document.latestRevisionId };
+    await owner(request(app).put(notesPath)).send({ ...typedBeforeSaving, includesLive: { epoch, version: 1 } }).expect(409);
+    await owner(request(app).put(notesPath)).send({ ...typedBeforeSaving, includesLive: { epoch: randomUUID(), version: 2 } }).expect(409);
     const recordPath = `/api/companies/${companyId}/records/${record.id}`;
     const { body: renamed } = await owner(request(app).patch(recordPath))
       .send({ title: "Town hall", expectedGeneration: saved.record.generation }).expect(200);
     await owner(request(app).patch(recordPath)).send({ title: "Hall", expectedGeneration: saved.record.generation }).expect(409);
     await owner(request(app).put(notesPath)).send({ body: "Over it", expectedGeneration: renamed.generation - 1 }).expect(409);
     expect(second.sent.map((text) => JSON.parse(text)).at(-1)).toMatchObject({ type: "included", savedVersion: 2, revision: { number: 3, body: "Typed together." } });
+    const { body: last } = await owner(request(app).put(notesPath)).send({ ...typedBeforeSaving, includesLive: { epoch, version: 2 } }).expect(200);
+    expect(last.document.body).toBe("Typed together. Last words.");
     lease.release();
   });
 });

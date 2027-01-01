@@ -15,7 +15,7 @@ import {
 import { isUuidLike, type DocumentAnnotationComment, type DocumentQuestion, type IssueCommentMetadata } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { logActivitiesBatch } from "./activity-log.js";
-import { listActorReadableIssueIds } from "./authorization.js";
+import { listActorReadableIssueIds, type AuthorizationActor } from "./authorization.js";
 import { loadRunningTaskIds, loadTaskIdsWithWaitingWake } from "./chat-update-timing.js";
 import { turnMessageIds } from "./comment-replies.js";
 import { computeHasStandardTrustReadersByDatabaseId, evaluateEffectivePermissions, loadDatabasePermissionRowsByDatabaseIds, resolveRecordServiceActorFromAuthorizationActor } from "./records/common.js";
@@ -72,11 +72,11 @@ function documentExcerpt(body: string, start: number, end: number) {
   return { text: body.slice(from, from + MAX_DOCUMENT_CHARS), isWhole: false };
 }
 
-async function listAgentReadableRecordIds(db: Db, companyId: string, agentId: string | null, recordIds: string[]): Promise<Set<string>> {
+async function listRunReadableRecordIds(db: Db, companyId: string, answerer: AuthorizationActor, recordIds: string[]): Promise<Set<string>> {
   const readable = new Set<string>();
-  if (!agentId || recordIds.length === 0) return readable;
+  if (!answerer.agentId || !answerer.runId || recordIds.length === 0) return readable;
   const [actor, rows] = await Promise.all([
-    resolveRecordServiceActorFromAuthorizationActor(db, { type: "agent", agentId, companyId }, companyId),
+    resolveRecordServiceActorFromAuthorizationActor(db, answerer, companyId),
     db.select({ id: records.id, database: recordDatabases }).from(records)
       .innerJoin(recordDatabases, eq(recordDatabases.id, records.databaseId))
       .where(and(eq(records.companyId, companyId), inArray(records.id, recordIds), isNull(records.archivedAt), isNull(recordDatabases.archivedAt))),
@@ -95,6 +95,7 @@ async function listAgentReadableRecordIds(db: Db, companyId: string, agentId: st
 async function loadDocumentQuestionNotes(
   db: Db,
   companyId: string,
+  runId: string | null,
   messageIds: string[],
   sharesTurn: boolean,
 ): Promise<Map<string, string>> {
@@ -110,14 +111,16 @@ async function loadDocumentQuestionNotes(
     .where(and(eq(comments.companyId, companyId), inArray(comments.chatCommentId, messageIds), eq(comments.authorType, "user")));
   const asker = questions[0]?.question;
   if (!asker) return notes;
+  const answerer = {
+    type: "agent" as const,
+    agentId: asker.askedAgentId,
+    companyId,
+    runId,
+    onBehalfOfUserId: asker.authorUserId,
+  };
   const [readableTaskIds, readableRecordIds, threadComments] = await Promise.all([
-    listActorReadableIssueIds(db, {
-      type: "agent",
-      agentId: asker.askedAgentId,
-      companyId,
-      onBehalfOfUserId: asker.authorUserId,
-    }, companyId, questions.flatMap(({ task }) => task?.id ?? [])),
-    listAgentReadableRecordIds(db, companyId, asker.askedAgentId, questions.flatMap(({ record }) => record?.id ?? [])),
+    listActorReadableIssueIds(db, answerer, companyId, questions.flatMap(({ task }) => task?.id ?? [])),
+    listRunReadableRecordIds(db, companyId, answerer, questions.flatMap(({ record }) => record?.id ?? [])),
     db
       .select({ threadId: comments.threadId, body: comments.body, byAgent: comments.authorAgentId, id: comments.id, createdAt: comments.createdAt, sourceTrust: comments.sourceTrust })
       .from(comments)
@@ -171,11 +174,12 @@ async function loadDocumentQuestionNotes(
 export async function withDocumentQuestions<Message extends { id: string; body: string; metadata?: IssueCommentMetadata | null }>(
   db: Db,
   companyId: string,
+  runId: string | null,
   messages: Message[],
   sharesTurn = messages.length > 1,
 ): Promise<Message[]> {
   const candidates = messages.filter(({ metadata }) => metadata === undefined || metadata?.pageContext?.documentCommentId);
-  const notes = await loadDocumentQuestionNotes(db, companyId, candidates.map(({ id }) => id), sharesTurn);
+  const notes = await loadDocumentQuestionNotes(db, companyId, runId, candidates.map(({ id }) => id), sharesTurn);
   if (notes.size === 0) return messages;
   return messages.map((message) => {
     const note = notes.get(message.id);

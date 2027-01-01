@@ -187,7 +187,7 @@ interface RunnerHeaderProps {
 
 function runnerWaitingLabel({ runId, status, execution, preparationLabel }: RunnerHeaderProps, waitingToStart = false) {
   if (isTerminalRunStatus(status)) return null;
-  if (execution?.phase === "waiting_for_provider" || execution?.cause === "duet_stopping") return execution.label;
+  if (execution?.phase === "waiting_for_provider" || execution?.cause === "duet_stopping" || execution?.cause === "muse_stopping") return execution.label;
   if (!runId && preparationLabel) return preparationLabel;
   if (status === "queued" && execution?.cause) return execution.label;
   return waitingToStart ? WAITING_TO_START_LABEL : null;

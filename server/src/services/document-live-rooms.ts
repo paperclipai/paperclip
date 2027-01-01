@@ -56,11 +56,22 @@ export const documentLiveRooms = {
     return rooms.get(roomKey(companyId, documentId))?.room.contributorsOf(stamp) ?? [];
   },
 
+  noteSave({ companyId, documentId, stamp }: DocumentLiveSave, revisionId: string): void {
+    const room = rooms.get(roomKey(companyId, documentId))?.room;
+    if (!room?.isAt(stamp.epoch)) return;
+    savedStamps.set(revisionId, stamp);
+    if (savedStamps.size > MAX_SAVED_STAMPS) savedStamps.delete(savedStamps.keys().next().value!);
+  },
+
+  includesRevision(companyId: string, documentId: string, stamp: DocumentLiveStamp | undefined, revisionId: string | null): boolean {
+    const saved = revisionId ? savedStamps.get(revisionId) : undefined;
+    return Boolean(stamp && saved && rooms.get(roomKey(companyId, documentId))?.room.isAt(stamp.epoch)
+      && saved.epoch === stamp.epoch && saved.version <= stamp.version);
+  },
+
   recordSave({ companyId, documentId, stamp }: DocumentLiveSave, revision: DocumentLiveRevision): void {
     const room = rooms.get(roomKey(companyId, documentId))?.room;
     if (!room?.isAt(stamp.epoch)) return;
-    savedStamps.set(revision.id, stamp);
-    if (savedStamps.size > MAX_SAVED_STAMPS) savedStamps.delete(savedStamps.keys().next().value!);
     room.include(null, stamp.version, revision);
   },
 };

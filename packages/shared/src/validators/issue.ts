@@ -2807,6 +2807,7 @@ export const upsertIssueDocumentSchema = z.object({
   changeSummary: z.string().trim().max(500).nullable().optional(),
   baseRevisionId: z.string().guid().nullable().optional(),
   live: documentLiveStampSchema.optional(),
+  includesLive: documentLiveStampSchema.optional(),
   acceptedSuggestions: acceptedDocumentSuggestionsSchema.optional(),
 });
 

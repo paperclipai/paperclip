@@ -292,7 +292,7 @@ const now = new Date("2026-10-13T18:36:00Z");
       const before = meter.read();
       const projections = await executionProjectionsForRuns(reader, muse.companyId, [muse.runId, claimed.runId, dot.runId, grok.runId], offeredAt);
       expect(projections.get(muse.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse", lastConfirmedActivityAt: offeredAt.toISOString() });
-      expect(projections.get(claimed.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse", lastConfirmedActivityAt: offeredAt.toISOString() });
+      expect(projections.get(claimed.runId)).toMatchObject({ phase: "waiting_for_provider", cause: "muse_claimed", lastConfirmedActivityAt: offeredAt.toISOString() });
       expect(projections.get(dot.runId)).toMatchObject({
         phase: "waiting_for_provider", label: "Waiting for Dot", canStop: true,
         lastConfirmedActivityAt: offeredAt.toISOString(),
@@ -377,9 +377,13 @@ const now = new Date("2026-10-13T18:36:00Z");
     const project = () => executionProjectionsForRuns(db, companyId, offers.map(f => f.runId), deadline);
     const views = await project();
     expect(views.get(held.runId)).toMatchObject({ cause: "muse_offer_held", canStop: true });
-    expect(views.get(claimed.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse", cause: null });
+    expect(views.get(claimed.runId)).toMatchObject({ phase: "waiting_for_provider", cause: "muse_claimed", canStop: true });
     expect(views.get(accepted.runId)?.phase).toBe("working");
     expect(views.get(recovering.runId)?.phase).toBe("reconnecting");
+    const cancellation = requestedRunCancellation({ cancelledByUserId: randomUUID() }, "Stop");
+    await db.update(heartbeatRuns).set({ resultJson: { cancellation: { ...cancellation, recordedAt: deadline.toISOString() } } })
+      .where(eq(heartbeatRuns.id, claimed.runId));
+    expect((await project()).get(claimed.runId)).toMatchObject({ phase: "finishing", cause: "muse_stopping", canStop: false });
     await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: deadline }).where(eq(heartbeatRuns.id, held.runId));
     expect((await project()).get(held.runId)).toMatchObject({ label: "Cancelled", canStop: false });
   });

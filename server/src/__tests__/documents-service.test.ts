@@ -17,6 +17,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { documentLiveRooms } from "../services/document-live-rooms.js";
+import type { DocumentLiveMember } from "../realtime/document-live-room.js";
 import { mergeDocumentBodies } from "../services/document-merge.js";
 import { documentService } from "../services/documents.js";
 
@@ -306,11 +307,17 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
     const refusal = { status: 409, message: "Document was updated by someone else" };
     await expect(write(changed, base.latestRevisionId, agent)).rejects.toMatchObject(refusal);
 
+    const states: { epoch: string }[] = [];
     const { room, release } = documentLiveRooms.open(companyId, plan.id, () => () => undefined);
-    room.join({
+    const window: DocumentLiveMember = {
       peer: { id: "window", userId: "board-user", name: "Ann", imageUrl: null, color: 0, mode: "editing" },
-      schema: "1", canWrite: true, at: null, isWaiting: true, selection: null, lastStepAt: 0, send: () => undefined, close: () => undefined,
-    });
+      schema: "1", canWrite: true, at: null, isWaiting: true, selection: null, lastStepAt: 0, close: () => undefined,
+      send: (text) => {
+        const message = JSON.parse(text);
+        if (message.type === "state") states.push(message);
+      },
+    };
+    room.join(window);
     await expect(write(changed, base.latestRevisionId, people)).rejects.toMatchObject(refusal);
     await expect(write("# Plan\n\nRewritten\n\nLast", base.latestRevisionId, agent)).rejects.toMatchObject(refusal);
     expect(await write(changed, base.latestRevisionId, agent)).toMatchObject({
@@ -322,6 +329,18 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
     });
     await expect(rename("Agent plan", `${typed.body}\n\nAdded by the agent`, agent)).resolves.toMatchObject({ document: { title: "Agent plan" } });
     await expect(rename("Another plan", typed.body, agent)).rejects.toMatchObject(refusal);
+    room.seed(
+      window,
+      { at: null, lineage: [], doc: {}, steps: [], clientIds: [], merges: [], savedVersion: null },
+      { id: typed.latestRevisionId!, number: typed.latestRevisionNumber, body: typed.body },
+    );
+    const live = { epoch: states.at(-1)!.epoch, version: 0 };
+    const latest = (await svc.getIssueDocumentByKey(issueId, "plan"))!;
+    const autosaved = (await write("# Plan\n\nTyped", latest.latestRevisionId, { ...people, live })).document;
+    const lastWords = (includesLive: object) => write("# Plan\n\nTyped to the end", latest.latestRevisionId, { ...people, includesLive });
+    await expect(lastWords({ ...live, epoch: randomUUID() })).rejects.toMatchObject(refusal);
+    expect((await lastWords(live)).document).toMatchObject({ body: "# Plan\n\nTyped to the end", latestRevisionNumber: autosaved.latestRevisionNumber + 1 });
+    await expect(lastWords(live)).rejects.toMatchObject(refusal);
     room.closeAll("done");
     release();
   });

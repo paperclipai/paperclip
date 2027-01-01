@@ -1,7 +1,8 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, lte, sql } from "drizzle-orm";
 import { MUSE_TASK_ACCESS_CLIENT_VERSION } from "@paperclipai/shared";
-import { museMailboxItems as mailbox, museRunnerAssignments as assignments, museRunnerOperations as operations } from "@paperclipai/db";
+import { afterTransactionCommit, museMailboxItems as mailbox, museRunnerAssignments as assignments, museRunnerOperations as operations } from "@paperclipai/db";
 import { conflict } from "../../errors.js";
+import { publishLiveEvent } from "../../services/live-events.js";
 import { externalOperationDigest } from "../../vendor/paperclip-runner/index.js";
 import type { ExternalAdmissionTransaction } from "./admission.js";
 
@@ -33,7 +34,13 @@ export function permitsMuseOfferAction(version: string | null | undefined, actio
   return action.kind !== "present" || action.version === version || action.version === "10";
 }
 
-export function museOfferHeldSql() {
+export function publishMuseOfferChange(offer: { companyId: string; runId: string; agentId: string }, issueId: string | undefined) {
+  if (!issueId) return;
+  afterTransactionCommit(() => publishLiveEvent({ companyId: offer.companyId, type: "heartbeat.run.progress",
+    payload: { issueId, runId: offer.runId, agentId: offer.agentId, executionProjectionChanged: true } }));
+}
+
+function museOfferHeldSql() {
   return sql<boolean>`${assignments.status} = 'offered' and exists (
     select 1 from ${operations}
     where ${operations.companyId} = ${assignments.companyId}
@@ -42,11 +49,56 @@ export function museOfferHeldSql() {
   )`;
 }
 
+function museOfferPresentedSql() {
+  return sql<boolean>`${assignments.status} = 'offered' and exists (
+    select 1 from ${mailbox}
+    where ${mailbox.companyId} = ${assignments.companyId}
+      and ${mailbox.bindingId} = ${assignments.bindingId}
+      and ${mailbox.bindingGeneration} = ${assignments.bindingGeneration}
+      and ${mailbox.assignmentId} = ${assignments.id}
+      and ${mailbox.kind} = 'assignment'
+      and ${mailbox.references} @> jsonb_build_object(
+        'assignmentId', ${assignments.id}, 'runId', ${assignments.runId},
+        'revision', ${assignments.revision}, 'offerPresented', true)
+  )`;
+}
+
+export const museOfferGuidance = {
+  held: {
+    cause: "muse_offer_held", label: "Muse paused for review",
+    nextAction: "Check the notice in Muse’s main chat and use Stop in Paperclip.",
+  },
+  expiring: {
+    cause: "muse_offer_expiring", label: "Waiting for Runner to confirm Muse offer expiry",
+    nextAction: "Muse can no longer accept this offer. Wait for Runner to record the expiry or use Stop.",
+  },
+  claimed: {
+    cause: "muse_claimed", label: "Acceptance unconfirmed",
+    nextAction: "Muse claimed the task. Runner has not confirmed acceptance. Use Stop if you’re unsure.",
+  },
+  presented: {
+    cause: "muse_offer_presented", label: "Awaiting Muse acceptance",
+    nextAction: "Automatic pickup is paused. Paperclip can’t confirm delivery. Check Muse’s main chat for the original request or a review notice. If unsure, use Stop.",
+  },
+} as const;
+
+export type MuseOfferState = keyof typeof museOfferGuidance | "waiting";
+
+export function museOfferStateSql(now: Date) {
+  return sql<MuseOfferState>`case
+    when ${museOfferHeldSql()} then 'held'
+    when ${assignments.status} = 'claimed' or ${assignments.claimedAt} is not null then 'claimed'
+    when ${lte(assignments.acceptBy, now)} or ${lte(assignments.expiresAt, now)} then 'expiring'
+    when ${museOfferPresentedSql()} then 'presented'
+    else 'waiting'
+  end`;
+}
+
 export async function recordMuseOfferDelivery(tx: ExternalAdmissionTransaction, offer: Offer, action: MuseOfferAction) {
   const [item] = await tx.select({ id: mailbox.id, references: mailbox.references }).from(mailbox)
     .where(and(eq(mailbox.companyId, offer.companyId), eq(mailbox.bindingId, offer.bindingId),
       eq(mailbox.bindingGeneration, offer.bindingGeneration), eq(mailbox.assignmentId, offer.id),
-      eq(mailbox.kind, "assignment"))).orderBy(mailbox.id).limit(1).for("update");
+      sql`${mailbox.kind} = 'assignment'`)).orderBy(mailbox.id).limit(1).for("update");
   if (!item || item.references.assignmentId !== offer.id || item.references.revision !== offer.revision ||
       item.references.runId !== offer.runId) throw conflict("Muse offer delivery changed.");
 

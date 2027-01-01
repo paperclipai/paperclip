@@ -90,6 +90,7 @@ import {
 } from "@/components/task-chat/TaskChatTurnStatusIsland";
 import { runBeforeUndo, transcriptBeforeUndo } from "@/lib/undo-message";
 import { commentsToTaskChatItems, groupFastReplies, replyCopyText } from "@/components/task-chat/task-chat-adapter";
+import { chatCommentPositions } from "@/lib/chat-session-order";
 import {
   taskChatStatusRelevance,
   withoutHistoricalRunStatus,
@@ -1745,9 +1746,6 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     }[] = [];
     // commentsToTaskChatItems skips deleted comments — mirror its filter so the
     // two lists stay index-aligned.
-    const FAST_RESPONSE_ORDER_OFFSET = 0.0005;
-    const commentOrderKey = (sequence?: number) =>
-      1 + Math.min(sequence ?? 0, 999) / 1000;
     const deletedCommentIds = new Set(
       projectedComments
         .filter((comment) => Boolean(comment.deletedAt))
@@ -1756,20 +1754,10 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     const visibleComments = projectedComments.filter(
       (comment) => !comment.deletedAt,
     );
-    const sourceAnchorByCommentId = new Map<
-      string,
-      { ms: number; order: number }
-    >();
-    for (const comment of visibleComments) {
-      if (comment.origin === "fast_response" || queuedCommentIds.has(comment.id))
-        continue;
-      sourceAnchorByCommentId.set(comment.id, {
-        ms: comment.conversationAnchorAt
-          ? toMs(comment.conversationAnchorAt)
-          : toMs(comment.createdAt),
-        order: commentOrderKey(comment.conversationAnchorSequence),
-      });
-    }
+    const positions = chatCommentPositions(
+      visibleComments.filter(comment => !queuedCommentIds.has(comment.id)),
+      conversationMode ? "conversation" : "task",
+    );
     visibleComments.forEach((comment, index) => {
       if (queuedCommentIds.has(comment.id)) return;
       if (
@@ -1796,22 +1784,8 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
         return;
       const item = commentItems[index];
       if (!item) return;
-      const sourceAnchor =
-        comment.origin === "fast_response" && comment.fastResponseSourceCommentId
-          ? sourceAnchorByCommentId.get(comment.fastResponseSourceCommentId)
-          : undefined;
       entries.push({
-        // A fast-response receipt always renders immediately after its source
-        // comment, even when the source comment's causal anchor moved to
-        // run.startedAt after the receipt landed.
-        ms: sourceAnchor
-          ? sourceAnchor.ms
-          : comment.conversationAnchorAt
-            ? toMs(comment.conversationAnchorAt)
-            : toMs(comment.createdAt),
-        order: sourceAnchor
-          ? sourceAnchor.order + FAST_RESPONSE_ORDER_OFFSET
-          : commentOrderKey(comment.conversationAnchorSequence),
+        ...positions.get(comment.id)!,
         id: item.id,
         item,
       });
@@ -2010,6 +1984,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     comments,
     projectedComments,
     commentItems,
+    conversationMode,
     interactions,
     documents,
     props.creationActivity,
@@ -3225,9 +3200,11 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     && (provider === "grok_bot" || provider === "muse" || provider === "openai_dot")
     ? provider : null;
   const waitingForProvider = tailStatus === "running" && liveRun?.execution?.phase === "waiting_for_provider";
-  const museOfferExpiring = waitingForProvider && liveRun?.execution?.cause === "muse_offer_expiring";
-  const delayedExternalPickup = waitingForProvider && !!externalProvider && !museOfferExpiring;
+  const musePickupClosed = waitingForProvider
+    && (liveRun?.execution?.cause === "muse_offer_expiring" || liveRun?.execution?.cause === "muse_claimed");
+  const delayedExternalPickup = waitingForProvider && !!externalProvider && !musePickupClosed;
   const museOfferHeld = delayedExternalPickup && externalProvider === "muse" && liveRun?.execution?.cause === "muse_offer_held";
+  const museOfferPresented = liveRun?.execution?.cause === "muse_offer_presented";
   const workingGrok = externalProvider === "grok_bot" && tailStatus === "running" && liveRun?.execution?.phase === "working";
   const usesConnectionRouter = !!externalProvider && aiConnectionRouterBindingSchema.safeParse(tailAgent?.runtimeConfig?.aiConnection).success;
   const workingDot = externalProvider === "openai_dot" && conversationMode && tailStatus === "running"
@@ -3271,11 +3248,15 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
         )}
         {externalProvider === "muse" && delayedExternalPickup && !stopPending && props.stoppingRunId !== liveRun?.id && (
           <span className="text-xs text-muted-foreground">
-            {museOfferHeld ? "Check the notice in " : "Muse has not accepted this assignment yet. Check "}
+            {museOfferHeld ? "Check the notice in " : museOfferPresented
+              ? "Automatic pickup is paused. Paperclip can’t confirm delivery. Check "
+              : "Muse has not accepted this assignment yet. Check "}
             <a href="https://muse.ai" target="_blank" rel="noopener noreferrer" className="underline underline-offset-2 hover:text-foreground">
               Muse’s main chat
             </a>
-            {museOfferHeld ? ". To cancel this assignment, use Stop in Paperclip." : " for a request or safety notice."}
+            {museOfferHeld ? ". To cancel this assignment, use Stop in Paperclip." : museOfferPresented
+              ? " for the original request or a review notice. If the response was lost, ask Muse to inspect the original offer without accepting it. If unsure, use Stop."
+              : " for a request or safety notice."}
             {!museOfferHeld && liveRun?.execution?.cause === "muse_receiver_wait" && !conversationMode
               && connectionStatus === "online" && <> If there’s no notice, ask Muse to run <code>pickup --brief</code> with the paired Paperclip client and review this task before accepting.</>}
           </span>
@@ -3687,7 +3668,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
           item.optimistic === "pending",
       ));
   const showLiveRunPill = tailRunSource?.adapterType !== "paperclip_runner" && !optimisticRunnerStartup
-    && !museOfferExpiring && !(waitingForProvider && externalProvider === "muse");
+    && liveRun?.execution?.cause !== "muse_stopping" && !musePickupClosed && !(waitingForProvider && externalProvider === "muse");
   const renderRunnerTurn = tailRunSource?.adapterType === "paperclip_runner" ||
     optimisticRunnerStartup ||
     (tailOpening && tailItems.some(item => item.kind === "message" && item.channel === "final" && item.text.trim()));

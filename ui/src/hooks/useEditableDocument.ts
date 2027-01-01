@@ -33,6 +33,7 @@ export interface DocumentSaveInput<T extends EditableDocument> {
   baseRevisionId: string | null;
   acceptedSuggestions?: AcceptedDocumentSuggestion[];
   live?: DocumentLiveStamp;
+  includesLive?: DocumentLiveStamp;
   isLeavingPage?: boolean;
 }
 
@@ -202,7 +203,9 @@ export function useEditableDocument<T extends EditableDocument>({
   }, [adoptRemote, currentDoc, draftKey, instanceId, setConflictDoc, setDraft]);
 
   const [isSaving, setIsSaving] = useState(false);
+  const sentBodyRef = useRef<string | null>(null);
   const save = useCallback(async (input: DocumentSaveInput<T>) => {
+    sentBodyRef.current = input.body;
     setIsSaving(true);
     try {
       return await store.save(input);
@@ -525,24 +528,27 @@ export function useEditableDocument<T extends EditableDocument>({
     if (!local || !document || local.body === local.baseBody) return;
     const session = liveSession();
     const confirmed = session && !session.hasPendingSteps ? session.confirmed() : null;
+    const typed = session?.typed() ?? null;
+    const body = typed?.body ?? local.body;
     if (session && confirmed && !session.getSnapshot().isSaver && session.hasOtherWriters) {
       clearStoredTabDraftIfMatches(draftKey, { ownerId: instanceId });
       return;
     }
-    if (isLeavingPage || isStoredDraftOwnedBy(loadStoredTabDraft(draftKey), instanceId)) storeDraft(local);
+    if (isLeavingPage || isStoredDraftOwnedBy(loadStoredTabDraft(draftKey), instanceId)) storeDraft({ ...local, body });
     if (conflictDocRef.current || saveErrorRef.current || document.lockedAt) return;
-    if (savingRef.current && !isLeavingPage) return;
+    if (savingRef.current && !isLeavingPage && (!typed || body === sentBodyRef.current)) return;
     const saving = store
       .save({
         document,
         title: document.title ?? null,
-        body: confirmed?.body ?? local.body,
+        body,
         baseRevisionId: local.baseRevisionId,
         ...(confirmed ? { live: confirmed.stamp } : {}),
+        ...(typed ? { includesLive: typed.includesLive } : {}),
         ...(isLeavingPage ? { isLeavingPage } : {}),
       })
       .then((saved) => {
-        if (!isLeavingPage) finishSave(saved, local.body);
+        if (!isLeavingPage) finishSave(saved, body);
       })
       .catch(() => undefined);
     if (!isLeavingPage) session?.closeAfter(saving);

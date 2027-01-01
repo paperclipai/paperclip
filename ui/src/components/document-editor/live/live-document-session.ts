@@ -14,6 +14,7 @@ import { DOCUMENT_LIVE_MAX_LINEAGE, DOCUMENT_LIVE_MAX_SEED_STEPS, DOCUMENT_LIVE_
 import { withLocalOperatorSocketToken } from "@/lib/local-operator";
 import { tryCreateWebSocket } from "@/lib/websocket";
 import { buildSameOriginWebSocketUrl } from "@/lib/websocket-url";
+import { DocumentSource } from "../markdown/document-source";
 import { readPendingInput, restoreSelection } from "../replace-document";
 import { diffDocuments } from "../review/diff-documents";
 import { mergeRemoteMarkdown } from "../review/suggestion-patches";
@@ -219,6 +220,14 @@ export class LiveDocumentSession {
     if (!host || !this.isLive) return null;
     const { stamp } = collabState(host.editor.state);
     return stamp ? { body: host.textOf(confirmedTransform(host.editor.state).doc), stamp } : null;
+  }
+
+  typed(): { body: string; includesLive: DocumentLiveStamp } | null {
+    const { host } = this;
+    if (!host || !this.isLive) return null;
+    const { state } = host.editor;
+    const { stamp } = collabState(state);
+    return stamp ? { body: host.textOf(state.doc), includesLive: stamp } : null;
   }
 
   get hasPendingSteps(): boolean {
@@ -556,9 +565,12 @@ export class LiveDocumentSession {
       host.adopt(doc, { epoch: message.epoch, version: message.version });
       this.confirmedSteps = [];
       this.remember(withInverses(editor.schema.nodeFromJSON(message.doc), steps), message.version, message.clientIds, message.merges);
-      const keepsMine = this.canWrite && theirs === base && diffDocuments(doc, before.doc).length > 0;
+      const kept = this.canWrite && theirs === base
+        ? mergeDocuments(shared ?? new DocumentSource(editor.schema, base).doc, before.doc, doc)
+        : null;
+      const keepsMine = kept !== null && diffDocuments(doc, kept).length > 0;
       this.isJoinMerge = !keepsMine && merged !== theirs;
-      if (keepsMine) host.replaceDoc(before.doc);
+      if (keepsMine) host.replaceDoc(kept);
       else if (merged !== theirs) host.replaceText(merged);
       restoreSelection(editor, before);
     } else if (stamp?.epoch === PROVISIONAL_EPOCH) {

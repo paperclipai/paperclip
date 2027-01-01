@@ -466,7 +466,10 @@ export function recordsService(db: Db) {
             { baseRevisionId: input.baseRevisionId, title: recordRow.title, body: input.body },
           )
           : null;
-        if (isStale && !merged) {
+        const followsLiveSave = isStale && Boolean(recordRow.documentId && actor?.userId) && documentLiveRooms.includesRevision(
+          companyId, recordRow.documentId!, input.includesLive, beforeDocMeta?.latestRevisionId ?? null,
+        );
+        if (isStale && !merged && !followsLiveSave) {
           throw new RecordGenerationConflictError(await hydrateCompanyRecordDetailInTx({
             tx,
             companyId,
@@ -501,6 +504,7 @@ export function recordsService(db: Db) {
           contributorUserIds,
           actor,
         });
+        if (liveSave && revisionId) documentLiveRooms.noteSave(liveSave, revisionId);
 
         const now = new Date();
         const [updatedRow] = await tx

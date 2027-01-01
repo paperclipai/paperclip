@@ -9356,6 +9356,7 @@ export function issueRoutes(
               comments,
               latestCommentId: window.latestCommentId,
               oldestCommentId: window.oldestCommentId,
+              conversationBoundaryCommentId: issue.conversationBoundaryCommentId,
               hasMore: window.hasMore,
             }
           : {
@@ -9489,6 +9490,7 @@ export function issueRoutes(
       executionRunId: string | null;
       executionWorkspaceId: string | null;
       conversationAgentId?: string | null;
+      conversationBoundaryCommentId?: string | null;
     },
   >(
     req: Request,
@@ -9542,6 +9544,7 @@ export function issueRoutes(
             comments,
             latestCommentId: window.latestCommentId,
             oldestCommentId: window.oldestCommentId,
+            conversationBoundaryCommentId: issue.conversationBoundaryCommentId,
             hasMore: window.hasMore,
           }
         : {
@@ -13366,6 +13369,8 @@ export function issueRoutes(
         lockedDocumentStrategy:
           req.actor.type === "agent" ? "create_new_document" : "conflict",
         mergesIntoOpenDocument: req.actor.type === "agent",
+        live: liveSave?.stamp,
+        includesLive: req.actor.type === "board" ? req.body.includesLive : undefined,
         beforeRevisionWrite: req.body.acceptedSuggestions?.length
           ? async (tx, documentId) => {
               acceptedSuggestions =
@@ -20262,6 +20267,7 @@ export function issueRoutes(
       executionPolicy?: unknown;
       description?: string | null;
       conversationAgentId?: string | null;
+      conversationBoundaryCommentId?: string | null;
     },
     req?: Request,
   ) {
@@ -20292,6 +20298,7 @@ export function issueRoutes(
           comments,
           latestCommentId: window.latestCommentId,
           oldestCommentId: window.oldestCommentId,
+          conversationBoundaryCommentId: issue.conversationBoundaryCommentId,
           hasMore: window.hasMore,
         }
       : {
@@ -20341,6 +20348,7 @@ export function issueRoutes(
     const [comments, swarmMarkers] = await Promise.all([
       svc.listComments(issue.id, {
         companyId: issue.companyId,
+        ...(req.query.view === "session_starts" ? { sessionStartsOnly: true } : {}),
         afterCommentId,
         order,
         limit,

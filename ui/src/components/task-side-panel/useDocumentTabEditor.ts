@@ -47,7 +47,7 @@ export function useDocumentTabEditor({
     return {
       draftKey: documentTabDraftKey(draftOwner, issueId, documentKey),
       load: () => issuesApi.getDocument(issueId, documentKey),
-      save: ({ document, title, body, baseRevisionId, acceptedSuggestions, live, isLeavingPage }) =>
+      save: ({ document, title, body, baseRevisionId, acceptedSuggestions, live, includesLive, isLeavingPage }) =>
         issuesApi.upsertDocument(issueId, documentKey, {
           title: title?.trim() || null,
           format: document.format || "markdown",
@@ -55,6 +55,7 @@ export function useDocumentTabEditor({
           baseRevisionId,
           ...(acceptedSuggestions?.length ? { acceptedSuggestions } : {}),
           ...(live ? { live } : {}),
+          ...(includesLive ? { includesLive } : {}),
         }, ...(isLeavingPage ? [{ isLeavingPage }] : [])),
       cache: (document) => {
         queryClient.setQueryData<IssueDocument | null>(documentQueryKey, document);

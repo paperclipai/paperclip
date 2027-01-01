@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { TaskChatMarker } from "@/components/task-chat/TaskChatMarker";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -692,6 +693,9 @@ export function MinichatWindow({
               ) : (
                 <AnimatePresence initial={false}>
                   {messages.map((msg, idx) => {
+                    if (msg.sessionStart) {
+                      return <TaskChatMarker key={msg.id} item={{ id: msg.id, kind: "marker", variant: "session_start", label: "New session" }} />;
+                    }
                     const isUser = msg.author === "user";
                     return (
                       <motion.div

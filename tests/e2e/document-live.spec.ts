@@ -113,14 +113,18 @@ test("the documents list in a task edits the same live text as the document page
   }
 });
 
-test("closing the only window right after typing saves the words", async ({ browser, request }) => {
+for (const moment of ["right after typing", "during an autosave"]) test(`closing the only window ${moment} saves the words`, async ({ browser, request }) => {
   const company = await createCompany(request);
   const issue = await json(await request.post(`/api/companies/${company.id}/issues`, { data: { title: "Write the brief", status: "backlog" } }));
   const documentUrl = `/api/issues/${issue.id}/documents/brief`;
   await json(await request.put(documentUrl, { data: { title: "Brief", format: "markdown", body: "First line." } }));
   const ann = await openWindow(browser, `/${company.issuePrefix}/issues/${issue.identifier}#document-brief&viewer=full`, "Edit Brief");
   try {
-    await typeAfter(ann, "First line.", " Typed at the very end.");
+    const autosave = ann.page.waitForRequest((sent) => sent.method() === "PUT" && sent.url().includes("/documents/brief"));
+    await typeAfter(ann, "First line.", " Typed");
+    if (moment === "during an autosave") await autosave;
+    else autosave.catch(() => undefined);
+    await ann.page.keyboard.type(" at the very end.");
     await ann.page.close();
     await expect.poll(async () => (await json(await request.get(documentUrl))).body).toBe("First line. Typed at the very end.");
   } finally {

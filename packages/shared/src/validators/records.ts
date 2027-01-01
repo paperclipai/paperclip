@@ -605,6 +605,7 @@ export const putRecordDocumentBodySchema = z
     expectedGeneration: z.number().int().min(1).optional(),
     baseRevisionId: z.string().guid().nullable().optional(),
     live: documentLiveStampSchema.optional(),
+    includesLive: documentLiveStampSchema.optional(),
     acceptedSuggestions: acceptedDocumentSuggestionsSchema.optional(),
   })
   .strict();
