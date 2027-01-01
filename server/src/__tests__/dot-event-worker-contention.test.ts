@@ -207,6 +207,52 @@ it.each(["already due", "with a later retry", "during pagination"] as const)(
   15000,
 );
 
+it("uses the free slot for a later page of Dot offers saved before startup", async () => {
+  const slow = await fixture({}, db);
+  const later = await fixture({}, db);
+  const spare = await fixture({}, db);
+  const subscriptions = (bindingId: string) => db.select().from(mcpEventSubscriptions)
+    .where(eq(mcpEventSubscriptions.bindingId, bindingId));
+  const [last] = await subscriptions(later.snapshot.bindingId);
+  const [padding] = await subscriptions(spare.snapshot.bindingId);
+  await db.update(mcpEventSubscriptions).set({ stoppedAt: new Date() }).where(eq(mcpEventSubscriptions.id, last!.id));
+  await db.insert(mcpEventSubscriptions).values([
+    ...Array.from({ length: 18 }, () => ({ ...padding!, id: randomUUID() })),
+    { ...last!, id: "zz_" + randomUUID() },
+  ]);
+  const first = await offer(slow);
+  const second = await offer(later);
+  await first.publish();
+  await second.publish();
+  const stalled = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  const onError = vi.fn();
+  const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError });
+  const worker = createPublicMcpEvents(db, slow.oauth, async () => { throw new Error("Unexpected personal dispatch"); }, {
+    enableDotRunner: true,
+    fetch: async (_url, init) => {
+      const id = JSON.parse(String(init.body)).data.bindingId;
+      calls.push(id);
+      if (id === slow.snapshot.bindingId) await stalled.promise;
+      return new Response(null, { status: 204 });
+    },
+  });
+  try {
+    const { ready } = worker.start(coordinator);
+    await vi.waitFor(async () => {
+      expect(await second.deliveries()).toEqual([{ attempts: 1, outcome: "delivered_waiting_for_pickup" }]);
+    }, { interval: 20, timeout: 3000 });
+    expect(calls).toEqual([slow.snapshot.bindingId, later.snapshot.bindingId]);
+    stalled.resolve();
+    await ready;
+    expect(onError).not.toHaveBeenCalled();
+  } finally {
+    stalled.resolve();
+    await coordinator.stop();
+    await worker.stop();
+  }
+}, 15_000);
+
 it("starts a Dot callback before a burst of subscription scans can spend the entire batch", async () => {
   const owner = await fixture({}, db);
   await (await offer(owner)).publish();

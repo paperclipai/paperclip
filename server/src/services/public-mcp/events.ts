@@ -556,7 +556,7 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     return removed.length === revokedDotSubscriptionBatchSize;
   }
 
-  type Scan = { after: string | null; ids: string[] | null; done?: boolean };
+  type Scan = { after: string | null; ids: string[] | null; done?: boolean; checkedRevocations?: boolean };
   type DeliveryWake = {
     signal: AbortSignal;
     nextScan: () => Scan | null;
@@ -570,9 +570,13 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     if (!canRun()) return;
     more = false;
     enabled = await oauth.isEnabled();
-    if (options.enableDotRunner && (moreRevokedDotSubscriptions || (scan?.after === null && scan.ids === null))) {
+    async function checkRevocations(page: Scan | null) {
       moreRevokedDotSubscriptions = await removeRevokedDotSubscriptions();
-      more = moreRevokedDotSubscriptions;
+      more ||= moreRevokedDotSubscriptions;
+      if (page) page.checkedRevocations = true;
+    }
+    if (options.enableDotRunner && (moreRevokedDotSubscriptions || (scan?.ids === null && !scan.checkedRevocations))) {
+      await checkRevocations(scan);
     }
     if (!enabled) return;
     await db.delete(admissions).where(lte(admissions.expiresAt, new Date(now())));
@@ -608,10 +612,7 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
         }
         const incoming = options.enableDotRunner && wake?.nextScan();
         if (incoming) {
-          if (!incoming.ids && !incoming.after) {
-            moreRevokedDotSubscriptions = await removeRevokedDotSubscriptions();
-            more ||= moreRevokedDotSubscriptions;
-          }
+          if (!incoming.ids && !incoming.checkedRevocations) await checkRevocations(incoming);
           await enqueuePage(incoming);
           if (!canRun() || paused || failures.length) break;
         }
@@ -619,6 +620,11 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
         const checkedAt = new Date(now());
         const claim = await claimDue(checkedAt, busy);
         if (!claim) {
+          if (busy && scan && !scan.done && canRun()) {
+            await enqueuePage(scan);
+            if (--budget === 0) more = true;
+            continue;
+          }
           if (incoming && --budget === 0) { more = true; break; }
           if (!busy) break;
           const pending = inFlight.get(busy);
