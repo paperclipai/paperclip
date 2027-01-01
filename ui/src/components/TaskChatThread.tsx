@@ -3,7 +3,7 @@ import { useProjectChatLaneSlot } from "@/components/project-chat/project-chat-f
 import { useProjectChatRecipient } from "@/components/project-chat/project-chat-room";
 import { isReplyResult } from "@/lib/reply-result";
 import { DuetRunPickup } from "./DuetRunPickup";
-import { DUET_URL } from "@/lib/duet-setup-prompt";
+import { ProviderStopGuidance, providerStopCause } from "./ProviderStopGuidance";
 import { grokChatWait } from "./task-chat/grok-chat-wait";
 import { DotChatApprovalHint, DotRunPickup } from "./DotRunPickup";
 import { MuseRunPickup } from "./MuseRunPickup";
@@ -84,7 +84,7 @@ const LazyPluginChatTurnEmbeds = lazy(() =>
   })),
 );
 import { ToolCallProgressProvider } from "@/components/task-chat/tool-call-progress";
-import { providerStopGuidance, TaskChatRunnerHeader, TaskChatRunnerTurn, useRetainedRunnerFinalResponse } from "@/components/task-chat/TaskChatRunnerTurn";
+import { TaskChatRunnerHeader, TaskChatRunnerTurn, useRetainedRunnerFinalResponse } from "@/components/task-chat/TaskChatRunnerTurn";
 import { partitionRunHealthItems } from "@/components/task-chat/TaskChatRunHealthBanner";
 import {
   TaskChatTurnStatusIsland,
@@ -3228,7 +3228,6 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const waitingForProvider = tailStatus === "running" && liveRun?.execution?.phase === "waiting_for_provider";
   const stoppingRunId = props.stoppingRunId ?? (stopPending ? liveRun?.id : null);
   const stoppingTail = !!liveRun && liveRun.id === stoppingRunId;
-  const stopGuidance = providerStopGuidance(liveRun?.execution);
   const musePickupClosed = waitingForProvider
     && (liveRun?.execution?.cause === "muse_offer_expiring" || liveRun?.execution?.cause === "muse_claimed");
   const delayedExternalPickup = waitingForProvider && !!externalProvider && !musePickupClosed;
@@ -3703,7 +3702,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
           item.optimistic === "pending",
       ));
   const showLiveRunPill = tailRunSource?.adapterType !== "paperclip_runner" && !optimisticRunnerStartup
-    && liveRun?.execution?.cause !== "muse_stopping" && !musePickupClosed && !(waitingForProvider && externalProvider === "muse");
+    && !providerStopCause(liveRun?.execution) && !musePickupClosed && !(waitingForProvider && externalProvider === "muse");
   const renderRunnerTurn = tailRunSource?.adapterType === "paperclip_runner" ||
     optimisticRunnerStartup ||
     (tailOpening && tailItems.some(item => item.kind === "message" && item.channel === "final" && item.text.trim()));
@@ -4704,18 +4703,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                                   </TaskChatShimmerScope>
                                 </div>
                               ) : null}
-                              {liveRun && stopGuidance && (
-                                <p role="status" className="text-xs text-muted-foreground">
-                                  {stopGuidance.nextAction}{" "}
-                                  {stopGuidance.cause === "duet_stopping" ? (
-                                    <a href={DUET_URL} target="_blank" rel="noopener noreferrer"
-                                      className="underline underline-offset-2 hover:text-foreground">Open Claude Duet</a>
-                                  ) : (
-                                    <Link to={agentDetailHref(agentRouteRef(agentMap?.get(liveRun.agentId) ?? { id: liveRun.agentId }), "runtime")}
-                                      className="underline underline-offset-2 hover:text-foreground">View Runtime</Link>
-                                  )}
-                                </p>
-                              )}
+                              {liveRun && <ProviderStopGuidance run={liveRun} agentMap={agentMap} />}
                               {liveRun && <DuetRunPickup activeRun={liveRun} liveRuns={liveRuns} agentMap={agentMap} stoppingRunId={stoppingRunId} />}
                               {tailStartedTasks.length || tailMessagedTasks.length
                                 ? <StartedTaskRows tasks={tailStartedTasks} messaged={tailMessagedTasks} /> : null}

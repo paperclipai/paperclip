@@ -711,12 +711,14 @@ describe("AgentChat desktop side panel toggle", () => {
     expect(container.textContent).toContain("Collect Duet turn 2.");
   });
 
-  it.each([["queued", "both"], ["running", "both"], ["queued", "active"], ["queued", "live"]])(
-    "shows a recorded Duet Stop on reload while the run is still %s (%s)", async (status, source) => {
+  it.each([
+    ["queued", "both"], ["running", "both"], ["queued", "active"], ["queued", "live"], ["running", "live", ""],
+  ])("shows a recorded Duet Stop on reload while the run is still %s (%s)", async (status, source, adapterType) => {
     const { agent, first, second } = duetQueue();
     testState.isMobile = source === "live";
     testState.issue = { ...CHAT_ISSUE, executionRunId: first.id };
-    testState.activeRun = { ...first, status, startedAt: status === "running" ? first.createdAt : null, execution: {
+    testState.activeRun = { ...first, status, adapterType: adapterType ?? agent.adapterType,
+      startedAt: status === "running" ? first.createdAt : null, execution: {
       phase: "finishing", label: "Stopping in Paperclip", canStop: false, cause: "duet_stopping",
       nextAction: "Paperclip is stopping this run. Check Claude Duet for work that may still be running.",
     } };
