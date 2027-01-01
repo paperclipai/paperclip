@@ -393,6 +393,16 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     }
     await db.update(subscriptions).set({ scannedAt: new Date(now()) }).where(eq(subscriptions.id, s.id));
   }
+  async function holdOrFilterDotReminder(s: Subscription, claim: typeof deliveries.$inferSelect, itemId: number) {
+    const offer = await readOpenDotOffer(db, s, itemId, now());
+    if (offer && !offer.deferUntil) return false;
+    await db.update(deliveries).set(offer?.deferUntil
+      ? { attempts: claim.attempts - 1, nextAttemptAt: offer.deferUntil }
+      : { finishedAt: new Date(now()), outcome: "filtered" })
+      .where(and(eq(deliveries.id, claim.id), eq(deliveries.attempts, claim.attempts), isNull(deliveries.finishedAt)));
+    return true;
+  }
+
   async function deliverOne() {
     const claim = await db.transaction(async tx => {
       const [row] = await tx.select().from(deliveries).where(and(isNull(deliveries.finishedAt), lte(deliveries.nextAttemptAt, new Date(now())), inArray(deliveries.subscriptionId, db.select({ id: subscriptions.id }).from(subscriptions).where(options.enableDotRunner ? isNotNull(subscriptions.bindingId) : isNotNull(subscriptions.taskId)))))
@@ -443,9 +453,14 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     if (s.name === names[3] && !options.enableDotPrototype) { await finish("dot_prototype_disabled"); return true; }
     const dotAssignmentItemId = s.bindingId ? assignmentItemId : null;
     const isPickupReminder = String(claim.event.eventId).startsWith(dotPickupEventPrefix);
+    const reminderItemId = isPickupReminder ? dotAssignmentItemId : null;
     let destination: Destination | undefined;
     let callbackTrace: DotCallbackTrace | undefined;
     try {
+      if (reminderItemId !== null) {
+        await oauth.assertEnabled();
+        if (await holdOrFilterDotReminder(s, claim, reminderItemId)) return true;
+      }
       const principal = await oauth.authorizeGrant(s.grantId);
       const binding = await authorize(principal, resourceFilters.parse(s.arguments));
       destination = await decrypt(s);
@@ -469,18 +484,7 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
       }
       destination = undefined;
     }
-    if (dotAssignmentItemId !== null && isPickupReminder) {
-      const offer = await readOpenDotOffer(db, s, dotAssignmentItemId, now());
-      if (!offer) {
-        await finish("filtered");
-        return true;
-      }
-      if (offer.deferUntil) {
-        await db.update(deliveries).set({ attempts: claim.attempts - 1, nextAttemptAt: offer.deferUntil })
-          .where(and(eq(deliveries.id, claim.id), eq(deliveries.attempts, claim.attempts), isNull(deliveries.finishedAt)));
-        return true;
-      }
-    }
+    if (reminderItemId !== null && await holdOrFilterDotReminder(s, claim, reminderItemId)) return true;
     if (!destination) {
       // Fail closed for this delivery, but transient authority failures must be
       // recoverable. Retry without emitting application data, within the same bound.

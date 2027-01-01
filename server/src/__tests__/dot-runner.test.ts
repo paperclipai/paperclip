@@ -1929,8 +1929,10 @@ describe("durable Dot Runner integration", () => {
       if (state === "revoked grant") {
         await db.update(mcpOauthGrants).set({ revokedAt: new Date() }).where(eq(mcpOauthGrants.id, f.principal.grant.id));
       }
+      const authorization = vi.spyOn(f.oauth, "authorizeGrant");
       await f.tickDotEvents();
       expect(notifications()).toHaveLength(state === "rejected" ? 2 : 1);
+      expect(authorization).toHaveBeenCalledTimes(state === "rejected" ? 1 : 0);
       if (state === "rejected") return;
       const item = queued ? reminders[0]! : first.items.find(item => item.assignmentId === assignment.id)!;
       const readDelivery = async () => (await db.select().from(mcpEventDeliveries)
@@ -1952,6 +1954,7 @@ describe("durable Dot Runner integration", () => {
       await f.events.tick(null);
       await f.tickDotEvents();
       expect(notifications()).toHaveLength(state === "late rejection" || queued ? 2 : 1);
+      expect(authorization).toHaveBeenCalledTimes(state === "late rejection" || queued ? 1 : 0);
       expect(await readDelivery()).toMatchObject({ finishedAt: expect.any(Date), outcome: "delivered" });
     },
   );
