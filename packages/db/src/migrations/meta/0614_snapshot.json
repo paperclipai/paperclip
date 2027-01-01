@@ -1,6 +1,6 @@
 {
-  "id": "151cc735-4313-493d-84d2-a464933be511",
-  "prevId": "653ecd44-d4df-4491-a1f9-c12899d58061",
+  "id": "76f8fa98-53c7-483a-a8dd-ebbd74293294",
+  "prevId": "0f4dcf44-63f5-4074-8d1d-a674c901cc65",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -17162,12 +17162,6 @@
           "primaryKey": false,
           "notNull": true
         },
-        "client_request_id": {
-          "name": "client_request_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -17177,34 +17171,6 @@
         }
       },
       "indexes": {
-        "chat_shares_creator_request_uq": {
-          "name": "chat_shares_creator_request_uq",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "created_by_user_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "client_request_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"chat_shares\".\"client_request_id\" is not null",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
         "chat_shares_company_issue_idx": {
           "name": "chat_shares_company_issue_idx",
           "columns": [
@@ -21090,6 +21056,12 @@
         },
         "proposed_description": {
           "name": "proposed_description",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "self_env_var_name": {
+          "name": "self_env_var_name",
           "type": "text",
           "primaryKey": false,
           "notNull": false

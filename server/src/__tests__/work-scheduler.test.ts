@@ -57,6 +57,39 @@ describe("delivery work coordinator error backoff deadlines", () => {
     };
     return installDatabaseWorkSignals(owner);
   }
+  it("clears an active delivery deadline on completion, earlier change and worker stop", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({ owner: createOwner(), canRun: () => true, onError: e => errors.push(e) });
+    const change = Promise.withResolvers<void>();
+    const never = new Promise<void>(() => {});
+    const completed: number[] = [];
+    const worker = coordinator.register(DELIVERY_QUEUES.dotEvents, {
+      retryMs: 5000,
+      async run(_signal, waitUntil) {
+        await waitUntil!(10, change.promise);
+        completed.push(Date.now());
+        await waitUntil!(20, never);
+        completed.push(Date.now());
+        await waitUntil!(30, never);
+        completed.push(Date.now());
+      },
+      hasPending: async () => false,
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(coordinator.nextWakeAt()).toBe(10);
+    change.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(coordinator.nextWakeAt()).toBe(20);
+    await vi.advanceTimersByTimeAsync(19);
+    expect(coordinator.nextWakeAt()).toBe(30);
+    await worker.stop();
+    expect(coordinator.nextWakeAt()).toBeNull();
+    expect(completed).toEqual([1, 20, 20]);
+    expect(errors).toEqual([]);
+    await coordinator.stop();
+  });
   it("honors a future retryAtOnError deadline beyond retryMs without waking early while keeping nextRunAtOnError capped at retryMs", async () => {
     vi.useFakeTimers(); vi.setSystemTime(0);
     const owner = createOwner();

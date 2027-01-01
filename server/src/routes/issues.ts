@@ -2609,7 +2609,8 @@ function readSecretProposalContinuationContext(interaction: {
   const proposal = readObject(payload.secretProposal);
   const proposalId = readNonEmptyString(proposal.proposalId);
   const proposalKind = proposal.proposalKind === "secret" ? "secret" : "binding";
-  const configPath = readNonEmptyString(proposal.configPath);
+  const selfEnvVarName = readNonEmptyString(proposal.selfEnvVarName);
+  const configPath = readNonEmptyString(proposal.configPath) ?? (selfEnvVarName ? `env.${selfEnvVarName}` : null);
   const sourceSecretLabel = readNonEmptyString(proposal.sourceSecretLabel);
   if (!proposalId || (proposalKind === "binding" && !configPath)) return null;
   const result = readObject(interaction.result);
@@ -2621,13 +2622,16 @@ function readSecretProposalContinuationContext(interaction: {
     return {
       proposalId,
       proposalKind,
+      ...(selfEnvVarName ? { selfEnvVarName } : {}),
       ...(configPath ? { configPath } : {}),
       ...(sourceSecretLabel ? { sourceSecretLabel } : {}),
       decision: "rejected",
       executionStatus: "rejected",
       instructions:
         proposalKind === "secret"
-          ? "the company secret proposal was rejected; do not assume the secret was saved."
+          ? selfEnvVarName
+            ? `the company secret proposal (with env.${selfEnvVarName} self-access) was rejected; do not assume the secret or binding was created.`
+            : "the company secret proposal was rejected; do not assume the secret was saved."
           : "the secret binding proposal was rejected; do not assume the alias exists.",
     };
   }
@@ -2641,26 +2645,32 @@ function readSecretProposalContinuationContext(interaction: {
     return {
       proposalId,
       proposalKind,
+      ...(selfEnvVarName ? { selfEnvVarName } : {}),
       ...(configPath ? { configPath } : {}),
       decision: "accepted",
       executionStatus,
       ...(sourceSecretLabel ? { sourceSecretLabel } : {}),
       instructions:
         proposalKind === "secret"
-          ? `the company secret ${sourceSecretLabel ?? "proposal"} was approved and saved.`
+          ? selfEnvVarName
+            ? `the company secret ${sourceSecretLabel ?? "proposal"} was approved, saved, and bound to env.${selfEnvVarName}; verify it with GET /api/agents/me/secrets before using it.`
+            : `the company secret ${sourceSecretLabel ?? "proposal"} was approved and saved.`
           : `the binding was created at ${configPath}; verify it with GET /api/agents/me/secrets before using it.`,
     };
   }
   return {
     proposalId,
     proposalKind,
+    ...(selfEnvVarName ? { selfEnvVarName } : {}),
     ...(configPath ? { configPath } : {}),
     decision: "accepted",
     executionStatus,
     ...(errorCode ? { errorCode } : {}),
     instructions:
       proposalKind === "secret"
-        ? "the company secret was not saved; inspect the failure comment and submit a fresh proposal after fixing the cause."
+        ? selfEnvVarName
+          ? "the company secret and self-access binding were not created; inspect the failure comment and submit a fresh proposal after fixing the cause."
+          : "the company secret was not saved; inspect the failure comment and submit a fresh proposal after fixing the cause."
         : "the binding was not created; inspect the failure comment and submit a fresh proposal after fixing the cause.",
   };
 }

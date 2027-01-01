@@ -54,6 +54,12 @@ function RequestSentence({ proposal }: { proposal: SecretProposalView }) {
       <>
         {proposer} wants to save a new secret,{" "}
         <span className="break-all font-medium">{proposal.proposedName ?? "unnamed"}</span>
+        {proposal.selfEnvVarName ? (
+          <>
+            {" "}and use it as{" "}
+            <code className="font-mono text-xs">{proposal.selfEnvVarName}</code>
+          </>
+        ) : null}
       </>
     );
   }
@@ -247,6 +253,15 @@ function PendingProposal({
             </Button>
           ) : null}
 
+          {proposal.selfEnvVarName ? (
+            <p className="text-xs text-muted-foreground">
+              Approving will also grant{" "}
+              <span className="font-medium text-foreground">{proposal.proposedBy.name}</span>{" "}
+              access as environment variable{" "}
+              <code className="font-mono text-foreground">{proposal.selfEnvVarName}</code>.
+            </p>
+          ) : null}
+
           <p className="text-xs text-muted-foreground">
             {readAs.length > 0 ? (
               <>
@@ -367,7 +382,9 @@ function PendingProposal({
             {decision.approving
               ? "Approving…"
               : isSecret
-                ? "Approve and save secret"
+                ? proposal.selfEnvVarName
+                  ? "Approve, save & grant"
+                  : "Approve and save secret"
                 : alsoSaveSecret
                   ? "Approve access and save secret"
                   : "Approve access"}

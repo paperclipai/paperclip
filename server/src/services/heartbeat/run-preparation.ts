@@ -891,15 +891,14 @@ export interface WakeupOptions {
     requestId: string;
     idempotencyKey: string;
     requestedAt: Date;
+    authorize(tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
+      beforeSkip?: { status: string; assigneeAgentId: string | null }): Promise<void>;
   };
   /** Server-owned Muse admission receipt; never accepted from API payloads. */
   durableMuseRequest?: NonNullable<WakeupOptions["durableDotRequest"]> & {
     bindingId: string;
     bindingGeneration: number;
     requestDigest: string;
-    /** A skipped admission can itself block the task. Check its original locked target in that case. */
-    authorize(tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
-      beforeSkip?: { status: string; assigneeAgentId: string | null }): Promise<void>;
   };
   /** Server-owned admission receipt for the wake from a committed task change. */
   durableIssueWake?: DurableIssueWake & {
