@@ -120,10 +120,10 @@ import {
 } from "@/components/task-chat/transcript-adapter";
 import { withNewestRuntime } from "@/components/task-chat/newest-runtime";
 import { TaskChatDescriptionBubble } from "@/components/task-chat/TaskChatDescriptionBubble";
-import {
-  TaskChatLiveRunPill,
+import { TaskChatLiveRunPill,
   toolCountSummaryFromEntries,
 } from "@/components/task-chat/TaskChatLiveRunPill";
+import { TaskSuggestedSecretsCard } from "@/components/task-chat/SuggestedSecretsApprovalCard";
 import type {
   TaskChatInteractionItem,
   TaskChatItem,
@@ -1733,6 +1733,16 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     };
   }, [planDocument, planDocumentSourceRunId]);
 
+  const [inlineSecretProposalIds, setInlineSecretProposalIds] = useState<Set<string>>(() => new Set());
+  const handleInlineSecretProposalIdsChange = useCallback((ids: string[]) => {
+    setInlineSecretProposalIds((prev) => {
+      if (prev.size === ids.length && ids.every((id) => prev.has(id))) {
+        return prev;
+      }
+      return new Set(ids);
+    });
+  }, []);
+
   // Comments, interactions, and the plan-doc marker merged into one
   // chronological backbone (same sort keys and same-run handoff shift as the
   // legacy buildIssueChatMessages), so plan-mode confirmation/question cards
@@ -1808,6 +1818,16 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
         !isSupersededQuestionReceipt
       )
         continue;
+      // Secret proposals owned by the rich inline TaskSuggestedSecretsCard are
+      // suppressed from the generic interaction list so users never see two
+      // actionable approval cards or duplicate receipts for one suggestion.
+      if (
+        interaction.kind === "request_confirmation" &&
+        interaction.payload.secretProposal &&
+        inlineSecretProposalIds.has(interaction.payload.secretProposal.proposalId)
+      ) {
+        continue;
+      }
       // The plan preview is already embedded at this run's write_document
       // boundary. Pending controls live in the composer takeover, so mounting
       // the interaction's second preview here would make the plan jump and
@@ -2001,6 +2021,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     tailOwnerStartedAtMs,
     finalTextForCommentDedup,
     queuedCommentIds,
+    inlineSecretProposalIds,
   ]);
 
   const legacyTimelineAnchorsByRun = useMemo(() => {
@@ -3200,6 +3221,8 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     && (provider === "grok_bot" || provider === "muse" || provider === "openai_dot")
     ? provider : null;
   const waitingForProvider = tailStatus === "running" && liveRun?.execution?.phase === "waiting_for_provider";
+  const stoppingRunId = props.stoppingRunId ?? (stopPending ? liveRun?.id : null);
+  const stoppingTail = !!liveRun && liveRun.id === stoppingRunId;
   const musePickupClosed = waitingForProvider
     && (liveRun?.execution?.cause === "muse_offer_expiring" || liveRun?.execution?.cause === "muse_claimed");
   const delayedExternalPickup = waitingForProvider && !!externalProvider && !musePickupClosed;
@@ -3209,8 +3232,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const usesConnectionRouter = !!externalProvider && aiConnectionRouterBindingSchema.safeParse(tailAgent?.runtimeConfig?.aiConnection).success;
   const workingDot = externalProvider === "openai_dot" && conversationMode && tailStatus === "running"
     && liveRun?.adapterType === "paperclip_runner" && liveRun.execution?.phase === "working"
-    && connectionStatus === "online" && !usesConnectionRouter
-    && !stopPending && props.stoppingRunId !== liveRun.id;
+    && connectionStatus === "online" && !usesConnectionRouter;
   const queuedMuseConnection = tailStatus === "queued" && externalProvider === "muse"
     && (liveRun?.execution?.cause === "muse_receiver_wait" || liveRun?.execution?.cause === "muse_stop_wait");
   const queuedExternalChat = conversationMode && tailStatus === "queued" && !queuedMuseConnection
@@ -3237,7 +3259,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
         )}
         {queuedMuseConnection && liveRun?.execution?.cause === "muse_receiver_wait" && liveRun.execution.museDetectorOverdue
           && liveRun.execution.phase === "queued" && liveRun.status === "queued" && !liveRun.startedAt
-          && !conversationMode && issueStatus === "todo" && !stopPending && props.stoppingRunId !== liveRun.id
+          && !conversationMode && issueStatus === "todo" && !stoppingTail
           && connectionStatus === "online" && companyId && issueId && currentUserId
           && (!liveRun.issueId || liveRun.issueId === issueId) && liveRun.agentId === tailAgent.id
           && issueAssigneeAgentId === tailAgent.id && tailAgent.companyId === companyId && (
@@ -3246,7 +3268,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
             agentStatus={tailAgent.status} agentUpdatedAtMs={toMs(tailAgent.updatedAt)}
             issueUpdatedAtMs={toMs(props.issueUpdatedAt)} />
         )}
-        {externalProvider === "muse" && delayedExternalPickup && !stopPending && props.stoppingRunId !== liveRun?.id && (
+        {externalProvider === "muse" && delayedExternalPickup && !stoppingTail && (
           <span className="text-xs text-muted-foreground">
             {museOfferHeld ? "Check the notice in " : museOfferPresented
               ? "Automatic pickup is paused. Paperclip can’t confirm delivery. Check "
@@ -3261,7 +3283,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
               && connectionStatus === "online" && <> If there’s no notice, ask Muse to run <code>pickup --brief</code> with the paired Paperclip client and review this task before accepting.</>}
           </span>
         )}
-        {externalProvider === "openai_dot" && delayedExternalPickup && conversationMode && connectionStatus === "online" && !stopPending
+        {externalProvider === "openai_dot" && delayedExternalPickup && conversationMode && connectionStatus === "online"
           && companyId && issueId && currentUserId && liveRun?.agentId === tailAgent.id
           && tailAgent.companyId === companyId && liveRun.adapterType === "paperclip_runner" && (
           <DotRunPickup companyId={companyId} issueId={issueId} agentId={tailAgent.id} runId={liveRun.id} userId={currentUserId} />
@@ -3415,6 +3437,11 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
           interaction.kind !== "propose_automation" &&
           // Nor do proposed dashboard changes.
           interaction.kind !== "propose_dashboard_changes" &&
+          !(
+            interaction.kind === "request_confirmation" &&
+            interaction.payload.secretProposal &&
+            inlineSecretProposalIds.has(interaction.payload.secretProposal.proposalId)
+          ) &&
           !(coordinatorEnabled && interaction.kind === "suggest_tasks") &&
           !shouldHideInteractionCard(interaction),
       )
@@ -3436,7 +3463,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
       });
     }
     return result;
-  }, [interactions, pendingRuntimeRequest, coordinatorEnabled]);
+  }, [interactions, pendingRuntimeRequest, coordinatorEnabled, inlineSecretProposalIds]);
   const { dismissedQuestionIds: dismissedInputIds, dismissQuestion: dismissInput } = useDismissedTaskQuestions(issueId, currentUserId);
   const isInputDismissed = useCallback((input: PendingComposerInput) =>
     input.kind === "durable"
@@ -3688,7 +3715,9 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     waitSummary: heldRunnerWaitSummary,
   });
   const tailHasFinal = Boolean(tailFinalResponse);
-  const waitAction = workingDot && !tailHasFinal ? <DotChatApprovalHint /> : externalWaitAction;
+  const dismissChatWait = (externalProvider === "openai_dot" || externalProvider === "grok_bot")
+    && (tailHasFinal || stoppingTail);
+  const waitAction = dismissChatWait ? null : workingDot ? <DotChatApprovalHint /> : externalWaitAction;
   const tailOpeningHeaderValue = useMemo(() => {
     if (!tailOpeningId || tailHasFinal || (!tailRunId && !optimisticRunnerStartup)) return null;
     return {
@@ -4572,11 +4601,12 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                         companyId={companyId}
                         activeTailRunId={tailRunId}
                         tail={
-                          tailRunId ||
-                          optimisticRunnerStartup ||
-                          bottomBlockerLinks || conversationMode ? (
-                            <>
-                              {tailRunId || optimisticRunnerStartup ? (
+                          <>
+                            {tailRunId ||
+                            optimisticRunnerStartup ||
+                            bottomBlockerLinks || conversationMode ? (
+                              <>
+                                {tailRunId || optimisticRunnerStartup ? (
                                 <div className="group/runner" data-testid="task-chat-live-transcript">
                                   <TaskChatShimmerScope items={tailItems}>
                                   {!tailOpeningId && <TaskChatRunnerHeader
@@ -4661,18 +4691,25 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                                   </TaskChatShimmerScope>
                                 </div>
                               ) : null}
-                              {liveRun && <DuetRunPickup activeRun={liveRun} liveRuns={liveRuns} agentMap={agentMap} stoppingRunId={props.stoppingRunId} />}
+                              {liveRun && <DuetRunPickup activeRun={liveRun} liveRuns={liveRuns} agentMap={agentMap} stoppingRunId={stoppingRunId} />}
                               {tailStartedTasks.length || tailMessagedTasks.length
                                 ? <StartedTaskRows tasks={tailStartedTasks} messaged={tailMessagedTasks} /> : null}
-                              {tailTaskCreationItems.map(item => item.kind === "interaction" ? (
-                                <div key={item.id} data-thread-anchor={item.id} data-thread-item-kind={item.kind} className="mt-4">
-                                  {renderInteraction(item)}
-                                </div>
-                              ) : null)}
-                              {bottomBlockerLinks}
-                              {conversationMode ? queuedMessages : null}
-                            </>
-                          ) : null
+                                {tailTaskCreationItems.map(item => item.kind === "interaction" ? (
+                                  <div key={item.id} data-thread-anchor={item.id} data-thread-item-kind={item.kind} className="mt-4">
+                                    {renderInteraction(item)}
+                                  </div>
+                                ) : null)}
+                                {bottomBlockerLinks}
+                                {conversationMode ? queuedMessages : null}
+                              </>
+                            ) : null}
+                            <TaskSuggestedSecretsCard
+                              companyId={companyId}
+                              issueId={issueId}
+                              onPendingProposalIdsChange={handleInlineSecretProposalIdsChange}
+                              className="mt-4"
+                            />
+                          </>
                         }
                         contentKey={`${autoFollowContentKey}:${historyRevealed}:${conversationMode ? `${queuedMessageQueue?.revision ?? ""}:${queuedMessageQueue?.entries.length ?? 0}` : ""}`}
                         className={isMobile ? undefined : "pt-3"}

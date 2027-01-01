@@ -111,6 +111,7 @@ import {
 } from "../components/IssueColumns";
 import { IssueFiltersPopover } from "../components/IssueFiltersPopover";
 import { InboxArchiveButton, IssueRow } from "../components/IssueRow";
+import { expiredAssignmentWarning } from "../components/ExpiredAssignmentWarning";
 import { SwipeToArchive } from "../components/SwipeToArchive";
 import { useInboxTouchedIssues } from "../hooks/useInboxTouchedIssues";
 import { useInboxMineIssues } from "../hooks/useInboxMineIssues";
@@ -409,6 +410,7 @@ export function FailedRunInboxRow({
   const issueId = readIssueIdFromRun(run);
   const issue = issueId ? issueById.get(issueId) ?? null : null;
   const interruption = issue?.interruption;
+  const retryWarning = interruption?.observedRunId === run.id ? expiredAssignmentWarning(interruption) : null;
   useSecondTick(interruption?.state === "retry_scheduled");
   const retrySeconds = Math.max(0, Math.ceil((Date.parse(interruption?.nextRetryAt ?? "") - Date.now()) / 1000));
   const displayError = isRetrying ? "Thinking"
@@ -517,6 +519,7 @@ export function FailedRunInboxRow({
           )}
         </div>
       </div>
+      {retryWarning && <p className="mt-1 text-sm">{retryWarning}</p>}
       <div className="mt-3 flex gap-2 sm:hidden">
         {retryAvailable && <Button
           type="button"
