@@ -1903,13 +1903,18 @@ function createBroker(db: Db) {
             .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
               inArray(heartbeatRuns.status, ["scheduled_retry", "queued", "running"])));
           return [...new Set([...active, ...waiting].map(row => row.runId))]
-            .map(runId => ({ runId, reason: "Claude Duet connection revoked" }));
+            .map(runId => ({ runId, provider: b.providerKind }));
         }
-        return active.map(({ runId }) => ({ runId, reason: "Dot connection revoked" }));
+        return active.map(({ runId }) => ({ runId, provider: b.providerKind }));
       }));
-      await Promise.all(runs.map(async ({ runId, reason }) => {
+      await Promise.all(runs.map(async ({ runId, provider }) => {
         await nativeBroker.revokeRun(runId);
-        await (await admissionHeartbeat(db)).cancelRun(runId, reason);
+        const heartbeat = await admissionHeartbeat(db);
+        if (provider === "claude_duet") {
+          await heartbeat.cancelRun(runId, "Claude Duet connection revoked", { suppressImmediateRecovery: true });
+        } else {
+          await heartbeat.cancelRun(runId, "Dot connection revoked");
+        }
       }));
     },
     async authorizingUserIdForBinding(snapshot: DotBindingSnapshot): Promise<string> {
