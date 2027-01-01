@@ -4116,17 +4116,17 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
   }
   const repoRoot = await runGit(["rev-parse", "--show-toplevel"], baseCwd);
   return withRepositoryWorktreeLock(repoRoot, () =>
-    restoreGitWorktree(input, realized, cwd, provisionCommand, repoRoot));
+    restoreGitWorktree(input, realized, cwd, baseCwd, provisionCommand, repoRoot));
 }
 
 async function restoreGitWorktree(
   input: Parameters<typeof ensurePersistedExecutionWorkspaceAvailable>[0],
   realized: RealizedExecutionWorkspace,
   cwd: string,
+  baseCwd: string,
   provisionCommand: string,
   repoRoot: string,
 ): Promise<RealizedExecutionWorkspace> {
-  const baseCwd = input.base.baseCwd.trim();
   const restoration = savedGitWorkspaceRestoration({ metadata: input.workspace.metadata, companyId: input.agent.companyId,
     workspaceId: input.workspace.id, cwd, baseCwd, repoUrl: input.workspace.repoUrl ?? input.base.repoUrl,
     branchName: input.workspace.branchName ?? null });
