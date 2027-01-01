@@ -1,6 +1,14 @@
-import type { Agent } from "@paperclipai/shared";
-import { describe, expect, it } from "vitest";
-import { buildSecretAgentUsage } from "./agent-secret-access";
+import type { Agent, CompanySecret } from "@paperclipai/shared";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { buildSecretAgentUsage, grantAgentsSecretAccess } from "./agent-secret-access";
+import { agentsApi } from "../../api/agents";
+
+vi.mock("../../api/agents", () => ({
+  agentsApi: {
+    get: vi.fn(),
+    update: vi.fn(),
+  },
+}));
 
 function agent(id: string, adapterConfig: Record<string, unknown>, status = "active"): Agent {
   return { id, name: id, status, adapterConfig } as unknown as Agent;
@@ -69,5 +77,73 @@ describe("buildSecretAgentUsage", () => {
     expect([...usage.bySecretId.values()].reduce((sum, list) => sum + list.length, 0)).toBe(totalBindings);
     expect(reads).toBeGreaterThanOrEqual(totalBindings);
     expect(reads).toBeLessThanOrEqual(limit);
+  });
+});
+
+describe("grantAgentsSecretAccess", () => {
+  const companySecret = { id: "secret-1", name: "OPENAI_API_KEY" } as unknown as CompanySecret;
+  const reference = { kind: "company" as const, secret: companySecret };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("grants multiple unique agents the secret under the specified env key", async () => {
+    vi.mocked(agentsApi.get).mockImplementation(async (agentId) =>
+      agent(agentId, { env: { EXISTING: { type: "plain", value: "1" } } }) as never,
+    );
+    vi.mocked(agentsApi.update).mockImplementation(async (agentId, payload) =>
+      agent(agentId, (payload.adapterConfig ?? {}) as Record<string, unknown>) as never,
+    );
+
+    const result = await grantAgentsSecretAccess({
+      companyId: "company-1",
+      agentIds: ["agent-1", "agent-2", "agent-1"],
+      envKey: "OPENAI_API_KEY",
+      reference,
+    });
+
+    expect(result.failed).toEqual([]);
+    expect(result.granted.map((entry) => entry.id)).toEqual(["agent-1", "agent-2"]);
+    expect(agentsApi.update).toHaveBeenCalledTimes(2);
+    expect(agentsApi.update).toHaveBeenCalledWith(
+      "agent-1",
+      {
+        adapterConfig: {
+          env: {
+            EXISTING: { type: "plain", value: "1" },
+            OPENAI_API_KEY: { type: "secret_ref", secretId: "secret-1" },
+          },
+        },
+        replaceAdapterConfig: true,
+      },
+      "company-1",
+    );
+  });
+
+  it("returns both granted and failed agents on partial failure without aborting other grants", async () => {
+    vi.mocked(agentsApi.get).mockImplementation(async (agentId) => {
+      if (agentId === "agent-conflict") {
+        return agent(agentId, { env: { OPENAI_API_KEY: { type: "plain", value: "existing" } } }) as never;
+      }
+      return agent(agentId, { env: {} }) as never;
+    });
+    vi.mocked(agentsApi.update).mockImplementation(async (agentId, payload) =>
+      agent(agentId, (payload.adapterConfig ?? {}) as Record<string, unknown>) as never,
+    );
+
+    const result = await grantAgentsSecretAccess({
+      companyId: "company-1",
+      agentIds: ["agent-ok", "agent-conflict"],
+      envKey: "OPENAI_API_KEY",
+      reference,
+    });
+
+    expect(result.granted.map((entry) => entry.id)).toEqual(["agent-ok"]);
+    expect(result.failed).toHaveLength(1);
+    expect(result.failed[0]!.agentId).toBe("agent-conflict");
+    expect((result.failed[0]!.error as Error).message).toContain(
+      "agent-conflict already has an env var named OPENAI_API_KEY.",
+    );
   });
 });
