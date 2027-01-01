@@ -40,6 +40,7 @@ import {
   runPaperclipScriptSchema,
   scriptDefinitionWithTools,
   scriptInputDigest,
+  scriptReadOnlyDenial,
   type ScriptExecutionEnvelope,
 } from "./run-paperclip-script.js";
 import { aiConnectionService } from "../ai-connections.js";
@@ -5655,7 +5656,7 @@ export class PaperclipRunnerToolAuthority {
           const currentReadOnly = effectiveReadOnly || current.workMode !== "standard";
           if (currentReadOnly && !await this.#isScriptToolCallReadOnly(innerTool, innerArgs)) {
             throw unprocessable(
-              `paperclip_runner_script_readonly_denied: Tool "${innerTool}" is not permitted in read-only mode.`,
+              scriptReadOnlyDenial(innerTool),
               { code: "paperclip_runner_script_readonly_denied" },
             );
           }
