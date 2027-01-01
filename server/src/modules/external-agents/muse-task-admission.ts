@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import {
+  activityLog,
   agentWakeupRequests,
   agents,
   heartbeatRuns,
@@ -9,7 +10,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type { AgentConnectionSubject, MuseCommand } from "@paperclipai/shared";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, isNull, or, sql } from "drizzle-orm";
 import { isCanonicalUuid } from "../../database-id-filter.js";
 import { conflict, forbidden, HttpError } from "../../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../../services/activity-log.js";
@@ -48,6 +49,56 @@ type TaskCommand = Extract<
   { command: "task.create" | "task.comment" | "task.update" | "work.request" | "turn.request" }
 >;
 
+function requestIdentity(id: string) {
+  const lower = id.toLowerCase();
+  return isCanonicalUuid(lower) ? lower : id;
+}
+
+function workReceiptCondition(binding: typeof bindings.$inferSelect, requestId: string) {
+  const key = agentWakeupRequests.idempotencyKey;
+  const prefix = `muse-work:${binding.id}:${binding.generation}:`;
+  if (!isCanonicalUuid(requestId)) return and(
+    eq(agentWakeupRequests.companyId, binding.companyId), eq(agentWakeupRequests.agentId, binding.agentId),
+    eq(key, prefix + requestId),
+  );
+  const variants = (digit: string) => new Set([digit, digit.toUpperCase()]);
+  const ranges = [];
+  for (const first of variants(requestId[0]!)) {
+    for (const second of variants(requestId[1]!)) {
+      const start = prefix + first + second;
+      ranges.push(sql`(${key} >= ${start} and ${key} < ${start + "g"})`);
+    }
+  }
+  return sql`${agentWakeupRequests.id} in (
+    select id from (
+      select ${agentWakeupRequests.id}, ${agentWakeupRequests.agentId} from ${agentWakeupRequests}
+      where ${agentWakeupRequests.companyId} = ${binding.companyId} and ${or(...ranges)}
+        and lower(${key}) = ${prefix + requestId}
+      offset 0
+    ) matching_keys where agent_id = ${binding.agentId} limit 2
+  )`;
+}
+
+async function originalMutationId(
+  tx: ExternalAdmissionTransaction,
+  subject: AgentConnectionSubject,
+  old: typeof idleReceipts.$inferSelect,
+  action: TaskCommand["command"],
+  issueId: string,
+) {
+  const [event, duplicate] = await tx.select({ id: sql<string | null>`${activityLog.details}->>'requestId'` })
+    .from(activityLog)
+    .innerJoin(idleReceipts, and(eq(idleReceipts.id, old.id), eq(idleReceipts.companyId, activityLog.companyId),
+      eq(idleReceipts.createdAt, activityLog.createdAt)))
+    .where(and(eq(activityLog.companyId, subject.companyId), eq(activityLog.agentId, subject.agentId),
+      eq(activityLog.actorType, "agent"), eq(activityLog.actorId, subject.agentId), eq(activityLog.action, `muse.${action}`),
+      eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId),
+      sql`${activityLog.details}->>'authorizingUserId' = ${subject.authorizingUserId}`))
+    .limit(2);
+  if (!duplicate && event?.id && requestIdentity(event.id) === old.requestId) return event.id;
+  return null;
+}
+
 class MuseAdmissionContended extends HttpError {
   constructor() {
     super(503, "Muse connection is busy. Retry with the same request ID.", {
@@ -77,9 +128,10 @@ export async function admitMuseTask(
 ): Promise<Record<string, unknown>> {
   const { connectionResource, subjectContext, directTask, taskUrl, heartbeat } = authority;
   const identity = museIdentity(db);
+  const requestId = requestIdentity(command.requestId);
   return command.command === "work.request" || command.command === "turn.request"
     ? requestWork(subject, command)
-    : idleMutation(subject, command);
+    : (await idleMutation(subject, command)).outcome;
 
   async function authorizeIdleMutation(s: AgentConnectionSubject) {
     const readSetupState = () =>
@@ -228,14 +280,15 @@ export async function admitMuseTask(
 
   async function idleMutation(
     s: AgentConnectionSubject,
-    c: Extract<MuseCommand, { command: "task.create" | "task.comment" | "task.update" | "work.request" }>,
+    input: Extract<MuseCommand, { command: "task.create" | "task.comment" | "task.update" | "work.request" }>,
     assignToSelf = false,
   ) {
     await authorizeIdleMutation(s);
-    const digest = externalOperationDigest(
-      "tool",
-      assignToSelf ? { command: c, assigneeAgentId: s.agentId } : { command: c },
-    );
+    const c = { ...input, requestId };
+    const digestFor = (id: string) => externalOperationDigest("tool", {
+      command: { ...c, requestId: id }, ...(assignToSelf ? { assigneeAgentId: s.agentId } : {}),
+    });
+    const digest = digestFor(requestId);
     const publications: ActivityPublication[] = [];
     const postCommitActions: IssuePostCommitAction[] = [];
     const result = await db.transaction(async (tx) => {
@@ -284,25 +337,29 @@ export async function admitMuseTask(
             ),
           );
         if (old) {
-          if (old.digest !== digest) throw conflict("Request ID reused with changed input.");
           if (old.companyId !== s.companyId || typeof old.outcome.issueId !== "string")
             throw forbidden("Invalid Muse receipt.");
-          await directTask(s, old.outcome.issueId, tx);
           const { _pendingWake, ...outcome } = old.outcome;
-          return { outcome, wake: readPendingMuseWake(_pendingWake, c.command, c.requestId, outcome) };
+          const wake = readPendingMuseWake(_pendingWake, c.command, requestId, outcome);
+          const matches = (id: string) => old.digest === (id === requestId ? digest : digestFor(id));
+          let savedId = wake?.requestId ?? requestId;
+          if (!wake && !matches(savedId)) {
+            const spellings = isCanonicalUuid(requestId) ? [input.requestId, requestId.toUpperCase()] : [input.requestId];
+            savedId = spellings.find(matches) ??
+              (c.command === "work.request" ? null : await originalMutationId(tx, s, old, c.command, old.outcome.issueId)) ??
+              requestId;
+          }
+          if (!matches(savedId))
+            throw conflict("Request ID reused with changed input.");
+          await directTask(s, old.outcome.issueId, tx);
+          return { outcome, wake, requestId: savedId, digest: old.digest };
         }
         // Older work requests predate the shared reservation. Do not let a
         // direct write or a turn reuse one of their durable scheduler keys.
         const [legacy] = await tx
           .select({ id: agentWakeupRequests.id })
           .from(agentWakeupRequests)
-          .where(
-            and(
-              eq(agentWakeupRequests.companyId, s.companyId),
-              eq(agentWakeupRequests.agentId, s.agentId),
-              eq(agentWakeupRequests.idempotencyKey, `muse-work:${b.id}:${b.generation}:${c.requestId}`),
-            ),
-          )
+          .where(workReceiptCondition(b, requestId))
           .limit(1);
         if (legacy) throw conflict("Request ID reused with changed input.");
         if (c.command === "work.request") {
@@ -319,7 +376,7 @@ export async function admitMuseTask(
               digest,
               outcome,
             });
-          return { outcome, wake: null };
+          return { outcome, wake: null, requestId, digest };
         }
         if (
           c.command === "task.update" ||
@@ -391,12 +448,13 @@ export async function admitMuseTask(
           },
           publications,
         );
-        return { outcome, wake };
+        return { outcome, wake, requestId, digest };
       });
     });
     publications.forEach(publishActivity);
     await executeIssuePostCommitActions(db, postCommitActions);
-    return resolveMuseDirectTaskOutcome(db, heartbeat, s, digest, result, (tx, wake) => authorizeWake(tx, s, wake));
+    const outcome = await resolveMuseDirectTaskOutcome(db, heartbeat, s, result.digest, result, (tx, wake) => authorizeWake(tx, s, wake));
+    return { outcome, requestId: result.requestId };
   }
   function assertWorkTarget(s: AgentConnectionSubject, issue: Pick<typeof issues.$inferSelect, "status" | "assigneeAgentId">) {
     if (issue.assigneeAgentId !== s.agentId || !["todo", "in_progress"].includes(issue.status)) {
@@ -408,24 +466,17 @@ export async function admitMuseTask(
     c: Extract<MuseCommand, { command: "work.request" | "turn.request" }>,
   ) {
     const { binding: b, agent } = await subjectContext(s);
-    const requestKey = `muse-work:${b.id}:${b.generation}:${c.requestId}`;
-    const requestDigest = externalOperationDigest("tool", { command: c });
-    const receipt = async () =>
-      (
-        await db
-          .select()
-          .from(agentWakeupRequests)
-          .where(
-            and(
-              eq(agentWakeupRequests.companyId, s.companyId),
-              eq(agentWakeupRequests.agentId, s.agentId),
-              eq(agentWakeupRequests.idempotencyKey, requestKey),
-            ),
-          )
-          .limit(1)
-      )[0];
+    const keyFor = (id: string) => `muse-work:${b.id}:${b.generation}:${id}`;
+    const digestFor = (id: string) => externalOperationDigest("tool", { command: { ...c, requestId: id } });
+    const condition = workReceiptCondition(b, requestId);
+    const receipt = async () => {
+      const [row, duplicate] = await db.select().from(agentWakeupRequests).where(condition).limit(2);
+      if (duplicate) throw conflict("Multiple Muse receipts match this request ID. Check the original runs in Paperclip.");
+      return row;
+    };
     const replay = async (row: typeof agentWakeupRequests.$inferSelect) => {
       const issueId = c.command === "work.request" ? c.issueId : row.payload?.issueId;
+      const savedId = row.payload?.museRequestId;
       if (
         typeof issueId !== "string" ||
         !isCanonicalUuid(issueId) ||
@@ -433,10 +484,11 @@ export async function admitMuseTask(
         row.requestedByActorType !== "agent" ||
         row.requestedByActorId !== s.agentId ||
         row.payload?.issueId !== issueId ||
-        row.payload?.museRequestId !== c.requestId ||
+        typeof savedId !== "string" || requestIdentity(savedId) !== requestId ||
+        row.idempotencyKey !== keyFor(savedId) ||
         row.payload?.museBindingId !== b.id ||
         row.payload?.museBindingGeneration !== b.generation ||
-        row.payload?.museRequestDigest !== requestDigest
+        row.payload?.museRequestDigest !== digestFor(savedId)
       )
         throw conflict("Request ID reused with changed input.");
       const task = await directTask(s, issueId);
@@ -483,11 +535,13 @@ export async function admitMuseTask(
             true,
           )
         : await idleMutation(s, c);
-    const issueId = String(reservation.issueId);
+    const issueId = String(reservation.outcome.issueId);
     const concurrent = await receipt();
     if (concurrent) return replay(concurrent);
     const issue = await directTask(s, issueId);
     assertWorkTarget(s, issue);
+    const requestKey = keyFor(reservation.requestId);
+    const requestDigest = digestFor(reservation.requestId);
     const hex = createHash("sha256").update(requestKey).digest("hex");
     const receiptId = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-${((parseInt(hex[16]!, 16) & 3) | 8).toString(16)}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
     try {
@@ -500,7 +554,7 @@ export async function admitMuseTask(
         reason: "issue_assigned",
         payload: {
           issueId,
-          museRequestId: c.requestId,
+          museRequestId: reservation.requestId,
           museBindingId: b.id,
           museBindingGeneration: b.generation,
           museRequestDigest: requestDigest,
@@ -515,7 +569,7 @@ export async function admitMuseTask(
           companyId: s.companyId,
           agentId: s.agentId,
           issueId,
-          requestId: c.requestId,
+          requestId: reservation.requestId,
           idempotencyKey: requestKey,
           requestedAt: new Date(),
           bindingId: b.id,

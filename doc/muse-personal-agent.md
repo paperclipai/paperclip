@@ -149,6 +149,11 @@ If the server reaches its scan limit, narrow the search text.
 | “Find a reviewer and put this in Backlog” | On a verified v11 installation, use `person.list`, `agent.list` or `project.list`. Clarify ambiguous names before you use `task.create` or `task.update`. |
 | “Research release risks and save a report” | Start managed work with `turn.request`, which creates an assigned intake, or use `work.request` for an eligible task already assigned to Muse. |
 
+If a response is lost, retry the same task change or work request with the
+original request UUID and unchanged inputs. Letter case in that UUID does
+not start new work. A failed or cancelled run keeps its original receipt.
+If older records conflict, check the original task and run before continuing.
+
 A lookup returns current facts and a task link. It starts no task, run,
 workspace or wake. Direct changes need no extra intake. Client 10 supports
 creation and comments. With client 11, assigning an eligible Todo can
