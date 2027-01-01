@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { Agent } from "@paperclipai/shared";
 import type { ActiveRunForIssue } from "@/api/heartbeats";
 import { duetPickupPrompt, DUET_ADDRESS, DUET_PICKUP_DESCRIPTION, DUET_PROMPT_AGENT, DUET_URL } from "@/lib/duet-setup-prompt";
+import { duetPickupBlocker, hasDuetPickupInstructions } from "@/lib/duet-run";
 import { issueRunQueueOrder } from "@/lib/issueActiveRun";
 import { Link } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
@@ -9,12 +10,6 @@ import { agentDetailHref } from "@/pages/agent-detail-navigation";
 import { AgentSetupPrompt } from "./AgentSetupPrompt";
 
 type PickupRun = Pick<ActiveRunForIssue, "id" | "agentId" | "status" | "startedAt" | "execution">;
-
-function pickupBlocker(run: PickupRun) {
-  if (run.execution?.cause === "duet_offer_expired") return "Claude Duet offer expired.";
-  if (run.execution?.cause === "duet_task_access") return "Check task access for Claude Duet.";
-  return null;
-}
 
 function PickupRow({ run, agentRef, multiple }: { run: PickupRun; agentRef: string; multiple: boolean }) {
   const expiresAt = run.execution?.manualPickupExpiresAt;
@@ -31,7 +26,7 @@ function PickupRow({ run, agentRef, multiple }: { run: PickupRun; agentRef: stri
     setExpired(true);
     return false;
   };
-  const blocker = pickupBlocker(run);
+  const blocker = duetPickupBlocker(run);
   return <div className="space-y-1">
     <p>{expired ? "The pickup window closed. Refresh Paperclip to check this run."
       : run.execution?.nextAction ?? blocker ?? "Ask Claude Duet to collect this work."}</p>
@@ -59,10 +54,7 @@ export function DuetRunPickup({ activeRun, liveRuns = [], agentMap, stoppingRunI
 }) {
   const runs = liveRuns.filter(run => run.id !== activeRun?.id);
   if (activeRun) runs.unshift(activeRun);
-  const waiting = runs.filter(run => run.id !== stoppingRunId && run.execution &&
-    (run.execution.manualPickup === "claude_duet" || pickupBlocker(run)) &&
-    ((run.status === "queued" && !run.startedAt && run.execution.phase === "queued") ||
-      (run.status === "running" && run.execution.phase === "waiting_for_provider")));
+  const waiting = runs.filter(run => run.id !== stoppingRunId && hasDuetPickupInstructions(run));
   if (!waiting.length) return null;
   waiting.sort((a, b) => issueRunQueueOrder(a) - issueRunQueueOrder(b));
   return <div className="space-y-2 text-xs text-muted-foreground">
