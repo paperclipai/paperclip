@@ -2,9 +2,11 @@ import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  agentRuntimeState,
   agents,
   assets,
   companies,
+  companyMemberships,
   createDb,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   heartbeatRunEvents,
@@ -14,8 +16,13 @@ import {
   issueRelations,
   issues,
   issueWorkProducts,
+  type Db,
 } from "@paperclipai/db";
 import type { AttentionItem } from "@paperclipai/shared";
+import { attentionService } from "../services/attention.js";
+import { blockedWorkCountMap } from "../services/attention-blocked-work-counts.js";
+import { type AuthorizationActor } from "../services/authorization.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import {
   blockingIssueMap,
   issueImageMap,
@@ -31,7 +38,11 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
+import {
+  captureClientQueries,
+  explainGenericPlan,
+  explainGenericPlanTree,
+} from "./helpers/query-plan.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 
@@ -687,5 +698,133 @@ describe.skipIf(!support.supported)("R28 attention presentation, recovery lane, 
           !q.query.includes("_shared_active_wakes"),
       ),
     ).toBe(false);
+  });
+
+  it("queries agents once per authenticated attention feed read and collapses multi-hop blockedWorkCountMap traversal into 1 metered SQL statement", async () => {
+    const isolatedCompanyId = randomUUID();
+    const workerId = randomUUID();
+    const erroredAgentId = randomUUID();
+    const privateAgentId = randomUUID();
+    const viewerUserId = `viewer-${randomUUID()}`;
+    const otherOwnerId = `other-${randomUUID()}`;
+
+    await db.insert(companies).values({ id: isolatedCompanyId, name: "AGB Co", issuePrefix: "AGB" });
+    await db.insert(companyMemberships).values([
+      { companyId: isolatedCompanyId, principalType: "user", principalId: viewerUserId, status: "active", membershipRole: "member" },
+      { companyId: isolatedCompanyId, principalType: "user", principalId: otherOwnerId, status: "active", membershipRole: "owner" },
+    ]);
+    await db.insert(agents).values([
+      { id: workerId, companyId: isolatedCompanyId, name: "Public Worker", role: "engineer", status: "idle", adapterType: "process" },
+      { id: erroredAgentId, companyId: isolatedCompanyId, name: "Errored Bot", role: "engineer", status: "error", errorReason: "adapter_crash", adapterType: "process" },
+      {
+        id: privateAgentId, companyId: isolatedCompanyId, name: "Private Bot", role: "engineer",
+        status: "error", errorReason: "private_crash", visibility: "private",
+        privacyOwnerUserId: otherOwnerId, createdByUserId: otherOwnerId, adapterType: "process",
+      },
+    ]);
+    await db.insert(agentRuntimeState).values({
+      agentId: erroredAgentId, companyId: isolatedCompanyId, adapterType: "process",
+      sessionId: "sess-1", stateJson: {}, lastError: "Process exited with code 137",
+    });
+
+    const mkIssue = async (identifier: string, status: string, extra: Partial<typeof issues.$inferInsert> = {}) => {
+      const id = randomUUID();
+      await db.insert(issues).values({ id, companyId: isolatedCompanyId, identifier, title: identifier, status, ...extra });
+      return id;
+    };
+    const failedIssueId = await mkIssue("AGB-FAIL-1", "in_progress", { assigneeUserId: viewerUserId });
+    const publicFailedRunId = randomUUID();
+    const privateFailedRunId = randomUUID();
+    await db.insert(heartbeatRuns).values([
+      { id: publicFailedRunId, companyId: isolatedCompanyId, agentId: workerId, scopeKind: "issue", issueId: failedIssueId, status: "failed", error: "Public failed", errorCode: "adapter_failed" },
+      { id: privateFailedRunId, companyId: isolatedCompanyId, agentId: privateAgentId, scopeKind: "issue", issueId: failedIssueId, status: "failed", error: "Private failed", errorCode: "adapter_failed" },
+    ]);
+    await db.insert(heartbeatRunEvents).values([
+      { companyId: isolatedCompanyId, agentId: workerId, runId: publicFailedRunId, seq: 1, eventType: "lifecycle", message: "Bounded retry exhausted after 4 scheduled attempts" },
+      { companyId: isolatedCompanyId, agentId: privateAgentId, runId: privateFailedRunId, seq: 1, eventType: "lifecycle", message: "Bounded retry exhausted after 4 scheduled attempts" },
+    ]);
+
+    const r1 = await mkIssue("AGB-R1", "blocked", { assigneeUserId: viewerUserId });
+    const r2 = await mkIssue("AGB-R2", "blocked", { assigneeUserId: viewerUserId });
+    const d1 = await mkIssue("AGB-D1", "blocked");
+    const d2 = await mkIssue("AGB-D2", "blocked");
+    const d3 = await mkIssue("AGB-D3", "todo");
+    const c4 = await mkIssue("AGB-C4", "in_progress", { parentId: d3 });
+    await mkIssue("AGB-C5", "todo", { parentId: c4 });
+    const doneDep = await mkIssue("AGB-DONE", "done");
+    const hiddenDep = await mkIssue("AGB-HID", "todo", { hiddenAt: new Date() });
+
+    await db.insert(issueRelations).values([
+      { companyId: isolatedCompanyId, issueId: r1, relatedIssueId: d1, type: "blocks" },
+      { companyId: isolatedCompanyId, issueId: d1, relatedIssueId: d2, type: "blocks" },
+      { companyId: isolatedCompanyId, issueId: d2, relatedIssueId: d3, type: "blocks" },
+      { companyId: isolatedCompanyId, issueId: d3, relatedIssueId: d2, type: "blocks" },
+      { companyId: isolatedCompanyId, issueId: r2, relatedIssueId: d2, type: "blocks" },
+      { companyId: isolatedCompanyId, issueId: r1, relatedIssueId: doneDep, type: "blocks" },
+      { companyId: isolatedCompanyId, issueId: d1, relatedIssueId: hiddenDep, type: "blocks" },
+    ]);
+
+    const viewerActor: AuthorizationActor = {
+      type: "board", userId: viewerUserId, source: "cloud_tenant", companyIds: [isolatedCompanyId], isInstanceAdmin: false,
+    };
+
+    const singleConnDb = createDb(database.connectionString, { maxConnections: 1 });
+    const meter = meterDatabaseStatements(singleConnDb, database.connectionString);
+    try {
+      await singleConnDb.$client.unsafe("ANALYZE issues, issue_relations, agents, heartbeat_runs");
+
+      // Meter blockedWorkCountMap directly: 5-hop DAG + children + cycle executes 1 statement / 1 wait (vs 9 pre-fix).
+      const walkMeterBefore = meter.read();
+      const { result: directCounts, queries: walkQueries } = await captureClientQueries(singleConnDb, () =>
+        blockedWorkCountMap(singleConnDb as unknown as Db, isolatedCompanyId, [r1, r2]),
+      );
+      const walkMeterAfter = meter.read();
+      expect(walkMeterAfter.statements - walkMeterBefore.statements).toBe(1);
+      expect(walkMeterAfter.waits - walkMeterBefore.waits).toBe(1);
+      expect(directCounts.get(r1)).toBe(5);
+      expect(directCounts.get(r2)).toBe(4);
+      expect(walkQueries).toHaveLength(1);
+
+      // Capped fallback path (`walkRowCapOverride: 2`) must return identical per-root counts.
+      const fallbackCounts = await blockedWorkCountMap(singleConnDb as unknown as Db, isolatedCompanyId, [r1, r2], {
+        walkRowCapOverride: 2,
+      });
+      expect(fallbackCounts).toEqual(directCounts);
+
+      const genericWalkTree = await explainGenericPlanTree(singleConnDb, walkQueries[0]!);
+      const genericWalkBuffers = Number(genericWalkTree["Shared Hit Blocks"] ?? 0) + Number(genericWalkTree["Shared Read Blocks"] ?? 0);
+      expect(genericWalkBuffers).toBeLessThan(200);
+
+      // Meter full authenticated feed read across root + transaction clients.
+      const svc = attentionService(singleConnDb as unknown as Db);
+      const feedMeterBefore = meter.read();
+      const { result: feed, queries: feedQueries } = await captureClientQueries(singleConnDb, () =>
+        svc.list(isolatedCompanyId, { userId: viewerUserId, actor: viewerActor, view: "all" }),
+      );
+      const feedMeterAfter = meter.read();
+      const feedStatements = feedMeterAfter.statements - feedMeterBefore.statements;
+      expect(feedStatements).toBeGreaterThan(0);
+      expect(feedStatements).toBeLessThanOrEqual(45);
+
+      const errorCards = feed.items.filter((item) => item.sourceKind === "agent_error_alert");
+      expect(errorCards.map((item) => item.subject.id)).toEqual([erroredAgentId]);
+      expect(errorCards[0]?.detail).toMatchObject({ kind: "agent_error", failureReasonExcerpt: "adapter_crash" });
+
+      const failedCards = feed.items.filter((item) => item.sourceKind === "failed_run");
+      expect(failedCards.map((item) => item.subject.id)).toEqual([publicFailedRunId]);
+
+      const r1Card = feed.items.find((item) => item.sourceKind === "blocker_attention" && item.subject.id === r1);
+      const r2Card = feed.items.find((item) => item.sourceKind === "blocker_attention" && item.subject.id === r2);
+      expect(r1Card?.detail).toMatchObject({ kind: "blocker", blockedTaskCount: 5 });
+      expect(r2Card?.detail).toMatchObject({ kind: "blocker", blockedTaskCount: 4 });
+
+      const standaloneAgentsQueries = feedQueries.filter(
+        (q) => /\bfrom "agents"(?:\s|$)/i.test(q.query) && !/\bheartbeat_runs\b/i.test(q.query),
+      );
+      expect(standaloneAgentsQueries).toHaveLength(1);
+    } finally {
+      meter.uninstall();
+      await singleConnDb.$client.end({ timeout: 1 });
+    }
   });
 });
