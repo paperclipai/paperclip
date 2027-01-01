@@ -98,6 +98,7 @@ export async function readIdleIncomingWakeProof(
   tx: Pick<Db, "select" | "execute">,
   input: {
     capabilities?: VerifiedIdleCapabilities;
+    domainDeadlines?: boolean;
     ownerId: string;
     receiverOwner: object;
     now?: () => number;
@@ -199,6 +200,8 @@ export async function readIdleIncomingWakeProof(
     if (!stackId || !capability.mcpOAuthProof) throw new Error("MCP wake challenge is missing");
     proof.mcp = await readIdleMcpSleepProof(tx, input.receiverOwner, { stackId, ownerId: input.ownerId,
       capabilityGeneration: capability.generation, challenge: capability.mcpOAuthProof.challenge, now: inspectionNow,
+      grokWake: input.domainDeadlines === true && input.capabilities?.deadlineCatalog === "domain_deadlines_v1"
+        && capability.mcpOAuthProof.grokBot === "runner-access-refresh-v1",
       brokerIdentitySnapshot: input.mcpBrokerIdentitySnapshot,
       budget: { beforeRead, check: () => { remaining(); } } });
     remaining();

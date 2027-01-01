@@ -2,7 +2,17 @@
 
 import { act, useMemo } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import type { Agent } from "@paperclipai/shared";
+import type { Agent, Issue } from "@paperclipai/shared";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router-dom";
+import { agentChatsApi } from "@/api/agentChats";
+import { issuesApi } from "@/api/issues";
+import { ApiError } from "@/api/client";
+import * as companyContext from "@/context/CompanyContext";
+import { __liveUpdatesTestUtils } from "@/context/LiveUpdatesProvider";
+import { createConnectivityStore } from "@/lib/connectivity";
+import { createAppQueryClient } from "@/lib/query-client";
+import { queryKeys } from "@/lib/queryKeys";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   MinichatProvider,
@@ -11,8 +21,9 @@ import {
   useMinichat,
 } from "@/context/MinichatContext";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
+import { ThemeProvider } from "@/context/ThemeContext";
 import { saveExperimentalMinichat } from "@/lib/experimental-minichat";
-import { orderMinichatAgents } from "./MinichatHost";
+import { MinichatHost, minichatMessages, orderMinichatAgents } from "./MinichatHost";
 import { MinichatWindow } from "./MinichatWindow";
 import { SentFromContextBadge } from "./SentFromContextBadge";
 import { toMinichatPageContextPayload, type MinichatPageContext } from "./types";
@@ -236,6 +247,98 @@ describe("MinichatProvider and SentFromContextBadge", () => {
       });
     }
     expect(sortCalls).toBe(1);
+  });
+
+  it.each([false, true])("refreshes the open minichat session divider after 41 later messages (retry: %s)", async retry => {
+    const connectivity = createConnectivityStore({ browserOnline: true });
+    const client = createAppQueryClient({ connectivity });
+    const chat = { id: "chat", companyId: "company", conversationAgentId: "agent" } as Issue;
+    client.setQueryData(queryKeys.auth.session, { user: { id: "reader" } });
+    client.setQueryData(queryKeys.agents.list("company"), [{ id: "agent", name: "Leo", status: "idle" }]);
+    vi.spyOn(companyContext, "useCompany").mockReturnValue({ selectedCompanyId: "company" } as ReturnType<typeof companyContext.useCompany>);
+    vi.spyOn(agentChatsApi, "ensure").mockResolvedValue(chat);
+    vi.spyOn(agentChatsApi, "list").mockResolvedValueOnce([chat]).mockResolvedValue([{ ...chat, conversationBoundaryCommentId: "reset" }]);
+    const queued = Array.from({ length: 41 }, (_, i) => ({
+      id: "q" + i, companyId: "company", issueId: "chat", body: "Question " + i, authorType: "user" as const,
+      authorUserId: "reader", authorAgentId: null, metadata: null, presentation: null,
+      createdAt: new Date(i + 2), updatedAt: new Date(i + 2),
+    })).reverse();
+    const reply = { ...queued[0]!, id: "reply", body: "Old answer", authorType: "agent" as const,
+      authorAgentId: "agent", authorUserId: null, createdAt: new Date(50) };
+    vi.spyOn(issuesApi, "listComments").mockResolvedValueOnce(queued.slice(0, 40)).mockResolvedValue([reply, ...queued.slice(0, 39)]);
+    const getComment = vi.spyOn(issuesApi, "getComment").mockResolvedValue({ ...queued[0]!, id: "reset", body: "/new", createdAt: new Date(1),
+      conversationSessionGeneration: 1, conversationSessionStartedAt: new Date(51) });
+    if (retry) getComment.mockRejectedValueOnce(new ApiError("Not found", 404, null));
+    let state: ReturnType<typeof useMinichat>;
+    function Host() {
+      state = useMinichat();
+      return <MinichatHost />;
+    }
+    root = createRoot(container);
+    try {
+      await act(async () => root!.render(<QueryClientProvider client={client}><ThemeProvider>
+        <MemoryRouter initialEntries={["/PAP/routines"]}><MinichatProvider><Host /></MinichatProvider></MemoryRouter>
+      </ThemeProvider></QueryClientProvider>));
+      await act(async () => state.openMinichat(SAMPLE_RECORD_CONTEXT, "company"));
+      const thread = () => container.querySelector('[data-testid="minichat-thread"]')?.textContent;
+      await vi.waitFor(() => expect(thread()).toContain("Question 40"));
+      await act(async () => {
+        __liveUpdatesTestUtils.invalidateActivityQueries(client, "company",
+          { entityType: "issue", entityId: "chat", action: "issue.conversation_session_started", actorType: "system" },
+          { userId: "reader", agentId: null }, { pathname: "/PAP/routines", isForegrounded: true });
+      });
+      if (retry) {
+        const retryButton = () => container.querySelector<HTMLButtonElement>('[role="alert"] button');
+        await vi.waitFor(() => expect(retryButton()?.textContent).toBe("Retry"));
+        expect(thread()).toContain("Old answer");
+        await act(async () => retryButton()!.click());
+      }
+      await vi.waitFor(() => expect(thread()).toMatch(/Old answer.*New session.*Question 2.*Question 40/s));
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(getComment).toHaveBeenCalledTimes(retry ? 2 : 1);
+    } finally {
+      await act(async () => root?.unmount());
+      root = null;
+      client.clear();
+      connectivity.dispose();
+    }
+  });
+
+  it("keeps the minichat session divider and send order with or without full chat batch and steering data", () => {
+    const input = { companyId: "company", issueId: "chat", authorType: "user" as const, authorUserId: "board",
+      authorAgentId: null, metadata: null, presentation: null, updatedAt: new Date(1), body: "Question" };
+    const comments = ["a", "b", "steer", "reset", "next"].map((id, i) => ({
+      ...input, id, createdAt: new Date(i + 1),
+      ...(id === "reset" ? { body: "/new", conversationSessionGeneration: 1, conversationSessionStartedAt: new Date(8) } : {}),
+    }));
+    const projected = comments.map((row, i) => i < 2
+      ? { ...row, consumedByRunId: "run", conversationAnchorAt: new Date(6), conversationAnchorSequence: 1 - i }
+      : row.id === "steer" ? { ...row, steeredIntoRunId: "run", conversationAnchorAt: new Date(7) } : row);
+    for (const rows of [comments, projected]) {
+      const messages = minichatMessages(rows.slice().reverse());
+      expect(messages.map(row => row.id)).toEqual(["a", "b", "steer", "reset", "next"]);
+      expect(messages.filter(row => row.sessionStart).map(row => row.id)).toEqual(["reset"]);
+    }
+  });
+
+  it("shows the same session divider in minichat even when the original question is outside the window", () => {
+    const message = (id: string, body: string, time: number) => ({
+      id, body, issueId: "issue", companyId: "company", authorType: "user" as const, authorUserId: "user",
+      authorAgentId: null, presentation: null, metadata: null, createdAt: new Date(time), updatedAt: new Date(time),
+    });
+    const messages = minichatMessages([
+      message("pending", "/new", 6),
+      { ...message("reply", "Earlier result", 4), authorType: "agent", authorAgentId: "agent", authorUserId: null },
+      message("after", "New request", 3),
+      { ...message("reset", "/new", 2), conversationSessionGeneration: 1, conversationSessionStartedAt: new Date(5) },
+    ]);
+    root = createRoot(container);
+    act(() => root!.render(<ThemeProvider><MinichatWindow open minimized={false} agents={[{ id: "agent", name: "Leo" } as Agent]}
+      activeAgentId="agent" onSelectAgent={vi.fn()} context={SAMPLE_RECORD_CONTEXT} messages={messages}
+      onSendMessage={vi.fn()} onMinimizeChange={vi.fn()} onClose={vi.fn()} reducedMotion /></ThemeProvider>));
+    const text = container.querySelector('[data-testid="minichat-thread"]')?.textContent;
+    expect(text).toMatch(/Earlier result.*New session.*New request.*\/new/s);
+    expect(text?.match(/\/new/g)).toHaveLength(1);
   });
 
   it("renders MinichatWindow without a composer context chip, prevents horizontal scroll, and hides/disables dragging on mobile", () => {

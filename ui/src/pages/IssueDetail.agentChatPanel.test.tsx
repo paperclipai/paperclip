@@ -761,19 +761,47 @@ describe("AgentChat desktop side panel toggle", () => {
     expect(panelText()).toContain("Tasks created from this conversation will appear here.");
   });
 
+  const setEditorValue = async (value: string) => {
+    await vi.waitFor(() => expect(container.querySelector('[data-testid="mock-markdown-editor"]')).not.toBeNull());
+    const editor = container.querySelector<HTMLTextAreaElement>('[data-testid="mock-markdown-editor"]')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    await act(async () => {
+      setter.call(editor, value);
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  };
+
+  it("keeps separate chat rows while an identical second /new is being saved", async () => {
+    testState.issue = CHAT_ISSUE;
+    const sent = new Date(Date.now() - 300).toISOString();
+    testState.comments = [{
+      id: "first-reset", companyId: COMPANY_ID, issueId: CHAT_ISSUE.id, authorType: "user", authorAgentId: null,
+      authorUserId: testState.userId, body: "/new", clientRequestId: "first", createdAt: sent, updatedAt: sent,
+    }];
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    testState.postCommentDelay = () => pending;
+    const anchors = () => Array.from(container.querySelectorAll('[data-thread-anchor]'))
+      .filter(row => row.textContent?.includes("/new")).map(row => row.getAttribute("data-thread-anchor"));
+    await renderChat(CHAT_ISSUE);
+    expect(anchors()).toEqual(["first-reset"]);
+    await setEditorValue("/new");
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click());
+    const waiting = anchors();
+    try {
+      expect(waiting).toEqual(["first-reset", expect.stringMatching(/^optimistic-/)]);
+    } finally {
+      await act(async () => release());
+    }
+    await flush();
+    expect(anchors().sort()).toEqual(waiting.sort());
+  });
+
   it("lets the user stop a just-sent chat message before liveRuns arrives while typing a follow-up draft", async () => {
     let releaseCommentPost!: () => void;
     testState.issue = CHAT_ISSUE;
     testState.postCommentDelay = () => new Promise<void>((resolve) => { releaseCommentPost = resolve; });
     await renderChat(CHAT_ISSUE);
-    const setEditorValue = async (value: string) => {
-      const editor = container.querySelector<HTMLTextAreaElement>('[data-testid="mock-markdown-editor"]')!;
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
-      await act(async () => {
-        setter.call(editor, value);
-        editor.dispatchEvent(new Event("input", { bubbles: true }));
-      });
-    };
     await setEditorValue("That's so ineffective. It");
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click();
@@ -819,14 +847,6 @@ describe("AgentChat desktop side panel toggle", () => {
 
     // Render an unsaved draft conversation (issue=null => agentChatDraft with id="chat:<agentId>").
     await renderChat(null);
-    const setEditorValue = async (value: string) => {
-      const editor = container.querySelector<HTMLTextAreaElement>('[data-testid="mock-markdown-editor"]')!;
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
-      await act(async () => {
-        setter.call(editor, value);
-        editor.dispatchEvent(new Event("input", { bubbles: true }));
-      });
-    };
     await setEditorValue("Half-finished first message");
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click();

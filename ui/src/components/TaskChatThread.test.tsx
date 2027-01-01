@@ -246,6 +246,36 @@ it("opens the agent's chat from a task and settings from the direct chat", () =>
   expect(link()).toBe("/agents/agent-id/overview");
 });
 
+it("keeps a late corrected reply before a queued session divider with and without live run anchors", () => {
+  const at = (second: number) => new Date(2026, 0, 1, 10, 0, second);
+  const input = (id: string, body: string, second: number) => ({
+    id, body, companyId: "company", issueId: "chat", authorType: "user" as const,
+    authorAgentId: null, authorUserId: "board", presentation: null, metadata: null,
+    createdAt: at(second), updatedAt: at(second),
+  });
+  const response = (id: string, body: string, second: number) => ({
+    ...input(id, body, second), authorType: "agent" as const, authorAgentId: "agent", authorUserId: null,
+    createdByRunId: id, replyToCommentId: "question",
+  });
+  const question = input("question", "First request", 1);
+  const correction = input("correction", "Use cedar", 2);
+  const reset = { ...input("reset", "/new", 3), conversationSessionGeneration: 1, conversationSessionStartedAt: at(7) };
+  const next = input("later", "Second request", 4);
+  const prior = response("old", "Cedar result", 6);
+  const current = response("current", "Cobalt result", 9);
+  const show = (comments: ComponentProps<typeof TaskChatThread>["comments"]) =>
+    render(<TaskChatThread conversationMode comments={comments} onAdd={async () => {}} />);
+  show([{ ...question, conversationAnchorAt: at(5) }, correction, input("reset", "/new", 3), next]);
+  expect(container.textContent).toMatch(/First request.*Use cedar.*\/new.*Second request/s);
+  expect(container.textContent).not.toContain("New session");
+  show([{ ...question, conversationAnchorAt: at(5) }, correction, { ...reset, conversationAnchorAt: at(7) }, next, prior]);
+  expect(container.textContent).toMatch(/First request.*Use cedar.*Cedar result.*New session.*Second request/s);
+  show([question, correction, reset, next, current]);
+  expect(container.textContent).toMatch(/New session.*Second request.*Cobalt result/s);
+  show([question, correction, reset, next, prior, current]);
+  expect(container.textContent).toMatch(/First request.*Use cedar.*Cedar result.*New session.*Second request.*Cobalt result/s);
+});
+
 describe.each(["legacy", "native"] as const)("historical %s system status", (runtimeMode) => {
   const run = (id: string, status: string, minute: number) => ({
     runId: id, status, runtimeMode, agentId: "agent", agentName: "Assistant",
@@ -2903,6 +2933,10 @@ describe("TaskChatThread runtime transcript selection", () => {
       expect(container.textContent).toContain("No recent Muse detector check");
       expect(container.textContent).not.toContain("hasn’t offered");
       expect(container.textContent).toContain("request or safety notice");
+      show("muse_claimed", "Acceptance unconfirmed");
+      expect(container.textContent).toContain("Acceptance unconfirmed");
+      expect(container.textContent).not.toMatch(/Working|inspect the original|pickup --brief|request or safety notice/);
+      expect(advice()).toHaveLength(0);
       for (const ms of [600_000, 686_000]) {
         vi.setSystemTime(start + ms);
         show("muse_offer_expiring", "Waiting for Runner to confirm Muse offer expiry");
@@ -2915,6 +2949,42 @@ describe("TaskChatThread runtime transcript selection", () => {
       await act(async () => { stop!.click(); });
       expect(onCancelRun).toHaveBeenCalledOnce();
     } finally { vi.useRealTimers(); }
+  });
+
+  it.each([
+    { conversationMode: false, adapterType: "paperclip_runner" },
+    { conversationMode: true, adapterType: "paperclip_runner" },
+    { conversationMode: true, adapterType: "" },
+  ])("guides inspection of a presented Muse offer until Stop (chat: $conversationMode, adapter: $adapterType)", async ({ conversationMode, adapterType }) => {
+    const run = { ...nativeRunningRun(), adapterType };
+    const muse = museRunnerAgent(run.agentId);
+    const onCancelRun = vi.fn(async () => {});
+    const onAdd = vi.fn(async () => {});
+    const show = (stopping: boolean) => renderThread({
+      comments: [], onAdd, onCancelRun, conversationMode, issueStatus: "in_progress",
+      agentMap: new Map([[muse.id, muse]]), activeRun: { ...run, execution: {
+        phase: stopping ? "finishing" : "waiting_for_provider", canStop: !stopping,
+        cause: stopping ? "muse_stopping" : "muse_offer_presented",
+        label: stopping ? "Stopping in Paperclip" : "Awaiting Muse acceptance",
+        lastConfirmedActivityAt: new Date(Date.now() - 341_000).toISOString(), retryAt: null, attempt: 1, maxAttempts: 3,
+        recoveryOwner: null, nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
+      } },
+    });
+    show(false);
+    expect(container.textContent).toContain("Awaiting Muse acceptance");
+    expect(container.textContent).toContain("Paperclip can’t confirm delivery");
+    expect(container.textContent).toContain("inspect the original offer");
+    expect(container.textContent).not.toMatch(/pickup --brief|paused for review|detector check/);
+    expect(container.querySelector('a[href="https://muse.ai"]')?.textContent).toBe("Muse’s main chat");
+    const stop = () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]');
+    await act(async () => { stop()!.click(); });
+    show(true);
+    expect(container.textContent).toContain("Stopping in Paperclip");
+    expect(container.textContent).not.toMatch(/Working|inspect the original|pickup --brief/);
+    expect(container.querySelector('a[href="https://muse.ai"]')).toBeNull();
+    expect(stop()).toBeNull();
+    expect(onCancelRun).toHaveBeenCalledOnce();
+    expect(onAdd).not.toHaveBeenCalled();
   });
 
   it("offers Muse connection links for queued personal chats and delayed pickup", async () => {
