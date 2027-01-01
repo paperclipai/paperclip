@@ -85,6 +85,17 @@ export interface HeartbeatSchedulingDependencies
   getSchedulingSuppression: (fresh?: boolean) => Promise<{ suppressed: boolean; reason?: string | null }>;
 }
 
+// The agent that dispatchClaimedIssueMonitor wakes: the pending reviewer for a
+// provider-quota monitor on a task in review, otherwise the assignee.
+function issueMonitorTargetAgentIdSql() {
+  const participant = sql`${issues.executionState} -> 'currentParticipant'`;
+  return sql<string>`coalesce(case when ${issues.status} = 'in_review'
+    and ${issues.executionPolicy} -> 'monitor' ->> 'serviceName' = ${PROVIDER_QUOTA_MONITOR_SERVICE_NAME}
+    and ${issues.executionState} ->> 'status' = 'pending'
+    and ${participant} ->> 'type' = 'agent'
+    then ${participant} ->> 'agentId' end, ${issues.assigneeAgentId}::text)`;
+}
+
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
@@ -1107,7 +1118,7 @@ export function createHeartbeatScheduling(
           eligibleDeferredMonitorCondition(now),
           isNull(issues.assigneeUserId),
           sql`${issues.assigneeAgentId} is not null`,
-          agentIds ? inArray(issues.assigneeAgentId, agentIds) : undefined,
+          agentIds ? inArray(issueMonitorTargetAgentIdSql(), agentIds) : undefined,
           inArray(issues.status, ["in_progress", "in_review"]),
           or(
             isNull(issues.monitorWakeRequestedAt),
@@ -1206,7 +1217,7 @@ export function createHeartbeatScheduling(
       .where(and(eq(companies.status, "active"), noActiveNativeMonitorRun(),
         sql`${issues.monitorNextCheckAt} is not null`, nextIssueMonitorWhereCondition(),
         isNull(issues.assigneeUserId),
-        scope.agentIds ? inArray(issues.assigneeAgentId, scope.agentIds) : undefined,
+        scope.agentIds ? inArray(issueMonitorTargetAgentIdSql(), scope.agentIds) : undefined,
         sql`${issues.assigneeAgentId} is not null`, inArray(issues.status, ["in_progress", "in_review"])));
 
     return row?.at == null ? null : new Date(row.at).getTime();

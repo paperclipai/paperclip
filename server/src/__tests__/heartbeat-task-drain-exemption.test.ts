@@ -20,6 +20,7 @@ import {
   issueComments,
   issues,
 } from "@paperclipai/db";
+import { PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -176,6 +177,31 @@ describeEmbeddedPostgres("task drain with exempt agents", () => {
     expect(result.enqueued).toBe(1);
     expect(await runsFor(exempt.agentId)).toEqual([{ status: "succeeded", invocationSource: "timer" }]);
     expect(await runsFor(held.agentId)).toEqual([]);
+  }, 30_000);
+
+  it("keeps a reviewer's quota monitor due when only the reviewer is exempt", async () => {
+    const companyId = await seedCompany();
+    const worker = await seedAgentWithIssue(companyId, "Worker");
+    const reviewer = await seedAgentWithIssue(companyId, "Reviewer");
+    const nextCheckAt = new Date(Date.now() + 60 * 60_000);
+    await db.update(issues).set({
+      status: "in_review",
+      monitorNextCheckAt: nextCheckAt,
+      executionPolicy: { monitor: { nextCheckAt: nextCheckAt.toISOString(), serviceName: PROVIDER_QUOTA_MONITOR_SERVICE_NAME } },
+      executionState: { status: "pending", currentParticipant: { type: "agent", agentId: reviewer.agentId } },
+    }).where(eq(issues.id, worker.issueId));
+    const heartbeat = heartbeatService(db);
+
+    startTaskDrain({ exemptAgentIds: [reviewer.agentId] });
+    expect(await heartbeat.nextIssueMonitorAt()).toBe(nextCheckAt.getTime());
+    stopTaskDrain();
+    startTaskDrain({ exemptAgentIds: [worker.agentId] });
+    expect(await heartbeat.nextIssueMonitorAt()).toBeNull();
+
+    // A monitor of any other service wakes the assignee.
+    await db.update(issues).set({ executionPolicy: { monitor: { nextCheckAt: nextCheckAt.toISOString(), serviceName: "github" } } })
+      .where(eq(issues.id, worker.issueId));
+    expect(await heartbeat.nextIssueMonitorAt()).toBe(nextCheckAt.getTime());
   }, 30_000);
 
   it("reports the exempt agents and leaves their live runs out of the drain's run count", async () => {

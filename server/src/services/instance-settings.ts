@@ -995,15 +995,5 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         .then((rows) => rows.map((row) => row.id));
       return isDatabaseTransaction(db) ? read() : retryIdempotentDatabaseOperation(read);
     },
-
-    /** The company of each named agent that exists. */
-    listAgentCompanies: async (agentIds: string[]): Promise<Map<string, string>> =>
-      agentIds.length === 0
-        ? new Map()
-        : db
-          .select({ id: agents.id, companyId: agents.companyId })
-          .from(agents)
-          .where(inArray(agents.id, agentIds))
-          .then((rows) => new Map(rows.map((row) => [row.id, row.companyId]))),
   };
 }

@@ -32,6 +32,7 @@ import {
   publishActivity,
   type ActivityPublication,
 } from "../services/index.js";
+import { listAgentCompanies } from "../services/agent-companies.js";
 import { environmentService } from "../services/environments.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
 import { assertBoard, assertBoardOrgAccess, getActorInfo } from "./authz.js";
@@ -337,7 +338,7 @@ export function instanceSettingsRoutes(
       return exemptAgentIds;
     }
     const memberCompanyIds = new Set(req.actor.companyIds ?? []);
-    const agentCompanies = await svc.listAgentCompanies(exemptAgentIds);
+    const agentCompanies = await listAgentCompanies(db, exemptAgentIds);
     return exemptAgentIds.filter(id => memberCompanyIds.has(agentCompanies.get(id) ?? ""));
   };
 
@@ -426,7 +427,7 @@ export function instanceSettingsRoutes(
         // this transaction commits, so a failed write leaves the live
         // drain untouched and there is no partial state to roll back.
         // Each company's audit row names only that company's exempt agents.
-        const agentCompanies = await svc.listAgentCompanies(computed.exemptAgentIds ?? []);
+        const agentCompanies = await listAgentCompanies(db, computed.exemptAgentIds ?? []);
         const companyExemptAgentIds = (companyId: string) =>
           (computed.exemptAgentIds ?? []).filter(id => agentCompanies.get(id) === companyId);
         const postCommitActivityPublications: ActivityPublication[] = [];

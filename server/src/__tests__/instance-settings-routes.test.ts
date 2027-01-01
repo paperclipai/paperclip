@@ -7,6 +7,9 @@ import { hoistModuleGraph } from "./helpers/hoist-module-graph.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 
 const mockAssertAgentsReadyForEnvironmentChange = vi.hoisted(() => vi.fn(async () => {}));
+const mockListAgentCompanies = vi.hoisted(() => vi.fn());
+vi.mock("../services/agent-companies.js", () => ({ listAgentCompanies: mockListAgentCompanies }));
+
 const mockInstanceSettingsService = vi.hoisted(() => ({
   get: vi.fn(),
   getGeneral: vi.fn(),
@@ -15,7 +18,6 @@ const mockInstanceSettingsService = vi.hoisted(() => ({
   updateGeneral: vi.fn(),
   updateExperimental: vi.fn(),
   listCompanyIds: vi.fn(),
-  listAgentCompanies: vi.fn(),
 }));
 const mockHeartbeatService = vi.hoisted(() => ({
   computeTaskDrain: vi.fn(),
@@ -131,8 +133,8 @@ describe("instance settings routes", () => {
     mockInstanceSettingsService.updateGeneral.mockReset();
     mockInstanceSettingsService.updateExperimental.mockReset();
     mockInstanceSettingsService.listCompanyIds.mockReset();
-    mockInstanceSettingsService.listAgentCompanies.mockReset();
-    mockInstanceSettingsService.listAgentCompanies.mockResolvedValue(new Map());
+    mockListAgentCompanies.mockReset();
+    mockListAgentCompanies.mockResolvedValue(new Map());
     mockHeartbeatService.computeTaskDrain.mockReset();
     mockHeartbeatService.applyTaskDrain.mockReset();
     mockHeartbeatService.stopTaskDrain.mockReset();
@@ -1239,7 +1241,7 @@ describe("instance settings routes", () => {
       const ownAgentId = "5a1d2c9e-7f3b-4c1e-9d2a-0b8e6f4a3c21";
       const otherAgentId = "8c3e4b1a-2d5f-4e6a-9b7c-1f0e2d3c4b5a";
       mockHeartbeatService.getTaskDrainStatus.mockReturnValue({ ...idleStatus, draining: true, exemptAgentIds: [ownAgentId, otherAgentId] });
-      mockInstanceSettingsService.listAgentCompanies.mockResolvedValue(new Map([[ownAgentId, "company-1"], [otherAgentId, "company-2"]]));
+      mockListAgentCompanies.mockResolvedValue(new Map([[ownAgentId, "company-1"], [otherAgentId, "company-2"]]));
       const member = await request(createApp(nonAdminActor)).get("/api/instance/task-drain").expect(200);
       expect(member.body.exemptAgentIds).toEqual([ownAgentId]);
       const admin = await request(createApp(adminActor)).get("/api/instance/task-drain").expect(200);
@@ -1250,7 +1252,7 @@ describe("instance settings routes", () => {
       const firstAgentId = "5a1d2c9e-7f3b-4c1e-9d2a-0b8e6f4a3c21";
       const secondAgentId = "8c3e4b1a-2d5f-4e6a-9b7c-1f0e2d3c4b5a";
       mockInstanceSettingsService.listCompanyIds.mockResolvedValue(["company-1", "company-2", "company-3"]);
-      mockInstanceSettingsService.listAgentCompanies.mockResolvedValue(new Map([[firstAgentId, "company-1"], [secondAgentId, "company-2"]]));
+      mockListAgentCompanies.mockResolvedValue(new Map([[firstAgentId, "company-1"], [secondAgentId, "company-2"]]));
       mockHeartbeatService.getTaskDrainStatus.mockReturnValue(idleStatus);
       mockHeartbeatService.computeTaskDrain.mockReturnValue({ startedAt: new Date(), expiresAt: null, exemptAgentIds: [firstAgentId, secondAgentId] });
       await request(createApp(adminActor)).post("/api/instance/task-drain")
