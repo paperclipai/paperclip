@@ -293,6 +293,153 @@ describe("isCodexTransientUpstreamError", () => {
     );
   });
 
+  it("extracts dated usage-limit reset times from stdout or stderr", () => {
+    const datedMessage = "You've hit your usage limit for GPT-5.3-Codex-Spark. Switch to another model now, or try again at Nov 5th, 2026 2:04 AM.";
+    const now = new Date(2026, 10, 4, 12, 0);
+    const expected = new Date(2026, 10, 5, 2, 4).getTime();
+    for (const input of [{ stdout: datedMessage }, { stderr: datedMessage }]) {
+      expect(isCodexProviderQuotaError(input)).toBe(true);
+      expect(extractCodexRetryNotBefore(input, now)?.getTime()).toBe(expected);
+    }
+  });
+
+  it("prefers the current provider error over a quoted dated reset in tool output", () => {
+    const now = new Date(2026, 10, 4, 22, 0);
+    const quoted =
+      "You've hit your usage limit for GPT-5.3-Codex-Spark. Switch to another model now, or try again at Nov 5th, 2026 2:04 AM.";
+    const stdout = [
+      JSON.stringify({ type: "item.completed", item: { type: "command_execution", aggregated_output: quoted } }),
+      JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: quoted } }),
+    ].join("\n");
+    const errorMessage =
+      "You've hit your usage limit for GPT-5.3-Codex-Spark. Switch to another model now, or try again at 11:31 PM.";
+
+    expect(extractCodexRetryNotBefore({ stdout, errorMessage }, now)?.getTime()).toBe(
+      new Date(2026, 10, 4, 23, 31).getTime(),
+    );
+  });
+
+  it("ignores a dated reset quoted only in tool or agent output", () => {
+    const now = new Date(2026, 10, 4, 12, 0);
+    const quoted =
+      "You've hit your usage limit for GPT-5.3-Codex-Spark. Switch to another model now, or try again at Nov 5th, 2026 2:04 AM.";
+    const stdout = [
+      JSON.stringify({ type: "item.completed", item: { type: "command_execution", aggregated_output: quoted } }),
+      JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: quoted } }),
+    ].join("\n");
+
+    expect(extractCodexRetryNotBefore({ stdout }, now)).toBeNull();
+  });
+
+  it("reads a dated reset from a protocol error event on stdout", () => {
+    const now = new Date(2026, 10, 4, 12, 0);
+    const stdout = JSON.stringify({
+      type: "error",
+      message:
+        "You've hit your usage limit for GPT-5.3-Codex-Spark. Switch to another model now, or try again at Nov 5th, 2026 2:04 AM.",
+    });
+
+    expect(extractCodexRetryNotBefore({ stdout }, now)?.getTime()).toBe(
+      new Date(2026, 10, 5, 2, 4).getTime(),
+    );
+  });
+
+  it.each([
+    {
+      description: "generic usage-limit message",
+      errorMessage: "You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Nov 5th, 2026 2:04 AM.",
+      expected: new Date(2026, 10, 5, 2, 4).getTime(),
+      now: new Date(2026, 10, 4, 12, 0),
+    },
+    {
+      description: "model-specific Codex-Spark message",
+      errorMessage: "You've hit your usage limit for GPT-5.3-Codex-Spark. Switch to another model now, or try again at Nov 5th, 2026 2:04 AM.",
+      expected: new Date(2026, 10, 5, 2, 4).getTime(),
+      now: new Date(2026, 10, 4, 12, 0),
+    },
+    {
+      description: "midnight (12 AM)",
+      errorMessage: "You've hit your usage limit for GPT-5.3-Codex-Spark. Switch to another model now, or try again at Nov 5th, 2026 12:04 AM.",
+      expected: new Date(2026, 10, 5, 0, 4).getTime(),
+      now: new Date(2026, 10, 4, 12, 0),
+    },
+    {
+      description: "noon (12 PM)",
+      errorMessage: "You've hit your usage limit. Try again at Nov 5th, 2026 12:04 PM.",
+      expected: new Date(2026, 10, 5, 12, 4).getTime(),
+      now: new Date(2026, 10, 4, 12, 0),
+    },
+    {
+      description: "valid leap day and full month name",
+      errorMessage: "You've hit your usage limit. Try again at February 29th, 2028 11:59 PM.",
+      expected: new Date(2028, 1, 29, 23, 59).getTime(),
+      now: new Date(2028, 1, 28, 12, 0),
+    },
+    {
+      description: "abbreviated month with period and omitted minutes",
+      errorMessage: "You've hit your usage limit. Try again at Sept. 5th, 2026 2 PM.",
+      expected: new Date(2026, 8, 5, 14, 0).getTime(),
+      now: new Date(2026, 8, 4, 12, 0),
+    },
+  ])("extracts dated usage-limit reset times from $description", ({ errorMessage, expected, now }) => {
+    expect(isCodexProviderQuotaError({ errorMessage })).toBe(true);
+    expect(extractCodexRetryNotBefore({ errorMessage }, now)?.getTime()).toBe(expected);
+  });
+
+  it("bounds dated resets to the future within 31 days", () => {
+    const now = new Date(2026, 10, 4, 12, 0);
+    const message = (dateTime: string) =>
+      "You've hit your usage limit. Try again at " + dateTime + ".";
+
+    expect(extractCodexRetryNotBefore({ errorMessage: message("Nov 5th, 2026 2:04 AM") }, now)?.getTime()).toBe(
+      new Date(2026, 10, 5, 2, 4).getTime(),
+    );
+    expect(extractCodexRetryNotBefore({ errorMessage: message("Dec 5th, 2026 12:00 PM") }, now)?.getTime()).toBe(
+      new Date(2026, 11, 5, 12, 0).getTime(),
+    );
+    expect(extractCodexRetryNotBefore({ errorMessage: message("Nov 3rd, 2026 2:04 AM") }, now)).toBeNull();
+    expect(extractCodexRetryNotBefore({ errorMessage: message("Dec 6th, 2026 2:04 AM") }, now)).toBeNull();
+  });
+
+  it.each([
+    { dateTime: "Feb 29th, 2027 2:04 AM", now: new Date(2027, 1, 1, 12, 0) },
+    { dateTime: "Apr 31st, 2026 2:04 AM", now: new Date(2026, 3, 1, 12, 0) },
+    { dateTime: "Nov 0th, 2026 2:04 AM", now: new Date(2026, 9, 30, 12, 0) },
+    { dateTime: "Nov 32nd, 2026 2:04 AM", now: new Date(2026, 10, 20, 12, 0) },
+    { dateTime: "Nov 5th, 2026 0:04 AM", now: new Date(2026, 10, 4, 12, 0) },
+    { dateTime: "Nov 5th, 2026 13:04 AM", now: new Date(2026, 10, 4, 12, 0) },
+    { dateTime: "Nov 5th, 2026 2:60 AM", now: new Date(2026, 10, 4, 12, 0) },
+    { dateTime: "Nov 5th, 2026 2:4 AM", now: new Date(2026, 10, 4, 12, 0) },
+    { dateTime: "Nov 5th, 2026 2:04 XM", now: new Date(2026, 10, 4, 12, 0) },
+    { dateTime: "Nov 5th, 2026 2:04", now: new Date(2026, 10, 4, 12, 0) },
+    { dateTime: "Novembork 5th, 2026 2:04 AM", now: new Date(2026, 10, 4, 12, 0) },
+    // `new Date(99, ...)` maps year 99 to 1999; anchor `now` close to that
+    // rollover so the calendar-year guard, not the window, rejects the input.
+    { dateTime: "Nov 5th, 0099 2:04 AM", now: new Date(1999, 10, 4, 12, 0) },
+  ])("rejects invalid dated usage-limit reset $dateTime", ({ dateTime, now }) => {
+    const errorMessage = "You've hit your usage limit for GPT-5.3-Codex-Spark. Switch to another model now, or try again at " + dateTime + ".";
+    expect(isCodexProviderQuotaError({ errorMessage })).toBe(true);
+    expect(extractCodexRetryNotBefore({ errorMessage }, now)).toBeNull();
+  });
+
+  it.each([
+    { clockTime: "12:04 AM", hour: 0, minute: 4 },
+    { clockTime: "12:04 PM", hour: 12, minute: 4 },
+    { clockTime: "11:31 PM", hour: 23, minute: 31 },
+  ])("preserves clock-only usage-limit reset $clockTime", ({ clockTime, hour, minute }) => {
+    const errorMessage = "You've hit your usage limit for GPT-5.3-Codex-Spark. Switch to another model now, or try again at " + clockTime + ".";
+    expect(extractCodexRetryNotBefore({ errorMessage }, new Date(2026, 10, 5, 0, 0))?.getTime()).toBe(
+      new Date(2026, 10, 5, hour, minute).getTime(),
+    );
+  });
+
+  it("preserves clock-only next-day rollover", () => {
+    const errorMessage = "You've hit your usage limit for GPT-5.3-Codex-Spark. Switch to another model now, or try again at 11:31 PM.";
+    expect(extractCodexRetryNotBefore({ errorMessage }, new Date(2026, 10, 5, 23, 59))?.getTime()).toBe(
+      new Date(2026, 10, 6, 23, 31).getTime(),
+    );
+  });
+
   it("extracts the retry time from the subscription usage-limit wording", () => {
     // ChatGPT Plus wording reported in #15613: no model name, no
     // "switch to another model" clause, and a zone-less local reset clock.
