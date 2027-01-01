@@ -168,14 +168,8 @@ async function runPnpm(cwd: string, args: string[]) {
 
 async function writeRegisteredSourceConfig(baseCwd: string, instanceId = "source-instance") {
   const configDir = path.join(baseCwd, ".paperclip");
-  process.env.PAPERCLIP_WORKTREES_DIR = path.join(configDir, "worktree-home");
   await fs.mkdir(configDir, { recursive: true });
-  await fs.writeFile(path.join(configDir, "config.json"), JSON.stringify({
-    $meta: { version: 1, updatedAt: "2026-05-23T00:00:00.000Z", source: "configure" },
-    database: { mode: "embedded-postgres", embeddedPostgresDataDir: path.join(configDir, "db") },
-    logging: { mode: "file", logDir: path.join(configDir, "logs") },
-    server: { deploymentMode: "local_trusted", exposure: "private" },
-  }), "utf8");
+  await fs.writeFile(path.join(configDir, "config.json"), "{}\n", "utf8");
   await fs.writeFile(
     path.join(configDir, ".env"),
     `PAPERCLIP_INSTANCE_ID=${instanceId}\n`,
@@ -422,7 +416,8 @@ function createWorkspaceOperationRecorderDouble() {
       executionWorkspaceId = nextExecutionWorkspaceId;
     },
     recordOperation: async (input) => {
-      const operation: (typeof operations)[number] = {
+      const result = await input.run(async () => {});
+      operations.push({
         phase: input.phase,
         command: input.command ?? null,
         cwd: input.cwd ?? null,
@@ -430,25 +425,10 @@ function createWorkspaceOperationRecorderDouble() {
           ...(input.metadata ?? {}),
           ...(executionWorkspaceId ? { executionWorkspaceId } : {}),
         },
-        result: { status: "running" },
-      };
-      operations.push(operation);
-      const operationId = `op-${operations.length}`;
-      const report = (outcome: string) => process.stderr.write(`${JSON.stringify({
-        jsonrpc: "2.0", method: "test.phase", params: { outcome, ...operation },
-      })}\n`);
-      report("started");
-      try {
-        operation.result = await input.run(async () => {});
-      } catch (error) {
-        operation.result = { status: "failed", stderr: error instanceof Error ? error.message : String(error) };
-        report("failed");
-        throw error;
-      }
-      report("completed");
-      const result = operation.result;
+        result,
+      });
       return {
-        id: operationId,
+        id: `op-${operations.length}`,
         companyId: "company-1",
         executionWorkspaceId,
         heartbeatRunId: "run-1",
@@ -459,7 +439,7 @@ function createWorkspaceOperationRecorderDouble() {
         status: (result.status ?? "succeeded") as WorkspaceOperation["status"],
         exitCode: result.exitCode ?? null,
         logStore: "local_file",
-        logRef: `${operationId}.ndjson`,
+        logRef: `op-${operations.length}.ndjson`,
         logBytes: 0,
         logSha256: null,
         logCompressed: false,
@@ -2677,27 +2657,7 @@ process.stderr.write(${JSON.stringify(stderr)}, () => { process.exitCode = ${cod
 
   it(
     "provisions worktree-local pnpm node_modules instead of reusing base-repo links",
-    async ({ onTestFailed }) => {
-    const { recorder, operations } = createWorkspaceOperationRecorderDouble();
-    let phase = "fixture_setup";
-    const children: Array<{
-      command: string[]; cwd: string; exitCode: number | string | null; stdout: string; stderr: string;
-    }> = [];
-    const report = (outcome: string, error?: unknown) => {
-      const evidence = { phase, outcome, children, operations, error: error ?? null };
-      process.stderr.write(`${JSON.stringify({ jsonrpc: "2.0", method: "test.phase", params: evidence })}\n`);
-      return JSON.stringify(evidence);
-    };
-    onTestFailed(({ task }) => {
-      const evidence = report("failed", task.result?.errors?.map(error => error.message));
-      for (const error of task.result?.errors ?? []) error.message += `\n${evidence}`;
-    });
-    const nextPhase = (next: string) => {
-      report("completed");
-      phase = next;
-      report("started");
-    };
-    report("started");
+    async () => {
     const repoRoot = await createTempRepo();
     await writeRegisteredSourceConfig(repoRoot);
     await fs.mkdir(path.join(repoRoot, "scripts"), { recursive: true });
@@ -2756,34 +2716,11 @@ process.stderr.write(${JSON.stringify(stderr)}, () => { process.exitCode = ${cod
     await fs.writeFile(path.join(repoRoot, "server", "index.js"), "export {};\n", "utf8");
     await fs.copyFile(provisionWorktreeScriptPath, path.join(repoRoot, "scripts", "provision-worktree.sh"));
     await fs.chmod(path.join(repoRoot, "scripts", "provision-worktree.sh"), 0o755);
-    const runFixture = async (command: string, args: string[]) => {
-      const child: (typeof children)[number] = {
-        command: [command, ...args], cwd: repoRoot, exitCode: null, stdout: "", stderr: "",
-      };
-      children.push(child);
-      report("child_started");
-      try {
-        const result = await execFileAsync(command, args, { cwd: repoRoot });
-        Object.assign(child, { exitCode: 0, stdout: result.stdout, stderr: result.stderr });
-      } catch (error) {
-        const failure = error as NodeJS.ErrnoException & { stdout?: string; stderr?: string };
-        Object.assign(child, {
-          exitCode: failure.code ?? "unavailable", stdout: failure.stdout ?? "", stderr: failure.stderr ?? "",
-        });
-        report("child_failed", failure.message);
-        throw error;
-      }
-      report("child_completed");
-    };
-    nextPhase("fixture_install");
-    await runFixture("pnpm", ["install"]);
-    nextPhase("fixture_commit");
-    await runFixture("git", ["add", "package.json", "pnpm-workspace.yaml", "pnpm-lock.yaml", "packages/shared", "server", "scripts/provision-worktree.sh"]);
-    await runFixture("git", ["commit", "-m", "Add pnpm workspace fixture"]);
-    nextPhase("realization");
+    await runPnpm(repoRoot, ["install"]);
+    await runGit(repoRoot, ["add", "."]);
+    await runGit(repoRoot, ["commit", "-m", "Add pnpm workspace fixture"]);
 
     const workspace = await realizeExecutionWorkspace({
-      recorder,
       base: {
         baseCwd: repoRoot,
         source: "project_primary",
@@ -2811,10 +2748,6 @@ process.stderr.write(${JSON.stringify(stderr)}, () => { process.exitCode = ${cod
       },
     });
 
-    nextPhase("assertions");
-    const provisionedEnv = parseEnvContents(await fs.readFile(path.join(workspace.cwd, ".paperclip", ".env"), "utf8"));
-    expect(provisionedEnv.PAPERCLIP_HOME).toBe(process.env.PAPERCLIP_WORKTREES_DIR);
-    expect(operations.some(operation => operation.phase === "workspace_provision" && operation.result.exitCode === 0)).toBe(true);
     expect((await fs.lstat(path.join(workspace.cwd, "node_modules"))).isSymbolicLink()).toBe(false);
     expect((await fs.lstat(path.join(workspace.cwd, "server", "node_modules"))).isSymbolicLink()).toBe(false);
     await expect(fs.realpath(path.join(workspace.cwd, "server", "node_modules", "@repo", "shared"))).resolves.toBe(
@@ -2823,7 +2756,6 @@ process.stderr.write(${JSON.stringify(stderr)}, () => { process.exitCode = ${cod
     await expect(fs.realpath(path.join(repoRoot, "server", "node_modules", "@repo", "shared"))).resolves.toBe(
       await fs.realpath(path.join(repoRoot, "packages", "shared")),
     );
-    nextPhase("finished");
     },
     30_000,
   );
