@@ -173,8 +173,12 @@ missing discovery document. See [OpenAI's authentication guidance](https://devel
 ## Assignment protocol
 
 Events contain mailbox references. A successful webhook only records delivery.
-If an assignment still awaits acceptance 45 seconds after delivery, Paperclip
-sends one reminder with a fresh mailbox cursor for the same assignment.
+If an assignment still needs acceptance 45 seconds after delivery, Paperclip
+can send one reminder with a fresh mailbox cursor for the same assignment.
+If an acceptance is pending or its outcome is unknown, Paperclip waits and
+checks again every ten seconds until the offer or subscription expires.
+It also checks before sending or retrying a queued reminder. If Runner
+rejects the acceptance, a current offer can still receive its reminder.
 Dot drains `paperclip_dot_inbox` after its saved cursor. Process the mailbox
 references in order, including corrections and fences. Continue with
 `nextCursor` while a page contains 50 items and the cursor advances.
