@@ -217,6 +217,10 @@ acceptance with `paperclip_dot_operation_status` before executing tools.
 On the same controller, overlapping retries of one operation wait for its
 receipt without sending the command again. Background recovery can still
 resend a pending command with its original ID, including after a reconnect.
+During a server handoff, the server receiving a new command can notify
+the controller on another server after the reservation commits. A missed
+notification leaves the command available for periodic recovery. The
+client can still receive a pending receipt and should reuse its request ID.
 Neither a delivered webhook nor an inbox read starts work.
 
 For a low-risk direct text message from the pairing operator, the offered
