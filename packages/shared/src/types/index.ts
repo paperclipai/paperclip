@@ -1039,6 +1039,7 @@ export type {
   SecretProposalKind,
   SecretProposalStatus,
   SecretProposalAgentRef,
+  SecretProposalUserRef,
   SecretProposalIssueRef,
   SecretProposalView,
   ApproveSecretProposalInput,

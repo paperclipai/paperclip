@@ -745,7 +745,7 @@ export function TaskChatThreadView({
   useOffscreenRows(bodyRef, history);
   if (laneSlot && laneItems) {
     return <ProjectChatLaneRows slot={laneSlot} items={laneItems} itemTimes={itemTimes} header={header} tail={tail}
-      tailClassName={replayMask ? ANALYTICS_MASK_CLASS : undefined} />;
+      tailClassName={cn("empty:hidden", replayMask && ANALYTICS_MASK_CLASS)} />;
   }
   const body = (
     <div
@@ -765,7 +765,7 @@ export function TaskChatThreadView({
         </div>
       ) : null}
       {history}
-      {tail ? <div data-conversation-typography="" className={cn(tailSpacing, !streamlined && followsFastReply(visibleItems.at(-1)) && "-mt-5", replayMask && ANALYTICS_MASK_CLASS)}>{tail}</div> : null}
+      {tail ? <div data-conversation-typography="" className={cn("empty:hidden", tailSpacing, !streamlined && followsFastReply(visibleItems.at(-1)) && "-mt-5", replayMask && ANALYTICS_MASK_CLASS)}>{tail}</div> : null}
     </div>
   );
 
