@@ -1500,7 +1500,7 @@ export function routineRoutes(
     if (idempotencyScope != null && idempotencyScope !== "trigger" && idempotencyScope !== "routine") {
       throw badRequest("X-Paperclip-Idempotency-Scope must be trigger or routine");
     }
-    const result = await svc.firePublicTrigger(req.params.publicId as string, {
+    const classified = await svc.classifyTriggerFire(req.params.publicId as string, {
       sourceRunToken: req.header("x-paperclip-source-run-token"),
       idempotencyScope: idempotencyScope as "trigger" | "routine" | undefined,
       authorizationHeader: req.header("authorization"),
@@ -1512,7 +1512,25 @@ export function routineRoutes(
       rawBody: (req as { rawBody?: Buffer }).rawBody ?? null,
       payload: typeof req.body === "object" && req.body !== null ? req.body as Record<string, unknown> : null,
     });
-    res.status(202).json(result);
+    // Respond as soon as the delivery is classified (receipt committed, HMAC
+    // verified, dedupe applied) — dispatch continues asynchronously so sender
+    // timeouts and client disconnects can no longer roll back the receipt.
+    if ("error" in classified) throw classified.error;
+    if ("ignored" in classified) {
+      res.status(202).json({ status: "ignored", routineStarted: false, linkedIssueId: null });
+      return;
+    }
+    if (classified.testReceived) {
+      res.status(202).json({ status: "test_received", test: true, routineStarted: false, linkedIssueId: null });
+      return;
+    }
+    const inlineDispatch = svc.enqueueAcceptedFireDispatch(classified, {
+      idempotencyScope: idempotencyScope as "trigger" | "routine" | undefined,
+    });
+    // Queue overflow degraded to synchronous dispatch — await it so the
+    // response still reflects a completed dispatch (lossless fallback).
+    if (inlineDispatch) await inlineDispatch;
+    res.status(202).json({ status: "accepted", queued: inlineDispatch === null, triggerId: classified.trigger.id, test: false });
   });
 
   return router;

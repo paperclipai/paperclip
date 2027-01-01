@@ -6590,6 +6590,7 @@ registry.registerPath({
   path: "/api/routine-triggers/public/{publicId}/fire",
   tags: ["routines"],
   summary: "Fire a public routine trigger",
+  description: "Classifies the delivery (authentication, receipt, dedupe) and responds 202 before dispatching. Dispatch then runs asynchronously (queued: true) or inline when the dispatch queue is full (queued: false); the response body does not include dispatch results.",
   request: {
     params: z.object({ publicId: z.string() }),
     headers: z.object({

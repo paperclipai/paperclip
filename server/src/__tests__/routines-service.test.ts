@@ -2,7 +2,7 @@ import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database
 import { subscribeDatabaseWork } from "@paperclipai/db";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { createHmac, randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
@@ -596,6 +596,72 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
       expect(second.id).not.toBe(first.id);
       expect(f.wakeups).toHaveLength(2);
     }
+  });
+
+  it("answers classification before dispatch and keeps the receipt committed when async dispatch fails permanently", async () => {
+    vi.stubEnv("PAPERCLIP_FIRE_DISPATCH_RETRY_DELAYS_MS", "1,1,1");
+    const f = await seedFixture();
+    const configured = await f.svc.createTrigger(f.routine.id, { kind: "webhook", enabled: true, signingMode: "app_webhook", replayWindowSec: 300 }, { requester: null });
+    const classified = await f.svc.classifyTriggerFire(configured.trigger.publicId!, {
+      authorizationHeader: `Bearer ${configured.secretMaterial!.webhookSecret}`, payload: { event: "build.failed" },
+    });
+    if ("error" in classified || "ignored" in classified || classified.testReceived) throw new Error("expected an accepted delivery");
+    // Classification committed the receipt in its own transaction, before any dispatch.
+    const [triggerRow] = await db.select().from(routineTriggers).where(eq(routineTriggers.id, configured.trigger.id!));
+    expect(triggerRow!.lastWebhookDelivery).toMatchObject({ status: "received", test: false });
+
+    // Sabotage the assignee so every post-ACK dispatch attempt fails in
+    // assertAssignableAgent before any work is created.
+    await db.update(agents).set({ status: "terminated" }).where(eq(agents.id, f.agentId));
+
+    expect(f.svc.enqueueAcceptedFireDispatch(classified, { idempotencyScope: "trigger" })).toBeNull();
+    await vi.waitFor(async () => {
+      const [marker] = await db.select().from(activityLog)
+        .where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "routine.webhook_dispatch_failed")));
+      expect(marker).toBeTruthy();
+    }, { timeout: 15_000, interval: 100 });
+
+    // The receipt survived the dispatch failures and was recorded exactly once.
+    const received = await db.select().from(activityLog)
+      .where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "routine.webhook_received")));
+    expect(received).toHaveLength(1);
+    const [marker] = await db.select().from(activityLog)
+      .where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "routine.webhook_dispatch_failed")));
+    expect(marker!.entityType).toBe("routine");
+    expect(marker!.entityId).toBe(f.routine.id);
+    expect(marker!.details).toMatchObject({ triggerId: configured.trigger.id, attempts: 4, deliveryKeyPresent: false });
+    expect(String((marker!.details as { error?: string }).error ?? "")).not.toMatch(/webhookSecret|Bearer/);
+
+    // No work was created by the failed dispatch.
+    expect(await db.select().from(routineRuns).where(eq(routineRuns.routineId, f.routine.id))).toEqual([]);
+  });
+
+  it("keeps dispatch-failure markers from satisfying routine activity gates", async () => {
+    const { companyId, routine, svc } = await seedFixture();
+    const windowStart = new Date(Date.now() - 60_000);
+    const now = new Date();
+    await insertDispatchedRun({ companyId, routineId: routine.id, triggeredAt: windowStart });
+    const marker = (action: string) => ({
+      companyId,
+      actorType: "system",
+      actorId: "routine-webhook",
+      action,
+      entityType: "routine",
+      entityId: routine.id,
+      createdAt: new Date(windowStart.getTime() + 1_000),
+    });
+    await db.insert(activityLog).values(marker("routine.webhook_dispatch_failed"));
+    await expect(svc.evaluateActivityGate(activityGateRow(routine), now)).resolves.toMatchObject({
+      fire: false,
+      windowStart,
+      matchedActivity: null,
+    });
+    await db.delete(activityLog);
+    const [control] = await db.insert(activityLog).values(marker("issue.comment_added")).returning();
+    await expect(svc.evaluateActivityGate(activityGateRow(routine), now)).resolves.toMatchObject({
+      fire: true,
+      matchedActivity: { id: control!.id },
+    });
   });
 
   it("shares routine-scoped suppressed receipts across triggers without enqueuing work", async () => {

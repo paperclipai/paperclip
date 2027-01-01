@@ -118,6 +118,8 @@ const mockRoutineService = vi.hoisted(() => ({
   rotateTriggerSecret: vi.fn(),
   runRoutine: vi.fn(),
   firePublicTrigger: vi.fn(),
+  classifyTriggerFire: vi.fn(),
+  enqueueAcceptedFireDispatch: vi.fn(),
 }));
 
 const mockAnnotationService = vi.hoisted(() => ({
@@ -206,13 +208,65 @@ describe("routine routes", () => {
   it("forwards the Fireflies signature and exact raw JSON to the public handler", async () => {
     const app = await createApp({ type: "none" });
     const raw = '{ "event": "meeting.summarized", "meeting_id": "meeting-1", "timestamp": 1780000000000 }';
-    mockRoutineService.firePublicTrigger.mockResolvedValue({ status: "ignored", routineStarted: false });
+    const classified = {
+      routine: { id: "routine-1", companyId: "company-1" },
+      trigger: { id: "trigger-1" },
+      hmacReplayKey: null, deliveryKey: null, payload: JSON.parse(raw), createdByRunId: null,
+      meetingMetadata: true, testReceived: false,
+    };
+    mockRoutineService.classifyTriggerFire.mockResolvedValue(classified);
+    let releaseDispatch!: () => void;
+    const dispatchGate = new Promise<void>((resolve) => { releaseDispatch = resolve; });
+    mockRoutineService.enqueueAcceptedFireDispatch.mockReturnValue(dispatchGate.then(() => undefined));
     const res = await request(app).post("/api/routine-triggers/public/fireflies-public/fire")
       .set("Content-Type", "application/json").set("X-Hub-Signature", "sha256=fixture").send(raw);
+    // The response arrives while dispatch is still pending: classification
+    // (receipt commit) precedes the ACK, dispatch follows asynchronously.
     expect(res.status).toBe(202);
-    expect(mockRoutineService.firePublicTrigger).toHaveBeenCalledWith("fireflies-public", expect.objectContaining({
+    expect(res.body).toEqual({ status: "accepted", queued: true, triggerId: "trigger-1", test: false });
+    expect(mockRoutineService.classifyTriggerFire).toHaveBeenCalledWith("fireflies-public", expect.objectContaining({
       firefliesSignatureHeader: "sha256=fixture", rawBody: Buffer.from(raw), payload: JSON.parse(raw),
     }));
+    expect(mockRoutineService.enqueueAcceptedFireDispatch).toHaveBeenCalledWith(classified, { idempotencyScope: undefined });
+    releaseDispatch();
+    await dispatchGate;
+  });
+
+  it("awaits inline dispatch on queue overflow and reports queued=false", async () => {
+    const app = await createApp({ type: "none" });
+    const classified = {
+      routine: { id: "routine-1", companyId: "company-1" },
+      trigger: { id: "trigger-2" },
+      hmacReplayKey: null, deliveryKey: null, payload: {}, createdByRunId: null, testReceived: false,
+    };
+    mockRoutineService.classifyTriggerFire.mockResolvedValue(classified);
+    let dispatchResolved = false;
+    mockRoutineService.enqueueAcceptedFireDispatch.mockImplementation(() => new Promise<void>((resolve) => {
+      setTimeout(() => { dispatchResolved = true; resolve(); }, 20);
+    }));
+    const res = await request(app).post("/api/routine-triggers/public/overflow-public/fire")
+      .set("Content-Type", "application/json").send("{}");
+    expect(res.status).toBe(202);
+    expect(res.body).toEqual({ status: "accepted", queued: false, triggerId: "trigger-2", test: false });
+    expect(dispatchResolved).toBe(true);
+  });
+
+  it("answers test receipts and ignored classifications without enqueueing dispatch", async () => {
+    const app = await createApp({ type: "none" });
+    mockRoutineService.classifyTriggerFire.mockResolvedValueOnce({ ignored: true });
+    let res = await request(app).post("/api/routine-triggers/public/ignored-public/fire")
+      .set("Content-Type", "application/json").send("{}");
+    expect(res.status).toBe(202);
+    expect(res.body).toEqual({ status: "ignored", routineStarted: false, linkedIssueId: null });
+    mockRoutineService.classifyTriggerFire.mockResolvedValueOnce({
+      routine: { id: "routine-1", companyId: "company-1" }, trigger: { id: "trigger-3" },
+      hmacReplayKey: null, deliveryKey: null, payload: {}, testReceived: true,
+    });
+    res = await request(app).post("/api/routine-triggers/public/test-public/fire")
+      .set("Content-Type", "application/json").send("{}");
+    expect(res.status).toBe(202);
+    expect(res.body).toEqual({ status: "test_received", test: true, routineStarted: false, linkedIssueId: null });
+    expect(mockRoutineService.enqueueAcceptedFireDispatch).not.toHaveBeenCalled();
   });
 
   beforeEach(async () => {
