@@ -2,6 +2,7 @@ import type { RequestHandler, Router } from "express";
 import type { Db } from "@paperclipai/db";
 import { dotPrincipalControlBodyParser, dotPrincipalControlRoutes, isDotPrincipalControlPost } from "./cloud-principal-http.js";
 
+export { canRetryExternalChatPreparation, externalChatPreparationStop, isExternalChatPreparationFailure, requiresExternalRetryFence } from "./chat-preparation-retry.js";
 export { museExternalAgents, withMuseQuestionGuidance } from "./muse.js";
 export {
   requestMusePickup, musePickupEligibility, authorizeSelectedClaim, selectedRunMatchesAgent, type SelectedQueuedRun,

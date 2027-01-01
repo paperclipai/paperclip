@@ -20,6 +20,7 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { MUSE_PUBLIC_ROUTES, MUSE_CLIENT_VERSION, MUSE_TASK_ACCESS_CLIENT_VERSION, type MuseCredentials } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { registerMusePickupCases } from "./helpers/muse-foreground-cases.js";
+import { preparationFailureFixture } from "./helpers/recovery-preparation-failure.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { captureTransactionQueries, explainGenericPlan } from "./helpers/query-plan.js";
 import { canStartNewExternalBotWork } from "../services/heartbeat/external-bot-admission.js";
@@ -92,6 +93,93 @@ describe("personal Muse control plane",()=>{
     return {...f,binding,ticket,oauth,client,verifier,input,authorizationUrl,tokenInput,tokens,subject};
   }
   registerMusePickupCases(async () => ({ db, ...await oauthFixture(true) }), oauthOrigin);
+  it.each(["recover", "exhaust", "stop preparing", "stop scheduled", "discard"] as const)("bounded Muse chat retry after a sandbox worker refusal (%s)", async action => {
+    const { company, agent, operatorId, binding } = await oauthFixture(true);
+    const companyId = company.id, agentId = agent.id;
+    const settings = instanceSettingsService(db);
+    const { enableAgentChat } = await settings.getExperimental();
+    const control = await preparationFailureFixture(db, agentId);
+    const stop = (runId: string): Promise<unknown> => heartbeat.cancelRun(runId, "Cancelled by a user", {
+      resultJson: { cancelledByActorType: "user", cancelledByUserId: operatorId },
+    });
+    const selection = vi.fn(async (runId: string) => { await stop(runId); });
+    const heartbeat = heartbeatService(db, { environmentRuntime: control.runtime, runtimeEnv: {}, beforeNativeRuntimeSelection: selection });
+    if (action !== "stop preparing") control.unblock();
+    try {
+      await settings.updateExperimental({ enableAgentChat: true });
+      await ensureHumanRoleDefaultGrants(db, { companyId, principalId: operatorId, membershipRole: "owner", grantedByUserId: operatorId });
+      await db.update(companies).set({ defaultResponsibleUserId: operatorId }).where(eq(companies.id, companyId));
+      await db.update(agents).set({ status: "idle", runtimeConfig: { heartbeat: { wakeOnDemand: true } } }).where(eq(agents.id, agentId));
+      const [chat] = await db.insert(issues).values({
+        companyId, assigneeAgentId: agentId, conversationAgentId: agentId, conversationUserId: operatorId,
+        createdByUserId: operatorId, responsibleUserId: operatorId, status: "in_progress", conversationState: "active",
+        title: "Sandbox start",
+      }).returning();
+      const issueId = chat.id;
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorUserId: operatorId, body: "One answer please" }).returning();
+      const wake = heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+        idempotencyKey: `conversation-comment:${comment.id}`, requestedByActorType: "user", requestedByActorId: operatorId,
+        payload: { issueId, commentId: comment.id }, contextSnapshot: { issueId, source: "issue.comment", wakeCommentId: comment.id } });
+      if (action === "stop preparing") {
+        await control.preparing.promise;
+        await db.update(heartbeatRuns).set({
+          resultJson: { executionCancellation: { state: "requested", requestedAt: new Date().toISOString() }, cancelledByActorType: "user" },
+        }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "running")));
+        control.unblock();
+      }
+      const source = await wake;
+      await heartbeat.drainActiveRunExecutions();
+      const runs = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)).orderBy(heartbeatRuns.createdAt);
+      const [failed, retry] = await runs();
+      if (action === "stop preparing") {
+        expect(retry).toBeUndefined();
+        expect(failed.resultJson?.executionCancellation).toBeDefined();
+        return;
+      }
+      expect(failed).toMatchObject({ id: source?.id, status: "failed", errorCode: "plugin_worker_unavailable", executionStage: "preparing",
+        runtimeMode: "legacy", nativeSessionId: null, runnerInstanceId: null, resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+      expect(await db.select().from(assignments).where(eq(assignments.bindingId, binding.id))).toHaveLength(0);
+      expect(retry).toMatchObject({ status: "scheduled_retry", retryOfRunId: failed.id, scheduledRetryAttempt: 1 });
+      expect(await executionProjectionForRun(db, companyId, retry.id)).toMatchObject({ phase: "retry_scheduled" });
+      const promote = () => heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 180000));
+      if (action === "recover") {
+        await control.useLocalEnvironment();
+        const results = await Promise.all([promote(), promote()]);
+        expect(results.flatMap(result => result.runIds)).toEqual([retry.id]);
+        await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+        await heartbeat.drainActiveRunExecutions();
+        expect(selection.mock.calls).toEqual([[retry.id]]);
+        expect(await runs()).toMatchObject([{ status: "failed" }, { status: "cancelled", nativeSessionId: null }]);
+        return;
+      }
+      if (action !== "exhaust") {
+        if (action === "stop scheduled") await stop(retry.id);
+        else await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, comment.id));
+        await promote();
+        await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+        await heartbeat.drainActiveRunExecutions();
+        expect(await runs()).toMatchObject([{ status: "failed" }, { status: "cancelled", startedAt: null }]);
+        expect((await promote()).runIds).not.toContain(retry.id);
+        return;
+      }
+      for (let i = 0; i < 2; i++) {
+        const results = await Promise.all([promote(), promote()]);
+        expect(results.flatMap(result => result.runIds)).toEqual([(await runs())[i + 1].id]);
+        await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+        await heartbeat.drainActiveRunExecutions();
+      }
+      expect((await runs()).map(run => [run.status, run.scheduledRetryAttempt])).toEqual([
+        ["failed", 0], ["failed", 1], ["failed", 2],
+      ]);
+      expect(control.call).not.toHaveBeenCalled();
+      expect(await db.select().from(assignments).where(eq(assignments.bindingId, binding.id))).toHaveLength(0);
+    } finally {
+      control.unblock();
+      await heartbeat.drainActiveRunExecutions();
+      await control.dispose();
+      await settings.updateExperimental({ enableAgentChat });
+    }
+  }, 30000);
   it("signals maintenance from real qualification, assignment, and OAuth revocation producers", async () => {
     const events: string[] = [];
     const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.museMaintenance, event => events.push(event));
