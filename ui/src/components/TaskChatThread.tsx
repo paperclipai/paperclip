@@ -3209,8 +3209,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const usesConnectionRouter = !!externalProvider && aiConnectionRouterBindingSchema.safeParse(tailAgent?.runtimeConfig?.aiConnection).success;
   const workingDot = externalProvider === "openai_dot" && conversationMode && tailStatus === "running"
     && liveRun?.adapterType === "paperclip_runner" && liveRun.execution?.phase === "working"
-    && connectionStatus === "online" && !usesConnectionRouter
-    && !stopPending && props.stoppingRunId !== liveRun.id;
+    && connectionStatus === "online" && !usesConnectionRouter;
   const queuedMuseConnection = tailStatus === "queued" && externalProvider === "muse"
     && (liveRun?.execution?.cause === "muse_receiver_wait" || liveRun?.execution?.cause === "muse_stop_wait");
   const queuedExternalChat = conversationMode && tailStatus === "queued" && !queuedMuseConnection
@@ -3261,7 +3260,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
               && connectionStatus === "online" && <> If there’s no notice, ask Muse to run <code>pickup --brief</code> with the paired Paperclip client and review this task before accepting.</>}
           </span>
         )}
-        {externalProvider === "openai_dot" && delayedExternalPickup && conversationMode && connectionStatus === "online" && !stopPending
+        {externalProvider === "openai_dot" && delayedExternalPickup && conversationMode && connectionStatus === "online"
           && companyId && issueId && currentUserId && liveRun?.agentId === tailAgent.id
           && tailAgent.companyId === companyId && liveRun.adapterType === "paperclip_runner" && (
           <DotRunPickup companyId={companyId} issueId={issueId} agentId={tailAgent.id} runId={liveRun.id} userId={currentUserId} />
@@ -3688,7 +3687,11 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     waitSummary: heldRunnerWaitSummary,
   });
   const tailHasFinal = Boolean(tailFinalResponse);
-  const waitAction = workingDot && !tailHasFinal ? <DotChatApprovalHint /> : externalWaitAction;
+  // The answer or a local stop can arrive before the run leaves its waiting state.
+  const stoppingTail = props.stoppingRunId ? props.stoppingRunId === liveRun?.id : stopPending;
+  const dismissChatWait = conversationMode && (externalProvider === "openai_dot" || externalProvider === "grok_bot")
+    && (tailHasFinal || stoppingTail);
+  const waitAction = dismissChatWait ? null : workingDot ? <DotChatApprovalHint /> : externalWaitAction;
   const tailOpeningHeaderValue = useMemo(() => {
     if (!tailOpeningId || tailHasFinal || (!tailRunId && !optimisticRunnerStartup)) return null;
     return {
