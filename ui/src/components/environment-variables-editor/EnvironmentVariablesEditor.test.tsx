@@ -1286,4 +1286,272 @@ describe("EnvironmentVariablesEditor", () => {
     // Extra reads across 4 keystrokes + choice selection must be O(1), not O(SECRET_COUNT).
     expect(nameReads - readsAfterInitialIndex).toBeLessThan(20);
   });
+
+  it("auto-fills KEY with the selected secret name when KEY is empty or whitespace-only", async () => {
+    const onChange = vi.fn();
+    const youtubeSecret = makeSecret("s-yt", { name: "YOUTUBE_PROXY_URL", key: "youtube_proxy_url" });
+    const githubSecret = makeSecret("s-gh", { name: "github-token", key: "github-token" });
+    render(
+      <EnvironmentVariablesEditor
+        value={{}}
+        secrets={[youtubeSecret, githubSecret]}
+        onChange={onChange}
+        onCreateSecret={async () => youtubeSecret}
+        startWithEmptyRow
+      />,
+    );
+
+    // Switch row 1 from Text to Organization secret while KEY is empty.
+    const sourceButton = container.querySelector<HTMLButtonElement>('button[aria-label="Value source"]')!;
+    pointerClick(sourceButton);
+    await flush();
+    const secretSourceItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes("Organization secret"),
+    )!;
+    pointerClick(secretSourceItem);
+    await flush();
+
+    // Pick YOUTUBE_PROXY_URL from the secret combobox.
+    const combobox = container.querySelector<HTMLElement>('[role="combobox"]')!;
+    combobox.focus();
+    await flush();
+    const ytOption = [...document.querySelectorAll<HTMLElement>("[cmdk-item]")].find((el) =>
+      el.textContent?.includes("YOUTUBE_PROXY_URL"),
+    )!;
+    ytOption.click();
+    await flush();
+
+    expect(nameInputs()[0]!.value).toBe("YOUTUBE_PROXY_URL");
+
+    // Add a second row, type whitespace-only into KEY, switch to Organization secret, and select github-token.
+    const addButton = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("Add variable"))!;
+    addButton.click();
+    await flush();
+    const secondNameInput = nameInputs()[1]!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    setter.call(secondNameInput, "   ");
+    secondNameInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await flush();
+
+    const secondSourceButton = container.querySelectorAll<HTMLButtonElement>('button[aria-label="Value source"]')[1]!;
+    pointerClick(secondSourceButton);
+    await flush();
+    const secretSourceItem2 = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes("Organization secret"),
+    )!;
+    pointerClick(secretSourceItem2);
+    await flush();
+
+    const secondCombobox = container.querySelectorAll<HTMLElement>('[role="combobox"]')[1]!;
+    secondCombobox.focus();
+    await flush();
+    const ghOption = [...document.querySelectorAll<HTMLElement>("[cmdk-item]")].find((el) =>
+      el.textContent?.includes("github-token"),
+    )!;
+    ghOption.click();
+    await flush();
+
+    expect(nameInputs()[1]!.value).toBe("GITHUB_TOKEN");
+
+    saveButton().click();
+    await flush();
+    expect(onChange).toHaveBeenLastCalledWith({
+      YOUTUBE_PROXY_URL: { type: "secret_ref", secretId: "s-yt", version: "latest" },
+      GITHUB_TOKEN: { type: "secret_ref", secretId: "s-gh", version: "latest" },
+    });
+  });
+
+  it("preserves a non-empty KEY when selecting or changing a secret", async () => {
+    const onChange = vi.fn();
+    const youtubeSecret = makeSecret("s-yt", { name: "YOUTUBE_PROXY_URL", key: "youtube_proxy_url" });
+    const githubSecret = makeSecret("s-gh", { name: "GITHUB_TOKEN", key: "github_token" });
+    render(
+      <EnvironmentVariablesEditor
+        value={{ CUSTOM_PROXY: { type: "secret_ref", secretId: "s-yt", version: "latest" } }}
+        secrets={[youtubeSecret, githubSecret]}
+        onChange={onChange}
+        onCreateSecret={async () => youtubeSecret}
+      />,
+    );
+
+    const combobox = container.querySelector<HTMLElement>('[role="combobox"]')!;
+    combobox.focus();
+    await flush();
+    const ghOption = [...document.querySelectorAll<HTMLElement>("[cmdk-item]")].find((el) =>
+      el.textContent?.includes("GITHUB_TOKEN"),
+    )!;
+    ghOption.click();
+    await flush();
+
+    expect(nameInputs()[0]!.value).toBe("CUSTOM_PROXY");
+    saveButton().click();
+    await flush();
+    expect(onChange).toHaveBeenLastCalledWith({
+      CUSTOM_PROXY: { type: "secret_ref", secretId: "s-gh", version: "latest" },
+    });
+  });
+
+  it("auto-fills empty KEY when creating a secret inline, and preserves non-empty KEY", async () => {
+    const onChange = vi.fn();
+    const createdSecret = makeSecret("s-new", { name: "youtube_proxy_url", key: "youtube_proxy_url" });
+    const createdSecret2 = makeSecret("s-new-2", { name: "other_secret", key: "other_secret" });
+    const onCreateSecret = vi
+      .fn<(name: string, value: string) => Promise<CompanySecret>>()
+      .mockResolvedValueOnce(createdSecret)
+      .mockResolvedValueOnce(createdSecret2);
+
+    render(
+      <EnvironmentVariablesEditor
+        value={{}}
+        secrets={[]}
+        onChange={onChange}
+        onCreateSecret={onCreateSecret}
+        startWithEmptyRow
+      />,
+    );
+
+    const sourceButton = container.querySelector<HTMLButtonElement>('button[aria-label="Value source"]')!;
+    pointerClick(sourceButton);
+    await flush();
+    const secretSourceItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes("Organization secret"),
+    )!;
+    pointerClick(secretSourceItem);
+    await flush();
+
+    const combobox = container.querySelector<HTMLElement>('[role="combobox"]')!;
+    combobox.focus();
+    await flush();
+    const createItem = [...document.querySelectorAll<HTMLElement>("[cmdk-item]")].find((el) =>
+      el.textContent?.includes("Create"),
+    )!;
+    createItem.click();
+    await flush();
+
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    const secretNameInput = document.querySelector<HTMLInputElement>('input[aria-label="Secret name"]')!;
+    const secretValueInput = document.querySelector<HTMLInputElement>('input[aria-label="Secret value"]')!;
+    setter.call(secretNameInput, "youtube_proxy_url");
+    secretNameInput.dispatchEvent(new Event("input", { bubbles: true }));
+    setter.call(secretValueInput, "http://proxy.internal:8080");
+    secretValueInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await flush();
+
+    const createSubmit = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes("Create & bind"),
+    )!;
+    createSubmit.click();
+    await flush();
+
+    expect(onCreateSecret).toHaveBeenCalledWith("youtube_proxy_url", "http://proxy.internal:8080");
+    expect(nameInputs()[0]!.value).toBe("YOUTUBE_PROXY_URL");
+
+    // Creating another secret inline on a row that already has a non-empty KEY keeps that KEY.
+    combobox.blur();
+    combobox.focus();
+    await flush();
+    const createItem2 = [...document.querySelectorAll<HTMLElement>("[cmdk-item]")].find((el) =>
+      el.textContent?.includes("Create"),
+    )!;
+    createItem2.click();
+    await flush();
+
+    const secretNameInput2 = document.querySelector<HTMLInputElement>('input[aria-label="Secret name"]')!;
+    const secretValueInput2 = document.querySelector<HTMLInputElement>('input[aria-label="Secret value"]')!;
+    setter.call(secretNameInput2, "other_secret");
+    secretNameInput2.dispatchEvent(new Event("input", { bubbles: true }));
+    setter.call(secretValueInput2, "other-value");
+    secretValueInput2.dispatchEvent(new Event("input", { bubbles: true }));
+    await flush();
+
+    const createSubmit2 = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes("Create & bind"),
+    )!;
+    createSubmit2.click();
+    await flush();
+
+    expect(nameInputs()[0]!.value).toBe("YOUTUBE_PROXY_URL");
+
+    saveButton().click();
+    await flush();
+    expect(onChange).toHaveBeenLastCalledWith({
+      YOUTUBE_PROXY_URL: { type: "secret_ref", secretId: "s-new-2", version: "latest" },
+    });
+  });
+
+  it("skips auto-fill when the suggested KEY already exists on another row, preserving the existing binding", async () => {
+    const onChange = vi.fn();
+    const existingSecret = makeSecret("s-existing", { name: "GITHUB_TOKEN", key: "github_token" });
+    const collidingSecret = makeSecret("s-colliding", { name: "github-token", key: "github-token" });
+    render(
+      <EnvironmentVariablesEditor
+        value={{ GITHUB_TOKEN: { type: "secret_ref", secretId: "s-existing", version: "latest" } }}
+        secrets={[existingSecret, collidingSecret]}
+        onChange={onChange}
+        onCreateSecret={async () => collidingSecret}
+      />,
+    );
+
+    const addButton = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("Add variable"))!;
+    addButton.click();
+    await flush();
+
+    const secondSourceButton = container.querySelectorAll<HTMLButtonElement>('button[aria-label="Value source"]')[1]!;
+    pointerClick(secondSourceButton);
+    await flush();
+    const secretSourceItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes("Organization secret"),
+    )!;
+    pointerClick(secretSourceItem);
+    await flush();
+
+    const secondCombobox = container.querySelectorAll<HTMLElement>('[role="combobox"]')[1]!;
+    secondCombobox.focus();
+    await flush();
+    const collidingOption = [...document.querySelectorAll<HTMLElement>("[cmdk-item]")].find(
+      (el) => el.textContent?.trim() === "github-token",
+    )!;
+    collidingOption.click();
+    await flush();
+
+    // Row 2 KEY stays blank instead of creating a duplicate GITHUB_TOKEN that would overwrite row 1.
+    expect(nameInputs()[0]!.value).toBe("GITHUB_TOKEN");
+    expect(nameInputs()[1]!.value).toBe("");
+    // Existing binding is untouched; no unsaved overwrite was introduced.
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("skips auto-fill when the selected secret normalizes to an invalid env var name (leading digit)", async () => {
+    const onChange = vi.fn();
+    const numericSecret = makeSecret("s-num", { name: "123-token", key: "123-token" });
+    render(
+      <EnvironmentVariablesEditor
+        value={{}}
+        secrets={[numericSecret]}
+        onChange={onChange}
+        onCreateSecret={async () => numericSecret}
+        startWithEmptyRow
+      />,
+    );
+
+    const sourceButton = container.querySelector<HTMLButtonElement>('button[aria-label="Value source"]')!;
+    pointerClick(sourceButton);
+    await flush();
+    const secretSourceItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes("Organization secret"),
+    )!;
+    pointerClick(secretSourceItem);
+    await flush();
+
+    const combobox = container.querySelector<HTMLElement>('[role="combobox"]')!;
+    combobox.focus();
+    await flush();
+    const numericOption = [...document.querySelectorAll<HTMLElement>("[cmdk-item]")].find((el) =>
+      el.textContent?.includes("123-token"),
+    )!;
+    numericOption.click();
+    await flush();
+
+    expect(nameInputs()[0]!.value).toBe("");
+  });
 });
