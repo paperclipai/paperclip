@@ -194,10 +194,19 @@ function readSkillMarkdown(skillName: string): string | null {
     path.resolve(moduleDir, "../../../skills", normalized, "SKILL.md") // dev: src/routes/ -> repo root/skills/
   ].filter((candidate): candidate is string => Boolean(candidate));
   for (const skillPath of candidates) {
+    let markdown: string;
     try {
-      return fs.readFileSync(skillPath, "utf8");
+      markdown = fs.readFileSync(skillPath, "utf8");
     } catch {
-      // Continue to next candidate.
+      continue;
+    }
+    // An agent that installs the skill over HTTP gets this text only, so it
+    // must also carry the workflows that SKILL.md refers to in extended.md.
+    try {
+      const extended = fs.readFileSync(path.resolve(path.dirname(skillPath), "references/extended.md"), "utf8");
+      return `${markdown.trimEnd()}\n\n<!-- references/extended.md -->\n\n${extended}`;
+    } catch {
+      return markdown;
     }
   }
   return null;
