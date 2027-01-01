@@ -3687,7 +3687,6 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     waitSummary: heldRunnerWaitSummary,
   });
   const tailHasFinal = Boolean(tailFinalResponse);
-  // The answer or a local stop can arrive before the run leaves its waiting state.
   const stoppingTail = props.stoppingRunId ? props.stoppingRunId === liveRun?.id : stopPending;
   const dismissChatWait = conversationMode && (externalProvider === "openai_dot" || externalProvider === "grok_bot")
     && (tailHasFinal || stoppingTail);

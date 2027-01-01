@@ -2557,7 +2557,6 @@ describe("TaskChatThread runtime transcript selection", () => {
       vi.useRealTimers();
     }
 
-    // Pause from the run menu sets stoppingRunId independently of the composer.
     renderThread({ ...props, activeRun, stoppingRunId: "another-run", stopPending: true });
     expect(copy()).not.toBeNull();
     write.mockClear();
