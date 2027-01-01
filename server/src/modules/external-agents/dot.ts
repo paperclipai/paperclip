@@ -2128,7 +2128,7 @@ export function createDotRunnerMcpTools(
         const { assignmentId, requestId, reportRequestId, report, feedbackReceipts, result } = dotFinish.parse(raw);
         const receipt = report && reportRequestId
           ? await broker.dotReply(principal, assignmentId, {
-            kind: "separate", reportRequestId, finishRequestId: requestId,
+            kind: "separate", reportRequestId: reportRequestId.toLowerCase(), finishRequestId: requestId.toLowerCase(),
           }, report, feedbackReceipts ?? [])
           : await broker.dotFeedbackAwareOperation(principal, assignmentId, requestId, "finish", { result }, []);
         return { outcome: "completed", result: receipt };

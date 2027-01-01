@@ -3901,12 +3901,12 @@ describe("durable Dot Runner integration", () => {
   }, 70_000);
 
   it.each(["first reply", "slow connected acceptance", "slow connected report", "lost response", "settling replay",
-    "settling finish replay", "pending acceptance", "correction", "late correction", "Stop"] as const)(
+    "settling finish replay", "revoked replay", "pending acceptance", "correction", "late correction", "Stop"] as const)(
     "accepts and replies to a compact Dot chat through MCP and Runner (%s)", async scenario => {
       const requestId = randomUUID(), reportRequestId = randomUUID();
       const explicitId = randomUUID();
       const separate = scenario === "settling finish replay";
-      const settling = scenario === "settling replay" || separate;
+      const settling = scenario === "settling replay" || scenario === "revoked replay" || separate;
       let acceptId: string = explicitId;
       const slowConnected = scenario === "slow connected acceptance" || scenario === "slow connected report";
       const pendingFallback = scenario === "pending acceptance" || scenario === "late correction";
@@ -3919,7 +3919,9 @@ describe("durable Dot Runner integration", () => {
           slowConnected || pendingFallback || settling ? held.install : undefined);
       const name = separate ? "paperclip_dot_finish" : "paperclip_dot_accept_and_reply";
       const input = (summary: string) => ({
-        assignmentId, requestId, reportRequestId,
+        assignmentId,
+        requestId: separate ? requestId.toUpperCase() : requestId,
+        reportRequestId: separate ? reportRequestId.toUpperCase() : reportRequestId,
         report: { name: "paperclip_finish", arguments: { summary, reportedWorkDisposition: "completed",
           completionClaim: { contractRevision: work.completionContract.revision, objectiveSatisfied: true,
             criteria: work.completionContract.criterionIds.map((criterionId: string) => ({ criterionId, status: "passed", evidenceRefs: [] })),
@@ -3938,6 +3940,10 @@ describe("durable Dot Runner integration", () => {
       try {
         expect(work.toolUsageInstructions).toContain("paperclip_dot_accept_and_reply");
         if (settling) {
+          if (separate) {
+            await denied({ ...args, requestId: reportRequestId });
+            expect(await receipts()).toEqual([{ requestId: acceptId, status: "completed" }]);
+          }
           const original = call(name, args);
           await held.waitForForward();
           const operation = f.broker.dotFeedbackAwareOperation.bind(f.broker);
@@ -3945,15 +3951,22 @@ describe("durable Dot Runner integration", () => {
             held.release();
             await original;
             await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
+            if (scenario === "revoked replay") await f.broker.revoke(f.company.id, f.agent.id, f.userId);
             return operation(...params);
           });
           try {
-            const replay = await call(name, args);
+            if (scenario === "revoked replay") {
+              await denied(args);
+              expect(await f.broker.bindingForAgent(f.company.id, f.agent.id)).toBeNull();
+              expect((await call.send(name, args)).status).toBe(401);
+            } else {
+              const replay = await call(name, args);
+              expect(replay).toMatchObject({ phase: "finish", status: "completed" });
+              expect(replay).toEqual(await call(name, args));
+              await denied(input("Different answer."));
+              await denied({ ...args, requestId: randomUUID() });
+            }
             expect(gate).toHaveBeenCalled();
-            expect(replay).toMatchObject({ phase: "finish", status: "completed" });
-            expect(replay).toEqual(await call(name, args));
-            await denied(input("Different answer."));
-            await denied({ ...args, requestId: randomUUID() });
             const saved = await receipts();
             expect(saved).toHaveLength(3);
             expect(saved).toEqual(expect.arrayContaining([acceptId, reportRequestId, requestId]
