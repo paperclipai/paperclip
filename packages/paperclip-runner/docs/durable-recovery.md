@@ -493,9 +493,9 @@ describes provider usage only. It does not authorize replay or prove that a
 sandbox, callback bridge or other process has terminated.
 
 The optional controller persistence callback stores recovery control state, not
-an output transcript. Text deltas do not trigger callbacks; usage updates are
-coalesced into the next control checkpoint. Authentication, command intents and
-outcomes, semantic inputs, lifecycle and result events retain commit barriers.
+an output transcript. Text deltas do not trigger callbacks. Authentication, command
+intents and outcomes, semantic inputs, usage reports, lifecycle and result
+events retain commit barriers.
 Priority-zero and unknown event kinds are never treated as disposable output.
 
 Installing the callback makes it the controller's durable authority. The local

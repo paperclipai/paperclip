@@ -14,6 +14,7 @@ import {
   type DurablePrpControlPlaneStore,
 } from "./durable-prp-control-plane.js";
 import type { DurableRecoveryIdentity } from "./prp-transport-types.js";
+import { authenticatePrpClient, makeStreamingEvent, receiveSecure, sendSecure } from "./test-helpers/prp-test-client.js";
 
 type CoreState = DurablePrpControlPlaneStore["state"];
 type CoreCommand = CoreState["commands"][number];
@@ -456,5 +457,53 @@ it("decodes previous-release inline runAttachTemplate headers and preserves uncl
     expect(localProof).toEqual(newProof);
   } finally {
     await core.stop();
+  }
+});
+
+it("saves each usage report in the checkpoint before it acknowledges the report", async () => {
+  const core = new DurablePrpControlPlane({ stateDirectory: temporaryRoot(), identity,
+    expectedRunnerVersion: runnerVersion, expectedRunnerDigest: runnerDigest });
+  let release!: () => void;
+  const gate = new Promise<void>(resolvePromise => { release = resolvePromise; });
+  let entered = false;
+  let saved: string[] = [];
+  core.setCheckpointPersistence(async checkpoint => {
+    const keys = [...checkpoint.records.keys()].filter(key => key.startsWith("event:"));
+    if (keys.length > 0) {
+      entered = true;
+      await gate;
+    }
+    saved = keys;
+  });
+  try {
+    await core.start();
+    const client = await authenticatePrpClient(core, core.issueBootstrapTicket(), identity);
+    const sendUsage = (sourceSeq: number) => {
+      const frame = makeStreamingEvent(identity, sourceSeq);
+      Object.assign(frame.payload as Record<string, unknown>, {
+        eventType: "usage.reported", priority: 1, payload: { inputTokens: 10, outputTokens: sourceSeq },
+      });
+      sendSecure(client, frame);
+    };
+    try {
+      sendUsage(1);
+      await vi.waitFor(() => expect(entered || core.store.state.ackedSourceSeq > 0).toBe(true));
+      expect(core.store.state.ackedSourceSeq).toBe(0);
+      expect(saved).toEqual([]);
+
+      release();
+      expect(await receiveSecure(client)).toMatchObject({ kind: "ack", payload: { ackedSourceSeq: 1 } });
+      expect(saved).toEqual(["event:1"]);
+
+      sendUsage(2);
+      expect(await receiveSecure(client)).toMatchObject({ kind: "ack", payload: { ackedSourceSeq: 2 } });
+      expect(saved).toEqual(["event:1", "event:2"]);
+    } finally {
+      client.socket.destroy();
+    }
+  } finally {
+    release();
+    await core.stop();
+    await core.drainPendingConnectionProcessing();
   }
 });
