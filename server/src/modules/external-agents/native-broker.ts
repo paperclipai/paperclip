@@ -188,7 +188,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
       return { run: requireCurrentRun(snapshot?.run), issue: snapshot?.issue, isRetry: snapshot?.isRetry };
     };
     const { run, issue, isRetry } = await readControllerTask();
-    if (dispatch && isRetry && (!issue || !await externalChatRetryIsCurrent(database as Db,
+    if (dispatch && isRetry && (!issue || !await externalChatRetryIsCurrent(db, database as Db,
       { id: run.id, companyId: a.companyId, agentId: a.agentId }, { binding, issueId: issue.id }))) {
       throw forbidden(EXTERNAL_CHAT_RETRY_CHANGED);
     }

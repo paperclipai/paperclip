@@ -94,7 +94,7 @@ function bindingKey(provider: unknown) {
   return provider === "muse" ? "museBindingId" : provider === "openai_dot" ? "dotBindingId" : "externalBindingId";
 }
 
-async function chatAuthority(db: Db, input: {
+async function chatAuthority(db: Db, owner: Db, input: {
   companyId: string; agentId: string; issueId: string; operatorId: string; runId: string; provider: Provider; bindingId: string;
 }) {
   const { companyId, agentId, issueId, operatorId, runId, provider, bindingId } = input;
@@ -125,10 +125,11 @@ async function chatAuthority(db: Db, input: {
       eq(museAgentBindings.companyId, companyId), eq(museAgentBindings.agentId, agentId), eq(museAgentBindings.operatorId, operatorId),
       eq(museAgentBindings.generation, chat.generation), eq(museAgentBindings.grantId, chat.grantId)));
     if (!connection?.verifiedReplyAt || !await museIdentity(db).enabled(db)) return;
+    const { configuredMuseResource } = await import("./muse.js");
     try {
       const current = await assertMuseCurrentAuthority(db, connection);
       if (!current.noLifecycleHolds || current.lifecycleState !== "ready"
-        || (await inspectMuseConnectionCredential(db, connection)).state !== "active") return;
+        || (await inspectMuseConnectionCredential(db, connection, configuredMuseResource(owner))).state !== "active") return;
     } catch (error) {
       if (error instanceof HttpError && error.status === 403) return;
       throw error;
@@ -137,7 +138,7 @@ async function chatAuthority(db: Db, input: {
   return chat;
 }
 
-export async function externalChatPreparationProof(tx: ExternalAdmissionTransaction, run: Run, agent: Agent) {
+export async function externalChatPreparationProof(owner: Db, tx: ExternalAdmissionTransaction, run: Run, agent: Agent) {
   const { companyId, agentId, issueId, responsibleUserId: operatorId } = run;
   const { provider } = agent.adapterConfig;
   const bindingId = agent.adapterConfig[bindingKey(provider)];
@@ -147,7 +148,7 @@ export async function externalChatPreparationProof(tx: ExternalAdmissionTransact
     || (provider !== "muse" && provider !== "openai_dot" && provider !== "claude_duet")) return null;
 
   return withExternalAdmissionGuard(tx, companyId, agentId, async () => {
-    const chat = await chatAuthority(tx as unknown as Db, { companyId, agentId, issueId, operatorId, runId: run.id, provider, bindingId });
+    const chat = await chatAuthority(tx as unknown as Db, owner, { companyId, agentId, issueId, operatorId, runId: run.id, provider, bindingId });
     if (!chat || chat.issue.conversationSessionGeneration !== run.contextSnapshot?.conversationSessionGeneration
       || await connectionContinuationPendingResponse(tx as unknown as Db, chat.issue, operatorId)) return null;
 
@@ -216,7 +217,7 @@ export type ChatBinding = {
   companyId: string; agentId: string; operatorId: string; id?: string; generation?: number; grantId?: string | null;
 };
 
-export async function externalChatRetryIsCurrent(db: Db, run: RetryIdentity, active?: {
+export async function externalChatRetryIsCurrent(owner: Db, db: Db, run: RetryIdentity, active?: {
   binding: ChatBinding; issueId: string; commentId?: string;
 }) {
   const { companyId, agentId } = run;
@@ -251,7 +252,7 @@ export async function externalChatRetryIsCurrent(db: Db, run: RetryIdentity, act
     || active.binding.grantId !== proof.grantId || active.binding.operatorId !== operatorId
     || (active.commentId !== undefined && active.commentId !== commentId))) return false;
   const scope = { companyId, agentId, issueId, operatorId, bindingId, provider } as const;
-  const chat = await chatAuthority(db, { ...scope, runId: run.id });
+  const chat = await chatAuthority(db, owner, { ...scope, runId: run.id });
   if (!chat) return false;
   const verified = await verifyPreparation(db, chat, { ...scope, commentId, parentId, originalId }, !active);
   return !!verified && isDeepStrictEqual(proof, verified);

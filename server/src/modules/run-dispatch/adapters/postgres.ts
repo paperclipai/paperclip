@@ -1183,7 +1183,7 @@ export function createPostgresRunDispatchAdapter(
         return { outcome: { outcome: "not_promoted" as const }, telemetryRun: null };
       }
 
-      if (run.runnerProfileJson?.externalChatRetry !== undefined && !await externalChatRetryIsCurrent(tx, run)) {
+      if (run.runnerProfileJson?.externalChatRetry !== undefined && !await externalChatRetryIsCurrent(db, tx, run)) {
         const cancelled = await cancelSuppressedRetryInTx(tx, {
           runId: run.id, companyId: run.companyId, now, issueId,
           reason: EXTERNAL_CHAT_RETRY_CHANGED, errorCode: INTERACTION_DELIVERY_DENIED, details: {},

@@ -106,9 +106,10 @@ describe("personal Muse control plane",()=>{
     const selection = vi.fn(async (runId: string) => { await stop(runId); });
     const heartbeat = heartbeatService(db, { environmentRuntime: control.runtime, runtimeEnv: {}, beforeNativeRuntimeSelection: selection });
     if (action !== "stop preparing" && action !== "user Stop preparing") control.unblock();
-    const previousPublicUrl = process.env.PAPERCLIP_PUBLIC_URL;
+    const originKeys = ["PAPERCLIP_PUBLIC_URL", "PAPERCLIP_AUTH_PUBLIC_BASE_URL", "PAPERCLIP_MANAGED_RUNTIME_PUBLIC_URL"] as const;
+    const prior = originKeys.map(key => [key, process.env[key]] as const);
     try {
-      vi.stubEnv("PAPERCLIP_PUBLIC_URL", oauthOrigin);
+      for (const key of originKeys) vi.stubEnv(key, undefined);
       await settings.updateExperimental({ enableAgentChat: true });
       await ensureHumanRoleDefaultGrants(db, { companyId, principalId: operatorId, membershipRole: "owner", grantedByUserId: operatorId });
       await db.update(companies).set({ defaultResponsibleUserId: operatorId }).where(eq(companies.id, companyId));
@@ -221,7 +222,7 @@ describe("personal Muse control plane",()=>{
       expect(control.call).not.toHaveBeenCalled();
       expect(await db.select().from(assignments).where(eq(assignments.bindingId, binding.id))).toHaveLength(0);
     } finally {
-      vi.stubEnv("PAPERCLIP_PUBLIC_URL", previousPublicUrl);
+      for (const [key, value] of prior) vi.stubEnv(key, value);
       control.unblock();
       await heartbeat.drainActiveRunExecutions();
       await control.dispose();

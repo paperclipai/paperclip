@@ -2559,7 +2559,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               });
               const staleChatRetry = lockedRun.runnerProfileJson?.externalChatRetry !== undefined &&
                 !await withExternalAdmissionGuard(tx, run.companyId, run.agentId, () =>
-                  externalChatRetryIsCurrent(tx as unknown as Db, lockedRun));
+                  externalChatRetryIsCurrent(db, tx as unknown as Db, lockedRun));
               if (!staleChatRetry && authoritativeIds.length === 0) {
                 await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
                   await assertNoExternalOverlapAndRunSlotFree(tx, run);

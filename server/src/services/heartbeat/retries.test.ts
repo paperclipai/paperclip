@@ -14,6 +14,7 @@ import { HttpError } from "../../errors.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
 import { isDirectOperatorChatMessage, readDirectOperatorChatMessage } from "../../modules/external-agents/direct-chat.js";
+import { museExternalAgents } from "../../modules/external-agents/index.js";
 import { collectedDuetRuns, pendingDuetPickup } from "../../modules/external-agents/duet-pickup.js";
 import { createRunDispatch, isResolvedInteractionContinuationWakeContext, type PostCommitEffect } from "../../modules/run-dispatch/index.js";
 import { acknowledgeExternalChatFeedback } from "../dot-assignment-follow-up.js";
@@ -644,8 +645,10 @@ describePostgres("heartbeat retry module database wiring", () => {
     const operatorId = "retry-user";
     const clientId = randomUUID();
 
+    let publicOrigin = "https://example.test";
+
     beforeAll(async () => {
-      vi.stubEnv("PAPERCLIP_PUBLIC_URL", "https://example.test");
+      museExternalAgents(db, { publicOrigin: () => publicOrigin });
       await instanceSettingsService(db).updateExperimental({ enableMuse: true, enableNativeRunner: true });
       await db.insert(authUsers).values({ id: operatorId, name: "Retry operator",
         email: "retry-user@example.test", createdAt: now, updatedAt: now });
@@ -653,7 +656,6 @@ describePostgres("heartbeat retry module database wiring", () => {
     });
 
     afterAll(async () => {
-      vi.unstubAllEnvs();
       await db.delete(mcpOauthClients).where(eq(mcpOauthClients.id, clientId));
       await db.delete(authUsers).where(eq(authUsers.id, operatorId));
     });
@@ -728,6 +730,19 @@ describePostgres("heartbeat retry module database wiring", () => {
       expect(wakes).toMatchObject([{ status: "queued", source: "automation", requestedByActorType: "system",
         requestedByActorId: null, payload: { issueId, retryOfRunId: failed.id, commentId } }]);
       expect(queuedCommentIdsFromWakePayload(wakes[0].payload)).toEqual([commentId]);
+    });
+
+    it("rechecks the configured live Muse resource before promotion", async () => {
+      const { schedule, children } = await failedChat("muse");
+      expect(await schedule()).toMatchObject({ outcome: "scheduled" });
+      const [retry] = await children();
+      try {
+        publicOrigin = "https://changed.example.test";
+        expect((await boundRetries().retries.promoteDueScheduledRetries(retry.scheduledRetryAt!)).runIds).toEqual([]);
+        expect(await children()).toMatchObject([{ status: "cancelled", startedAt: null, errorCode: "agent_interaction_delivery_denied" }]);
+      } finally {
+        publicOrigin = "https://example.test";
+      }
     });
 
     it("refuses an extra wake linked to the retry before promotion", async () => {

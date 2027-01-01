@@ -1070,7 +1070,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               reusedExisting: true,
             };
           if (retryExternalChatSetup && responsibleUserId === run.responsibleUserId) {
-            chatRetry = await externalChatPreparationProof(tx, run, agent);
+            chatRetry = await externalChatPreparationProof(db, tx, run, agent);
           }
           if (retryExternalChatSetup && !chatRetry) {
             return {
