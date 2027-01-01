@@ -426,6 +426,33 @@ describeDatabase("new agent configuration defaults", () => {
     expect(restoredKeys).not.toContain("tasks:assign");
     expect(restoredKeys).not.toContain("tasks:assign_scope");
 
+    // Overlapping enable/disable saves serialize on the agent row lock so
+    // saved canCreateSkills and the skills:create grant never diverge.
+    for (let round = 0; round < 5; round++) {
+      await request(app)
+        .patch(`/api/agents/${lead.id}/permissions`)
+        .send({ canCreateAgents: false, canCreateSkills: false, canAssignTasks: false })
+        .expect(200);
+
+      const [enableRes, disableRes] = await Promise.all([
+        request(app)
+          .patch(`/api/agents/${lead.id}/permissions`)
+          .send({ canCreateAgents: false, canCreateSkills: true, canAssignTasks: false }),
+        request(app)
+          .patch(`/api/agents/${lead.id}/permissions`)
+          .send({ canCreateAgents: false, canCreateSkills: false, canAssignTasks: false }),
+      ]);
+      expect(enableRes.status).toBe(200);
+      expect(disableRes.status).toBe(200);
+
+      const [finalAgent] = await db.select().from(agents).where(eq(agents.id, lead.id));
+      const finalGrants = (await db.select().from(principalPermissionGrants)
+        .where(eq(principalPermissionGrants.principalId, lead.id)))
+        .map((grant) => grant.permissionKey);
+      const savedCanCreateSkills = Boolean((finalAgent?.permissions as Record<string, unknown> | null)?.canCreateSkills);
+      expect(finalGrants.includes("skills:create")).toBe(savedCanCreateSkills);
+    }
+
     await db.delete(principalPermissionGrants).where(eq(principalPermissionGrants.companyId, companyId));
     await db.delete(companyMemberships).where(eq(companyMemberships.companyId, companyId));
     await db.delete(agents).where(eq(agents.companyId, companyId));

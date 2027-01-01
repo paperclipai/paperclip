@@ -6111,6 +6111,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!(await assertAgentReadAllowed(req, res, existing))) return;
 
     const savedPermissions = normalizeAgentPermissions(existing.permissions, { role: existing.role });
+    let actorCanCreateSkills: boolean | undefined;
     if (req.actor.type === "agent") {
       const actorAgent = req.actor.agentId ? await svc.getById(req.actor.agentId) : null;
       if (!actorAgent || actorAgent.companyId !== existing.companyId) {
@@ -6141,11 +6142,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
       // Skill-creation authority is granted only by an actor that holds it. A
       // CEO whose skills:create grant was revoked must not restore it for
       // itself or grant it to another agent on a false-to-true transition.
-      if (req.body.canCreateSkills === true && !savedPermissions.canCreateSkills) {
-        const actorCanCreateSkills =
+      if (req.body.canCreateSkills === true) {
+        actorCanCreateSkills =
           normalizeAgentPermissions(actorAgent.permissions, { role: actorAgent.role }).canCreateSkills &&
           (await access.hasPermission(existing.companyId, "agent", actorAgent.id, "skills:create"));
-        if (!actorCanCreateSkills) {
+        if (!savedPermissions.canCreateSkills && !actorCanCreateSkills) {
           res.status(403).json({ error: "Only an actor with skill creation authority can enable skill creation" });
           return;
         }
@@ -6164,7 +6165,17 @@ function inlineAgentFileMimeType(filename: string): string | null {
           at: new Date().toISOString(),
         } }
       : req.body;
-    const agent = await svc.updatePermissions(id, permissionsPatch, { actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null });
+    const grantedByUserId = req.actor.type === "board" ? (req.actor.userId ?? null) : null;
+    const agent = await svc.updatePermissions(id, permissionsPatch, {
+      actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null,
+      syncGrants: {
+        grantedByUserId,
+        canCreateAgents: req.body.canCreateAgents,
+        canCreateSkills: req.body.canCreateSkills,
+        canAssignTasks: req.body.canAssignTasks,
+        ...(actorCanCreateSkills !== undefined ? { actorCanCreateSkills } : {}),
+      },
+    });
     if (!agent) {
       res.status(404).json({ error: "Agent not found" });
       return;
@@ -6172,51 +6183,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
     const effectiveCanAssignTasks =
       agent.role === "ceo" || Boolean(agent.permissions?.canCreateAgents) || req.body.canAssignTasks;
-    await access.ensureMembership(agent.companyId, "agent", agent.id, "member", "active");
-    // The toggle is the visible hiring control: turning it off also removes an
-    // explicit agents:create grant that would otherwise still allow hiring.
-    if (req.body.canCreateAgents === false) {
-      await access.setPrincipalPermission(agent.companyId, "agent", agent.id, "agents:create", false, null);
-    }
-    const grantedByUserId = req.actor.type === "board" ? (req.actor.userId ?? null) : null;
-    if (req.body.canCreateSkills === false) {
-      await access.setPrincipalPermission(
-        agent.companyId,
-        "agent",
-        agent.id,
-        "skills:create",
-        false,
-        grantedByUserId,
-      );
-    } else if (req.body.canCreateSkills === true && !savedPermissions.canCreateSkills) {
-      await access.setPrincipalPermission(
-        agent.companyId,
-        "agent",
-        agent.id,
-        "skills:create",
-        true,
-        grantedByUserId,
-      );
-    }
-    await access.setPrincipalPermission(
-      agent.companyId,
-      "agent",
-      agent.id,
-      "tasks:assign",
-      effectiveCanAssignTasks,
-      grantedByUserId,
-    );
-    if (!effectiveCanAssignTasks) {
-      await access.setPrincipalPermission(
-        agent.companyId,
-        "agent",
-        agent.id,
-        "tasks:assign_scope",
-        false,
-        grantedByUserId,
-      );
-    }
-
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId: agent.companyId,
