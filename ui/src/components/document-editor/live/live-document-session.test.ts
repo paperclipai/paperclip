@@ -259,7 +259,7 @@ describe("live documents", () => {
       const again = open(server, "Ben");
       await run(100);
       ann.isOffline = false;
-      await run(12_000);
+      await run(40_000);
       expect(ann.text).toBe("Onelarkvwx\n\nTwoLARKVWX");
       expect(again.text).toBe(ann.text);
       expect(ann.conflicts + again.conflicts).toBe(0);

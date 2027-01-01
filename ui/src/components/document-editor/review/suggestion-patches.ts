@@ -124,9 +124,16 @@ export function planSuggestionSync(
   return plan;
 }
 
+type Join = (first: string, second: string) => string | null;
+
 function joinBoth(first: string, second: string): string {
   if (/\n$/.test(second) && !/\n$/.test(first)) return `${first}\n${second}`;
   return /[\p{L}\p{N}]$/u.test(first) && /^[\p{L}\p{N}]/u.test(second) ? `${first} ${second}` : first + second;
+}
+
+export function keepLonger(first: string, second: string): string | null {
+  if (first.startsWith(second)) return first;
+  return second.startsWith(first) ? second : null;
 }
 
 function isRewritten(before: string, after: string): boolean {
@@ -145,7 +152,7 @@ function isWithin(part: string, whole: string): boolean {
   return all.some((_, start) => words.every((word, index) => all[start + index] === word));
 }
 
-function mergeWords(base: string, local: string, remote: string, join: typeof joinBoth | null): string | null {
+function mergeWords(base: string, local: string, remote: string, join: Join | null): string | null {
   const merged = diff3Merge(splitWords(local), splitWords(base), splitWords(remote), { excludeFalseConflicts: true })
     .map(({ ok, conflict }) => {
       if (!conflict) return ok!.join("");
@@ -157,7 +164,7 @@ function mergeWords(base: string, local: string, remote: string, join: typeof jo
   return merged.includes(null) ? null : merged.join("");
 }
 
-export function mergeRemoteMarkdown(base: string, local: string, remote: string, join: typeof joinBoth | null = joinBoth): string | null {
+export function mergeRemoteMarkdown(base: string, local: string, remote: string, join: Join | null = joinBoth): string | null {
   if (local === base) return remote;
   if (remote === base || remote === local) return local;
   const merged: string[] = [];

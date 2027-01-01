@@ -90,12 +90,12 @@ export class TestSocket {
   private toServer: Promise<void> = Promise.resolve();
   private toClient: Promise<void> = Promise.resolve();
 
-  constructor(private readonly server: TestServer, private readonly user: string, private canWrite = true) {
+  constructor(private readonly server: TestServer, private readonly user: string, private canWrite = true, isOffline = () => false) {
     this.room = server.room;
     server.sockets.add(this);
     this.toClient = this.later(this.toClient, () => {
       if (this.readyState !== WebSocket.CONNECTING) return;
-      if (server.isDown) {
+      if (server.isDown || isOffline()) {
         this.drop();
         return;
       }
@@ -195,8 +195,7 @@ export class TestClient {
       if (!transaction.getMeta(REMOTE_UPDATE)) publish();
     });
     this.session = new LiveDocumentSession(() => {
-      if (this.isOffline) return null;
-      this.socket = new TestSocket(server, user, options.canWrite);
+      this.socket = new TestSocket(server, user, options.canWrite, () => this.isOffline);
       return this.socket as unknown as WebSocket;
     }, () => !server.isDown);
     this.session.setOwner({

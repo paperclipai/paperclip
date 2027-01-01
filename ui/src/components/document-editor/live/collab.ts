@@ -83,10 +83,10 @@ export function compactPending(editor: Editor, sentCount: number) {
   setCollab(editor, { stamp, pending: compact, isCompact: true });
 }
 
-export function confirmedTransform(state: EditorState): Transform {
+export function confirmedTransform(state: EditorState, sentCount = 0): Transform {
   const transform = new Transform(state.doc);
   const { pending } = collabState(state);
-  for (let index = pending.length - 1; index >= 0; index -= 1) transform.step(pending[index]!.inverted);
+  for (let index = pending.length - 1; index >= sentCount; index -= 1) transform.step(pending[index]!.inverted);
   return transform;
 }
 
