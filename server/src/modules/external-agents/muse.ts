@@ -1,9 +1,8 @@
 import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { renderAgentChatDirective } from "../../services/agent-conversations.js";
 import { recordMuseHandoff } from "../../services/muse-handoff-timing.js";
-import { publishLiveEvent } from "../../services/live-events.js";
 import { museDetectorCheckOverdue, museStopHold, notifyWaitingMuseRuns } from "./muse-dispatch.js";
-import { fitsMuseOfferResponse, heldMuseOffer, oversizedMuseOffer, previousMuseOffer, repeatedMuseRead, tracksMusePresentation } from "./muse-offer-delivery.js";
+import { fitsMuseOfferResponse, heldMuseOffer, oversizedMuseOffer, previousMuseOffer, publishMuseOfferChange, repeatedMuseRead, tracksMusePresentation } from "./muse-offer-delivery.js";
 import { pendingMuseTerminalAssignmentCondition, releaseCommittedMuseResult, releaseSettledMuseWorker } from "./muse-terminal-settlement.js";
 import { DIRECT_CHAT_INSTRUCTIONS, isDirectOperatorChatMessage } from "./direct-chat.js";
 import { assignmentStopFieldsSql, assignmentStopRequested } from "./dot-assignment-fencing.js";
@@ -323,6 +322,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       if (tracksMusePresentation(current.b.clientVersion)) {
         const delivery = await nativeBroker.museOfferDelivery(s, current.a, { kind: "present", version: current.b.clientVersion });
         if (delivery !== "presented") return { ...page, ...(delivery === "held" ? heldMuseOffer : repeatedMuseRead(a)) };
+        publishMuseOfferChange(a, current.issue?.id);
       }
       recordMuseHandoff("inline", item.references.runId, item.createdAt, item.signalAttempt);
       return result;
@@ -706,11 +706,10 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         return admitMuseTask(db, s, c, { connectionResource, subjectContext, directTask, taskUrl, heartbeat });
       }
       if (c.command === "offer.hold") {
-        const { a, issue } = await authorizeAssignment(s, c.assignmentId);
-        const receipt = await nativeBroker.museOfferDelivery(s, a, { kind: "hold", requestId: c.requestId });
+        const current = await authorizeAssignment(s, c.assignmentId);
+        const receipt = await nativeBroker.museOfferDelivery(s, current.a, { kind: "hold", requestId: c.requestId });
         if (typeof receipt === "string") throw conflict("Muse offer hold receipt is unavailable.");
-        if (receipt.inserted && issue) publishLiveEvent({ companyId: a.companyId, type: "heartbeat.run.progress",
-          payload: { issueId: issue.id, runId: a.runId, agentId: a.agentId, executionProjectionChanged: true } });
+        if (receipt.inserted) publishMuseOfferChange(current.a, current.issue?.id);
         return receipt.outcome;
       }
       if(c.command==="feedback.consume") return nativeBroker.feedbackConsume(s,c);
@@ -734,6 +733,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
             if (delivery === "offer_too_large") return oversizedMuseOffer;
             if (delivery === "held") return { ...heldMuseOffer, assignmentId: current.a.id, revision: current.a.revision };
             if (delivery !== "presented") return repeatedMuseRead(current.a);
+            publishMuseOfferChange(current.a, current.issue?.id);
           } else if (!current.a.claimedAt && !current.a.nativeAcceptedAt && !(current.a.acceptBy.getTime() > Date.now())) {
             throw conflict("Muse offer expired.");
           }

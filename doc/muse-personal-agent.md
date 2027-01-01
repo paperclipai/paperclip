@@ -58,9 +58,13 @@ For clients registered through `status` as version 10 or 11, Paperclip records t
 
 Clients 10 and 11 read at most 2,000,000 bytes per response. If the full mailbox page would exceed this limit, pickup returns references. Read the referenced assignment once. If the assignment itself exceeds the limit, `assignment.read` returns `offer_too_large` without task content. Paperclip leaves the offer unread and eligible for another wake until it expires or is stopped. Leave it unclaimed. Ask the operator to use Stop, confirm the run has ended and reduce the task context before trying again.
 
+**Awaiting Muse acceptance** means Paperclip recorded a full offer response and has no claim yet. Check Muse’s main chat for the original request or a review notice. If the response was lost, ask Muse to inspect the original offer without accepting it. If unsure, use **Stop**. **Stopping in Paperclip** means the run is closing. Check Runtime for any outstanding worker review after the run ends. Reconnecting cannot clear that review.
+
 A later pickup can replace the locally saved page. Check Stop, the original continuation and any notice in Muse first. A duplicate pickup on either client can return `already_presented` with the matching `assignmentId` and `revision`, even when the page also contains a correction. Preserve the other items. An automatic wake must not read, accept or acknowledge the earlier offer again.
 
 Only when the operator asks to inspect a lost response, use the paired client's `query` with `{"query":"assignment.read","assignmentId":"<original UUID>","recoverRevision":1}`. Use the original assignment ID and its exact revision. The mailbox cursor is a separate value. This returns the saved projection under `original` only for a current, unclaimed, unexpired offer without a recorded hold. It omits the direct reply shortcut and the instructions Paperclip adds for fresh delivery. It uses the same worker credential. It cannot establish operator consent, restore the saved offer or cursor, or accept work. Use Stop if the decision is uncertain.
+
+**Acceptance unconfirmed** means Muse claimed the task and Runner has yet to confirm acceptance. Offer inspection is closed. Use **Stop** if the original acceptance receipt never arrives or you’re unsure.
 
 If an explicit `accept-offer` was interrupted, use `receipt --key "accept:<assignment UUID>"` to inspect its journaled request without resending it. On both clients, `accept-offer` and `complete` can send a previously journaled acceptance if Paperclip confirms the request is missing. Never use them just to check status.
 
@@ -80,7 +84,7 @@ A successful background check confirms setup. If Muse’s background detector mi
 
 For an agent assigned directly to Muse, Paperclip keeps new tasks and chats queued once the last saved check is more than 90 seconds old. This allows one minute of silence and 30 seconds for reporting. The queue keeps the original run and wake request without starting a Runner or spending its acceptance window.
 
-If checks stop while a task or chat is queued or the offer is still open, the next run status refresh shows **No recent Muse detector check**. For a queued request, Paperclip shows this warning even when the agent is busy. Freeing a slot alone cannot start the request. A fresh check clears the warning on refresh. It cannot confirm that Muse picked up the assignment. A review hold still takes priority.
+If checks stop while a task or chat is queued or an open offer still needs pickup, the next run status refresh shows **No recent Muse detector check**. For a queued request, Paperclip shows this warning even when the agent is busy. Freeing a slot alone cannot start the request. A fresh check clears the warning on refresh. It cannot confirm that Muse picked up the assignment. A recorded offer response or review hold takes priority.
 
 Check **Client version** in Runtime. Invitations install v10 by default. On v10, restore detector checks or consider reassignment. There is no in-app upgrade. The [v11 test guide](#testing-the-v11-candidate) covers a dedicated test installation and a supervised upgrade of an idle connection. Review the additional task operations before opting in. Do not upgrade while work is pending.
 
@@ -88,7 +92,7 @@ For a verified v11 connection, the company owner who connected Muse can choose *
 
 1. Check the task and agent in the dialog. **Offer task** starts the selected run through Runner, subject to normal admission and budget limits. Other work stays queued.
 2. Wait for Paperclip to show an open offer. If the request times out or the task changes, refresh the original run and review its current status before deciding what to do. Use **Stop** to cancel in Paperclip. Check any outstanding worker review separately.
-3. Check Muse’s main chat for a request or private safety notice. If there is no notice, ask Muse to run `pickup --brief` with the paired Paperclip client and review the task. The client reads the mailbox. It cannot start a queued run, restore detector contact or accept work. Muse decides separately whether to accept under the existing permissions. Never use another pickup to override a review or repeat a decision.
+3. Check Muse’s main chat for a request or private safety notice. Only if the offer still needs pickup and there is no notice, ask Muse to run `pickup --brief` with the paired Paperclip client and review the task. The client reads the mailbox. It cannot start a queued run, restore detector contact or accept work. Muse decides separately whether to accept under the existing permissions. Never use another pickup to override a review or repeat a decision.
 
 This is supervised pickup. It does not count as unattended delivery. If the action is unavailable, check the connection and any holds in Runtime and wait for detector checks to resume.
 
