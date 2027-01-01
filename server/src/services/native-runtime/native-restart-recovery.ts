@@ -1343,7 +1343,7 @@ function namespaceWaitStartedAt(history: unknown, reason: string): number | null
 async function endNamespaceUnverifiedRun(tx: Db, row: {
   run: typeof heartbeatRuns.$inferSelect; coordinator: typeof nativeRunFinalizations.$inferSelect;
   issueAssigneeAgentId: string | null; issueStatus: string;
-}, now: Date, reason: string, event: ReturnType<typeof historyEntry>, recoveryRequestId: string | null, taskClosed: boolean) {
+}, now: Date, reason: string, event: ReturnType<typeof historyEntry>, recoveryRequestId: string | null) {
   await notifyExecutionRunWork(tx, { companyId: row.run.companyId, runId: row.run.id });
   await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null,
     nextAttemptAt: null, failureCode: "native_restart_recovery_blocked",
@@ -1365,6 +1365,16 @@ async function endNamespaceUnverifiedRun(tx: Db, row: {
     eq(issues.companyId, row.run.companyId), eq(issues.executionRunId, row.run.id)));
   await tx.update(issues).set({ checkoutRunId: null, updatedAt: now }).where(and(eq(issues.id, row.coordinator.issueId),
     eq(issues.companyId, row.run.companyId), eq(issues.checkoutRunId, row.run.id)));
+  const taskClosed =
+    row.issueStatus === "cancelled" ||
+    (row.issueStatus === "done" && !(await isAuthorizedDoneTaskNativeRun(tx, {
+      companyId: row.run.companyId,
+      issueId: row.coordinator.issueId,
+      issueStatus: row.issueStatus,
+      issueAssigneeAgentId: row.issueAssigneeAgentId,
+      agentId: row.run.agentId,
+      contextSnapshot: row.run.contextSnapshot,
+    })));
   if (row.issueAssigneeAgentId === row.run.agentId && !taskClosed) {
     await issueRecoveryActionService(tx).upsertSourceScoped({ companyId: row.run.companyId, sourceIssueId: row.coordinator.issueId,
       kind: "active_run_watchdog", ownerType: "system", returnOwnerAgentId: row.run.agentId,
@@ -1920,7 +1930,7 @@ export async function claimNativeRestartRecoveries(input: {
             disposition: "blocked", reason: takeover.reason, requestId: input.recoveryRequestId ?? null,
             providerAttempt: row.coordinator.attempt, processPid: row.run.processPid, processStartedAt: row.run.processStartedAt,
             hasCheckpoint: false, hasProviderEvidence: false, stderrTail: row.run.stderrExcerpt,
-          }), input.recoveryRequestId ?? null, taskClosed);
+          }), input.recoveryRequestId ?? null);
           if (endedRun && isNewTerminalRunFailure(row.run, endedRun)) {
             terminalRunToReport = endedRun;
           }
