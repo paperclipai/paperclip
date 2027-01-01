@@ -138,14 +138,20 @@ export async function createSecretInteraction(
     .from(agents)
     .where(and(eq(agents.id, proposal.proposedByAgentId), eq(agents.companyId, proposal.companyId)))
     .then((rows) => rows[0] ?? null);
+  const proposerName = proposer?.name ?? "the proposing agent";
+  const selfEnvVarName = proposal.selfEnvVarName ?? null;
 
   return insertProposalConfirmationInteraction(txDb, proposal, {
     title: "Approve suggested secret",
-    summary: `Save company secret ${proposal.proposedName}`,
+    summary: selfEnvVarName
+      ? `Save company secret ${proposal.proposedName} and grant ${proposerName} access as ${selfEnvVarName}`
+      : `Save company secret ${proposal.proposedName}`,
     payload: {
       version: 1,
-      prompt: `Save company secret ${proposal.proposedName}?`,
-      acceptLabel: "Approve secret",
+      prompt: selfEnvVarName
+        ? `Save company secret ${proposal.proposedName} and grant ${proposerName} access as environment variable ${selfEnvVarName}?`
+        : `Save company secret ${proposal.proposedName}?`,
+      acceptLabel: selfEnvVarName ? "Approve & grant" : "Approve secret",
       rejectLabel: "Reject",
       rejectRequiresReason: true,
       rejectReasonLabel: "Why should this secret not be saved?",
@@ -158,6 +164,7 @@ export async function createSecretInteraction(
         sourceSecretLabel: proposal.proposedName,
         proposedKey: proposal.proposedKey,
         proposedDescription: proposal.proposedDescription,
+        ...(selfEnvVarName ? { selfEnvVarName } : {}),
         proposedByAgentId: proposal.proposedByAgentId,
         proposedByAgentName: proposer?.name ?? null,
         justification: proposal.justification,

@@ -451,4 +451,56 @@ describe("SuggestedSecretsApprovalCard", () => {
     });
     expect(listSpy).toHaveBeenCalledTimes(2);
   });
+
+  it("renders self-access env var notice and Approve & grant button when selfEnvVarName is set", () => {
+    const onApprove = vi.fn();
+    const selfAccessProposal: SecretProposalView = {
+      ...baseSecretProposal,
+      id: "prop-self-env-1",
+      selfEnvVarName: "XAI_API_KEY",
+    };
+
+    const { host } = renderWithProviders(
+      <SuggestedSecretsApprovalCard
+        proposals={[selfAccessProposal]}
+        companyPrefix="PAP"
+        onApprove={onApprove}
+        onReject={vi.fn()}
+      />,
+    );
+
+    const notice = host.querySelector('[data-testid="suggested-secret-self-access-prop-self-env-1"]');
+    expect(notice?.textContent).toContain("Approving will also grant Antigravity access as environment variable XAI_API_KEY");
+    const approveBtn = findButton(host, /Approve & grant/i);
+    expect(approveBtn).toBeDefined();
+
+    act(() => {
+      approveBtn!.click();
+    });
+    expect(onApprove).toHaveBeenCalledWith(selfAccessProposal, {});
+  });
+
+  it("shows granted env var in the approved receipt for self-access secret proposals", () => {
+    const approvedSelfAccess: SecretProposalView = {
+      ...baseSecretProposal,
+      id: "prop-self-env-approved",
+      status: "approved",
+      selfEnvVarName: "XAI_API_KEY",
+      createdSecretId: "secret-self-99",
+      appliedBindingConfigPath: "env.XAI_API_KEY",
+      viewerCanApprove: false,
+    };
+
+    const { host } = renderWithProviders(
+      <SuggestedSecretsApprovalCard
+        proposals={[approvedSelfAccess]}
+        companyPrefix="PAP"
+      />,
+    );
+
+    const resolution = host.querySelector('[data-testid="suggested-secret-resolution-prop-self-env-approved"]');
+    expect(resolution?.textContent).toContain("Saved to Company Secrets");
+    expect(resolution?.textContent).toContain("granted as XAI_API_KEY");
+    expect(host.querySelector('[data-testid="suggested-secret-self-access-prop-self-env-approved"]')).toBeNull();
+  });
 });

@@ -1,5 +1,9 @@
+import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
-import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
+import {
+  applyAgentSecretBinding,
+  assertAgentSecretBindingAvailable,
+} from "./secret-proposal-bindings.js";
 import {
   cascadeRejectDependentProposals,
   createBindingInteraction,
@@ -18,17 +22,30 @@ import {
   heartbeatRuns,
   issues,
   userSecretDeclarations,
-  userSecretDefinitions,
 } from "@paperclipai/db";
 import type { SecretProvider } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
-import { agentService } from "./agents.js";
 import { logActivity } from "./activity-log.js";
+import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
 import { normalizeSecretKey, secretService } from "./secrets.js";
 
 const CONFIG_PATH_RE = /^(?:env\.[A-Za-z_][A-Za-z0-9_]*|access\.[A-Za-z_][A-Za-z0-9_]*)$/;
+const ENV_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const MAX_ENV_VAR_NAME_LENGTH = 200;
 const SECRET_NAME_RE = /^[^/\s]+(?:\/[^/\s]+)*$/;
+
+function deriveDefaultEnvVarName(rawLeaf: string): string | null {
+  const normalized = rawLeaf
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  if (!normalized || normalized.length > MAX_ENV_VAR_NAME_LENGTH || !ENV_VAR_NAME_RE.test(normalized)) {
+    return null;
+  }
+  return normalized;
+}
 const MAX_PENDING_PROPOSALS_PER_AGENT = 20;
 const MAX_PROPOSALS_PER_MINUTE = 20;
 const MAX_SECRET_VALUE_BYTES = 64 * 1024;
@@ -185,6 +202,7 @@ export function createSecretProposalsService(db: Db) {
         issueId: proposal.originIssueId,
         targetAgentId: proposal.targetId,
         configPath: proposal.configPath,
+        selfEnvVarName: proposal.selfEnvVarName,
         valueFingerprintSha256: proposal.valueFingerprintSha256,
       },
     });
@@ -196,9 +214,21 @@ export function createSecretProposalsService(db: Db) {
     description?: string | null;
     value: string;
     justification: string;
+    grantSelfAccess?: boolean;
+    envVarName?: string | null;
+    targetAgentId?: string | null;
   }) {
     if (typeof input.name !== "string") throw unprocessable("Secret name is required");
     if (typeof input.justification !== "string") throw unprocessable("Justification is required");
+    if (input.grantSelfAccess !== undefined && typeof input.grantSelfAccess !== "boolean") {
+      throw unprocessable("grantSelfAccess must be a boolean");
+    }
+    if (input.envVarName !== undefined && input.envVarName !== null && typeof input.envVarName !== "string") {
+      throw unprocessable("envVarName must be a string");
+    }
+    if (input.targetAgentId !== undefined && input.targetAgentId !== null && typeof input.targetAgentId !== "string") {
+      throw unprocessable("targetAgentId must be a string");
+    }
     const name = input.name.trim();
     const justification = input.justification.trim();
     const description = input.description?.trim() || null;
@@ -215,9 +245,37 @@ export function createSecretProposalsService(db: Db) {
     if (Buffer.byteLength(input.value, "utf8") > MAX_SECRET_VALUE_BYTES) {
       throw unprocessable(`Secret value must be at most ${MAX_SECRET_VALUE_BYTES} bytes`);
     }
+    const trimmedEnvVarName = typeof input.envVarName === "string" ? input.envVarName.trim() : "";
+    if (input.envVarName !== undefined && input.envVarName !== null && !trimmedEnvVarName) {
+      throw unprocessable("envVarName must be a valid environment variable name (e.g. MY_API_KEY)");
+    }
+    if (input.grantSelfAccess === false && trimmedEnvVarName) {
+      throw unprocessable("envVarName cannot be provided when grantSelfAccess is false");
+    }
     const proposedKey = normalizeSecretKey(input.key?.trim() || name.split("/").at(-1) || "");
     if (!proposedKey) throw unprocessable("Secret key is required");
+    const wantsSelfAccess = input.grantSelfAccess === true || Boolean(trimmedEnvVarName);
+    let selfEnvVarName: string | null = null;
+    if (wantsSelfAccess) {
+      if (trimmedEnvVarName) {
+        if (trimmedEnvVarName.length > MAX_ENV_VAR_NAME_LENGTH || !ENV_VAR_NAME_RE.test(trimmedEnvVarName)) {
+          throw unprocessable("envVarName must be a valid environment variable name (e.g. MY_API_KEY)");
+        }
+        selfEnvVarName = trimmedEnvVarName;
+      } else {
+        const derived = deriveDefaultEnvVarName(input.key?.trim() || name.split("/").at(-1) || "");
+        if (!derived) {
+          throw unprocessable("Could not derive a valid environment variable name from secret name; specify envVarName explicitly");
+        }
+        selfEnvVarName = derived;
+      }
+    }
     const { run, originIssueId } = await loadRunContext(db, context);
+    if (input.targetAgentId !== undefined && input.targetAgentId !== null) {
+      if (input.targetAgentId.trim() !== run.agentId) {
+        throw forbidden("Secret proposals can only request env var access for the proposing agent itself");
+      }
+    }
     const prepared = await getSecretProvider("local_encrypted").createSecret({ value: input.value });
     await context.registerForRedaction(input.value);
     return createWithinQuota(
@@ -229,6 +287,7 @@ export function createSecretProposalsService(db: Db) {
           proposedName: name,
           proposedKey,
           proposedDescription: description,
+          selfEnvVarName,
           justification,
           valueCiphertext: prepared.material,
           valueFingerprintSha256: prepared.fingerprintSha256 ?? prepared.valueSha256,
@@ -644,12 +703,6 @@ export function createSecretProposalsService(db: Db) {
     return updated;
   }
 
-  function isBlankConfigValue(value: unknown) {
-    if (value === undefined || value === "") return true;
-    const record = asRecord(value);
-    return record.type === "plain" && record.value === "";
-  }
-
   async function applyBindingApproval(
     txDb: Db,
     proposal: Proposal,
@@ -657,57 +710,56 @@ export function createSecretProposalsService(db: Db) {
     resolvedByUserId: string,
   ) {
     if (!proposal.targetId || !proposal.configPath) throw conflict("Binding proposal is incomplete");
-    const agentSvc = agentService(txDb);
-    const target = await agentSvc.getById(proposal.targetId);
-    if (!target || target.companyId !== proposal.companyId) throw notFound("Target agent not found");
-    const adapterConfig = { ...asRecord(target.adapterConfig) };
-    const [namespace, key] = proposal.configPath.split(".", 2);
-    const userSecretDefinition = secret.scope === "user" && secret.userSecretDefinitionId
-      ? await txDb.select({ key: userSecretDefinitions.key }).from(userSecretDefinitions).where(and(
-          eq(userSecretDefinitions.id, secret.userSecretDefinitionId),
-          eq(userSecretDefinitions.companyId, proposal.companyId),
-          eq(userSecretDefinitions.status, "active"),
-        )).then((rows) => rows[0] ?? null)
-      : null;
-    if (secret.scope === "user" && !userSecretDefinition) {
-      throw conflict("Binding proposal user secret definition is not active");
-    }
-    const binding = userSecretDefinition
-      ? {
-          type: "user_secret_ref",
-          key: userSecretDefinition.key,
-          version: "latest",
-          required: true,
-          allowMissingOverride: false,
-        }
-      : { type: "secret_ref", secretId: secret.id, version: "latest" };
-    if (namespace === "env") {
-      const env = { ...asRecord(adapterConfig.env) };
-      const existing = env[key];
-      if (!isBlankConfigValue(existing) && JSON.stringify(existing) !== JSON.stringify(binding)) {
-        throw conflict(`Agent config path already exists: ${proposal.configPath}`);
-      }
-      adapterConfig.env = { ...env, [key]: binding };
-    } else {
-      const existing = adapterConfig[proposal.configPath];
-      if (!isBlankConfigValue(existing) && JSON.stringify(existing) !== JSON.stringify(binding)) {
-        throw conflict(`Agent config path already exists: ${proposal.configPath}`);
-      }
-      adapterConfig[proposal.configPath] = binding;
-    }
-    const updated = await updateAgentConfigurationInTransaction(txDb, target.id, { adapterConfig }, {
-      recordRevision: { createdByUserId: resolvedByUserId, source: "patch" },
-    });
-    if (!updated) throw notFound("Target agent not found");
-    await logActivity(txDb, {
+    await applyAgentSecretBinding(txDb, {
       companyId: proposal.companyId,
-      actorType: "user",
-      actorId: resolvedByUserId,
-      action: "agent.updated",
-      entityType: "agent",
-      entityId: target.id,
-      details: { adapterConfig: true, proposalId: proposal.id, configPath: proposal.configPath },
+      proposalId: proposal.id,
+      targetAgentId: proposal.targetId,
+      configPath: proposal.configPath,
+      secret,
+      resolvedByUserId,
+      updateAgentConfiguration: updateAgentConfigurationInTransaction,
     });
+  }
+
+  async function approveSecretProposalInTransaction(
+    txDb: Db,
+    secretProposal: Proposal,
+    input: {
+      resolvedByUserId: string;
+      overrides?: { name?: string; description?: string | null; providerConfigId?: string | null };
+    },
+  ) {
+    let selfConfigPath: string | null = null;
+    if (secretProposal.selfEnvVarName) {
+      if (!ENV_VAR_NAME_RE.test(secretProposal.selfEnvVarName)) {
+        throw unprocessable("Invalid self-access environment variable name");
+      }
+      selfConfigPath = `env.${secretProposal.selfEnvVarName}`;
+      // Lock agent row and pre-check before writing to any external secret provider vault.
+      await assertAgentSecretBindingAvailable(txDb, {
+        companyId: secretProposal.companyId,
+        targetAgentId: secretProposal.proposedByAgentId,
+        configPath: selfConfigPath,
+      });
+    }
+    const created = await applySecretApproval(txDb, secretProposal, input);
+    if (selfConfigPath) {
+      await applyAgentSecretBinding(txDb, {
+        companyId: secretProposal.companyId,
+        proposalId: secretProposal.id,
+        targetAgentId: secretProposal.proposedByAgentId,
+        configPath: selfConfigPath,
+        secret: created,
+        resolvedByUserId: input.resolvedByUserId,
+        updateAgentConfiguration: updateAgentConfigurationInTransaction,
+      });
+    }
+    const approvedProposal = await markApproved(txDb, secretProposal, {
+      resolvedByUserId: input.resolvedByUserId,
+      createdSecretId: created.id,
+      appliedBindingConfigPath: selfConfigPath,
+    });
+    return { created, proposal: approvedProposal };
   }
 
   async function approve(companyId: string, proposalId: string, input: {
@@ -723,15 +775,13 @@ export function createSecretProposalsService(db: Db) {
       await assertBindingSnapshotCurrent(proposal, txDb, true);
       return proposal;
     };
-    const saved = await db.transaction(async (tx) => {
+    // Match credential writers: acquire the company secret-mutation lock before taking DB row locks.
+    const saved = await withAccountHomeSecretMutationLock(undefined, companyId, () => db.transaction(async (tx) => {
       const txDb = tx as unknown as Db;
       const proposal = await loadForApproval(txDb);
       if (proposal.kind === "secret") {
-        const created = await applySecretApproval(txDb, proposal, input);
-        return { kind: "secret" as const, proposal: await markApproved(txDb, proposal, {
-          resolvedByUserId: input.resolvedByUserId,
-          createdSecretId: created.id,
-        }) };
+        const result = await approveSecretProposalInTransaction(txDb, proposal, input);
+        return { kind: "secret" as const, proposal: result.proposal };
       }
 
       let secretId = proposal.secretId;
@@ -747,18 +797,20 @@ export function createSecretProposalsService(db: Db) {
           if (!input.cascade) {
             throw conflict(`Binding proposal requires pending secret proposal ${dependency.id}; retry with cascade=true`);
           }
+          if (dependency.selfEnvVarName) {
+            throw conflict(
+              `Prerequisite secret proposal ${dependency.id} also requests self-access (${dependency.selfEnvVarName}); approve it directly first so the self-access grant is explicitly reviewed`,
+            );
+          }
           assertNotExpired(dependency);
-          const created = await applySecretApproval(txDb, dependency, input);
-          await markApproved(txDb, dependency, {
-            resolvedByUserId: input.resolvedByUserId,
-            createdSecretId: created.id,
-          });
-          secretId = created.id;
+          await input.assertCanResolve?.(dependency, txDb);
+          const result = await approveSecretProposalInTransaction(txDb, dependency, input);
+          secretId = result.created.id;
         }
       }
       if (!secretId) throw conflict("Binding proposal has no approved secret");
       return { kind: "binding" as const, secretId };
-    });
+    }));
     if (saved.kind === "secret") return saved.proposal;
 
     // Keep the approved secret if applying its reference fails.
