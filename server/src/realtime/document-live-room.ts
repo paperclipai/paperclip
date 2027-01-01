@@ -318,6 +318,7 @@ export class DocumentLiveRoom {
       if (extra <= 0) return;
       if (this.members.has(id)) continue;
       this.windowOwners.delete(id);
+      this.lastStepOf.delete(id);
       extra -= 1;
     }
   }

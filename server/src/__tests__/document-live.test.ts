@@ -192,6 +192,7 @@ describe("a live document room", () => {
     for (const who of [cat!, ann!]) room.join(who);
     room.seed(cat!, { at: null, lineage: [], doc: { type: "doc" }, steps: [], clientIds: [], merges: [], savedVersion: null }, revision(1));
     room.join(ben!);
+    for (const [version, who] of [ben!, ann!].entries()) room.receiveSteps(who, { type: "steps", version, steps: [{}], selection: null, isMerge: false });
     room.leave(ben!);
     for (let index = 0; index < DOCUMENT_LIVE_KEPT_CLOSED_WINDOWS; index += 1) {
       const visitor = member(`Visitor ${index}`);
@@ -204,6 +205,9 @@ describe("a live document room", () => {
     room.noteDocument({ revisionNumber: 2, revisionId: "Ben", isLocked: false });
     room.noteDocument({ revisionNumber: 3, revisionId: "Ann", isLocked: false });
     expect(cat!.of("changed").map(({ typed }) => typed?.windowId ?? null)).toEqual([null, "Ann"]);
+    const again = ["Ben", "Ann"].map((name) => member(name));
+    for (const who of again) room.join(who);
+    expect(again.map((who) => who.of("state")[0]?.receivedVersion)).toEqual([0, 2]);
   });
 
   it("credits people for what they typed since the last save, not for merges", () => {
