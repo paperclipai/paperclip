@@ -592,7 +592,7 @@ describePg("decisionService", () => {
     const cancelled = await service().cancel(created.id, { actorType: "agent", actorId: agentId, runId });
 
     expect(cancelled.status).toBe("cancelled");
-    expect(cancelled.metadata).toMatchObject({ continuationPending: false });
+    expect(cancelled.metadata).toMatchObject({ continuationPending: false, continuationSkippedAt: expect.any(String) });
     expect((await service().get(replacement.id))?.status).toBe("open");
     expect(wakes).toEqual([]);
     await service().sweepContinuations();

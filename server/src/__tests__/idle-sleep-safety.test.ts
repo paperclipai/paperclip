@@ -221,7 +221,7 @@ if (!support.supported) console.warn(`Skipping idle sleep Postgres tests: ${supp
 
     const selfCancelled = await createDecision("Replace decision");
     await service.cancel(selfCancelled.id, { actorType: "agent", actorId: agentId, runId });
-    expect(await service.get(selfCancelled.id)).toMatchObject({ status: "cancelled", metadata: { continuationPending: false } });
+    expect(await service.get(selfCancelled.id)).toMatchObject({ status: "cancelled", metadata: { continuationPending: false, continuationSkippedAt: expect.any(String) } });
     expect(wakeCalls).toBe(0);
     expect(await read()).toEqual(none);
 

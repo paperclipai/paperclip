@@ -874,7 +874,7 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
     if (actor.actorType === "agent" && actor.actorId !== current.originAgentId) throw forbidden("Only the origin agent may cancel");
     const selfCancellation = actor.actorType === "agent" && actor.actorId === current.originAgentId;
     if (current.status === "cancelled") {
-      await continuations.deliver(current.id);
+      if (!selfCancellation) await continuations.deliver(current.id);
       return (await get(id))!;
     }
     // A person who withdraws an out-of-date decision (PAP-749) is recorded as
@@ -883,7 +883,10 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
     const byUser = actor.actorType === "user" ? { decidedByUserId: actor.actorId, decidedAt: new Date() } : {};
     const [updated] = await writeDecisionChange(db, async tx => tx.update(decisions).set({ status: "cancelled", ...byUser, updatedAt: new Date(), metadata: { ...current.metadata,
       ...(reason ? { cancelReason: reason } : {}),
-      ...(current.continuationPolicy === "wake_origin_agent" ? { continuationPending: !selfCancellation } : {}) } }).where(and(eq(decisions.id, id), eq(decisions.status, "open"))).returning(), { companyId: current.companyId, sourceId: id });
+      ...(current.continuationPolicy === "wake_origin_agent" ? {
+        continuationPending: !selfCancellation,
+        ...(selfCancellation ? { continuationSkippedAt: new Date().toISOString() } : {}),
+      } : {}) } }).where(and(eq(decisions.id, id), eq(decisions.status, "open"))).returning(), { companyId: current.companyId, sourceId: id });
     if (!updated) throw conflict("decision_already_resolved", { code: "decision_already_resolved" });
     const details = { ...(reason ? { reason } : {}), ...options.activityDetails };
     await logActivity(db, { companyId: updated.companyId, actorType: actor.actorType, actorId: actor.actorId, runId: actor.runId, action: "decision.cancelled", entityType: "decision", entityId: id,

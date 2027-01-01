@@ -91,19 +91,13 @@ function completedArchiveOutcome(d: string): string {
               AND audit.created_at >= ${d}.decided_at AND audit.responsible_user_id = ${d}.decided_by_user_id)) IS NOT TRUE)))))`;
 }
 
-function selfCancelledDecision(d: string): string {
-  return `${d}.status = 'cancelled' AND EXISTS (SELECT 1 FROM activity_log cancel WHERE cancel.company_id = ${d}.company_id
-    AND cancel.entity_type = 'decision' AND cancel.entity_id = ${d}.id::text AND cancel.action = 'decision.cancelled'
-    AND cancel.actor_type = 'agent' AND cancel.actor_id = ${d}.origin_agent_id::text)`;
-}
-
 function completedDecision(alias: string): string {
   return `(${completedDecisionOutcome(alias)})
     AND ${alias}.continuation_policy IN ('none', 'wake_origin_agent')
     AND jsonb_typeof(${alias}.metadata) = 'object'
     AND COALESCE(${alias}.metadata->>'continuationPending', 'false') = 'false'
     AND (${alias}.continuation_policy = 'none' OR ${alias}.metadata->>'continuationDeliveredAt' IS NOT NULL
-      OR (${selfCancelledDecision(alias)}))
+      OR (${alias}.status = 'cancelled' AND ${alias}.metadata->>'continuationSkippedAt' IS NOT NULL))
     AND EXISTS (SELECT 1 FROM heartbeat_runs r JOIN issues i ON i.id = ${alias}.origin_issue_id
       AND i.company_id = r.company_id WHERE r.id = ${alias}.origin_run_id
         AND r.company_id = ${alias}.company_id AND r.agent_id = ${alias}.origin_agent_id AND ${finishedIdleRun('r')})
