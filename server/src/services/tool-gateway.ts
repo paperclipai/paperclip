@@ -5436,7 +5436,19 @@ export function createToolGatewayService(
     }
     if (tool.providerType === "paperclip_github_chat") {
       try {
-        const data = await githubChatReviewService(db, fetch, options.stopSupersededGitHubReviewRun)
+        const data = await githubChatReviewService(db, fetch, options.stopSupersededGitHubReviewRun, scope =>
+          reviewExpiry.expirePending({
+            ...scope,
+            providerType: "paperclip_github_chat",
+            matches: ({ signedArguments, invocationId, toolName }) => {
+              const payload = readSignedToolArgumentsPayload({
+                signedArguments, invocationId, toolName, signingSecret: options.toolActionSigningSecret,
+              });
+              return scope.matchesArguments(payload?.arguments);
+            },
+            errorCode: "github_review_superseded",
+            errorMessage: "The pull request closed or its review target changed.",
+          }))
           .execute(session, tool.upstreamToolName ?? "", parameters, invocationId);
         return { content: JSON.stringify(data), data };
       } catch (error) {
