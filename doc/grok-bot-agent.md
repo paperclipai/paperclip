@@ -413,6 +413,10 @@ to response headers. The later `paperclip_grok_ack_wake` call records Bot
 contact. For combined replies, the time until Runner acceptance also includes
 Grok preparing the answer. The `mcp.agent.call` span separates offer loading,
 acceptance and short or full reply handling without recording message text.
+Match the inline wake and reply by `paperclip.task.run.run_id`. Use
+[`paperclip.mcp.request_to_call_ms`](observability.md#agent-mcp-tool-calls)
+to separate Paperclip's request handling from the gap between the two calls.
+The remaining gap includes transport time and work in the Bot.
 For a failed authenticated wake acknowledgment, `paperclip.mcp.outcome`
 distinguishes `reconnecting`, `rejected` and `failed`. The classification
 excludes request arguments and exception text.
