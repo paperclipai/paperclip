@@ -1,0 +1,88 @@
+{
+  "schemaVersion": 1,
+  "slug": "automatio",
+  "name": "Automatio",
+  "description": "Search the web, read web pages and take screenshots of them.",
+  "categories": [
+    "data"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/automatio.svg"
+  },
+  "urlPatterns": [
+    "https://automatio.ai/api/v1/mcp"
+  ],
+  "docsUrl": "https://automatio.ai/mcp",
+  "redirectConstraints": "https-or-loopback-http",
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with Automatio",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "whenToUse": "Use browser sign-in for Automatio's hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://automatio.ai/api/v1/mcp",
+        "scopesHint": [
+          "mcp:tools"
+        ]
+      },
+      "guidanceMd": "Sign in to Automatio and choose what Paperclip may use. Research and data is on by default. Actions from any other permission you turn on count as write or destructive actions here. New connections start write and destructive actions on Ask first; read actions are usable right away.",
+      "warnings": [
+        "An Automatio account. A free account includes 1,000 credits to start; paid plans add more.",
+        "Actions spend credits of the account that signs in, read actions included. apify_run_actor starts a paid job. You can end the connection in Automatio under Integrations, API keys."
+      ],
+      "consoleLinks": {
+        "docs": "https://automatio.ai/mcp"
+      },
+      "riskTier": "S3",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Search the web, read and capture public pages, look up public posts, videos and crypto prices, and analyze an image or video. apify_run_actor starts a job that spends credits. Write and destructive actions start on Ask first."
+      }
+    }
+  ],
+  "reviewedTools": {
+    "reviewedAt": "2027-01-01",
+    "sourceUrl": "https://automatio.ai/mcp",
+    "read": [
+      "web_search",
+      "web_read_url",
+      "web_screenshot",
+      "reddit_search",
+      "reddit_post",
+      "reddit_subreddit",
+      "reddit_domain_posts",
+      "reddit_user",
+      "youtube_search",
+      "youtube_video_info",
+      "youtube_comments",
+      "youtube_transcript",
+      "twitter_search",
+      "twitter_tweet",
+      "twitter_tweet_comments",
+      "twitter_user",
+      "twitter_user_tweets",
+      "twitter_followers",
+      "twitter_verified_followers",
+      "twitter_users",
+      "crypto_get_prices",
+      "crypto_get_market_data",
+      "image_analyze",
+      "video_analyze",
+      "apify_search_actors",
+      "apify_actor_details"
+    ],
+    "write": [
+      "apify_run_actor"
+    ],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  }
+}

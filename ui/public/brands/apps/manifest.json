@@ -160,6 +160,12 @@
       "localAsset": "/brands/apps/auth0.png"
     },
     {
+      "slug": "automatio",
+      "provider": "Automatio",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/automatio.svg"
+    },
+    {
       "slug": "aws",
       "provider": "Amazon Web Services",
       "catalogVisible": true,

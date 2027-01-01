@@ -351,7 +351,7 @@ describe("AppDefinition catalog", () => {
         "google-workspace-search",
       ]),
     );
-    expect(SELF_SERVE_MCP_CANDIDATES).toHaveLength(68);
+    expect(SELF_SERVE_MCP_CANDIDATES).toHaveLength(69);
     expect(BLOCKED_MCP_PROVIDERS.map((entry) => entry.slug)).toEqual([
       "g2",
       "vercel",
@@ -589,15 +589,15 @@ describe("AppDefinition catalog", () => {
     expect(channel("slackbot")?.guidanceMd).toContain("reactions");
     expect(channel("slackbot")?.guidanceMd).toContain("direct messages");
   });
-  it("keeps a complete, unique, dated evidence ledger for all 72 researched MCP providers", () => {
+  it("keeps a complete, unique, dated evidence ledger for all 73 researched MCP providers", () => {
     // Ledger-wide date reflects the last full re-verification (2026-08-26);
     // later provider additions carry their own research evidence, but
     // bumping the shared date would overstate freshness for the other providers.
     expect(SELF_SERVE_MCP_RESEARCH.verifiedAt).toBe("2026-08-26");
-    expect(SELF_SERVE_MCP_RESEARCH.entries).toHaveLength(72);
+    expect(SELF_SERVE_MCP_RESEARCH.entries).toHaveLength(73);
     expect(
       new Set(SELF_SERVE_MCP_RESEARCH.entries.map((entry) => entry.slug)),
-    ).toHaveProperty("size", 72);
+    ).toHaveProperty("size", 73);
     for (const entry of SELF_SERVE_MCP_RESEARCH.entries) {
       expect(new URL(entry.docsUrl).protocol).toBe("https:");
       expect(new URL(entry.serverUrl).protocol).toBe("https:");
@@ -933,6 +933,7 @@ describe("AppDefinition catalog", () => {
           app.slug === "lovable" ||
           app.slug === "higgsfield" ||
           app.slug === "greptile" ||
+          app.slug === "automatio" ||
           (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
         ) {
           expect(recommendedDefaultsForApp(app, method.key)).toEqual({
@@ -1036,7 +1037,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(336);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(337);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1505,6 +1506,39 @@ describe("AppDefinition catalog", () => {
       expect.stringContaining("A Circleback account"),
       expect.stringContaining("anyone with the link"),
     ]);
+  });
+  it("connects Automatio's hosted server with browser sign-in and a reviewed paid job action", () => {
+    const automatio = APP_DEFINITIONS.find((app) => app.slug === "automatio")!;
+    expect(automatio).toMatchObject({
+      name: "Automatio",
+      categories: ["data"],
+      urlPatterns: ["https://automatio.ai/api/v1/mcp"],
+      docsUrl: "https://automatio.ai/mcp",
+      branding: { logoUrl: "/brands/apps/automatio.svg" },
+      redirectConstraints: "https-or-loopback-http",
+    });
+    expect(APP_STORE_DEFINITIONS.some((app) => app.slug === "automatio")).toBe(true);
+    expect(getAppDefinitionForUrl("https://automatio.ai/api/v1/mcp")?.slug).toBe("automatio");
+    expect(automatio.methods).toHaveLength(1);
+    expect(automatio.methods[0]).toMatchObject({
+      key: "mcp-oauth",
+      label: "Sign in with Automatio",
+      transport: "mcp_remote",
+      auth: "oauth",
+      ownershipModes: ["dcr"],
+      riskTier: "S3",
+      defaults: { serverUrl: "https://automatio.ai/api/v1/mcp", scopesHint: ["mcp:tools"] },
+      capabilityProfile: { key: "write", description: expect.stringContaining("Ask first") },
+    });
+    expect(automatio.reviewedTools?.read).toHaveLength(26);
+    expect(automatio.reviewedTools?.write).toEqual(["apify_run_actor"]);
+    expect(automatio.reviewedTools?.destructive).toEqual([]);
+    expect(automatio.reviewedTools?.unlisted).toBe("write");
+    expect(automatio.reviewedTools?.quarantineNewEntries).toBe(true);
+    expect(recommendedDefaultsForApp(automatio, "mcp-oauth")).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: ["write", "destructive"],
+    });
   });
   it("connects Kitful's hosted server with browser sign-in and reviewed credit and publish actions", () => {
     const kitful = APP_DEFINITIONS.find((app) => app.slug === "kitful")!;

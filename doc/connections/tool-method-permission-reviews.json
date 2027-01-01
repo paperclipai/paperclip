@@ -3970,6 +3970,25 @@
       "evidenceLimit": "Live-verified read-only account, subscriber, form, and tag calls against https://api.kit.com/v4; subscriber/tag write paths are unit-tested."
     },
     {
+      "app": "automatio",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "mcp:tools"
+      ],
+      "capability": "write",
+      "supportedActions": "Search the web, read public pages and take screenshots of them, look up public posts, videos and crypto prices, analyze an image or video, and find data jobs (26 read tools); start a data job, which spends credits (1 write tool). The user picks wider permissions on Automatio's consent page; they are off by default and their tools are not reviewed here. Read calls spend credits too.",
+      "evidence": [
+        "https://automatio.ai/mcp",
+        "https://automatio.ai/.well-known/oauth-protected-resource/api/v1/mcp",
+        "https://automatio.ai/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2027-01-01",
+      "liveProof": "Isolated local instance, 2027-01-01. DCR registered a public client and browser consent connected an Automatio test account with exactly mcp:tools. Cancelling the consent kept a draft that connected on Try again. Discovery found 27 actions: 26 read, 1 write. web_read_url passed through a permissions test call. apify_run_actor waited under Ask first and was declined. Catalog refresh kept 27 actions and the Ask first setting. With the stored expiry set to the past, the next call rotated the access and refresh tokens and passed. Removal archived the connection and deleted both token secrets; the next call failed with tool_not_found. With the cloud browser permission also on, discovery found 29 actions and both extra ones waited under Ask first.",
+      "evidenceLimit": "apify_run_actor and the two cloud browser actions were not executed. Revoking the connection on Automatio's side was not run in Paperclip. No run-scoped agent gateway call ran because the instance had no agent runtime. Four API responses and the server log were searched for the token prefix; tokens were not decrypted for an exact-value scan. Actions behind the other permissions of the consent page (websites, the full agent, chats) were not discovered."
+    },
+    {
       "app": "kitful",
       "method": "mcp-oauth",
       "auth": "oauth",
