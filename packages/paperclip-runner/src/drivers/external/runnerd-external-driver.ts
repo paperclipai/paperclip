@@ -497,13 +497,13 @@ class RunnerdExternalSession implements HarnessSession {
     await this.detachControllerForRestart();
   }
   async close(input: { reason: string; force?: boolean }) {
+    if (this.#closed) return;
     if (this.#dispatchRefusal) {
       return this.#refusalClose ??= this.#closeRefusedDispatch().catch(error => {
         this.#refusalClose = null;
         throw error;
       });
     }
-    if (this.#closed) return;
     if (input.force) await this.interrupt();
     await this.#command("session.close", {}, `${this.codec.commandPrefix}_close`);
     await this.#command("runner.shutdown", {}, `${this.codec.commandPrefix}_shutdown`);

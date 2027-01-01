@@ -230,6 +230,7 @@ it("settles a refused Dot offer replay on the adopted Runner only after verified
     expect(stop).not.toHaveBeenCalled();
     exitUnconfirmed = false;
     await expect(adopted.close({ reason: "Confirm previous Runner exit" })).resolves.toBeUndefined();
+    await adopted.close({ reason: "Close the settled session again" });
     expect(stop).toHaveBeenCalledExactlyOnceWith("SIGTERM");
     expect(detachPort).toHaveBeenCalledTimes(2);
     expect(spawnSpy).toHaveBeenCalledOnce();
