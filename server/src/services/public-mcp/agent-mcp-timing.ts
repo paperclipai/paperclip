@@ -16,12 +16,6 @@ const toolFamilies = new Set([
 ]);
 
 type DotOutcome = "completed" | "pending" | "rejected" | "unknown" | "failed";
-const assignmentTools = new Set([
-  "paperclip_dot_inbox", "paperclip_dot_read", "paperclip_dot_accept", "paperclip_dot_accept_and_reply", "paperclip_dot_tool", "paperclip_dot_finish",
-  "paperclip_dot_operation_status", "paperclip_dot_renew", "paperclip_dot_read_feedback", "paperclip_dot_progress",
-  "paperclip_grok_ack_wake", "paperclip_grok_read", "paperclip_grok_accept", "paperclip_grok_tool", "paperclip_grok_finish",
-  "paperclip_grok_operation_status", "paperclip_grok_renew", "paperclip_grok_progress",
-]);
 type AssignmentObservation = {
   hash?: string;
   includeAssignment?: boolean;
@@ -112,7 +106,7 @@ export function withAgentMcpSpan<T>(phase: Phase, work: () => Promise<T>, agentI
   const grokDurations: GrokPhaseDurations | undefined =
     authenticatedCall && toolName?.startsWith("paperclip_grok_") ? new Map() : undefined;
   const observeDot = authenticatedCall && toolName !== undefined && toolName.startsWith("paperclip_dot_");
-  const assignment: AssignmentObservation | undefined = authenticatedCall && toolName && assignmentTools.has(toolName) ? {} : undefined;
+  const assignment: AssignmentObservation | undefined = authenticatedCall && toolName && !toolName.endsWith("_capabilities") ? {} : undefined;
   const startedAt = authenticatedCall && toolName ? requestStart.getStore() : undefined;
   const attributes = {
     ...(agentId ? { "paperclip.mcp.agent_hash": hashMcpTraceId(agentId) } : {}),

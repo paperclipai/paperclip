@@ -1533,6 +1533,12 @@ describe("durable Dot Runner integration", () => {
   });
 
   it.each(["offered", "late", "revoked", "queued"])("checks the original Grok intake when pickup is %s", async pickupState => {
+    const calls = captureAgentCalls();
+    const lastRun = (tool: string) => {
+      const span = calls().findLast(entry => entry.attributes["paperclip.mcp.tool"] === tool);
+      expect(span).toBeDefined();
+      return span!.attributes["paperclip.task.run.run_id"];
+    };
     const f = await fixture({ provider: "grok_bot" }), holding = await offeredWork(f);
     await db.update(companies).set({ defaultResponsibleUserId: f.userId }).where(eq(companies.id, f.company.id));
     await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, holding.run.id));
@@ -1546,6 +1552,8 @@ describe("durable Dot Runner integration", () => {
       const initial = (await requestTurn()).result as {
         runId: string; issueId: string; pickupCall: { name: string; arguments: { issueId: string; requestId: string } };
       };
+      const runHash = createHash("sha256").update(initial.runId).digest("hex").slice(0, 12);
+      expect(lastRun("paperclip_grok_request_turn")).toBeUndefined();
       expect(initial).toMatchObject({ status: "requested", runId: expect.any(String), assignment: null,
         taskUrl: new URL(`/${f.principal.company.issuePrefix}/issues/${initial.issueId}`, f.principal.grant.resource).href,
         retryAfterMs: 3_000,
@@ -1618,6 +1626,7 @@ describe("durable Dot Runner integration", () => {
       });
       if (pickupState === "late") {
         await expect(checkOriginalTurn()).resolves.toMatchObject({ result: { runId: initial.runId, issueId: initial.issueId, offer } });
+        expect(lastRun("paperclip_grok_request_turn")).toBe(runHash);
       }
       const requestWork = () => tools.callTool(f.principal, "paperclip_grok_request_work", { requestId: input.requestId, issueId: initial.issueId });
       await expect(requestWork()).resolves.toMatchObject({ result: { runId: initial.runId,
@@ -1631,10 +1640,12 @@ describe("durable Dot Runner integration", () => {
         assignment: { id: assignment!.id, status: "offered" },
         offer: await f.broker.read(f.principal, assignment!.id),
       });
+      expect(lastRun("paperclip_grok_request_work")).toBe(runHash);
       await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, initial.issueId));
       const released = (await pickup()).result;
       expect(released).toMatchObject({ assignment: null, offerAvailable: false });
       expect(released).not.toHaveProperty("offer");
+      expect(lastRun("paperclip_grok_request_work")).toBeUndefined();
       await db.update(dotRunnerAssignments).set({ status: "settled" }).where(eq(dotRunnerAssignments.id, assignment!.id));
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, initial.runId));
       const completed = (await pickup()).result;
