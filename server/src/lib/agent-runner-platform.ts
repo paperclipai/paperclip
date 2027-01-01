@@ -102,14 +102,19 @@ function shouldRetryFailedProbe(): boolean {
   return elapsed < 0 || elapsed >= PROBE_RETRY_INTERVAL_MS;
 }
 
+function readCachedLinuxTarget(): LocalRunnerTarget | null {
+  return cachedLinuxTarget ? { ...cachedLinuxTarget } : null;
+}
+
 startLinuxProbe();
 
 export function localAgentRunnerTarget(): LocalRunnerTarget {
   if (process.platform !== "linux") {
     return { driver: "local", platform: process.platform, architecture: process.arch };
   }
-  if (cachedLinuxTarget) {
-    return { ...cachedLinuxTarget };
+  const existing = readCachedLinuxTarget();
+  if (existing) {
+    return existing;
   }
   if (probeInFlight) {
     return failedLinuxProbe ? { ...failedLinuxProbe.target } : unknownLinuxTarget();
@@ -118,8 +123,9 @@ export function localAgentRunnerTarget(): LocalRunnerTarget {
     return { ...failedLinuxProbe!.target };
   }
   startLinuxProbe();
-  if (cachedLinuxTarget) {
-    return { ...cachedLinuxTarget };
+  const resolved = readCachedLinuxTarget();
+  if (resolved) {
+    return resolved;
   }
   return failedLinuxProbe ? { ...failedLinuxProbe.target } : unknownLinuxTarget();
 }
@@ -128,8 +134,9 @@ export async function ensureLocalAgentRunnerTarget(): Promise<LocalRunnerTarget>
   if (process.platform !== "linux") {
     return { driver: "local", platform: process.platform, architecture: process.arch };
   }
-  if (cachedLinuxTarget) {
-    return { ...cachedLinuxTarget };
+  const existing = readCachedLinuxTarget();
+  if (existing) {
+    return existing;
   }
   if (!probeInFlight && !shouldRetryFailedProbe()) {
     return { ...failedLinuxProbe!.target };
@@ -142,8 +149,9 @@ export async function ensureLocalAgentRunnerTarget(): Promise<LocalRunnerTarget>
       probeWaiters.push(resolve);
     });
   }
-  if (cachedLinuxTarget) {
-    return { ...cachedLinuxTarget };
+  const resolved = readCachedLinuxTarget();
+  if (resolved) {
+    return resolved;
   }
   return failedLinuxProbe ? { ...failedLinuxProbe.target } : unknownLinuxTarget();
 }
