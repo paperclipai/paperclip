@@ -3,7 +3,7 @@ import type { IssueRelationIssueSummary, TaskInterruptionPresentation } from "@p
 import { AlertCircle } from "lucide-react";
 import { Link } from "@/lib/router";
 import { createIssueDetailPath } from "../lib/issueDetailBreadcrumb";
-import { DUET_URL } from "../lib/duet-setup-prompt";
+import { expiredAssignmentWarning } from "./ExpiredAssignmentWarning";
 import { Button } from "./ui/button";
 import { cn } from "../lib/utils";
 import { useSecondTick } from "../hooks/useSecondTick";
@@ -84,12 +84,11 @@ export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimi
   projectName?: string;
 }) {
   useSecondTick(presentation?.state === "retry_scheduled");
-  const retryWarning = presentation?.state === "failed" && presentation.expiredAcceptedAssignment === "claude_duet"
-    ? <>The assignment expired after acceptance. Claude Duet may still be working.{" "}
-        <a className="underline underline-offset-2" href={DUET_URL} target="_blank" rel="noopener noreferrer">Check Claude Duet</a> before retrying.</>
-    : null;
+  const retryWarning = expiredAssignmentWarning(presentation);
+  const withRetryWarning = (message: string) => retryWarning ? <>{message} {retryWarning}</> : message;
   if (presentation?.projectAccess && !optimistic && !takingLonger) return (
     <div className={cn("pt-4", className)}>
+      {retryWarning && <p className="mb-2 text-sm">{retryWarning}</p>}
       <TaskProjectAccessNotice
         access={presentation.projectAccess} issueId={issueId} agentName={agentName} projectName={projectName}
         canRetry={canRetry && presentation.canRetry} onRetry={onRetry} error={error} />
@@ -99,7 +98,7 @@ export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimi
     <div className={cn("pt-4", className)}>
       <div role="alert" className="flex items-center justify-between gap-3 rounded-lg border border-destructive/25 bg-destructive/10 p-4 text-sm text-foreground">
         <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
-        <span className="min-w-0 flex-1">{describeError(error).body} {retryWarning}</span>
+        <span className="min-w-0 flex-1">{withRetryWarning(describeError(error).body)}</span>
         {canRetry && <Button variant="outline" size="sm" className="shrink-0" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
       </div>
     </div>
@@ -107,7 +106,7 @@ export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimi
   if (takingLonger) return (
     <div className={cn("pt-4", className)}>
       <div role="status" className="flex items-center justify-between gap-3 rounded-lg border border-border bg-muted/50 px-4 py-3 text-sm text-muted-foreground">
-        <span className="min-w-0 flex-1">Taking longer than usual… {retryWarning}</span>
+        <span className="min-w-0 flex-1">{withRetryWarning("Taking longer than usual…")}</span>
         {canRetry && <Button variant="outline" size="sm" className="shrink-0" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
       </div>
     </div>
@@ -159,6 +158,7 @@ export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimi
             {presentation.userAction === "provider_billing" && <Button variant="outline" size="sm" asChild><Link to="/apps">Review AI account</Link></Button>}
             {canRetry && presentation.canRetry && <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
           </>}>
+          {retryWarning && <p>{retryWarning}</p>}
           {presentation.state === "retry_scheduled" && !needsSignIn && <p>{step ? `${step}. ${retryIn}` : `Paperclip will retry automatically. ${retryIn}`}</p>}
           {needsSignIn && <p>{signInGuidanceText(preconfiguredHome, presentation.canRetry)}</p>}
           {presentation.userAction === "provider_billing" && <p>Check your provider account’s billing and usage allowance, then retry.</p>}
@@ -239,7 +239,7 @@ export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimi
         <span className="min-w-0 flex-1">{presentation.state === "retry_scheduled"
           ? step ? `${step}. ${retryIn}`
             : presentation.setupFailure ? `${presentation.setupFailure.message}. ${retryIn}` : retryIn
-          : presentation.retryWait ? presentation.retryWait.message
+          : presentation.retryWait ? withRetryWarning(presentation.retryWait.message)
           : presentation.runtimeSecretFailure
             ? <>{presentation.runtimeSecretFailure.body} {presentation.canRetry && presentation.runtimeSecretFailure.nextAction}</>
           : presentation.workspaceFailure

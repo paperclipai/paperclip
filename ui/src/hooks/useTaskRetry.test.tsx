@@ -30,17 +30,26 @@ describe("optimistic task Retry", () => {
     const retry = vi.fn();
     const presentation: TaskInterruptionPresentation = { intentId: null, responsibility: "system", state: "failed", canRetry: true,
       nextRetryAt: null, userAction: null, sourceRunIds: ["run"], observedRunId: "run", expiredAcceptedAssignment: "claude_duet" };
-    const show = (allowed: boolean) => act(async () => root.render(<ExecutionBlockerNotice
-      presentation={presentation} canRetry={allowed} onRetry={retry} />));
+    const show = (allowed: boolean, value = presentation) => act(async () => root.render(<ExecutionBlockerNotice
+      presentation={value} canRetry={allowed} onRetry={retry} />));
     await show(false);
     expect(container.textContent).toContain("Claude Duet may still be working");
     expect(container.querySelector("button")).toBeNull();
     await show(true);
     expect(container.querySelector("a")?.href).toBe("https://claude.ai/duet");
     expect(container.textContent).toContain("before retrying");
+    const retryWait = { reason: "retry_authority_denied", message: "Retry could not start with the requesting user's access." };
+    await show(true, { ...presentation, retryWait });
+    expect(container.textContent).toContain(retryWait.message);
+    expect(container.textContent).toContain("Claude Duet may still be working");
+    expect(container.querySelector("a")?.href).toBe("https://claude.ai/duet");
     expect(retry).not.toHaveBeenCalled();
     await act(async () => container.querySelector("button")!.click());
     expect(retry).toHaveBeenCalledOnce();
+    await show(true, { ...presentation, canRetry: false,
+      retryWait: { reason: "previous_execution_unverified", message: "Paperclip could not confirm the previous stop." } });
+    expect(container.textContent).toContain("Claude Duet may still be working");
+    expect(container.querySelector("button")).toBeNull();
   });
   it("shows the saved-work continuation path after normal Retry is definitively denied", async () => {
     const message = "This attempt already recorded a result. Send a new message on the task to continue from the saved work.";

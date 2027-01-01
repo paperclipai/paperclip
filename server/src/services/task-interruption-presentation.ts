@@ -339,6 +339,8 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
     return { intentId: input.wait?.id ?? null, responsibility: "user", state: "waiting_for_user", userAction: "question",
       canRetry: presentation?.canRetry === true && presentation.retryAction !== "move_forward" && !input.wait && !input.retryWait,
       nextRetryAt: null, sourceRunIds: input.run ? [input.run.id] : [], observedRunId: input.run?.id ?? null };
+  if (presentation?.state === "failed" && input.run?.expiredAcceptedAssignment)
+    presentation.expiredAcceptedAssignment = input.run.expiredAcceptedAssignment;
   if (!presentation?.canRetry || input.run?.errorCode !== NATIVE_SESSION_CLEANUP_QUARANTINED || !input.cleanupSettling)
     return presentation;
   return { ...presentation, canRetry: false };
@@ -666,8 +668,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       || (issue.status === "blocked" && Boolean(issue.unblockDescriptor)),
     actionEvidence: action?.evidence,
   })) return base;
-  return { ...base, state: "failed", canRetry: true, ...(projectAccess ? { projectAccess } : {}),
-    ...(run.expiredAcceptedAssignment ? { expiredAcceptedAssignment: run.expiredAcceptedAssignment } : {}) };
+  return { ...base, state: "failed", canRetry: true, ...(projectAccess ? { projectAccess } : {}) };
 }
 
 /** Tasks whose cleanup-gated run still has a live owner settling the gate: a
