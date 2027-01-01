@@ -407,6 +407,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
             ...cloudTenantActor,
             runId: runIdHeader ?? undefined,
           };
+          recordVerifiedHttpCaller(req, { type: "board", source: cloudTenantActor.source, userId: cloudTenantActor.userId });
           next();
           return;
         }
@@ -442,6 +443,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
             runId: runIdHeader ?? undefined,
             source: "session",
           };
+          recordVerifiedHttpCaller(req, { type: "board", source: "session", userId });
           next();
           return;
         }
@@ -453,6 +455,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
           || operatorCredential.hasDirectReadCookie(req.method, req.path, req.headers);
         const granted = operatorPresent && (await localBoundary?.grantsImplicitBoard(req.socket)) === true;
         if (!granted) req.actor = { type: "none", source: "none" };
+        else recordVerifiedHttpCaller(req, { type: "board", source: "local_implicit", userId: "local-board" });
       }
       if (runIdHeader) req.actor.runId = runIdHeader;
       next();
@@ -494,8 +497,9 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         keyScopes: boardKey.scopes ?? null,
         runId: runIdHeader || undefined,
         source: "board_key",
-      };
-      if (isCloudManagedInstance() && (!hasKeyRestriction && access.isInstanceAdmin || scopedCompanyIds.length)) {
+        };
+        recordVerifiedHttpCaller(req, { type: "board", source: "board_key", userId: boardKey.userId, keyId: boardKey.id, companyId: boardKey.companyId ?? undefined });
+        if (isCloudManagedInstance() && (!hasKeyRestriction && access.isInstanceAdmin || scopedCompanyIds.length)) {
         _res.once("finish", () => { if (_res.statusCode >= 200 && _res.statusCode < 400) idleApiActivity.record(); });
       }
       next();
