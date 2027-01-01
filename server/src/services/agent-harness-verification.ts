@@ -91,6 +91,20 @@ export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
   }
 }
 
+export function defersAntigravityAdmission(result: AdapterEnvironmentTestResult, input: {
+  adapterType: string;
+  config: Record<string, unknown>;
+  ssh: boolean;
+  googleSubscription: boolean;
+}) {
+  return input.ssh && input.googleSubscription
+    && input.adapterType === "paperclip_runner" && result.adapterType === input.adapterType
+    && input.config.provider === "acpx" && input.config.acpxAgent === "antigravity"
+    && input.config.homeMode !== "preconfigured" && input.config.lifecycleMode === "per_turn"
+    && result.status === "warn" && result.checks.length === 1
+    && result.checks[0]?.level === "warn" && result.checks[0].code === "antigravity_remote_runtime_ready";
+}
+
 export function agentHarnessVerificationService(db: Db, manager: PluginWorkerManager) {
   const tests = agentEnvironmentTestService(db, manager);
   const secrets = secretService(db);
@@ -244,6 +258,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     let status: "released" | "failed" = "failed";
     // A holder, so the account the probe callback records survives control-flow narrowing.
     const probed: { account: { connectionId: string; grantId: string } | null } = { account: null };
+    let googleSubscription = false;
     try {
       if (target.fallbackChecks.length) throw Object.assign(new Error("The test environment is unavailable"), { code: "test_environment_unavailable" });
       const input = { companyId: agent.companyId, adapterType: agent.adapterType,
@@ -253,9 +268,20 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
         managed => {
           // The account this probe actually uses; the recorded digest must describe it.
           probed.account = { connectionId: managed.attribution.connectionId, grantId: managed.attribution.grantId };
+          googleSubscription = managed.attribution.provider === "google" && managed.attribution.method === "subscription"
+            && Boolean(managed.home) && selected != null
+            && managed.attribution.connectionId === selected.attribution.connectionId
+            && managed.attribution.grantId === selected.attribution.grantId;
           return tests.testManagedEnvironment(agent.adapterType, { ...input, config: managed.config }, binding!, managed, agent.id);
         })
         : await withRemoteCommandAdapter(agent.adapterType, () => requireServerAdapter(agent.adapterType).testEnvironment(input));
+      if (defersAntigravityAdmission(result, {
+        adapterType: agent.adapterType, config, googleSubscription,
+        ssh: target.executionTarget?.kind === "remote" && target.executionTarget.transport === "ssh",
+      })) {
+        status = "released";
+        return "complete";
+      }
       assertHarnessTestPassed(result);
       status = "released";
       // A passing subscription probe can save the credential it refreshed, which
