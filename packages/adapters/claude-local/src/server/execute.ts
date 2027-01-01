@@ -36,6 +36,10 @@ import {
   startAdapterExecutionTargetPaperclipBridge,
 } from "@paperclipai/adapter-utils/execution-target";
 import {
+  renderStandingWakeGuidance,
+  withoutStandingWakeGuidance,
+} from "@paperclipai/adapter-utils/standing-wake-guidance";
+import {
   asString,
   asNumber,
   asBoolean,
@@ -579,6 +583,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       `[paperclip] Warning: skill "${entry.key}" is enabled for this agent but its files are unavailable and it was not mounted${entry.missingDetail ? `: ${entry.missingDetail}` : "."}\n`,
     );
   }
+  combinedInstructionsContents = [combinedInstructionsContents, renderStandingWakeGuidance()]
+    .filter(Boolean).join("\n\n");
   const promptBundle = await prepareClaudePromptBundle({
     companyId: agent.companyId,
     skills: mountableSkillEntries,
@@ -963,7 +969,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         ? ""
         : renderTemplate(promptTemplate, templateData);
       const sessionHandoffNote = asString(context.paperclipSessionHandoffMarkdown, "").trim();
-      const prompt = joinPromptSections([
+      const joinedPrompt = joinPromptSections([
         instructionsPathDirective,
         renderedBootstrapPrompt,
         selectInitialCommunicationGuidance(context, { resumedSession: Boolean(resumeSessionId) }),
@@ -972,6 +978,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         taskContextNote,
         renderedPrompt,
       ]);
+      const prompt = resumeSessionId ? joinedPrompt : withoutStandingWakeGuidance(joinedPrompt);
       const promptMetrics = {
         promptChars: prompt.length,
         bootstrapPromptChars: renderedBootstrapPrompt.length,
@@ -991,7 +998,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           "Using full Claude permission bypass for remote execution, including connected tools.",
         );
       }
-      if (attemptInstructionsFilePath && !resumeSessionId) {
+      if (instructionsFilePath && attemptInstructionsFilePath && !resumeSessionId) {
         commandNotes.push(
           `Injected agent instructions via --append-system-prompt-file ${instructionsFilePath} (with current file location in the run prompt)`,
         );

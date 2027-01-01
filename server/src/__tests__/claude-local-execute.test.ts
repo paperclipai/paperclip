@@ -418,6 +418,55 @@ describe("claude execute", () => {
     }
   });
 
+  it("carries the fixed wake text in the system prompt on a fresh session and keeps it in a resumed prompt", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-claude-standing-"));
+    const { workspace, commandPath, capturePath, restore } = await setupExecuteEnv(root);
+    const markdown = buildPaperclipTaskMarkdown({
+      issue: { id: "issue-1", identifier: "PAP-902", title: "Standing notes", description: "Per-run description." },
+    });
+    const fixed = [
+      "Use this wake to continue the task, applying new user direction and preserving its approval gates.",
+      "The harness already checked out this issue for the current run.",
+      "Use this task context as the current assignment.",
+    ];
+    const run = async (sessionId: string | null) => {
+      await execute({
+        runId: `run-standing-${sessionId ? "resume" : "fresh"}`,
+        agent: { id: "agent-1", companyId: "company-1", name: "Claude", adapterType: "claude_local", adapterConfig: {} },
+        runtime: { sessionId, sessionParams: null, sessionDisplayId: null, taskKey: null },
+        config: { engine: "cli", command: commandPath, cwd: workspace, env: { PAPERCLIP_TEST_CAPTURE_PATH: capturePath } },
+        context: {
+          issueId: "issue-1",
+          paperclipTaskMarkdownAssignment: markdown,
+          paperclipWake: {
+            reason: "issue_monitor_due",
+            issue: { id: "issue-1", identifier: "PAP-902", title: "Standing notes", status: "in_progress", priority: "medium" },
+            comments: [],
+            fallbackFetchNeeded: false,
+            checkedOutByHarness: true,
+          },
+        },
+        onLog: async () => {},
+      });
+      return JSON.parse(await fs.readFile(capturePath, "utf8")) as CapturePayload;
+    };
+    try {
+      const fresh = await run(null);
+      for (const line of fixed) {
+        expect(fresh.instructionsContents).toContain(line);
+        expect(fresh.prompt).not.toContain(line);
+      }
+      for (const field of ["PAP-902", "- issue status: in_progress", "- issue priority: medium", "- checkout: already claimed by the harness for this run", "Per-run description."]) {
+        expect(fresh.prompt).toContain(field);
+      }
+      const resumed = await run("11111111-1111-4111-8111-111111111111");
+      expect(resumed.prompt).toContain("The harness already checked out this issue for the current run.");
+    } finally {
+      restore();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it.each([
     [undefined, "claude-opus-5-5"],
     ["", "claude-opus-5-5"],
