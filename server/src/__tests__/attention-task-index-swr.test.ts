@@ -1,22 +1,32 @@
 import { randomUUID } from "node:crypto";
-import { expect, it } from "vitest";
-import { approvals, issueApprovals, issueRelations, issueThreadInteractions, issues } from "@paperclipai/db";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { approvals, createDb, issueApprovals, issueRelations, issueThreadInteractions } from "@paperclipai/db";
 import { attentionService, invalidateAttentionSummaryCache } from "../services/attention.js";
 import { createAttentionReadTiming } from "../services/attention-read-timing.js";
 import {
   DEFAULT_ATTENTION_SUMMARY_CACHE_TTL_MS,
 } from "../services/attention-summary-cache.js";
+import { idleWorkSnapshot } from "../services/task-admission.js";
 import {
   createAttentionServiceHarness,
   describeAttentionEmbeddedPostgres,
 } from "./helpers/attention-service-harness.js";
-import { captureClientQueries } from "./helpers/query-plan.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 
 describeAttentionEmbeddedPostgres("attention summary and taskIndex shared SWR cache and mount-burst coalescing", () => {
   const h = createAttentionServiceHarness();
   const { seedCompany, insertIssue } = h;
+  let meter!: ReturnType<typeof meterDatabaseStatements>;
 
-  it("coalesces concurrent summary() and taskIndex() calls into one SQL execution wave and preserves exact contract shapes", async () => {
+  beforeAll(() => {
+    meter = meterDatabaseStatements(h.db, h.connectionString);
+  });
+
+  afterAll(() => {
+    meter?.uninstall();
+  });
+
+  it("coalesces concurrent summary() and taskIndex() calls into one metered SQL read wave and preserves exact contract shapes", async () => {
     const { companyId, workerId } = await seedCompany("SWR");
     const now = new Date("2026-12-31T12:00:00.000Z");
 
@@ -69,28 +79,33 @@ describeAttentionEmbeddedPostgres("attention summary and taskIndex shared SWR ca
     const svc = attentionService(h.db, { now: () => clockMs });
     invalidateAttentionSummaryCache(h.db, companyId);
 
-    // Baseline single uncached taskIndex query count
-    const singleCapture = await captureClientQueries(h.db, () =>
-      svc.taskIndex(companyId, { userId: "board-user" }),
-    );
-    const singleQueryCount = singleCapture.queries.length;
-    expect(singleQueryCount).toBeGreaterThan(5);
+    // Baseline single uncached taskIndex statements and wait waves via meterDatabaseStatements
+    const beforeSingle = meter.read();
+    await svc.taskIndex(companyId, { userId: "board-user" });
+    const afterSingle = meter.read();
+    const singleStatements = afterSingle.statements - beforeSingle.statements;
+    const singleWaits = afterSingle.waits - beforeSingle.waits;
+    expect(singleStatements).toBeGreaterThan(5);
+    expect(singleWaits).toBeGreaterThanOrEqual(2);
 
     invalidateAttentionSummaryCache(h.db, companyId);
 
     // Concurrent Task List mount burst: App Shell summary() + CanonicalTasksView taskIndex()
     const summaryTiming = createAttentionReadTiming();
     const taskIndexTiming = createAttentionReadTiming();
-    const burstCapture = await captureClientQueries(h.db, () =>
-      Promise.all([
-        svc.summary(companyId, { userId: "board-user", timing: summaryTiming }),
-        svc.taskIndex(companyId, { userId: "board-user", timing: taskIndexTiming }),
-      ]),
-    );
-    const [summary, index] = burstCapture.result;
+    const beforeBurst = meter.read();
+    const [summary, index] = await Promise.all([
+      svc.summary(companyId, { userId: "board-user", timing: summaryTiming }),
+      svc.taskIndex(companyId, { userId: "board-user", timing: taskIndexTiming }),
+    ]);
+    const afterBurst = meter.read();
+    const burstStatements = afterBurst.statements - beforeBurst.statements;
+    const burstWaits = afterBurst.waits - beforeBurst.waits;
 
-    // Must execute only ONE underlying attention read wave, not two duplicate 25-query waves.
-    expect(burstCapture.queries.length).toBeLessThanOrEqual(singleQueryCount);
+    // Must execute only ONE underlying attention read wave, not two duplicate waves.
+    expect(burstStatements).toBeLessThanOrEqual(singleStatements);
+    expect(burstStatements).toBeGreaterThan(singleStatements - 3);
+    expect(burstWaits).toBeLessThanOrEqual(singleWaits + 1);
 
     // Exact contract parity: summary must NOT leak `taskIds`, while taskIndex includes both blocked root & interaction issue (+ harness errored agent card).
     expect("taskIds" in summary).toBe(false);
@@ -101,7 +116,7 @@ describeAttentionEmbeddedPostgres("attention summary and taskIndex shared SWR ca
     expect(index.viewCounts).toEqual(summary.viewCounts);
   });
 
-  it("serves warm and stale-while-revalidate taskIndex() reads with zero foreground SQL queries and invalidates immediately on mutations", async () => {
+  it("serves warm and stale-while-revalidate taskIndex() reads before background refresh completes and invalidates immediately on mutations", async () => {
     const { companyId, workerId } = await seedCompany("SWT");
     const now = new Date("2026-12-31T12:00:00.000Z");
     const issueA = await insertIssue({
@@ -121,22 +136,57 @@ describeAttentionEmbeddedPostgres("attention summary and taskIndex shared SWR ca
     const initialSummary = await svc.summary(companyId, { userId: "board-user" });
     expect(initialSummary.totalCount).toBe(2);
 
-    // Subsequent warm taskIndex() within TTL executes 0 SQL queries
+    // Subsequent warm taskIndex() within TTL executes 0 SQL statements and 0 waits
     clockMs += 500;
-    const warmIndexCapture = await captureClientQueries(h.db, () =>
-      svc.taskIndex(companyId, { userId: "board-user" }),
-    );
-    expect(warmIndexCapture.queries.length).toBe(0);
-    expect(warmIndexCapture.result.taskIds).toEqual([issueA]);
+    const beforeWarm = meter.read();
+    const warmIndex = await svc.taskIndex(companyId, { userId: "board-user" });
+    const afterWarm = meter.read();
+    expect(afterWarm.statements - beforeWarm.statements).toBe(0);
+    expect(afterWarm.waits - beforeWarm.waits).toBe(0);
+    expect(warmIndex.taskIds).toEqual([issueA]);
 
-    // Stale-while-revalidate hit (past TTL, inside SWR window) also returns immediately without blocking on foreground SQL
-    clockMs += DEFAULT_ATTENTION_SUMMARY_CACHE_TTL_MS + 500;
-    const staleHitResult = await svc.taskIndex(companyId, { userId: "board-user" });
-    expect(staleHitResult.taskIds).toEqual([issueA]);
-    // Wait briefly for background SWR refresh to settle
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    // Simulate an out-of-band database write on an independent PostgreSQL connection (so local
+    // Drizzle mutation hooks on `h.db` do not fire) and hold an ACCESS EXCLUSIVE lock on
+    // `inbox_dismissals` so any database refresh blocks in PostgreSQL until released.
+    const outOfBandIssueId = randomUUID();
+    const externalDb = createDb(h.connectionString, { maxConnections: 1 });
+    try {
+      await externalDb.$client.unsafe(
+        `INSERT INTO issues (
+          id, company_id, issue_number, identifier, title, status, priority,
+          assignee_agent_id, origin_kind, origin_fingerprint, visibility, created_at, updated_at
+        )
+        VALUES ($1::uuid, $2::uuid, 99, 'SWT-99', 'Out-of-band stalled review', 'in_review', 'medium', $3::uuid, 'manual', 'default', 'open', $4::timestamptz, $4::timestamptz)`,
+        [outOfBandIssueId, companyId, workerId, now.toISOString()],
+      );
 
-    // Mutating a relevant table (creating a pending thread interaction on issueB) invalidates the shared cache immediately
+      await externalDb.$client.begin(async (lockTx) => {
+        await lockTx.unsafe("LOCK TABLE inbox_dismissals IN ACCESS EXCLUSIVE MODE");
+
+        clockMs += DEFAULT_ATTENTION_SUMMARY_CACHE_TTL_MS + 500;
+        const staleHitResult = await svc.taskIndex(companyId, { userId: "board-user" });
+        // Stale read resolves immediately with cached taskIds while the background refresh is blocked on the table lock!
+        expect(staleHitResult.taskIds).toEqual([issueA]);
+        expect(idleWorkSnapshot().active).toBeGreaterThanOrEqual(1);
+      });
+
+      await vi.waitFor(() => {
+        expect(idleWorkSnapshot().active).toBe(0);
+      });
+    } finally {
+      await externalDb.$client.end({ timeout: 1 });
+    }
+
+    // Now the completed background refresh is served warmly with 0 foreground SQL statements!
+    clockMs += 50;
+    const beforeRefreshedWarm = meter.read();
+    const refreshedWarmIndex = await svc.taskIndex(companyId, { userId: "board-user" });
+    const afterRefreshedWarm = meter.read();
+    expect(afterRefreshedWarm.statements - beforeRefreshedWarm.statements).toBe(0);
+    expect(afterRefreshedWarm.waits - beforeRefreshedWarm.waits).toBe(0);
+    expect(new Set(refreshedWarmIndex.taskIds)).toEqual(new Set([issueA, outOfBandIssueId]));
+
+    // Mutating a relevant table through Drizzle invalidates the shared cache immediately
     const issueB = await insertIssue({
       companyId,
       identifier: "SWT-2",
@@ -160,13 +210,15 @@ describeAttentionEmbeddedPostgres("attention summary and taskIndex shared SWR ca
     });
 
     clockMs += 100;
-    const postInteractionCapture = await captureClientQueries(h.db, () =>
-      svc.taskIndex(companyId, { userId: "board-user" }),
+    const beforePostInteraction = meter.read();
+    const postInteractionIndex = await svc.taskIndex(companyId, { userId: "board-user" });
+    const afterPostInteraction = meter.read();
+    expect(afterPostInteraction.statements - beforePostInteraction.statements).toBeGreaterThan(5);
+    expect(afterPostInteraction.waits - beforePostInteraction.waits).toBeGreaterThanOrEqual(2);
+    expect(postInteractionIndex.totalCount).toBe(4);
+    expect(new Set(postInteractionIndex.taskIds)).toEqual(
+      new Set([issueA, outOfBandIssueId, issueB]),
     );
-    // Non-vacuous proof that captureClientQueries observes foreground SQL on this db handle
-    expect(postInteractionCapture.queries.length).toBeGreaterThan(5);
-    expect(postInteractionCapture.result.totalCount).toBe(3);
-    expect(new Set(postInteractionCapture.result.taskIds)).toEqual(new Set([issueA, issueB]));
 
     // Board approval mutations also invalidate the shared cache immediately without adding approval IDs to taskIds
     const approvalId = randomUUID();
@@ -187,7 +239,9 @@ describeAttentionEmbeddedPostgres("attention summary and taskIndex shared SWR ca
 
     clockMs += 100;
     const postApprovalIndex = await svc.taskIndex(companyId, { userId: "board-user" });
-    expect(postApprovalIndex.totalCount).toBe(4);
-    expect(new Set(postApprovalIndex.taskIds)).toEqual(new Set([issueA, issueB]));
+    expect(postApprovalIndex.totalCount).toBe(5);
+    expect(new Set(postApprovalIndex.taskIds)).toEqual(
+      new Set([issueA, outOfBandIssueId, issueB]),
+    );
   });
 });
