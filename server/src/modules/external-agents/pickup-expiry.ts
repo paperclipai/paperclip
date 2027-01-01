@@ -20,8 +20,6 @@ export function unacceptedExpirySql() {
 }
 
 export function expiredAcceptedAssignmentSql(coordinator: Record<"phase" | "issueId" | "resultId" | "failureDetail", SQLWrapper>) {
-  // Dot, Grok and Duet share the assignment journal. Identify the worker from
-  // the failed run even when the agent has since changed providers.
   return sql`case when ${run.driverKind} in ('openai_dot_mcp', 'grok_bot_mcp', 'claude_duet_mcp')
     and ${run.status} = 'failed' and ${run.errorCode} = 'native_provider_terminal_failed'
     and ${coordinator.issueId} = ${run.nativeIssueId} and ${coordinator.phase} = 'terminal_failure'
