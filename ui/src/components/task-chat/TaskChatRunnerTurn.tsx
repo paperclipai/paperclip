@@ -185,6 +185,11 @@ interface RunnerHeaderProps {
   continuedAfterSteering?: boolean;
 }
 
+export function providerStopGuidance(execution?: ExecutionProjection | null) {
+  if (execution?.phase !== "finishing" || !execution.nextAction) return null;
+  return execution.cause === "duet_stopping" || execution.cause === "muse_stopping" ? execution : null;
+}
+
 function runnerWaitingLabel({ runId, status, execution, preparationLabel }: RunnerHeaderProps, waitingToStart = false) {
   if (isTerminalRunStatus(status)) return null;
   if (execution?.phase === "waiting_for_provider" || execution?.cause === "duet_stopping" || execution?.cause === "muse_stopping") return execution.label;
@@ -516,6 +521,7 @@ export function TaskChatRunnerTurn({
         <LazyPluginChatTurnEmbeds runId={runId} />
       </Suspense>
       {!final && currentActivityItems.length === 0 && execution?.phase !== "waiting_for_provider"
+        && !providerStopGuidance(execution)
         && !(status === "queued" && (waitingLabel || agentQueueWaitFor({ status, execution })))
         ? <RunnerCurrentActivityTail status={status} waitingLabel={waitingLabel}
           startupLabel={runnerStartupLabel(status, startupStage, startupSessionResumed)}
