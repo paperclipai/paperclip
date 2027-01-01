@@ -13,9 +13,23 @@ export function fireDispatchInlineFromEnv(): boolean {
   return raw === "1" || raw === "true";
 }
 
+const PG_DATA_EXCEPTION_PREFIX = "22";
+const MAX_CAUSE_DEPTH = 4;
+
+function hasPostgresDataExceptionCode(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < MAX_CAUSE_DEPTH && current && typeof current === "object"; depth += 1) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string" && code.startsWith(PG_DATA_EXCEPTION_PREFIX)) return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
 export function isDeterministicDispatchFailure(error: unknown): boolean {
   const status = (error as { status?: unknown } | null)?.status;
-  return typeof status === "number" && status >= 400 && status < 500 && status !== 429;
+  if (typeof status === "number" && status >= 400 && status < 500 && status !== 429) return true;
+  return hasPostgresDataExceptionCode(error);
 }
 
 export function fireDispatchRetryDelaysMs(): number[] {

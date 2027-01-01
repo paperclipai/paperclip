@@ -133,4 +133,28 @@ describe("isDeterministicDispatchFailure", () => {
     expect(isDeterministicDispatchFailure(null)).toBe(false);
     expect(isDeterministicDispatchFailure(undefined)).toBe(false);
   });
+
+  it("classifies Postgres data-exception SQLSTATE codes as deterministic (no retry)", () => {
+    const nulEscape = Object.assign(new Error("unsupported Unicode escape sequence"), { code: "22P05" });
+    expect(isDeterministicDispatchFailure(nulEscape)).toBe(true);
+    expect(isDeterministicDispatchFailure(Object.assign(new Error("value too long"), { code: "22001" }))).toBe(true);
+    expect(isDeterministicDispatchFailure(Object.assign(new Error("bad json"), { code: "22P01" }))).toBe(true);
+  });
+
+  it("finds data-exception codes through the drizzle cause chain", () => {
+    const driverError = Object.assign(new Error("unsupported Unicode escape sequence"), { code: "22P05" });
+    const wrapped = new Error("Failed query: insert into routine_runs");
+    (wrapped as { cause?: unknown }).cause = driverError;
+    expect(isDeterministicDispatchFailure(wrapped)).toBe(true);
+    const deep = new Error("level 1");
+    (deep as { cause?: unknown }).cause = wrapped;
+    expect(isDeterministicDispatchFailure(deep)).toBe(true);
+  });
+
+  it("keeps non-data Postgres codes transient", () => {
+    expect(isDeterministicDispatchFailure(Object.assign(new Error("unique violation"), { code: "23505" }))).toBe(false);
+    expect(isDeterministicDispatchFailure(Object.assign(new Error("deadlock victim"), { code: "40P01" }))).toBe(false);
+    expect(isDeterministicDispatchFailure(Object.assign(new Error("lock not available"), { code: "55P03" }))).toBe(false);
+    expect(isDeterministicDispatchFailure(Object.assign(new Error("pooler login"), { code: "08P01" }))).toBe(false);
+  });
 });

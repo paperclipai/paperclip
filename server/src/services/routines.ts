@@ -2964,7 +2964,16 @@ export function routineService(
         for (let attempt = 1; ; attempt += 1) {
           attemptsUsed = attempt;
           try {
-            return await dispatchAcceptedFire(accepted, input);
+            const run = await dispatchAcceptedFire(accepted, input);
+            if (run && typeof run === "object" && (run as { status?: unknown }).status === "failed") {
+              const failedRun = run as { id?: string; failureReason?: unknown };
+              logger.warn({
+                runId: failedRun.id ?? null,
+                triggerId: accepted.trigger?.id ?? null,
+                failureReason: typeof failedRun.failureReason === "string" ? failedRun.failureReason.slice(0, 200) : null,
+              }, "fire — dispatch recorded a failed run; outcome is persisted on the run row and not retried");
+            }
+            return run;
           } catch (error) {
             if (isDeterministicDispatchFailure(error) || attempt > delays.length) {
               (error as { dispatchAttempts?: number }).dispatchAttempts = attemptsUsed;
