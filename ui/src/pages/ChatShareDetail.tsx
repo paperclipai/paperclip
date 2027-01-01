@@ -84,16 +84,24 @@ export function ChatShareDetail() {
   // Opening happens once per share on this page, whether or not the share was
   // unread then. A share marked unread elsewhere while this page stays open
   // arrives here unread again, and that choice is kept.
+  //
+  // The opening is taken from what the server says now, not from a saved copy
+  // that a refresh is about to replace: a share marked unread while this page
+  // was closed still has its old read time saved here.
+  const shareIsCurrent = sharingEnabled
+    && !shareQuery.isFetching
+    && !shareQuery.isError
+    && (shareQuery.isFetchedAfterMount || !shareQuery.isStale);
   const openedShareRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!share || !selectedCompanyId) return;
+    if (!share || !selectedCompanyId || !shareIsCurrent) return;
     // The sender can open a share without being one of its recipients; there is nothing of theirs to mark.
     if (!currentUserId || !share.recipients.some((recipient) => recipient.type === "user" && recipient.id === currentUserId)) return;
     if (openedShareRef.current === share.id) return;
     openedShareRef.current = share.id;
     if (share.readAt !== null) return;
     sendRead({ companyId: selectedCompanyId, shareId: share.id });
-  }, [share, selectedCompanyId, currentUserId, sendRead]);
+  }, [share, selectedCompanyId, shareIsCurrent, currentUserId, sendRead]);
 
   const notFound = <p className="text-sm text-muted-foreground">Shared messages not found.</p>;
   if (!shareId) return notFound;
