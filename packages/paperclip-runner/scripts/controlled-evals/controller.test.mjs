@@ -426,7 +426,6 @@ test('retention annotations preserve an already-failed controller result and its
 
 test('campaign collection retains and audits private archives, while public projection omits them', async t => {
   const f = await fixture(t, { count: 2, requests: 1 });
-  // The first cell needs a successful request. Its deadline includes child startup and receipt writes.
   f.manifest.attempts[0].timeoutMs = 15_000;
   f.manifest.models[0].timeoutMs = f.manifest.attempts[0].timeoutMs;
   await f.save();
