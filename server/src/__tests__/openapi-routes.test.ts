@@ -1582,12 +1582,17 @@ describe("openapi routes", () => {
     }
     expect(spec.paths[base].post.responses["201"]).toBeDefined();
     const pickup = spec.paths[`${base}/pickup`];
-    for (const operation of [pickup.get, pickup.post]) {
+    const reconcileReads = spec.paths[`${base}/reconcile-reads`].post;
+    for (const operation of [pickup.get, pickup.post, reconcileReads]) {
       expect(operation["x-paperclip-authorization"]).toEqual({ actor: "board", sessionBound: true });
       expect(operation.security).toEqual([{ BoardSessionAuth: [] }]);
       expect(operation.responses["409"]).toBeDefined();
     }
     expect(pickup.post.requestBody.content["application/json"].schema.required).toContain("confirm");
+    expect(reconcileReads.requestBody.content["application/json"].schema).toMatchObject({
+      additionalProperties: false, required: expect.arrayContaining(["boundary", "expectedRevision", "reviewId", "confirm"]),
+    });
+    expect(reconcileReads.responses["204"]).toBeDefined();
     expect(spec.paths[base].post.responses["201"].content["application/json"].schema.properties.assetVersion.enum)
       .toEqual([MUSE_ASSET_VERSION, MUSE_TASK_ACCESS_ASSET_VERSION]);
     expect(spec.paths[base].post.requestBody.content["application/json"].schema.oneOf)
