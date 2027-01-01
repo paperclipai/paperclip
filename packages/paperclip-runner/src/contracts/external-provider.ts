@@ -38,7 +38,7 @@ export interface ExternalProviderOperation {
 }
 /** Broker port uses only the authenticated run's existing PRP command lane. */
 export interface ExternalProviderPort {
-  dispatch(event: { sourceEventId: string; payload: Record<string, unknown> }): Promise<void>;
+  dispatch(event: { sourceEventId: string; payload: Record<string, unknown> }): Promise<void | "cancel">;
   settle(event: { sourceEventId: string; payload: Record<string, unknown> }): Promise<void>;
   /** Persist the exact answer delivery before acknowledging the Runner event. */
   inputAvailable?(event: { sourceEventId: string; payload: Record<string, unknown> }): Promise<void>;
