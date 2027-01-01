@@ -1741,6 +1741,7 @@ export type {
   ToolActionRequestTaskSummary,
   ToolActionRequestListItem,
   ToolActionRequestsResponse,
+  ApproveToolActionRequestResponse,
   ToolConnectionActivityResponse,
   ToolConnectionTestDecision,
   ToolConnectionTestToolAccess,

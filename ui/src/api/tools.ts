@@ -60,6 +60,7 @@ import type {
   ToolActionRequest,
   ToolActionRequestStatus,
   ToolActionRequestsResponse,
+  ApproveToolActionRequestResponse,
   ToolMcpGatewayWithTokens,
   ToolMcpGatewayTokenCreated,
   ToolMcpGatewayToken,
@@ -651,14 +652,41 @@ export const toolsApi = {
     api.post<ToolPolicyTestResponse>(`/companies/${companyId}/tools/policy/test`, input),
 
   // --- Review queue (Ask first) ---
-  listActionRequests: (companyId: string, status: ToolActionRequestStatus = "pending") =>
-    api.get<ToolActionRequestsResponse>(
-      `/companies/${companyId}/tools/action-requests?status=${encodeURIComponent(status)}`,
-    ),
-  approveActionRequest: (companyId: string, actionRequestId: string, rememberAction = false) =>
-    api.post<ToolActionRequest>(`/tool-gateway/action-requests/${actionRequestId}/approve`, { companyId, rememberAction }),
-  declineActionRequest: (companyId: string, actionRequestId: string, reason?: string) =>
-    api.post<ToolActionRequest>(`/tool-gateway/action-requests/${actionRequestId}/decline`, { companyId, reason }),
+  listActionRequests: (
+    companyId: string,
+    status: ToolActionRequestStatus = "pending",
+    options?: RequestOptions,
+  ) =>
+    options
+      ? api.get<ToolActionRequestsResponse>(
+          `/companies/${companyId}/tools/action-requests?status=${encodeURIComponent(status)}`,
+          options,
+        )
+      : api.get<ToolActionRequestsResponse>(
+          `/companies/${companyId}/tools/action-requests?status=${encodeURIComponent(status)}`,
+        ),
+  approveActionRequest: (
+    companyId: string,
+    actionRequestId: string,
+    rememberAction = false,
+    options?: { deferExecution?: boolean },
+  ) =>
+    api.post<ApproveToolActionRequestResponse>(`/tool-gateway/action-requests/${actionRequestId}/approve`, {
+      companyId,
+      rememberAction,
+      ...(options?.deferExecution ? { deferExecution: true } : {}),
+    }),
+  declineActionRequest: (
+    companyId: string,
+    actionRequestId: string,
+    reason?: string,
+    options?: { deferExecution?: boolean },
+  ) =>
+    api.post<ToolActionRequest>(`/tool-gateway/action-requests/${actionRequestId}/decline`, {
+      companyId,
+      reason,
+      ...(options?.deferExecution ? { deferExecution: true } : {}),
+    }),
   createTrustRuleFromActionRequest: (
     companyId: string,
     actionRequestId: string,

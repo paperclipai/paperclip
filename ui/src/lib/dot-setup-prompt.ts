@@ -3,6 +3,8 @@ import type { DotBinding, DotConnection } from "@paperclipai/shared";
 export const dotSubscriptionRenewal = "Ask the Dot to subscribe again to paperclip.dot.mailbox_updated with the same company and binding ID. You do not need to pair it again.";
 export const dotReconnect = "This Dot’s authorization is no longer valid. To reconnect, choose Revoke connection, then Pair Dot in this agent’s Runtime settings.";
 
+const dotScheduleInstructions = "Reuse scheduled tasks for this exact binding. If needed, use at most one listener and one renewal named for it. Never schedule inbox polling.";
+
 export function dotTestExpired(binding?: DotBinding | null) {
   return binding?.status === "connected" && !!binding.challengeExpiresAt && !binding.hasPendingChallenge;
 }
@@ -31,7 +33,7 @@ export function dotVerificationPrompt({ companyId, agentId, userId, bindingId, g
     "Finish event verification only on the attached Paperclip plugin. Keep prior instructions. Do not connect again, change permissions or start work. Skip avatar import even if the test response suggests it.",
     `Check paperclip_dot_capabilities for provider=openai_dot, companyId=${companyId}, agentId=${agentId}, responsibleUser.id=${userId} and no assignment. If any check fails, stop and tell me. If already ready, report that and stop.`,
     `Call paperclip_dot_inbox from your last cursor for this exact binding and generation (after=0 if none). Require bindingId=${bindingId} and generation=${generation}. Stop on any mismatch or fence.`,
-    "Reuse the active paperclip.dot.mailbox_updated subscription or subscribe with that company and binding ID and verify the callback. Renew before refreshBefore. On events, drain from your last cursor.",
+    `Reuse the active paperclip.dot.mailbox_updated subscription or subscribe with that company and binding ID and verify the callback. Renew before refreshBefore. On events, drain from your last cursor. ${dotScheduleInstructions}`,
     "Use paperclip_dot_confirm_event only for the newest readiness_challenge in the inbox for this exact binding and generation. Ignore older challenges, even if the cursor stays at 0. If the event expires or never arrives, ask me to choose Retry test event in the invitation or Test event delivery in Runtime. Then check for a new challenge.",
     "After confirmation, check paperclip_dot_capabilities again and tell me whether the agent is ready or still preparing.",
   ].join("\n\n");
@@ -58,22 +60,22 @@ export function buildDotSetupPrompt({ companyId, agentId, resourceUrl, pairingCo
   pairingCode: string;
   expiresAt: string;
 }) {
-  return `Connect my Dot to this Paperclip agent. I authorize you to connect a private plugin and copy your current Dot profile picture to this agent during setup.
+  return `I authorize you to connect a private plugin and copy your current Dot profile picture to this agent during setup.
 
 MCP server: ${resourceUrl}
 Paperclip company: ${companyId}. Agent: ${agentId}.
 One-use pairing code: ${pairingCode}
 Expires: ${expiresAt}
 
-Use a separate private OAuth plugin with CIMD for this agent. Enter the code only on Paperclip’s authorization page. Check the company, agent, and permissions before connecting.
+Use a separate private OAuth plugin with CIMD for this agent. Use the code only on Paperclip’s consent page. Check the company, agent, and permissions before connecting.
 
-Call paperclip_dot_inbox with {"after":0} for the binding ID. Subscribe to paperclip.dot.mailbox_updated with the company and binding ID and verify the callback. Subscriptions last up to 24 hours. Use refreshBefore. Subscribe again with the same arguments before then or after expiry without a new pairing. On events, drain from your last cursor.
+Get binding ID via paperclip_dot_inbox after=0. For this company and binding, reuse the active paperclip.dot.mailbox_updated subscription or subscribe. Verify the callback. Renew with the same arguments by refreshBefore or after expiry without a new pairing. Drain from your cursor on events. ${dotScheduleInstructions}
 
-Confirm the automatic test with paperclip_dot_confirm_event. Follow avatarSetupInstructions and call paperclip_dot_set_avatar with your real image. Keep the avatar if import fails. Report readiness and avatar import.
+Confirm via paperclip_dot_confirm_event. Use avatarSetupInstructions and paperclip_dot_set_avatar for your real image. Keep the avatar if import fails. Report readiness and import.
 
 ${dotChatInstructions}
 
-After setup, call paperclip_dot_capabilities. Use direct tools for lookups and edits I request in Dot. Use Runner for delegated work.`;
+Call paperclip_dot_capabilities. Use direct tools for lookups and edits I request in Dot. Use Runner for delegated work.`;
 }
 
 export function dotPickupPrompt({ companyId, agentId, runId, userId, bindingId, generation, assignmentId }: {
