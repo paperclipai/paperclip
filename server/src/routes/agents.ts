@@ -98,6 +98,7 @@ import { listCompanyLiveRuns } from "../services/company-live-runs.js";
 import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { createIssueLiveRunsReadTiming, createLiveRunsReadTiming } from "../services/live-runs-timing.js";
 import { returnStoppedWaitingTaskToTodo } from "../services/heartbeat/stopped-waiting-task.js";
+import { isExecutionForcedToKubernetes } from "../services/execution-allowlist.js";
 import { heartbeatExternalProvider } from "../services/heartbeat/external-provider.js";
 import { handleListCompanyHeartbeatRuns } from "./heartbeat-runs-list-helpers.js";
 import {
@@ -6948,8 +6949,14 @@ function inlineAgentFileMimeType(filename: string): string | null {
     // selection checks.
     const assertAgentMayLeaveSandbox = async (nextAdapterType: string, nextAdapterConfig: Record<string, unknown>) => {
       if (req.actor.type !== "agent") return;
+      // With a forced sandbox (Cloud, managed-sandbox-only or Kubernetes), the
+      // server redirects or refuses local execution, so no agent can reach the host.
+      if (await managedSandboxFloorActive(instanceSettings)
+        || isExecutionForcedToKubernetes(await instanceSettings.getGeneral())) return;
       const runsOnHost = async (adapterType: string, adapterConfig: Record<string, unknown>, environmentId: string | null) => {
         if (isProviderApiPlacementAgent({ adapterType, adapterConfig }) || adapterStartsNoHostProcess(adapterType)) return false;
+        // Claude Managed and every AgentCore mode, the Harness included, run in the provider's cloud.
+        if (adapterType === "paperclip_runner" && (adapterConfig.provider === "claude_managed" || adapterConfig.provider === "aws_agentcore")) return false;
         // External bridges (Dot, Grok Bot, Muse) run no host command. Dot with
         // workspace access runs workspace commands only inside bubblewrap.
         if (heartbeatExternalProvider({ run: { runtimeMode: null, runnerProfileJson: null }, agent: { adapterType, adapterConfig } })) return false;
