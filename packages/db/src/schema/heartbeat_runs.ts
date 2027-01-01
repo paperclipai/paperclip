@@ -474,5 +474,8 @@ export const heartbeatRuns = pgTable(
       .on(table.id)
       .where(sql`${table.runtimeMode} = 'native' AND ${table.status} NOT IN ('queued', 'running', 'scheduled_retry') AND (${table.finishedAt} IS NULL OR ${table.status} NOT IN ('succeeded', 'failed', 'cancelled', 'timed_out'))`)
       .concurrently(),
+    wakeupRequestIdx: index("heartbeat_runs_wakeup_request_id_idx")
+      .on(table.wakeupRequestId)
+      .concurrently(),
   }),
 );
