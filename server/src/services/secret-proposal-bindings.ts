@@ -1,10 +1,16 @@
 import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { companySecrets, userSecretDefinitions } from "@paperclipai/db";
+import { agents, companySecrets, userSecretDefinitions } from "@paperclipai/db";
 import { conflict, notFound } from "../errors.js";
 import { logActivity } from "./activity-log.js";
-import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
 import { agentService } from "./agents.js";
+
+export type UpdateAgentConfigurationFn = (
+  txDb: Db,
+  agentId: string,
+  data: { adapterConfig: Record<string, unknown> },
+  options: { recordRevision: { createdByUserId: string; source: "patch" } },
+) => Promise<unknown>;
 
 function asRecord(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -19,8 +25,8 @@ export function isBlankConfigValue(value: unknown): boolean {
 }
 
 /**
- * Pre-checks that an agent's target configPath does not already hold a
- * non-blank value before creating a secret in an external vault.
+ * Locks the target agent row and pre-checks that its target configPath does not
+ * already hold a non-blank value before creating a secret in an external vault.
  */
 export async function assertAgentSecretBindingAvailable(
   txDb: Db,
@@ -30,8 +36,12 @@ export async function assertAgentSecretBindingAvailable(
     configPath: string;
   },
 ): Promise<void> {
-  const target = await agentService(txDb).getById(input.targetAgentId);
-  if (!target || target.companyId !== input.companyId) throw notFound("Target agent not found");
+  const [target] = await txDb
+    .select({ id: agents.id, companyId: agents.companyId, adapterConfig: agents.adapterConfig })
+    .from(agents)
+    .where(and(eq(agents.id, input.targetAgentId), eq(agents.companyId, input.companyId)))
+    .for("update");
+  if (!target) throw notFound("Target agent not found");
   const adapterConfig = asRecord(target.adapterConfig);
   const [namespace, key] = input.configPath.split(".", 2);
   const existing = namespace === "env"
@@ -51,6 +61,7 @@ export async function applyAgentSecretBinding(
     configPath: string;
     secret: typeof companySecrets.$inferSelect;
     resolvedByUserId: string;
+    updateAgentConfiguration: UpdateAgentConfigurationFn;
   },
 ): Promise<void> {
   const agentSvc = agentService(txDb);
@@ -91,7 +102,7 @@ export async function applyAgentSecretBinding(
     }
     adapterConfig[input.configPath] = binding;
   }
-  const updated = await updateAgentConfigurationInTransaction(txDb, target.id, { adapterConfig }, {
+  const updated = await input.updateAgentConfiguration(txDb, target.id, { adapterConfig }, {
     recordRevision: { createdByUserId: input.resolvedByUserId, source: "patch" },
   });
   if (!updated) throw notFound("Target agent not found");

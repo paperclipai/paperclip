@@ -2701,12 +2701,12 @@ describeEmbeddedPostgres("secret proposal routes", () => {
       .from(issueThreadInteractions)
       .where(eq(issueThreadInteractions.id, createdProposal.interactionId));
     expect(interaction).toBeTruthy();
-    const interactionPayload = interaction!.payload as Record<string, unknown>;
+    const interactionPayload = interaction!.payload as unknown as Record<string, unknown>;
     expect(interactionPayload.acceptLabel).toBe("Approve & grant");
     expect((interactionPayload.secretProposal as Record<string, unknown>).selfEnvVarName).toBe("XAI_API_KEY");
 
     // Approve via the single proposal approve endpoint
-    const approveRes = await request(createBoardApp(fixture.companyId))
+    const approveRes = await request(createBoardApp(fixture))
       .post(`/api/companies/${fixture.companyId}/secret-proposals/${createdProposal.id}/approve`)
       .send({});
     expect(approveRes.status).toBe(200);
@@ -2767,9 +2767,9 @@ describeEmbeddedPostgres("secret proposal routes", () => {
       .from(issueThreadInteractions)
       .where(eq(issueThreadInteractions.id, createdProposal.interactionId));
     expect(updatedInteraction?.status).toBe("accepted");
-    expect((updatedInteraction?.result as Record<string, Record<string, unknown>>)?.secretProposal?.status).toBe(
-      "executed",
-    );
+    expect(
+      (updatedInteraction?.result as unknown as Record<string, Record<string, unknown>>)?.secretProposal?.status,
+    ).toBe("executed");
   });
 
   it("rolls back secret creation when self-access env var conflicts with an existing binding", async () => {
@@ -2798,7 +2798,7 @@ describeEmbeddedPostgres("secret proposal routes", () => {
     expect(createRes.status).toBe(201);
     const proposalId = createRes.body.id as string;
 
-    const approveRes = await request(createBoardApp(fixture.companyId))
+    const approveRes = await request(createBoardApp(fixture))
       .post(`/api/companies/${fixture.companyId}/secret-proposals/${proposalId}/approve`)
       .send({});
     expect(approveRes.status).toBe(409);
@@ -2817,7 +2817,7 @@ describeEmbeddedPostgres("secret proposal routes", () => {
     expect(proposalAfter?.status).toBe("pending");
   });
 
-  it("applies self-access binding when a secret proposal is cascade-approved via a dependent binding", async () => {
+  it("requires direct approval before approving a dependent binding when the prerequisite secret requests self-access", async () => {
     const fixture = await seedRun("SEC-SELF-CASCADE");
     const reportAgentId = randomUUID();
     await db.insert(agents).values({
@@ -2857,11 +2857,32 @@ describeEmbeddedPostgres("secret proposal routes", () => {
     expect(bindingRes.status).toBe(201);
     const bindingProposalId = bindingRes.body.id as string;
 
-    const approveRes = await request(createBoardApp(fixture.companyId))
+    // Cascade approval must refuse to silently grant undisclosed self-access
+    const cascadeRes = await request(createBoardApp(fixture))
       .post(`/api/companies/${fixture.companyId}/secret-proposals/${bindingProposalId}/approve`)
       .send({ cascade: true });
-    expect(approveRes.status).toBe(200);
-    expect(approveRes.body.status).toBe("approved");
+    expect(cascadeRes.status).toBe(409);
+    expect(cascadeRes.body.error).toContain("self-access");
+
+    const secretsAfterCascadeAttempt = await db
+      .select()
+      .from(companySecrets)
+      .where(eq(companySecrets.companyId, fixture.companyId));
+    expect(secretsAfterCascadeAttempt).toHaveLength(0);
+
+    // Approving the prerequisite secret proposal directly grants self-access explicitly
+    const directSecretApproveRes = await request(createBoardApp(fixture))
+      .post(`/api/companies/${fixture.companyId}/secret-proposals/${secretProposalId}/approve`)
+      .send({});
+    expect(directSecretApproveRes.status).toBe(200);
+    expect(directSecretApproveRes.body.appliedBindingConfigPath).toBe("env.CASCADE_SELF_KEY");
+
+    // Now approving the dependent binding succeeds and binds the report
+    const bindingApproveRes = await request(createBoardApp(fixture))
+      .post(`/api/companies/${fixture.companyId}/secret-proposals/${bindingProposalId}/approve`)
+      .send({});
+    expect(bindingApproveRes.status).toBe(200);
+    expect(bindingApproveRes.body.status).toBe("approved");
 
     const [approvedSecretProposal] = await db
       .select()
@@ -2909,7 +2930,7 @@ describeEmbeddedPostgres("secret proposal routes", () => {
     expect(secretRes.status).toBe(201);
     const proposalId = secretRes.body.id as string;
 
-    const rejectRes = await request(createBoardApp(fixture.companyId))
+    const rejectRes = await request(createBoardApp(fixture))
       .post(`/api/companies/${fixture.companyId}/secret-proposals/${proposalId}/reject`)
       .send({ reason: "Not needed" });
     expect(rejectRes.status).toBe(200);

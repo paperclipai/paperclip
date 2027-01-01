@@ -26,6 +26,7 @@ import type { SecretProvider } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import { logActivity } from "./activity-log.js";
+import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
 import { normalizeSecretKey, secretService } from "./secrets.js";
 
 const CONFIG_PATH_RE = /^(?:env\.[A-Za-z_][A-Za-z0-9_]*|access\.[A-Za-z_][A-Za-z0-9_]*)$/;
@@ -715,6 +716,7 @@ export function createSecretProposalsService(db: Db) {
       configPath: proposal.configPath,
       secret,
       resolvedByUserId,
+      updateAgentConfiguration: updateAgentConfigurationInTransaction,
     });
   }
 
@@ -732,7 +734,7 @@ export function createSecretProposalsService(db: Db) {
         throw unprocessable("Invalid self-access environment variable name");
       }
       selfConfigPath = `env.${secretProposal.selfEnvVarName}`;
-      // Pre-check before writing to any external secret provider vault.
+      // Lock agent row and pre-check before writing to any external secret provider vault.
       await assertAgentSecretBindingAvailable(txDb, {
         companyId: secretProposal.companyId,
         targetAgentId: secretProposal.proposedByAgentId,
@@ -748,6 +750,7 @@ export function createSecretProposalsService(db: Db) {
         configPath: selfConfigPath,
         secret: created,
         resolvedByUserId: input.resolvedByUserId,
+        updateAgentConfiguration: updateAgentConfigurationInTransaction,
       });
     }
     const approvedProposal = await markApproved(txDb, secretProposal, {
@@ -791,6 +794,11 @@ export function createSecretProposalsService(db: Db) {
         } else {
           if (!input.cascade) {
             throw conflict(`Binding proposal requires pending secret proposal ${dependency.id}; retry with cascade=true`);
+          }
+          if (dependency.selfEnvVarName) {
+            throw conflict(
+              `Prerequisite secret proposal ${dependency.id} also requests self-access (${dependency.selfEnvVarName}); approve it directly first so the self-access grant is explicitly reviewed`,
+            );
           }
           assertNotExpired(dependency);
           await input.assertCanResolve?.(dependency, txDb);
