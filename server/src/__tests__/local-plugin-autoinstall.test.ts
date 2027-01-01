@@ -135,6 +135,25 @@ describePostgres("ensureLocalPluginAutoInstalls in PostgreSQL", () => {
     expect(await loader.loadManifest(after!.packagePath!)).toMatchObject({ id: "rob.fixture-one", version: "1.0.0" });
   });
 
+  it("reads the installed plugins once and uses the last folder of a repeated plugin", async () => {
+    const old = pluginFolder("rob.fixture-one");
+    const second = pluginFolder("rob.fixture-two");
+    await boot([old, second]).done;
+    const next = pluginFolder("rob.fixture-one");
+    const registry = pluginRegistryService(db);
+    const listInstalled = vi.spyOn(registry, "listInstalled");
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    await ensureLocalPluginAutoInstalls([old, second, next], {
+      registry, logger,
+      loader: pluginLoader(db, { enableLocalFilesystem: false, enableNpmDiscovery: false }),
+      lifecycle: pluginLifecycleManager(db),
+    });
+    expect(listInstalled).toHaveBeenCalledTimes(1);
+    expect((await rows()).map((row) => [row.pluginKey, row.status, row.packagePath]))
+      .toEqual([["rob.fixture-one", "ready", next], ["rob.fixture-two", "ready", second]]);
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
   it("leaves an uninstalled plugin alone", async () => {
     const folder = pluginFolder("rob.fixture-one");
     await boot([folder]).done;

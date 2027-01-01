@@ -34,8 +34,18 @@ export function parseLocalPluginAutoInstallPaths(
 
 export async function ensureLocalPluginAutoInstalls(
   paths: readonly string[],
-  deps: BundledPluginProvisionerDeps,
+  deps: Omit<BundledPluginProvisionerDeps, "registry"> & {
+    registry: BundledPluginProvisionerDeps["registry"] & {
+      listInstalled(): Promise<Array<{ id: string; pluginKey: string; packagePath?: string | null }>>;
+    };
+  },
 ): Promise<void> {
+  const fail = (err: unknown, pluginPath: string) => deps.logger.error(
+    { err, pluginPath },
+    "Failed to auto-install local plugin; continuing boot (degraded: plugin unavailable)",
+  );
+  // Keyed by plugin, so the last folder wins when two hold the same plugin.
+  const folders = new Map<string, string>();
   for (const localPath of paths) {
     try {
       if (!path.isAbsolute(localPath)) {
@@ -43,29 +53,39 @@ export async function ensureLocalPluginAutoInstalls(
       }
       const manifest = await deps.loader.loadManifest(localPath);
       if (!manifest) throw new Error("No Paperclip plugin manifest found in the folder");
-      // The listed folder is where this plugin's code lives now. A present
-      // install recorded at another folder (for example an old store path
-      // after a rebuild) moves here, so the loader runs the listed code.
-      // ensureBundledPlugins only does this for distribution entries.
-      const existing = await deps.registry.getByKey(manifest.id);
-      if (existing && existing.status !== "uninstalled" && existing.packagePath !== localPath) {
+      folders.set(manifest.id, localPath);
+    } catch (err) {
+      fail(err, localPath);
+    }
+  }
+  if (folders.size === 0) return;
+
+  const installed = new Map<string, { id: string; packagePath?: string | null }>();
+  try {
+    for (const plugin of await deps.registry.listInstalled()) installed.set(plugin.pluginKey, plugin);
+  } catch (err) {
+    for (const localPath of folders.values()) fail(err, localPath);
+    return;
+  }
+
+  for (const [pluginKey, localPath] of folders) {
+    try {
+      const existing = installed.get(pluginKey);
+      if (existing && existing.packagePath !== localPath) {
         await deps.registry.update(existing.id, { packagePath: localPath });
         deps.logger.info(
-          { pluginId: existing.id, pluginKey: manifest.id, fromPackagePath: existing.packagePath ?? null, toPackagePath: localPath },
+          { pluginId: existing.id, pluginKey, fromPackagePath: existing.packagePath ?? null, toPackagePath: localPath },
           "moved local plugin to its configured folder",
         );
       }
       await ensureBundledPlugins(
-        [{ key: manifest.id, pluginKey: manifest.id, localPath }],
+        [{ key: pluginKey, pluginKey, localPath }],
         // The manifest was just read from this folder; it need not sit at dist/manifest.js.
         { ...deps, bundleManifestExists: () => true },
         { reinstallUninstalled: false },
       );
     } catch (err) {
-      deps.logger.error(
-        { err, pluginPath: localPath },
-        "Failed to auto-install local plugin; continuing boot (degraded: plugin unavailable)",
-      );
+      fail(err, localPath);
     }
   }
 }
