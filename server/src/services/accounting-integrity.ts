@@ -109,6 +109,9 @@ export function accountingIntegrityService(db: Db, hooks: BudgetServiceHooks = {
       if (!run) throw notFound("Accounting run not found");
       const replay = await settlementReplay(companyId, runId, input, actorId);
       if (replay) return replay;
+      // Recovery can release a reservation without a charge or an owner correction.
+      await logActivity(db, { companyId, actorType: "user", actorId, action: "accounting.settlement_requested",
+        entityType: "heartbeat_run", entityId: runId, details: { idempotencyKey: input.idempotencyKey } });
       await recoverLegacyReceipt(companyId, runId);
       if (await accountRunCost(db, runId, hooks)) return { accounted: true, settledBy: "recovered_receipt" as const, costEventId: null };
       const accounted = await accountRunCost(db, runId, hooks, undefined, { ...input, actorId, isLive: isRunLive });

@@ -179,3 +179,7 @@ POST /api/companies/{companyId}/costs/runs/{runId}/settlement
 ```
 
 The owner confirms that the run stopped. The estimate cannot be lower than the recorded cost. Paperclip records one estimated charge, keeps the recorded usage as an audited correction, and releases the reservation. The estimate is not a provider charge. A provider receipt that arrives later is kept for review and is never charged again.
+
+An existing pending run can qualify even if it has no held reservation. A previous `Conflicting usage checkpoint replay` error alone does not disqualify it. If recovery still encounters conflicting receipts for the same source and sequence, settlement stops with a conflict. Preserve the evidence for investigation. The endpoint does not reconstruct usage from a CLI session.
+
+A zero proposal can mean that no price was available. It does not establish zero usage. Use a documented cost basis attributable to the run and explain it in the reason. If you cannot justify an estimate, leave the run pending. Paperclip records the request in the activity log even if normal recovery makes an estimate unnecessary.

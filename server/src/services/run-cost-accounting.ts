@@ -355,13 +355,14 @@ export async function readRunSettlement(db: Db, companyId: string, runId: string
   const rateCard = estimateLostReceipt(usage)?.costUsdExact;
   const rateCardCents = rateCard ? usdToCents(rateCard) : "0";
   const count = (key: string) => amount(usage[key]) ?? 0;
+  const reservedCents = normalizeCents(reserved?.cents ?? "0");
+  const proposedCents = compareCents(rateCardCents, recordedCents) > 0 ? rateCardCents : recordedCents;
   return { runId: run.id, agentId: run.agentId, status: run.status, finishedAt: run.finishedAt?.toISOString() ?? null,
     provider: text(usage.provider), model: text(usage.model), billingType: text(usage.billingType),
     inputTokens: count("inputTokens"), cachedInputTokens: count("cachedInputTokens"), outputTokens: count("outputTokens"),
-    recordedCents, reservedCents: normalizeCents(reserved?.cents ?? "0"),
-    proposedCents: compareCents(rateCardCents, recordedCents) > 0 ? rateCardCents : recordedCents,
+    recordedCents, reservedCents, proposedCents,
     revision: receiptFingerprint({ runId: run.id, status: run.status, finishedAt: run.finishedAt?.toISOString() ?? null,
-      usage, receipts: receipts.map(receipt => receipt.id) }) };
+      usage, recordedCents, reservedCents, proposedCents, receipts: receipts.map(receipt => receipt.id) }) };
 }
 
 /** The run's persisted usage is a durable receipt. Ledger, reservation handoff

@@ -259,7 +259,7 @@ describe("actionable cost notices", () => {
     expect(container.textContent).not.toContain("A company owner can settle it with an estimate.");
   });
 
-  it("reloads the review after a stale-revision conflict and waits for a fresh decision", async () => {
+  it.each(["invalidation", "conflict"])("requires a fresh decision after a review %s", async (refresh) => {
     const reviewed = { runId: "receipt_unavailable-run", agentId: "codie", status: "interrupted",
       finishedAt: "2026-10-09T12:00:00Z", provider: "deepseek", model: "deepseek-chat", billingType: "metered_api",
       inputTokens: 1200, cachedInputTokens: 300, outputTokens: 200, recordedCents: "150.0000000",
@@ -268,8 +268,10 @@ describe("actionable cost notices", () => {
       revision: "c".repeat(64) };
     mocks.dataQuality.mockResolvedValue(settleableReport());
     mocks.runSettlement.mockResolvedValueOnce(reviewed).mockResolvedValueOnce(current);
-    mocks.settleRun.mockRejectedValueOnce(new ApiError("This run's usage changed since review. Review it again.", 409, {}))
-      .mockResolvedValueOnce({ accounted: true, settledBy: "owner_estimate" });
+    if (refresh === "conflict") {
+      mocks.settleRun.mockRejectedValueOnce(new ApiError("This run's usage changed since review. Review it again.", 409, {}));
+    }
+    mocks.settleRun.mockResolvedValueOnce({ accounted: true, settledBy: "owner_estimate" });
     await render(); await click("16 run costs unavailable"); await loaded();
     await click("Settle with an estimate");
     const dialog = () => document.body.querySelector('[role="dialog"]')!;
@@ -282,28 +284,32 @@ describe("actionable cost notices", () => {
       reason().dispatchEvent(new Event("input", { bubbles: true }));
     });
     await act(async () => checkbox().click());
-    await act(async () => settleButton().click());
+    expect(settleButton().disabled).toBe(false);
+    if (refresh === "conflict") await act(async () => settleButton().click());
+    else await act(async () => client.invalidateQueries({ queryKey: ["costs", "company", "run-settlement"] }));
 
     // The dialog loads the run's current usage instead of resubmitting.
     await act(async () => vi.waitFor(() => expect(dialog().textContent).toContain("900 output")));
     expect(mocks.runSettlement).toHaveBeenCalledTimes(2);
-    expect(mocks.settleRun).toHaveBeenCalledOnce();
-    for (const text of ["$2.60", "usage changed since review", "The figures above are current. Review them and settle again."])
-      expect(dialog().textContent).toContain(text);
+    expect(dialog().textContent).toContain("$2.60");
+    if (refresh === "conflict") expect(dialog().textContent).toContain("The figures above are current. Review them and settle again.");
     expect(settleButton().textContent).toBe("Settle at $3.00");
     expect(checkbox().getAttribute("aria-checked")).toBe("false");
     expect(settleButton().disabled).toBe(true);
     expect(reason().value).toBe("Provider console");
     await act(async () => new Promise(resolve => setTimeout(resolve, 50)));
-    expect(mocks.settleRun).toHaveBeenCalledOnce();
+    expect(mocks.settleRun).toHaveBeenCalledTimes(refresh === "conflict" ? 1 : 0);
 
     await act(async () => checkbox().click());
     await act(async () => settleButton().click());
     await act(async () => vi.waitFor(() => expect(container.textContent).toContain("Run cost settled.")));
-    const [[, , first], [, , second]] = mocks.settleRun.mock.calls;
-    expect(first).toMatchObject({ expectedRevision: "b".repeat(64), estimatedCents: "180.0000000" });
-    expect(second).toMatchObject({ expectedRevision: "c".repeat(64), estimatedCents: "300.0000000",
+    const latest = mocks.settleRun.mock.calls.at(-1)![2];
+    expect(latest).toMatchObject({ expectedRevision: "c".repeat(64), estimatedCents: "300.0000000",
       reason: "Provider console", confirmStopped: true });
-    expect(second.idempotencyKey).not.toBe(first.idempotencyKey);
+    if (refresh === "conflict") {
+      const first = mocks.settleRun.mock.calls[0][2];
+      expect(first).toMatchObject({ expectedRevision: "b".repeat(64), estimatedCents: "180.0000000" });
+      expect(latest.idempotencyKey).not.toBe(first.idempotencyKey);
+    }
   });
 });

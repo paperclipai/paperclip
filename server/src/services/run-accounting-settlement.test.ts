@@ -108,6 +108,63 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await charges(f.run.id)).toEqual([]);
   });
 
+  it("audits the owner's request when automatic recovery releases a pre-provider reservation", async () => {
+    const f = await fixture({ usageJson: { accountingReceiptReady: false, accountingProviderWorkStarted: false } });
+    await expect(post(f)).resolves.toMatchObject({ accounted: true, settledBy: "recovered_receipt" });
+    expect(await charges(f.run.id)).toEqual([]);
+    expect(await db.select({ state: budgetReservations.state }).from(budgetReservations)
+      .where(eq(budgetReservations.runId, f.run.id))).toEqual([{ state: "released" }]);
+    expect(await db.select().from(activityLog).where(eq(activityLog.companyId, f.companyId))).toContainEqual(
+      expect.objectContaining({ actorType: "user", actorId: "owner-user", entityId: f.run.id,
+        action: "accounting.settlement_requested" }));
+  });
+
+  it("reproduces #15649: a cancelled Claude run with no reservation and a conflicting sequence 2", async () => {
+    const f = await fixture({ status: "cancelled", errorCode: "cancelled", processHostHash: null,
+      sessionIdBefore: "reused-session", sessionIdAfter: null }, "claude_local");
+    await db.delete(budgetReservations).where(eq(budgetReservations.runId, f.run.id));
+    await db.update(heartbeatRuns).set({ usageJson: { accountingReceiptSourceId: f.sourceId,
+      accountingReceiptSequence: 1, accountingReceiptReady: false, accountingProviderWorkStarted: true,
+      ledgerScope: { issueId: f.issue.id } } }).where(eq(heartbeatRuns.id, f.run.id));
+    const snapshot: UsageReceiptEnvelope = { schema: "paperclip/accounting-receipt/v1", companyId: f.companyId,
+      runId: f.run.id, id: randomUUID(), sourceId: f.sourceId, sequence: 2, adapterType: "claude_local",
+      receivedAt: new Date().toISOString(), receipt: { complete: false, usageBasis: "per_run",
+        provider: "self-hosted", model: "unpriced-local", billingType: "unknown", costStatus: "unpriced",
+        usage: { inputTokens: 35365, outputTokens: 0, cachedInputTokens: 0 } } };
+    await persistUsageReceipt(db, snapshot);
+    const accounting = accountingIntegrityService(db);
+    const preview = await accounting.settlementPreview(f.companyId, f.run.id);
+    expect(preview).toMatchObject({ inputTokens: 35365, outputTokens: 0, reservedCents: "0.0000000" });
+    const request = () => accounting.settle(f.companyId, f.run.id, { idempotencyKey: "cancelled-claude",
+      expectedRevision: preview.revision, estimatedCents: "75", confirmStopped: true,
+      reason: "Synthetic operator valuation, final usage unknown" }, "owner-user");
+    // Exercise a possible replay, not a claim that the CLI delta was a final provider receipt.
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "conflicting-checkpoint-"));
+    const file = await spoolUsageReceipt({ ...snapshot, id: randomUUID(), receipt: { ...snapshot.receipt,
+      usage: { inputTokens: 35354, outputTokens: 128, cachedInputTokens: 0 } } }, directory);
+    const read = usageReceipts.readPendingRunUsageReceipts;
+    const spool = vi.spyOn(usageReceipts, "readPendingRunUsageReceipts").mockImplementation(input => read(input, directory));
+    try {
+      await expect(accounting.retry(f.companyId, f.run.id, "owner-user")).rejects.toThrow("Conflicting usage checkpoint replay");
+      await expect(request()).rejects.toThrow("Conflicting usage checkpoint replay");
+      expect(await fs.stat(file)).toBeDefined();
+      expect(await charges(f.run.id)).toEqual([]);
+    } finally {
+      spool.mockRestore();
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+    // A historical error with no conflicting input still present is the reported Retry=false case.
+    expect(await accounting.retry(f.companyId, f.run.id, "owner-user")).toEqual({ accounted: false });
+    expect(await accounting.health(f.companyId)).toMatchObject({ heldReservationCents: "0.0000000",
+      items: [{ runId: f.run.id, state: "waiting_for_receipt", lastError: "Conflicting usage checkpoint replay" }] });
+    expect((await accounting.inspect(f.companyId)).findings).toContainEqual(expect.objectContaining({
+      entityId: f.run.id, kind: "missing_acknowledgement", repairable: false, actual: { acknowledged: "false", events: "0" } }));
+    await expect(request()).resolves.toMatchObject({ accounted: true, settledBy: "owner_estimate" });
+    expect(await charges(f.run.id)).toMatchObject([{ costCents: 75, costStatus: "estimated", pricingProvenance: { source: "operator" } }]);
+    expect(await readRun(f.run.id)).toMatchObject({ status: "cancelled", costAccountingPending: false,
+      usageJson: { inputTokens: 35365, outputTokens: 0, accountingReceiptSequence: 2 } });
+  });
+
   it("preserves usage and books the estimate even when there is no reservation", async () => {
     const f = await fixture();
     await db.delete(budgetReservations).where(eq(budgetReservations.runId, f.run.id));
@@ -344,12 +401,12 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await readRun(f.run.id)).toMatchObject({ costAccountingPending: true, costAccountedAt: null });
     expect(await charges(f.run.id)).toEqual([]);
     // The Costs page offers no settlement either.
-    const waiting = await costDataQualityReport(db, f.companyId, true);
+    const waiting = await costDataQualityReport(db, f.companyId, true, { allTime: true });
     expect(waiting.runs).toEqual([expect.objectContaining({ runId: f.run.id, reason: "waiting_for_receipt", settleable: false })]);
 
     await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - OWNER_SETTLEMENT_WAIT_MS - 1_000) })
       .where(eq(heartbeatRuns.id, f.run.id));
-    const due = await costDataQualityReport(db, f.companyId, true);
+    const due = await costDataQualityReport(db, f.companyId, true, { allTime: true });
     expect(due.runs).toEqual([expect.objectContaining({ runId: f.run.id, reason: "receipt_unavailable", settleable: true })]);
     expect(await settle(f)).toMatchObject({ accounted: true, settledBy: "owner_estimate" });
     expect(await charges(f.run.id)).toHaveLength(1);
@@ -363,11 +420,11 @@ const support = await getEmbeddedPostgresTestSupport();
     await expect(service().settlementPreview(legacy.companyId, legacy.run.id)).rejects.toThrow(/Retry cost recording/);
     await expect(post(legacy)).rejects.toMatchObject({ status: 409 });
     expect(await charges(legacy.run.id)).toEqual([]);
-    expect((await costDataQualityReport(db, legacy.companyId, true)).runs[0]).toMatchObject({ settleable: false });
+    expect((await costDataQualityReport(db, legacy.companyId, true, { allTime: true })).runs[0]).toMatchObject({ settleable: false });
     await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - OWNER_SETTLEMENT_WAIT_MS - 1_000) })
       .where(eq(heartbeatRuns.id, legacy.run.id));
     await expect(service().settlementPreview(legacy.companyId, legacy.run.id)).rejects.toThrow(/Retry cost recording/);
-    expect((await costDataQualityReport(db, legacy.companyId, true)).runs[0]).toMatchObject({ settleable: false });
+    expect((await costDataQualityReport(db, legacy.companyId, true, { allTime: true })).runs[0]).toMatchObject({ settleable: false });
     expect(await accountRunCost(db, legacy.run.id)).toBe(true);
     expect(await charges(legacy.run.id)).toHaveLength(1);
     expect(await db.select().from(costAdjustments).where(eq(costAdjustments.companyId, legacy.companyId))).toEqual([]);
@@ -377,7 +434,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const stranded = await fixture({ ...native, finishedAt: longAgo() }, "paperclip_runner");
     await db.update(heartbeatRuns).set({ usageJson: captureFailed }).where(eq(heartbeatRuns.id, stranded.run.id));
     expect(await accountRunCost(db, stranded.run.id)).toBe(false);
-    expect((await costDataQualityReport(db, stranded.companyId, true)).runs[0]).toMatchObject({ settleable: true });
+    expect((await costDataQualityReport(db, stranded.companyId, true, { allTime: true })).runs[0]).toMatchObject({ settleable: true });
     expect(await settle(stranded)).toMatchObject({ accounted: true, settledBy: "owner_estimate" });
     expect(await charges(stranded.run.id)).toHaveLength(1);
   });

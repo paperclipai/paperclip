@@ -31,12 +31,19 @@ export function RunCostSettlementDialog({ companyId, runId, open, onOpenChange, 
     queryKey: ["costs", companyId, "run-settlement", runId],
     queryFn: () => costsApi.runSettlement(companyId, runId),
     enabled: open,
-    // The figures never change under the owner while they review them, and
-    // reopening the dialog always loads the run again.
+    // Explicit invalidations can still refresh an open review.
     staleTime: Infinity,
     gcTime: 0,
   });
   const data = preview.data;
+  const [revision, setRevision] = useState(data?.revision);
+  // Reset before rendering revised figures, including a background refresh.
+  if (revision !== data?.revision) {
+    setRevision(data?.revision);
+    setIdempotencyKey(crypto.randomUUID());
+    setAmount(null);
+    setConfirmed(false);
+  }
   const value = amount ?? (data ? centsToUsd(data.proposedCents) : "");
   let estimatedCents: string | null = null;
   try { if (data && !value.trim().startsWith("-")) estimatedCents = usdToCents(value.trim()); } catch { /* Shown as invalid input below. */ }
