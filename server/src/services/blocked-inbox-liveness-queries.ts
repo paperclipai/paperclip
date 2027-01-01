@@ -1,4 +1,4 @@
-import { and, eq, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
+import { and, eq, isNotNull, sql, type SQL } from "drizzle-orm";
 import {
   activityLog,
   agentWakeupRequests,
@@ -10,6 +10,7 @@ import {
   issues,
 } from "@paperclipai/db";
 import type { SuccessfulRunHandoffState } from "@paperclipai/shared";
+import type { BlockerAttentionGraphNode } from "./issue-blocker-attention-probe.js";
 import { reviewCoverageInteractionCondition } from "./issue-question-context.js";
 import { activeWakeupRequestStatusCondition } from "./successful-run-handoff-state.js";
 
@@ -109,32 +110,6 @@ export type BlockedInboxActiveWakeFact = {
   runId: string | null;
 };
 
-export type BlockedInboxBlockerNodeFact = {
-  id: string;
-  companyId: string;
-  parentId: string | null;
-  identifier: string | null;
-  title: string;
-  status: string;
-  executionRunId: string | null;
-  executionWorkspaceId: string | null;
-  assigneeAgentId: string | null;
-  assigneeUserId: string | null;
-};
-
-export type BlockedInboxExtraExplicitBlockerFact = BlockedInboxBlockerNodeFact & {
-  pendingFinalize: boolean;
-};
-
-export type BlockedInboxPreloadedGraphEdge = BlockedInboxExtraExplicitBlockerFact & {
-  issueId: string | null;
-  blockerIssueId: string;
-};
-
-export type BlockedInboxPreloadedGraphResult =
-  | { status: "loaded"; edges: BlockedInboxPreloadedGraphEdge[] }
-  | { status: "capped" };
-
 const activeRunIssueIdExpr = sql<string | null>`coalesce(
   ${heartbeatRuns.nativeIssueId}::text,
   ${heartbeatRuns.issueId}::text,
@@ -191,10 +166,7 @@ function buildHandoffMapFromRows(
  * `payload ->> 'issueId'` values via monotonic B-tree `= ANY` scans without
  * projecting or detoasting `agent_wakeup_requests.payload` on standard issue wakes.
  */
-function buildActiveWakesBitPlaneCtesSql(companyId: string, gateOnCandidates = false): SQL {
-  const nonEmptyCandidateGuard = gateOnCandidates
-    ? sql`and exists (select 1 from _candidate_arr a where coalesce(array_length(a."ids", 1), 0) > 0)`
-    : sql``;
+function buildActiveWakesBitPlaneCtesSql(companyId: string): SQL {
   return sql`
     _active_recovery_wakes as materialized (
       select
@@ -215,7 +187,6 @@ function buildActiveWakesBitPlaneCtesSql(companyId: string, gateOnCandidates = f
       where ${agentWakeupRequests.companyId} = ${companyId}
         and ${activeWakeupRequestStatusCondition()}
         and (${agentWakeupRequests.payload} ->> 'recoveryActionId') is not null
-        ${nonEmptyCandidateGuard}
       order by (${agentWakeupRequests.payload} ->> 'recoveryActionId') asc
     ),
     _matched_candidate_wakes as materialized (
@@ -332,7 +303,6 @@ function buildActiveWakesBitPlaneCtesSql(companyId: string, gateOnCandidates = f
         where ${agentWakeupRequests.companyId} = ${companyId}
           and ${activeWakeupRequestStatusCondition()}
           and (${agentWakeupRequests.payload} ->> 'issueId') is null
-          ${nonEmptyCandidateGuard}
       ) w
       order by w."id"
     )
@@ -357,7 +327,7 @@ export async function loadBlockedInboxActiveWakes(
         with _candidate_arr as materialized (
           select ${sql.param([...sortedCandidateIssueIds])}::text[] as "ids"
         ),
-        ${buildActiveWakesBitPlaneCtesSql(companyId, false)}
+        ${buildActiveWakesBitPlaneCtesSql(companyId)}
         select coalesce(json_agg(t), '[]'::json)
         from _combined_wakes t
       )`,
@@ -457,13 +427,42 @@ export async function loadBlockedExternalWaitDescriptionPreviews(
     )) as Array<{ id: string; description: string | null }>;
 }
 
+export async function loadMissingExplicitBlockerCandidatesById(
+  dbOrTx: any,
+  companyId: string,
+  missingIds: readonly string[],
+): Promise<BlockerAttentionGraphNode[]> {
+  const uniqueIds = [...new Set(missingIds)];
+  if (uniqueIds.length === 0) return [];
+  return (await dbOrTx
+    .select({
+      id: issues.id,
+      companyId: issues.companyId,
+      parentId: issues.parentId,
+      identifier: issues.identifier,
+      title: issues.title,
+      status: issues.status,
+      executionRunId: issues.executionRunId,
+      executionWorkspaceId: issues.executionWorkspaceId,
+      assigneeAgentId: issues.assigneeAgentId,
+      assigneeUserId: issues.assigneeUserId,
+    })
+    .from(issues)
+    .where(
+      and(
+        eq(issues.companyId, companyId),
+        sql`${issues.id} = any(${sql.param(uniqueIds)}::uuid[])`,
+        sql`(${issues.status} <> 'done' or ${issues.executionWorkspaceId} is not null)`,
+      ),
+    )) as BlockerAttentionGraphNode[];
+}
+
 /**
  * Loads company-scoped liveness facts needed by `listIssueBlockedInboxAttentionWithFacts`
  * in 3 bounded parallel queries (a single 6-way JSON bundle for runs, retries, pending
  * interactions, pending approvals, active recovery actions, open non-hidden harness children,
- * and missing explicit blocker candidates — capped to <= 9 bind parameters — alongside the
- * dedicated index-tuned active-wake bit-plane query and `DISTINCT ON` handoff lookup) instead
- * of fanning out 8–9 separate queries across narrow `web` connection pools.
+ * and reachable missing explicit blocker candidates — capped to <= 9 bind parameters — alongside
+ * the dedicated index-tuned active-wake bit-plane query and `DISTINCT ON` handoff lookup).
  */
 export async function loadBlockedInboxCompanyLivenessFacts(
   dbOrTx: any,
@@ -686,201 +685,12 @@ export async function loadBlockedInboxCompanyLivenessFacts(
       ownerAgentId: string | null;
       ownerUserId: string | null;
     }>(parsed.activeRecoveryActionRows),
-    openHarnessChildrenRows: parseJsonArray<BlockedInboxBlockerNodeFact>(
+    openHarnessChildrenRows: parseJsonArray<BlockerAttentionGraphNode>(
       parsed.openHarnessChildrenRows,
     ),
-    extraExplicitBlockerCandidateRows: parseJsonArray<BlockedInboxBlockerNodeFact>(
+    extraExplicitBlockerCandidateRows: parseJsonArray<BlockerAttentionGraphNode>(
       parsed.extraExplicitBlockerCandidateRows,
     ),
     handoffMap,
-  };
-}
-
-/**
- * Indexes already-loaded company blocker graph facts once so `readIssueBlockerAttentionBatch`
- * receives a `preloadedGraph` with the exact same reachability, pending-finalize semantics,
- * deduplication, sort order, and node/edge cap fallbacks as `readBlockerGraphSingleQuery`
- * without executing recursive `admitted_roots` CTE queries in PostgreSQL.
- */
-export function createBlockedInboxPreloadedGraphBuilder(params: {
-  companyId: string;
-  maxDepth: number;
-  maxNodes: number;
-  graphIssues: ReadonlyArray<BlockedInboxBlockerNodeFact>;
-  openHarnessChildrenRows: ReadonlyArray<BlockedInboxBlockerNodeFact>;
-  extraExplicitBlockerRows: ReadonlyArray<BlockedInboxExtraExplicitBlockerFact>;
-  graphRelations: ReadonlyArray<{ blockerIssueId: string; blockedIssueId: string }>;
-}): (roots: ReadonlyArray<{ id: string; companyId: string; status: string }>) => BlockedInboxPreloadedGraphResult {
-  const {
-    companyId,
-    maxDepth,
-    maxNodes,
-    graphIssues,
-    openHarnessChildrenRows,
-    extraExplicitBlockerRows,
-    graphRelations,
-  } = params;
-
-  const blockerNodesById = new Map<string, BlockedInboxExtraExplicitBlockerFact>();
-  for (const issue of graphIssues) {
-    if (issue.status !== "done") {
-      blockerNodesById.set(issue.id, {
-        id: issue.id,
-        companyId: issue.companyId,
-        parentId: issue.parentId,
-        identifier: issue.identifier,
-        title: issue.title,
-        status: issue.status,
-        executionRunId: issue.executionRunId,
-        executionWorkspaceId: issue.executionWorkspaceId,
-        assigneeAgentId: issue.assigneeAgentId,
-        assigneeUserId: issue.assigneeUserId,
-        pendingFinalize: false,
-      });
-    }
-  }
-  for (const child of openHarnessChildrenRows) {
-    if (child.status !== "done" && child.status !== "cancelled" && !blockerNodesById.has(child.id)) {
-      blockerNodesById.set(child.id, {
-        ...child,
-        pendingFinalize: false,
-      });
-    }
-  }
-  for (const extra of extraExplicitBlockerRows) {
-    if (!blockerNodesById.has(extra.id)) {
-      blockerNodesById.set(extra.id, extra);
-    }
-  }
-
-  const explicitBlockersByBlockedId = new Map<string, string[]>();
-  const seenExplicitPairs = new Set<string>();
-  for (const rel of graphRelations) {
-    if (rel.blockerIssueId === rel.blockedIssueId) continue;
-    if (!blockerNodesById.has(rel.blockerIssueId)) continue;
-    const pairKey = `${rel.blockedIssueId}:${rel.blockerIssueId}`;
-    if (seenExplicitPairs.has(pairKey)) continue;
-    seenExplicitPairs.add(pairKey);
-    const list = explicitBlockersByBlockedId.get(rel.blockedIssueId);
-    if (list) list.push(rel.blockerIssueId);
-    else explicitBlockersByBlockedId.set(rel.blockedIssueId, [rel.blockerIssueId]);
-  }
-
-  const openChildrenByParentId = new Map<string, string[]>();
-  const seenChildIds = new Set<string>();
-  const registerOpenChild = (child: BlockedInboxBlockerNodeFact) => {
-    if (!child.parentId || child.id === child.parentId) return;
-    if (child.status === "done" || child.status === "cancelled") return;
-    if (seenChildIds.has(child.id)) return;
-    seenChildIds.add(child.id);
-    const list = openChildrenByParentId.get(child.parentId);
-    if (list) list.push(child.id);
-    else openChildrenByParentId.set(child.parentId, [child.id]);
-  };
-  for (const issue of graphIssues) registerOpenChild(issue);
-  for (const child of openHarnessChildrenRows) registerOpenChild(child);
-
-  const maxEdges = maxNodes * 2;
-
-  return (roots) => {
-    const admittedRootIds = roots
-      .filter((row) => row.companyId === companyId && row.status === "blocked")
-      .slice(0, maxNodes)
-      .map((row) => row.id);
-    if (admittedRootIds.length === 0) return { status: "loaded", edges: [] };
-
-    const existingNodeIds = new Set(admittedRootIds);
-    const baseNodeCount = existingNodeIds.size;
-    if (baseNodeCount >= maxNodes) return { status: "capped" };
-
-    const remainingNodes = maxNodes - baseNodeCount;
-    const walkRowCap = Math.min(maxNodes, admittedRootIds.length + remainingNodes) + 1;
-
-    let currentLevel = new Set(admittedRootIds);
-    let walkRowCount = currentLevel.size;
-    if (walkRowCount >= walkRowCap) return { status: "capped" };
-
-    const expandableNodes = new Set<string>();
-    for (let depth = 0; depth < maxDepth && currentLevel.size > 0; depth += 1) {
-      const nextLevel = new Set<string>();
-      for (const nodeId of currentLevel) {
-        expandableNodes.add(nodeId);
-        for (const blockerId of explicitBlockersByBlockedId.get(nodeId) ?? []) {
-          nextLevel.add(blockerId);
-        }
-        for (const childId of openChildrenByParentId.get(nodeId) ?? []) {
-          nextLevel.add(childId);
-        }
-      }
-      walkRowCount += nextLevel.size;
-      if (walkRowCount >= walkRowCap) return { status: "capped" };
-      currentLevel = nextLevel;
-    }
-
-    type InternalEdge = BlockedInboxPreloadedGraphEdge & { edgeKind: 0 | 1 };
-    const dedupedByPair = new Map<string, InternalEdge>();
-    let rawEdgeCount = 0;
-
-    for (const nodeId of expandableNodes) {
-      for (const blockerId of explicitBlockersByBlockedId.get(nodeId) ?? []) {
-        const blockerNode = blockerNodesById.get(blockerId);
-        if (!blockerNode) continue;
-        rawEdgeCount += 1;
-        if (rawEdgeCount > maxEdges) return { status: "capped" };
-        const key = `${nodeId}:${blockerId}`;
-        if (!dedupedByPair.has(key)) {
-          dedupedByPair.set(key, {
-            ...blockerNode,
-            issueId: nodeId,
-            blockerIssueId: blockerId,
-            edgeKind: 0,
-          });
-        }
-      }
-    }
-
-    for (const nodeId of expandableNodes) {
-      for (const childId of openChildrenByParentId.get(nodeId) ?? []) {
-        const childNode = blockerNodesById.get(childId);
-        if (!childNode) continue;
-        rawEdgeCount += 1;
-        if (rawEdgeCount > maxEdges) return { status: "capped" };
-        const key = `${nodeId}:${childId}`;
-        if (!dedupedByPair.has(key)) {
-          dedupedByPair.set(key, {
-            ...childNode,
-            pendingFinalize: false,
-            issueId: nodeId,
-            blockerIssueId: childId,
-            edgeKind: 1,
-          });
-        }
-      }
-    }
-
-    const sortedEdges = [...dedupedByPair.values()].sort((a, b) => {
-      if (a.edgeKind !== b.edgeKind) return a.edgeKind - b.edgeKind;
-      const aDoneRank = a.status !== "done" ? 0 : 1;
-      const bDoneRank = b.status !== "done" ? 0 : 1;
-      if (aDoneRank !== bDoneRank) return aDoneRank - bDoneRank;
-      if (a.blockerIssueId !== b.blockerIssueId) {
-        return a.blockerIssueId < b.blockerIssueId ? -1 : 1;
-      }
-      const aIssueId = a.issueId ?? "";
-      const bIssueId = b.issueId ?? "";
-      return aIssueId < bIssueId ? -1 : aIssueId > bIssueId ? 1 : 0;
-    });
-
-    if (sortedEdges.length >= maxEdges) return { status: "capped" };
-
-    const distinctNodeIds = new Set(existingNodeIds);
-    const edges: BlockedInboxPreloadedGraphEdge[] = [];
-    for (const { edgeKind: _edgeKind, ...edge } of sortedEdges) {
-      distinctNodeIds.add(edge.blockerIssueId);
-      if (distinctNodeIds.size >= maxNodes) return { status: "capped" };
-      edges.push(edge);
-    }
-
-    return { status: "loaded", edges };
   };
 }
