@@ -117,12 +117,36 @@ describe("Dot invitation", () => {
     return { first, next, active: () => activePrompt, setActive: (prompt: typeof first | null) => { activePrompt = prompt; } };
   }
 
+  it.each(["on open", "on copy", "without a grant ID"])("links to Runtime to reconnect a revoked Dot %s", async when => {
+    mocks.createDotInvite.mockResolvedValue({ agent: { id: "agent-1" } });
+    const state = { enabled: true, resourceUrl: "https://paperclip.example/mcp/runner", canConfigureConnection: true,
+      agentLifecycleState: "verifying", binding: { id: "connected-1", generation: 1, status: "connected", connected: true, setupVerification: "available" } };
+    const revoked = { ...state, binding: { ...state.binding, setupVerification: "reconnect", connected: when !== "without a grant ID",
+      subscriptionVerified: true, challengeExpiresAt: when === "on copy" ? null : new Date(0).toISOString() } };
+    mocks.getDotConnection.mockResolvedValue(when === "on copy" ? state : revoked);
+    await renderDialog();
+    dotButton()!.click();
+    const verify = () => document.querySelector<HTMLButtonElement>('button[aria-label="Copy verification prompt"]');
+    if (when === "on copy") {
+      await vi.waitFor(() => expect(verify()).not.toBeNull());
+      mocks.getDotConnection.mockResolvedValue(revoked);
+      verify()!.click();
+    }
+    await vi.waitFor(() => expect(document.querySelector('a[href="/agents/agent-1/runtime"]')?.textContent).toContain("Runtime settings"));
+    expect(document.body.textContent).toContain("Revoke connection, then Pair Dot");
+    expect(document.body.textContent).not.toMatch(/Retry test event|test event expired|person who paired|Connected to Paperclip: complete/);
+    expect(verify()).toBeNull();
+    expect(copyTextToClipboard).not.toHaveBeenCalled();
+    expect(mocks.pairDot).not.toHaveBeenCalled();
+    expect(mocks.retryDot).not.toHaveBeenCalled();
+  });
+
   it.each(["on open", "on copy"])("retries an expired Dot test event %s before copying verification", async when => {
     mocks.createDotInvite.mockResolvedValue({ agent: { id: "agent-1" } });
     const connection = (pending: boolean) => ({
       enabled: true, resourceUrl: "https://paperclip.example/mcp/runner", canConfigureConnection: true,
       agentLifecycleState: "verifying", agentStatus: "paused",
-      binding: { id: "connected-1", generation: 1, status: "connected", connected: true, canVerifySetup: true,
+      binding: { id: "connected-1", generation: 1, status: "connected", connected: true, setupVerification: "available",
         subscriptionVerified: true, hasPendingChallenge: pending, challengeExpiresAt: new Date(pending ? Date.now() + 600_000 : 0).toISOString() },
     });
     mocks.getDotConnection.mockResolvedValue(connection(when === "on copy"));
@@ -154,7 +178,7 @@ describe("Dot invitation", () => {
   it("keeps manual setup guidance while the pairing account is being checked", async () => {
     mocks.createDotInvite.mockResolvedValue({ agent: { id: "agent-1" } });
     const state = { enabled: true, resourceUrl: "https://paperclip.example/mcp/runner", canConfigureConnection: true,
-      agentLifecycleState: "verifying", binding: { id: "connected-1", generation: 1, status: "connected", connected: true, canVerifySetup: true } };
+      agentLifecycleState: "verifying", binding: { id: "connected-1", generation: 1, status: "connected", connected: true, setupVerification: "available" } };
     mocks.getDotConnection.mockResolvedValue(state);
     const client = await renderDialog();
     dotButton()!.click();

@@ -10,7 +10,7 @@ import { AgentSetupPrompt } from "../AgentSetupPrompt";
 import { DotManualPairingGuide } from "../DotManualPairingGuide";
 import { Button } from "../ui/button";
 import { DialogDescription, DialogTitle } from "../ui/dialog";
-import { dotSubscriptionRenewal, type DotVerification } from "@/lib/dot-setup-prompt";
+import { dotReconnect, dotSubscriptionRenewal, type DotVerification } from "@/lib/dot-setup-prompt";
 import { cn } from "@/lib/utils";
 
 export type ExternalAgentPreset = "dot" | "grok_bot" | "muse" | "claude_duet" | "hermes" | "other";
@@ -172,7 +172,7 @@ export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) 
 /** Shared presentation for the invitation flow. The caller owns invitations and watching. */
 export function ExternalAgentInviteContent({
   preset, prompt, companyName, museAgentName, museAgentId, connection, onSelect, onBack, onClose, onCopied, validateDotPrompt, onRetry, onNewPrompt,
-  dotDisabledReason, dotResourceUrl, dotVerification, dotApprovalPending, dotAccountPending, grokDisabledReason, busy = false, error, approvalHref, museEnabled = false, duetEnabled = false, museConnection, museDraft, onMuseDraftChange, onMuseContinue,
+  dotDisabledReason, dotResourceUrl, dotVerification, dotReconnectAgentId, dotApprovalPending, dotAccountPending, grokDisabledReason, busy = false, error, approvalHref, museEnabled = false, duetEnabled = false, museConnection, museDraft, onMuseDraftChange, onMuseContinue,
 }: {
   museEnabled?: boolean;
   duetEnabled?: boolean;
@@ -185,6 +185,7 @@ export function ExternalAgentInviteContent({
   dotDisabledReason?: string;
   dotResourceUrl?: string | null;
   dotVerification?: DotVerification;
+  dotReconnectAgentId?: string;
   grokDisabledReason?: string;
   busy?: boolean;
   error?: string;
@@ -243,6 +244,7 @@ export function ExternalAgentInviteContent({
               : !prompt ? "We’re checking whether this instance can prepare Muse setup."
               : <MuseSetupScope />
               : expired ? "Your Dot is still paired. It cannot start new work until it renews its event subscription."
+              : dotReconnectAgentId ? dotReconnect
               : dotUnavailable ? "Paperclip can’t verify this Dot connection."
               : ready ? `Your Dot can now receive assignments from ${companyName}. Dot may ask for approval in ChatGPT before reading a task or document.`
               : connection.problem === "agent_unavailable" ? "Your Dot is connected. This agent must be available in Paperclip before it can receive assignments."
@@ -288,6 +290,7 @@ export function ExternalAgentInviteContent({
           {!museConnection.paired && <a href="https://muse.ai" target="_blank" rel="noopener noreferrer" className="inline-flex text-sm text-foreground underline underline-offset-4">Open Muse</a>}
           <p className="text-xs text-muted-foreground">Receiver contact is persisted in batches and may lag. Setup never creates a task. Provider usage and cost are unavailable.</p>
         </>
+        : dotReconnectAgentId ? null
         : busy && !prompt && connection.phase === "waiting" && !(dot && dotResourceUrl) ? <p role="status" className="text-sm text-muted-foreground">Preparing your invitation…</p> : dot ? <>
         {!expired && !dotUnavailable && connection.problem !== "event_timeout" && connection.phase !== "ready" && connection.phase !== "finishing" && dotResourceUrl &&
           <DotManualPairingGuide resourceUrl={dotResourceUrl} connected={connecting} verification={dotVerification} />}
@@ -314,6 +317,7 @@ export function ExternalAgentInviteContent({
           : !museConnection?.paired && prompt ? <AgentSetupPrompt key={prompt} prompt={prompt} label="Copy setup prompt" title="Connect your Muse" agent={{ name: "Muse", icon: <Bot className="size-5" /> }} description="Send this whole prompt to your current Muse conversation." align="end" className="min-w-0 shrink" onCopied={onCopied} />
           : busy ? <Button disabled>Preparing…</Button>
           : <Button asChild><a href="https://muse.ai" target="_blank" rel="noopener noreferrer">Open Muse</a></Button>
+        : dotReconnectAgentId ? <Button asChild><Link to={agentDetailHref(dotReconnectAgentId, "runtime")} onClick={onClose}>Open Runtime settings</Link></Button>
         : dotUnavailable ? <Button disabled={busy} onClick={onRetry}>Refresh connection</Button>
         : connecting ? <Button disabled aria-live="polite">
           {!connection.problem && <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />}

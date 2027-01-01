@@ -281,7 +281,7 @@ describe("DotRunnerConnection", () => {
     await vi.waitFor(() => expect(el.querySelector('button[aria-label="Set up with Dot"]')).not.toBeNull());
     expect(el.querySelector("details")?.open).toBe(true);
 
-    const connected = { ...state.binding, id: nextId, generation: 1, status: "connected", connected: true, canVerifySetup: true };
+    const connected = { ...state.binding, id: nextId, generation: 1, status: "connected", connected: true, setupVerification: "available" };
     apiMock.get.mockResolvedValue({ ...state, binding: connected });
     const refresh = Array.from(el.querySelectorAll("button")).find(button => button.textContent === "Refresh connection")!;
     await act(async () => refresh.click());
@@ -306,8 +306,31 @@ describe("DotRunnerConnection", () => {
 
   const verifying = { enabled: true, resourceUrl: "https://paperclip.example/mcp/runner", canConfigureConnection: true,
     agentStatus: "paused", agentLifecycleState: "verifying" as const,
-    binding: { id: "original", generation: 1, connected: true, status: "connected", subscriptionVerified: false, canVerifySetup: true,
+    binding: { id: "original", generation: 1, connected: true, status: "connected", subscriptionVerified: false, setupVerification: "available" as const,
       hasPendingChallenge: false, pairingExpiresAt: null, challengeExpiresAt: null } };
+
+  it.each(["on open", "on copy", "without a grant ID"])("shows how to reconnect a revoked Dot %s before retrying any test", async when => {
+    const revoked = { ...verifying, binding: { ...verifying.binding, setupVerification: "reconnect", connected: when !== "without a grant ID",
+      subscriptionVerified: true, challengeExpiresAt: when === "on copy" ? null : new Date(0).toISOString() } };
+    if (when === "on copy") apiMock.get.mockResolvedValueOnce(verifying);
+    apiMock.get.mockResolvedValue(revoked);
+    const el = await renderConnection();
+    const verify = () => el.querySelector<HTMLButtonElement>('button[aria-label="Copy verification prompt"]');
+    const button = (label: string) => [...el.querySelectorAll("button")].find(b => b.textContent === label);
+    if (when === "on copy") await act(async () => verify()!.click());
+    await vi.waitFor(() => expect(el.textContent).toContain("Revoke connection, then Pair Dot"));
+    expect(el.textContent).not.toMatch(/test event expired|person who paired|Connection: connected/);
+    expect(button("Test event delivery")).toBeUndefined();
+    expect(verify()).toBeNull();
+    expect(copy).not.toHaveBeenCalled();
+    expect(apiMock.delete).not.toHaveBeenCalled();
+    expect(apiMock.post).not.toHaveBeenCalled();
+    apiMock.get.mockResolvedValue({ ...verifying, binding: null });
+    apiMock.delete.mockResolvedValue(undefined);
+    await act(async () => button("Revoke connection")!.click());
+    await vi.waitFor(() => expect(button("Pair Dot")?.disabled).toBe(false));
+    expect(apiMock.delete).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("expectedBindingId=original"));
+  });
 
   it.each(["on open", "on copy"])("retries an expired Dot test event %s before copying verification", async when => {
     const connection = (pending: boolean) => ({ ...verifying, binding: { ...verifying.binding,
@@ -368,14 +391,14 @@ describe("DotRunnerConnection", () => {
     const client = runtimeQueryClient();
     const prior = dotConnectionQuery("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "runtime", "original-operator");
     client.setQueryData(prior.queryKey, { ...verifying, recheckAt: null });
-    apiMock.get.mockResolvedValue({ ...verifying, binding: { ...verifying.binding, canVerifySetup: false } });
+    apiMock.get.mockResolvedValue({ ...verifying, binding: { ...verifying.binding, setupVerification: "operator_required" } });
     const el = await renderConnection(client);
     expect(el.textContent).toContain("person who paired");
     expect(el.querySelector('button[aria-label="Copy verification prompt"]')).toBeNull();
     expect(el.textContent).toContain("Revoke connection");
   });
 
-  it.each([{ generation: 2 }, { canVerifySetup: false }, { canVerifySetup: undefined }])("blocks verification after a change to %j", async change => {
+  it.each([{ generation: 2 }, { setupVerification: "operator_required" }, { setupVerification: undefined }])("blocks verification after a change to %j", async change => {
     apiMock.get.mockResolvedValueOnce(verifying)
       .mockResolvedValue({ ...verifying, binding: { ...verifying.binding, ...change } });
     const el = await renderConnection();

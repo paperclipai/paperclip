@@ -1621,7 +1621,8 @@ describe("openapi routes", () => {
     expect(invitations.post.requestBody.content["application/json"].schema.additionalProperties).toBe(false);
     const base = "/api/companies/{companyId}/agents/{agentId}/dot-binding";
     const state = spec.paths[base].get.responses["200"].content["application/json"].schema;
-    expect(state.properties.binding.properties.canVerifySetup).toMatchObject({ type: "boolean" });
+    expect(state.properties.binding.properties.setupVerification).toMatchObject({ type: "string", enum: ["available", "operator_required", "reconnect"] });
+    expect(state.properties.binding.required).not.toContain("setupVerification");
     expect(spec.paths[base].post.requestBody.content["application/json"].schema.properties.replaceBindingId).toMatchObject({ type: "string", format: "uuid" });
     expect(spec.paths[base + "/event-test"].post.requestBody.content["application/json"].schema.properties.bindingId).toMatchObject({ type: "string", format: "uuid" });
     const disconnect = spec.paths[base].delete;

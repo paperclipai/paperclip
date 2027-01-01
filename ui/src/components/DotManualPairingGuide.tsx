@@ -19,11 +19,11 @@ function VerificationPrompt({ target }: { target: DotVerificationTarget }) {
       prompt={dotVerificationPrompt(target)}
       validatePrompt={async () => {
         const state = await dotInvitationsApi.connection(companyId, agentId, undefined, true).catch(() => undefined);
-        if (dotTestExpired(state?.binding)) {
+        const current = dotVerificationTarget(state, companyId, agentId, userId);
+        if (current === "reconnect" || dotTestExpired(state?.binding)) {
           await client.invalidateQueries({ queryKey: dotConnectionKey(companyId, agentId, userId) });
           return false;
         }
-        const current = dotVerificationTarget(state, companyId, agentId, userId);
         const matches = current !== "operator_required" && current?.bindingId === bindingId && current.generation === generation;
         setBlocked(!matches);
         return matches;

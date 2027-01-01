@@ -42,7 +42,10 @@ for request routing and qualification across providers.
    attached. It verifies event delivery without another pairing code, avatar
    import or standing permission to reply in chat. Only the signed-in person
    who paired this Dot can copy that prompt. Other operators can see the
-   connection status and ask that person to finish verification.
+   connection status and ask that person to finish verification. If Paperclip
+   reports that authorization is no longer valid, open this agent’s
+   **Harness / Runtime** settings. Choose **Revoke connection**, then **Pair Dot**
+   to authorize a new connection before retrying any expired test event.
 4. The OAuth code approval pairs Dot atomically. Attach the connected plugin
    to the Dot conversation if ChatGPT has not exposed its action tools. Dot calls
    `paperclip_dot_inbox` to verify access, then subscribes to

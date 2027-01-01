@@ -1,6 +1,7 @@
 import type { DotBinding, DotConnection } from "@paperclipai/shared";
 
 export const dotSubscriptionRenewal = "Ask the Dot to subscribe again to paperclip.dot.mailbox_updated with the same company and binding ID. You do not need to pair it again.";
+export const dotReconnect = "This Dot’s authorization is no longer valid. To reconnect, choose Revoke connection, then Pair Dot in this agent’s Runtime settings.";
 
 export function dotTestExpired(binding?: DotBinding | null) {
   return binding?.status === "connected" && !!binding.challengeExpiresAt && !binding.hasPendingChallenge;
@@ -14,13 +15,14 @@ export type DotVerification = DotVerificationTarget | "operator_required";
 
 export function dotVerificationTarget(
   connection: DotConnection | undefined, companyId?: string, agentId?: string, userId?: string,
-): DotVerification | undefined {
+): DotVerification | "reconnect" | undefined {
   const binding = connection?.binding;
   if (!companyId || !agentId || !userId || !connection?.enabled || !connection.canConfigureConnection ||
-      !binding?.connected || binding.status !== "connected" || binding.subscriptionExpired || binding.assignment ||
-      dotTestExpired(binding) || binding.generation == null) return;
-  if (binding.canVerifySetup === false) return "operator_required";
-  if (binding.canVerifySetup !== true) return;
+      binding?.status !== "connected" || binding.assignment || binding.generation == null) return;
+  if (binding.setupVerification === "reconnect") return "reconnect";
+  if (!binding.connected || binding.subscriptionExpired || dotTestExpired(binding)) return;
+  if (binding.setupVerification === "operator_required") return "operator_required";
+  if (binding.setupVerification !== "available") return;
   return { companyId, agentId, userId, bindingId: binding.id, generation: binding.generation };
 }
 

@@ -813,7 +813,7 @@ function createBroker(db: Db) {
       const now = new Date();
       const operator = b.providerKind === "openai_dot" && connected && viewer?.operatorId === b.operatorId && viewer.bindingId === b.id;
       const readyOperator = operator && viewer.agentReady && b.status === "ready" && !!b.readyAt;
-      const verifying = b.providerKind === "openai_dot" && b.status === "connected" && !b.readyAt;
+      const verifying = b.providerKind === "openai_dot" && b.status === "connected" && !b.readyAt && viewer?.bindingId === b.id;
       const checkGrant = operator && (verifying || (readyOperator && viewer.idle));
       const [activeSubscriptions, [active], routineState, [operatorGrant]] = await Promise.all([
         b.providerKind === "openai_dot" && b.grantId
@@ -831,6 +831,9 @@ function createBroker(db: Db) {
           )).limit(1)
           : Promise.resolve([]),
       ]);
+      const setupVerification = !verifying || active ? undefined
+        : viewer.operatorId !== b.operatorId ? "operator_required"
+        : operatorGrant ? "available" : "reconnect";
       const routine = routineState && !connected ? { ...routineState, verified: false } : routineState;
       const nowMs = Date.now();
       const expiresAt = activeSubscriptions[0]?.expiresAt.getTime();
@@ -855,7 +858,7 @@ function createBroker(db: Db) {
         ? Math.min(offered.acceptBy.getTime(), offered.expiresAt.getTime(), expiresAt) - Date.now() : 0;
       return { id: b.id, companyId: b.companyId, agentId: b.agentId, generation: b.generation, status: b.status, providerKind: b.providerKind, dotUrl: b.dotUrl,
         readyAt: b.readyAt, pairingExpiresAt: b.pairingExpiresAt, challengeExpiresAt: b.challengeExpiresAt, connected, subscriptionVerified,
-        ...(verifying ? { canVerifySetup: !!operatorGrant && !active } : {}),
+        ...(setupVerification && { setupVerification }),
         ...(readyOperator && operatorGrant && subscriptionVerified && !active ? { chatOperatorId: b.operatorId } : {}),
         ...(offered && pickupExpiresInMs > 0 ? { pickupOffer: {
           assignmentId: offered.assignmentId, runId: offered.runId, operatorId: b.operatorId, expiresInMs: pickupExpiresInMs,

@@ -190,7 +190,7 @@ Removes an access member. Returns `422` when attempting to remove the privacy ow
 GET /api/companies/{companyId}/agents/{agentId}/dot-binding
 ```
 
-While a connected Dot awaits verification, `binding.canVerifySetup` is true only for the signed-in pairing operator with a current grant and no active assignment. Check it again on the same binding ID and generation before copying verification instructions. A false or absent value means the prompt is unavailable. The field grants no task access.
+While Dot awaits verification, `binding.setupVerification` tells a signed-in operator how to continue. Only `available` permits offering a verification prompt to the pairing operator. Check the same binding ID, generation and value again before copying, and retry any expired test event first. `operator_required` means a different operator paired this Dot. `reconnect` means the pairing operator needs a new authorization, even if `connected` is true or a test event expired. The field is omitted without a qualifying operator, on a changed binding or during an active assignment. An absent value gives no guidance about ownership. The field grants no task access.
 
 ## Disconnect a Dot Agent
 

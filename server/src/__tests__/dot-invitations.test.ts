@@ -367,7 +367,7 @@ it("limits Dot verification and subsequent chat pickup to the authenticated pair
     const actor = req.headers["x-test-actor"];
     req.actor = { type: "board", source: actor === "local" ? "local_implicit" : actor === "support" ? "cloud_tenant" : "session",
       supportSession: actor === "support",
-      userId: actor === "other" ? otherUserId : userId, companyIds: [companyId],
+      userId: actor === "anonymous" ? undefined : actor === "other" ? otherUserId : userId, companyIds: [companyId],
       memberships: [{ companyId, membershipRole: actor === "viewer" ? "viewer" : "owner", status: "active" }] };
     next();
   });
@@ -375,21 +375,27 @@ it("limits Dot verification and subsequent chat pickup to the authenticated pair
   const read = async (actor = "operator") => (await request(app)
     .get(`/companies/${companyId}/agents/${agent.id}/dot-binding`).set("x-test-actor", actor).expect(200)).body.binding;
   const verifying = await read();
-  expect(verifying).toMatchObject({ canVerifySetup: true, subscriptionVerified: false });
+  await db.update(mcpOauthGrants).set({ revokedAt: now }).where(eq(mcpOauthGrants.id, grant.id));
+  expect(await read()).toMatchObject({ connected: true, setupVerification: "reconnect" });
+  expect((await read("other")).setupVerification).toBe("operator_required");
+  await db.update(mcpOauthGrants).set({ revokedAt: null }).where(eq(mcpOauthGrants.id, grant.id));
+  await db.update(dotAgentBindings).set({ grantId: null }).where(eq(dotAgentBindings.id, bindingId));
+  expect(await read()).toMatchObject({ connected: false, setupVerification: "reconnect" });
+  await db.update(dotAgentBindings).set({ grantId: grant.id }).where(eq(dotAgentBindings.id, bindingId));
+  expect(verifying).toMatchObject({ setupVerification: "available", subscriptionVerified: false });
   expect(verifying.chatOperatorId).toBeUndefined();
-  for (const actor of ["other", "viewer", "local", "support"]) {
+  const changed = await dotRunnerBroker(db).bindingForAgent(companyId, agent.id,
+    { operatorId: userId, bindingId: randomUUID(), agentReady: false, idle: false });
+  expect(changed?.setupVerification).toBeUndefined();
+  for (const actor of ["other", "viewer", "local", "support", "anonymous"]) {
     const teammate = await read(actor);
-    expect(teammate).toMatchObject({ status: "connected", connected: true, canVerifySetup: false });
+    expect(teammate).toMatchObject({ status: "connected", connected: true });
+    expect(teammate.setupVerification).toBe(actor === "other" ? "operator_required" : undefined);
     expect(JSON.stringify(teammate)).not.toContain(userId);
   }
-  await db.update(mcpOauthGrants).set({ revokedAt: now }).where(eq(mcpOauthGrants.id, grant.id));
-  expect((await read()).canVerifySetup).toBe(false);
-  await db.update(mcpOauthGrants).set({ revokedAt: null }).where(eq(mcpOauthGrants.id, grant.id));
   await db.insert(mcpEventSubscriptions).values({ id: randomUUID(), companyId, grantId: grant.id, bindingId,
     name: "paperclip.dot.mailbox_updated", arguments: {}, deliveryMaterial: {}, verifiedAt: now, expiresAt: deadline });
-  expect(await read()).toMatchObject({ canVerifySetup: true, subscriptionVerified: true });
-  await db.update(dotAgentBindings).set({ status: "ready", readyAt: now }).where(eq(dotAgentBindings.id, bindingId));
-  await db.update(agents).set({ status: "running", lifecycleState: "ready" }).where(eq(agents.id, agent.id));
+  expect(await read()).toMatchObject({ setupVerification: "available", subscriptionVerified: true });
   const [issue] = await db.insert(issues).values({ companyId, title: "Dot chat", conversationUserId: userId,
     conversationAgentId: agent.id, conversationState: "active", assigneeAgentId: agent.id, status: "in_progress" }).returning();
   const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, issueId: issue.id, nativeIssueId: issue.id,
@@ -398,8 +404,12 @@ it("limits Dot verification and subsequent chat pickup to the authenticated pair
     bindingGeneration: binding.generation, runId: run.id, normalizedSessionId: randomUUID(), turnId: randomUUID(),
     controllerGeneration: 1, catalogDigest: "synthetic", status: "offered", projection: {},
     acceptBy: deadline, expiresAt: deadline }).returning();
+  expect((await read()).setupVerification).toBeUndefined();
+  expect((await read("other")).setupVerification).toBeUndefined();
+  await db.update(dotAgentBindings).set({ status: "ready", readyAt: now }).where(eq(dotAgentBindings.id, bindingId));
+  await db.update(agents).set({ status: "running", lifecycleState: "ready" }).where(eq(agents.id, agent.id));
   const live = await read();
-  expect(live.canVerifySetup).toBeUndefined();
+  expect(live.setupVerification).toBeUndefined();
   expect(live.chatOperatorId).toBeUndefined();
   expect(live.pickupOffer).toMatchObject({ assignmentId: assignment.id, runId: run.id, operatorId: userId });
   expect(live.pickupOffer.expiresInMs).toBeGreaterThan(0);
