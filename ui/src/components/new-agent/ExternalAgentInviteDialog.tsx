@@ -19,6 +19,7 @@ import { buildDotSetupPrompt, dotSubscriptionRenewalTarget, dotTestExpired, dotV
 import { GrokBotSetup } from "./GrokBotSetup";
 import { DuetSetup } from "./DuetSetup";
 import { MuseFreshSetup } from "./MuseFreshSetup";
+import { MuseRepairDialog } from "../MuseRepairDialog";
 import { AnimatedDialogContent } from "../AnimatedDialogContent";
 import { useQueryView } from "../QueryView";
 import { Dialog } from "../ui/dialog";
@@ -369,7 +370,7 @@ function MuseInvitationController({ companyId, companyName, onClose, onBack, ini
   const freshSetup = muse.state.data?.freshSetup;
   const stopProblem = museStopProblem(b);
   const pendingPrompt = b?.status === "pairing" && !b.paired && b.credentialState === "pending";
-  const canPrepare = !stopProblem && !!invitation && !(muse.state.status === "error") && muse.state.data?.enabled && muse.state.data.canConfigureConnection
+  const canPrepare = !stopProblem && !!invitation && muse.identity.current && !(muse.state.status === "error") && muse.state.data?.enabled && muse.state.data.canConfigureConnection
     && !!muse.state.data.publicOrigin && (!b || (b.status === "pairing" && !b.paired));
   useEffect(() => {
     if (freshSetup) {
@@ -415,7 +416,7 @@ function MuseInvitationController({ companyId, companyName, onClose, onBack, ini
       onRefresh={() => { muse.pair.reset(); void resume.refetch(); void muse.state.refetch(); }} onBack={onBack} onClose={onClose}
       onStandard={() => { attemptedAutomaticPairing.current = true; muse.repair(); }} />;
   }
-  return <ExternalAgentInviteContent preset="muse" companyName={companyName} museAgentName={invitation?.agent.name} museAgentId={invitation?.agent.id} prompt={muse.pairing?.setupInstruction ?? ""}
+  return <><ExternalAgentInviteContent preset="muse" companyName={companyName} museAgentName={invitation?.agent.name} museAgentId={invitation?.agent.id} prompt={muse.pairing?.setupInstruction ?? ""}
     connection={{ phase: "waiting" }} museConnection={invitation && !missingPublicOrigin && (muse.state.data || (muse.state.status === "error")) ? connection : undefined} busy={busy} error={identity.failed ? "Unable to confirm your account. Refresh to resume Muse setup." : errorMessage}
     approvalHref={pendingApproval && invitation?.approvalId ? `/approvals/${invitation.approvalId}` : undefined}
     museDraft={!invitation && resume.isSuccess && identity.settled ? draft : undefined}
@@ -426,5 +427,7 @@ function MuseInvitationController({ companyId, companyName, onClose, onBack, ini
     onRetry={() => { if (identity.failed) { void cache.invalidateQueries({ queryKey: queryKeys.auth.session }); return; } if ((resume.status === "error")) { void resume.refetch(); return; } if (missingPublicOrigin) { void muse.state.refetch(); return; } if (create.error && !invitation) { create.mutate(draft); return; }
       if (pendingPrompt) { muse.pair.reset(); void muse.state.refetch(); return; }
       if (stopProblem || muse.state.status === "error") { void muse.state.refetch(); return; } if (b?.paired) muse.verify.mutate(b); else muse.repair(); }}
-    onNewPrompt={() => muse.repair()} />;
+    onNewPrompt={() => muse.repair()} />
+    {muse.repairReview && <MuseRepairDialog {...muse.repairReview} />}
+  </>;
 }
