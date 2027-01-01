@@ -9,6 +9,7 @@ import { TASK_GROUPS, type Agent, type ConversationTaskHandoff, type ProjectChat
 import { agentsApi } from "@/api/agents";
 import { projectsApi } from "@/api/projects";
 import { MemoryRouter } from "@/lib/router";
+import { DialogProvider, useDialogState } from "@/context/DialogContext";
 import { TaskPanelPeekContext } from "@/context/TaskPanelPeekContext";
 import { ToastProvider } from "@/context/ToastContext";
 import {
@@ -252,6 +253,7 @@ describe("CoordinatorConversationTasksPanel", () => {
     expect(search).not.toBeNull();
     expect(trigger).not.toBeNull();
     expect(resultsButton).not.toBeNull();
+    expect(section!.querySelector('[data-testid="project-tasks-new-task"]')).toBeNull();
     expect(search?.parentElement).toBe(resultsButton?.parentElement);
     expect(search?.getAttribute("data-toolbar-search-expandable")).toBe("true");
     expect(search?.getAttribute("data-expanded")).toBe("false");
@@ -470,6 +472,75 @@ describe("CoordinatorConversationTasksPanel", () => {
     expect(indicator?.textContent).toContain("Antigravity");
     expect(indicator?.querySelector('[data-slot="agent-avatar"]')).not.toBeNull();
     expect(card.querySelector("time")).not.toBeNull();
+  });
+
+  it("renders a plus icon immediately left of search in CoordinatorProjectTasksPanel that opens new task scoped to the project", async () => {
+    function DialogStateProbe() {
+      const { newIssueOpen, newIssueDefaults } = useDialogState();
+      return (
+        <output
+          data-testid="dialog-state-probe"
+          data-open={String(newIssueOpen)}
+          data-project-id={newIssueDefaults.projectId ?? ""}
+        />
+      );
+    }
+
+    await render(
+      <DialogProvider>
+        <CoordinatorProjectTasksPanel
+          companyId="company-1"
+          projectId="project-1"
+          conversationIssueId="chat-1"
+        />
+        <DialogStateProbe />
+      </DialogProvider>,
+    );
+
+    const section = container.querySelector('section[aria-label="Project tasks"]');
+    expect(section).not.toBeNull();
+
+    await vi.waitFor(() => {
+      expect(section!.querySelector<HTMLButtonElement>('[data-testid="chat-update-level"]')).not.toBeNull();
+    });
+
+    const addButton = section!.querySelector<HTMLButtonElement>('[data-testid="project-tasks-new-task"]');
+    const search = section!.querySelector<HTMLDivElement>("[data-toolbar-search]");
+    const trigger = section!.querySelector<HTMLButtonElement>("[data-toolbar-search-trigger]");
+    const resultsButton = section!.querySelector<HTMLButtonElement>('[data-testid="chat-update-level"]');
+
+    expect(addButton).not.toBeNull();
+    expect(addButton?.getAttribute("aria-label")).toBe("Add new task in this project");
+    expect(addButton?.getAttribute("title")).toBe("Add new task in this project");
+    expect(addButton?.parentElement).toBe(search?.parentElement);
+    expect(addButton?.nextElementSibling).toBe(search);
+    expect(search?.parentElement).toBe(resultsButton?.parentElement);
+
+    const probe = container.querySelector<HTMLOutputElement>('[data-testid="dialog-state-probe"]')!;
+    expect(probe.dataset.open).toBe("false");
+
+    await act(async () => {
+      addButton!.click();
+      await Promise.resolve();
+    });
+
+    expect(probe.dataset.open).toBe("true");
+    expect(probe.dataset.projectId).toBe("project-1");
+
+    await act(async () => {
+      trigger!.click();
+      await Promise.resolve();
+    });
+    expect(search?.getAttribute("data-expanded")).toBe("true");
+    expect(addButton?.nextElementSibling).toBe(search);
+
+    const input = search!.querySelector<HTMLInputElement>("input")!;
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(search?.getAttribute("data-expanded")).toBe("false");
+    expect(addButton?.nextElementSibling).toBe(search);
   });
 
   it("renders project-scoped tasks grouped with assigned agent indicators and no task IDs in CoordinatorProjectTasksPanel", async () => {

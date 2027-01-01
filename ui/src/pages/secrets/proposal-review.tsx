@@ -225,6 +225,16 @@ export function bindingEnvKey(proposal: SecretProposalView): string {
   return aliasFromConfigPath(proposal.configPath);
 }
 
+/** Normalized env var name requested for self-access on a `secret` proposal, e.g. `XAI_API_KEY`. */
+export function selfAccessEnvVar(proposal: SecretProposalView): string | null {
+  if (proposal.kind !== "secret") return null;
+  if (proposal.selfEnvVarName) return proposal.selfEnvVarName;
+  if (proposal.appliedBindingConfigPath?.startsWith("env.")) {
+    return proposal.appliedBindingConfigPath.slice(4) || null;
+  }
+  return null;
+}
+
 /** Human label for the secret a binding proposal references (live or cascade). */
 export function bindingSecretLabel(proposal: SecretProposalView): {
   name: string;
@@ -304,11 +314,19 @@ export function useProposalDecision(
     mutationFn: ({ proposal, input }: { proposal: SecretProposalView; input: ApproveSecretProposalInput }) =>
       secretsApi.approveProposal(companyId!, proposal.id, input),
     onSuccess: (result) => {
+      const grantedEnvVar = selfAccessEnvVar(result);
       pushToast({
-        title: result.kind === "secret" ? "Secret approved" : "Access approved",
+        title:
+          result.kind === "secret"
+            ? grantedEnvVar
+              ? "Secret approved & access granted"
+              : "Secret approved"
+            : "Access approved",
         body:
           result.kind === "secret"
-            ? (result.proposedName ?? "Secret created")
+            ? grantedEnvVar
+              ? `${result.proposedName ?? "Secret created"} · ${result.proposedBy.name} (${grantedEnvVar})`
+              : (result.proposedName ?? "Secret created")
             : `${result.target?.name ?? "Agent"} · ${bindingEnvKey(result) || "access"}`,
         tone: "success",
       });
@@ -585,6 +603,20 @@ function ApproveDialog({
                   </div>
                 ) : null}
 
+                {draft.proposal.selfEnvVarName ? (
+                  <p className="rounded-md border border-border bg-muted/40 px-2.5 py-2 text-xs text-muted-foreground">
+                    Approving will also grant{" "}
+                    <span className="font-medium text-foreground">
+                      {draft.proposal.proposedBy.name}
+                    </span>{" "}
+                    access to this secret as environment variable{" "}
+                    <code className="font-mono text-foreground">
+                      {draft.proposal.selfEnvVarName}
+                    </code>
+                    .
+                  </p>
+                ) : null}
+
                 <div className="rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-muted-foreground">
                   <FingerprintChip
                     fingerprint={draft.proposal.valueFingerprintSha256}
@@ -610,7 +642,9 @@ function ApproveDialog({
                 {pending
                   ? "Approving…"
                   : isSecret
-                    ? "Approve and save secret"
+                    ? draft.proposal.selfEnvVarName
+                      ? "Approve, save & grant"
+                      : "Approve and save secret"
                     : draft.cascade
                       ? "Approve access and save secret"
                       : "Approve access"}

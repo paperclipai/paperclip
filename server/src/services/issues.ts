@@ -80,6 +80,7 @@ import { agentRunWritesRevoked, assertAgentRunWriteAllowed } from "../agent-run-
 import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { isDatabaseTransaction } from "./membership-read-cache.js";
+import { loadIdleExternalChatIssueIds, scopedNonIdleSlackIssueCondition } from "./attention-feed-presentation.js";
 import { externalConversationStateSql, nonIdleSlackIssueCondition, resumeSlackConversation } from "./slack-conversation-state.js";
 import { documentService } from "./documents.js";
 import { emitArtifactCreatedAfterCommit, emitTaskCreatedAfterCommit, emitTaskStatusTransitionAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
@@ -8213,16 +8214,65 @@ function creationVisibilityCondition(companyId: string, filters?: IssueFilters) 
     : boardScopeCondition;
 }
 
-function issueListVisibilityConditions(companyId: string, filters?: IssueFilters): SQL[] {
+function shouldOmitAmbientIdleSlackIssues(
+  filters: IssueFilters | undefined,
+  scopes: readonly string[],
+  statuses = parseStatusFilter(filters?.status),
+  assigneeAgentFilter?: string | null,
+): boolean {
+  if (assigneeAgentFilter === null) return false;
+  if (statuses.length > 0 && !statuses.includes("in_review")) return false;
+  return (
+    !filters?.q?.trim() &&
+    !filters?.issueIds &&
+    filters?.channelIds === undefined &&
+    !scopes.includes("channel") &&
+    !scopes.includes("chat") &&
+    !filters?.parentId &&
+    !filters?.parentIds &&
+    !filters?.descendantOf &&
+    !filters?.touchedByUserId &&
+    !filters?.unreadForUserId &&
+    !filters?.inboxArchivedByUserId &&
+    filters?.inboxArchive?.mode !== "archived"
+  );
+}
+
+function buildIdleSlackScalarPreFilter(
+  filters: IssueFilters | undefined,
+  assigneeAgentFilter: string | null | undefined,
+): SQL | undefined {
+  const parts: SQL[] = [];
+  if (assigneeAgentFilter) parts.push(eq(issues.assigneeAgentId, assigneeAgentFilter));
+  if (filters?.assigneeUserId) parts.push(eq(issues.assigneeUserId, filters.assigneeUserId));
+  if (filters?.projectId) parts.push(eq(issues.projectId, filters.projectId));
+  if (filters?.workspaceId) {
+    parts.push(
+      or(
+        eq(issues.executionWorkspaceId, filters.workspaceId),
+        eq(issues.projectWorkspaceId, filters.workspaceId),
+      )!,
+    );
+  }
+  if (filters?.executionWorkspaceId) {
+    parts.push(eq(issues.executionWorkspaceId, filters.executionWorkspaceId));
+  }
+  if (filters?.originKind) parts.push(eq(issues.originKind, filters.originKind));
+  if (filters?.originId) parts.push(eq(issues.originId, filters.originId));
+  return parts.length > 0 ? and(...parts) : undefined;
+}
+
+function issueListVisibilityConditions(
+  companyId: string,
+  filters?: IssueFilters,
+  options?: { deferAmbientIdleSlackFilter?: boolean },
+): SQL[] {
   const { scopes, condition: scopeCondition } = surfaceScopeCondition({ ...filters, companyId });
   const conditions = [eq(issues.companyId, companyId), visibleIssueCondition()];
   if (scopeCondition) conditions.push(scopeCondition);
   // Explicit child navigation includes waiting chat tasks, just like
   // readable-child counts. Ambient lists still omit idle conversations.
-  if (!filters?.q?.trim() && !filters?.issueIds && filters?.channelIds === undefined
-    && !scopes.includes("channel") && !scopes.includes("chat") && !filters?.parentId
-    && !filters?.parentIds && !filters?.descendantOf && !filters?.touchedByUserId
-    && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId && filters?.inboxArchive?.mode !== "archived") {
+  if (!options?.deferAmbientIdleSlackFilter && shouldOmitAmbientIdleSlackIssues(filters, scopes)) {
     conditions.push(nonIdleSlackIssueCondition());
   }
   if (filters?.afterId) conditions.push(gt(issues.id, filters.afterId));
@@ -10413,6 +10463,21 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
     clearCheckoutRunIfTerminal,
     addStopRelayCommentIfNeeded,
 
+    resolveNativeSearchIdleExternalChatIssueIds: async (
+      companyId: string,
+      filters: { includeChannelScope: boolean; statuses: string[] },
+    ): Promise<readonly string[] | undefined> => {
+      const scope = filters.includeChannelScope ? ["board", "agent", "channel"] as const : undefined;
+      const visibilityFilters: IssueFilters = { scope };
+      const { scopes } = surfaceScopeCondition({ ...visibilityFilters, companyId });
+      if (!shouldOmitAmbientIdleSlackIssues(visibilityFilters, scopes, filters.statuses)) {
+        return [];
+      }
+      return typeof (db as { execute?: unknown }).execute === "function"
+        ? await loadIdleExternalChatIssueIds(db, companyId)
+        : undefined;
+    },
+
     listNativeSearchBatch: async (companyId: string, filters: {
       readCondition: SQL<boolean>;
       includeChannelScope: boolean;
@@ -10420,13 +10485,31 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       afterId: string | null;
       query: string;
       limit: number;
+      idleExternalChatIssueIds?: readonly string[];
     }) => {
       const scope = filters.includeChannelScope ? ["board", "agent", "channel"] as const : undefined;
-      const conditions = issueListVisibilityConditions(companyId, {
+      const visibilityFilters: IssueFilters = {
         scope,
         afterId: filters.afterId ?? undefined,
         readCondition: filters.readCondition,
+      };
+      const { scopes } = surfaceScopeCondition({ ...visibilityFilters, companyId });
+      const conditions = issueListVisibilityConditions(companyId, visibilityFilters, {
+        deferAmbientIdleSlackFilter: true,
       });
+      if (shouldOmitAmbientIdleSlackIssues(visibilityFilters, scopes, filters.statuses)) {
+        const resolvedIdleIds =
+          filters.idleExternalChatIssueIds !== undefined
+            ? filters.idleExternalChatIssueIds
+            : typeof (db as { execute?: unknown }).execute === "function"
+              ? await loadIdleExternalChatIssueIds(db, companyId)
+              : undefined;
+        const nonIdleCondition =
+          resolvedIdleIds !== undefined
+            ? scopedNonIdleSlackIssueCondition(resolvedIdleIds)
+            : nonIdleSlackIssueCondition();
+        if (nonIdleCondition) conditions.push(nonIdleCondition);
+      }
       // PostgreSQL's C collation can fold ASCII. Keep non-ASCII rows as
       // candidates so the caller can apply the existing JavaScript case fold.
       const words = searchWords(filters.query).slice(0, 20);
@@ -10524,7 +10607,9 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         );
       }
 
-      const conditions = issueListVisibilityConditions(companyId, filters);
+      const conditions = issueListVisibilityConditions(companyId, filters, {
+        deferAmbientIdleSlackFilter: true,
+      });
       if (filters?.issueIds) {
         if (filters.issueIds.length === 0) return [];
         conditions.push(inArray(issues.id, filters.issueIds));
@@ -10753,6 +10838,27 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           sortDir: filters?.sortDir,
         }),
       ];
+      const { scopes: listScopes } = surfaceScopeCondition({ ...filters, companyId });
+      if (shouldOmitAmbientIdleSlackIssues(filters, listScopes, statuses, assigneeAgentFilter)) {
+        const shouldPreResolveIdleSlack =
+          typeof (db as { execute?: unknown }).execute === "function" &&
+          !participationCandidates &&
+          !agentParticipationCandidates &&
+          !createdFromCandidates &&
+          !hasSearch &&
+          !(filters?.projectId && filters?.sortField === "updated" && filters?.sortDir !== "asc");
+        if (shouldPreResolveIdleSlack) {
+          const issueCondition = buildIdleSlackScalarPreFilter(filters, assigneeAgentFilter);
+          const nonIdleCondition = scopedNonIdleSlackIssueCondition(
+            await timePhase("candidates", () =>
+              loadIdleExternalChatIssueIds(db, companyId, { issueCondition }),
+            ),
+          );
+          if (nonIdleCondition) conditions.push(nonIdleCondition);
+        } else {
+          conditions.push(nonIdleSlackIssueCondition());
+        }
+      }
       const paginate = <Q extends { limit(limit: number): Q; offset(offset: number): Q }>(query: Q) =>
         offset > 0
           ? limit === undefined ? query.offset(offset) : query.limit(limit).offset(offset)
@@ -11234,9 +11340,17 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       if (creationCondition) conditions.push(creationCondition);
       const { scopes, condition: scopeCondition } = surfaceScopeCondition({ ...filters, companyId });
       if (scopeCondition) conditions.push(scopeCondition);
-      if (!filters?.q?.trim() && !filters?.issueIds && filters?.channelIds === undefined && !scopes.includes("channel") && !scopes.includes("chat") && !filters?.parentId && !filters?.parentIds && !filters?.touchedByUserId && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId) {
-        conditions.push(nonIdleSlackIssueCondition());
-      }
+      const ambientIdleSlackFilter =
+        !filters?.q?.trim() &&
+        !filters?.issueIds &&
+        filters?.channelIds === undefined &&
+        !scopes.includes("channel") &&
+        !scopes.includes("chat") &&
+        !filters?.parentId &&
+        !filters?.parentIds &&
+        !filters?.touchedByUserId &&
+        !filters?.unreadForUserId &&
+        !filters?.inboxArchivedByUserId;
       const displayStatuses = parseStatusFilter(filters?.displayStatus);
       if (displayStatuses.length) conditions.push(inArray(issueDisplayStatusSql(), displayStatuses));
       const statuses = parseStatusFilter(filters?.status);
@@ -11248,6 +11362,20 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         filters?.assigneeAgentId,
       );
       assertValidAssigneeAgentFilter(assigneeAgentFilter);
+      if (
+        ambientIdleSlackFilter &&
+        assigneeAgentFilter !== null &&
+        (statuses.length === 0 || statuses.includes("in_review"))
+      ) {
+        const issueCondition = buildIdleSlackScalarPreFilter(filters, assigneeAgentFilter);
+        const nonIdleCondition =
+          typeof (db as { execute?: unknown }).execute === "function"
+            ? scopedNonIdleSlackIssueCondition(
+                await loadIdleExternalChatIssueIds(db, companyId, { issueCondition }),
+              )
+            : nonIdleSlackIssueCondition();
+        if (nonIdleCondition) conditions.push(nonIdleCondition);
+      }
       if (assigneeAgentFilter === null) {
         conditions.push(isNull(issues.assigneeAgentId));
       } else if (assigneeAgentFilter) {

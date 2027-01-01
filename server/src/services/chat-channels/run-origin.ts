@@ -46,33 +46,59 @@ function buildRecursiveWalkTail(provider: ChatProvider | null, allowLegacy: bool
         select
           cc.issue_id,
           ce.provider
-        from ${chatMessageLinks} cml
-        inner join ${chatConversations} cc
-          on cc.id = cml.conversation_id
-          and cc.company_id = w.company_id
-        inner join ${chatEndpoints} ce
-          on ce.id = cc.endpoint_id
-          and ce.company_id = w.company_id
-        where w.message_id is not null
-          and cml.company_id = w.company_id
-          and cml.comment_id is not null
-          and cml.comment_id = w.message_id
-          and cml.direction = 'inbound'
+        from (
+          select cml.conversation_id
+          from ${chatMessageLinks} cml
+          where w.message_id is not null
+            and cml.company_id = w.company_id
+            and cml.comment_id is not null
+            and cml.comment_id = w.message_id
+            and cml.direction = 'inbound'
+          offset 0
+        ) cml_match
+        cross join lateral (
+          select c.issue_id, c.endpoint_id
+          from ${chatConversations} c
+          where c.company_id = w.company_id
+            and c.id = cml_match.conversation_id
+          limit 1
+          offset 0
+        ) cc
+        cross join lateral (
+          select e.provider
+          from ${chatEndpoints} e
+          where e.company_id = w.company_id
+            and e.id = cc.endpoint_id
+          limit 1
+          offset 0
+        ) ce
         limit 1
+        offset 0
       ) link on true
       left join lateral (
         select
-          ic.author_user_id,
+          ic_row.author_user_id,
           true as found
-        from ${issueComments} ic
-        where w.message_id is not null
-          and link.provider is null
-          and ic.id = w.message_id
-          and ic.company_id = w.company_id
-          and ic.issue_id = w.board_issue_id
-          and (ic.author_type = 'user' or (ic.author_type is null and ic.author_agent_id is null))
-          and ic.deleted_at is null
+        from (
+          select
+            ic.issue_id,
+            ic.author_user_id,
+            ic.author_type,
+            ic.author_agent_id,
+            ic.deleted_at
+          from ${issueComments} ic
+          where w.message_id is not null
+            and link.provider is null
+            and ic.company_id = w.company_id
+            and ic.id = w.message_id
+          limit 1
+          offset 0
+        ) ic_row
+        where ic_row.issue_id = w.board_issue_id
+          and (ic_row.author_type = 'user' or (ic_row.author_type is null and ic_row.author_agent_id is null))
+          and ic_row.deleted_at is null
         limit 1
+        offset 0
       ) board_msg on true
       cross join lateral (
         select
@@ -161,31 +187,55 @@ function buildRecursiveWalkTail(provider: ChatProvider | null, allowLegacy: bool
       ${providerChecksSql}
       left join lateral (
         select
-          p.id,
-          p.run_id,
-          p.responsible_user_id,
-          p.message_id,
-          p.parent_context_id
-        from ${runIdentityContexts} p
-        where step.pre_outcome is null
-          and p.id = w.parent_context_id
-          and p.company_id = w.company_id
-          and p.status = 'accepted'
+          p_row.id,
+          p_row.run_id,
+          p_row.responsible_user_id,
+          p_row.message_id,
+          p_row.parent_context_id
+        from (
+          select
+            p.id,
+            p.company_id,
+            p.status,
+            p.run_id,
+            p.responsible_user_id,
+            p.message_id,
+            p.parent_context_id
+          from ${runIdentityContexts} p
+          where step.pre_outcome is null
+            and w.parent_context_id is not null
+            and p.id = w.parent_context_id
+          limit 1
+          offset 0
+        ) p_row
+        where p_row.company_id = w.company_id
+          and p_row.status = 'accepted'
         limit 1
+        offset 0
       ) parent_ctx on true
       left join lateral (
         select
-          ${boundRunIssueIdSql()} as bound_issue_id,
-          ${legacyWakeCommentSql} as legacy_wake_comment_id,
+          r_row.bound_issue_id,
+          r_row.legacy_wake_comment_id,
           true as found
-        from ${heartbeatRuns}
-        where step.pre_outcome is null
-          and parent_ctx.id is not null
-          and parent_ctx.responsible_user_id is not distinct from w.responsible_user_id
-          and ${heartbeatRuns.id} = parent_ctx.run_id
-          and ${heartbeatRuns.companyId} = w.company_id
-          and ${heartbeatRuns.agentId} = w.agent_id
+        from (
+          select
+            ${heartbeatRuns.companyId} as company_id,
+            ${heartbeatRuns.agentId} as agent_id,
+            ${boundRunIssueIdSql()} as bound_issue_id,
+            ${legacyWakeCommentSql} as legacy_wake_comment_id
+          from ${heartbeatRuns}
+          where step.pre_outcome is null
+            and parent_ctx.id is not null
+            and parent_ctx.responsible_user_id is not distinct from w.responsible_user_id
+            and ${heartbeatRuns.id} = parent_ctx.run_id
+          limit 1
+          offset 0
+        ) r_row
+        where r_row.company_id = w.company_id
+          and r_row.agent_id = w.agent_id
         limit 1
+        offset 0
       ) source_run on true
       where not w.done
   `;
@@ -349,16 +399,29 @@ export async function chatRunSourceMessageIds(db: Db, runs: Run[], options: Opti
       )
       left join lateral (
         select
-          ric.id,
-          ric.responsible_user_id,
-          ric.message_id,
-          ric.parent_context_id
-        from ${runIdentityContexts} ric
-        where ric.id = req.context_id
-          and ric.run_id = req.run_id
-          and ric.company_id = req.company_id
-          and ric.status = 'accepted'
+          ric_row.id,
+          ric_row.responsible_user_id,
+          ric_row.message_id,
+          ric_row.parent_context_id
+        from (
+          select
+            ric.id,
+            ric.run_id,
+            ric.company_id,
+            ric.status,
+            ric.responsible_user_id,
+            ric.message_id,
+            ric.parent_context_id
+          from ${runIdentityContexts} ric
+          where ric.id = req.context_id
+          limit 1
+          offset 0
+        ) ric_row
+        where ric_row.run_id = req.run_id
+          and ric_row.company_id = req.company_id
+          and ric_row.status = 'accepted'
         limit 1
+        offset 0
       ) active_ctx on true
 
       union all
