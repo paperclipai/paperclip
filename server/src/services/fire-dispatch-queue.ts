@@ -35,6 +35,20 @@ export function fireDispatchInlineFromEnv(): boolean {
   return raw === "1" || raw === "true";
 }
 
+/**
+ * Deterministic dispatch failures cannot succeed on retry: an HttpError in
+ * the 4xx client-error class (except 429, which is transient by definition)
+ * returns the same answer for every attempt — e.g. the 409 "Webhook replay
+ * detected" conflict raised by dispatchRoutineRun for a replayed signed
+ * delivery. Retrying those only pins a queue slot for the full backoff
+ * (1s+5s+25s); the worker skips the backoff and records the failure marker
+ * immediately instead.
+ */
+export function isDeterministicDispatchFailure(error: unknown): boolean {
+  const status = (error as { status?: unknown } | null)?.status;
+  return typeof status === "number" && status >= 400 && status < 500 && status !== 429;
+}
+
 /** Retry delays for accepted-fire dispatch, re-read per task (test-friendly). */
 export function fireDispatchRetryDelaysMs(): number[] {
   const raw = process.env.PAPERCLIP_FIRE_DISPATCH_RETRY_DELAYS_MS;

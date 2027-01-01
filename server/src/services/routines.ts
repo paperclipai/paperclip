@@ -116,7 +116,7 @@ import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
 import { planTriggerUpdate } from "./routine-trigger-update-plan.js";
 import { sqlPositiveIntLiteral } from "../database-id-filter.js";
 import { actorHasTeamMembershipSql, getActorTeamIds, safeUuidTextSql } from "./authorization-read-scope.js";
-import { createFireDispatchQueue, fireDispatchInlineFromEnv, fireDispatchQueueDepthFromEnv, fireDispatchRetryDelaysMs } from "./fire-dispatch-queue.js";
+import { createFireDispatchQueue, fireDispatchInlineFromEnv, fireDispatchQueueDepthFromEnv, fireDispatchRetryDelaysMs, isDeterministicDispatchFailure } from "./fire-dispatch-queue.js";
 
 const fireDispatchSleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -2989,11 +2989,20 @@ export function routineService(
     }
     const task = {
       run: async () => {
+        let attemptsUsed = 0;
         for (let attempt = 1; ; attempt += 1) {
+          attemptsUsed = attempt;
           try {
             return await dispatchAcceptedFire(accepted, input);
           } catch (error) {
-            if (attempt > delays.length) throw error;
+            // Deterministic client-class failures (the 409 "Webhook replay
+            // detected" conflict, 4xx validation) cannot succeed on retry —
+            // fail fast to the marker instead of pinning a queue slot for
+            // the full backoff. 429 and 5xx/transient errors keep backoff.
+            if (isDeterministicDispatchFailure(error) || attempt > delays.length) {
+              (error as { dispatchAttempts?: number }).dispatchAttempts = attemptsUsed;
+              throw error;
+            }
             logger.warn({ err: error, attempt }, "fire — dispatch attempt failed; retrying accepted delivery with backoff");
             await fireDispatchSleep(delays[attempt - 1]);
           }
@@ -3010,7 +3019,9 @@ export function routineService(
           entityType: "routine", entityId: accepted.routine.id,
           details: {
             triggerId: accepted.trigger?.id ?? null,
-            attempts: delays.length + 1,
+            attempts: typeof (error as { dispatchAttempts?: unknown })?.dispatchAttempts === "number"
+              ? (error as { dispatchAttempts: number }).dispatchAttempts
+              : delays.length + 1,
             deliveryKeyPresent: Boolean(accepted.deliveryKey),
             error: String((error as Error)?.message ?? error).slice(0, 200),
           },

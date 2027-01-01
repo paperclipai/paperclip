@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { createFireDispatchQueue } from "./fire-dispatch-queue.js";
+import { conflict, HttpError, tooManyRequests } from "../errors.js";
+import { createFireDispatchQueue, isDeterministicDispatchFailure } from "./fire-dispatch-queue.js";
 
 function waitForIdle(q: ReturnType<typeof createFireDispatchQueue>) {
   return vi.waitFor(() => expect(q.pendingCount()).toBe(0));
@@ -68,5 +69,26 @@ describe("fire dispatch queue", () => {
     const inline = q.enqueue({ run: async () => { throw new Error("dispatch exploded"); }, onFailure });
     await inline!;
     expect(onFailure).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("isDeterministicDispatchFailure", () => {
+  it("classifies 4xx client errors as deterministic (no retry)", () => {
+    expect(isDeterministicDispatchFailure(conflict("Webhook replay detected"))).toBe(true);
+    expect(isDeterministicDispatchFailure(new HttpError(400, "bad dispatch input"))).toBe(true);
+    expect(isDeterministicDispatchFailure(new HttpError(422, "unprocessable dispatch"))).toBe(true);
+  });
+
+  it("keeps 429 and 5xx as transient (retry with backoff)", () => {
+    expect(isDeterministicDispatchFailure(tooManyRequests("slow down"))).toBe(false);
+    expect(isDeterministicDispatchFailure(new HttpError(500, "db lock timeout"))).toBe(false);
+    expect(isDeterministicDispatchFailure(new HttpError(503, "upstream unavailable"))).toBe(false);
+  });
+
+  it("treats plain errors and non-HttpError shapes as transient", () => {
+    expect(isDeterministicDispatchFailure(new Error("connection reset"))).toBe(false);
+    expect(isDeterministicDispatchFailure({ status: "409" })).toBe(false);
+    expect(isDeterministicDispatchFailure(null)).toBe(false);
+    expect(isDeterministicDispatchFailure(undefined)).toBe(false);
   });
 });
