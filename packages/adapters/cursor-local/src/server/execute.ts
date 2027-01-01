@@ -349,10 +349,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   })();
   const autoTrustEnabled = !hasCursorTrustBypassArg(extraArgs);
   let restoreRemoteWorkspace: (() => Promise<void>) | null = null;
+  let releaseRemoteWorkspaceSnapshot: (() => Promise<void>) | null = null;
   let localSkillsDir: string | null = null;
   let remoteRuntimeRootDir: string | null = null;
   let paperclipBridge: Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>> = null;
 
+  try {
   try {
     if (executionTargetIsRemote) {
       try {
@@ -380,6 +382,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         });
         restoreRemoteWorkspace = () =>
           preparedExecutionTargetRuntime.restoreWorkspace((line) => onLog("stdout", line));
+        releaseRemoteWorkspaceSnapshot = async () => { await preparedExecutionTargetRuntime.cleanupWorkspaceSnapshot?.(); };
         effectiveExecutionCwd = preparedExecutionTargetRuntime.workspaceRemoteDir ?? effectiveExecutionCwd;
         refreshPaperclipWorkspaceEnvForExecution({
           env,
@@ -833,5 +836,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         }
       }
     }
+  }
+  } catch (error) {
+    await releaseRemoteWorkspaceSnapshot?.().catch(() => {});
+    throw error;
   }
 }
