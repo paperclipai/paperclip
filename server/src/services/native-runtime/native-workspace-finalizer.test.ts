@@ -1,4 +1,5 @@
 import { armCrashPointForTest } from "@paperclipai/shared/crash-points";
+import { NATIVE_FINALIZATION_AUTOMATIC_BACKOFF_MS } from "./native-run-finalizer.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../delivery-work-notifications.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import * as pluginWorkspaces from "../plugin-workspaces.js";
@@ -1790,6 +1791,229 @@ describe("native workspace finalization recovery", () => {
       resultJson: expect.objectContaining({ failureCause: "native_workspace_git_worktree_invalid: reason=not_a_git_checkout" }),
     });
     expect(worktreeRun?.error).not.toContain("non-git-worktree-dir");
+  });
+
+  it("backs off automatically on transient plugin workspace finalization failures and commits once the provider recovers", async () => {
+    const workspaceId = randomUUID();
+    await db.insert(executionWorkspaces).values({
+      id: workspaceId, companyId, projectId, name: "Plugin transient backoff", providerType: "plugin",
+      providerRef: "provider:plugin-transient-backoff", mode: "isolated_workspace",
+      strategyType: "git_worktree", branchName: "task-branch",
+    });
+    const { issueId, runId } = await seedRun({
+      title: "Plugin transient backoff recovery",
+      executionWorkspaceId: workspaceId,
+    });
+    const [initialCoord] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+    const resultId = initialCoord!.resultId;
+    await db.update(heartbeatRuns).set({
+      resultJson: { prpRunTerminalState: "succeeded" },
+    }).where(eq(heartbeatRuns.id, runId));
+    await db.update(nativeRunResults).set({
+      resultJson: {
+        result: {
+          schema: "paperclip.run_result.v1",
+          reportedWorkDisposition: "yielded",
+          summary: "Work completed and ready to commit after workspace finalization.",
+          completionClaim: {
+            contractRevision: "test",
+            objectiveSatisfied: false,
+            criteria: [],
+            remainingWork: [{ description: "Wait for follow-up.", blocksCompletion: true }],
+          },
+          continuation: {
+            kind: "response_wake",
+            summary: "Wait for follow-up.",
+            idempotencyKey: `transient-backoff-wait-${runId}`,
+          },
+          evidence: [],
+          verification: [],
+          attentionRequests: [],
+          artifacts: [],
+        },
+        terminal: {
+          schema: "paperclip.prp.terminal.v1",
+          turnTerminalState: "completed",
+          runTerminalState: "succeeded",
+          reportedWorkDisposition: "yielded",
+        },
+      },
+    }).where(eq(nativeRunResults.runId, runId));
+
+    const planSpy = vi.spyOn(pluginWorkspaces, "resolvePluginWorkspaceFinalization").mockResolvedValue({ kind: "inspect" });
+    const finalizeSpy = vi.spyOn(pluginWorkspaces, "finalizePluginWorkspace").mockRejectedValue(
+      new WorkspaceProviderFailureError({
+        kind: "provider",
+        reason: "remote_incomplete",
+        retryable: true,
+        message: "Workspace storage operation is incomplete; retry the same workspace",
+      }),
+    );
+    try {
+      const started = Date.now();
+      for (const attempt of [1, 2, 3]) {
+        if (attempt > 1) {
+          await db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, runId));
+        }
+        await reconcileNativeFinalizations(db, [runId]);
+      }
+      const [afterFirstBackoff] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+      expect(afterFirstBackoff).toMatchObject({
+        phase: "retryable_failure",
+        failureCode: "native_workspace_sync_out_failed",
+        failureDetail: expect.objectContaining({
+          workspaceFinalizeAttempt: 0,
+          failureCause: "plugin_workspace_inspection_failed: kind=provider reason=remote_incomplete",
+        }),
+      });
+      expect(afterFirstBackoff?.nextAttemptAt?.getTime()).toBeGreaterThanOrEqual(
+        started + NATIVE_FINALIZATION_AUTOMATIC_BACKOFF_MS[0] - 1_000,
+      );
+      expect(afterFirstBackoff?.recoveryHistory).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          kind: "automatic_finalization_backoff",
+          previousFailureCode: "native_workspace_sync_out_failed",
+          delayMs: NATIVE_FINALIZATION_AUTOMATIC_BACKOFF_MS[0],
+        }),
+      ]));
+      const actionsDuringBackoff = await db.select().from(issueRecoveryActions)
+        .where(eq(issueRecoveryActions.sourceIssueId, issueId));
+      expect(actionsDuringBackoff).toEqual([
+        expect.objectContaining({
+          status: "active",
+          ownerType: "agent",
+          attemptCount: 0,
+          cause: "native_workspace_sync_out_failed",
+          wakePolicy: expect.objectContaining({ kind: "resume_native_run", runId }),
+        }),
+      ]);
+      const [issueDuringBackoff] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(issueDuringBackoff?.status).toBe("in_progress");
+      const [runDuringBackoff] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(runDuringBackoff?.status).not.toBe("failed");
+
+      finalizeSpy.mockResolvedValueOnce({ kind: "finalized", headSha: "a".repeat(40), branchName: "task-branch" });
+      await db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, runId));
+      await reconcileNativeFinalizations(db, [runId]);
+      const [committed] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+      expect(committed).toMatchObject({ phase: "committed", runId, resultId });
+      expect(committed?.decisionId).toBeTruthy();
+      const [committedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(committedRun).toMatchObject({ status: "succeeded", nativePhase: "committed" });
+      const [committedIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(committedIssue?.status).toBe("in_progress");
+      const remainingActions = await db.select().from(issueRecoveryActions)
+        .where(and(eq(issueRecoveryActions.sourceIssueId, issueId), eq(issueRecoveryActions.status, "active")));
+      const escalatedActions = await db.select().from(issueRecoveryActions)
+        .where(and(eq(issueRecoveryActions.sourceIssueId, issueId), eq(issueRecoveryActions.status, "escalated")));
+      expect(remainingActions).toHaveLength(0);
+      expect(escalatedActions).toHaveLength(0);
+    } finally {
+      finalizeSpy.mockRestore();
+      planSpy.mockRestore();
+    }
+  });
+
+  it("exhausts transient plugin workspace finalization after bounded automatic backoffs, and does not back off non-retryable or cancelled runs", async () => {
+    const boundedWsId = randomUUID();
+    await db.insert(executionWorkspaces).values({
+      id: boundedWsId, companyId, projectId, name: "Plugin bounded backoff", providerType: "plugin",
+      providerRef: "provider:plugin-bounded-backoff", mode: "isolated_workspace",
+      strategyType: "git_worktree", branchName: "task-branch",
+    });
+    const bounded = await seedRun({ executionWorkspaceId: boundedWsId, title: "Plugin bounded exhaustion" });
+    await db.update(heartbeatRuns)
+      .set({ resultJson: { prpRunTerminalState: "succeeded" } })
+      .where(eq(heartbeatRuns.id, bounded.runId));
+    const planSpy = vi.spyOn(pluginWorkspaces, "resolvePluginWorkspaceFinalization").mockResolvedValue({ kind: "inspect" });
+    const finalizeSpy = vi.spyOn(pluginWorkspaces, "finalizePluginWorkspace").mockRejectedValue(
+      new WorkspaceProviderFailureError({
+        kind: "provider",
+        reason: "remote_incomplete",
+        retryable: true,
+        message: "Workspace storage operation is incomplete; retry the same workspace",
+      }),
+    );
+    try {
+      for (const delay of NATIVE_FINALIZATION_AUTOMATIC_BACKOFF_MS) {
+        const started = Date.now();
+        for (const attempt of [1, 2, 3]) {
+          if (attempt > 1) {
+            await db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, bounded.runId));
+          }
+          await reconcileNativeFinalizations(db, [bounded.runId]);
+        }
+        const [row] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, bounded.runId));
+        expect(row).toMatchObject({ phase: "retryable_failure", failureCode: "native_workspace_sync_out_failed" });
+        expect(row?.nextAttemptAt?.getTime()).toBeGreaterThanOrEqual(started + delay - 1_000);
+        await db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, bounded.runId));
+      }
+      for (const attempt of [1, 2, 3]) {
+        if (attempt > 1) {
+          await db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, bounded.runId));
+        }
+        await reconcileNativeFinalizations(db, [bounded.runId]);
+      }
+      const [exhausted] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, bounded.runId));
+      expect(exhausted).toMatchObject({ phase: "terminal_failure", failureCode: "native_workspace_sync_out_retry_exhausted" });
+      const [blockedIssue] = await db.select().from(issues).where(eq(issues.id, bounded.issueId));
+      expect(blockedIssue?.status).toBe("blocked");
+
+      const nonRetryableWsId = randomUUID();
+      await db.insert(executionWorkspaces).values({
+        id: nonRetryableWsId, companyId, projectId, name: "Plugin non-retryable", providerType: "plugin",
+        providerRef: "provider:plugin-non-retryable", mode: "isolated_workspace",
+        strategyType: "git_worktree", branchName: "task-branch",
+      });
+      const nonRetryable = await seedRun({ executionWorkspaceId: nonRetryableWsId, title: "Plugin non-retryable" });
+      await db.update(heartbeatRuns)
+        .set({ resultJson: { prpRunTerminalState: "succeeded" } })
+        .where(eq(heartbeatRuns.id, nonRetryable.runId));
+      finalizeSpy.mockRejectedValue(
+        new WorkspaceProviderFailureError({
+          kind: "provider",
+          reason: "binding_mismatch",
+          retryable: false,
+          message: "Saved workspace storage no longer matches this workspace",
+        }),
+      );
+      await exhaustWorkspaceFinalization(nonRetryable.runId);
+      const [nonRetryableCoord] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, nonRetryable.runId));
+      expect(nonRetryableCoord).toMatchObject({
+        phase: "terminal_failure",
+        failureCode: "native_workspace_sync_out_retry_exhausted",
+        recoveryHistory: [],
+      });
+
+      const cancelledWsId = randomUUID();
+      await db.insert(executionWorkspaces).values({
+        id: cancelledWsId, companyId, projectId, name: "Plugin cancelled", providerType: "plugin",
+        providerRef: "provider:plugin-cancelled", mode: "isolated_workspace",
+        strategyType: "git_worktree", branchName: "task-branch",
+      });
+      const cancelled = await seedRun({ executionWorkspaceId: cancelledWsId, title: "Plugin cancelled" });
+      await db.update(heartbeatRuns)
+        .set({ status: "cancelled", resultJson: { prpRunTerminalState: "succeeded" } })
+        .where(eq(heartbeatRuns.id, cancelled.runId));
+      finalizeSpy.mockRejectedValue(
+        new WorkspaceProviderFailureError({
+          kind: "provider",
+          reason: "remote_incomplete",
+          retryable: true,
+          message: "Workspace storage operation is incomplete; retry the same workspace",
+        }),
+      );
+      await exhaustWorkspaceFinalization(cancelled.runId);
+      const [cancelledCoord] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, cancelled.runId));
+      expect(cancelledCoord).toMatchObject({
+        phase: "terminal_failure",
+        failureCode: "native_workspace_sync_out_retry_exhausted",
+        recoveryHistory: [],
+      });
+    } finally {
+      finalizeSpy.mockRestore();
+      planSpy.mockRestore();
+    }
   });
 
 });

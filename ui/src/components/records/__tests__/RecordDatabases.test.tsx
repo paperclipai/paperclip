@@ -1879,6 +1879,112 @@ describe("DatabaseShareDialog & database permission UI states", () => {
     );
   });
 
+  it("omits misleading Workspace owner row when createdByUserId is null and shows read-only notice when canManage is false", async () => {
+    const permissionsPayload: RecordDatabasePermissionsResponse = {
+      databaseId: "db-candidates",
+      accessMode: "restricted",
+      permissions: [
+        {
+          id: "perm-agent",
+          companyId: "company-1",
+          databaseId: "db-candidates",
+          principalType: "agent",
+          principalId: "agent-codex",
+          canRead: true,
+          canCreate: true,
+          canUpdate: true,
+          canDelete: true,
+          canManageSchema: false,
+          createdAt: "2026-12-10T00:00:00.000Z",
+          updatedAt: "2026-12-10T00:00:00.000Z",
+        },
+        {
+          id: "perm-role",
+          companyId: "company-1",
+          databaseId: "db-candidates",
+          principalType: "role",
+          principalId: "user",
+          canRead: true,
+          canCreate: true,
+          canUpdate: true,
+          canDelete: true,
+          canManageSchema: false,
+          createdAt: "2026-12-10T00:00:00.000Z",
+          updatedAt: "2026-12-10T00:00:00.000Z",
+        },
+      ],
+      effectivePermissions: {
+        read: true,
+        create: true,
+        update: true,
+        delete: true,
+        manage_schema: false,
+      },
+    };
+    mockRecordsApi.getPermissions.mockResolvedValue(permissionsPayload);
+
+    await renderShareUi(
+      <DatabaseShareDialog
+        companyId="company-1"
+        database={{
+          ...sampleDatabase,
+          createdByUserId: null,
+          createdByAgentId: "agent-codex",
+          effectivePermissions: permissionsPayload.effectivePermissions,
+        }}
+        open
+        onOpenChange={() => {}}
+      />,
+    );
+
+    expect(document.body.textContent).not.toContain("Workspace owner");
+    expect(document.body.querySelector('[data-testid="db-share-no-human-owner"]')?.textContent).toBe(
+      "Created by CodexCoder · No human owner",
+    );
+    expect(document.body.querySelector('[data-testid="db-share-readonly-notice"]')?.textContent).toBe(
+      "You have edit access. Ask an owner or manager of this database to change permissions.",
+    );
+    expect(document.body.querySelector('select[aria-label="Invite access level"]')).toBeNull();
+  });
+
+  it("shows view-only read-only notice and generic no-human-owner label when createdByAgentId is null", async () => {
+    const permissionsPayload: RecordDatabasePermissionsResponse = {
+      databaseId: "db-candidates",
+      accessMode: "restricted",
+      permissions: [],
+      effectivePermissions: {
+        read: true,
+        create: false,
+        update: false,
+        delete: false,
+        manage_schema: false,
+      },
+    };
+    mockRecordsApi.getPermissions.mockResolvedValue(permissionsPayload);
+
+    await renderShareUi(
+      <DatabaseShareDialog
+        companyId="company-1"
+        database={{
+          ...sampleDatabase,
+          createdByUserId: null,
+          createdByAgentId: null,
+          effectivePermissions: permissionsPayload.effectivePermissions,
+        }}
+        open
+        onOpenChange={() => {}}
+      />,
+    );
+
+    expect(document.body.textContent).not.toContain("Workspace owner");
+    expect(document.body.querySelector('[data-testid="db-share-no-human-owner"]')?.textContent).toBe(
+      "No human owner",
+    );
+    expect(document.body.querySelector('[data-testid="db-share-readonly-notice"]')?.textContent).toBe(
+      "You have view-only access. Ask an owner or manager of this database to change permissions.",
+    );
+  });
+
   it("enforces view-only cells and renders redacted cross-database private relation chips", async () => {
     const columns: RecordColumn[] = [
       {

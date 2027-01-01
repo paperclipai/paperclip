@@ -34,6 +34,15 @@ type Row = typeof agentSetupProgress.$inferSelect;
 
 const hashToken = (token: string) => createHash("sha256").update(token).digest("hex");
 
+const OAUTH_CLIENT_PURPOSES = new Set<AgentSetupProgressPurpose>([
+  "google_oauth_connection",
+  "oauth_connection",
+]);
+
+function isOAuthClientPurpose(purpose: string | undefined): boolean {
+  return Boolean(purpose && OAUTH_CLIENT_PURPOSES.has(purpose as AgentSetupProgressPurpose));
+}
+
 function toProgress(row: Row): AgentSetupProgress {
   return {
     id: row.id,
@@ -43,7 +52,7 @@ function toProgress(row: Row): AgentSetupProgress {
     status: row.status,
     items: row.items,
     summary: row.summary,
-    ...(row.purpose === "google_oauth_connection" ? { hasOAuthClient: Boolean(row.encryptedOauthClient) } : {}),
+    ...(isOAuthClientPurpose(row.purpose) ? { hasOAuthClient: Boolean(row.encryptedOauthClient) } : {}),
     ...(row.purpose === "github_app_connection" ? { hasGitHubApp: Boolean(row.encryptedOauthClient) } : {}),
     ...(row.purpose === "discord_bot_connection" ? { hasDiscordBot: Boolean(row.encryptedOauthClient) } : {}),
     expiresAt: row.expiresAt.toISOString(),
@@ -63,7 +72,7 @@ export function agentSetupProgressUrls(
     checklist: `${base}/checklist`,
     item: `${base}/items/{key}`,
     finish: `${base}/finish`,
-    ...(purpose === "google_oauth_connection" ? { oauthClient: `${base}/oauth-client` } : {}),
+    ...(isOAuthClientPurpose(purpose) ? { oauthClient: `${base}/oauth-client` } : {}),
     ...(purpose === "github_app_connection" ? { githubApp: `${base}/github-app` } : {}),
     ...(purpose === "discord_bot_connection" ? { discordBot: `${base}/discord-bot` } : {}),
   };
@@ -244,8 +253,8 @@ export function agentSetupProgressService(db: Db, options: { now?: () => Date } 
       input: SubmitAgentSetupOAuthClient,
     ): Promise<AgentSetupProgress> {
       const row = await openForAgent(id, authorization);
-      if (row.purpose !== "google_oauth_connection") {
-        throw unprocessable("OAuth client submission is only supported for Google OAuth setup.", {
+      if (!isOAuthClientPurpose(row.purpose)) {
+        throw unprocessable("OAuth client submission is only supported for OAuth connection setups.", {
           code: "agent_setup_progress_unsupported_purpose",
         });
       }
@@ -283,7 +292,7 @@ export function agentSetupProgressService(db: Db, options: { now?: () => Date } 
       id: string,
     ): Promise<(AgentSetupOAuthClientResult & { companyId: string; createdByUserId: string | null }) | null> {
       const [row] = await db.select().from(agentSetupProgress).where(eq(agentSetupProgress.id, id));
-      if (!row || row.purpose !== "google_oauth_connection" || !row.encryptedOauthClient) return null;
+      if (!row || !isOAuthClientPurpose(row.purpose) || !row.encryptedOauthClient) return null;
       const decrypted = await localEncryptedProvider.resolveVersion({
         material: row.encryptedOauthClient,
         externalRef: null,
