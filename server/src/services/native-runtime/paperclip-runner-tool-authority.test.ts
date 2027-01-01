@@ -214,13 +214,17 @@ describe("PaperclipRunnerToolAuthority", () => {
       tool: "run_paperclip_script", callId: randomUUID(),
       arguments: { readOnly: true, code: `return paperclip.${name}({ query: "fixture" })` },
     });
-    const recovery = /paperclip_search_assigned_tools.*outside the script/;
+    const recovery = /paperclip\.paperclip_search_assigned_tools.*paperclip_search_assigned_tools outside the script/;
     await expect(script("search_assigned_tools")).rejects.toMatchObject({
       code: "paperclip_runner_script_readonly_denied", message: expect.stringMatching(recovery),
     });
     const description = authority.definitions({ scriptPreview: false }).find(t => t.name === "run_paperclip_script")?.description;
     expect(description).toMatch(/read-only scripts cannot call .?search_assigned_tools/i);
     expect(description).toMatch(recovery);
+    await expect(script("call_assigned_tool")).rejects.toMatchObject({
+      code: "paperclip_runner_script_readonly_denied",
+      message: expect.stringContaining("paperclip.paperclip_call_assigned_tool"),
+    });
     const result = { tools: [expect.objectContaining({ description: "Read: Read a fixture" })] };
     await expect(authority.execute({
       tool: "paperclip_search_assigned_tools", callId: randomUUID(), arguments: { query: "fixture" },
