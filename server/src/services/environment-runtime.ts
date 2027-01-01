@@ -4375,7 +4375,11 @@ function createPluginEnvironmentDriver(
       throw new Error(`Plugin "${config.pluginKey}" does not declare environment driver "${config.driverKey}".`);
     }
     if (!workerManager.isRunning(plugin.id)) {
-      throw new Error(`Plugin environment driver "${pluginDriverProviderKey(config)}" has no running worker.`);
+      throw new PluginWorkerUnavailableError({
+        pluginId: plugin.id,
+        workerStatus: workerManager.getWorker?.(plugin.id)?.status ?? null,
+        message: `Plugin environment driver "${pluginDriverProviderKey(config)}" has no running worker.`,
+      });
     }
     return { plugin, driver };
   }
@@ -4424,7 +4428,11 @@ function createPluginEnvironmentDriver(
       throw new Error(`Plugin "${plugin.pluginKey}" does not declare environment driver "${driverKey}".`);
     }
     if (!workerManager.isRunning(plugin.id)) {
-      throw new Error(`Plugin environment driver "${plugin.pluginKey}:${driverKey}" has no running worker.`);
+      throw new PluginWorkerUnavailableError({
+        pluginId: plugin.id,
+        workerStatus: workerManager.getWorker?.(plugin.id)?.status ?? null,
+        message: `Plugin environment driver "${plugin.pluginKey}:${driverKey}" has no running worker.`,
+      });
     }
 
     const currentConfigStillMatches =

@@ -50,7 +50,8 @@ function isNonRetryableChatCompletionRunFailure(
   return isPersonOwnedFailureCode(run.errorCode)
     || PERMANENT_FAILURE_CODE_SET.has(run.errorCode)
     || NON_RETRYABLE_PREFLIGHT_FAILURE_CODES.has(run.errorCode)
-    || run.errorCode === "workspace_validation_failed";
+    || run.errorCode === "workspace_validation_failed"
+    || run.errorCode === "chat_completion_superseded";
 }
 
 /**
@@ -619,14 +620,14 @@ export async function existingChatCompletionReply(tx: Connection, runId: string,
     // row so a concurrent reopen cannot leave us with its pre-commit snapshot.
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, delivery.taskId), eq(issues.companyId, run.companyId))).for("update");
     const [row] = await loadAudiences(tx, [delivery.id]);
-    if (!row || row.source?.id !== issueId || row.handoff.agentId !== run.agentId || !current(row)) throw new Error("chat_completion_superseded");
+    if (!row || row.source?.id !== issueId || row.handoff.agentId !== run.agentId || !current(row)) throw new ChatCompletionSupersededError();
     if (row.delivery.responseCommentId) {
       const [comment] = await tx.select().from(issueComments).where(and(eq(issueComments.id, row.delivery.responseCommentId), eq(issueComments.issueId, issueId)));
       if (comment) return comment;
     }
-    if (row.delivery.status !== "queued" || row.delivery.targetRunId !== runId) throw new Error("chat_completion_superseded");
+    if (row.delivery.status !== "queued" || row.delivery.targetRunId !== runId) throw new ChatCompletionSupersededError();
   }
-  if (rows.length !== ids(run).length) throw new Error("chat_completion_superseded");
+  if (rows.length !== ids(run).length) throw new ChatCompletionSupersededError();
   return null;
 }
 export async function acknowledgeChatCompletionReply(tx: Connection, runId: string, commentId: string) {

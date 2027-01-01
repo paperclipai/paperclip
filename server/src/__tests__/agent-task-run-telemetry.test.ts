@@ -542,6 +542,83 @@ describeEmbeddedPostgres("emitAgentTaskRun", () => {
     expect(JSON.stringify(sent)).not.toContain("secret detail");
   });
 
+  it("preserves git-auth connectionFailure in emitAgentTaskRunById narrow projection without loading large payloads", async () => {
+    await seedCompanyAndAgent();
+    const largeStdout = randomBytes(128 * 1024).toString("base64");
+    const [gitAuthFailed] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId,
+      status: "failed",
+      errorCode: "workspace_validation_failed",
+      resultJson: {
+        stdout: largeStdout,
+        connectionFailure: {
+          schemaVersion: 1,
+          provider: "git",
+          operation: "clone",
+          reason: "authentication_failed",
+        },
+      },
+    }).returning();
+    const [otherValidationFailed] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId,
+      status: "failed",
+      errorCode: "workspace_validation_failed",
+      resultJson: {
+        stdout: largeStdout,
+        connectionFailure: {
+          schemaVersion: 1,
+          provider: "git",
+          operation: "clone",
+          reason: "remote_unavailable",
+        },
+      },
+    }).returning();
+
+    await emitAgentTaskRun(db, gitAuthFailed);
+    const expectedGitAuthCall = mockTrackAgentTaskRun.mock.calls[0];
+    expect(expectedGitAuthCall?.[1].failureCause).toBe("missing_access");
+    mockTrackAgentTaskRun.mockClear();
+
+    const reads: unknown[][] = [];
+    const recorded = new Proxy(db, {
+      get(target, key) {
+        if (key !== "select") return Reflect.get(target, key);
+        return (...fields: Parameters<Db["select"]>) => {
+          const builder = target.select(...fields);
+          const from = builder.from.bind(builder);
+          builder.from = ((...args: Parameters<typeof from>) => {
+            const query = from(...args);
+            if (args[0] === heartbeatRuns) {
+              const execute = query.execute.bind(query);
+              query.execute = async (...executeArgs: Parameters<typeof execute>) => {
+                const rows = await execute(...executeArgs);
+                reads.push(rows);
+                return rows;
+              };
+            }
+            return query;
+          }) as typeof builder.from;
+          return builder;
+        };
+      },
+    });
+
+    await emitAgentTaskRunById(recorded, { companyId, runId: gitAuthFailed.id });
+    expect(mockTrackAgentTaskRun).toHaveBeenCalledExactlyOnceWith(...expectedGitAuthCall!);
+    expect(reads).toHaveLength(1);
+    expect(Buffer.byteLength(JSON.stringify(reads))).toBeLessThan(1024);
+
+    mockTrackAgentTaskRun.mockClear();
+    await emitAgentTaskRun(db, otherValidationFailed);
+    await emitAgentTaskRunById(db, { companyId, runId: otherValidationFailed.id });
+    expect(mockTrackAgentTaskRun.mock.calls.map((call) => call[1].failureCause)).toEqual([
+      "platform_error",
+      "platform_error",
+    ]);
+  });
+
   it("emits agent.task_completed in company and person scope with underlying runner harness adapterType", async () => {
     await seedCompanyAndAgent({
       adapterType: "paperclip_runner",
