@@ -153,23 +153,27 @@ describe("Issues / Inbox page-load content readiness gates", () => {
     vi.unstubAllGlobals();
   });
 
-  it("warns on the matching expired Duet run before Inbox Retry", async () => {
+  it.each([
+    ["openai_dot", "Dot"],
+    ["grok_bot", "Grok Bot"],
+    ["claude_duet", "Claude Duet"],
+  ] as const)("warns on the matching expired %s run before Inbox Retry", async (provider, name) => {
     const run = { id: "run", status: "failed", issueId: "task", createdAt: new Date() } as HeartbeatRun;
     const retry = vi.fn();
     const show = async (observedRunId: string) => {
       const task = createIssue({ id: "task", interruption: { intentId: null, responsibility: "system", state: "failed",
         nextRetryAt: null, canRetry: true, userAction: null, sourceRunIds: [observedRunId], observedRunId,
-        expiredAcceptedAssignment: "claude_duet" } });
+        expiredAcceptedAssignment: provider } });
       await act(async () => root.render(<FailedRunInboxRow run={run} issueById={new Map([[task.id, task]])}
         agentName="Leo" issueLinkState={null} onDismiss={vi.fn()} onRetry={retry} isRetrying={false} />));
     };
     await show("run");
-    expect(container.textContent).toContain("Claude Duet may still be working");
-    expect(container.querySelector('a[href="https://claude.ai/duet"]')).not.toBeNull();
+    expect(container.textContent).toContain(name + " may still be working");
+    if (provider === "claude_duet") expect(container.querySelector('a[href="https://claude.ai/duet"]')).not.toBeNull();
     expect(container.textContent).toContain("Retry");
     expect(retry).not.toHaveBeenCalled();
     await show("another-run");
-    expect(container.textContent).not.toContain("Claude Duet");
+    expect(container.textContent).not.toContain("may still be working");
   });
 
   it("reveals Inbox Mine rows and marks content gate ready while attention/summary, projects, agents, settings, dismissals, and row details stay pending", async () => {
