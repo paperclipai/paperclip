@@ -830,6 +830,7 @@ function createBroker(db: Db) {
       const nowMs = Date.now();
       const expiresAt = activeSubscriptions[0]?.expiresAt.getTime();
       const subscriptionVerified = expiresAt !== undefined && expiresAt > nowMs;
+      const subscriptionExpired = b.providerKind === "openai_dot" && b.status === "ready" && !!b.readyAt && !!b.grantId && !subscriptionVerified;
       const [offered] = readyOperator && b.grantId && subscriptionVerified
         && active?.status === "offered"
         ? await db.select({ assignmentId: assignments.id, runId: assignments.runId,
@@ -852,13 +853,14 @@ function createBroker(db: Db) {
         readyAt: b.readyAt, pairingExpiresAt: b.pairingExpiresAt, challengeExpiresAt: b.challengeExpiresAt, connected, subscriptionVerified,
         ...(setupVerification && { setupVerification }),
         ...(readyOperator && operatorGrant && subscriptionVerified && !active ? { chatOperatorId: b.operatorId } : {}),
+        ...(readyOperator && viewer.idle && operatorGrant && subscriptionExpired && !active ? { subscriptionRenewalOperatorId: b.operatorId } : {}),
         ...(offered && pickupExpiresInMs > 0 ? { pickupOffer: {
           assignmentId: offered.assignmentId, runId: offered.runId, operatorId: b.operatorId, expiresInMs: pickupExpiresInMs,
         } } : {}),
         ...(b.providerKind === "openai_dot" && { subscriptionExpiresInMs: subscriptionVerified ? expiresAt - nowMs : null }),
         // Event subscriptions last at most 24 hours. A ready binding keeps its
         // pairing; the Dot only needs to subscribe again.
-        subscriptionExpired: b.providerKind === "openai_dot" && b.status === "ready" && !!b.readyAt && !!b.grantId && !subscriptionVerified,
+        subscriptionExpired,
         wakeVerified: b.providerKind === "grok_bot" ? connected && routine?.verified === true && !routine.recoveryNeeded : subscriptionVerified && !!b.readyAt, routine,
         hasPendingChallenge: !!b.challengeHash && !!b.challengeExpiresAt && b.challengeExpiresAt.getTime() > nowMs,
         assignment: active ? { ...active, attentionRequired: active.status === "accepted" && active.lastActivityAt.getTime() < nowMs - 15 * 60_000 } : null };

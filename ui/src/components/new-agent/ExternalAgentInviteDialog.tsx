@@ -15,7 +15,7 @@ import { useCompany } from "@/context/CompanyContext";
 import { queryKeys } from "@/lib/queryKeys";
 import { buildAgentOnboardingPrompt } from "@/lib/agent-onboarding-prompt";
 import { dotConnectionQuery } from "@/lib/dot-connection-query";
-import { buildDotSetupPrompt, dotTestExpired, dotVerificationTarget } from "@/lib/dot-setup-prompt";
+import { buildDotSetupPrompt, dotSubscriptionRenewalTarget, dotTestExpired, dotVerificationTarget } from "@/lib/dot-setup-prompt";
 import { GrokBotSetup } from "./GrokBotSetup";
 import { DuetSetup } from "./DuetSetup";
 import { MuseFreshSetup } from "./MuseFreshSetup";
@@ -217,6 +217,8 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
   }, [pairing]);
   const verification = dotIdentityReady && state.isSuccess && state.isFetchedAfterMount && !pair.isPending
     ? dotVerificationTarget(state.data, companyId, invitation?.agent.id, dotUserId ?? undefined) : undefined;
+  const renewal = dotIdentityReady && state.isSuccess && state.isFetchedAfterMount && !pair.isPending
+    ? dotSubscriptionRenewalTarget(state.data, companyId, invitation?.agent.id, dotUserId ?? undefined) : undefined;
   const connectionUnavailable = state.data?.enabled === false || verification === "reconnect"
     || (binding?.connected === false && (binding.status === "ready" || binding.status === "connected"));
   const checksReady = binding?.connected && binding.status === "ready" && binding.subscriptionVerified;
@@ -300,6 +302,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
         dotApprovalPending={preset === "dot" && pendingApproval && !invitation?.approvalId}
         dotAccountPending={preset === "dot" && !dotIdentityReady}
         dotVerification={verification === "reconnect" ? undefined : verification}
+        dotRenewal={renewal}
         dotReconnectAgentId={verification === "reconnect" ? invitation?.agent.id : undefined}
         onSelect={kind => { if (kind === "dot" && dotDisabledReason) return; setPreset(kind); if (kind !== "muse" && kind !== "grok_bot" && kind !== "claude_duet" && (kind === "dot" ? !invitation : !genericPrompt)) generate.mutate(kind); }}
         onBack={backFromInvite} onClose={preset ? () => {

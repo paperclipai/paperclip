@@ -1,6 +1,7 @@
 import type { DotBinding, DotConnection } from "@paperclipai/shared";
 
 export const dotSubscriptionRenewal = "Ask the Dot to subscribe again to paperclip.dot.mailbox_updated with the same company and binding ID. You do not need to pair it again.";
+export const dotExpiredSubscriptionHelp = "The person who paired this Dot can renew task updates from Runtime when the agent is idle.";
 export const dotReconnect = "This Dot’s authorization is no longer valid. To reconnect, choose Revoke connection, then Pair Dot in this agent’s Runtime settings.";
 
 const dotScheduleInstructions = "Reuse scheduled tasks for this exact binding. If needed, use at most one listener and one renewal named for it. Never schedule inbox polling.";
@@ -14,6 +15,27 @@ export type DotVerificationTarget = {
 };
 
 export type DotVerification = DotVerificationTarget | "operator_required";
+
+export function dotSubscriptionRenewalTarget(
+  connection: DotConnection | undefined, companyId?: string, agentId?: string, userId?: string,
+): DotVerificationTarget | undefined {
+  const binding = connection?.binding;
+  if (!companyId || !agentId || !userId || !connection?.enabled || !connection.canConfigureConnection ||
+      connection.agentLifecycleState !== "ready" || connection.agentStatus !== "idle" ||
+      binding?.companyId !== companyId || binding.agentId !== agentId || !binding.connected || binding.status !== "ready" ||
+      !binding.subscriptionExpired || binding.subscriptionVerified || binding.assignment || binding.generation == null ||
+      binding.subscriptionRenewalOperatorId !== userId) return;
+  return { companyId, agentId, userId, bindingId: binding.id, generation: binding.generation };
+}
+
+export function dotSubscriptionRenewalPrompt({ companyId, agentId, userId, bindingId, generation }: DotVerificationTarget) {
+  return [
+    "Restore task updates only for my existing Paperclip connection. Use the private plugin already connected to this Dot. Do not pair, change access, or start work.",
+    `Call paperclip_dot_capabilities. Require provider=openai_dot, companyId=${companyId}, agentId=${agentId}, responsibleUser.id=${userId}, and assignment=null. Call paperclip_dot_inbox from your last cursor (after=0 if none). Require bindingId=${bindingId}, generation=${generation}, and no pending offer. Do not save a new cursor or act on any mailbox items. If any check fails or is uncertain, stop and tell me. If already ready, report that and stop.`,
+    `Reuse the existing signed MCP Events callback and call events/subscribe again for paperclip.dot.mailbox_updated with companyId=${companyId} and bindingId=${bindingId}. Keep the existing subscription settings. Reuse the listener and renewal tasks for this exact binding. Do not create schedules, poll the inbox, or change other pairings. If you cannot renew with the existing connection and callback, stop and tell me.`,
+    "Check paperclip_dot_capabilities again. Report task updates restored only if the same connection reports ready=true.",
+  ].join("\n\n");
+}
 
 export function dotVerificationTarget(
   connection: DotConnection | undefined, companyId?: string, agentId?: string, userId?: string,

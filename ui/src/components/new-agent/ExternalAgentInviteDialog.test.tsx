@@ -275,12 +275,13 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
   it("replaces Done with resubscription guidance if Dot expires in the open invitation", async () => {
     vi.useFakeTimers({ toFake: ["Date", "performance", "setInterval", "clearInterval"] });
     const connection = { enabled: true, resourceUrl: "https://paperclip.example/mcp/runner",
-      agentLifecycleState: "ready", canConfigureConnection: true };
-    const binding = { id: "paired-1", status: "ready", connected: true };
+      agentStatus: "idle", agentLifecycleState: "ready", canConfigureConnection: true };
+    const binding = { id: "paired-1", status: "ready", connected: true, generation: 2, companyId: "company-1", agentId: "agent-1" };
     const ready = { ...connection, binding: { ...binding, subscriptionVerified: true, subscriptionExpiresInMs: 60_000 } };
     mocks.createDotInvite.mockResolvedValue({ agent: { id: "agent-1" } });
     mocks.getDotConnection.mockResolvedValueOnce(ready)
-      .mockResolvedValueOnce({ ...connection, binding: { ...binding, subscriptionVerified: false, subscriptionExpired: true, hasPendingChallenge: true } })
+      .mockResolvedValueOnce({ ...connection, binding: { ...binding, subscriptionVerified: false, subscriptionExpired: true,
+        subscriptionRenewalOperatorId: "user-1", hasPendingChallenge: true } })
       .mockResolvedValue(ready);
     await renderDialog({ experimental: { enableOpenAiDot: true } });
     Array.from(document.querySelectorAll("button")).find(button => button.textContent?.includes("Your Dot in ChatGPT"))!.click();
@@ -292,16 +293,17 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     expect(mocks.getDotConnection).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);
     await flushReact();
-    expect(document.body.textContent).toContain("paperclip.dot.mailbox_updated");
     expect(document.body.textContent).toContain("Task updates enabled: needs attention");
-    expect(document.body.textContent).toContain("You do not need to pair it again");
+    expect(document.body.textContent).toContain("Send the renewal prompt to your connected Dot.");
     expect(document.body.textContent).not.toContain(approvalNotice);
     expect(document.body.textContent).not.toContain("Done");
     expect(document.body.textContent).not.toContain("Set up the plugin manually");
+    expect(document.querySelector('footer button[aria-label="Copy renewal prompt"]')).not.toBeNull();
     await vi.advanceTimersByTimeAsync(2500);
     await flushReact();
     expect(document.body.textContent).toContain("Done");
     expect(document.body.textContent).toContain(approvalNotice);
+    expect(document.querySelector('footer button[aria-label="Copy renewal prompt"]')).toBeNull();
     expect(mocks.pairDot).not.toHaveBeenCalled();
   });
 
