@@ -373,6 +373,26 @@ describe("live documents", () => {
     expect(ben.text).toBe(ann.text);
   });
 
+  it("leave a space out that someone removed, or that a chosen revision does not have", async () => {
+    const server = new TestServer("```\nx x\n```\n\nOne");
+    const ann = open(server, "Ann", { autoMerge: false });
+    await run();
+    const placeCursor = (position: number) => ann.editor.view.dispatch(ann.editor.state.tr.setSelection(TextSelection.create(ann.editor.state.doc, position)));
+    placeCursor(3);
+    server.saveOutside("```\nxx\n```\n\nOne");
+    await run();
+    ann.session.mergeRevision(server.latest);
+    await run();
+    expect(ann.text).toBe(server.latest.body);
+    placeCursor(ann.editor.state.doc.content.size - 1);
+    ann.typeAt(" ", null);
+    server.saveOutside("```\nxx\n```\n\nThe One");
+    await run();
+    ann.session.replaceWith(server.latest);
+    await run();
+    expect(ann.editor.state.doc.lastChild!.textContent).toBe("The One");
+  });
+
   it("keep two words typed at the same place when one starts with the other", () => {
     const { schema } = open(new TestServer("I like "), "Ann").editor;
     const doc = (text: string) => schema.node("doc", null, [schema.node("paragraph", null, [schema.text(text)])]);

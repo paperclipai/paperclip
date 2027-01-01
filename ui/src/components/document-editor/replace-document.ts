@@ -56,6 +56,8 @@ function textBeforeCursor({ selection }: EditorState): string {
 }
 
 export function restoreTypedSpace(editor: Editor, before: EditorState) {
+  const { parent, parentOffset } = before.selection.$head;
+  if (parent.type.spec.code || parentOffset < parent.content.size) return;
   const typed = textBeforeCursor(before);
   const space = /\s+$/.exec(typed)?.[0];
   if (!space) return;
@@ -93,7 +95,5 @@ export function replaceDocument(
 
 export function changeMarkdown(editor: Editor, before: string, after: string) {
   const [parsed, next] = [before, after].map((markdown) => new DocumentSource(editor.schema, markdown).doc) as [ProseMirrorNode, ProseMirrorNode];
-  const { state } = editor;
-  replaceDocument(editor, withUnchangedBlocks(state.doc, parsed, next));
-  restoreTypedSpace(editor, state);
+  replaceDocument(editor, withUnchangedBlocks(editor.state.doc, parsed, next));
 }

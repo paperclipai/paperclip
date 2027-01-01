@@ -301,7 +301,9 @@ export class LiveDocumentSession {
       ? this.mergeWithShared(shared, confirmedTransform(host.editor.state).doc, { doc: host.editor.state.doc, text }, { doc: this.parse(revision.body), text: revision.body })
       : mergeRemoteMarkdown(included.body, text, revision.body);
     if (merged === null) return false;
+    const before = host.editor.state;
     this.includeAs(revision, merged);
+    restoreTypedSpace(host.editor, before);
     return true;
   }
 
