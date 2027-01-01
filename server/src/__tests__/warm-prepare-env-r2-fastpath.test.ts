@@ -3,7 +3,7 @@ import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "
 import os from "node:os";
 import path from "node:path";
 import { and, eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   agents,
   assets,
@@ -39,6 +39,12 @@ import { retiredReusableLeasePredecessors } from "../services/environment-lease-
 import { environmentRunOrchestrator } from "../services/environment-run-orchestrator.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { environmentService } from "../services/environments.js";
+import { executionWorkspaceService } from "../services/execution-workspaces.js";
+import { createHeartbeatPreparationTiming } from "../services/heartbeat/preparation-timing.js";
+import { createHeartbeatRunPreparation } from "../services/heartbeat/run-preparation.js";
+import { maybeExecuteWarmAttemptWave2 } from "../services/heartbeat/warm-attempt-preload.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
+import * as workspaceLocks from "../services/workspace-source-lock.js";
 import { registerAttachedTaskRunnerProbe } from "../services/native-runtime/attached-task-runners.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 
@@ -626,7 +632,7 @@ describePg("Round-2 warm prepare + environment + controller fastpaths (embedded 
     expect(ctx3.instructions.bundle.digest).not.toBe(ctx1.instructions.bundle.digest);
   });
 
-  it("marks project-backed active plugin workspaces eligible for Wave 2 lock prewarm, executes non-preloaded wake attachments SQL once, and pre-encrypts output secrets in 0 DB queries", async () => {
+  async function seedProjectWorkspaceRun(provider?: string) {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const userId = `u-${randomUUID().slice(0, 8)}`;
@@ -668,6 +674,7 @@ describePg("Round-2 warm prepare + environment + controller fastpaths (embedded 
         role: "engineer",
         status: "idle",
         adapterType: "paperclip_runner",
+        adapterConfig: provider ? { provider } : undefined,
       })
       .returning();
     await db.insert(projects).values({
@@ -771,6 +778,60 @@ describePg("Round-2 warm prepare + environment + controller fastpaths (embedded 
       nowMs: Date.now(),
     });
     expect(sidecar.hasCleanActiveIssueWorkspace).toBe(true);
+    return { companyId, projectId, projectWorkspaceId, issueId, workspaceId, userId, agentId, runId,
+      agent: agent!, run: run!, commentId, context, sidecar };
+  }
+
+  it.each(["openai_dot", "claude_duet", "muse", "grok_bot", "codex"])(
+    "preloads task workspace access and locks only for a workspace consumer (%s)",
+    async (provider) => {
+      const { companyId, agent, run, issueId, workspaceId, commentId, sidecar } = await seedProjectWorkspaceRun(provider);
+      const prep = createHeartbeatRunPreparation(db);
+      const issueContext = await prep.getIssueExecutionContext(companyId, issueId);
+      const findHolder = vi.fn(async () => null);
+      const acquire = vi.spyOn(workspaceLocks, "acquirePrewarmedIndependentWorkspaceSourceLock");
+      onTestFinished(() => acquire.mockRestore());
+      const { wave2 } = await maybeExecuteWarmAttemptWave2({
+        db, run, agent, conversationIdentity: issueContext,
+        wave1: {
+          hintedIssueId: issueId, hintedTaskKey: issueId, hintedWakeCommentIds: [commentId],
+          hintedCandidateEnvironmentId: null, issueContext, sidecar, runtimeState: { sessionId: null },
+          taskSession: null, candidateEnvironment: { driver: "plugin" }, localEnvironment: null,
+          wakeComments: [], readByEarlierTurnCommentIds: undefined,
+        },
+        nativeRestartRecovery: false, nativeLeaseOwner: false, wave1InstanceSettingsPromise: null,
+        instanceSettings: instanceSettingsService(db), executionWorkspacesSvc: executionWorkspaceService(db),
+        resolveResponsibleUserIdForRun: prep.resolveResponsibleUserIdForRun,
+        shouldAutoCheckoutIssueForWake: () => false, findExecutionWorkspaceHolder: findHolder,
+        timePreparation: createHeartbeatPreparationTiming(run.id),
+      });
+      if (!wave2) throw new Error("Expected a warm preparation wave");
+      onTestFinished(() => wave2.prewarmedWorkspaceSourceLock?.release());
+      const [decisions] = await Promise.all([
+        wave2.readDecisions?.promise, wave2.managedInstructionsPromise, wave2.redactionValuesPromise,
+        wave2.continuationSummaryPromise, wave2.executionContinuationPromise, wave2.taskPlanPromise,
+        wave2.executionWorkspaceHolder?.promise,
+      ]);
+      if (provider === "codex") {
+        expect(acquire).toHaveBeenCalledOnce();
+        expect(wave2.prewarmedWorkspaceSourceLock?.issueId).toBe(issueId);
+        expect(wave2.boundWorkspace?.id).toBe(workspaceId);
+        expect(decisions).toHaveLength(2);
+        expect(findHolder).toHaveBeenCalledWith({ companyId, executionWorkspaceId: workspaceId, excludeRunId: run.id });
+      } else {
+        expect({
+          locks: acquire.mock.calls.length,
+          holderReads: findHolder.mock.calls.length,
+          decisions,
+          boundWorkspace: wave2.boundWorkspace,
+        }).toEqual({ locks: 0, holderReads: 0, decisions: undefined, boundWorkspace: null });
+      }
+    },
+  );
+
+  it("marks project-backed active plugin workspaces eligible for Wave 2 lock prewarm, executes non-preloaded wake attachments SQL once, and pre-encrypts output secrets in 0 DB queries", async () => {
+    const { companyId, projectId, projectWorkspaceId, issueId, workspaceId, userId, agentId, runId,
+      agent, run, context } = await seedProjectWorkspaceRun();
 
     const outputSecrets = await createRunOutputSecretStore(db).valuesForRun(companyId, runId);
     expect(outputSecrets).toEqual(["sk-pre-encrypted-output-secret-12345"]);

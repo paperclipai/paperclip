@@ -60,6 +60,7 @@ import { RecordRequirementBlockedError } from "../services/coordination/index.js
 import { requireDeletionApproval } from "../services/agent-deletion-approval.js";
 import { sanitizeSvgBuffer } from "./assets.js";
 import { registerRecordExportRoutes } from "./records-export.js";
+import { registerRecordDocumentReviewRoutes } from "./records-document-review.js";
 import { registerRecordHistoryRoutes } from "./records-history.js";
 import {
   assertAuthenticated,
@@ -610,6 +611,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     }
   });
 
+  registerRecordDocumentReviewRoutes({ router, db, logMutation });
   registerRecordHistoryRoutes({
     router,
     db,

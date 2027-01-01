@@ -60,7 +60,8 @@ import { Link, useLocation } from "@/lib/router";
 import { MinichatTrigger } from "@/components/minichat/MinichatTrigger";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
-import { RecordDocumentSection, type RecordDocumentDiffRequest } from "./RecordDocumentSection";
+import type { RecordDocumentDiffRequest } from "./RecordDocumentHistoryMenu";
+import { RecordDocumentSection } from "./RecordDocumentSection";
 import { RecordHistorySection } from "./RecordHistorySection";
 import { RecordRequirementsSection } from "@/components/coordination/RecordRequirementsSection";
 import { RecordColumnIcon } from "./RecordPrimitives";
@@ -285,8 +286,7 @@ export interface RecordDetailContentProps {
   onUnlinkRelation?: (columnKey: string, targetRecordId: string) => void;
   onLinkTask: (taskIdentifierOrId: string, relationship: RecordIssueLinkRelationship) => void;
   onUnlinkTask: (taskId: string) => void;
-  onSaveDocumentBody: (body: string, changeSummary: string | null) => void | Promise<void>;
-  onRestoreDocumentRevision?: (revisionId: string) => void | Promise<void>;
+  onRestoreDocumentRevision?: (revisionId: string, baseRevisionId: string | null) => void | Promise<void>;
   onToggleArchive: (archived: boolean) => void;
 }
 
@@ -315,7 +315,6 @@ export function RecordDetailContent({
   onLinkRelation,
   onLinkTask,
   onUnlinkTask,
-  onSaveDocumentBody,
   onRestoreDocumentRevision,
   onToggleArchive,
 }: RecordDetailContentProps) {
@@ -697,6 +696,7 @@ export function RecordDetailContent({
         <RecordDocumentSection
           companyId={companyId}
           recordId={record.id}
+          recordTitle={record.title}
           body={record.body}
           document={record.document}
           attachments={record.attachments}
@@ -707,7 +707,6 @@ export function RecordDetailContent({
           pending={pending}
           readOnly={!canUpdate}
           externalDiffRequest={diffRequest}
-          onSaveBody={onSaveDocumentBody}
           onRestoreRevision={canUpdate ? onRestoreDocumentRevision : undefined}
           onUploadInlineAttachment={canUpdate ? onUploadInlineAttachment : undefined}
           onRemoveInlineAttachment={canUpdate ? onRemoveInlineAttachment : undefined}
@@ -1098,7 +1097,6 @@ export function RecordDetailDrawer({
               onUnlinkRelation={mutations.unlinkRelation}
               onLinkTask={mutations.linkTask}
               onUnlinkTask={mutations.unlinkTask}
-              onSaveDocumentBody={mutations.saveDocumentBody}
               onRestoreDocumentRevision={mutations.restoreDocumentRevision}
               onToggleArchive={mutations.toggleArchive}
             />

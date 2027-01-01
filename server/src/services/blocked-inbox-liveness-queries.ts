@@ -1,7 +1,6 @@
-import { and, eq, isNotNull, sql, type SQL } from "drizzle-orm";
+import { and, eq, isNotNull, sql } from "drizzle-orm";
 import {
   activityLog,
-  agentWakeupRequests,
   approvals,
   heartbeatRuns,
   issueApprovals,
@@ -10,9 +9,9 @@ import {
   issues,
 } from "@paperclipai/db";
 import type { SuccessfulRunHandoffState } from "@paperclipai/shared";
+import { buildBlockedInboxActiveWakesBucketBitPlaneCtesSql } from "./active-wakeup-bucket-bitplanes.js";
 import type { BlockerAttentionGraphNode } from "./issue-blocker-attention-probe.js";
 import { reviewCoverageInteractionCondition } from "./issue-question-context.js";
-import { activeWakeupRequestStatusCondition } from "./successful-run-handoff-state.js";
 
 export const blockedInboxGraphIssueSelection = {
   id: issues.id,
@@ -160,162 +159,6 @@ function buildHandoffMapFromRows(
   return states;
 }
 
-/**
- * Shared bit-plane active-wake CTE chain assuming `_candidate_arr(ids text[])` is
- * already defined in the enclosing `WITH` clause. Reconstructs matching
- * `payload ->> 'issueId'` values via monotonic B-tree `= ANY` scans without
- * projecting or detoasting `agent_wakeup_requests.payload` on standard issue wakes.
- */
-function buildActiveWakesBitPlaneCtesSql(companyId: string): SQL {
-  return sql`
-    _active_recovery_wakes as materialized (
-      select
-        ${agentWakeupRequests.id} as "id",
-        ${agentWakeupRequests.companyId} as "companyId",
-        coalesce(
-          ${agentWakeupRequests.payload} ->> 'issueId',
-          ${agentWakeupRequests.payload} ->> 'taskId',
-          ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
-          ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
-        ) as "issueId",
-        ${agentWakeupRequests.payload} ->> 'issueId' as "payloadIssueId",
-        ${agentWakeupRequests.payload} ->> 'recoveryActionId' as "recoveryActionId",
-        ${agentWakeupRequests.agentId} as "agentId",
-        ${agentWakeupRequests.status} as "status",
-        ${agentWakeupRequests.runId} as "runId"
-      from ${agentWakeupRequests}
-      where ${agentWakeupRequests.companyId} = ${companyId}
-        and ${activeWakeupRequestStatusCondition()}
-        and (${agentWakeupRequests.payload} ->> 'recoveryActionId') is not null
-      order by (${agentWakeupRequests.payload} ->> 'recoveryActionId') asc
-    ),
-    _matched_candidate_wakes as materialized (
-      select
-        matched."id",
-        matched."companyId",
-        matched."agentId",
-        matched."status",
-        matched."runId"
-      from _candidate_arr a
-      cross join lateral (
-        select
-          ${agentWakeupRequests.id} as "id",
-          ${agentWakeupRequests.companyId} as "companyId",
-          ${agentWakeupRequests.agentId} as "agentId",
-          ${agentWakeupRequests.status} as "status",
-          ${agentWakeupRequests.runId} as "runId"
-        from ${agentWakeupRequests}
-        where ${agentWakeupRequests.companyId} = ${companyId}
-          and ${activeWakeupRequestStatusCondition()}
-          and (${agentWakeupRequests.payload} ->> 'issueId') = any(a."ids")
-        offset 0
-      ) matched
-      where coalesce(array_length(a."ids", 1), 0) > 0
-    ),
-    _candidate_ord as materialized (
-      select
-        u.idx::int as "idx",
-        u.issue_id as "issueId"
-      from _candidate_arr a
-      cross join lateral unnest(a."ids") with ordinality as u(issue_id, idx)
-      where exists (select 1 from _matched_candidate_wakes)
-    ),
-    _wake_bit_planes as materialized (
-      select
-        (1 << b.bit) as "bitVal",
-        array(
-          select co."issueId"
-          from _candidate_ord co
-          where ((co."idx" - 1) & (1 << b.bit)) <> 0
-          order by co."idx" asc
-        ) as "sliceIds"
-      from _candidate_arr a
-      cross join generate_series(0, 30) as b(bit)
-      where exists (select 1 from _matched_candidate_wakes)
-        and (1 << b.bit) < coalesce(array_length(a."ids", 1), 0)
-    ),
-    _wake_bit_hits as materialized (
-      select
-        hit."id",
-        sum(bp."bitVal")::int as "idxOffset"
-      from _wake_bit_planes bp
-      cross join lateral (
-        select ${agentWakeupRequests.id} as "id"
-        from ${agentWakeupRequests}
-        where ${agentWakeupRequests.companyId} = ${companyId}
-          and ${activeWakeupRequestStatusCondition()}
-          and (${agentWakeupRequests.payload} ->> 'issueId') = any(bp."sliceIds")
-        offset 0
-      ) hit
-      where coalesce(array_length(bp."sliceIds", 1), 0) > 0
-      group by hit."id"
-    ),
-    _combined_wakes as (
-      select distinct on (w."id")
-        w."id",
-        w."companyId",
-        w."issueId",
-        w."payloadIssueId",
-        w."recoveryActionId",
-        w."agentId",
-        w."status",
-        w."runId"
-      from (
-        select
-          mw."id",
-          mw."companyId",
-          co."issueId" as "issueId",
-          co."issueId" as "payloadIssueId",
-          rec."recoveryActionId" as "recoveryActionId",
-          mw."agentId",
-          mw."status",
-          mw."runId"
-        from _matched_candidate_wakes mw
-        left join _wake_bit_hits bh on bh."id" = mw."id"
-        inner join _candidate_ord co on co."idx" = 1 + coalesce(bh."idxOffset", 0)
-        left join _active_recovery_wakes rec on rec."id" = mw."id"
-        union all
-        select
-          rec."id",
-          rec."companyId",
-          rec."issueId",
-          rec."payloadIssueId",
-          rec."recoveryActionId",
-          rec."agentId",
-          rec."status",
-          rec."runId"
-        from _active_recovery_wakes rec
-        union all
-        select
-          ${agentWakeupRequests.id} as "id",
-          ${agentWakeupRequests.companyId} as "companyId",
-          coalesce(
-            ${agentWakeupRequests.payload} ->> 'taskId',
-            ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
-            ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
-          ) as "issueId",
-          null::text as "payloadIssueId",
-          ${agentWakeupRequests.payload} ->> 'recoveryActionId' as "recoveryActionId",
-          ${agentWakeupRequests.agentId} as "agentId",
-          ${agentWakeupRequests.status} as "status",
-          ${agentWakeupRequests.runId} as "runId"
-        from ${agentWakeupRequests}
-        where ${agentWakeupRequests.companyId} = ${companyId}
-          and ${activeWakeupRequestStatusCondition()}
-          and (${agentWakeupRequests.payload} ->> 'issueId') is null
-      ) w
-      order by w."id"
-    )
-  `;
-}
-
-/**
- * Loads active (`queued`, `deferred_issue_execution`, `claimed`) wake requests
- * matching `sortedCandidateIssueIds` (plus null-`issueId` and recovery wakes)
- * using monotonic B-tree `= ANY` index scans and bitwise index reconstruction so
- * `agent_wakeup_requests.payload` is never projected or detoasted for standard
- * issue wakes and bind parameter count stays O(1) (`2` params total).
- */
 export async function loadBlockedInboxActiveWakes(
   dbOrTx: any,
   companyId: string,
@@ -327,7 +170,7 @@ export async function loadBlockedInboxActiveWakes(
         with _candidate_arr as materialized (
           select ${sql.param([...sortedCandidateIssueIds])}::text[] as "ids"
         ),
-        ${buildActiveWakesBitPlaneCtesSql(companyId)}
+        ${buildBlockedInboxActiveWakesBucketBitPlaneCtesSql(companyId)}
         select coalesce(json_agg(t), '[]'::json)
         from _combined_wakes t
       )`,

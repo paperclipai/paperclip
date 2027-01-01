@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ToolActionRequestsResponse } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
 import {
+  beginOptimisticToolActionDecisions,
+  finishOptimisticToolActionDecisions,
   pendingToolActionRequestsQueryOptions,
   useReviewCount,
   useReviewQueue,
@@ -196,7 +198,9 @@ describe("pendingToolActionRequestsQueryOptions and review queue polling dedupe"
     });
     await flushMicrotasks();
     expect(api.listActionRequests).toHaveBeenCalledTimes(1);
-    expect(api.listActionRequests).toHaveBeenCalledWith(COMPANY_ID, "pending");
+    expect(api.listActionRequests).toHaveBeenCalledWith(COMPANY_ID, "pending", {
+      signal: expect.any(AbortSignal),
+    });
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5_000);
@@ -334,5 +338,205 @@ describe("pendingToolActionRequestsQueryOptions and review queue polling dedupe"
     });
     await flushMicrotasks();
     expect(api.listActionRequests).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps render and select work bounded linearly for a large 300-request queue with count and queue mounted together during a refetch", async () => {
+    const TOTAL = 300;
+    const now = new Date("2026-04-01T00:00:00.000Z");
+    let idReads = 0;
+    const MAX_ID_READS = TOTAL * 12;
+
+    const makeLargeQueue = (count: number): ToolActionRequestsResponse => ({
+      actionRequests: Array.from({ length: count }, (_, idx) => {
+        const id = `req-${idx + 1}`;
+        const reqObj = {
+          companyId: COMPANY_ID,
+          invocationId: `inv-${idx + 1}`,
+          toolName: "send_email",
+          status: "pending",
+          requestedByAgentId: "agent-1",
+          issueId: `issue-${idx + 1}`,
+          interactionId: null,
+          approvalId: null,
+          previewMarkdown: `Action ${idx + 1}`,
+          createdAt: new Date(now.getTime() - idx * 1_000),
+          updatedAt: now,
+          resolvedAt: null,
+          resolvedByUserId: null,
+          decisionReason: null,
+        };
+        Object.defineProperty(reqObj, "id", {
+          enumerable: true,
+          get() {
+            idReads += 1;
+            if (idReads > MAX_ID_READS) {
+              throw new Error(`Runaway O(N^2) scan detected: ${idReads} id reads for ${count} items`);
+            }
+            return id;
+          },
+        });
+        return {
+          request: reqObj as unknown as ToolActionRequestsResponse["actionRequests"][number]["request"],
+          connectionId: `conn-${idx % 5}`,
+          connectionName: `App ${idx % 5}`,
+          applicationName: `app_${idx % 5}`,
+          toolName: "send_email",
+          toolTitle: "Send email",
+          riskLevel: "write" as const,
+          requestedByAgentId: "agent-1",
+        };
+      }),
+    });
+
+    const initialResponse = makeLargeQueue(TOTAL);
+    api.listActionRequests.mockResolvedValueOnce(initialResponse);
+
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <ReviewConsumers showCount={true} showQueue={true} showCard={false} />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector("[data-count]")?.getAttribute("data-count")).toBe(String(TOTAL));
+      expect(container.querySelector("[data-queue-count]")?.getAttribute("data-queue-count")).toBe(String(TOTAL));
+    });
+
+    // Start optimistic decisions for 5 items while a refetch returns the full list
+    idReads = 0;
+    const claimed = beginOptimisticToolActionDecisions(
+      queryClient,
+      COMPANY_ID,
+      initialResponse.actionRequests[0]!,
+      initialResponse.actionRequests.slice(1, 5),
+    );
+    expect(claimed).toHaveLength(5);
+
+    api.listActionRequests.mockResolvedValueOnce(makeLargeQueue(TOTAL));
+    await act(async () => {
+      await queryClient.refetchQueries({
+        queryKey: queryKeys.tools.actionRequests(COMPANY_ID, "pending"),
+      });
+    });
+    await flushMicrotasks();
+
+    expect(container.querySelector("[data-count]")?.getAttribute("data-count")).toBe(String(TOTAL - 5));
+    expect(container.querySelector("[data-queue-count]")?.getAttribute("data-queue-count")).toBe(String(TOTAL - 5));
+    expect(idReads).toBeLessThanOrEqual(MAX_ID_READS);
+
+    finishOptimisticToolActionDecisions(queryClient, COMPANY_ID, claimed!, "success");
+    await flushMicrotasks();
+    expect(container.querySelector("[data-count]")?.getAttribute("data-count")).toBe(String(TOTAL - 5));
+  });
+
+  it("forwards AbortSignal through real toolsApi.listActionRequests so cancelQueries aborts a stale coalescedGet before reconciliation", async () => {
+    const actualTools = await vi.importActual<typeof import("@/api/tools")>("@/api/tools");
+    const fetchCalls: Array<{ signal: AbortSignal | null | undefined; resolve: (res: Response) => void; reject: (err: unknown) => void }> = [];
+    const fetchMock = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+      return new Promise<Response>((resolve, reject) => {
+        const signal = init?.signal;
+        if (signal?.aborted) {
+          reject(new DOMException("Aborted", "AbortError"));
+          return;
+        }
+        signal?.addEventListener("abort", () => {
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+        fetchCalls.push({ signal, resolve, reject });
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const controller1 = new AbortController();
+      const firstPoll = actualTools.toolsApi.listActionRequests(COMPANY_ID, "pending", {
+        signal: controller1.signal,
+      });
+      expect(fetchCalls).toHaveLength(1);
+      expect(fetchCalls[0]!.signal?.aborted).toBe(false);
+
+      // Simulates cancelQueries aborting the stale in-flight poll
+      controller1.abort();
+      await expect(firstPoll).rejects.toThrow();
+      expect(fetchCalls[0]!.signal?.aborted).toBe(true);
+
+      // Subsequent reconciliation GET starts a fresh fetch instead of coalescing onto the aborted stale GET
+      const controller2 = new AbortController();
+      const reconcileFetch = actualTools.toolsApi.listActionRequests(COMPANY_ID, "pending", {
+        signal: controller2.signal,
+      });
+      expect(fetchCalls).toHaveLength(2);
+      fetchCalls[1]!.resolve(
+        new Response(JSON.stringify({ actionRequests: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+      await expect(reconcileFetch).resolves.toEqual({ actionRequests: [] });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("restores a failed review card and pending count even when a background refresh already put the card back into the raw cache while in flight", async () => {
+    const initialResponse = makePendingResponse();
+    api.listActionRequests.mockResolvedValue(initialResponse);
+
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <ReviewConsumers showCount={true} showQueue={true} showCard={true} />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector("[data-count]")?.getAttribute("data-count")).toBe("1");
+      expect(container.querySelector("[data-queue-count]")?.getAttribute("data-queue-count")).toBe("1");
+      expect(container.textContent).toContain("Send email");
+    });
+
+    // Begin optimistic decision: card disappears from view and count drops to 0.
+    let claimed: ReturnType<typeof beginOptimisticToolActionDecisions> = null;
+    await act(async () => {
+      claimed = beginOptimisticToolActionDecisions(
+        queryClient,
+        COMPANY_ID,
+        initialResponse.actionRequests[0]!,
+      );
+    });
+    expect(claimed).toHaveLength(1);
+    expect(container.querySelector("[data-count]")?.getAttribute("data-count")).toBe("0");
+    expect(container.querySelector("[data-queue-count]")?.getAttribute("data-queue-count")).toBe("0");
+    expect(container.textContent).not.toContain("Send email");
+
+    // Background refresh completes while the decision is still in flight, putting
+    // req-1 back into the raw cache while `select` keeps it hidden.
+    await act(async () => {
+      await queryClient.refetchQueries({
+        queryKey: queryKeys.tools.actionRequests(COMPANY_ID, "pending"),
+      });
+    });
+    await flushMicrotasks();
+    expect(
+      queryClient.getQueryData<ToolActionRequestsResponse>(
+        queryKeys.tools.actionRequests(COMPANY_ID, "pending"),
+      )?.actionRequests,
+    ).toHaveLength(1);
+    expect(container.querySelector("[data-count]")?.getAttribute("data-count")).toBe("0");
+    expect(container.querySelector("[data-queue-count]")?.getAttribute("data-queue-count")).toBe("0");
+
+    // Decision fails: rollback clears the in-flight ID. Even though req-1 is
+    // already in the raw cache (so setQueryData returns the same reference),
+    // the selector must rerun so the card and pending count reappear immediately.
+    await act(async () => {
+      finishOptimisticToolActionDecisions(queryClient, COMPANY_ID, claimed!, "error");
+    });
+    await flushMicrotasks();
+
+    expect(container.querySelector("[data-count]")?.getAttribute("data-count")).toBe("1");
+    expect(container.querySelector("[data-queue-count]")?.getAttribute("data-queue-count")).toBe("1");
+    expect(container.textContent).toContain("Send email");
   });
 });

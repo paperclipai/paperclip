@@ -36,13 +36,14 @@ for request routing and qualification across providers.
    cannot execute as Dot.
    If Dot cannot add the plugin, expand **Set up the plugin manually** in the
    invitation or runtime settings. Follow the ChatGPT Plugins and OAuth steps
-   there, then return to your Dot conversation to finish setup. If you connected
-   manually before sending the setup prompt, expand **Finish setup in Dot** and
-   choose **Copy verification prompt**. Send it with the connected plugin
-   attached. It verifies event delivery without another pairing code, avatar
-   import or standing permission to reply in chat. Only the signed-in person
-   who paired this Dot can copy that prompt. Other operators can see the
-   connection status and ask that person to finish verification. If Paperclip
+   there. Once you allow access, the invitation shows **Copy verification prompt**
+   while it waits for Dot to enable or confirm task updates. In Runtime settings,
+   find this action under **Finish setup in Dot**. Send the prompt in your Dot
+   conversation with the connected plugin attached. It verifies event delivery
+   without another pairing code, avatar import or standing permission to reply
+   in chat. Only the signed-in person who paired this Dot can copy that prompt.
+   Other operators can see the connection status and ask that person to finish
+   verification. If Paperclip
    reports that authorization is no longer valid, open this agent’s
    **Harness / Runtime** settings. Choose **Revoke connection**, then **Pair Dot**
    to authorize a new connection before retrying any expired test event.
@@ -181,6 +182,12 @@ missing discovery document. See [OpenAI's authentication guidance](https://devel
 
 ## Assignment protocol
 
+Each Dot event worker can send callbacks for two different bindings at once.
+The worker keeps one callback in flight per binding, even if the binding has
+multiple subscriptions. A slow receiver can still delay other work when both
+slots are busy. The worker waits for active deliveries on shutdown and checks
+the durable queue again on startup.
+
 Events contain mailbox references. A successful webhook only records delivery.
 If an assignment still needs acceptance 45 seconds after delivery, Paperclip
 can send one reminder with a fresh mailbox cursor for the same assignment.
@@ -257,9 +264,13 @@ any other action. Existing permission and approval requirements apply.
 Pass the assignment ID, the completed `paperclip_finish` report for
 the exact completion contract, a stable `reportRequestId` and a distinct
 finish `requestId`. Paperclip binds acceptance to that exact proposal.
-Runner records acceptance, the report and finish separately. After a
-lost response, repeat the same call with identical arguments. For a
-pending phase, check the returned request ID with
+Runner records acceptance, the report and finish separately. When the Runner
+is connected to the server handling the request, Paperclip shares one
+12-second receipt wait budget across all three phases.
+After a lost response, repeat the same call with identical arguments.
+If the original finishes during the retry, Paperclip checks the pairing
+and returns the saved result only for the same request IDs and report.
+For a pending phase, check the returned request ID with
 `paperclip_dot_operation_status`. After acceptance or report success,
 repeat the identical call. A successful finish ends the turn. If the
 response says `feedback_required`, the assignment is already accepted.
@@ -271,8 +282,12 @@ Dot can call `paperclip_dot_finish` once after explicit acceptance if the
 tool schema supports `report`. Pass the
 `paperclip_finish` name and arguments as `report`, a stable `reportRequestId`,
 and a distinct stable finish `requestId`. Paperclip validates the report and
-passes its canonical result to Runner to finish the turn. Use this path for
-simple replies that require no evidence, files, verification, or continuation.
+passes its canonical result to Runner to finish the turn. When Runner is
+connected to the server handling the request, the report and finish share one
+12-second receipt wait budget. If a retry overlaps completion, the same
+pairing, request IDs and report recover the saved result.
+Use this path for simple replies that require no evidence, files, verification,
+or continuation.
 
 If the report is pending, read its receipt using `reportRequestId`, then retry
 the same finish call with the same IDs and arguments. If the finish is pending,
@@ -343,6 +358,16 @@ Paperclip runs. Disconnecting Dot removes the matching event subscriptions and
 their delivery records. The event worker also removes subscriptions left by
 earlier disconnects during full reconciliation. Revoking an old grant cannot
 revoke a replacement binding.
+
+ChatGPT manages its own scheduled tasks. After **Revoke connection**, use
+**ChatGPT cleanup** in the agent’s **Runtime** settings. In the ChatGPT account
+used for the disconnected pairing, go to **Settings → Notifications → Manage
+tasks**. If present, pause the mailbox listener and renewal tasks for that
+pairing. Check the task name and details before pausing, especially after
+re-pairing. These tasks can stay active even after the private plugin is
+disconnected. Setup and verification prompts ask Dot to reuse the exact
+pairing’s listener and renewal tasks and avoid scheduled inbox polling.
+
 Reopening an agent form restores the binding reference from the server so a
 previously completed pairing remains visible. Completing pairing also saves the exact binding reference and a configuration revision atomically; revocation clears only that matching reference. A separate form save is unnecessary.
 

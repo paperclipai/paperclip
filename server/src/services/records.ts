@@ -1,3 +1,6 @@
+import { documentLiveRooms, type DocumentLiveSave } from "./document-live-rooms.js";
+import { MERGED_EDITS_NOTICE, mergeIntoOpenDocument } from "./document-merge.js";
+import { acceptSuggestions, describeAcceptedSuggestions } from "./document-suggestions.js";
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
   documents,
@@ -411,6 +414,7 @@ export function recordsService(db: Db) {
       actor?: RecordServiceActor,
     ): Promise<PutRecordDocumentBodyResponse> => {
       const newlySatisfiedIds: string[] = [];
+      let liveSave: DocumentLiveSave | null = null;
       const res = await db.transaction(async (rawTx) => {
         const tx = rawTx as unknown as DbOrTx;
         const prelim = await findRecordWithDatabaseByIdOrThrow(tx, companyId, recordId);
@@ -443,6 +447,7 @@ export function recordsService(db: Db) {
           ? await tx
               .select({
                 latestBody: documents.latestBody,
+                latestRevisionId: documents.latestRevisionId,
                 latestRevisionNumber: documents.latestRevisionNumber,
               })
               .from(documents)
@@ -453,15 +458,56 @@ export function recordsService(db: Db) {
               .then((rows) => rows[0] ?? null)
           : null;
 
+        const isStale = input.baseRevisionId !== undefined && input.baseRevisionId !== (beforeDocMeta?.latestRevisionId ?? null);
+        const merged = isStale && input.baseRevisionId && beforeDocMeta && actor?.agentId
+          ? await mergeIntoOpenDocument(
+            tx,
+            { companyId, id: recordRow.documentId!, title: recordRow.title, body: beforeDocMeta.latestBody },
+            { baseRevisionId: input.baseRevisionId, title: recordRow.title, body: input.body },
+          )
+          : null;
+        const followsLiveSave = isStale && Boolean(recordRow.documentId && actor?.userId) && documentLiveRooms.includesRevision(
+          companyId, recordRow.documentId!, input.includesLive, beforeDocMeta?.latestRevisionId ?? null,
+        );
+        if (isStale && !merged && !followsLiveSave) {
+          throw new RecordGenerationConflictError(await hydrateCompanyRecordDetailInTx({
+            tx,
+            companyId,
+            database: databaseRow,
+            recordRow,
+            activeColumns,
+            actor,
+          }));
+        }
+
+        liveSave = input.live && recordRow.documentId && actor?.userId
+          ? { companyId, documentId: recordRow.documentId, stamp: input.live }
+          : null;
+        if (input.acceptedSuggestions?.length) {
+          if (!recordRow.documentId) throw notFound("This record has no notes yet");
+          await acceptSuggestions(tx, {
+            recordId: recordRow.id,
+            documentId: recordRow.documentId,
+            suggestions: input.acceptedSuggestions,
+            actor: { agentId: actor?.agentId, userId: actor?.userId },
+          });
+        }
+        const changeSummary = input.changeSummary ?? describeAcceptedSuggestions(input.acceptedSuggestions);
+        const contributorUserIds = liveSave ? documentLiveRooms.contributorsOf(liveSave) : [];
         const { documentId, document, revisionId, revisionNumber, changed } = await upsertRecordDocumentInTx({
           tx,
           companyId,
           existingDocumentId: recordRow.documentId,
           title: recordRow.title,
-          body: input.body,
-          changeSummary: input.changeSummary ?? null,
+          body: merged?.body ?? input.body,
+          changeSummary,
+          contributorUserIds,
           actor,
         });
+        if (liveSave && revisionId) documentLiveRooms.noteSave(liveSave, revisionId);
+        else if (input.includesLive && documentId && revisionId && actor?.userId) {
+          documentLiveRooms.noteTypedSave({ stamp: input.includesLive, userId: actor.userId }, revisionId);
+        }
 
         const now = new Date();
         const [updatedRow] = await tx
@@ -512,7 +558,8 @@ export function recordsService(db: Db) {
                 field: "document",
                 fromRevisionNumber: beforeDocMeta?.latestRevisionNumber ?? null,
                 toRevisionNumber: revisionNumber,
-                ...(input.changeSummary ? { changeSummary: input.changeSummary } : {}),
+                ...(changeSummary ? { changeSummary } : {}),
+                ...(contributorUserIds.length > 0 ? { contributorUserIds } : {}),
               },
             ],
             actor,
@@ -543,8 +590,13 @@ export function recordsService(db: Db) {
         return {
           record: recordDetail,
           document,
+          ...(merged ? { notice: MERGED_EDITS_NOTICE } : {}),
         };
       });
+      const { latestRevisionId, latestRevisionNumber, body } = res.document;
+      if (liveSave && latestRevisionId) {
+        documentLiveRooms.recordSave(liveSave, { id: latestRevisionId, number: latestRevisionNumber, body: body ?? input.body });
+      }
       await flushCoordinationUnblocksAfterRecordTx({
         db,
         companyId,

@@ -7518,6 +7518,75 @@
       "reviewedAt": "2026-12-13",
       "liveProof": "verified",
       "keyPermissions": "Copy your ZeroBounce API key from ZeroBounce Dashboard -> API. Paperclip invokes only read-only credit, usage, validation, format, activity, and AI scoring endpoints."
+    },
+    {
+      "app": "x",
+      "method": "customer-read-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "tweet.read",
+        "users.read",
+        "bookmark.read",
+        "follows.read",
+        "like.read",
+        "list.read",
+        "offline.access"
+      ],
+      "capability": "read",
+      "supportedActions": "Search posts and read timelines, profiles, bookmarks, lists, and follows through X's official hosted MCP server using a customer-owned X Developer app.",
+      "evidence": [
+        "https://docs.x.com/tools/mcp",
+        "https://api.x.com/.well-known/oauth-protected-resource",
+        "https://api.x.com/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-31",
+      "liveProof": "protocol-only-probe: Verified live POST https://api.x.com/mcp returns 401 with RFC 9728 WWW-Authenticate pointing to https://api.x.com/.well-known/oauth-protected-resource (HTTP 200) and RFC 8414 AS metadata at https://api.x.com/.well-known/oauth-authorization-server (HTTP 200, PKCE S256, authorization_endpoint https://x.com/i/oauth2/authorize, token_endpoint https://api.x.com/2/oauth2/token, no DCR/CIMD). Account-bound OAuth sign-in and post-auth tools/list not run (requires funded X Developer App on pay-per-use credits); reviewedTools.quarantineNewEntries=true gates all discovered tools until reviewed."
+    },
+    {
+      "app": "x",
+      "method": "customer-write-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "tweet.read",
+        "tweet.write",
+        "users.read",
+        "bookmark.read",
+        "bookmark.write",
+        "follows.read",
+        "follows.write",
+        "like.read",
+        "list.read",
+        "list.write",
+        "media",
+        "offline.access"
+      ],
+      "capability": "write",
+      "supportedActions": "Search and read posts, timelines, and bookmarks, plus publish posts, upload media, and manage bookmarks, lists, and follows through X's official hosted MCP server using a customer-owned X Developer app. DMs (dm.read/dm.write) are excluded by default.",
+      "evidence": [
+        "https://docs.x.com/tools/mcp",
+        "https://api.x.com/.well-known/oauth-protected-resource",
+        "https://api.x.com/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-31",
+      "liveProof": "protocol-only-probe: Verified live POST https://api.x.com/mcp returns 401 with RFC 9728 WWW-Authenticate pointing to https://api.x.com/.well-known/oauth-protected-resource (HTTP 200) and RFC 8414 AS metadata at https://api.x.com/.well-known/oauth-authorization-server (HTTP 200, PKCE S256, no DCR/CIMD). Account-bound OAuth sign-in and post-auth tools/list not run (requires funded X Developer App on pay-per-use credits); reviewedTools.quarantineNewEntries=true + Ask-first defaults gate all discovered tools."
+    },
+    {
+      "app": "x",
+      "method": "mcp-bearer-token",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Search public posts and look up public profiles through X's official hosted MCP server using an X Developer App-only Bearer Token.",
+      "evidence": [
+        "https://docs.x.com/tools/mcp",
+        "https://api.x.com/.well-known/oauth-protected-resource"
+      ],
+      "reviewedAt": "2026-12-31",
+      "liveProof": "protocol-only-probe: Verified live https://api.x.com/mcp accepts Bearer header authentication per RFC 9728 PRM (bearer_methods_supported: [\"header\"]). Account-bound Bearer Token tools/list not run (requires funded X Developer App on pay-per-use credits); reviewedTools.quarantineNewEntries=true gates all discovered tools until reviewed.",
+      "keyPermissions": "Copy the App-only Bearer Token from your X Developer App in console.x.com. Supports public read and search endpoints only."
     }
   ]
 }

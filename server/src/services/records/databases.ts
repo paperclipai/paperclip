@@ -36,6 +36,12 @@ import {
   resolveDatabaseCreateAccessModeInTx,
   resolveDatabaseUpdateNamespacePolicyInTx,
 } from "./low-trust-db-policy.js";
+import {
+  applyAgentCreatorRestrictedGrantsInTx,
+  enforceUpdatedDatabaseManagerInvariantInTx,
+  resolveDatabaseCreatedByUserIdInTx,
+  upsertFullManageGrantInTx,
+} from "./agent-database-ownership.js";
 import { resolveActorResponsibleUserIds } from "../authorization-read-scope.js";
 import {
   assertCanCreateRecordDatabase,
@@ -360,6 +366,19 @@ export async function createDatabase(
       companyId, actor, requestedAccessMode: resolvedAccessMode, ownerTeamId, ownerTeamDefaultVisibility, inheritedNamespacePolicy,
     });
 
+    const effectiveAccessMode = resolvedAccessMode ?? "company_open";
+    const agentResponsibleUserIds =
+      effectiveAccessMode === "restricted" && actor?.actorType === "agent"
+        ? resolveActorResponsibleUserIds(toAuthorizationActorForRecords(actor, companyId))
+        : [];
+    const createdByUserId = await resolveDatabaseCreatedByUserIdInTx(tx, {
+      companyId,
+      effectiveAccessMode,
+      ownerTeamId,
+      actor,
+      agentResponsibleUserIds,
+    });
+
     const now = new Date();
     let createdDb: RecordDatabaseRow;
     try {
@@ -375,10 +394,10 @@ export async function createDatabase(
           instructions: input.instructions ?? null,
           useTitleInNaturalKey: input.useTitleInNaturalKey ?? false,
           naturalKeyColumnIds: [],
-          accessMode: resolvedAccessMode ?? "company_open",
+          accessMode: effectiveAccessMode,
           ownerTeamId,
           schemaVersion: 1,
-          createdByUserId: actor?.userId ?? null,
+          createdByUserId,
           createdByAgentId: actor?.agentId ?? null,
           createdAt: now,
           updatedAt: now,
@@ -416,47 +435,13 @@ export async function createDatabase(
         .onConflictDoNothing();
     }
 
-    if (
-      createdDb.accessMode === "restricted" &&
-      actor?.actorType === "agent" &&
-      actor.agentId
-    ) {
-      const responsibleUserIds = resolveActorResponsibleUserIds(
-        toAuthorizationActorForRecords(actor, companyId),
-      );
-      const creatorGrants: Array<typeof recordDatabasePermissions.$inferInsert> = [
-        {
-          companyId,
-          databaseId: createdDb.id,
-          principalType: "agent",
-          principalId: actor.agentId,
-          canRead: true,
-          canCreate: true,
-          canUpdate: true,
-          canDelete: true,
-          canManageSchema: true,
-          createdAt: now,
-          updatedAt: now,
-        },
-        ...responsibleUserIds.map((userId) => ({
-          companyId,
-          databaseId: createdDb.id,
-          principalType: "user" as const,
-          principalId: userId,
-          canRead: true,
-          canCreate: true,
-          canUpdate: true,
-          canDelete: true,
-          canManageSchema: true,
-          createdAt: now,
-          updatedAt: now,
-        })),
-      ];
-      await tx
-        .insert(recordDatabasePermissions)
-        .values(creatorGrants)
-        .onConflictDoNothing();
-    }
+    await applyAgentCreatorRestrictedGrantsInTx(tx, {
+      companyId,
+      database: createdDb,
+      actor,
+      agentResponsibleUserIds,
+      now,
+    });
 
     const createdColumns: RecordColumnRow[] = [];
     for (const colInput of input.columns ?? []) {
@@ -717,23 +702,23 @@ export async function updateDatabase(
       actor?.actorType === "agent" &&
       actor.agentId
     ) {
-      await tx
-        .insert(recordDatabasePermissions)
-        .values({
-          companyId,
-          databaseId: existing.id,
-          principalType: "agent",
-          principalId: actor.agentId,
-          canRead: true,
-          canCreate: true,
-          canUpdate: true,
-          canDelete: true,
-          canManageSchema: true,
-          createdAt: now,
-          updatedAt: now,
-        })
-        .onConflictDoNothing();
+      await upsertFullManageGrantInTx(tx, {
+        companyId,
+        databaseId: existing.id,
+        principalType: "agent",
+        principalId: actor.agentId,
+        now,
+      });
     }
+
+    await enforceUpdatedDatabaseManagerInvariantInTx(tx, {
+      companyId,
+      existing,
+      updatedDb: updatedDb!,
+      actor,
+      permissionsReplacedByNamespaceTightening: Boolean(tightenToNamespacePolicy),
+      now,
+    });
 
     if (naturalKeyChanged) {
       const activeRecords = await tx

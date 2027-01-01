@@ -99,3 +99,10 @@ export const updateDocumentAnnotationThreadSchema = z.object({
 export type CreateDocumentAnnotationThread = z.infer<typeof createDocumentAnnotationThreadSchema>;
 export type CreateDocumentAnnotationComment = z.infer<typeof createDocumentAnnotationCommentSchema>;
 export type UpdateDocumentAnnotationThread = z.infer<typeof updateDocumentAnnotationThreadSchema>;
+
+export const acceptedDocumentSuggestionsSchema = z.array(z.object({
+  id: z.string().guid(),
+  original: z.string().max(200_000),
+  replacement: z.string().max(200_000),
+  start: z.number().int().nonnegative(),
+}).strict()).max(200);

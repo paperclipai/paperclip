@@ -891,15 +891,14 @@ export interface WakeupOptions {
     requestId: string;
     idempotencyKey: string;
     requestedAt: Date;
+    authorize(tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
+      beforeSkip?: { status: string; assigneeAgentId: string | null }): Promise<void>;
   };
   /** Server-owned Muse admission receipt; never accepted from API payloads. */
   durableMuseRequest?: NonNullable<WakeupOptions["durableDotRequest"]> & {
     bindingId: string;
     bindingGeneration: number;
     requestDigest: string;
-    /** A skipped admission can itself block the task. Check its original locked target in that case. */
-    authorize(tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
-      beforeSkip?: { status: string; assigneeAgentId: string | null }): Promise<void>;
   };
   /** Server-owned admission receipt for the wake from a committed task change. */
   durableIssueWake?: DurableIssueWake & {
@@ -2416,7 +2415,7 @@ export async function attestReviewedExternalChatRun(input: {
   throw new ReviewedChatBindingNotReadyError();
 }
 
-export async function readHeartbeatWakeComments(db: Db, companyId: string, issueId: string | null, commentIds: string[]) {
+export async function readHeartbeatWakeComments(db: Db, companyId: string, issueId: string | null, commentIds: string[], runId: string | null) {
   if (commentIds.length === 0) return [];
   const comments = await db
     .select({
@@ -2447,7 +2446,7 @@ export async function readHeartbeatWakeComments(db: Db, companyId: string, issue
         inArray(issueComments.id, commentIds),
       ),
     );
-  return withDocumentQuestions(db, companyId, await withReplyContext(db, { companyId }, comments));
+  return withDocumentQuestions(db, companyId, runId, await withReplyContext(db, { companyId }, comments));
 }
 
 // Answer routes for interaction kinds that can be addressed to an agent.
@@ -2635,7 +2634,7 @@ export async function buildPaperclipWakePayload(input: {
 
   const commentRows = input.wakeCommentRows
     ? input.wakeCommentRows.filter(row => row.companyId === input.companyId && (!issueId || row.issueId === issueId) && commentIds.includes(row.id))
-    : await readHeartbeatWakeComments(input.db, input.companyId, issueId, commentIds);
+    : await readHeartbeatWakeComments(input.db, input.companyId, issueId, commentIds, input.runId ?? null);
 
   const commentsById = new Map(
     commentRows.map((comment) => [comment.id, comment]),

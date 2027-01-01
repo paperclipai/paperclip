@@ -1733,18 +1733,12 @@ function createSandboxEnvironmentDriver(
     return resolvedId;
   }
 
-  async function resolveSandboxProviderPlugin(input: { provider: string; pluginId?: string }) {
-    if (input.pluginId) {
-      const pinned = await resolvePluginSandboxProviderDriverById({ db, pluginId: input.pluginId, driverKey: input.provider });
-      if (!pinned) return { state: "missing" as const, resolved: null };
-      if (pinned.plugin.status !== "ready") {
-        return pluginWorkerManager?.requestActivationTimeoutRecovery?.(pinned.plugin)
-          ? { state: "worker_unavailable" as const, resolved: pinned } : { state: "not_ready" as const, resolved: pinned };
-      }
-      if (!pluginWorkerManager?.isRunning(pinned.plugin.id)) return { state: "worker_unavailable" as const, resolved: pinned };
-      return { state: "running" as const, resolved: pinned };
-    }
-    const running = await resolvePluginSandboxProviderDriverByKey({
+  async function resolveSandboxProviderPlugin(input: {
+    provider: string;
+    pluginId?: string;
+    operation: "acquire" | "inspect" | "teardown";
+  }) {
+    const running = input.pluginId ? null : await resolvePluginSandboxProviderDriverByKey({
       db,
       driverKey: input.provider,
       workerManager: pluginWorkerManager,
@@ -1754,19 +1748,29 @@ function createSandboxEnvironmentDriver(
       return { state: "running" as const, resolved: running };
     }
 
-    const installed = await resolvePluginSandboxProviderDriverByKey({
-      db,
-      driverKey: input.provider,
-      workerManager: pluginWorkerManager,
-      requireRunning: false,
-    });
+    const installed = input.pluginId
+      ? await resolvePluginSandboxProviderDriverById({ db, pluginId: input.pluginId, driverKey: input.provider })
+      : await resolvePluginSandboxProviderDriverByKey({
+          db,
+          driverKey: input.provider,
+          workerManager: pluginWorkerManager,
+          requireRunning: false,
+        });
     if (!installed) {
       return { state: "missing" as const, resolved: null };
     }
 
     if (installed.plugin.status !== "ready") {
-      return pluginWorkerManager?.requestActivationTimeoutRecovery?.(installed.plugin)
-        ? { state: "worker_unavailable" as const, resolved: installed } : { state: "not_ready" as const, resolved: installed };
+      const recovery = pluginWorkerManager?.requestActivationTimeoutRecovery?.(installed.plugin);
+      return recovery === "in_flight" || (input.operation === "acquire" && recovery === "cooldown")
+        ? { state: "worker_unavailable" as const, resolved: installed }
+        : { state: "not_ready" as const, resolved: installed };
+    }
+
+    if (input.pluginId) {
+      return pluginWorkerManager?.isRunning(installed.plugin.id)
+        ? { state: "running" as const, resolved: installed }
+        : { state: "worker_unavailable" as const, resolved: installed };
     }
 
     if (!pluginWorkerManager) {
@@ -2044,7 +2048,7 @@ function createSandboxEnvironmentDriver(
             onResolvedCustomImageTemplate: identity => { selectedTemplate.value = identity; },
           }),
           preResolvedProviderName
-            ? resolveSandboxProviderPlugin({ provider: preResolvedProviderName })
+            ? resolveSandboxProviderPlugin({ operation: "acquire", provider: preResolvedProviderName })
             : Promise.resolve(null),
           prefetchReusableLeaseInputs
             ? buildEnvironmentSecretMetadataForLeaseFingerprint({
@@ -2217,7 +2221,7 @@ function createSandboxEnvironmentDriver(
           preResolvedProviderName === parsed.config.provider && preResolvedPlugin !== null
             ? preResolvedPlugin
             : await measureRunPhase("environment.acquire.config", () =>
-                resolveSandboxProviderPlugin({ provider: parsed.config.provider }),
+                resolveSandboxProviderPlugin({ operation: "acquire", provider: parsed.config.provider }),
               );
         if (pluginProvider.state === "missing") {
           throw new Error(
@@ -2904,7 +2908,7 @@ function createSandboxEnvironmentDriver(
       // Historical observations must use the recorded plugin and credentials.
       // A different installation cannot establish that this allocation is gone.
       if (!pluginId) return undefined;
-      const resolved = await resolveSandboxProviderPlugin({ provider, pluginId });
+      const resolved = await resolveSandboxProviderPlugin({ operation: "inspect", provider, pluginId });
       const activePluginId = resolved.resolved?.plugin.id ?? pluginId;
       if (activePluginId !== pluginId) supersededSandboxPluginIds.set(pluginId, activePluginId);
       if (resolved.state !== "running" || !pluginWorkerVerifiesLifecycleMethod(activePluginId, "environmentInspectLease")) return undefined;
@@ -2975,7 +2979,9 @@ function createSandboxEnvironmentDriver(
         }
         const pinnedPluginId = exportResume ? readString(input.lease.metadata?.pluginId) : pinnedCreationCleanupPluginId(input.lease);
         if (exportResume && !pinnedPluginId) throw new Error("Workspace export cleanup has no recorded provider plugin.");
-        const pluginProvider = await resolveSandboxProviderPlugin({ provider: recordedProvider, ...(pinnedPluginId ? { pluginId: pinnedPluginId } : {}) });
+        const pluginProvider = await resolveSandboxProviderPlugin({
+          operation: "teardown", provider: recordedProvider, ...(pinnedPluginId ? { pluginId: pinnedPluginId } : {}),
+        });
         if (pluginProvider.state !== "running") {
           throw new Error(
             `Sandbox provider plugin for "${recordedProvider}" is ${pluginProvider.state}, so the cleanup teardown cannot run yet.`,
@@ -3218,7 +3224,7 @@ function createSandboxEnvironmentDriver(
           if (rawPluginId && pluginId !== rawPluginId) {
             supersededSandboxPluginIds.set(rawPluginId, pluginId);
           }
-          if (plugin.plugin.status === "ready" || pluginWorkerManager.requestActivationTimeoutRecovery?.(plugin.plugin)) {
+          if (plugin.plugin.status === "ready" || pluginWorkerManager.requestActivationTimeoutRecovery?.(plugin.plugin) === "in_flight") {
             const deadline = Date.now() + Math.max(0, pluginWorkerResumeWaitMs);
             while (!pluginWorkerManager.isRunning(pluginId) && Date.now() < deadline) await delay(Math.max(1, pluginWorkerReadyPollMs));
             if (!pluginWorkerManager.isRunning(pluginId)) throw new PluginWorkerUnavailableError({ pluginId, workerStatus: pluginWorkerManager.getWorker(pluginId)?.status ?? null,
