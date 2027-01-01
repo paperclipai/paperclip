@@ -1,7 +1,21 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
-import { activityLog, agents, companies, createDb, heartbeatRuns, type Db } from "@paperclipai/db";
+import {
+  activityLog,
+  agents,
+  companies,
+  completionContracts,
+  createDb,
+  heartbeatRuns,
+  issues,
+  nativeRunFinalizations,
+  nativeRunResults,
+  statusDecisionEffects,
+  statusDecisions,
+  workAssessments,
+  type Db,
+} from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -116,6 +130,50 @@ describeEmbeddedPostgres("company deletion with a concurrent activity writer", (
     await writer;
     return deleted;
   }
+
+  it("deletes the company when a native run has committed its completion records", async () => {
+    const seeded = await seedCompany();
+    const { companyId, runId } = seeded;
+    const issueId = randomUUID();
+    const contractId = randomUUID();
+    const resultId = randomUUID();
+    const assessmentId = randomUUID();
+    const decisionId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Completed task" });
+    await db.insert(completionContracts).values({
+      id: contractId, companyId, issueId, revision: 1, schemaVersion: "paperclip.completion-contract.v1",
+      policyVersion: "test", risk: "standard", completionAuthority: "server_arbiter",
+      incompleteCriteriaPolicy: "preserve_non_terminal", contractJson: {}, canonicalSha256: "c".repeat(64),
+      createdByActorType: "system", createdByActorId: "test",
+    });
+    await db.update(heartbeatRuns)
+      .set({ runtimeMode: "native", nativeIssueId: issueId, completionContractId: contractId })
+      .where(eq(heartbeatRuns.id, runId));
+    await db.insert(nativeRunResults).values({
+      id: resultId, companyId, issueId, runId, completionContractId: contractId, serverFingerprint: "test",
+      schemaStatus: "accepted", resultJson: {}, canonicalSha256: "a".repeat(64),
+    });
+    await db.insert(workAssessments).values({
+      id: assessmentId, companyId, issueId, runId, contractId, resultId, triggerKind: "run_result",
+      triggerActorCompanyId: companyId, priorIssueStatus: "in_progress", priorStatusVersion: 0,
+      policyVersion: "test", assessmentJson: {}, inputDigest: "test",
+    });
+    await db.insert(statusDecisions).values({
+      id: decisionId, companyId, issueId, runId, assessmentId, decisionVersion: 1, policyVersion: "test",
+      fromStatus: "in_progress", toStatus: "done", reasonCode: "test", decisionJson: {}, decisionDigest: "test",
+    });
+    await db.insert(statusDecisionEffects).values({
+      companyId, issueId, decisionId, ordinal: 0, effectKind: "test", targetType: "issue",
+      idempotencyKey: "test", payload: {},
+    });
+    await db.insert(nativeRunFinalizations).values({
+      runId, companyId, issueId, phase: "committed", resultId, assessmentId, decisionId,
+    });
+
+    expect(await deleteCompany(db, companyId)).toMatchObject({ id: companyId });
+    await expectGone(seeded);
+    expect(await db.select().from(completionContracts).where(eq(completionContracts.companyId, companyId))).toEqual([]);
+  });
 
   it("deletes the company when a background writer commits an activity entry after the activity sweep", async () => {
     const seeded = await seedCompany();
