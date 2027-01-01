@@ -13,9 +13,10 @@ import {
   typeLabel,
 } from "./ApprovalPayload";
 import { timeAgo } from "../lib/timeAgo";
-import type { Approval, Agent } from "@paperclipai/shared";
+import { isToolGatewayApprovalPayload, type Approval, type Agent } from "@paperclipai/shared";
 import { cn } from "@/lib/utils";
 import { Card } from "@/components/ui/card";
+import { ToolActionApprovalCard } from "./ToolActionApprovalCard";
 
 function statusIcon(status: string) {
   if (status === "approved") return <CheckCircle2 className={uiStyle("h-3.5 w-3.5 text-green-600 dark:text-green-400", "h-3.5 w-3.5 text-success")} />;
@@ -45,6 +46,20 @@ export function ApprovalCard({
   pendingAction?: "approve" | "reject" | null;
 }) {
   const payload = approval.payload as Record<string, unknown> | null;
+  if (approval.type === "request_board_approval" && isToolGatewayApprovalPayload(payload)) {
+    return (
+      <ToolActionApprovalCard
+        approval={approval}
+        requesterAgent={requesterAgent}
+        onApprove={onApprove}
+        onReject={onReject}
+        onOpen={onOpen}
+        detailLink={detailLink}
+        isPending={isPending}
+        pendingAction={pendingAction}
+      />
+    );
+  }
   const Icon = typeIcon[approval.type] ?? defaultTypeIcon;
   const kindLabel = typeLabel[approval.type] ?? approval.type;
   const subject = approvalSubject(payload);
