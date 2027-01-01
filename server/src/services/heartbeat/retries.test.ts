@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
 import {
-  activityLog, agents, agentWakeupRequests, companies, createDb, dotAgentBindings, dotRunnerAssignments,
+  activityLog, agents, agentWakeupRequests, authUsers, companies, createDb, dotAgentBindings, dotRunnerAssignments,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, executionWorkspaces, externalAgentHolds, heartbeatRunEvents, heartbeatRuns,
-  issueComments, issues, museAgentBindings, museRunnerAssignments, museRunnerOperations, nativeRunFinalizations,
+  issueComments, issues, mcpOauthClients, mcpOauthGrants, museAgentBindings, museRunnerAssignments, museRunnerOperations, nativeRunFinalizations,
   projects, projectWorkspaces,
 } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
@@ -13,12 +13,14 @@ import { environmentTaskErrorCodeData, JsonRpcCallError, PluginEnvironmentTaskEr
 import { HttpError } from "../../errors.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
+import { isDirectOperatorChatMessage, readDirectOperatorChatMessage } from "../../modules/external-agents/direct-chat.js";
 import { createRunDispatch, isResolvedInteractionContinuationWakeContext, type PostCommitEffect } from "../../modules/run-dispatch/index.js";
 import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { legacyControllerBootId } from "../legacy-controller-lease.js";
 import * as legacy from "../heartbeat.js";
+import { recordLegacyPreparationSettlement } from "./legacy-process-settlement.js";
 import { createHeartbeatRunCompletion, type HeartbeatRunCompletionDependencies } from "./run-completion.js";
 import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "./run-lifecycle.js";
 import { createHeartbeatRunPreparation } from "./run-preparation.js";
@@ -635,13 +637,29 @@ describePostgres("heartbeat retry module database wiring", () => {
 
   describe("external chat sandbox preparation", () => {
     const operatorId = "retry-user";
+    const clientId = randomUUID();
+
+    beforeAll(async () => {
+      await db.insert(authUsers).values({ id: operatorId, name: "Retry operator",
+        email: "retry-user@example.test", createdAt: now, updatedAt: now });
+      await db.insert(mcpOauthClients).values({ id: clientId, name: "Chat client", redirectUris: ["https://example.test/callback"] });
+    });
+
+    afterAll(async () => {
+      await db.delete(mcpOauthClients).where(eq(mcpOauthClients.id, clientId));
+      await db.delete(authUsers).where(eq(authUsers.id, operatorId));
+    });
 
     async function failedChat(provider: "muse" | "openai_dot" | "claude_duet") {
       const { companyId, agent, issue, run } = await fixture();
       const agentId = agent.id, issueId = issue.id, bindingId = randomUUID(), commentId = randomUUID();
       const failedAt = new Date(), startedAt = new Date(failedAt.getTime() - 100);
       const sent = new Date(startedAt.getTime() - 100);
-      const binding = { id: bindingId, companyId, agentId, operatorId, status: "ready" as const, createdAt: sent };
+      const [grant] = await db.insert(mcpOauthGrants).values({
+        companyId, agentId, userId: operatorId, clientId, purpose: "agent", scopes: ["paperclip:agent", "offline_access"],
+        resource: provider === "muse" ? "https://example.test/api/muse/v1" : "https://example.test/mcp/runner", createdAt: sent,
+      }).returning();
+      const binding = { id: bindingId, companyId, agentId, operatorId, grantId: grant.id, status: "ready" as const, createdAt: sent };
       if (provider === "muse") {
         await db.insert(museAgentBindings).values({ ...binding, pairedAt: sent, receiverContactAt: sent, verifiedReplyAt: sent });
       } else {
@@ -674,10 +692,10 @@ describePostgres("heartbeat retry module database wiring", () => {
         contextSnapshot: { source: "issue.comment", issueId, commentId, wakeCommentId: commentId, wakeCommentIds: [commentId],
           conversationMode: true, conversationSessionGeneration: 0 },
       }).where(eq(heartbeatRuns.id, run.id)).returning();
-      const schedule = () => boundRetries().retries.scheduleBoundedRetryForRun(failed, externalAgent, { now: failedAt });
+      const schedule = (source = failed) => boundRetries().retries.scheduleBoundedRetryForRun(source, externalAgent, { now: failedAt });
       const children = () => db.select().from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.retryOfRunId, run.id)));
-      return { companyId, agentId, issueId, bindingId, commentId, failed, schedule, children };
+      return { companyId, agentId, issueId, bindingId, grantId: grant.id, commentId, failed, schedule, children };
     }
 
     it.each(["muse", "openai_dot", "claude_duet"] as const)("schedules one automatic %s retry for the original message", async provider => {
@@ -694,11 +712,95 @@ describePostgres("heartbeat retry module database wiring", () => {
       expect(queuedCommentIdsFromWakePayload(wakes[0].payload)).toEqual([commentId]);
     });
 
+    async function nativeChatRetry(provider: Parameters<typeof failedChat>[0]) {
+      const chat = await failedChat(provider);
+      expect(await chat.schedule()).toMatchObject({ outcome: "scheduled" });
+      const [child] = await chat.children();
+      expect(child.runnerProfileJson?.externalChatRetry).toBeDefined();
+      const startedAt = child.scheduledRetryAt!;
+      await db.update(heartbeatRuns).set({
+        status: "running", runtimeMode: "native", nativeIssueId: chat.issueId, nativeSessionId: randomUUID(), startedAt,
+        driverKind: provider === "muse" ? "muse_external" : provider === "openai_dot" ? "openai_dot_mcp" : "claude_duet_mcp",
+      }).where(eq(heartbeatRuns.id, child.id));
+      await db.update(agentWakeupRequests).set({ status: "claimed", claimedAt: startedAt })
+        .where(eq(agentWakeupRequests.runId, child.id));
+      async function attribution() {
+        const [run] = await chat.children();
+        const [issue] = await db.select().from(issues).where(eq(issues.id, chat.issueId));
+        const [binding] = provider === "muse"
+          ? await db.select().from(museAgentBindings).where(eq(museAgentBindings.id, chat.bindingId))
+          : await db.select().from(dotAgentBindings).where(eq(dotAgentBindings.id, chat.bindingId));
+        return {
+          direct: await isDirectOperatorChatMessage(db, binding, issue, run),
+          message: await readDirectOperatorChatMessage(db, binding, issue, run),
+        };
+      }
+      return { ...chat, child, attribution };
+    }
+
+    it.each(["muse", "openai_dot", "claude_duet"] as const)(
+      "attributes the native %s automation retry to the original operator message", async provider => {
+        const { attribution, commentId } = await nativeChatRetry(provider);
+        expect(await attribution()).toEqual({ direct: true, message: { id: commentId, plainText: true } });
+      },
+    );
+
+    it.each(["cancelled user wake", "changed sender", "revoked grant", "replacement grant", "binding generation",
+      "new session", "edited message", "grouped messages", "coalesced retry", "missing proof", "forged context", "Stop"] as const)(
+      "withholds direct chat attribution from a native retry after %s", async change => {
+        const { child, failed, bindingId, grantId, issueId, commentId, attribution } = await nativeChatRetry("muse");
+        const originalWake = eq(agentWakeupRequests.runId, failed.id);
+        const update = (patch: Partial<Run>) => db.update(heartbeatRuns).set(patch).where(eq(heartbeatRuns.id, child.id));
+        if (change === "cancelled user wake") await db.update(agentWakeupRequests).set({ status: "cancelled" }).where(originalWake);
+        if (change === "changed sender") await db.update(agentWakeupRequests).set({ requestedByActorId: "someone-else" }).where(originalWake);
+        if (change === "revoked grant") await db.update(mcpOauthGrants).set({ revokedAt: new Date() }).where(eq(mcpOauthGrants.id, grantId));
+        if (change === "replacement grant") {
+          const [grant] = await db.select().from(mcpOauthGrants).where(eq(mcpOauthGrants.id, grantId));
+          const [replacement] = await db.insert(mcpOauthGrants).values({ ...grant, id: randomUUID() }).returning();
+          await db.update(museAgentBindings).set({ grantId: replacement.id }).where(eq(museAgentBindings.id, bindingId));
+        }
+        if (change === "binding generation") await db.update(museAgentBindings).set({ generation: 2 }).where(eq(museAgentBindings.id, bindingId));
+        if (change === "new session") await db.update(issues).set({ conversationSessionGeneration: 1 }).where(eq(issues.id, issueId));
+        if (change === "edited message") await db.update(issueComments).set({ body: "A different request", updatedAt: new Date() })
+          .where(eq(issueComments.id, commentId));
+        if (change === "grouped messages") await update({ contextSnapshot: { ...child.contextSnapshot, wakeCommentIds: [randomUUID(), commentId] } });
+        if (change === "coalesced retry") await db.update(agentWakeupRequests).set({ coalescedCount: 1 }).where(eq(agentWakeupRequests.runId, child.id));
+        if (change === "missing proof") await update({ runnerProfileJson: null });
+        if (change === "forged context") await update({ runnerProfileJson: null,
+          contextSnapshot: { ...child.contextSnapshot, externalChatRetry: child.runnerProfileJson?.externalChatRetry } });
+        if (change === "Stop") await update({ resultJson: { operatorInterrupted: true } });
+        expect(await attribution()).toEqual({ direct: false, message: undefined });
+      },
+    );
+
+    it.each(["exact", "missing", "malformed", "mismatched"] as const)(
+      "checks the %s preparation receipt after the controller lease clears", async proof => {
+        const { failed, schedule, children } = await failedChat("muse");
+        const source = and(eq(heartbeatRuns.companyId, failed.companyId), eq(heartbeatRuns.id, failed.id));
+        const [released] = await db.update(heartbeatRuns).set({
+          controllerLeaseExpiresAt: null, startedAt: new Date(failed.startedAt!.getTime() + 1),
+          resultJson: sql`${heartbeatRuns.resultJson} - 'autoRetryDecisionPending'`,
+        }).where(source).returning();
+        if (proof !== "missing") {
+          expect(await recordLegacyPreparationSettlement(db, released, () => true)).toBe(true);
+          if (proof === "malformed") await db.update(heartbeatRuns).set({
+            legacyProcessSettlement: sql`${heartbeatRuns.legacyProcessSettlement} - 'adapterDispatched'`,
+          }).where(source);
+          if (proof === "mismatched") await db.update(heartbeatRuns).set({
+            legacyProcessSettlement: sql`${heartbeatRuns.legacyProcessSettlement} || jsonb_build_object('runId', ${randomUUID()}::text)`,
+          }).where(source);
+        }
+        const [current] = await db.select().from(heartbeatRuns).where(source);
+        expect(await schedule(current)).toMatchObject({ outcome: proof === "exact" ? "scheduled" : "not_scheduled" });
+        expect(await children()).toHaveLength(proof === "exact" ? 1 : 0);
+      },
+    );
+
     it.each(["Stop", "interruption", "missing proof", "native run", "provider event", "lost checkout", "changed owner",
       "new session", "edited message", "newer reply", "revocation", "coalesced wake", "provider work", "unknown dispatch",
-      "Stop hold", "fenced", "settled", "pending operation"] as const)(
+      "revoked grant", "foreign active lease", "Stop hold", "fenced", "settled", "pending operation"] as const)(
       "refuses a stale scheduler snapshot after %s", async change => {
-        const { schedule, children, failed, companyId, agentId, issueId, commentId, bindingId } =
+        const { schedule, children, failed, companyId, agentId, issueId, commentId, bindingId, grantId } =
           await failedChat(change === "settled" ? "openai_dot" : "muse");
         const runId = failed.id;
         const changeRun = (patch: Partial<Run>) => db.update(heartbeatRuns).set(patch).where(eq(heartbeatRuns.id, runId));
@@ -706,6 +808,7 @@ describePostgres("heartbeat retry module database wiring", () => {
         if (change === "Stop") await changeRun({ resultJson: { ...failed.resultJson, startupCancellation: { requested: true } } });
         if (change === "interruption") await changeRun({ resultJson: { ...failed.resultJson, operatorInterrupted: true } });
         if (change === "missing proof") await changeRun({ resultJson: { autoRetryDecisionPending: true } });
+        if (change === "foreign active lease") await changeRun({ controllerBootId: randomUUID() });
         if (change === "native run") await changeRun({ runtimeMode: "native" });
         if (change === "provider work") await changeRun({ resultJson: { ...failed.resultJson,
           executionRecovery: { kind: "bootstrap", providerWorkStarted: true } } });
@@ -715,6 +818,8 @@ describePostgres("heartbeat retry module database wiring", () => {
         if (change === "newer reply") await db.insert(issueComments).values({ companyId, issueId, authorUserId: operatorId, body: "Wait" });
         if (change === "revocation") await db.update(museAgentBindings).set({ status: "revoked", revokedAt: new Date() })
           .where(eq(museAgentBindings.id, bindingId));
+        if (change === "revoked grant") await db.update(mcpOauthGrants).set({ revokedAt: new Date() })
+          .where(eq(mcpOauthGrants.id, grantId));
         if (change === "provider event") await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: 1, eventType: "turn.accepted" });
         if (change === "lost checkout") await changeIssue({ executionRunId: null, checkoutRunId: null });
         if (change === "changed owner") await changeIssue({ conversationUserId: "new-owner" });

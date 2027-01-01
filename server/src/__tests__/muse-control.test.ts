@@ -93,7 +93,7 @@ describe("personal Muse control plane",()=>{
     return {...f,binding,ticket,oauth,client,verifier,input,authorizationUrl,tokenInput,tokens,subject};
   }
   registerMusePickupCases(async () => ({ db, ...await oauthFixture(true) }), oauthOrigin);
-  it.each(["recover", "exhaust", "stop preparing", "stop scheduled", "discard"] as const)("bounded Muse chat retry after a sandbox worker refusal (%s)", async action => {
+  it.each(["recover", "exhaust", "stop preparing", "stale Stop", "stop scheduled", "discard", "grant revoked", "repaired before claim"] as const)("bounded Muse chat retry after a sandbox worker refusal (%s)", async action => {
     const { company, agent, operatorId, binding } = await oauthFixture(true);
     const companyId = company.id, agentId = agent.id;
     const settings = instanceSettingsService(db);
@@ -153,16 +153,30 @@ describe("personal Muse control plane",()=>{
         return;
       }
       if (action !== "exhaust") {
-        if (action === "stop scheduled") await stop(retry.id);
-        else await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, comment.id));
+        if (action === "stale Stop") {
+          await expect(stop(failed.id)).rejects.toMatchObject({ status: 409, details: { code: "chat_retry_stop_target_changed" } });
+          expect((await runs())[1]).toMatchObject({ id: retry.id, status: "scheduled_retry" });
+          await stop(retry.id);
+        } else if (action === "stop scheduled") await stop(retry.id);
+        else if (action === "grant revoked") {
+          await db.update(mcpOauthGrants).set({ revokedAt: new Date() }).where(eq(mcpOauthGrants.id, binding.grantId!));
+        } else if (action === "repaired before claim") {
+          expect((await promote()).runIds).toEqual([retry.id]);
+          await db.update(bindings).set({ generation: binding.generation + 1 }).where(eq(bindings.id, binding.id));
+        } else await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, comment.id));
         await promote();
         await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
         await heartbeat.drainActiveRunExecutions();
         expect(await runs()).toMatchObject([{ status: "failed" }, { status: "cancelled", startedAt: null }]);
         expect((await promote()).runIds).not.toContain(retry.id);
+        if (action === "grant revoked" || action === "repaired before claim") {
+          expect((await runs())[1].errorCode).toBe("agent_interaction_delivery_denied");
+          expect(await db.select().from(assignments).where(eq(assignments.bindingId, binding.id))).toHaveLength(0);
+        }
         return;
       }
       for (let i = 0; i < 2; i++) {
+        if (i === 1) await expect(stop(failed.id)).rejects.toMatchObject({ status: 409 });
         const results = await Promise.all([promote(), promote()]);
         expect(results.flatMap(result => result.runIds)).toEqual([(await runs())[i + 1].id]);
         await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
@@ -171,6 +185,7 @@ describe("personal Muse control plane",()=>{
       expect((await runs()).map(run => [run.status, run.scheduledRetryAttempt])).toEqual([
         ["failed", 0], ["failed", 1], ["failed", 2],
       ]);
+      await expect(stop(failed.id)).resolves.toMatchObject({ id: failed.id, status: "failed" });
       expect(control.call).not.toHaveBeenCalled();
       expect(await db.select().from(assignments).where(eq(assignments.bindingId, binding.id))).toHaveLength(0);
     } finally {

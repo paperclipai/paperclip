@@ -1,4 +1,4 @@
-import { canRetryExternalChatPreparation, isExternalChatPreparationFailure, requiresExternalRetryFence } from "../../modules/external-agents/index.js";
+import { externalChatPreparationProof, isExternalChatPreparationFailure, requiresExternalRetryFence } from "../../modules/external-agents/index.js";
 import { isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
 import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
@@ -1038,6 +1038,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
 
     const scheduleResult = await db.transaction(
       async (tx): Promise<ScheduledRetryTransactionResult> => {
+        let chatRetry: Awaited<ReturnType<typeof externalChatPreparationProof>> = null;
         // All automatic failure paths share the same predecessor claim. A
         // duplicate monitor, restart sweep or wake must reuse its successor.
         if (
@@ -1068,7 +1069,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               run: existing,
               reusedExisting: true,
             };
-          if (retryExternalChatSetup && (responsibleUserId !== run.responsibleUserId || !await canRetryExternalChatPreparation(tx, run, agent))) {
+          if (retryExternalChatSetup && responsibleUserId === run.responsibleUserId) {
+            chatRetry = await externalChatPreparationProof(tx, run, agent);
+          }
+          if (retryExternalChatSetup && !chatRetry) {
             return {
               outcome: "not_scheduled", issueId, errorCode: "external_chat_preparation_unconfirmed",
               reason: "Paperclip could not confirm that this chat still needs a retry and no external work started.",
@@ -1418,6 +1422,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             status: "scheduled_retry",
             wakeupRequestId: wakeupRequest.id,
             contextSnapshot: retryContextSnapshot,
+            ...(chatRetry ? { runnerProfileJson: { externalChatRetry: chatRetry } } : {}),
             ...(hasConversationContinuationPolicy(run.resultJson)
               ? { resultJson: { conversationContinuation: CONVERSATION_CONTINUATION_POLICY } } : {}),
             responsibleUserId,
