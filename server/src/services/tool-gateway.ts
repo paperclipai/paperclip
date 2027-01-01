@@ -13821,6 +13821,18 @@ export function createToolGatewayService(
   const reviewExpiry = toolReviewExpiryService(db, async expired => {
     void emitConnectionInvoked(db, expired.invocationId);
     await reflectToolActionInteractionLifecycle(expired);
+  }, async (rows, { companyId, issueId }) => {
+    await logActivity(db, {
+      companyId, actorType: "system", actorId: "tool-gateway",
+      action: "issue.thread_interaction_updated", entityType: "issue", entityId: issueId,
+      details: { executionStatus: "expired", interactions: rows.map(({ interactionId, actionRequestId }) =>
+        ({ interactionId, actionRequestId })) },
+    });
+    await Promise.all(rows.map(({ actionRequestId, invocationId }) => {
+      void emitConnectionInvoked(db, invocationId);
+      return options.onToolActionSettled?.(actionRequestId).catch(() =>
+        logger.warn({ actionRequestId }, "Tool review continuation will be retried"));
+    }));
   });
 
   return {

@@ -1,4 +1,6 @@
 import { and, asc, eq, gt, inArray, isNull, isNotNull, lte, or, sql } from "drizzle-orm";
+import { inUuidArray, textAsUuid } from "../database-id-filter.js";
+import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { unionAll } from "drizzle-orm/pg-core";
 import { issueThreadInteractions, toolActionRequests, toolInvocations, type Db } from "@paperclipai/db";
 import { notifyToolReviewChange, writeToolReviewChange } from "./tool-review-work-notifications.js";
@@ -10,7 +12,8 @@ export function toolReviewExpiryService(db: Db, onExpired: (input: {
   status: "expired";
   errorCode: string;
   errorMessage: string;
-}) => Promise<void>) {
+}) => Promise<void>, onCardsExpired: (rows: { actionRequestId: string; invocationId: string; interactionId: string }[],
+  scope: { companyId: string; issueId: string }) => Promise<void>) {
   const pending = eq(toolActionRequests.status, "pending");
   const waiting = and(eq(toolActionRequests.status, "approved"),
     sql`exists (select 1 from ${toolInvocations} where ${toolInvocations.id} = ${toolActionRequests.invocationId}
@@ -33,8 +36,8 @@ export function toolReviewExpiryService(db: Db, onExpired: (input: {
       errorCode: string; errorMessage: string;
     }) {
       const { companyId, issueId, agentId, errorCode, errorMessage } = input;
-      const expired = await db.transaction(async tx => {
-        const rows = await tx.select({
+      const candidates = await db.select({
+          interactionId: issueThreadInteractions.id,
           actionRequestId: toolActionRequests.id, invocationId: toolInvocations.id,
           signedArguments: toolActionRequests.signedArguments, toolName: toolInvocations.toolName,
         }).from(toolActionRequests)
@@ -50,22 +53,42 @@ export function toolReviewExpiryService(db: Db, onExpired: (input: {
             eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
             eq(issueThreadInteractions.kind, "request_confirmation"), eq(issueThreadInteractions.status, "pending"),
             eq(issueThreadInteractions.sourceRunId, toolInvocations.runId),
-            sql`${issueThreadInteractions.payload}->'toolAction'->>'actionRequestId' = ${toolActionRequests.id}::text`,
-          )).orderBy(asc(toolActionRequests.id)).for("update");
-        const matches = rows.filter(input.matches);
-        if (!matches.length) return [];
-        const now = new Date();
+            eq(toolActionRequests.id, textAsUuid(sql`${issueThreadInteractions.payload}->'toolAction'->>'actionRequestId'`)),
+          ));
+      const matches = candidates.filter(input.matches);
+      if (!matches.length) return;
+      const cards = matches.map(row => row.interactionId);
+      const now = new Date();
+      await db.transaction(async tx => {
+        // Match human decision order. Roll back the batch if a decision won the race.
+        const locked = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions)
+          .where(and(inUuidArray(issueThreadInteractions.id, cards), eq(issueThreadInteractions.companyId, companyId),
+            eq(issueThreadInteractions.issueId, issueId), eq(issueThreadInteractions.status, "pending")))
+          .orderBy(asc(issueThreadInteractions.id)).for("update");
+        if (locked.length !== matches.length) throw new Error("Review cards changed during expiry");
         await notifyToolReviewChange(tx, companyId);
-        await tx.update(toolActionRequests).set({ status: "expired", resolvedAt: now, updatedAt: now })
-          .where(inArray(toolActionRequests.id, matches.map(row => row.actionRequestId)));
-        await tx.update(toolInvocations).set({ status: "failed", approvalState: "expired",
-          errorCode, errorMessage, completedAt: now, updatedAt: now })
-          .where(inArray(toolInvocations.id, matches.map(row => row.invocationId)));
-        return matches;
+        await notifyChatRunMilestones(tx, { companyId, issueId });
+        const requests = await tx.update(toolActionRequests).set(expiredRequest(now))
+          .where(and(pending, eq(toolActionRequests.companyId, companyId), eq(toolActionRequests.issueId, issueId),
+            eq(toolActionRequests.requestedByAgentId, agentId), isNull(toolActionRequests.approvalId),
+            inUuidArray(toolActionRequests.interactionId, cards),
+            inUuidArray(toolActionRequests.id, matches.map(row => row.actionRequestId))))
+          .returning({ id: toolActionRequests.id });
+        if (requests.length !== matches.length) throw new Error("Review requests changed during expiry");
+        const invocations = await tx.update(toolInvocations).set(expiredInvocation(now, errorCode, errorMessage))
+          .where(and(eq(toolInvocations.companyId, companyId), eq(toolInvocations.status, "awaiting_approval"),
+            eq(toolInvocations.approvalState, "pending"),
+            inUuidArray(toolInvocations.id, matches.map(row => row.invocationId))))
+          .returning({ id: toolInvocations.id });
+        if (invocations.length !== matches.length) throw new Error("Review invocations changed during expiry");
+        await tx.update(issueThreadInteractions).set({
+          status: "expired", resolvedAt: now, updatedAt: now,
+          result: { version: 1, outcome: "stale_target", toolAction: {
+            version: 1, status: "expired", errorCode, errorMessage, resultSummary: null, updatedAt: now.toISOString(),
+          } } as NonNullable<typeof issueThreadInteractions.$inferInsert.result>,
+        }).where(and(eq(issueThreadInteractions.companyId, companyId), inUuidArray(issueThreadInteractions.id, cards)));
       });
-      for (const { actionRequestId, invocationId } of expired) {
-        await onExpired({ actionRequestId, invocationId, status: "expired", errorCode, errorMessage });
-      }
+      await onCardsExpired(matches, { companyId, issueId });
     },
     sweep,
     sweepForCompany: (companyId: string) => sweep(new Date(), companyId, 1),
@@ -101,13 +124,12 @@ export function toolReviewExpiryService(db: Db, onExpired: (input: {
           : "The approval request expired before a decision.";
         const changed = await writeToolReviewChange(db, row.companyId, async tx => {
           const [updated] = await tx.update(toolActionRequests)
-            .set({ status: "expired", resolvedAt: now, updatedAt: now }).where(and(
+            .set(expiredRequest(now)).where(and(
               eq(toolActionRequests.id, row.id), eq(toolActionRequests.status, row.status),
               eq(toolActionRequests.updatedAt, row.updatedAt),
             )).returning({ id: toolActionRequests.id });
           if (!updated) return false;
-          await tx.update(toolInvocations).set({ status: "failed", errorCode, errorMessage,
-            completedAt: now, updatedAt: now }).where(eq(toolInvocations.id, row.invocationId));
+          await tx.update(toolInvocations).set(expiredInvocation(now, errorCode, errorMessage)).where(eq(toolInvocations.id, row.invocationId));
           return true;
         });
         if (changed) await onExpired({ actionRequestId: row.id, invocationId: row.invocationId,
@@ -119,4 +141,12 @@ export function toolReviewExpiryService(db: Db, onExpired: (input: {
     }
     return { scanned };
   }
+}
+
+function expiredRequest(now: Date) {
+  return { status: "expired", resolvedAt: now, updatedAt: now } as const;
+}
+
+function expiredInvocation(now: Date, errorCode: string, errorMessage: string) {
+  return { status: "failed", approvalState: "expired", errorCode, errorMessage, completedAt: now, updatedAt: now } as const;
 }
