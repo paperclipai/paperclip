@@ -182,6 +182,12 @@ missing discovery document. See [OpenAI's authentication guidance](https://devel
 
 ## Assignment protocol
 
+Each Dot event worker can send callbacks for two different bindings at once.
+The worker keeps one callback in flight per binding, even if the binding has
+multiple subscriptions. A slow receiver can still delay other work when both
+slots are busy. The worker waits for active deliveries on shutdown and checks
+the durable queue again on startup.
+
 Events contain mailbox references. A successful webhook only records delivery.
 If an assignment still needs acceptance 45 seconds after delivery, Paperclip
 can send one reminder with a fresh mailbox cursor for the same assignment.
