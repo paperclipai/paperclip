@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { configure } from "../commands/configure.js";
+import { configure, preserveAuthSecuritySettings } from "../commands/configure.js";
 import type { PaperclipConfig } from "../config/schema.js";
 
 const ORIGINAL_EXIT_CODE = process.exitCode;
@@ -70,6 +70,17 @@ function writeBaseConfig(configPath: string) {
 }
 
 describe("configure command", () => {
+  it("preserves the existing sign-up restriction when server settings change", () => {
+    const nextAuth = { baseUrlMode: "auto" as const, disableSignUp: false };
+
+    expect(
+      preserveAuthSecuritySettings(
+        { baseUrlMode: "auto", disableSignUp: true },
+        nextAuth,
+      ),
+    ).toEqual({ ...nextAuth, disableSignUp: true });
+  });
+
   it("sets a failing exit code for unknown sections", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-configure-"));
     const configPath = path.join(root, "config.json");

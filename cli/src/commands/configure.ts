@@ -9,6 +9,7 @@ import {
 } from "../config/store.js";
 import {
   findPaperclipConfigKeyWarnings,
+  type AuthConfig,
   type PaperclipConfig,
 } from "../config/schema.js";
 import { ensureLocalSecretsKeyFile } from "../config/secrets-key.js";
@@ -36,6 +37,16 @@ const SECTION_LABELS: Record<Section, string> = {
   storage: "Storage",
   secrets: "Secrets",
 };
+
+export function preserveAuthSecuritySettings(
+  currentAuth: Partial<AuthConfig> | undefined,
+  nextAuth: AuthConfig,
+): AuthConfig {
+  return {
+    ...nextAuth,
+    disableSignUp: currentAuth?.disableSignUp ?? nextAuth.disableSignUp,
+  };
+}
 
 function defaultConfig(): PaperclipConfig {
   const instanceId = resolvePaperclipInstanceId();
@@ -186,7 +197,7 @@ export async function configure(opts: {
             currentAuth: config.auth,
           });
           config.server = server;
-          config.auth = auth;
+          config.auth = preserveAuthSecuritySettings(config.auth, auth);
         }
         break;
       case "storage":
