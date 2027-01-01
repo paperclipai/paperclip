@@ -874,18 +874,19 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
     if (actor.actorType === "agent" && actor.actorId !== current.originAgentId) throw forbidden("Only the origin agent may cancel");
     const selfCancellation = actor.actorType === "agent" && actor.actorId === current.originAgentId;
     if (current.status === "cancelled") {
-      if (!selfCancellation) await continuations.deliver(current.id);
+      await continuations.deliver(current.id);
       return (await get(id))!;
     }
     // A person who withdraws an out-of-date decision (PAP-749) is recorded as
     // its closer, with the reason, so history can say who withdrew it.
     const reason = options.reason?.trim() || null;
-    const byUser = actor.actorType === "user" ? { decidedByUserId: actor.actorId, decidedAt: new Date() } : {};
-    const [updated] = await writeDecisionChange(db, async tx => tx.update(decisions).set({ status: "cancelled", ...byUser, updatedAt: new Date(), metadata: { ...current.metadata,
+    const cancelledAt = new Date();
+    const byUser = actor.actorType === "user" ? { decidedByUserId: actor.actorId, decidedAt: cancelledAt } : {};
+    const [updated] = await writeDecisionChange(db, async tx => tx.update(decisions).set({ status: "cancelled", ...byUser, updatedAt: cancelledAt, metadata: { ...current.metadata,
       ...(reason ? { cancelReason: reason } : {}),
       ...(current.continuationPolicy === "wake_origin_agent" ? {
         continuationPending: !selfCancellation,
-        ...(selfCancellation ? { continuationSkippedAt: new Date().toISOString() } : {}),
+        ...(selfCancellation ? { continuationSkippedAt: cancelledAt.toISOString() } : {}),
       } : {}) } }).where(and(eq(decisions.id, id), eq(decisions.status, "open"))).returning(), { companyId: current.companyId, sourceId: id });
     if (!updated) throw conflict("decision_already_resolved", { code: "decision_already_resolved" });
     const details = { ...(reason ? { reason } : {}), ...options.activityDetails };
