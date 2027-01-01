@@ -132,6 +132,7 @@ export type StalenessDecision =
     };
 
 export type QueuedRunFacts = {
+  approvalExecutorContinuation?: boolean;
   pendingResponse?: "interaction" | "approval" | null;
   continuesNoWorkRunOnBlockedTask?: boolean;
   /** Rechecked for automatic native replacements immediately before dispatch. */
@@ -617,9 +618,10 @@ export function decideQueuedRunStaleness(
     };
   }
 
-  if (facts.retryReasonKind === "native_safe_replacement" && facts.dependenciesBlocked && !facts.continuesNoWorkRunOnBlockedTask) {
+  if (facts.dependenciesBlocked && (facts.approvalExecutorContinuation ||
+      (facts.retryReasonKind === "native_safe_replacement" && !facts.continuesNoWorkRunOnBlockedTask))) {
     return { stale: true, errorCode: "issue_dependencies_blocked",
-      reason: "Cancelled because issue dependencies became blocked before replacement dispatch",
+      reason: "Cancelled because issue dependencies became blocked before automatic dispatch",
       details: { issueId: facts.issueId,
         unresolvedBlockerIssueIds: facts.dependenciesBlocked.unresolvedBlockerIssueIds,
         unresolvedBlockerCount: facts.dependenciesBlocked.unresolvedBlockerCount } };
