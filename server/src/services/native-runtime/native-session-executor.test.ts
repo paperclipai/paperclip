@@ -20510,7 +20510,7 @@ describe("native session bounded recovery", () => {
       wrapped.update = ((table: unknown) => ({ set: (values: Record<string, unknown>) => {
         const update = tx.update(table as never).set(values);
         return values.failureDetail ? { where: () => ({ returning: async () => [] }) } : update;
-      } })) as Db["update"];
+      } })) as unknown as Db["update"];
       wrapped.select = ((...args: Parameters<Db["select"]>) => {
         const select = tx.select(...args);
         return { from: (table: unknown) => {
@@ -20518,9 +20518,9 @@ describe("native session bounded recovery", () => {
           return Object.assign(query, { innerJoin: () => query,
             catch: (handler: (error: unknown) => unknown) => Promise.resolve(query).catch(handler) });
         } };
-      }) as Db["select"];
+      }) as unknown as Db["select"];
       return operation(wrapped);
-    }) } as Db;
+    }) } as unknown as Db;
     state.execute.mockReset().mockRejectedValueOnce(failure);
     await expect(executePaperclipNativeSession({ db, execution, runnerInstanceId: "runner", outputSecrets: [secret],
       onLog: async (_stream, text) => { logs.push(text); }, onEvent: async event => { events.push(event); },
