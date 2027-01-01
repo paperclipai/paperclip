@@ -119,7 +119,6 @@ export type AttentionSourceLaneOptions = {
   dismissals: ReadonlyMap<string, unknown>;
   timing: AttentionReadTiming;
   summaryOnly: boolean;
-  countsOnly: boolean;
   includeQueues: boolean;
   includeApprovals: boolean;
   includeAllSources: boolean;
@@ -656,7 +655,7 @@ async function loadReviewAndInteractionPreLane(
 }
 
 export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptions) {
-  const { readDb, companyId, readCondition, countsOnly, includeApprovals, includeAllSources, timing } = options;
+  const { readDb, companyId, readCondition, includeApprovals, includeAllSources, timing } = options;
 
   return timing.time("sources", async () => {
     const idleExternalChatIssueIdsPromise: Promise<readonly string[]> = includeApprovals || includeAllSources
@@ -820,7 +819,7 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
             if (!terminalBlockerRequiresAttention(blockerAttention)) return [];
             const terminalIssueId = blockerAttention.terminalBlockerIssueId;
             if (!terminalIssueId) return [];
-            if (terminalIssueId === issue.id && (countsOnly || usedFastBlockedOrder)) return [];
+            if (terminalIssueId === issue.id && usedFastBlockedOrder) return [];
             return [terminalIssueId];
           })
         : [];
@@ -858,7 +857,7 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
         for (const recovery of pre.recoveryRows) {
           sharedExecutionIssueIds.push(recovery.sourceIssueId, recovery.recoveryIssueId);
         }
-        if (!countsOnly && !usedFastBlockedOrder) {
+        if (!usedFastBlockedOrder) {
           for (const issue of blockedIssues) sharedExecutionIssueIds.push(issue.id);
         }
         for (const issueId of terminalBlockerIssueIds) sharedExecutionIssueIds.push(issueId);

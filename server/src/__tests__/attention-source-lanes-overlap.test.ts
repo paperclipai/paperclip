@@ -181,7 +181,6 @@ describe("loadAttentionSourceLanes early overlap", () => {
       dismissals: new Map(),
       timing: createAttentionReadTiming(),
       summaryOnly: true,
-      countsOnly: true,
       includeQueues: false,
       includeApprovals: true,
       includeAllSources: true,
