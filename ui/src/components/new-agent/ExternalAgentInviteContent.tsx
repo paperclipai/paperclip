@@ -7,7 +7,7 @@ import { agentDetailHref } from "@/pages/agent-detail-navigation";
 import { ArrowLeft, Bot, Check, Circle, CircleAlert, Loader2 } from "lucide-react";
 import { AdapterMark } from "../AdapterMark";
 import { AgentSetupPrompt } from "../AgentSetupPrompt";
-import { DotManualPairingGuide } from "../DotManualPairingGuide";
+import { DotManualPairingGuide, DotVerificationPrompt } from "../DotManualPairingGuide";
 import { Button } from "../ui/button";
 import { DialogDescription, DialogTitle } from "../ui/dialog";
 import { dotReconnect, dotSubscriptionRenewal, type DotVerification } from "@/lib/dot-setup-prompt";
@@ -217,6 +217,8 @@ export function ExternalAgentInviteContent({
   const expired = dot && connection.problem === "subscription_expired";
   const dotUnavailable = dot && connection.problem === "connection_unavailable";
   const connecting = dot && connection.phase !== "waiting";
+  const verifyConnectedDot = dot && dotResourceUrl && connection.phase === "connected" && !connection.problem
+    && dotVerification !== "operator_required" ? dotVerification : undefined;
   const dotNeedsPrompt = dot && (connection.problem === "prompt_unavailable" || connection.problem === "prompt_missing" || connection.problem === "prompt_expiry_invalid");
   const progressLabel = connection.problem === "agent_unavailable" ? "Agent unavailable"
     : connection.problem === "offline" ? "Updates paused"
@@ -250,6 +252,7 @@ export function ExternalAgentInviteContent({
               : connection.problem === "agent_unavailable" ? "Your Dot is connected. This agent must be available in Paperclip before it can receive assignments."
               : connection.phase === "finishing" ? "Your Dot has connected and confirmed task updates. Paperclip is preparing it for assignments."
               : connection.problem === "event_timeout" ? "Your Dot is connected. The last test event expired."
+              : verifyConnectedDot ? "Paperclip access is authorized. Send the verification prompt in your Dot conversation with the private plugin attached."
               : connecting ? "Your Dot has connected. We’re checking that task updates can travel both ways."
               : dotNeedsPrompt ? "Finish connecting your Dot in ChatGPT."
               : dot ? "Copy the setup prompt and send it to your Dot in ChatGPT. If Dot needs help adding the plugin, follow the manual steps below."
@@ -292,7 +295,7 @@ export function ExternalAgentInviteContent({
         </>
         : dotReconnectAgentId ? null
         : busy && !prompt && connection.phase === "waiting" && !(dot && dotResourceUrl) ? <p role="status" className="text-sm text-muted-foreground">Preparing your invitation…</p> : dot ? <>
-        {!expired && !dotUnavailable && connection.problem !== "event_timeout" && connection.phase !== "ready" && connection.phase !== "finishing" && dotResourceUrl &&
+        {!verifyConnectedDot && !expired && !dotUnavailable && connection.problem !== "event_timeout" && connection.phase !== "ready" && connection.phase !== "finishing" && dotResourceUrl &&
           <DotManualPairingGuide resourceUrl={dotResourceUrl} connected={connecting} verification={dotVerification} />}
         <div className="border-t pt-6"><DotConnectionChecks state={connection} />
           {connection.phase === "waiting" && <p className="mt-4 text-xs text-muted-foreground">Dot uses your OpenAI account. Provider usage and cost aren’t reported to Paperclip.</p>}</div>
@@ -319,6 +322,7 @@ export function ExternalAgentInviteContent({
           : <Button asChild><a href="https://muse.ai" target="_blank" rel="noopener noreferrer">Open Muse</a></Button>
         : dotReconnectAgentId ? <Button asChild><Link to={agentDetailHref(dotReconnectAgentId, "runtime")} onClick={onClose}>Open Runtime settings</Link></Button>
         : dotUnavailable ? <Button disabled={busy} onClick={onRetry}>Refresh connection</Button>
+        : verifyConnectedDot ? <DotVerificationPrompt key={`${verifyConnectedDot.bindingId}:${verifyConnectedDot.generation}`} target={verifyConnectedDot} align="end" />
         : connecting ? <Button disabled aria-live="polite">
           {!connection.problem && <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
           {progressLabel}

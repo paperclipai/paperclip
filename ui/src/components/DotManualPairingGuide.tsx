@@ -3,18 +3,22 @@ import { useQueryClient } from "@tanstack/react-query";
 import { dotInvitationsApi } from "../api/dotInvitations";
 import { dotConnectionKey } from "../lib/dot-connection-query";
 import { dotTestExpired, dotVerificationPrompt, dotVerificationTarget, type DotVerification, type DotVerificationTarget } from "../lib/dot-setup-prompt";
+import { cn } from "../lib/utils";
 import { AgentSetupPrompt } from "./AgentSetupPrompt";
 import { CopyText } from "./CopyText";
 
-function VerificationPrompt({ target }: { target: DotVerificationTarget }) {
+export function DotVerificationPrompt({ target, align, className }: {
+  target: DotVerificationTarget; align?: "end"; className?: string;
+}) {
   const client = useQueryClient();
   const [blocked, setBlocked] = useState(false);
   const { companyId, agentId, userId, bindingId, generation } = target;
-  return <div className="mt-3 space-y-2">
+  return <div className={cn("min-w-0 space-y-2", className)}>
     <AgentSetupPrompt
       label="Copy verification prompt"
       title="Verify task updates"
       description="Send this to your Dot with the connected plugin attached."
+      align={align}
       agent={{ name: "Dot", src: "/brands/adapters/openai-dot.svg" }}
       prompt={dotVerificationPrompt(target)}
       validatePrompt={async () => {
@@ -58,10 +62,11 @@ export function DotManualPairingGuide({ resourceUrl, connected, verification }: 
         </li>
       </ol>}
       <p className="mt-3 text-muted-foreground">
-        Open your Dot conversation and attach the plugin if needed. If you sent the setup prompt, ask Dot to finish it.
+        {connected ? "Open your Dot conversation and attach the plugin if needed. If you sent the setup prompt, ask Dot to finish it."
+          : "After you allow access, return here for the verification prompt."}
         {verification && " Otherwise, send this prompt to verify task updates."}
       </p>
-      {connected && verification && <VerificationPrompt key={`${verification.bindingId}:${verification.generation}`} target={verification} />}
+      {connected && verification && <DotVerificationPrompt key={`${verification.bindingId}:${verification.generation}`} target={verification} className="mt-3" />}
     </details>
   );
 }

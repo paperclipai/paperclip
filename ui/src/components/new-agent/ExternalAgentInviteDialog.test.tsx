@@ -334,13 +334,13 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     await client.invalidateQueries({ queryKey: ["dot-binding", "company-1", "agent-1"] });
     await flushReact();
 
-    const finishingGuide = document.querySelector<HTMLDetailsElement>("[role=dialog] details");
-    expect(finishingGuide?.open).toBe(true);
-    expect(finishingGuide?.textContent).toContain("attach the plugin if needed");
-    expect(finishingGuide?.textContent).not.toContain("Enter the one-use code");
-    expect(document.querySelector('button[aria-label="Copy setup prompt"]')).toBeNull();
-    const finish = finishingGuide?.querySelector<HTMLButtonElement>('button[aria-label="Copy verification prompt"]');
+    const footer = button("Back")?.parentElement?.parentElement;
+    const finish = footer?.querySelector<HTMLButtonElement>('button[aria-label="Copy verification prompt"]');
     expect(finish).toBeTruthy();
+    expect(document.body.textContent).toContain("Send the verification prompt in your Dot conversation with the private plugin attached");
+    expect(document.body.textContent).not.toContain("Enter the one-use code");
+    expect(document.querySelector('button[aria-label="Copy setup prompt"]')).toBeNull();
+    expect(copyTextToClipboard).not.toHaveBeenCalled();
     flushSync(() => finish!.click());
     await vi.waitFor(() => expect(copyTextToClipboard).toHaveBeenCalledOnce());
     const prompt = vi.mocked(copyTextToClipboard).mock.calls[0]![0];
