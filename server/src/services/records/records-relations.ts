@@ -33,6 +33,7 @@ import {
   hydrateCompanyRecordDetailInTx,
   loadActiveColumnsForDatabase,
 } from "./records-hydrate.js";
+import { isGenerationCurrent } from "./records-generation.js";
 import { reconcileDependentsForEntityInTx } from "../coordination/evaluation.js";
 import { loadOneHopRelationsInTx, onRecordPatchedInTx } from "../coordination/index.js";
 import {
@@ -720,7 +721,7 @@ export async function modifyRecordRelationsInTx(params: {
 
   if (
     input.expectedGeneration !== undefined &&
-    recordRow.generation !== input.expectedGeneration
+    !(await isGenerationCurrent(tx, recordRow, input.expectedGeneration))
   ) {
     const currentDetail = await hydrateCompanyRecordDetailInTx({
       tx,

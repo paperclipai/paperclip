@@ -1,5 +1,6 @@
-import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import {
+  documentAnnotationThreads,
   documentRevisions,
   documents,
   heartbeatRuns,
@@ -36,6 +37,7 @@ import {
 import { notFound } from "../../errors.js";
 import { authorizationService, issueReadSqlCondition } from "../authorization.js";
 import { assertLowTrustTaskWriteAllowed } from "../low-trust-privacy.js";
+import { remapOpenThreads } from "../document-annotation-remap.js";
 import { prepareDocumentRevisionStorageInTx } from "../document-revision-delta.js";
 import {
   assertDatabasePermission,
@@ -475,7 +477,7 @@ export async function hydrateCompanyRecordDetailInTx(params: {
   });
 }
 
-async function resolveValidRunIdInTx(
+export async function resolveValidRunIdInTx(
   tx: DbOrTx,
   companyId: string,
   runId: string | null | undefined,
@@ -496,6 +498,7 @@ export async function upsertRecordDocumentInTx(params: {
   title: string;
   body: string;
   changeSummary?: string | null;
+  contributorUserIds?: string[];
   actor?: RecordServiceActor;
 }): Promise<{
   documentId: string;
@@ -619,6 +622,7 @@ export async function upsertRecordDocumentInTx(params: {
       changeSummary: changeSummary ?? null,
       createdByAgentId: actor?.agentId ?? null,
       createdByUserId: actor?.userId ?? null,
+      contributorUserIds: params.contributorUserIds?.length ? params.contributorUserIds : null,
       createdByRunId,
       createdAt: now,
     })
@@ -637,6 +641,12 @@ export async function upsertRecordDocumentInTx(params: {
     })
     .where(eq(documents.id, existingDoc.id))
     .returning();
+  await remapOpenThreads(tx, isNotNull(documentAnnotationThreads.recordId), {
+    documentId: existingDoc.id,
+    nextRevisionId: revision!.id,
+    nextRevisionNumber,
+    nextBody: body,
+  });
 
   return {
     documentId: updatedDoc!.id,

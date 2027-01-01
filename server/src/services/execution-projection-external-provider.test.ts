@@ -487,8 +487,8 @@ const now = new Date("2026-10-13T18:36:00Z");
     },
   );
 
-  it("warns about ongoing Duet work only after an accepted assignment expires", async () => {
-    const { runId, issueId, assignmentId } = await fixture("claude_duet");
+  it.each(["openai_dot", "grok_bot", "claude_duet"] as const)("warns about ongoing %s work only after an accepted assignment expires", async provider => {
+    const { runId, issueId, assignmentId } = await fixture(provider);
     const [issue] = await db.update(issues).set({ status: "blocked", executionRunId: null })
       .where(eq(issues.id, issueId)).returning();
     const finishedAt = new Date(Date.now() - 300_000);
@@ -506,12 +506,12 @@ const now = new Date("2026-10-13T18:36:00Z");
       bindingId: assignment!.bindingId, bindingGeneration: assignment!.bindingGeneration, kind: "authority_revoked",
       sourceEventId: randomUUID(), references: { externalStopConfirmed: false } }).returning();
     const failed = await read();
-    expect(failed).toMatchObject({ state: "failed", observedRunId: runId, canRetry: true, expiredAcceptedAssignment: "claude_duet" });
+    expect(failed).toMatchObject({ state: "failed", observedRunId: runId, canRetry: true, expiredAcceptedAssignment: provider });
     expect(JSON.stringify(failed)).not.toContain("private provider detail");
     await db.update(dotMailboxItems).set({ references: { externalStopConfirmed: true } }).where(eq(dotMailboxItems.id, receipt!.id));
     expect((await read())?.expiredAcceptedAssignment).toBeUndefined();
     await db.delete(dotMailboxItems).where(eq(dotMailboxItems.id, receipt!.id));
-    expect((await read())?.expiredAcceptedAssignment).toBe("claude_duet");
+    expect((await read())?.expiredAcceptedAssignment).toBe(provider);
     await db.update(nativeRunFinalizations).set({ failureDetail: { ...failureDetail, successorRunId: randomUUID() } })
       .where(eq(nativeRunFinalizations.runId, runId));
     expect((await read())?.expiredAcceptedAssignment).toBeUndefined();
