@@ -1015,6 +1015,13 @@ impl AcpxProviderSession {
             }
             return Ok(None);
         };
+        // A disarm or a new controller turn can cross one of these in flight.
+        // It is display-only, so outside the wait it is dropped, never an error.
+        if crate::acpx_event_scope::is_turnless_workflow_update(&event)
+            && (!awaited || self.state.active_turn_id().is_some())
+        {
+            return Ok(Some((Vec::new(), None)));
+        }
         let mut terminal_goal = None;
         if disconnected
             && event.event_type == GeneratedAcpxSidecarEventType::RuntimeTurnTerminal
@@ -1242,7 +1249,7 @@ impl AcpxProviderSession {
                     && self.state.active_turn_id() == Some(turn_id.as_str());
                 self.quiet_turn_observed = self.completed_turn_observed
                     && terminal_quiet
-                    && self.config.agent == "claude"
+                    && self.config.mode.as_deref() != Some("swarm")
                     && self.cancelled_turn_id.as_deref() != Some(turn_id.as_str());
             }
         }

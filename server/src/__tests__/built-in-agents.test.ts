@@ -7,6 +7,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { agentHarnessType } from "@paperclipai/shared";
 import { and, eq, sql } from "drizzle-orm";
 import {
   activityLog,
@@ -691,6 +692,32 @@ describeEmbeddedPostgres("built-in agents", () => {
         adapterConfig: { provider: "codex", model: "gpt-5.4" },
       },
     });
+  });
+
+  // OpenCode has no default model, so a built-in that copies the company's harness has none until a person picks one.
+  it("creates a built-in that still needs setup when the company only uses OpenCode", async () => {
+    const companyId = await seedCompany({ requireApproval: false });
+    await db.insert(agents).values({
+      companyId, name: "CEO", role: "ceo", status: "idle",
+      adapterType: "paperclip_runner", adapterConfig: { provider: "opencode", model: "openrouter/deepseek/deepseek-v4.1-flash" },
+      runtimeConfig: {}, permissions: {},
+    });
+    const builtIns = builtInAgentService(db);
+
+    const created = await builtIns.ensure(companyId, "reflection-coach");
+    expect(created.agent?.metadata).toMatchObject({ paperclipBuiltInSetupRequired: true });
+    expect(agentHarnessType(created.agent!.adapterType, created.agent!.adapterConfig)).toBe("opencode_local");
+    expect(created.agent?.adapterConfig.model || null).toBeNull();
+    expect(["needs_setup", "paused"]).toContain(created.status);
+
+    const again = await builtIns.ensure(companyId, "reflection-coach");
+    expect(again.agentId).toBe(created.agentId);
+
+    // An ordinary hire is meant to run, so it still cannot leave the model out.
+    await expect(createAgentLifecycle(db).requestHire(companyId, {
+      name: "Morgan", role: "general", status: "idle", adapterType: "opencode_local", adapterConfig: {},
+      runtimeConfig: {}, permissions: {}, metadata: { paperclipBuiltInSetupRequired: true },
+    })).rejects.toMatchObject({ status: 422 });
   });
 
   it("reconciles an enabled Reflection Coach bundle with skill sync and a disabled routine", async () => {

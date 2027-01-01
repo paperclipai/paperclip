@@ -22,6 +22,8 @@ import {
   RECORD_VIEW_CARD_SIZES,
   RECORD_VIEW_LAYOUTS,
   RECORD_VIEW_OPEN_MODES,
+  type RecordAttachmentMetadata,
+  type RecordAttachmentMetadataValue,
 } from "../types/records.js";
 
 export const RECORD_DATABASE_PATH_REGEX = /^[a-z0-9][a-z0-9_-]*(?:\/[a-z0-9][a-z0-9_-]*)*$/;
@@ -610,6 +612,174 @@ export const modifyRecordRelationsSchema = z
   })
   .strict();
 
+export const RECORD_ATTACHMENT_METADATA_MAX_KEYS = 32;
+export const RECORD_ATTACHMENT_METADATA_MAX_KEY_LENGTH = 64;
+export const RECORD_ATTACHMENT_METADATA_MAX_ROLE_LENGTH = 80;
+export const RECORD_ATTACHMENT_METADATA_MAX_LABEL_LENGTH = 200;
+export const RECORD_ATTACHMENT_METADATA_MAX_STRING_LENGTH = 2000;
+export const RECORD_ATTACHMENT_METADATA_MAX_JSON_BYTES = 8192;
+
+const FORBIDDEN_METADATA_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const RESERVED_STRING_METADATA_KEYS = new Set(["role", "label", "notes"]);
+
+const recordAttachmentMetadataValueSchema = z.union([
+  z.string().max(RECORD_ATTACHMENT_METADATA_MAX_STRING_LENGTH),
+  z.number().refine((val) => Number.isFinite(val), {
+    message: "Attachment metadata numbers must be finite",
+  }),
+  z.boolean(),
+  z.null(),
+]);
+
+export const recordAttachmentMetadataSchema = z
+  .record(z.string(), recordAttachmentMetadataValueSchema)
+  .superRefine((obj, ctx) => {
+    const entries = Object.entries(obj);
+    if (entries.length > RECORD_ATTACHMENT_METADATA_MAX_KEYS) {
+      ctx.addIssue({
+        code: "custom",
+        message: `Attachment metadata may contain at most ${RECORD_ATTACHMENT_METADATA_MAX_KEYS} keys`,
+      });
+    }
+    const seenNormalizedKeys = new Set<string>();
+    for (const [rawKey, rawVal] of entries) {
+      const key = rawKey.trim();
+      if (key.length === 0 || key.length > RECORD_ATTACHMENT_METADATA_MAX_KEY_LENGTH) {
+        ctx.addIssue({
+          code: "custom",
+          path: [rawKey],
+          message: `Attachment metadata keys must be between 1 and ${RECORD_ATTACHMENT_METADATA_MAX_KEY_LENGTH} characters`,
+        });
+        continue;
+      }
+      if (FORBIDDEN_METADATA_KEYS.has(key)) {
+        ctx.addIssue({
+          code: "custom",
+          path: [rawKey],
+          message: `Attachment metadata key "${key}" is reserved`,
+        });
+        continue;
+      }
+      if (seenNormalizedKeys.has(key)) {
+        ctx.addIssue({
+          code: "custom",
+          path: [rawKey],
+          message: `Duplicate attachment metadata key "${key}"`,
+        });
+        continue;
+      }
+      seenNormalizedKeys.add(key);
+
+      if (RESERVED_STRING_METADATA_KEYS.has(key) && rawVal !== null && typeof rawVal !== "string") {
+        ctx.addIssue({
+          code: "custom",
+          path: [rawKey],
+          message: `Attachment metadata "${key}" must be a string or null`,
+        });
+        continue;
+      }
+
+      if (typeof rawVal === "string") {
+        const trimmed = rawVal.trim();
+        if (key === "role" && trimmed.length > RECORD_ATTACHMENT_METADATA_MAX_ROLE_LENGTH) {
+          ctx.addIssue({
+            code: "custom",
+            path: [rawKey],
+            message: `Attachment metadata "role" must be at most ${RECORD_ATTACHMENT_METADATA_MAX_ROLE_LENGTH} characters`,
+          });
+        } else if (key === "label" && trimmed.length > RECORD_ATTACHMENT_METADATA_MAX_LABEL_LENGTH) {
+          ctx.addIssue({
+            code: "custom",
+            path: [rawKey],
+            message: `Attachment metadata "label" must be at most ${RECORD_ATTACHMENT_METADATA_MAX_LABEL_LENGTH} characters`,
+          });
+        }
+      }
+    }
+    const byteSize = new TextEncoder().encode(JSON.stringify(obj)).byteLength;
+    if (byteSize > RECORD_ATTACHMENT_METADATA_MAX_JSON_BYTES) {
+      ctx.addIssue({
+        code: "custom",
+        message: `Attachment metadata JSON must be at most ${RECORD_ATTACHMENT_METADATA_MAX_JSON_BYTES} bytes`,
+      });
+    }
+  });
+
+/**
+ * Strips `null`, `undefined`, and empty/whitespace-only strings from attachment metadata
+ * and trims string keys/values into a clean plain object suitable for storage and hydration.
+ */
+export function normalizeRecordAttachmentMetadata(
+  input: unknown,
+): RecordAttachmentMetadata {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return {};
+  }
+  const out: Record<string, RecordAttachmentMetadataValue> = {};
+  for (const [rawKey, rawVal] of Object.entries(input as Record<string, unknown>)) {
+    const key = rawKey.trim();
+    if (!key || key.length > RECORD_ATTACHMENT_METADATA_MAX_KEY_LENGTH || FORBIDDEN_METADATA_KEYS.has(key)) {
+      continue;
+    }
+    if (rawVal === null || rawVal === undefined) continue;
+    if (typeof rawVal === "string") {
+      const trimmed = rawVal.trim();
+      if (trimmed.length === 0) continue;
+      out[key] = trimmed;
+    } else if (RESERVED_STRING_METADATA_KEYS.has(key)) {
+      continue;
+    } else if (typeof rawVal === "number" && Number.isFinite(rawVal)) {
+      out[key] = rawVal;
+    } else if (typeof rawVal === "boolean") {
+      out[key] = rawVal;
+    }
+  }
+  return out;
+}
+
+/**
+ * Shallow-merges `patch` into `existing` attachment metadata.
+ * Keys with `null` or empty/whitespace-only string values in `patch` are removed.
+ */
+export function mergeRecordAttachmentMetadata(
+  existing: unknown,
+  patch: Record<string, RecordAttachmentMetadataValue | undefined>,
+): RecordAttachmentMetadata {
+  const merged: Record<string, RecordAttachmentMetadataValue | undefined> = {
+    ...normalizeRecordAttachmentMetadata(existing),
+  };
+  for (const [rawKey, rawVal] of Object.entries(patch)) {
+    const key = rawKey.trim();
+    if (!key || FORBIDDEN_METADATA_KEYS.has(key)) continue;
+    if (rawVal === null || rawVal === undefined) {
+      delete merged[key];
+    } else if (typeof rawVal === "string") {
+      const trimmed = rawVal.trim();
+      if (trimmed.length === 0) {
+        delete merged[key];
+      } else {
+        merged[key] = trimmed;
+      }
+    } else if (RESERVED_STRING_METADATA_KEYS.has(key)) {
+      continue;
+    } else if (typeof rawVal === "number" && Number.isFinite(rawVal)) {
+      merged[key] = rawVal;
+    } else if (typeof rawVal === "boolean") {
+      merged[key] = rawVal;
+    }
+  }
+  return merged;
+}
+
+export const updateRecordAttachmentMetadataSchema = z
+  .object({
+    metadata: recordAttachmentMetadataSchema,
+    merge: z.boolean().optional().default(false),
+    column: z.string().trim().min(1).max(120).nullable().optional(),
+    expectedGeneration: z.number().int().min(1).optional(),
+  })
+  .strict();
+
 export const linkRecordIssueSchema = z
   .object({
     issueId: z.string().trim().min(1).max(120),
@@ -710,6 +880,7 @@ export type UpsertCompanyRecordInput = z.infer<typeof upsertCompanyRecordSchema>
 export type UpdateCompanyRecordInput = z.infer<typeof updateCompanyRecordSchema>;
 export type PutRecordDocumentBodyInput = z.infer<typeof putRecordDocumentBodySchema>;
 export type ModifyRecordRelationsInput = z.infer<typeof modifyRecordRelationsSchema>;
+export type UpdateRecordAttachmentMetadataInput = z.infer<typeof updateRecordAttachmentMetadataSchema>;
 export type LinkRecordIssueInput = z.infer<typeof linkRecordIssueSchema>;
 export type ListRecordDocumentRevisionsQueryInput = z.infer<typeof listRecordDocumentRevisionsQuerySchema>;
 export type RestoreRecordDocumentRevisionInput = z.infer<typeof restoreRecordDocumentRevisionSchema>;

@@ -48,9 +48,12 @@ import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { buildExecutionWorkspaceAdapterConfig } from "../services/execution-workspace-policy.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import { environmentRunnerLaunchRequirementsSchema } from "@paperclipai/plugin-sdk";
-import { parseNativeRuntimeContext, runnerProviderLaunchRequirements } from "../vendor/paperclip-runner/index.js";
+import { canonicalNativeRuntimeContextDigest, parseNativeRuntimeContext, runnerProviderLaunchRequirements } from "../vendor/paperclip-runner/index.js";
 import { buildNativeRuntimeContext } from "../services/native-runtime/runtime-context.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
+import { runAgentPrewarmWork } from "../services/heartbeat/agent-prewarm.js";
+import { prefetchHeartbeatWarmExecutionConfiguration } from "../services/heartbeat/warm-prepare-speculation.js";
+import { WarmTurnPrepareCache } from "../services/heartbeat/warm-turn-prepare-cache.js";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -69,10 +72,29 @@ describe("SSH authentication before account routing", () => {
     { agentDefaultEnvironmentId: "agent", lowTrustIssueEnvironmentId: null, executionMode: "kubernetes", expectedId: null, expected: null },
   ] as const)("honors environment precedence and forced execution policy: %j", async value => {
     const get = vi.fn(async () => ({ defaultEnvironmentId: "instance", general: { executionMode: value.executionMode } }));
-    const getById = vi.fn(async (id: string) => ({ id, driver: id === "sandbox" ? "sandbox" : "ssh", config: {} } as Environment));
+    const getById = vi.fn(async (id: string) => ({ id, status: "active", driver: id === "sandbox" ? "sandbox" : "ssh", config: {} } as Environment));
     expect(await resolveSshAuthenticationBeforeRouting({ ...value, instanceSettings: { get }, environmentsSvc: { getById } })).toBe(value.expected);
-    if (value.expectedId) expect(getById).toHaveBeenCalledExactlyOnceWith(value.expectedId);
+    if (value.expectedId) expect(getById).toHaveBeenCalledWith(value.expectedId);
     else expect(getById).not.toHaveBeenCalled();
+  });
+
+  it("skips archived environments when resolving SSH authentication before routing", async () => {
+    const get = vi.fn(async () => ({ defaultEnvironmentId: "instance-active", general: { executionMode: "any" as const } }));
+    const getById = vi.fn(async (id: string) => {
+      if (id === "agent-archived") {
+        return { id, status: "archived", driver: "ssh", config: {} } as unknown as Environment;
+      }
+      return { id, status: "active", driver: "ssh", config: { useHostAuth: false } } as unknown as Environment;
+    });
+    const result = await resolveSshAuthenticationBeforeRouting({
+      agentDefaultEnvironmentId: "agent-archived",
+      lowTrustIssueEnvironmentId: null,
+      environmentsSvc: { getById },
+      instanceSettings: { get },
+    });
+    expect(result).toBe("managed");
+    expect(getById).toHaveBeenCalledWith("agent-archived");
+    expect(getById).toHaveBeenCalledWith("instance-active");
   });
 });
 
@@ -404,7 +426,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     const resolvedInstanceSettings = await instanceSettingsService(db).get();
     const appendRunEvent = vi.fn();
     const environment = selectedEnvironmentForConfig ?? await environmentService(db).ensureLocalEnvironment();
-    return { run, agent, appendRunEvent, prepare: () => prepareHeartbeatExecutionConfiguration(db, {
+    const input: HeartbeatExecutionConfigurationInput = {
       run, agent,
       task: { issueId: f.issueId, context: { ...snapshot, issueId: f.issueId }, responsibleUserId: aiBinding ? f.userId : null, pinnedSkillTest, adoptingLiveRunner,
         acceptedPlanContinuationWake: false, acceptedPlanWakeRoutingDecision: null,
@@ -418,7 +440,10 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
           : null },
       services: { secretsSvc: secretService(db), companySkills: companySkillService(db), appendRunEvent, finalizeAiConnectionBusyDeferral: vi.fn() },
       onFailureSecretsResolved: () => {}, onManagedAiRuntimeAcquired: () => {}, onIdentityRedactorPrepared: () => {},
-    }) };
+    };
+    return { run, agent, appendRunEvent, input, prepare: (admittedInput?: HeartbeatExecutionConfigurationInput["environment"]["persistedNativeExecutionInput"]) =>
+      prepareHeartbeatExecutionConfiguration(db, { ...input, environment: { ...input.environment,
+        persistedNativeExecutionInput: admittedInput ?? input.environment.persistedNativeExecutionInput } }) };
   }
 
   it("stops the run when instructions are saved on the host outside managed storage", async () => {
@@ -823,6 +848,105 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     expect(await opening).toMatchObject({ prepared: true, runtimeConfig: { homeMode: "isolated", model: "gpt-6.1-sol" } });
   });
 
+  it("omits standing connection instructions only for fresh Muse runs", async () => {
+    const text = "Use this authorized connection for project work.";
+    const standing = { text, digest: createHash("sha256").update(text).digest("hex") };
+    const instructions = vi.spyOn(assignedMcp, "resolveAssignedConnectionInstructionsForRun").mockResolvedValue(standing);
+    const f = await seed();
+    const ordinary = await configuration(f, { provider: "codex", homeMode: "isolated" });
+    expect(await ordinary.prepare()).toMatchObject({ prepared: true, runtimeConfig: { paperclipConnectionInstructions: standing } });
+    expect(instructions).toHaveBeenCalledExactlyOnceWith(db, { companyId: f.companyId, agentId: f.agentId, runId: ordinary.run.id });
+    instructions.mockClear();
+
+    const bindingId = randomUUID();
+    const entry = "Follow the project's component naming conventions.\n";
+    const instructionsRootPath = path.join(home, f.companyId);
+    const instructionsFilePath = path.join(instructionsRootPath, "AGENTS.md");
+    await mkdir(instructionsRootPath, { recursive: true });
+    await writeFile(instructionsFilePath, entry);
+    const museConfig = { provider: "muse", museBindingId: bindingId, allowUnmeteredProvider: true,
+      instructionsBundleMode: "managed", instructionsRootPath, instructionsFilePath, instructionsEntryFile: "AGENTS.md" };
+    const settings = instanceSettingsService(db);
+    const previousSettings = await settings.get();
+    const disabled = await configuration(f, museConfig);
+    expect(await disabled.prepare()).toMatchObject({ prepared: true, runtimeConfig: { paperclipConnectionInstructions: standing } });
+    expect(instructions).toHaveBeenCalledExactlyOnceWith(db, { companyId: f.companyId, agentId: f.agentId, runId: disabled.run.id });
+    instructions.mockClear();
+
+    await settings.updateExperimental({ enableMuse: true });
+    const muse = await configuration(f, museConfig, {
+      connectionInstructions: { text: "Untrusted wake instructions" },
+    }).finally(() => settings.updateExperimental({ enableMuse: previousSettings.experimental.enableMuse }));
+    expect(muse.run.runtimeModeResolvedAt).toBeNull();
+    const fresh = await muse.prepare();
+    expect(fresh).toMatchObject({ prepared: true, runtimeConfig: { paperclipConnectionInstructions: null } });
+    expect(instructions).not.toHaveBeenCalled();
+    if (!fresh.prepared) throw new Error("Muse configuration did not finish");
+    const freshContext = await buildNativeRuntimeContext({ db, agent: muse.agent, runId: muse.run.id, appTools: "disabled",
+      runtimeConfig: fresh.runtimeConfig, runtimeSkillEntries: fresh.runtimeSkillEntries });
+    expect(await readFile(path.join(freshContext.instructions.bundle.rootPath, freshContext.instructions.entryPath), "utf8")).toBe(entry);
+
+    const existing = { text: "Originally admitted instructions", digest: createHash("sha256").update("Originally admitted instructions").digest("hex") };
+    const savedContext = { ...nativeRuntimeContextFixture(), connectionInstructions: existing };
+    savedContext.aggregateDigest = canonicalNativeRuntimeContextDigest(savedContext);
+    const admitted = buildNativeExecutionInput({
+      companyId: f.companyId, agentId: f.agentId, runId: muse.run.id, normalizedSessionId: muse.run.id, provider: "muse",
+      museBinding: { companyId: f.companyId, agentId: f.agentId, bindingId, bindingGeneration: 1,
+        acceptByUnixMs: Date.now() + 60_000, expiresAtUnixMs: Date.now() + 600_000 },
+      issue: { id: f.issueId, identifier: null, title: "Admitted task", description: null, workMode: "standard" },
+      taskPrompt: "Continue the admitted task",
+      workspace: { id: muse.run.id, cwd: home, repoUrl: null, repoRef: null, branchName: null },
+      completionContract: { id: muse.run.id, sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
+        contract: { revision: "1", objective: "Continue the admitted task", criteria: [{ id: "done", requirement: "Finish the existing task" }] } },
+      runtimeContext: savedContext,
+    });
+    muse.run.runtimeMode = "native";
+    muse.run.runtimeModeResolvedAt = new Date();
+    muse.run.driverKind = "muse_external";
+    muse.run.runnerProfileJson = { nativeExecutionInput: admitted };
+    await db.update(heartbeatRuns).set({ runtimeMode: muse.run.runtimeMode, runtimeModeResolvedAt: muse.run.runtimeModeResolvedAt,
+      driverKind: muse.run.driverKind, runnerProfileJson: muse.run.runnerProfileJson }).where(eq(heartbeatRuns.id, muse.run.id));
+    expect(await muse.prepare(admitted)).toMatchObject({ prepared: true, runtimeConfig: { paperclipConnectionInstructions: standing } });
+    expect(instructions).toHaveBeenCalledExactlyOnceWith(db, { companyId: f.companyId, agentId: f.agentId, runId: muse.run.id });
+    const [retained] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, muse.run.id));
+    expect(retained?.profile?.nativeExecutionInput).toEqual(admitted);
+    expect(admitted.runtimeContext.connectionInstructions).toEqual(existing);
+  });
+
+  it("reuses synthetic Muse configuration for a fresh run through warm prefetch", async () => {
+    const f = await seed();
+    const warmPrepareCache = new WarmTurnPrepareCache();
+    const instructions = vi.spyOn(assignedMcp, "resolveAssignedConnectionInstructionsForRun");
+    const settings = instanceSettingsService(db);
+    const previous = await settings.get();
+    await settings.updateExperimental({ enableMuse: true });
+    try {
+      const { input, agent } = await configuration(f, { provider: "muse", museBindingId: randomUUID(), allowUnmeteredProvider: true });
+      await db.update(agents).set({ defaultEnvironmentId: input.environment.selectedEnvironmentId }).where(eq(agents.id, agent.id));
+      await db.update(issues).set({ projectId: null, assigneeAdapterOverrides: null }).where(eq(issues.id, f.issueId));
+      await runAgentPrewarmWork(db, { warmPrepareCache }, { companyId: f.companyId, userId: f.userId, agentId: agent.id,
+        source: "composer", projectId: null, issueId: null, mentionedSkillKeys: [], signal: new AbortController().signal });
+      expect(warmPrepareCache.hasAgent(f.companyId, agent.id)).toBe(true);
+
+      input.task.responsibleUserId = f.userId;
+      input.services.warmPrepareCache = warmPrepareCache;
+      const prefetchedWarm = prefetchHeartbeatWarmExecutionConfiguration(db, {
+        ...input.task, ...input.config, run: input.run, agent, policy: input.policy, environment: input.environment,
+        warmPrepareCache, bindHomeMode: bindHeartbeatRunnerHomeMode,
+      });
+      if (!prefetchedWarm) throw new Error("Expected synthetic Muse configuration to be eligible for warm prefetch");
+      const consume = vi.spyOn(prefetchedWarm, "consume");
+      expect(await prepareHeartbeatExecutionConfiguration(db, { ...input, prefetchedWarm })).toMatchObject({ prepared: true,
+        runtimeConfig: { paperclipConnectionInstructions: null }, nativeRunnerPreparationSpans: expect.arrayContaining([
+          expect.objectContaining({ name: "warm_prepare_cache", attributes: { outcome: "hit", reason: "hit_agent_snapshot" } }),
+        ]) });
+      expect(consume).toHaveBeenCalledOnce();
+      expect(instructions).not.toHaveBeenCalled();
+    } finally {
+      await settings.updateExperimental({ enableMuse: previous.experimental.enableMuse });
+    }
+  });
+
   it("settles concurrent configuration reads before exposing the first preparation failure", async () => {
     const f = await seed();
     const assignmentGate = deferred<Awaited<ReturnType<typeof connectorRuntime.resolveConnectorAssignments>>>();
@@ -1026,6 +1150,75 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     expect(prepared.prepared).toBe(true);
     if (!prepared.prepared) throw new Error("Configuration was not prepared");
     expect(prepared.mergedConfig.workspaceStrategy).toEqual({ type: "project_primary" });
+  });
+
+  it("falls back to active default environment when instance default environment is archived", async () => {
+    const f = await seed();
+    const settings = instanceSettingsService(db);
+    const [archived] = await db
+      .insert(environments)
+      .values({
+        name: "Archived Sandbox",
+        description: "Old sandbox",
+        driver: "sandbox",
+        status: "archived",
+        config: {},
+        metadata: {},
+      })
+      .returning();
+    const previous = await settings.get();
+    await settings.update({ defaultEnvironmentId: archived.id });
+    try {
+      const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+      const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      const [run] = await db.insert(heartbeatRuns).values({
+        companyId: f.companyId,
+        agentId: f.agentId,
+        issueId: f.issueId,
+        scopeKind: "issue",
+        status: "running",
+        runtimeMode: "native",
+        responsibleUserId: f.userId,
+        contextSnapshot: {},
+      }).returning();
+      const localEnv = await environmentService(db).ensureLocalEnvironment(f.companyId);
+      const selectionInput: HeartbeatEnvironmentSelectionInput = {
+        run,
+        agent,
+        task: {
+          issueRef: { ...issue, executionWorkspaceId: null },
+          issueContext: issue,
+          issueId: issue.id,
+          executionProjectId: issue.projectId,
+          workspaceProjectContext: { hasWorkspace: false },
+          boundSourceWorkspace: null,
+          hasSelectedWorkspaceSource: false,
+          taskWorkspaceIntent: null,
+          responsibleUserId: f.userId,
+          context: {},
+          freshWorkspace: null,
+        },
+        policy: {
+          trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
+          requestedExecutionWorkspaceMode: "shared_workspace",
+          isolatedWorkspacesEnabled: true,
+          projectExecutionWorkspacePolicy: null,
+          issueExecutionWorkspaceSettings: null,
+        },
+        config: { config: {}, sourceWorkspaceConfig: {}, issueAssigneeOverrides: null },
+        services: {
+          environmentsSvc: environmentService(db),
+          executionWorkspacesSvc: executionWorkspaceService(db),
+          instanceSettings: settings,
+          findSharedWorkspaceHolder: vi.fn(async () => null),
+          findExecutionWorkspaceHolder: vi.fn(async () => null),
+        },
+      };
+      const selected = await selectHeartbeatEnvironment(db, selectionInput);
+      expect(selected.selectedEnvironmentId).toBe(localEnv.id);
+    } finally {
+      await settings.update({ defaultEnvironmentId: previous.defaultEnvironmentId ?? null });
+    }
   });
 
   it.each(["fresh", "saved empty", "selected"])("prepares a %s native skill selection while another run holds the company cache lock", async kind => {

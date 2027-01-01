@@ -305,6 +305,16 @@ async function buildCatalogTemplate(
     );
   }
 
+  let featured = false;
+  if (fm.featured !== undefined) {
+    const parsedFeatured = asBoolean(fm.featured);
+    if (parsedFeatured === null) {
+      errors.push(`${prefix}/${ROUTINE_ENTRYPOINT} featured must be a boolean.`);
+    } else {
+      featured = parsedFeatured;
+    }
+  }
+
   const orderRaw = fm.order;
   let order = 100;
   if (orderRaw !== undefined) {
@@ -383,6 +393,7 @@ async function buildCatalogTemplate(
       name,
       tagline,
       category,
+      featured,
       icon,
       tags,
       recommendedRole,

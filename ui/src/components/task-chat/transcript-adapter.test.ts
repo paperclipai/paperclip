@@ -53,6 +53,7 @@ describe("runtime requests across steering sections", () => {
     const tail = reconcileSegmentRuntimeRequests(transcriptToTaskChatItems([newer], options), [newer], context, true);
     expect(tail.map(item => item.id)).toEqual(["run-steering:runtime-request:older-permission", "run-steering:runtime-request:newer-permission"]);
     expect(latestPendingRuntimeRequest(tail)?.requestId).toBe("newer-permission");
+    expect(tail.map(item => "carried" in item && item.carried === true)).toEqual([true, false]);
   });
 
   it.each(["pending", "resolved", "cancelled"] as const)("keeps one %s permission under whole-run authority", status => {

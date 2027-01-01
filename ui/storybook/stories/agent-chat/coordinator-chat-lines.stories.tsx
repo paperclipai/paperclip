@@ -151,3 +151,88 @@ export const Dark: Story = {
 };
 export const Light: Story = { globals: { theme: "light" } };
 export const Phone: Story = { globals: { theme: "dark", viewport: { value: "mobile1" } } };
+
+const replyReferenceItems: TaskChatItem[] = [
+  {
+    id: "ref-user-msg",
+    kind: "message",
+    author: "human",
+    authorName: "Sam",
+    isCurrentUser: true,
+    timestamp: "10m ago",
+    text: "in the tasks tab is there a way to filter by routine?",
+  },
+  {
+    id: "ref-reply",
+    kind: "message",
+    author: "agent",
+    authorName: "Mayer",
+    agent: mayer,
+    timestamp: "9m ago",
+    replyTo: { id: "ref-user-msg", authorName: "You", isCurrentUser: true, excerpt: "in the tasks tab is there a way to filter by routine?" },
+    text: "Yes — open the Filter menu in Tasks and choose Routine.",
+  },
+  {
+    id: "ref-tasks",
+    kind: "message",
+    author: "agent",
+    authorName: "Mayer",
+    agent: mayer,
+    timestamp: "6m ago",
+    reportedTasks: [
+      { id: "t-1", issueId: "t-1", identifier: "PAP-101", title: "Fix monitor deferral loop", status: "done" },
+      { id: "t-2", issueId: "t-2", identifier: "PAP-102", title: "Polish reply reference spacing", status: "done" },
+      { id: "t-3", issueId: "t-3", identifier: "PAP-103", title: "Audit routine visibility", status: "in_progress" },
+      { id: "t-4", issueId: "t-4", identifier: "PAP-104", title: "Refresh weekly digest", status: "done" },
+      { id: "t-5", issueId: "t-5", identifier: "PAP-105", title: "Verify staging deploy", status: "done" },
+      { id: "t-6", issueId: "t-6", identifier: "PAP-106", title: "Update changelog notes", status: "todo" },
+    ],
+    text: "All six tasks are updated and tracked.",
+  },
+  {
+    id: "ref-routine",
+    kind: "message",
+    author: "agent",
+    authorName: "Mayer",
+    agent: mayer,
+    timestamp: "2m ago",
+    chatMessage: {
+      sourceTaskId: "t-routine-1",
+      sourceTaskIdentifier: "PAP-200",
+      sourceRunId: "run-routine-1",
+      contentHash: "hash-routine-1",
+    },
+    sourceTask: {
+      id: "t-routine-1",
+      issueId: "t-routine-1",
+      identifier: "PAP-200",
+      title: "Daily morning open-loops briefing",
+      status: "done",
+    },
+    text: "Good morning — here are today's open loops.",
+  },
+];
+
+function ReplyReferenceVariants() {
+  return (
+    <CoordinatorPresentation.Provider value>
+      <div className="coordinator-workspace min-h-dvh bg-background p-4 text-foreground md:p-6">
+        <TaskChatPresentationProvider mode="streamlined">
+          <div className="relative flex min-h-0 max-w-2xl flex-1 flex-col" data-testid="task-chat-thread">
+            <TaskChatThreadView items={replyReferenceItems} scroll={false} />
+          </div>
+        </TaskChatPresentationProvider>
+      </div>
+    </CoordinatorPresentation.Provider>
+  );
+}
+
+export const ReplyReferencesDark: Story = {
+  globals: { theme: "dark" },
+  render: () => <ReplyReferenceVariants />,
+};
+
+export const ReplyReferencesLight: Story = {
+  globals: { theme: "light" },
+  render: () => <ReplyReferenceVariants />,
+};

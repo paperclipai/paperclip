@@ -1,4 +1,3 @@
-import { useState } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, userEvent, within } from "storybook/test";
 import { DotRunnerConnection } from "@/components/DotRunnerConnection";
@@ -26,10 +25,9 @@ function connection(status: "pairing" | "connected") {
     subscriptionVerified: status === "connected", hasPendingChallenge: false };
 }
 function ConnectionForm() {
-  const [bindingId, onBinding] = useState("");
   return <div className="max-w-2xl space-y-4 p-6">
     <h2 className="text-lg font-semibold">OpenAI Dot</h2>
-    <DotRunnerConnection companyId="dot-preview" agentId="dot-preview" bindingId={bindingId} onBinding={onBinding} />
+    <DotRunnerConnection companyId="dot-preview" agentId="dot-preview" />
   </div>;
 }
 const meta = {
@@ -53,7 +51,7 @@ export const Unpaired: Story = {};
 export const Pairing: Story = { play: async ({ canvasElement }) => {
   const canvas = within(canvasElement);
   await userEvent.click(await canvas.findByRole("button", { name: "Pair Dot" }));
-  await canvas.findByText("dot_pair_SYNTHETIC_PREVIEW_CODE");
+  await expect(await canvas.findByRole("button", { name: "Set up with Dot" })).toBeEnabled();
 } };
 export const Connected: Story = { parameters: { connected: true } };
 export const Revoked: Story = { parameters: { connected: true }, play: async ({ canvasElement }) => {

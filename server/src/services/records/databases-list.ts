@@ -162,9 +162,7 @@ function buildEligibleDatabaseConditions(
 
   const actorTeamIds = actor?.actorTeamIds ?? [];
   const isCompanyWidePrivilegedUser =
-    !actor ||
-    (actor.actorType === "user" &&
-      (Boolean(actor.isLocalImplicit) || Boolean(actor.isInstanceAdmin)));
+    !actor || (actor.actorType === "user" && Boolean(actor.isLocalImplicit));
 
   if (isLowTrustRecordActor(actor)) {
     if (!actor?.agentId || actor.trustDeniedDetail) {
@@ -229,9 +227,6 @@ function buildEligibleDatabaseConditions(
       ...(actorTeamIds.length > 0 ? [inArray(recordDatabases.ownerTeamId, [...actorTeamIds])] : []),
       ...(actor.actorType === "user" && actor.userId
         ? [eq(recordDatabases.createdByUserId, actor.userId)]
-        : []),
-      ...(actor.actorType === "user" && actor.membershipRole === "owner"
-        ? [isNull(recordDatabases.ownerTeamId)]
         : []),
     ];
     conditions.push(or(...eligibleOr)!);

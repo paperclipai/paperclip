@@ -4,12 +4,17 @@ import {
   ANALYTICS_MASK_CLASS,
   ANALYTICS_WORK_CONTENT_CLASS,
 } from "@/lib/analytics/privacy";
-import { formatAssigneeUserLabel } from "@/lib/assignees";
+import type { CompanyUserProfile } from "@/lib/company-members";
 import type { SuggestedTaskTreeNode } from "@/lib/issue-thread-interactions";
 import { SHOW_TASK_PRIORITY_UI } from "@/lib/ui-flags";
 import { cn } from "@/lib/utils";
 import { MarkdownBody, type MarkdownExternalReferenceMap } from "./MarkdownBody";
 import { PriorityIcon } from "./PriorityIcon";
+import {
+  SuggestedTaskAssigneeAvatar,
+  SuggestedTaskAssigneeInline,
+  resolveSuggestedTaskAssignee,
+} from "./SuggestedTaskAssignee";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Checkbox } from "./ui/checkbox";
@@ -33,6 +38,7 @@ export interface SuggestedTaskDetailDialogProps {
   agentMap?: Map<string, Agent>;
   currentUserId?: string | null;
   userLabelMap?: ReadonlyMap<string, string> | null;
+  userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
   externalReferences?: MarkdownExternalReferenceMap;
 }
 
@@ -45,23 +51,6 @@ export function findSuggestedTaskTreeNode(
     if (root.task.clientKey === clientKey) return root;
     const nested = findSuggestedTaskTreeNode(root.children, clientKey);
     if (nested) return nested;
-  }
-  return null;
-}
-
-function resolveSuggestedAssigneeLabel(args: {
-  agentId?: string | null;
-  userId?: string | null;
-  agentMap?: Map<string, Agent>;
-  currentUserId?: string | null;
-  userLabelMap?: ReadonlyMap<string, string> | null;
-}): string | null {
-  const { agentId, userId, agentMap, currentUserId, userLabelMap } = args;
-  if (agentId) {
-    return agentMap?.get(agentId)?.name ?? null;
-  }
-  if (userId) {
-    return formatAssigneeUserLabel(userId, currentUserId, userLabelMap) ?? "User";
   }
   return null;
 }
@@ -85,16 +74,18 @@ export function SuggestedTaskDetailDialog({
   agentMap,
   currentUserId,
   userLabelMap,
+  userProfileMap,
   externalReferences,
 }: SuggestedTaskDetailDialogProps) {
   const task = node?.task ?? null;
-  const assigneeLabel = task
-    ? resolveSuggestedAssigneeLabel({
+  const assignee = task
+    ? resolveSuggestedTaskAssignee({
         agentId: task.assigneeAgentId,
         userId: task.assigneeUserId,
         agentMap,
         currentUserId,
         userLabelMap,
+        userProfileMap,
       })
     : null;
   const labels = task?.labels ?? [];
@@ -102,7 +93,7 @@ export function SuggestedTaskDetailDialog({
   const initialPlan = task?.initialPlan?.trim() ?? "";
   const showWorkMode = Boolean(task?.workMode && task.workMode !== "standard");
   const hasMetadata = Boolean(
-    assigneeLabel ||
+    assignee ||
       (SHOW_TASK_PRIORITY_UI && task?.priority) ||
       showWorkMode ||
       task?.billingCode ||
@@ -143,8 +134,18 @@ export function SuggestedTaskDetailDialog({
                     <span className="capitalize">{task.priority}</span>
                   </Badge>
                 ) : null}
-                {assigneeLabel ? (
-                  <Badge variant="outline">Responsible: {assigneeLabel}</Badge>
+                {assignee ? (
+                  <Badge
+                    variant="outline"
+                    className="gap-1.5 py-0.5 pl-1 pr-2.5"
+                    aria-label={`Assignee: ${assignee.name}`}
+                    data-testid="suggested-task-detail-assignee"
+                  >
+                    <SuggestedTaskAssigneeAvatar assignee={assignee} size={20} />
+                    <span className={cn("truncate", ANALYTICS_WORK_CONTENT_CLASS)}>
+                      {assignee.name}
+                    </span>
+                  </Badge>
                 ) : null}
                 {showWorkMode && task.workMode ? (
                   <Badge variant="outline">
@@ -204,28 +205,46 @@ export function SuggestedTaskDetailDialog({
                     Child tasks ({node.children.length})
                   </h4>
                   <ul className="divide-y divide-border/70 rounded-md border border-border">
-                    {node.children.map((child) => (
-                      <li key={child.task.clientKey}>
-                        <button
-                          type="button"
-                          onClick={() => onInspectNode?.(child)}
-                          className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-sm text-foreground transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        >
-                          <span
-                            className={cn(
-                              "min-w-0 flex-1 truncate",
-                              ANALYTICS_WORK_CONTENT_CLASS,
-                            )}
+                    {node.children.map((child) => {
+                      const childAssignee = resolveSuggestedTaskAssignee({
+                        agentId: child.task.assigneeAgentId,
+                        userId: child.task.assigneeUserId,
+                        agentMap,
+                        currentUserId,
+                        userLabelMap,
+                        userProfileMap,
+                      });
+                      return (
+                        <li key={child.task.clientKey}>
+                          <button
+                            type="button"
+                            onClick={() => onInspectNode?.(child)}
+                            className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-sm text-foreground transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                           >
-                            {child.task.title}
-                          </span>
-                          <ChevronRight
-                            aria-hidden
-                            className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
-                          />
-                        </button>
-                      </li>
-                    ))}
+                            <span
+                              className={cn(
+                                "min-w-0 flex-1 truncate",
+                                ANALYTICS_WORK_CONTENT_CLASS,
+                              )}
+                            >
+                              {child.task.title}
+                            </span>
+                            {childAssignee ? (
+                              <SuggestedTaskAssigneeInline
+                                assignee={childAssignee}
+                                size={16}
+                                className="max-w-40 shrink-0 text-xs text-muted-foreground"
+                                testId="suggested-task-detail-child-assignee"
+                              />
+                            ) : null}
+                            <ChevronRight
+                              aria-hidden
+                              className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
+                            />
+                          </button>
+                        </li>
+                      );
+                    })}
                   </ul>
                 </section>
               ) : null}

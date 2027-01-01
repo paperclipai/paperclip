@@ -211,3 +211,34 @@ The caller needs company access and `connections:profiles`. Returns the effectiv
 - `full` (default, or when `view` is omitted): hydrates full `ToolCatalogEntry` records for `allowedTools`, including `description`, `inputSchema`, `outputSchema`, `annotations`, and `icons`.
 - `summary` (`?view=summary`): returns compact `ToolCatalogSummaryEntry` rows (`id`, `connectionId`, `toolName`, `title`, `riskLevel`, `isReadOnly`, `isWrite`, `isDestructive`) and stripped profile `entries`/`bindings` so Permissions UI callers avoid transferring large tool schemas.
 - `connections` (`?view=connections`): skips per-tool catalog hydration and returns only four fields — `agentId`, `profileIds` (effective active profile IDs), `allowedConnectionIds` (sorted distinct connection IDs with at least one allowed active tool under the effective profile rules and install boundaries), and `installedConnections` — for surfaces such as Agent Identity widgets that do not render individual tools.
+
+
+## Telegram Chat Endpoint Actions
+
+### `POST /api/chat-endpoints/:endpointId/telegram/test-message`
+
+Sends a one-off test direct message from the assigned agent to the signed-in caller's linked Telegram account without starting agent work.
+
+- **Permission:** `connections:test` (signed-in Paperclip user with active non-viewer company membership).
+- **Request body:** `{ "requestId": "<uuid>" }` (idempotency key; prevents duplicate sends on retry/refresh).
+- **Response (`200 OK`):** `{ "status": "sent", "telegramUrl": "https://t.me/<botUsername>" | null }`.
+- **Error responses:**
+  - `400 Bad Request` — invalid `requestId`.
+  - `401 Unauthorized` / `403 Forbidden` — unauthenticated, viewer-only membership, or chat connectors disabled.
+  - `404 Not Found` — active Telegram endpoint not found.
+  - `409 Conflict` — direct messages disabled, caller has no linked Telegram account, missing bot token, or ambiguous previous attempt.
+  - `422 Unprocessable Entity` — Telegram could not deliver the DM.
+  - `429 Too Many Requests` — rate limit exceeded (5 test messages per minute per endpoint).
+
+### `POST /api/chat-endpoints/:endpointId/telegram/sync-avatar`
+
+Renders the assigned agent's 512×512 PNG avatar and uploads it to Telegram via `setMyProfilePhoto`, persisting `setup.avatarSyncedAt` and logging `chat_telegram.avatar_synced`.
+
+- **Permission:** `connections:configure`.
+- **Request body:** `{}` (empty).
+- **Response (`200 OK`):** `{ "avatarSyncedAt": "<ISO-8601 timestamp>" }`.
+- **Error responses:**
+  - `401 Unauthorized` / `403 Forbidden` — unauthenticated or missing `connections:configure` access.
+  - `404 Not Found` — active Telegram endpoint not found.
+  - `409 Conflict` — bot token missing (reconnect required).
+  - `422 Unprocessable Entity` — agent uses a custom uploaded avatar (manual `@BotFather` `/setuserpic` fallback required) or Telegram rejected `setMyProfilePhoto`.

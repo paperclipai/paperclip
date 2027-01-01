@@ -6,7 +6,7 @@ import { chatNativeTimeoutEvidence } from "./chat-native-timeout-policy.js";
 import { completeNativeSlackFileConditional, dispatchNativeSlackIngress, prepareNativeSlackOtherThread, slackOtherThreadBoundaryMatches, slackNativeRunCheck } from "./chat-slack-ingress.js";
 import { runScopedCompanionSurface } from "./chat-companion-surface.js";
 import { chatQueryWithAttachments, resolveChatQueryAttachments, verifyChatQueryAttachments, type ChatQueryAttachmentReceipt } from "./chat-query-attachments.js";
-import { CHAT_CATALOG_MAX_SUPERSEDED_QUEUED_RUNS, chatCatalogNeverStartedTerminalTaskRun, chatCatalogProviderRuns, chatCatalogReassignedQueuedRun, chatCatalogRunStatusAllowed, chatCatalogSupersededQueuedRuns, gradeChatCatalogRuns, createChatCatalogFinalRunVerifier } from "./chat-catalog-run-policy.js";
+import { CHAT_CATALOG_MAX_CONTINUED_TURNS, CHAT_CATALOG_MAX_HELD_ANSWER_RUNS, chatCatalogHeldAnswerRuns, CHAT_CATALOG_MAX_SUPERSEDED_QUEUED_RUNS, chatCatalogContinuedRuns, chatCatalogCountedRuns, chatCatalogNeverStartedTerminalTaskRun, chatCatalogProviderRuns, chatCatalogReassignedQueuedRun, chatCatalogRunStatusAllowed, chatCatalogSupersededQueuedRuns, gradeChatCatalogRuns, createChatCatalogFinalRunVerifier } from "./chat-catalog-run-policy.js";
 import { chatCatalogCaseFingerprint, normalizedChatCatalogExecution } from "./chat-catalog-fingerprint.js";
 import { expect, type Page } from "@playwright/test";
 import { pollUntil, type RunnerApi } from "./api.js";
@@ -67,7 +67,8 @@ export async function runChatCatalogFlow(context: ChatCatalogContext) {
       sourceId: issue.id, leadId: input.fixtures.agent.id, comments, runs, projects, activity,
     }) : [];
     const evidence = { issue, runs, comments, renderedLinks,
-      supersededQueuedRunIds: chatCatalogSupersededQueuedRuns(runs, issue).map(run => run.id) };
+      supersededQueuedRunIds: chatCatalogSupersededQueuedRuns(runs, issue).map(run => run.id),
+      continuedRunIds: chatCatalogContinuedRuns(runs).map(run => run.id) };
     if (persist) await input.evidence("chat-catalog-conversation.json", evidence);
     return evidence;
   }
@@ -185,7 +186,7 @@ export async function runChatCatalogFlow(context: ChatCatalogContext) {
     const setupConversation = await conversation();
     const setupHuman = setupConversation.comments.filter(comment => !comment.authorAgentId);
     expect(setupHuman.length, "Only declared genuine pre-query human turns exist").toBe(implementation.setupHumanMessageCount ?? 0);
-    expect(setupConversation.runs.length <= implementation.expectedRunCount, "Setup runs count toward the total native run bound").toBe(true);
+    expect(chatCatalogCountedRuns(setupConversation.runs, setupConversation.issue).length <= implementation.expectedRunCount, "Setup runs count toward the total native run bound").toBe(true);
     setupBoundary = { humanCommentIds: setupHuman.map(comment => comment.id), runIds: setupConversation.runs.map(run => run.id) };
     await input.evidence("chat-catalog-setup-boundary.json", { ...setupBoundary, setupHumanMessageCount: implementation.setupHumanMessageCount ?? 0,
       expectedHumanMessageCount: implementation.expectedHumanMessageCount ?? 1, expectedRunCount: implementation.expectedRunCount });
@@ -217,12 +218,15 @@ export async function runChatCatalogFlow(context: ChatCatalogContext) {
         return Date.now() - passedAt >= 5_000;
       },
       reject: result => {
-        if (chatCatalogProviderRuns(result.runs, result.issue).length > implementation.expectedRunCount
-          || chatCatalogSupersededQueuedRuns(result.runs, result.issue).length > CHAT_CATALOG_MAX_SUPERSEDED_QUEUED_RUNS) return "Scenario exceeded its declared run bound";
+        const heldAnswers = chatCatalogHeldAnswerRuns(result.runs, result.issue);
+        if (chatCatalogCountedRuns(result.runs, result.issue, { allowUnfinished: true }).length > implementation.expectedRunCount
+          || chatCatalogContinuedRuns(result.runs, { allowUnfinished: true }).length > CHAT_CATALOG_MAX_CONTINUED_TURNS
+          || chatCatalogSupersededQueuedRuns(result.runs, result.issue).length > CHAT_CATALOG_MAX_SUPERSEDED_QUEUED_RUNS
+          || heldAnswers.length > CHAT_CATALOG_MAX_HELD_ANSWER_RUNS) return "Scenario exceeded its declared run bound";
         // A queued run retired by reassignment before it started is graded, not rejected:
         // the run policy admits it only once the new assignee's run exists.
         const ended = result.runs.find(run => ["failed", "cancelled", "timed_out"].includes(run.status) && !chatCatalogNeverStartedTerminalTaskRun(run, result.issue)
-          && !chatCatalogReassignedQueuedRun(run, result.issue) && !chatCatalogRunStatusAllowed({ implementation,
+          && !chatCatalogReassignedQueuedRun(run, result.issue) && !heldAnswers.includes(run) && !chatCatalogRunStatusAllowed({ implementation,
           run, companyId: input.fixtures.company.id, leadId: input.fixtures.agent.id, source: result.issue, observation }));
         if (ended) return chatCatalogEndedRunRejection(ended);
         if (result.runs.length && result.runs.every(run => !["queued", "running"].includes(run.status)) && result.issue?.conversationState === "waiting") settledAt ??= Date.now();

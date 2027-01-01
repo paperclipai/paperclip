@@ -106,14 +106,12 @@ export const teamsApi = {
     companyId: string,
     opts?: {
       includeArchived?: boolean;
-      breakGlass?: boolean;
       subjectType?: "user" | "agent";
       subjectId?: string;
     } & RequestOptions,
   ): Promise<TeamsListResponse> => {
     const params = new URLSearchParams();
     if (opts?.includeArchived) params.set("includeArchived", "true");
-    if (opts?.breakGlass) params.set("breakGlass", "true");
     if (opts?.subjectType && opts?.subjectId) {
       params.set("subjectType", opts.subjectType);
       params.set("subjectId", opts.subjectId);
@@ -138,15 +136,12 @@ export const teamsApi = {
   get: async (
     companyId: string,
     teamId: string,
-    opts?: { breakGlass?: boolean } & RequestOptions,
+    opts?: RequestOptions,
   ): Promise<TeamDetail> => {
-    const params = new URLSearchParams();
-    if (opts?.breakGlass) params.set("breakGlass", "true");
-    const qs = params.toString();
     const base = `${encodeCompanyTeamsBase(companyId)}/${encodeURIComponent(teamId)}`;
     const [teamRow, memberRows] = await Promise.all([
-      api.get<WireTeam>(`${base}${qs ? `?${qs}` : ""}`, opts),
-      api.get<WireTeamMember[]>(`${base}/members${qs ? `?${qs}` : ""}`, opts),
+      api.get<WireTeam>(base, opts),
+      api.get<WireTeamMember[]>(`${base}/members`, opts),
     ]);
     const members = Array.isArray(memberRows) ? memberRows.map(toTeamMember) : [];
     const humanCount = members.filter((member) => member.principalType === "user").length;
@@ -216,11 +211,10 @@ export const teamsApi = {
   listMembers: async (
     companyId: string,
     teamId: string,
-    opts?: { breakGlass?: boolean } & RequestOptions,
+    opts?: RequestOptions,
   ): Promise<TeamMember[]> => {
-    const query = opts?.breakGlass ? "?breakGlass=true" : "";
     const rows = await api.get<WireTeamMember[]>(
-      `${encodeCompanyTeamsBase(companyId)}/${encodeURIComponent(teamId)}/members${query}`,
+      `${encodeCompanyTeamsBase(companyId)}/${encodeURIComponent(teamId)}/members`,
       opts,
     );
     return Array.isArray(rows) ? rows.map(toTeamMember) : [];

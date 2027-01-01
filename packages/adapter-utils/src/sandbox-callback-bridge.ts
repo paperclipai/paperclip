@@ -173,6 +173,8 @@ export const DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST: readonly SandboxCa
   { method: "POST", path: /^\/api\/companies\/[^/]+\/email\/send$/ },
   { method: "POST", path: /^\/api\/companies\/[^/]+\/slack\/tasks\/[^/]+\/tools$/ },
   { method: "POST", path: /^\/api\/companies\/[^/]+\/microsoft-teams\/tasks\/[^/]+\/tools$/ },
+  { method: "POST", path: /^\/api\/companies\/[^/]+\/discord\/tasks\/[^/]+\/tools$/ },
+  { method: "POST", path: /^\/api\/companies\/[^/]+\/telegram\/tasks\/[^/]+\/tools$/ },
 
   // Issue lifecycle: read context, checkout, update, comment, document, release
   { method: "GET", path: /^\/api\/issues\/[^/]+$/ },

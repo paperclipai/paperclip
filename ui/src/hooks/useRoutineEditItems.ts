@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { useQueries, useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import type { ActivityEvent, RoutineRevisionDiffResponse } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
 import { routinesApi } from "@/api/routines";
@@ -12,6 +12,10 @@ import {
 } from "@/components/task-chat/routine-edit-items";
 
 const MAX_HYDRATED_ROUTINE_EDITS = 20;
+
+function revisionDiffResults(results: UseQueryResult<RoutineRevisionDiffResponse>[]) {
+  return results.map(({ data, error, refetch }) => ({ data, error, refetch }));
+}
 
 /**
  * Hydrates routine revision diff cards for `routine.revision_created` and
@@ -81,6 +85,7 @@ export function useRoutineEditItems(
         },
       };
     }),
+    combine: revisionDiffResults,
   });
 
   return useMemo(() => {

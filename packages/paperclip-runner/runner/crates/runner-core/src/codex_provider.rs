@@ -166,6 +166,7 @@ const OPENCODE_PROVIDER_ENVIRONMENT_KEYS: &[&str] = &[
     "PAPERCLIP_AI_PROXY_TOKEN",
     "PAPERCLIP_OPENROUTER_PROXY_URL",
     "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
+    "PAPERCLIP_RUNNER_OPENROUTER_IGNORED_HOSTS",
     "PAPERCLIP_AGENT_KEY_ID",
     "PAPERCLIP_AGENT_PUBLIC_KEY",
     "PAPERCLIP_AGENT_PRIVATE_KEY",
@@ -6997,6 +6998,12 @@ done
     #[test]
     fn does_not_forward_an_ambient_opencode_command_override() {
         assert!(!OPENCODE_PROVIDER_ENVIRONMENT_KEYS.contains(&"PAPERCLIP_OPENCODE_COMMAND"));
+    }
+
+    #[test]
+    fn forwards_the_operator_openrouter_host_exclusion() {
+        assert!(OPENCODE_PROVIDER_ENVIRONMENT_KEYS
+            .contains(&"PAPERCLIP_RUNNER_OPENROUTER_IGNORED_HOSTS"));
     }
 
     #[test]

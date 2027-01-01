@@ -1,6 +1,9 @@
 import type {
+  Issue,
   Project,
   ProjectAccessMember,
+  ProjectChatTaskPage,
+  ProjectChatTimelinePage,
   ProjectContextInput,
   ProjectContextItem,
   ProjectContextUploadResponse,
@@ -122,6 +125,35 @@ export const projectsApi = {
       `/companies/${encodeURIComponent(companyId)}/project-context/uploads`,
       form,
     );
+  },
+  getChat: (projectId: string, agentId: string, options?: RequestOptions) =>
+    api.get<Issue | null>(`/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(agentId)}`, options),
+  ensureChat: (projectId: string, agentId: string) =>
+    api.post<Issue>(`/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(agentId)}`, {}),
+  listChatTimeline: (projectId: string, cursor: string | null, options?: RequestOptions) =>
+    api.get<ProjectChatTimelinePage>(
+      `/projects/${encodeURIComponent(projectId)}/chat-timeline${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`,
+      options,
+    ),
+  postChatMessage: (projectId: string, input: { body: string; clientRequestId: string }) =>
+    api.post<{ id: string; body: string; createdAt: string }>(
+      `/projects/${encodeURIComponent(projectId)}/chat-messages`, input,
+    ),
+  listChatTasks: (
+    projectId: string,
+    params?: { companyId?: string; cursor?: string | null; limit?: number; q?: string },
+    options?: RequestOptions,
+  ) => {
+    const search = new URLSearchParams();
+    if (params?.companyId) search.set("companyId", params.companyId);
+    if (params?.cursor) search.set("cursor", params.cursor);
+    if (params?.limit != null) search.set("limit", String(params.limit));
+    if (params?.q) search.set("q", params.q);
+    const qs = search.toString();
+    const path = `/projects/${encodeURIComponent(projectId)}/chat-tasks${qs ? `?${qs}` : ""}`;
+    return options
+      ? api.get<ProjectChatTaskPage>(path, options)
+      : api.get<ProjectChatTaskPage>(path);
   },
   listContext: (projectId: string, companyId?: string, options?: RequestOptions) =>
     options

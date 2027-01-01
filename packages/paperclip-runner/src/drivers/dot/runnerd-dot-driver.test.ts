@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { RunnerdDotDriver, externalRunnerExitMessage, type RunnerdDotDriverOptions } from "./runnerd-dot-driver.js";
+import { DOT_EXTERNAL_CODEC, DUET_EXTERNAL_CODEC, GROK_EXTERNAL_CODEC, RunnerdExternalDriver } from "../external/runnerd-external-driver.js";
 import { describeRunnerdNativeSessionBackend } from "../../backends/codex-native-backend.js";
 import { createNativeSessionBackend } from "../../backends/native-backend-factory.js";
 import * as controlPlane from "../../control-plane/durable-prp-control-plane.js";
@@ -13,7 +14,7 @@ import { buildNativeModelEnvelope, parseNativeExecutionInput, type NativeExecuti
 import { NATIVE_RUNTIME_ASSET_SCHEMA, PAPERCLIP_EXECUTION_PROMPT, PAPERCLIP_EXECUTION_PROMPT_REVISION,
   nativeRuntimePromptDigest, canonicalNativeRuntimeContextDigest } from "../../contracts/runtime-context.js";
 
-function execution(root: string, provider: "openai_dot" | "grok_bot" = "openai_dot"): NativeExecutionInputV6 {
+function execution(root: string, provider: "openai_dot" | "grok_bot" | "claude_duet" = "openai_dot"): NativeExecutionInputV6 {
   const companyId = randomUUID(), agentId = randomUUID();
   const digest = "0".repeat(64);
   const context = {
@@ -28,7 +29,7 @@ function execution(root: string, provider: "openai_dot" | "grok_bot" = "openai_d
     provider: { kind: provider, model: null, binding: { companyId, agentId, bindingId: randomUUID(), bindingGeneration: 1,
       acceptByUnixMs: Date.now() + 600_000, expiresAtUnixMs: Date.now() + 7_200_000 } },
     workspace: { access: "none", cwd: null, repoUrl: null, repoRef: null, branchName: null },
-    session: { normalizedSessionId: randomUUID(), driverKind: provider === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp", protocolVersion: 1, lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
+    session: { normalizedSessionId: randomUUID(), driverKind: `${provider}_mcp`, protocolVersion: 1, lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
     executionMode: "default", planningContext: null,
     completionContract: { id: randomUUID(), sha256: "sha256:" + digest, schemaVersion: "paperclip.completion-contract.v1",
       contract: { revision: "1", objective: "Read the counter", criteria: [{ id: "objective", requirement: "Read the counter" }] } },
@@ -36,7 +37,7 @@ function execution(root: string, provider: "openai_dot" | "grok_bot" = "openai_d
   }) as NativeExecutionInputV6;
 }
 
-it.each(["openai_dot", "grok_bot"] as const)("v6 closes %s identity, workspace, model and credential fields", provider => {
+it.each(["openai_dot", "grok_bot", "claude_duet"] as const)("v6 closes %s identity, workspace, model and credential fields", provider => {
   const input = execution("/synthetic/pinned-instructions", provider);
   expect(parseNativeExecutionInput(input)).toEqual(input);
   expect(buildNativeModelEnvelope(input).workspace).toBeNull();
@@ -51,7 +52,7 @@ it.each(["openai_dot", "grok_bot"] as const)("v6 closes %s identity, workspace, 
   ]) expect(() => parseNativeExecutionInput(changed)).toThrow();
 });
 
-it.each(["openai_dot", "grok_bot"] as const)("admits the %s descriptor without a broker or process startup", async provider => {
+it.each(["openai_dot", "grok_bot", "claude_duet"] as const)("admits the %s descriptor without a broker or process startup", async provider => {
   const input = execution("/synthetic/pinned-instructions", provider);
   const spawnSpy = vi.spyOn(controlPlane, "spawnRunner");
   try {
@@ -70,7 +71,7 @@ it.each(["openai_dot", "grok_bot"] as const)("admits the %s descriptor without a
     });
     expect(descriptor).toEqual(await backend.descriptor());
     expect(descriptor).toMatchObject({
-      kind: "runner", name: provider === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp", version: provider === "grok_bot" ? "grok-bot-mcp-v1" : "dot-mcp-v1",
+      kind: "runner", name: `${provider}_mcp`, version: provider === "claude_duet" ? "claude-duet-mcp-v1" : provider === "grok_bot" ? "grok-bot-mcp-v1" : "dot-mcp-v1",
       capabilities: { resume: false, steering: false, interruption: false, usage: false, dynamicTools: true, completionBoundary: "paperclip_work_session", providerTermination: "unavailable", providerTranscriptStreaming: false },
       runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" },
     });
@@ -132,20 +133,46 @@ it.each([
   }
 }, 45000);
 
-it.each(["local", "local pending finish", "custom local directory", "external launcher", "grok external launcher", "external launcher empty controller"])("reattaches the %s Rust bridge without duplicate operations and refuses lost checkpoints", async launch => {
+it.each<{
+  launch: string;
+  provider: "openai_dot" | "grok_bot" | "claude_duet";
+  catalogChange?: "description" | "schema" | "removal";
+}>([
+  { launch: "local", provider: "openai_dot" },
+  { launch: "local pending finish", provider: "openai_dot" },
+  { launch: "custom local directory", provider: "openai_dot" },
+  { launch: "external launcher", provider: "openai_dot", catalogChange: "description" },
+  { launch: "external launcher", provider: "openai_dot", catalogChange: "schema" },
+  { launch: "dot legacy external launcher", provider: "openai_dot", catalogChange: "description" },
+  { launch: "external launcher empty controller", provider: "openai_dot" },
+  { launch: "grok external launcher", provider: "grok_bot", catalogChange: "description" },
+  { launch: "grok legacy external launcher", provider: "grok_bot", catalogChange: "description" },
+  { launch: "grok legacy external launcher", provider: "grok_bot", catalogChange: "removal" },
+  { launch: "duet external launcher", provider: "claude_duet" },
+  { launch: "duet legacy external launcher", provider: "claude_duet" },
+  { launch: "duet external launcher empty controller", provider: "claude_duet" },
+])("replays the $launch Rust bridge with catalog change $catalogChange", async ({ launch, provider, catalogChange }) => {
   const root = await mkdtemp(join(tmpdir(), "dot-driver-recovery-"));
   await writeFile(join(root, "AGENTS.md"), "Use only the synthetic counter.");
-  const input = execution(root, launch === "grok external launcher" ? "grok_bot" : "openai_dot");
+  const input = execution(root, provider);
+  const codec = { openai_dot: DOT_EXTERNAL_CODEC, grok_bot: GROK_EXTERNAL_CODEC, claude_duet: DUET_EXTERNAL_CODEC }[provider];
   let send: ((op: ExternalProviderOperation) => Promise<void>) | undefined;
   let spawned: { pid: number; processGroupId: number | null; startedAt: string } | undefined;
   let calls = 0;
   const settlements = new Map<string, unknown>();
-  const dispatches: unknown[] = [];
+  const dispatches: Array<Parameters<RunnerdDotDriverOptions["port"]["dispatch"]>[0]> = [];
   let controllerPort = 0;
-  const emptyController = launch === "external launcher empty controller";
+  const emptyController = launch.endsWith("empty controller");
+  const legacy = launch.includes("legacy");
   const pendingFinish = launch === "local pending finish";
   const firstCompletion = vi.fn(() => new Promise<string>(() => {}));
   const recoveredCompletion = vi.fn(async () => "Completion accepted");
+  const currentDescription = "Read the current synthetic counter.";
+  const counterTool = {
+    name: "synthetic_counter",
+    description: catalogChange ? "Read a synthetic counter." : currentDescription,
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  };
   let checkpoint: controlPlane.DurablePrpCheckpoint | undefined;
   const options: RunnerdDotDriverOptions = {
     execution: input, stateDirectory: join(root, "state"),
@@ -162,18 +189,20 @@ it.each(["local", "local pending finish", "custom local directory", "external la
       controllerPort = Number(new URL(authority.connectUrl).port);
       return { connectUrl: authority.connectUrl, release: () => authority.stop() };
     },
-    dynamicTools: [{ name: "synthetic_counter", description: "Read a synthetic counter", inputSchema: { type: "object", properties: {}, additionalProperties: false } }],
+    dynamicTools: [counterTool],
     dynamicToolHandler: async () => ({ count: ++calls }),
     ...(pendingFinish ? { completionFeedback: firstCompletion } : {}),
     port: { dispatch: async event => { dispatches.push(event); }, settle: async event => { settlements.set(String(event.payload.requestId), event.payload.outcome); },
       attach: async callback => { send = callback; return async () => { send = undefined; }; } },
   };
   const runnerState = launch === "local" || pendingFinish ? join(root, "state/runner") : join(root, "external-runtime/runner");
+  let providerReads = 0;
   if (launch === "custom local directory") options.runnerStateDirectory = runnerState;
   if (launch.includes("external launcher")) {
     await mkdir(runnerState, { recursive: true });
     options.runnerStateDirectory = runnerState;
     options.readProviderState = async () => {
+      providerReads++;
       try { return JSON.parse(await readFile(join(runnerState, "dot-provider-state.json"), "utf8")); }
       catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
     };
@@ -189,27 +218,54 @@ it.each(["local", "local pending finish", "custom local directory", "external la
       }) };
     };
   }
-  const driver = new RunnerdDotDriver(options);
-  let session = await driver.openSession({ runId: input.binding.runId, normalizedSessionId: input.session.normalizedSessionId!, workingDirectory: root });
+  const driver = legacy
+    ? new RunnerdExternalDriver(options, { ...codec, combinedStartup: false })
+    : new RunnerdDotDriver(options);
+  let session: Awaited<ReturnType<typeof driver.openSession>> | undefined;
   const operation = (action: ExternalProviderOperation["action"], args: Record<string, unknown>): ExternalProviderOperation => ({
     requestId: randomUUID(), bindingId: input.provider.binding.bindingId, bindingGeneration: 1, runId: input.binding.runId,
     normalizedSessionId: input.session.normalizedSessionId!, turnId: options.identity.turnId, assignmentRevision: 1,
     action, input: args, digest: externalOperationDigest(action, args),
   });
+  const commandSpy = vi.spyOn(controlPlane.DurablePrpControlPlane.prototype, "queueCommand");
+  const startupCommands = () => commandSpy.mock.calls.filter(([type]) => ["run.prepare", "session.open", "run.attach"].includes(type));
   try {
+    session = await driver.openSession({ runId: input.binding.runId, normalizedSessionId: input.session.normalizedSessionId!, workingDirectory: root });
+    const initialStartup = startupCommands();
+    expect(initialStartup.map(([type, , commandId]) => [type, commandId])).toEqual(legacy
+      ? [["run.prepare", "dot_prepare"], ["session.open", "dot_open"]]
+      : [["run.attach", "dot_attach"]]);
+    expect(initialStartup[0]?.[1]).toMatchObject({
+      authorizedTools: { operations: expect.arrayContaining([
+        expect.objectContaining({ operationId: counterTool.name, description: counterTool.description }),
+      ]) },
+    });
     const prompt = `${"Earlier conversation context. ".repeat(300)}
 Authorization: Bearer synthetic-provider-secret
 Current request: Read the synthetic counter.`;
     await session.startTurn({ message: { role: "user", text: prompt } });
     await vi.waitFor(() => expect(dispatches).toHaveLength(1));
-    const offeredText = (dispatches[0] as { payload: { text: string } }).payload.text;
+    const offer = dispatches[0]!;
+    expect(offer.payload.binding).toEqual({
+      companyId: input.binding.companyId, agentId: input.binding.agentId, bindingId: input.provider.binding.bindingId,
+      bindingGeneration: 1, runId: options.identity.runId, normalizedSessionId: options.identity.normalizedSessionId,
+      turnId: options.identity.turnId, assignmentRevision: 1,
+    });
+    const offeredText = String(offer.payload.text);
     expect(offeredText.endsWith("Authorization: Bearer [REDACTED]\nCurrent request: Read the synthetic counter.")).toBe(true);
     expect(offeredText).not.toContain("synthetic-provider-secret");
+    if (input.provider.kind === "claude_duet") {
+      const instructions = String(offer.payload.instructions);
+      expect(instructions).toContain("Use only the synthetic counter.");
+      expect(instructions).toContain("paperclip_duet_tool");
+      expect(instructions).toContain("paperclip_duet_finish");
+      expect(instructions).not.toMatch(/call_api|connections_search|search_skills|schedule_timer|paperclip_dot_/);
+    }
     await send!(operation("accept", {}));
     const call = operation("tool", { name: "synthetic_counter", arguments: {} });
     await send!(call);
     await vi.waitFor(() => expect(settlements.get(call.requestId)).toMatchObject({ status: "completed", isError: false }), { timeout: 10000 });
-    if (input.provider.kind === "grok_bot") {
+    if (input.provider.kind !== "openai_dot") {
       const renewal = operation("renew", { expiresAtUnixMs: Date.now() + 3600000 });
       await send!(renewal);
       await vi.waitFor(() => expect(settlements.get(renewal.requestId)).toMatchObject({ status: "renewed" }), { timeout: 10000 });
@@ -224,21 +280,46 @@ Current request: Read the synthetic counter.`;
       await vi.waitFor(() => expect(firstCompletion).toHaveBeenCalledOnce(), { timeout: 10000 });
       expect(settlements.has(finish.requestId)).toBe(false);
     }
+    const readsBeforeProbe = providerReads;
+    if (input.provider.kind === "grok_bot") {
+      await vi.waitFor(() => expect(session?.checkProtocolIntegrityIfIdle?.()).toBe(true));
+      expect(providerReads).toBe(readsBeforeProbe);
+    }
     const snapshot = await session.snapshot();
     expect(snapshot).toMatchObject({ providerSessionId: null, activeTurnId: options.identity.turnId, providerRecoveryPolicy: "same_session_only" });
     await session.detachControllerForRestart!();
+    if (input.provider.kind === "grok_bot") {
+      expect(providerReads).toBe(readsBeforeProbe + 1);
+      expect(session.checkProtocolIntegrityIfIdle?.()).toBe(false);
+    }
     if (emptyController) {
       await rm(options.stateDirectory, { recursive: true });
       checkpoint!.restoreSessionDirectory(options.stateDirectory);
     }
+    const updatedCounterTool = {
+      ...counterTool,
+      description: currentDescription,
+      inputSchema: catalogChange === "schema"
+        ? { ...counterTool.inputSchema, properties: { detailed: { type: "boolean" } } }
+        : counterTool.inputSchema,
+    };
     const recoveredDriver = new RunnerdDotDriver({ ...options,
+      dynamicTools: catalogChange === "removal" ? [] : [updatedCounterTool],
       ...(pendingFinish ? { completionFeedback: recoveredCompletion } : {}),
       ...(emptyController ? { runnerBinary: join(root, "unavailable-old-runner"),
         runnerArtifact: { version: checkpoint!.runnerVersion, digest: checkpoint!.runnerDigest } } : {}),
       adoptExistingRunner: { ...spawned!, isAlive: () => true } });
-    const recovered = await recoveredDriver.recoverSession(snapshot, { signal: new AbortController().signal });
+    const recovery = recoveredDriver.recoverSession(snapshot, { signal: new AbortController().signal });
+    if (catalogChange === "schema" || catalogChange === "removal") {
+      await expect(recovery).rejects.toThrow("Durable PRP command replay conflicts with persisted state.");
+      expect(dispatches).toEqual([offer]);
+      expect(calls).toBe(1);
+      return;
+    }
+    const recovered = await recovery;
     expect(recovered.recovered).toBe(true);
     session = recovered.session!;
+    expect(startupCommands()).toEqual([...initialStartup, ...initialStartup]);
     if (pendingFinish) {
       expect(options.recoverSemanticToolInput).toBeUndefined();
       await vi.waitFor(() => expect(settlements.get(finish.requestId)).toMatchObject({ status: "completed", isError: false }), { timeout: 10000 });
@@ -247,20 +328,32 @@ Current request: Read the synthetic counter.`;
     }
     await send!(call);
     expect(calls).toBe(1);
-    expect(dispatches).toHaveLength(1);
+    expect(dispatches).toEqual([offer]);
     await session.interrupt!({ reason: "Synthetic test complete" });
+    await vi.waitFor(() => expect(dispatches).toHaveLength(2));
+    const revocation = dispatches[1]!;
+    expect(revocation.payload).toEqual({
+      binding: offer.payload.binding, kind: "authority_revoked", externalStopConfirmed: false,
+    });
+    expect(revocation.sourceEventId).not.toBe(offer.sourceEventId);
     await session.close({ reason: "Synthetic test complete" });
     await rm(join(runnerState, "dot-provider-state.json"));
-    expect(await recoveredDriver.recoverSession(snapshot, { signal: new AbortController().signal })).toMatchObject({ recovered: false });
+    expect(await recoveredDriver.recoverSession(snapshot, { signal: new AbortController().signal })).toMatchObject({
+      recovered: false, reason: `${codec.displayName} bridge checkpoint missing; external work requires reconciliation`,
+    });
+    expect(startupCommands()).toEqual([...initialStartup, ...initialStartup]);
+    expect(dispatches).toEqual([offer, revocation]);
+    expect(calls).toBe(1);
   } finally {
-    await session.close({ reason: "Test cleanup", force: true }).catch(() => {});
+    commandSpy.mockRestore();
+    await session?.close({ reason: "Test cleanup", force: true }).catch(() => {});
     if (spawned) { try { process.kill(spawned.pid, "SIGTERM"); } catch {} }
     await rm(root, { recursive: true, force: true });
   }
 }, 45000);
 
-it("rejects a mismatched Grok driver before any provider state is attached", async () => {
-  const input = execution("/synthetic/pinned-instructions", "grok_bot");
+it.each(["grok_bot", "claude_duet"] as const)("rejects a mismatched %s driver before any provider state is attached", provider => {
+  const input = execution("/synthetic/pinned-instructions", provider);
   expect(() => parseNativeExecutionInput({ ...input, session: { ...input.session, driverKind: "openai_dot_mcp" } })).toThrow();
   expect(() => parseNativeExecutionInput({ ...input, provider: { ...input.provider, kind: "unsupported_bot" } })).toThrow();
 });

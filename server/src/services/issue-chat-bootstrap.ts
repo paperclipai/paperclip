@@ -1,6 +1,6 @@
 import { and, desc, eq, sql } from "drizzle-orm";
 import { authUsers, fastResponseRequests, issueComments, type Db } from "@paperclipai/db";
-import type { CommentReaction } from "@paperclipai/shared";
+import type { CommentReaction, IssueCommentReferencedAttachment } from "@paperclipai/shared";
 import type { ChatBootstrapTiming } from "./chat-bootstrap-timing.js";
 import { loadCommentReactions } from "./comment-reactions.js";
 import { enrichIssueCommentsWithDb } from "./issue-comment-enrichment.js";
@@ -24,7 +24,10 @@ export type IssueChatBootstrapCommentInput = {
 
 export type EnrichedIssueChatBootstrapComment = Awaited<
   ReturnType<typeof enrichIssueCommentsWithDb>
->[number] & { reactions?: CommentReaction[] };
+>[number] & {
+  reactions?: CommentReaction[];
+  referencedAttachments?: IssueCommentReferencedAttachment[];
+};
 
 function buildIssueChatBootstrapCommentWindow(
   isConversation: boolean,
@@ -389,6 +392,9 @@ export async function readRecentCommentWindowsWithSidecarsForIssues<TSwarm, TRed
     loadSwarmMarkers: (inputs: ChatBootstrapCommentSidecarInputs) => Promise<TSwarm>;
     prepareRedactor: (inputs: ChatBootstrapCommentSidecarInputs) => Promise<TRedactor>;
     loadInputFacts: (inputs: ChatBootstrapCommentSidecarInputs) => Promise<TFacts>;
+    loadReferencedAttachments?: (
+      comments: ReadonlyArray<{ id: string; body: string }>,
+    ) => Promise<Map<string, IssueCommentReferencedAttachment[]>>;
   },
   timing?: Pick<ChatBootstrapTiming, "timeSpanOnly">,
 ): Promise<{
@@ -404,22 +410,32 @@ export async function readRecentCommentWindowsWithSidecarsForIssues<TSwarm, TRed
     rawWindows.uniqueIssues,
     rawWindows.rawCommentsByIssue,
   );
-  const [enrichResult, swarmResult, redactorResult, factsResult, reactionsResult] = await Promise.allSettled([
+  const [enrichResult, swarmResult, redactorResult, factsResult, reactionsResult, referencedAttachmentsResult] = await Promise.allSettled([
     Promise.resolve().then(() => span("comments.enrich", () => enrichRawRecentCommentWindows(db, rawWindows))),
     Promise.resolve().then(() => span("comments.swarm", () => loaders.loadSwarmMarkers(inputs))),
     Promise.resolve().then(() => span("comments.redactor", () => loaders.prepareRedactor(inputs))),
     Promise.resolve().then(() => span("comments.input_facts", () => loaders.loadInputFacts(inputs))),
     loadCommentReactions(db, companyId, [...inputs.commentIdsByIssue.values()].flat()),
+    loaders.loadReferencedAttachments
+      ? Promise.resolve().then(() => loaders.loadReferencedAttachments!(rawWindows.uniqueComments))
+      : Promise.resolve(new Map<string, IssueCommentReferencedAttachment[]>()),
   ]);
   if (enrichResult.status === "rejected") throw enrichResult.reason;
   if (swarmResult.status === "rejected") throw swarmResult.reason;
   if (redactorResult.status === "rejected") throw redactorResult.reason;
   if (factsResult.status === "rejected") throw factsResult.reason;
   if (reactionsResult.status === "rejected") throw reactionsResult.reason;
+  if (referencedAttachmentsResult.status === "rejected") throw referencedAttachmentsResult.reason;
   for (const window of enrichResult.value.values()) {
     window.comments = window.comments.map((comment) => {
       const reactions = reactionsResult.value.get(comment.id);
-      return reactions ? { ...comment, reactions } : comment;
+      const referencedAttachments = referencedAttachmentsResult.value.get(comment.id);
+      if (!reactions && !referencedAttachments) return comment;
+      return {
+        ...comment,
+        ...(reactions ? { reactions } : {}),
+        ...(referencedAttachments ? { referencedAttachments } : {}),
+      };
     });
   }
   return {

@@ -190,6 +190,78 @@ describe("runner semantic MCP bridge", () => {
     );
   });
 
+  it("isolates reconnected MCP client sessions that restart JSON-RPC request ids while retaining duplicate protection on earlier sessions", async () => {
+    let invocation = 0;
+    const seenCallIds: string[] = [];
+    const handler = vi.fn(async (call: RunnerToolCall) => {
+      seenCallIds.push(call.callId);
+      return { invocation: ++invocation, args: call.arguments };
+    });
+    const bridge = await startRunnerToolBridge({
+      tools: [tool("documents.read")],
+      handler,
+    });
+    bridges.push(bridge);
+
+    const initSession = async () => {
+      const reply = await rpc(bridge, { id: 0, method: "initialize" });
+      expect(reply.status).toBe(200);
+      await reply.text();
+      const sessionId = reply.headers.get("mcp-session-id");
+      expect(sessionId).toBeTruthy();
+      return sessionId!;
+    };
+    const callWithSession = (sessionId: string | null, id: number, args: Record<string, unknown>) =>
+      fetch(bridge.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${bridge.secret}`,
+          "Content-Type": "application/json",
+          ...(sessionId ? { "Mcp-Session-Id": sessionId } : {}),
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id,
+          method: "tools/call",
+          params: { name: "documents.read", arguments: args },
+        }),
+      });
+
+    // Connection 1 calls id=1.
+    const session1 = await initSession();
+    expect(await (await callWithSession(session1, 1, { id: "same" })).json()).toMatchObject({
+      result: { content: [{ text: JSON.stringify({ invocation: 1, args: { id: "same" } }) }] },
+    });
+
+    // Connection 2 reconnects and restarts at id=1 with identical arguments: must execute fresh, not return Connection 1's cached result.
+    const session2 = await initSession();
+    expect(await (await callWithSession(session2, 1, { id: "same" })).json()).toMatchObject({
+      result: { content: [{ text: JSON.stringify({ invocation: 2, args: { id: "same" } }) }] },
+    });
+
+    // Connection 3 reconnects and restarts at id=1 with different arguments (even without echoing Mcp-Session-Id): must execute fresh, not conflict.
+    await initSession();
+    expect(await (await callWithSession(null, 1, { id: "different" })).json()).toMatchObject({
+      result: { content: [{ text: JSON.stringify({ invocation: 3, args: { id: "different" } }) }] },
+    });
+
+    // Even after >1,024 subsequent MCP reconnects, session1 retains its exact deterministic call identity and never repeats a completed call.
+    for (let batch = 0; batch < 33; batch += 1) {
+      await Promise.all(Array.from({ length: 32 }, () => initSession()));
+    }
+    expect(await (await callWithSession(session1, 1, { id: "same" })).json()).toMatchObject({
+      result: { content: [{ text: JSON.stringify({ invocation: 1, args: { id: "same" } }) }] },
+    });
+    expect(await (await callWithSession(session1, 1, { id: "conflicting" })).json()).toMatchObject({
+      result: { isError: true, content: [{ text: "Duplicate call identity conflict." }] },
+    });
+    expect(handler).toHaveBeenCalledTimes(3);
+    expect(new Set(seenCallIds).size).toBe(3);
+    expect(seenCallIds[0]).toMatch(/^ms\.[0-9a-f]{24}:1$/);
+    expect(seenCallIds[1]).toMatch(/^ms\.[0-9a-f]{24}:1$/);
+    expect(seenCallIds[2]).toBe("mi.3:1");
+  }, 15_000);
+
   it("rejects conflicting duplicate identities and validates before dispatch", async () => {
     const handler = vi.fn(async () => ({ ok: true }));
     const bridge = await startRunnerToolBridge({

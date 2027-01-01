@@ -13,7 +13,7 @@ export const TEAMS_STALE_TIME_MS = 30_000;
  */
 export function teamsListQueryOptions(
   companyId: string,
-  opts?: { includeArchived?: boolean; breakGlass?: boolean },
+  opts?: { includeArchived?: boolean },
 ) {
   return queryOptions({
     queryKey: queryKeys.teams.list(companyId, opts),
@@ -29,11 +29,10 @@ export function teamsListQueryOptions(
 export function teamDetailQueryOptions(
   companyId: string,
   teamId: string,
-  opts?: { breakGlass?: boolean },
 ) {
   return queryOptions({
-    queryKey: queryKeys.teams.detail(companyId, teamId, opts),
-    queryFn: ({ signal }) => teamsApi.get(companyId, teamId, { ...opts, signal }),
+    queryKey: queryKeys.teams.detail(companyId, teamId),
+    queryFn: ({ signal }) => teamsApi.get(companyId, teamId, { signal }),
     staleTime: TEAMS_STALE_TIME_MS,
     refetchOnWindowFocus: false,
     retry: (failureCount, err) => {

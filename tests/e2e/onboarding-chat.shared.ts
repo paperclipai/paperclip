@@ -175,11 +175,9 @@ export async function assertOnlyChatExists(page: Page, companyName: string) {
   expect(await agentsRes.json()).toEqual([
     expect.objectContaining({ id: chats[0].conversationAgentId, name: fixtureAgentName }),
   ]);
-  const contacts = page.getByRole("navigation", { name: "Agent conversations" });
-  const chatLinks = contacts.getByRole("link", { name: /^Open chat with / });
-  await expect(chatLinks).toHaveCount(1);
-  await expect(contacts.getByText(fixtureAgentName, { exact: true })).toBeVisible();
-  await expect(chatLinks).toHaveAttribute("aria-current", "page");
+  const switcher = page.getByRole("button", { name: `Switch agent. Currently ${fixtureAgentName}`, exact: true });
+  await expect(switcher).toBeVisible();
+  await expect(switcher.getByText(fixtureAgentName, { exact: true })).toBeVisible();
   await expect(page.getByTestId("task-chat-composer-add")).toBeVisible();
 }
 

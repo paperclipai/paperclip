@@ -28,4 +28,15 @@ describe("withNewestRuntime", () => {
     expect(liveRuns).toBe(live);
     expect(activeRun).toBe(active);
   });
+
+  it("returns the same corrected run for the same report across recomputes", () => {
+    const saved = [{ runId: "run-1", runtimeMode: "native" }];
+    const live = { id: "run-1", runtimeMode: "legacy" }, active = { id: "run-1", runtimeMode: null };
+    const [firstLive, firstActive] = withNewestRuntime(saved, [live], active);
+    const [nextLive, nextActive] = withNewestRuntime([...saved], [live], active);
+    expect(firstActive).toMatchObject({ id: "run-1", runtimeMode: "native" });
+    expect(nextActive).toBe(firstActive);
+    expect(nextLive?.[0]).toBe(firstLive?.[0]);
+    expect(withNewestRuntime(saved, [{ ...live }], active)[0]?.[0]).not.toBe(firstLive?.[0]);
+  });
 });

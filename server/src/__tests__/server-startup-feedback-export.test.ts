@@ -307,11 +307,10 @@ const {
       off: vi.fn((event: string, listener: () => void) => { lifecycleListeners.get(event)?.delete(listener); return fakeServer; }),
       resetBoundState() { fakeServer.listening = false; boundAddress = null; },
       resetFixture() { fakeServer.resetBoundState(); lifecycleListeners.clear(); },
-      listen: vi.fn((port: number, host: string, callback?: () => void) => {
+      listen: vi.fn(({ port, host }: { port: number; host: string }) => {
         boundAddress = { address: host === "::" || host === "::1" ? host : "127.0.0.1", family: host.includes(":") ? "IPv6" : "IPv4", port };
         fakeServer.listening = true;
         emit("listening");
-        callback?.();
         return fakeServer;
       }),
       close: vi.fn((callback?: (error?: Error) => void) => {
@@ -703,6 +702,7 @@ async function settleStartupHousekeeping() {
 }
 
 beforeEach(() => {
+  vi.stubEnv("PAPERCLIP_HTTP_LISTENERS", "1");
   fakeServer.resetFixture();
   fakeServer = createFakeServer();
 });

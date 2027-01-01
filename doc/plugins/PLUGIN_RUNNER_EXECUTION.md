@@ -129,6 +129,11 @@ the task. A failed save retains the task grants for cleanup.
 A terminal phase does not prove process termination.
 Return `executionStopped: true` only after the task and its descendants stop.
 Return `sessionStateAvailable: true` only when the suspended state remains usable.
+When the provider itself ends the task or changes its exit code, such as a
+failed host check at exit, return a short `errorCode` with the status.
+Return it only when the task params have `statusErrorCodeSupported: 1`.
+An older Core rejects a status that has `errorCode`.
+Core shows it in the stopped Runner's exit evidence.
 Keep retained state when Core completes the task.
 Core checks managed plugin workspaces through their storage provider before
 completion, including after a restart. Core does not inspect these folders locally.
@@ -385,13 +390,20 @@ property. The reason must come from `WORKSPACE_OPERATION_FAILURE_REASONS`:
 | Reason | Retrying the same workspace can help |
 | --- | --- |
 | `unsupported_operation`, `configuration_unavailable`, `credential_unavailable`, `storage_grant_unavailable`, `binding_mismatch`, `runtime_connection_invalid` | No |
-| `storage_pending`, `runtime_unavailable`, `remote_incomplete`, `context_changed`, `deadline_exceeded` | Yes |
+| `storage_pending`, `runtime_unavailable`, `runtime_updating`, `capacity_unavailable`, `remote_incomplete`, `context_changed`, `deadline_exceeded` | Yes |
 
 ```ts
 import { PluginWorkspaceOperationError } from "@paperclipai/plugin-sdk";
 
 throw new PluginWorkspaceOperationError("storage_grant_unavailable", "Project mount grants unavailable");
 ```
+
+`capacity_unavailable` means that the provider has no free capacity to create or
+start the runtime. `onEnvironmentAcquireLease` and
+`onEnvironmentStartInteractiveSetup` forward the same reason. Core does not count
+it as a failed attempt: the run waits as a scheduled retry
+(`runtime_capacity_wait`) and tries again every two minutes, for about four
+hours. Report it only when no work started and no allocation remains to clean up.
 
 The SDK sends only the reason. Core never reads the provider's message, so a
 message cannot reach the run, the API, or Core logs. The run keeps its

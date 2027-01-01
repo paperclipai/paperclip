@@ -5,7 +5,15 @@ import type { TaskPluginPanel } from "@/hooks/useTaskPluginPanels";
 import type { TaskSidePanelProps } from "./TaskSidePanel";
 
 export type RightTaskSubView =
-  | { kind: "task"; taskRef: string; title?: string | null }
+  | {
+      kind: "task";
+      taskRef: string;
+      title?: string | null;
+      hash?: string | null;
+      hashKey?: number;
+      handledDocumentHashKey?: number;
+      handledAttachmentHashKey?: number;
+    }
   | { kind: "properties"; label: string }
   | { kind: "subtasks"; label: string }
   | { kind: "artifacts"; label: string }
@@ -79,6 +87,18 @@ export interface EmbeddedTaskSubPanelContext {
 export interface EmbeddedTaskPanelHost {
   /** Task ID or identifier to load in place of route params. */
   taskRef: string;
+  /** Optional target hash (e.g. #interaction-..., #comment-..., #document-...) to apply inside the embedded task. */
+  targetHash?: string | null;
+  /** Monotonic key that changes whenever a link targets a hash inside this embedded task. */
+  targetHashKey?: number;
+  /** True when targetHash's document deep-link has already been applied for targetHashKey. */
+  documentHashHandled?: boolean;
+  /** Notifies the host that targetHashKey's document deep-link has been applied so remounts do not replay it. */
+  onDocumentHashHandled?: (hashKey: number) => void;
+  /** True when targetHash's attachment deep-link has already been applied for targetHashKey. */
+  attachmentHashHandled?: boolean;
+  /** Notifies the host that targetHashKey's attachment deep-link has been applied so remounts do not replay it. */
+  onAttachmentHashHandled?: (hashKey: number) => void;
   /** Opens any right-panel resource inside the same right panel with a breadcrumb. */
   onOpenPanelView: (view: RightTaskSubView) => void;
   /** Reports loaded issue metadata & sub-panel context to the right-panel host. */
@@ -131,8 +151,18 @@ export function rightTaskEntryId(ownerTaskRef: string, view: RightTaskSubView): 
   }
 }
 
-export function createRightTaskStack(rootTaskRef: string, title?: string | null): RightTaskStackEntry[] {
-  const view: RightTaskSubView = { kind: "task", taskRef: rootTaskRef, title: title ?? null };
+export function createRightTaskStack(
+  rootTaskRef: string,
+  title?: string | null,
+  hash?: string | null,
+  hashKey?: number,
+): RightTaskStackEntry[] {
+  const view: RightTaskSubView = {
+    kind: "task",
+    taskRef: rootTaskRef,
+    title: title ?? null,
+    ...(hash ? { hash, hashKey: hashKey ?? 1 } : {}),
+  };
   return [{
     id: rightTaskEntryId(rootTaskRef, view),
     ownerTaskRef: rootTaskRef,

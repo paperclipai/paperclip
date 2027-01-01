@@ -73,7 +73,9 @@ function prepareInheritedReviewQuery(db: Db) {
     .innerJoin(chatGitHubReviews, and(eq(chatGitHubReviews.endpointId, chatEndpoints.id),
       eq(chatGitHubReviews.companyId, sql.placeholder("companyId")), eq(chatGitHubReviews.issueId, sql.placeholder("issueId"))))
     .leftJoin(heartbeatRuns, eq(heartbeatRuns.id, chatGitHubReviews.runId))
-    .where(and(eq(chatMessageLinks.companyId, sql.placeholder("companyId")), eq(chatMessageLinks.commentId, sql.placeholder("commentId")),
+    .where(and(eq(chatMessageLinks.companyId, sql.placeholder("companyId")),
+      sql`${chatMessageLinks.commentId} is not null`,
+      eq(chatMessageLinks.commentId, sql.placeholder("commentId")),
       sql`${chatMessageLinks.direction} = 'inbound'`))
     .orderBy(desc(chatGitHubReviews.createdAt), desc(chatGitHubReviews.id)).limit(1)
     .prepare("inherited_github_review_wait");

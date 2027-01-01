@@ -1000,11 +1000,36 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
   requireRunning?: boolean;
   steeredCommentId?: string;
 }) {
+  const { steeredCommentId } = input;
   const [run] = await input.db
     .select({
       contextSnapshot: heartbeatRuns.contextSnapshot,
       agentStatus: agents.status,
       assigneeAgentId: issues.assigneeAgentId,
+      taskAttachmentIds: !steeredCommentId
+        ? sql<string[]>`coalesce(
+            array(
+              select ${issueAttachments.id}
+              from ${issueAttachments}
+              inner join ${assets}
+                on ${assets.id} = ${issueAttachments.assetId}
+               and ${assets.companyId} = ${issueAttachments.companyId}
+              where ${issueAttachments.companyId} = ${issues.companyId}
+                and ${issueAttachments.issueId} = ${issues.id}
+                and ${issueAttachments.issueCommentId} is null
+                and ${assets.createdByUserId} is not null
+                and ${assets.createdByAgentId} is null
+                and (
+                  ${issueAttachments.issueLevel} = true
+                  or strpos(coalesce(${issues.description}, ''), '/api/attachments/' || ${issueAttachments.id}::text || '/content') > 0
+                  or strpos(coalesce(${issues.description}, ''), '/api/assets/' || ${issueAttachments.assetId}::text || '/content') > 0
+                )
+              order by ${issueAttachments.createdAt} asc, ${issueAttachments.id} asc
+              limit ${MAX_NATIVE_STAGED_ATTACHMENTS}
+            ),
+            '{}'::uuid[]
+          )`
+        : sql<string[]>`'{}'::uuid[]`,
     })
     .from(heartbeatRuns)
     .innerJoin(
@@ -1057,7 +1082,6 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
   if (run.assigneeAgentId !== input.binding.agentId && !nativeReview) {
     throw new Error(PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED);
   }
-  const { steeredCommentId } = input;
   const selections: Array<{ readonly id: string; readonly commentId: string | null }> = steeredCommentId
     ? ((await steeredCommentAttachments(input.db, { ...input.binding, commentIds: [steeredCommentId] })).get(steeredCommentId)?.ids ?? [])
       .map((id) => ({ id, commentId: steeredCommentId }))
@@ -1076,35 +1100,8 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
   // can mark or link its own upload, and agent files carry no per-file trust.
   const remaining = MAX_NATIVE_STAGED_ATTACHMENTS - selections.length;
   if (remaining > 0) {
-    const taskAttachments = await input.db
-      .select({ id: issueAttachments.id })
-      .from(issueAttachments)
-      .innerJoin(
-        issues,
-        and(eq(issues.id, issueAttachments.issueId), eq(issues.companyId, issueAttachments.companyId)),
-      )
-      .innerJoin(
-        assets,
-        and(eq(assets.id, issueAttachments.assetId), eq(assets.companyId, issueAttachments.companyId)),
-      )
-      .where(
-        and(
-          eq(issueAttachments.companyId, input.binding.companyId),
-          eq(issueAttachments.issueId, input.binding.issueId),
-          isNull(issueAttachments.issueCommentId),
-          isNotNull(assets.createdByUserId),
-          isNull(assets.createdByAgentId),
-          or(
-            eq(issueAttachments.issueLevel, true),
-            sql`strpos(coalesce(${issues.description}, ''), '/api/attachments/' || ${issueAttachments.id}::text || '/content') > 0`,
-            sql`strpos(coalesce(${issues.description}, ''), '/api/assets/' || ${issueAttachments.assetId}::text || '/content') > 0`,
-          ),
-        ),
-      )
-      .orderBy(asc(issueAttachments.createdAt), asc(issueAttachments.id))
-      .limit(remaining);
-    for (const attachment of taskAttachments) {
-      selections.push({ id: attachment.id, commentId: null });
+    for (const attachmentId of (run.taskAttachmentIds ?? []).slice(0, remaining)) {
+      selections.push({ id: attachmentId, commentId: null });
     }
   }
   return selections;

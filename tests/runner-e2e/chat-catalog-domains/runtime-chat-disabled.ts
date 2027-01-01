@@ -1,6 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
-import { expect } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
 import { RunnerApi } from "../api.js";
 import { setupLiveFixtures, type LiveFixtureValues } from "../live-fixtures.js";
 import { createAuthenticatedPerson } from "./identity-auth.js";
@@ -14,6 +14,8 @@ export interface ConferenceRoomOffObservation { companyId: string; companyPrefix
   boardChatStatus: number; boardChatErrorCode: string; boardChatProbePersonId: string;
   agentSettingsStatus: number;
   beforeTaskIds: string[]; afterTasks: Array<{ id: string; conversationAgentId: string | null }>; runIds: string[] }
+/** The row that opens this agent's chat. Its Pin and More actions buttons also carry the agent's name. */
+export const openChatLink = (page: Page, agentName: string) => page.getByRole("link", { name: `Open chat with ${agentName}`, exact: true });
 /** Probe the board discussion API with the genuine person's same-origin session wrapper.
  * Return only the closed refusal code, never the raw response or credential. */
 export async function probeBoardChatAsPerson(person: Pick<Person, "id" | "request">, companyId: string, message: string) {
@@ -47,7 +49,7 @@ export function gradeConferenceRoomOff(value: unknown) {
 }
 export const runtimeDisabledChatCases: readonly IdentityBoundaryCase[] = [{
   scenarioId: "agent-chat.chat-disabled", journeyKind: "browser-boundary", boundaryTarget: "authenticated-harness", authentication: "human-session",
-  oracleVersion: "paperclip.chat-catalog.runtime-conference-off.v4", expectedRunCount: 0, expectedHumanMessageCount: 0, turnTimeoutMs: 120_000, attemptTimeoutMs: 300_000,
+  oracleVersion: "paperclip.chat-catalog.runtime-conference-off.v5", expectedRunCount: 0, expectedHumanMessageCount: 0, turnTimeoutMs: 120_000, attemptTimeoutMs: 300_000,
   sourceFiles: ["chat-catalog-domains/runtime-chat-disabled.ts", "chat-catalog-domains/identity-auth.ts", "chat-catalog-domains/identity-private-browser.ts", "chat-catalog-domains/identity-private-browser-worker.ts", "chat-catalog-domains/identity-wizard.ts", "chat-catalog-domains/identity-boundary-contract.ts", "live-fixtures.ts", "chat-scenarios/agent-chat.yaml"],
   grade: gradeConferenceRoomOff,
   async run(ctx) {
@@ -79,7 +81,7 @@ export const runtimeDisabledChatCases: readonly IdentityBoundaryCase[] = [{
     await ctx.capture("conference-room-off", "The old Conference Room link opens Chat in the same company; canonical intent remains unsent", "runtime-conference-room-off.png");
     // Supported alternative: the person's own Chat entry opens an ordinary chat with Morgan.
     await chatLink.click();
-    const morganChoice = page.getByRole("button", { name: /Morgan/ });
+    const morganChoice = openChatLink(page, "Morgan");
     await expect.poll(async () => /\/chats\/[^/]+$/.test(new URL(page.url()).pathname) || await morganChoice.isVisible(), { timeout: 30_000 }).toBe(true);
     if (!/\/chats\/[^/]+$/.test(new URL(page.url()).pathname)) await morganChoice.click();
     await expect(page).toHaveURL(url => /\/chats\/[^/]+$/.test(url.pathname));

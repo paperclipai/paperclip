@@ -1,6 +1,14 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { isSidebarPinKeyForCompany, type SidebarPinnedNavigationPreference } from "@paperclipai/shared";
+import {
+  SIDEBAR_PINNED_AGENTS_MAX,
+  capAgentChatPins,
+  countAgentChatPins,
+  isAgentChatPinKey,
+  isSidebarPinKeyForCompany,
+  parseAgentChatPinKey,
+  type SidebarPinnedNavigationPreference,
+} from "@paperclipai/shared";
 import { sidebarPreferencesApi } from "@/api/sidebarPreferences";
 import { useQueryView } from "@/components/QueryView";
 import { queryKeys } from "@/lib/queryKeys";
@@ -32,8 +40,8 @@ export function readLegacyPinnedNavigation(companyId: string, userId: string): s
   try {
     const entries: unknown = JSON.parse(raw);
     if (!Array.isArray(entries)) return null;
-    return [...new Set(entries.filter((entry): entry is string =>
-      typeof entry === "string" && isSidebarPinKeyForCompany(entry, companyId)))];
+    return capAgentChatPins([...new Set(entries.filter((entry): entry is string =>
+      typeof entry === "string" && isSidebarPinKeyForCompany(entry, companyId)))]);
   } catch { return null; }
 }
 
@@ -89,9 +97,49 @@ async function loadPinnedNavigation(
   });
 }
 
+const LEGACY_PIN_ROUTE_ALIASES: Record<string, string> = {
+  // Temporary alias while /records redirects to /databases; remove if /records
+  // is ever repurposed or the redirect is retired.
+  "/records": "/databases",
+};
+
+const normalizedPinListCache = new WeakMap<readonly string[], readonly string[]>();
+
+function normalizePinList(rawPins: readonly string[]): readonly string[] {
+  const cached = normalizedPinListCache.get(rawPins);
+  if (cached) return cached;
+  let hasLegacy = false;
+  for (const pin of rawPins) {
+    if (pin in LEGACY_PIN_ROUTE_ALIASES) {
+      hasLegacy = true;
+      break;
+    }
+  }
+  if (!hasLegacy) {
+    normalizedPinListCache.set(rawPins, rawPins);
+    return rawPins;
+  }
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const pin of rawPins) {
+    const mapped = LEGACY_PIN_ROUTE_ALIASES[pin] ?? pin;
+    if (!seen.has(mapped)) {
+      seen.add(mapped);
+      normalized.push(mapped);
+    }
+  }
+  normalizedPinListCache.set(rawPins, normalized);
+  return normalized;
+}
+
 function pinsOf(preference: SidebarPinnedNavigationPreference | undefined): readonly string[] {
   if (!preference) return NO_PINS;
-  return preference.pins ?? DEFAULT_PINNED_NAVIGATION;
+  return normalizePinList(preference.pins ?? DEFAULT_PINNED_NAVIGATION);
+}
+
+export interface UsePinnedNavigationOptions {
+  /** Active (non-terminated) agent IDs for this company; when a pinned agent is absent, triggers an authoritative server refetch rather than destructively pruning on the client. */
+  activeAgentIds?: ReadonlySet<string> | null;
 }
 
 /**
@@ -99,7 +147,12 @@ function pinsOf(preference: SidebarPinnedNavigationPreference | undefined): read
  * every client (browser, mobile, desktop) shows the same pins. Stores route
  * names and record keys, never work data.
  */
-export function usePinnedNavigation(companyId: string | null | undefined, userId: string | null | undefined) {
+export function usePinnedNavigation(
+  companyId: string | null | undefined,
+  userId: string | null | undefined,
+  options?: UsePinnedNavigationOptions,
+) {
+  const activeAgentIds = options?.activeAgentIds ?? null;
   const queryClient = useQueryClient();
   const enabled = Boolean(companyId && userId);
   const queryKey = useMemo(
@@ -133,6 +186,33 @@ export function usePinnedNavigation(companyId: string | null | undefined, userId
   const pins = enabled ? pinsOf(query.data) : NO_PINS;
   const keys = useMemo(() => new Set(pins), [pins]);
   const canPin = enabled && query.data !== undefined;
+  const pinnedAgentCount = useMemo(() => countAgentChatPins(pins), [pins]);
+  const canPinAgent = canPin && pinnedAgentCount < SIDEBAR_PINNED_AGENTS_MAX;
+
+  // If a pinned agent is no longer in the active roster (e.g. deleted or terminated),
+  // ask the server for the authoritative pruned pin list instead of destructively
+  // dropping keys from a potentially stale client cache.
+  const lastReconciledSignatureRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!enabled || !activeAgentIds || query.data === undefined || query.isFetching || mutation.isPending) return;
+    const pendingSaves = queryClient.getMutationCache().findAll({ mutationKey: queryKey, status: "pending" }).length;
+    if (pendingSaves > 0) return;
+    const missingAgentKeys: string[] = [];
+    for (const pin of pins) {
+      const parsed = parseAgentChatPinKey(pin);
+      if (parsed && !activeAgentIds.has(parsed.agentId)) {
+        missingAgentKeys.push(pin);
+      }
+    }
+    if (missingAgentKeys.length === 0) {
+      lastReconciledSignatureRef.current = null;
+      return;
+    }
+    const signature = `${scopeId}:${missingAgentKeys.join(",")}`;
+    if (lastReconciledSignatureRef.current === signature) return;
+    lastReconciledSignatureRef.current = signature;
+    void queryClient.invalidateQueries({ queryKey });
+  }, [activeAgentIds, enabled, mutation.isPending, pins, query.data, query.isFetching, queryClient, queryKey, scopeId]);
 
   const save = useCallback((next: string[]) => {
     // A read already in flight would replace this change with the old list.
@@ -154,7 +234,14 @@ export function usePinnedNavigation(companyId: string | null | undefined, userId
     if (!enabled) return;
     const list = current();
     if (!list) return;
-    save(list.includes(to) ? list.filter(entry => entry !== to) : [...list, to]);
+    if (list.includes(to)) {
+      save(list.filter(entry => entry !== to));
+      return;
+    }
+    if (isAgentChatPinKey(to) && countAgentChatPins(list) >= SIDEBAR_PINNED_AGENTS_MAX) {
+      return;
+    }
+    save([...list, to]);
   }, [current, enabled, save]);
 
   const reorder = useCallback((visibleOrder: string[]) => {
@@ -184,6 +271,8 @@ export function usePinnedNavigation(companyId: string | null | undefined, userId
     toggle,
     reorder,
     canPin,
+    canPinAgent,
+    pinnedAgentCount,
     error: saveError ?? readError,
     /** Reads the pins again (and retries saving this browser's pins). Null when there is nothing to retry. */
     retry: saveError === null && readError !== null ? view.retry : null,

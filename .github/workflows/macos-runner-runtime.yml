@@ -101,6 +101,8 @@ jobs:
             "$RUNNER_TEMP/macos-provider-pack" \
             packages/paperclip-runner/dist/bin/paperclip-runnerd \
             "$GITHUB_SHA" "$RUNNER_TEMP/macos-runner-runtime" "$RUNTIME_INPUTS_DIGEST"
+      - name: Prepare the plugin SDK for the server verifier
+        run: node scripts/ensure-plugin-build-deps.mjs
       - name: Verify the unpacked pack with the remote startup verifier
         env:
           RUNTIME_INPUTS_DIGEST: ${{ steps.runtime_inputs.outputs.digest }}

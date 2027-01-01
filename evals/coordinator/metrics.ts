@@ -18,7 +18,14 @@ export const finalStatus = (task: TraceTask) => task.statuses.at(-1)?.status ?? 
 export const handedOff = (trace: Trace) => trace.tasks.filter(task => task.handedOff && !task.parentId);
 export const agentMessages = (trace: Trace) => trace.messages.filter(message => message.actor === "agent");
 export const personMessages = (trace: Trace) => trace.messages.filter(message => message.actor === "person");
+export const ownReactions = (message: TraceMessage) => message.reactions.filter(reaction => reaction.actor === "agent" && reaction.emoji !== "👀");
 export const chatRuns = (trace: Trace) => trace.runs.filter(run => run.issueId === trace.chatId && run.startedAt !== null);
+
+export const passedOn = (trace: Trace, task: TraceTask, asked: TraceMessage) => {
+  const chat = new Set(trace.runs.filter(run => run.issueId === trace.chatId).map(run => run.id));
+  return task.comments.filter(comment => comment.runId && chat.has(comment.runId) && comment.at > asked.at);
+};
+export const startedBy = (trace: Trace, asked: TraceMessage) => trace.tasks.find(task => task.sourceMessageId === asked.id && !task.parentId);
 
 function answers(trace: Trace, asked: TraceMessage, sign: { at: number; sources?: readonly (string | null | undefined)[]; runId?: string | null }) {
   if (sign.at <= asked.at) return false;
@@ -32,7 +39,7 @@ export const repliesTo = (trace: Trace, asked: TraceMessage) =>
 
 export function firstSign(trace: Trace, message: TraceMessage): number | null {
   const times = [
-    ...message.reactions.filter(reaction => reaction.actor === "agent").map(reaction => reaction.at),
+    ...ownReactions(message).map(reaction => reaction.at),
     ...repliesTo(trace, message).map(reply => reply.at),
     ...trace.cards.filter(card => card.issueId === trace.chatId && answers(trace, message, { at: card.at, sources: card.sourceMessageIds })).map(card => card.at),
     ...trace.tasks.filter(task => task.handedOff && answers(trace, message, { at: task.createdAt, sources: [task.sourceMessageId], runId: task.createdByRunId })).map(task => task.createdAt),
@@ -65,12 +72,14 @@ function combinedUntil(trace: Trace, task: TraceTask, doneAt: number) {
 export function repeatedReports(trace: Trace) {
   let repeated = 0;
   for (const task of handedOff(trace)) {
-    const done = task.statuses.find(entry => entry.status === "done");
-    if (!done) continue;
-    const reports = agentMessages(trace).filter(message => message.at >= done.at && mentions(message, task) &&
-      !chatRuns(trace).some(run => run.id === message.runId && run.startedAt! < done.at));
-    repeated += reports.slice(1).filter((message, index) =>
-      !personMessages(trace).some(asked => asked.at > reports[index]!.at && asked.at < message.at)).length;
+    for (const [index, done] of task.statuses.entries()) {
+      if (done.status !== "done") continue;
+      const until = task.statuses.slice(index + 1).find(entry => entry.status === "done")?.at ?? Infinity;
+      const reports = agentMessages(trace).filter(message => message.at >= done.at && message.at < until && mentions(message, task) &&
+        !chatRuns(trace).some(run => run.id === message.runId && run.startedAt! < done.at));
+      repeated += reports.slice(1).filter((message, nth) =>
+        !personMessages(trace).some(asked => asked.at > reports[nth]!.at && asked.at < message.at)).length;
+    }
   }
   return repeated;
 }
@@ -96,7 +105,7 @@ export function measure(trace: Trace, startWithoutAsking: boolean) {
     wordsPerMessage: percentile(sent.map(message => words(message.body)), 0.5),
     tasksCreated: handedOff(trace).length,
     linkedReplies: sent.filter(message => message.replyTo.length > 0).length,
-    reactions: personMessages(trace).reduce((sum, message) => sum + message.reactions.filter(reaction => reaction.actor === "agent").length, 0),
+    reactions: personMessages(trace).reduce((sum, message) => sum + ownReactions(message).length, 0),
   };
 }
 export type Metrics = ReturnType<typeof measure>;

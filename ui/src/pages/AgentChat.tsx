@@ -8,6 +8,7 @@ import { DOCUMENT_TITLE_SEPARATOR, useOptionalBreadcrumbs } from "@/context/Brea
 import { useCompany } from "@/context/CompanyContext";
 import { useAgentChatEnabled } from "@/hooks/useAgentChatEnabled";
 import { useAgentPrewarm } from "@/hooks/useAgentPrewarm";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { recordAgentChatVisit } from "@/lib/recent-agent-chats";
 import {
   awaitEarlyAgentChatBootstrap,
@@ -414,11 +415,21 @@ export function AgentChat() {
   const canRenderEarly = Boolean(enabled && validEarlyPayload && effectiveAgent && effectiveCompanyId);
   const reconnecting = agentsView.kind === "reconnecting" || sessionView.kind === "reconnecting"
     || chatView.kind === "reconnecting" || (!rosterAgent && historyView.kind === "reconnecting");
-  if (!canRenderEarly && (!loaded || agents.isPending || session.isPending || (historyAgent.isFetching && !agent) || reconnecting))
+  const waitingForInitialContext = !canRenderEarly && (!loaded || agents.isPending || session.isPending || (historyAgent.isFetching && !agent) || reconnecting);
+  const failed = [agentsView, chatView, ...(rosterAgent ? [] : [historyView])].find((view) => view.kind === "error");
+  const waitingForChat = !canRenderEarly && chat.isPending;
+  const holdingPreSurfaceGate = waitingForInitialContext || (!failed && Boolean(effectiveAgent) && waitingForChat);
+  const rendersSurface = !waitingForInitialContext && !failed && Boolean(effectiveAgent) && !waitingForChat;
+  const surfaceOwnsReadinessGate = rendersSurface && Boolean(effectiveChat?.id);
+  const readinessScopeKey = `${companyPrefix ? companyPrefix.toLowerCase() : (selectedCompanyId ?? "")}:${agentRef}`;
+  usePageContentReady(!holdingPreSurfaceGate, null, {
+    enabled: !surfaceOwnsReadinessGate,
+    scopeKey: readinessScopeKey,
+  });
+  if (waitingForInitialContext)
     return (
       <p className="text-sm text-muted-foreground">Loading conversation…</p>
     );
-  const failed = [agentsView, chatView, ...(rosterAgent ? [] : [historyView])].find((view) => view.kind === "error");
   if (failed)
     return (
       <QueryErrorState
@@ -431,7 +442,7 @@ export function AgentChat() {
     );
   if (!effectiveAgent)
     return <p className="text-sm text-destructive">Agent not found.</p>;
-  if (!canRenderEarly && chat.isPending)
+  if (waitingForChat)
     return (
       <p className="text-sm text-muted-foreground">Loading conversation…</p>
     );

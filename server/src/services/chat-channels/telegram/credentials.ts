@@ -16,7 +16,12 @@ export async function verifyTelegramCredentials(
   const result = (await response.json()) as {
     ok?: boolean;
     description?: string;
-    result?: { id?: number; username?: string; first_name?: string };
+    result?: {
+      id?: number;
+      username?: string;
+      first_name?: string;
+      can_read_all_group_messages?: boolean;
+    };
   };
   if (!response.ok || !result.ok)
     throw unprocessable(
@@ -27,5 +32,6 @@ export async function verifyTelegramCredentials(
     botExternalId: String(result.result?.id ?? ""),
     botUsername: result.result?.username,
     botLabel: result.result?.first_name,
+    canReadAllGroupMessages: result.result?.can_read_all_group_messages === true,
   };
 }

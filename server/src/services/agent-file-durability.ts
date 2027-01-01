@@ -192,7 +192,25 @@ async function storageForCompany(companyId: string): Promise<StorageService> {
 }
 
 /** Call before changing a projection: a failed write must not leave a valid cache marker. */
+const managedInstructionsChangeListeners = new Set<(companyId?: string, agentId?: string) => void>();
+
+export function onManagedAgentInstructionsChanged(
+  listener: (companyId?: string, agentId?: string) => void,
+): () => void {
+  managedInstructionsChangeListeners.add(listener);
+  return () => {
+    managedInstructionsChangeListeners.delete(listener);
+  };
+}
+
+export function notifyManagedAgentInstructionsChanged(companyId?: string, agentId?: string): void {
+  for (const listener of managedInstructionsChangeListeners) {
+    listener(companyId, agentId);
+  }
+}
+
 export async function invalidateAgentFileProjection(root: string) {
+  notifyManagedAgentInstructionsChanged();
   await fs.rm(marker(root), { force: true });
 }
 async function mark(root: string, generation: string) {

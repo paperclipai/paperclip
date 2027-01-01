@@ -6,13 +6,11 @@ import {
   type Db,
 } from "@paperclipai/db";
 import {
-  buildBoundedRecentCutoffCtes,
   buildParticipationOrderSpec,
   canonicalIssueActivityLogFilter,
   lowercaseUuidTextCondition,
   PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD,
   PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING,
-  PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP,
   supportsPgInputIsValid,
   type ParticipationSortDir,
   type ParticipationSortField,
@@ -52,23 +50,44 @@ function buildAdaptiveRemainingProbedCtes(
   const minRemainingSql = positiveIntSqlLiteral(PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING);
   const deferAdaptiveExpr = sql`(
     (SELECT t_cutoff FROM cutoff) IS NOT NULL
-    AND (
-      (SELECT cnt FROM remaining_stats) > ${adaptiveThresholdSql}
-      OR (
-        (SELECT cnt FROM remaining_stats) > ${minRemainingSql}
-        AND (
-          NOT (SELECT use_recent_comments FROM recent_cutoff_flags)
-          OR NOT (SELECT use_recent_logs FROM recent_cutoff_flags)
-        )
-      )
-    )
+    AND (SELECT cnt FROM remaining_stats) > ${adaptiveThresholdSql}
+  )`;
+  const useBulkRemainingExpr = sql`(
+    NOT (SELECT defer_adaptive FROM adaptive_dispatch)
+    AND (SELECT cnt FROM remaining_stats) > ${minRemainingSql}
+  )`;
+  const useLateralRemainingExpr = sql`(
+    NOT (SELECT defer_adaptive FROM adaptive_dispatch)
+    AND (SELECT cnt FROM remaining_stats) <= ${minRemainingSql}
   )`;
   return sql`
-    ${buildBoundedRecentCutoffCtes(companyId, canonicalLogFilter, {
-      scanCap: PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP,
-    })},
+    remaining_stats AS MATERIALIZED (
+      SELECT count(*)::int AS cnt FROM remaining_eligible
+    ),
     adaptive_dispatch AS MATERIALIZED (
       SELECT ${deferAdaptiveExpr} AS defer_adaptive
+    ),
+    remaining_comments_agg AS MATERIALIZED (
+      SELECT
+        ${issueComments.issueId} AS issue_id,
+        MAX(${issueComments.createdAt}) AS latest_comment_at
+      FROM ${issueComments}
+      WHERE ${useBulkRemainingExpr}
+        AND ${issueComments.companyId} = ${companyId}
+        AND ${issueComments.issueId} = ANY(ARRAY(SELECT id FROM remaining_eligible))
+        AND ${issueComments.createdAt} >= COALESCE((SELECT t_cutoff FROM cutoff), '-infinity'::timestamptz)
+      GROUP BY ${issueComments.issueId}
+    ),
+    remaining_logs_agg AS MATERIALIZED (
+      SELECT
+        ${activityLog.entityId} AS entity_id,
+        MAX(${activityLog.createdAt}) AS latest_log_at
+      FROM ${activityLog}
+      WHERE ${useBulkRemainingExpr}
+        AND ${canonicalLogFilter}
+        AND ${activityLog.entityId} = ANY(ARRAY(SELECT id::text FROM remaining_eligible))
+        AND ${activityLog.createdAt} >= COALESCE((SELECT t_cutoff FROM cutoff), '-infinity'::timestamptz)
+      GROUP BY ${activityLog.entityId}
     ),
     remaining_probed AS (
       SELECT
@@ -84,15 +103,15 @@ function buildAdaptiveRemainingProbedCtes(
           COALESCE(rl.latest_log_at, ll.latest_log_at, to_timestamp(0))
         ) AS canonical_at
       FROM remaining_eligible e
-      LEFT JOIN recent_comments_agg rc
-        ON (SELECT use_recent_comments FROM recent_cutoff_flags)
+      LEFT JOIN remaining_comments_agg rc
+        ON ${useBulkRemainingExpr}
         AND rc.issue_id = e.id
-      LEFT JOIN recent_logs_agg rl
-        ON (SELECT use_recent_logs FROM recent_cutoff_flags)
+      LEFT JOIN remaining_logs_agg rl
+        ON ${useBulkRemainingExpr}
         AND rl.entity_id = e.id::text
       ${buildLatestActivityLaterals(companyId, canonicalLogFilter, {
-        commentGateSql: sql`NOT (SELECT defer_adaptive FROM adaptive_dispatch) AND NOT (SELECT use_recent_comments FROM recent_cutoff_flags)`,
-        logGateSql: sql`NOT (SELECT defer_adaptive FROM adaptive_dispatch) AND NOT (SELECT use_recent_logs FROM recent_cutoff_flags)`,
+        commentGateSql: useLateralRemainingExpr,
+        logGateSql: useLateralRemainingExpr,
         minCreatedAtSql: sql`COALESCE((SELECT t_cutoff FROM cutoff), '-infinity'::timestamptz)`,
       })}
       WHERE NOT (SELECT defer_adaptive FROM adaptive_dispatch)
@@ -115,6 +134,57 @@ export function agentParticipationIssueIdsSubquery(
 ): SQL {
   const validUuid = lowercaseUuidTextCondition(sql`_pa_al.entity_id`, usePgInputIsValid);
   return sql`
+    WITH RECURSIVE
+      _pa_ic_distinct AS (
+        (
+          SELECT _pa_ic.issue_id
+          FROM ${issueComments} _pa_ic
+          WHERE _pa_ic.company_id = ${companyId}
+            AND _pa_ic.author_agent_id = ${agentId}
+            AND _pa_ic.author_agent_id IS NOT NULL
+          ORDER BY _pa_ic.issue_id ASC
+          LIMIT 1
+        )
+        UNION ALL
+        SELECT _pa_ic_next.issue_id
+        FROM _pa_ic_distinct _pa_ic_prev
+        CROSS JOIN LATERAL (
+          SELECT _pa_ic.issue_id
+          FROM ${issueComments} _pa_ic
+          WHERE _pa_ic.company_id = ${companyId}
+            AND _pa_ic.author_agent_id = ${agentId}
+            AND _pa_ic.author_agent_id IS NOT NULL
+            AND _pa_ic.issue_id > _pa_ic_prev.issue_id
+          ORDER BY _pa_ic.issue_id ASC
+          LIMIT 1
+        ) _pa_ic_next
+      ),
+      _pa_al_distinct AS (
+        (
+          SELECT _pa_al.entity_id
+          FROM ${activityLog} _pa_al
+          WHERE _pa_al.company_id = ${companyId}
+            AND _pa_al.entity_type = 'issue'
+            AND _pa_al.agent_id = ${agentId}
+            AND _pa_al.agent_id IS NOT NULL
+          ORDER BY _pa_al.entity_id ASC
+          LIMIT 1
+        )
+        UNION ALL
+        SELECT _pa_al_next.entity_id
+        FROM _pa_al_distinct _pa_al_prev
+        CROSS JOIN LATERAL (
+          SELECT _pa_al.entity_id
+          FROM ${activityLog} _pa_al
+          WHERE _pa_al.company_id = ${companyId}
+            AND _pa_al.entity_type = 'issue'
+            AND _pa_al.agent_id = ${agentId}
+            AND _pa_al.agent_id IS NOT NULL
+            AND _pa_al.entity_id > _pa_al_prev.entity_id
+          ORDER BY _pa_al.entity_id ASC
+          LIMIT 1
+        ) _pa_al_next
+      )
     SELECT _pa_i.id
     FROM ${issues} _pa_i
     WHERE _pa_i.company_id = ${companyId}
@@ -126,24 +196,14 @@ export function agentParticipationIssueIdsSubquery(
       AND _pa_i.created_by_agent_id = ${agentId}
       AND _pa_i.created_by_agent_id IS NOT NULL
     UNION
-    SELECT DISTINCT _pa_ic.issue_id
-    FROM ${issueComments} _pa_ic
-    WHERE _pa_ic.company_id = ${companyId}
-      AND _pa_ic.author_agent_id = ${agentId}
-      AND _pa_ic.author_agent_id IS NOT NULL
+    SELECT _pa_ic_distinct.issue_id
+    FROM _pa_ic_distinct
     UNION
     SELECT CASE
       WHEN ${validUuid}
       THEN _pa_al.entity_id::uuid
     END
-    FROM (
-      SELECT DISTINCT entity_id
-      FROM ${activityLog}
-      WHERE company_id = ${companyId}
-        AND entity_type = 'issue'
-        AND agent_id = ${agentId}
-        AND agent_id IS NOT NULL
-    ) _pa_al
+    FROM _pa_al_distinct _pa_al
     WHERE ${validUuid}
   `;
 }

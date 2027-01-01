@@ -167,6 +167,13 @@ function schedules(triggers: readonly ScheduleTrigger[]) {
   }));
 }
 
+function activeTask(issue: RoutineDetail["activeIssue"] | undefined, prefix: string | null | undefined) {
+  return issue ? {
+    identifier: issue.identifier, title: issue.title, status: issue.status,
+    href: pageHref(prefix, `/issues/${encodeURIComponent(issue.identifier ?? issue.id)}`),
+  } : null;
+}
+
 async function listRoutines(call: ApiCall, companyId: string, args: unknown, prefix: string | null | undefined) {
   const input = listRoutinesToolInput.parse(args);
   // Every filter runs in the routine list's query, so nothing is cut before it is matched.
@@ -190,6 +197,7 @@ async function listRoutines(call: ApiCall, companyId: string, args: unknown, pre
       responsibleUserId: routine.responsibleUserId,
       triggers: schedules(routine.triggers),
       lastRun: routine.lastRun ? { status: routine.lastRun.status, at: routine.lastRun.triggeredAt } : null,
+      activeTask: activeTask(routine.activeIssue, prefix),
       href: pageHref(prefix, `/routines/${encodeURIComponent(routine.id)}`),
     })),
     truncated: matches.length > input.limit,
@@ -273,6 +281,7 @@ async function updateRoutine(call: ApiCall, companyId: string, args: unknown, pr
       id: after.id, title: after.title, status: after.status, assigneeAgentId: after.assigneeAgentId,
       projectId: after.projectId, priority: after.priority, responsibleUserId: after.responsibleUserId,
       triggers: schedules(after.triggers), revision: after.latestRevisionNumber,
+      activeTask: activeTask(after.activeIssue, prefix),
       href: pageHref(prefix, `/routines/${encodeURIComponent(after.id)}`),
     },
     ...(schedule === null ? { schedule: { turnedOff: enabledSchedules(before.triggers).length } } : {}),

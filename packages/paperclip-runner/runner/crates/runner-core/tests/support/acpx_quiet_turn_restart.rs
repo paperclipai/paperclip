@@ -176,7 +176,7 @@ fn an_active_goal_or_an_early_turn_keeps_today_s_restart_when_quiet() {
 }
 
 #[test]
-fn park_after_a_kept_quiet_provider_still_prepares_a_fresh_generation() {
+fn park_after_a_kept_quiet_provider_keeps_the_dormant_generation_in_process() {
     let mut harness = Harness::new();
     harness.fixture.background("quiet");
     let pid = harness.opened["processId"].clone();
@@ -185,18 +185,19 @@ fn park_after_a_kept_quiet_provider_still_prepares_a_fresh_generation() {
     assert_eq!(harness.fixture.process_starts().len(), 1);
     assert!(harness.executor.host_park_ready().unwrap());
     let started = Instant::now();
-    assert!(harness.executor.prepare_for_park(park_deadline()).unwrap());
+    assert!(!harness.executor.prepare_for_park(park_deadline()).unwrap());
     eprintln!(
         "park preparation after a kept quiet provider={:?}",
         started.elapsed()
     );
-    assert!(!alive(&pid));
-    assert_eq!(harness.fixture.process_starts().len(), 2);
-    let fresh = live_providers(&harness);
-    assert_eq!(fresh.len(), 1);
+    assert!(alive(&pid));
+    assert_eq!(harness.fixture.process_starts().len(), 1);
     assert!(harness.executor.host_park_ready().unwrap());
-    let (attached, _) = harness.attach("run-2", |_| {});
-    assert_eq!(attached.result["processId"], fresh[0]);
+    let (attached, elapsed) = harness.attach("run-2", |_| {});
+    eprintln!("attach after a kept quiet provider={elapsed:?}");
+    assert_eq!(attached.result["processId"], pid);
+    harness.complete_turn("second");
+    assert_eq!(harness.fixture.process_starts().len(), 1);
     harness.executor.shutdown().unwrap();
 }
 
@@ -339,6 +340,47 @@ fn the_provider_started_turn_reaches_the_controller_as_ordinary_turn_events() {
     assert!(!alive(&pid) || live_providers(&harness) == [pid.clone()]);
     harness.executor.shutdown().unwrap();
     assert_eq!(live_providers(&harness), Vec::<Value>::new());
+}
+
+#[test]
+fn a_workflow_reports_between_turns_only_while_its_turn_is_awaited() {
+    for awaited in [true, false] {
+        let mut harness = Harness::new();
+        harness.fixture.background(if awaited {
+            "live provider-turn provider-turn-hold workflow-report"
+        } else {
+            "live provider-turn provider-arm-reject workflow-report"
+        });
+        let mut events = complete_turn_accepting_provider_turns(&mut harness, "first");
+        events.extend(drain_briefly(&mut harness));
+        let reported = events
+            .iter()
+            .position(|event| event["type"] == "delegation.updated");
+        let completed = events
+            .iter()
+            .position(|event| event["type"] == "turn.completed")
+            .unwrap();
+        if awaited {
+            let reported = reported.expect("the workflow report");
+            assert!(reported > completed);
+            let report = &events[reported]["payload"];
+            assert_eq!(
+                report["workflow"]["totalTokens"],
+                json!(5),
+                "redaction keeps the counts"
+            );
+            assert_eq!(
+                report["children"][0]["workflowAgent"]["totalTokens"],
+                json!(5)
+            );
+            assert_eq!(run_terminals(&events), 0);
+        } else {
+            assert_eq!(reported, None, "a report outside the wait is dropped");
+            assert_eq!(run_terminals(&events), 1);
+        }
+        assert!(!events.iter().any(|event| event["type"] == "turn.failed"));
+        harness.executor.shutdown().unwrap();
+    }
 }
 
 #[test]

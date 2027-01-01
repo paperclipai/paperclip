@@ -92,6 +92,8 @@ export interface Config extends StorageConfig {
   nestedCloneMigrationDryRun: boolean;
   workspaceReaperCooldownDays: number;
   workspaceCompactionDelayHours: number | null;
+  pluginWorkspaceIdleExpirationDays: number;
+  pluginWorkspaceIdlePrunePerSweep: number;
   nativeHarnessBackupExpirationEnabled: boolean;
   nativeHarnessBackupExpirationDryRun: boolean;
   nativeHarnessBackupExpirationDays: number;
@@ -342,6 +344,8 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
   const gitRestorePointTerminalDelayDays = nonNegativeIntegerEnv("PAPERCLIP_GIT_RESTORE_POINT_TERMINAL_DELAY_DAYS", 3);
   const gitRestorePointIdleDays = nonNegativeIntegerEnv("PAPERCLIP_GIT_RESTORE_POINT_IDLE_DAYS", 7);
   const taskDirectoryOrphanGraceDays = Math.max(1, nonNegativeIntegerEnv("PAPERCLIP_TASK_DIRECTORY_ORPHAN_GRACE_DAYS", 7));
+  const pluginWorkspaceIdleExpirationDays = nonNegativeIntegerEnv("PAPERCLIP_PLUGIN_WORKSPACE_IDLE_EXPIRATION_DAYS", 7);
+  const pluginWorkspaceIdlePrunePerSweep = Math.max(1, nonNegativeIntegerEnv("PAPERCLIP_PLUGIN_WORKSPACE_IDLE_PRUNE_PER_SWEEP", 8));
   const bindValidationErrors = validateConfiguredBindMode({
     deploymentMode,
     deploymentExposure,
@@ -396,6 +400,8 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     nestedCloneMigrationDryRun: process.env.PAPERCLIP_NESTED_CLONE_MIGRATION_DRY_RUN === "true",
     workspaceReaperCooldownDays,
     workspaceCompactionDelayHours,
+    pluginWorkspaceIdleExpirationDays,
+    pluginWorkspaceIdlePrunePerSweep,
     nativeHarnessBackupExpirationEnabled: process.env.PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_ENABLED !== "false",
     nativeHarnessBackupExpirationDryRun: process.env.PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_DRY_RUN === "true",
     nativeHarnessBackupExpirationDays,

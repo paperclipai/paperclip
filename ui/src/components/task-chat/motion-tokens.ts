@@ -89,6 +89,7 @@ export const MOTION_TOKENS: MotionTokenDef[] = [
   { name: "--motion-side-panel-tab", group: "States", kind: "time", min: 0, max: 1500, step: 10 },
   { name: "--motion-primary-crown-pop", group: "States", kind: "time", min: 0, max: 1500, step: 10 },
   { name: "--motion-primary-crown-pop-delay", group: "States", kind: "time", min: 0, max: 1000, step: 10 },
+  { name: "--motion-deep-link-highlight", group: "States", kind: "time", min: 0, max: 5000, step: 50 },
 ];
 
 /** Common easing presets offered by the tweak panel's easing picker. */

@@ -61,8 +61,9 @@ describe("invitation enrollment prerequisite quarantine", () => {
   it("pins only redactor bytes that remove invitation bearer paths", async () => {
     const file = path.resolve(import.meta.dirname, "../../../server/src/middleware/redact-sensitive.ts");
     const sha = createHash("sha256").update(await readFile(file)).digest("hex");
-    // Branches without the fix hash differently and stay blocked; this checks the pinned bytes themselves.
-    if (sha !== invitationIncident.fixedRedactorSha256) return;
+    // A changed redactor blocks every real invitation in the catalog. Fail here, where the change is
+    // made: once the checks below pass for the new bytes, pin them as fixedRedactorSha256.
+    expect(sha).toBe(invitationIncident.fixedRedactorSha256);
     const redactor = await import(pathToFileURL(file).href) as { stripSecretBearingUrlParts(value: string): string };
     for (const url of ["/api/invites/bearer-canary/accept", "/invite/bearer-canary", "https://board.example/invite/bearer-canary?x=1"])
       expect(redactor.stripSecretBearingUrlParts(url)).not.toContain("bearer-canary");

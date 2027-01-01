@@ -3,6 +3,7 @@ import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import type { Socket } from "node:net";
 import type { ChatCatalogContext } from "../chat-catalog-contract.js";
 
 type ViteDevMiddlewareServer = {
@@ -27,6 +28,7 @@ export async function startOwnedDevUi(ctx: Pick<ChatCatalogContext, "input">) {
   const { createServer: createViteServer } = await import(viteEntry) as ViteModule;
   let vite: ViteDevMiddlewareServer | undefined;
   let server: ReturnType<typeof createServer> | undefined;
+  const sockets = new Set<Socket>();
   try {
     server = createServer(async (request, response) => {
       try {
@@ -55,6 +57,12 @@ export async function startOwnedDevUi(ctx: Pick<ChatCatalogContext, "input">) {
         if (!response.headersSent) response.writeHead(502).end();
       }
     });
+    // closeAllConnections() skips upgraded sockets, and Vite leaves the app's own
+    // live-updates upgrade unanswered, so stop() must end every socket itself.
+    server.on("connection", (socket) => {
+      sockets.add(socket);
+      socket.once("close", () => sockets.delete(socket));
+    });
     vite = await createViteServer({
       root: uiRoot,
       mode: "development",
@@ -79,8 +87,9 @@ export async function startOwnedDevUi(ctx: Pick<ChatCatalogContext, "input">) {
       stop: async () => {
         let firstError: unknown;
         try {
-          server!.closeAllConnections();
-          await new Promise<void>((resolve, reject) => server!.close((error) => (error ? reject(error) : resolve())));
+          const closed = new Promise<void>((resolve, reject) => server!.close((error) => (error ? reject(error) : resolve())));
+          for (const socket of sockets) socket.destroy();
+          await closed;
         } catch (error) {
           firstError ??= error;
         }
@@ -99,8 +108,9 @@ export async function startOwnedDevUi(ctx: Pick<ChatCatalogContext, "input">) {
     };
   } catch (error) {
     if (server?.listening) {
-      server.closeAllConnections();
-      await new Promise<void>((resolve) => server!.close(() => resolve()));
+      const closed = new Promise<void>((resolve) => server!.close(() => resolve()));
+      for (const socket of sockets) socket.destroy();
+      await closed;
     }
     await vite?.close().catch(() => {});
     await rm(directory, { recursive: true, force: true }).catch(() => {});

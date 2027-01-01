@@ -318,6 +318,35 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     }
   });
 
+  it.each([true, false])("waits for capacity on another agent's task only for a run admitted from a mention (%s)", async mentioned => {
+    const runId = randomUUID(), companyId = randomUUID(), agentId = randomUUID(), ownerId = randomUUID(), issueId = randomUUID();
+    let now = new Date("2026-04-20T12:00:00.000Z");
+    const refused = { errorCode: "workspace_runtime_capacity_unavailable", resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } };
+    await seedRetryFixture({ runId, companyId, agentId, now, ...refused });
+    await db.insert(agents).values({ id: ownerId, companyId, name: "Owner", role: "engineer", status: "active", adapterType: "codex_local",
+      adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Capacity fixture", status: "in_progress", assigneeAgentId: ownerId });
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId, wakeReason: "issue_comment_mentioned" },
+      ...(mentioned ? { runnerProfileJson: { aiConnectionNonAssigneeCommentWake: true } } : {}) }).where(eq(heartbeatRuns.id, runId));
+    const scheduled = await heartbeat.scheduleBoundedRetry(runId, { now });
+    if (!mentioned) {
+      expect(scheduled).toMatchObject({ outcome: "not_scheduled", errorCode: "issue_reassigned" });
+      return;
+    }
+    expect(scheduled).toMatchObject({ outcome: "scheduled", run: { scheduledRetryReason: "runtime_capacity_wait", scheduledRetryAttempt: 1 } });
+    if (scheduled.outcome !== "scheduled") throw new Error("Expected a capacity wait");
+    // The successor has no dispatch marker of its own: a second refusal still keeps the authority of the first run.
+    await db.update(heartbeatRuns).set({ status: "failed", ...refused }).where(eq(heartbeatRuns.id, scheduled.run!.id));
+    now = new Date(now.getTime() + 2 * 60_000);
+    const again = await heartbeat.scheduleBoundedRetry(scheduled.run!.id, { now });
+    expect(again).toMatchObject({ outcome: "scheduled", run: { scheduledRetryReason: "runtime_capacity_wait", scheduledRetryAttempt: 2 } });
+    if (again.outcome !== "scheduled") throw new Error("Expected a second capacity wait");
+    await heartbeat.promoteDueScheduledRetries(new Date(now.getTime() + 3 * 60_000));
+    const [promoted] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, again.run!.id));
+    expect(promoted!.errorCode).toBeNull();
+    expect(["queued", "running"]).toContain(promoted!.status);
+  });
+
   it("reuses one failure successor across concurrent and repeated scheduling", async () => {
     const runId = randomUUID(), companyId = randomUUID(), agentId = randomUUID();
     const now = new Date("2026-04-20T12:00:00.000Z");

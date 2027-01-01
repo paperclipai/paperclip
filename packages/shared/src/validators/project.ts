@@ -49,10 +49,18 @@ export const projectWorkspaceRuntimeConfigSchema = z.object({
 const projectWorkspaceSourceTypeSchema = z.enum(["local_path", "git_repo", "remote_managed", "non_git_path"]);
 const projectWorkspaceVisibilitySchema = z.enum(["default", "advanced"]);
 
+const FULL_FOLDER_PATH = /^\s*(?:\/|[A-Za-z]:[\\/]|\\\\)/;
+const PAPERCLIP_CREATES_FOLDER = "If there is no existing folder or repository, omit workspace and Paperclip creates a folder for the work.";
+
+const projectWorkspaceFolderSchema = z.string().min(1).refine(
+  (value) => !hasText(value) || FULL_FOLDER_PATH.test(value),
+  `Workspace cwd must be a full path to an existing folder. ${PAPERCLIP_CREATES_FOLDER}`,
+);
+
 const projectWorkspaceFields = {
   name: z.string().min(1).optional(),
   sourceType: projectWorkspaceSourceTypeSchema.optional(),
-  cwd: z.string().min(1).optional().nullable(),
+  cwd: projectWorkspaceFolderSchema.optional().nullable(),
   repoUrl: z.string().url().optional().nullable(),
   repoRef: z.string().optional().nullable(),
   defaultRef: z.string().optional().nullable(),
@@ -95,7 +103,7 @@ function validateProjectWorkspace(value: Record<string, unknown>, ctx: z.Refinem
   }
   ctx.addIssue({
     code: z.ZodIssueCode.custom,
-    message: "Workspace requires at least one of cwd or repoUrl.",
+    message: `Workspace requires at least one of cwd or repoUrl. ${PAPERCLIP_CREATES_FOLDER}`,
     path: ["cwd"],
   });
 }
@@ -185,6 +193,18 @@ export const addProjectAccessMemberSchema = z.object({
   subjectType: z.enum(PROJECT_ACCESS_SUBJECT_TYPES),
   subjectId: z.string().min(1),
 });
+
+export const projectChatTimelineQuerySchema = z.object({
+  cursor: z.string().max(1000).optional(),
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+}).strict();
+
+export const createProjectChatMessageSchema = z.object({
+  body: z.string().trim().min(1).max(50_000),
+  clientRequestId: z.string().trim().min(1).max(200),
+}).strict();
+
+export type CreateProjectChatMessage = z.infer<typeof createProjectChatMessageSchema>;
 
 export type AddProjectAccessMember = z.infer<typeof addProjectAccessMemberSchema>;
 

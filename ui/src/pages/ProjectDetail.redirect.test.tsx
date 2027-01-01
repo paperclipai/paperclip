@@ -49,6 +49,7 @@ vi.mock("@/context/ToastContext", () => ({
   useOptionalToastActions: () => ({ pushToast: vi.fn() }),
 }));
 vi.mock("@/context/BreadcrumbContext", () => ({ useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }) }));
+vi.mock("@/context/SidebarContext", () => ({ useSidebar: () => ({ isMobile: false }) }));
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
   useCoordinatorWorkspaceEnabled: () => ({ loaded: true, enabled: true }),
 }));

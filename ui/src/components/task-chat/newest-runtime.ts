@@ -1,5 +1,16 @@
 type LiveRun = { id: string; runtimeMode?: string | null };
 
+const nativeCopies = new WeakMap<object, LiveRun>();
+
+function asNative<Run extends LiveRun>(run: Run): Run {
+  let copy = nativeCopies.get(run) as Run | undefined;
+  if (!copy) {
+    copy = { ...run, runtimeMode: "native" as const };
+    nativeCopies.set(run, copy);
+  }
+  return copy;
+}
+
 export function withNewestRuntime<Live extends LiveRun, Active extends LiveRun>(
   savedRuns: ReadonlyArray<{ runId: string; runtimeMode?: string | null }> | undefined,
   liveRuns: Live[] | undefined,
@@ -11,7 +22,7 @@ export function withNewestRuntime<Live extends LiveRun, Active extends LiveRun>(
   if (activeRun?.runtimeMode === "native") native.add(activeRun.id);
   const outdated = (run: LiveRun) => native.has(run.id) && run.runtimeMode !== "native";
   return [
-    liveRuns?.some(outdated) ? liveRuns.map(run => (outdated(run) ? { ...run, runtimeMode: "native" as const } : run)) : liveRuns,
-    activeRun && outdated(activeRun) ? { ...activeRun, runtimeMode: "native" as const } : activeRun,
+    liveRuns?.some(outdated) ? liveRuns.map(run => (outdated(run) ? asNative(run) : run)) : liveRuns,
+    activeRun && outdated(activeRun) ? asNative(activeRun) : activeRun,
   ];
 }

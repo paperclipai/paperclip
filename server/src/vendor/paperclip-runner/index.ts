@@ -250,6 +250,7 @@ export const NativeProviderSideEffectPendingError = runner.NativeProviderSideEff
 export const NativeRunnerSourceReconciliationRequiredError = runner.NativeRunnerSourceReconciliationRequiredError;
 export const nativeRestartInterruptedTurnId = runner.nativeRestartInterruptedTurnId;
 export const nativeRestartContinuationInFlight = runner.nativeRestartContinuationInFlight;
+export const PROVIDER_TURN_WAIT_CAP_MS = runner.PROVIDER_TURN_WAIT_CAP_MS;
 
 export const completeTerminatedRemoteNativeSessionCleanup = runner.completeTerminatedRemoteNativeSessionCleanup;
 export const completeTerminatedLocalNativeSessionCleanup = runner.completeTerminatedLocalNativeSessionCleanup;
@@ -259,6 +260,7 @@ export const nativeSessionCleanupBlock = runner.nativeSessionCleanupBlock;
 export const onNativeSessionCleanupSettled = runner.onNativeSessionCleanupSettled;
 export const onNativeSessionCleanupQuarantined = runner.onNativeSessionCleanupQuarantined;
 
+export const exitedRunnerLineageStopped = runner.exitedRunnerLineageStopped;
 export const probeAcpxClaudeInstallation = runner.probeAcpxClaudeInstallation;
 export const probeAcpxGrokInstallation = runner.probeAcpxGrokInstallation;
 export const probeAcpxPiInstallation = runner.probeAcpxPiInstallation;

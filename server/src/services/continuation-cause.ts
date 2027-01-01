@@ -19,6 +19,7 @@ import {
   WORKSPACE_PROVIDER_FAILED_CODE,
   WORKSPACE_RUNTIME_UNAVAILABLE_CODE,
   WORKSPACE_RUNTIME_UPDATING_CODE,
+  WORKSPACE_RUNTIME_CAPACITY_CODE,
   WORKSPACE_STORAGE_INCOMPLETE_CODE,
   WORKSPACE_STORAGE_PENDING_CODE,
 } from "./workspace-provider-failure.js";
@@ -134,6 +135,7 @@ export const PERMANENT_FAILURE_CODES = [
 /**
  * Infrastructure wait and bounded workspace-preparation codes that own their
  * own bounded retry lane (`runner_revision_wait`, `runtime_update_wait`,
+ * `runtime_capacity_wait`,
  * `storage_unavailable_wait`, or bounded `transient_failure` preparation
  * retries for `workspace_storage_pending`, `workspace_storage_incomplete`, and
  * `workspace_runtime_unavailable`). Once that bounded retry exhausts, generic
@@ -143,6 +145,7 @@ export const PERMANENT_FAILURE_CODES = [
 export const DEDICATED_WAIT_RETRY_FAILURE_CODES = [
   RUNNER_REVISION_MISMATCH_CODE,
   WORKSPACE_RUNTIME_UPDATING_CODE,
+  WORKSPACE_RUNTIME_CAPACITY_CODE,
   STORAGE_UNAVAILABLE_CODE,
   WORKSPACE_STORAGE_PENDING_CODE,
   WORKSPACE_STORAGE_INCOMPLETE_CODE,
@@ -187,7 +190,7 @@ export function isLegacyLaunchUnpreparedFailure(cause: string | null | undefined
 const REUSABLE_SANDBOX_RESUME_FAILED = "reusable_sandbox_resume_failed";
 const TRANSIENT_SANDBOX_CAUSES = ["transport_timeout", "transport_closed", "sandbox_state_transition", "provider_rate_limited",
   "provider_unavailable"] as const;
-const EXTERNAL_STOP_UNCONFIRMED_PROVIDERS = ["openai_dot", "muse"] as const;
+const EXTERNAL_STOP_UNCONFIRMED_PROVIDERS = ["openai_dot", "claude_duet", "muse"] as const;
 const UNFINISHED_RUN_STATUSES = ["failed", "timed_out", "interrupted", "cancelled"];
 
 type ClassifiedRun = Pick<typeof heartbeatRuns.$inferSelect, "status" | "errorCode" | "retryOfRunId" | "scheduledRetryReason"

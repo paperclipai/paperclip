@@ -2006,8 +2006,10 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
     expect(matchedReqs.body.requirements[0].outcome).toBe("met");
 
     // 17g. Personal dashboard conversations (`responsibility_dashboard`) are invisible even to
-    // non-owner instance admins via `issueReadSqlCondition`, while restricted databases ARE readable
-    // by instance admins — ensure `assertIssueReadableFromSubjectScope` prevents leaking personal
+    // non-owner instance admins via `issueReadSqlCondition`, and non-owner instance admins are also
+    // denied access to restricted databases unless explicitly granted — ensure that (a) ungranted
+    // instance admins get 403 on an owner-only restricted database, and (b) once explicitly granted
+    // read access, `assertIssueReadableFromSubjectScope` still prevents leaking personal
     // conversation identifiers/titles into a restricted database record's cached requirement reason,
     // while still permitting ordinary owner-private tasks on an owner-only restricted database.
     const nonOwnerAdminId = `inst-admin-${randomUUID()}`;
@@ -2096,6 +2098,32 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
         },
       })
       .expect(201);
+
+    // Without an explicit grant, non-owner instance admin cannot read the restricted DB's record requirements
+    await request(app)
+      .get(`/api/companies/${companyId}/records/${ownerOnlyRec.body.record.id}/requirements`)
+      .set("x-test-user-id", nonOwnerAdminId)
+      .expect(403);
+
+    // Once explicitly granted read access, requirements are readable but private/personal-dashboard tasks still fail closed
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${ownerOnlyRestrictedDb.body.id}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "user",
+            principalId: nonOwnerAdminId,
+            canRead: true,
+            canCreate: false,
+            canUpdate: false,
+            canDelete: false,
+            canManageSchema: false,
+          },
+        ],
+      })
+      .expect(200);
 
     const adminViewOwnerOnlyReqs = await request(app)
       .get(`/api/companies/${companyId}/records/${ownerOnlyRec.body.record.id}/requirements`)

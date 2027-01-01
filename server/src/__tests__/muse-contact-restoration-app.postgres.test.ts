@@ -286,6 +286,10 @@ describe.skipIf(!databaseUrl).each(["permission", "lifecycle"] as const)("normal
     }
     if (mode === "permission") {
       await vi.waitFor(() => { expect(deniedVerifications).toBeGreaterThan(0); }, { timeout: 10_000, interval: 25 });
+      const denied = await request(currentApp()).get("/api/muse/v1/signal")
+        .set("Host", host).set("X-Paperclip-Muse-Binding", paired.bindingId);
+      expect(denied.status).toBe(403);
+      expect(denied.body).toEqual({ error: "Muse receiver is unavailable." });
     }
     async function settled() {
       await vi.waitFor(() => {

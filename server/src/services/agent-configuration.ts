@@ -3,6 +3,7 @@ import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js"
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { preserveAgentInteractionPermissions } from "../lib/agent-interaction-permissions.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
+import { assertExternalBotConfigurationTransition } from "./external-bot-authority.js";
 import { assertEphemeralAgentInstructions } from "./agent-instructions.js";
 import { notifyStrandedAgentStatus } from "./live-run-recovery-notifications.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
@@ -127,6 +128,9 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
       normalizedPatch.adapterType as string,
       existing.adapterConfig,
     );
+  }
+  if (normalizedPatch.adapterType !== undefined || normalizedPatch.adapterConfig !== undefined) {
+    await assertExternalBotConfigurationTransition(db, existing, normalizedPatch);
   }
   if(normalizedPatch.adapterType!==undefined&&normalizedPatch.adapterType!==existing.adapterType
     ||normalizedPatch.adapterConfig!==undefined&&!jsonEqual(normalizedPatch.adapterConfig,existing.adapterConfig))

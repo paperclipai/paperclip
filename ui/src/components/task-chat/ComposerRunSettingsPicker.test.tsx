@@ -204,6 +204,13 @@ describe("ComposerRunSettingsPicker assignee harness labels", () => {
         expectedLabel: "Grok Bot",
       },
       {
+        id: "claude-duet",
+        name: "Duet Agent",
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "claude_duet" },
+        expectedLabel: "Claude Duet",
+      },
+      {
         id: "muse",
         name: "Muse Agent",
         adapterType: "paperclip_runner",

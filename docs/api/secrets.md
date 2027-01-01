@@ -123,6 +123,25 @@ expected secret metadata and delivery before using the new binding. Acceptance
 is not execution; a failed wake or missing metadata means the alias must be
 treated as unavailable until a fresh proposal executes successfully.
 
+### Board Secret Proposals
+
+Board users with company access can list and review agent secret proposals:
+
+```
+GET /api/companies/{companyId}/secret-proposals
+POST /api/companies/{companyId}/secret-proposals/{proposalId}/approve
+POST /api/companies/{companyId}/secret-proposals/{proposalId}/reject
+```
+
+Query parameters for `GET /api/companies/{companyId}/secret-proposals`:
+
+- `status`: optional proposal status filter (`pending`, `approved`, `rejected`, `withdrawn`, `expired`), or `all` to return proposals across every status.
+- `originIssueId`: optional issue UUID to return only proposals originating from a specific task or chat thread. Supplying a non-UUID value returns `422 Unprocessable Entity` (`originIssueId must be a valid UUID`).
+- `order`: optional sort order, `created` (default) or `resolved`. Other values return `422 Unprocessable Entity`.
+- `limit` / `offset`: optional pagination bounds (returned with `X-Pagination-*` headers).
+
+Responses return non-secret metadata only (never raw secret values), including provenance (`proposedByAgentId`, `originIssueId`, `originIssueIdentifier`, `originIssueTitle`, and responsible user metadata). Approving or rejecting a `secret`-kind proposal requires company admin access; resolving a `binding`-kind proposal requires `agent_config:update` permission on the target agent.
+
 ## List Secrets
 
 ```

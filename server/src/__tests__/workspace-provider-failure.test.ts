@@ -96,7 +96,7 @@ describe("workspace provider call failures", () => {
   });
 
   it("gives every reason a fixed message and a retry decision", () => {
-    const transient = new Set(["storage_pending", "runtime_unavailable", "runtime_updating", "remote_incomplete", "context_changed", "deadline_exceeded"]);
+    const transient = new Set(["storage_pending", "runtime_unavailable", "runtime_updating", "capacity_unavailable", "remote_incomplete", "context_changed", "deadline_exceeded"]);
     for (const reason of WORKSPACE_OPERATION_FAILURE_REASONS) {
       const failure = workspaceProviderCallFailure(new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "private provider text",
         data: { schema: "paperclip/workspace-operation-error/v1", reason } }));
@@ -275,6 +275,25 @@ describe("workspace provider call failures", () => {
     expect(JSON.stringify(notice.presentation)).toContain("Agent computer was still updating");
     expect(notice.body).toContain("no agent work started");
     expect(notice.body).not.toMatch(/retried automatically|tries again automatically/);
+  });
+
+  it("waits for provider capacity in its own setup lane and names it when that wait ends", async () => {
+    const failure = workspaceProviderCallFailure(await providerRejection(
+      new PluginWorkspaceOperationError("capacity_unavailable", "private quota text")));
+    expect(failure.summary()).toEqual({ kind: "provider", reason: "capacity_unavailable", retryable: true });
+    expect(failure.message).not.toContain("private");
+    expect(findRetryableWorkspaceStorageSetupCode(new Error("setup failed", { cause: failure }))).toBe("workspace_runtime_capacity_unavailable");
+
+    const saved = readWorkspaceProviderFailure({ workspaceProviderFailure: failure.summary() });
+    const notice = buildStrandedRecoveryEscalationNotice({
+      seed: buildNoRunningExecutionNoticeSeed({ status: "in_progress", workspaceProviderFailure: saved }),
+      recoveryActionId: id(20),
+      recoveryOwner: null,
+      sourceRun: { id: id(21), status: "failed", errorCode: "workspace_runtime_capacity_unavailable",
+        errorSummary: workspaceProviderFailureMessage(saved) },
+    });
+    expect(JSON.stringify(notice.presentation)).toContain("No free capacity for this task");
+    expect(notice.body).toContain("no agent work started");
   });
 
   it("retries an unavailable runtime as a transient setup code and names it when retries exhaust", async () => {

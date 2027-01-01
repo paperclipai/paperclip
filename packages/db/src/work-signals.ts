@@ -6,7 +6,7 @@ import { workSignalDebug } from "./work-signal-debug.js";
 // commit-bound PostgreSQL notifications during controller replacement. No SQL
 // triggers, tables, timers, or query replay. Only registered work fetches an XID.
 type Listener = (event: "intent" | "settled", hints?: ReadonlySet<string>) => void;
-type Transaction = { topics: Set<string>; hints: Map<string, Set<string>>; xid?: Promise<string>; uncertain: boolean };
+type Transaction = { topics: Set<string>; hints: Map<string, Set<string>>; xid?: Promise<string>; statementFenceToken?: string; uncertain: boolean };
 type Scope = { key: object; listeners: Map<string, Set<Listener>>; transactions: Set<Transaction>; root: Connection; notificationOrigin: string; notify: boolean;
   reconnectHints?: Map<string, string> };
 type PendingNotification = { hints: Set<string>; unscoped: boolean };
@@ -84,13 +84,15 @@ export async function signalDatabaseWork(connection: object, topic: string, hint
   }
   context.scope.transactions.add(state);
   publish(context.scope, topic, "intent", state.hints.get(topic));
-  if (!state.xid) {
+  if (!state.xid && !state.statementFenceToken) {
     state.xid = (connection as Connection).execute(sql`select pg_current_xact_id()::text as xid`)
       .then((rows: { xid: string }[]) => rows[0]!.xid);
   }
   // Keep a failed acquisition distinguishable from an uncertain queue write.
-  try { await state.xid; }
-  catch (error) { state.xid = undefined; throw error; }
+  if (state.xid) {
+    try { await state.xid; }
+    catch (error) { state.xid = undefined; throw error; }
+  }
   if (context.scope.notify) notifyAtCommit(context, topic, hint ?? null);
 }
 
@@ -176,6 +178,120 @@ export function databaseWorkCommitNotification(owner: object, topic: string, hin
   return hint === undefined ? notification(scope, topic) : hintedNotifications(scope, topic, new Set([hint]))[0]!;
 }
 
+function isConfirmedAbortedPostgresStatementError(error: unknown): boolean {
+  const seen = new Set<object>();
+  let current: unknown = error;
+  while (current && typeof current === "object" && !seen.has(current)) {
+    seen.add(current);
+    const candidate = current as {
+      name?: unknown;
+      code?: unknown;
+      severity?: unknown;
+      cause?: unknown;
+    };
+    // PostgreSQL sends an ERROR-severity ErrorResponse only after rolling back
+    // the statement's implicit transaction. Drizzle wraps driver errors in
+    // DrizzleQueryError.cause, so walk the cause chain. Socket drops, timeouts,
+    // and FATAL errors leave the backend outcome uncertain until reconciled.
+    if (
+      candidate.name === "PostgresError" &&
+      candidate.severity === "ERROR" &&
+      typeof candidate.code === "string" &&
+      /^[0-9A-Z]{5}$/.test(candidate.code)
+    ) {
+      return true;
+    }
+    current = candidate.cause;
+  }
+  return false;
+}
+
+/**
+ * Wraps an atomic single-statement SQL write (outside an explicit BEGIN/COMMIT
+ * transaction) so real write intent is registered on `owner`'s scope before the
+ * statement runs, commit-bound `pg_notify` payloads are generated for inclusion
+ * in the CTE, and uncertain failures retain the pending transaction state until
+ * `reconcileDatabaseWork` verifies via `statementFenceToken`'s transaction-scoped
+ * advisory lock (`pg_advisory_xact_lock(hashtextextended(statementFenceToken, 0))`)
+ * that PostgreSQL has finished executing the implicit transaction.
+ */
+export async function withSingleStatementDatabaseWork<T>(
+  owner: object,
+  execute: (
+    workConnection: object,
+    guard: {
+      statementFenceToken: string;
+      getCommitNotifications: () => string[];
+    },
+  ) => Promise<T>,
+): Promise<T> {
+  const context = contexts.get(owner);
+  const statementFenceToken = randomUUID();
+  if (!context) {
+    return execute(owner, {
+      statementFenceToken,
+      getCommitNotifications: () => [],
+    });
+  }
+  if (context.transaction) {
+    throw new Error("Single-statement database work cannot run inside an open transaction");
+  }
+  const state: Transaction = {
+    topics: new Set(),
+    hints: new Map(),
+    statementFenceToken,
+    uncertain: false,
+  };
+  const pending = new Map<string, PendingNotification>();
+  const settled: Array<[string, string | undefined]> = [];
+  const workContext: Context = {
+    scope: context.scope,
+    transaction: state,
+    pending,
+    settled,
+  };
+  const workConnection = {};
+  contexts.set(workConnection, workContext);
+  const getCommitNotifications = () =>
+    !context.scope.notify || pending.size === 0
+      ? []
+      : [...pending].flatMap(([topic, { hints, unscoped }]) =>
+          unscoped || hints.size === 0
+            ? [notification(context.scope, topic)]
+            : hintedNotifications(context.scope, topic, hints),
+        );
+
+  try {
+    const result = await execute(workConnection, {
+      statementFenceToken,
+      getCommitNotifications,
+    });
+    workContext.ended = true;
+    for (const [topic, hint] of settled) {
+      publish(context.scope, topic, "settled", hint === undefined ? undefined : new Set([hint]));
+    }
+    if (context.scope.transactions.delete(state)) {
+      for (const topic of state.topics) {
+        publish(context.scope, topic, "settled", state.hints.get(topic));
+      }
+    }
+    return result;
+  } catch (error) {
+    workContext.ended = true;
+    if (context.scope.transactions.has(state)) {
+      if (isConfirmedAbortedPostgresStatementError(error)) {
+        context.scope.transactions.delete(state);
+        for (const topic of state.topics) {
+          publish(context.scope, topic, "settled", state.hints.get(topic));
+        }
+      } else {
+        state.uncertain = true;
+      }
+    }
+    throw error;
+  }
+}
+
 export function publishDatabaseWorkSettled(owner: object, topic: string, hint?: string): void {
   const context = contexts.get(owner);
   if (!context) return;
@@ -247,16 +363,32 @@ export async function reconcileDatabaseWork(owner: object, topic: string): Promi
   const scope = contexts.get(owner)?.scope;
   if (!scope) return;
   for (const state of [...scope.transactions]) {
-    if (!state.uncertain || !state.topics.has(topic) || !state.xid) continue;
-    const xid = await state.xid;
-    const rows = await scope.root.execute(sql`select pg_xact_status(${xid}::xid8) as status`);
-    if (rows[0]?.status === "in progress") continue;
-    if (!rows.length || ![null, "committed", "aborted"].includes(rows[0].status)) {
-      throw new Error("Unexpected database transaction status");
+    if (!state.uncertain || !state.topics.has(topic)) continue;
+    if (state.xid) {
+      const xid = await state.xid;
+      const rows = await scope.root.execute(sql`select pg_xact_status(${xid}::xid8) as status`);
+      if (rows[0]?.status === "in progress") continue;
+      if (!rows.length || ![null, "committed", "aborted"].includes(rows[0].status)) {
+        throw new Error("Unexpected database transaction status");
+      }
+    } else if (state.statementFenceToken) {
+      const rows = await scope.root.execute(
+        sql`select pg_try_advisory_xact_lock(hashtextextended(${state.statementFenceToken}, 0)) as settled`,
+      );
+      if (!rows.length || typeof rows[0]?.settled !== "boolean") {
+        throw new Error("Unexpected single-statement fence reconciliation result");
+      }
+      if (!rows[0].settled) continue;
+    } else {
+      continue;
     }
     scope.transactions.delete(state);
     for (const affected of state.topics) {
-      if (workSignalDebug.enabled) workSignalDebug.event(affected, "uncertain_settled", { status: rows[0]?.status ?? null });
+      if (workSignalDebug.enabled) {
+        workSignalDebug.event(affected, "uncertain_settled", {
+          status: state.statementFenceToken ? "statement_fence_settled" : null,
+        });
+      }
       publish(scope, affected, "settled", state.hints.get(affected));
     }
   }

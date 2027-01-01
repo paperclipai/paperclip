@@ -282,15 +282,13 @@ const support = await getEmbeddedPostgresTestSupport();
     // First settled write discovers the cleared lease and falls back cleanly.
     await f.write(f.checkpoint(new Map([["cmd:snap1", "{\"type\":\"session.snapshot\"}"]]), false));
     // Subsequent settled writes (including header changes!) skip routine pre-flights and run
-    // only BEGIN + lockNativeRunnerCheckpointOwner + 1 post-lock check+INSERT + COMMIT.
+    // in 1 atomic NOWAIT CTE statement when uncontended (falling back to the multi-statement
+    // transaction on lock contention so post-lock snapshots observe concurrent transfers).
     const statements = await sentStatements(() =>
       f.write(f.checkpoint(new Map([["header", "{\"v\":2}"], ["cmd:snap1b", "{\"type\":\"session.snapshot\"}"]]), false)),
     );
-    expect(statements).toHaveLength(4);
-    expect(statements[0]).toMatch(/^begin/i);
-    expect(statements[1]).toMatch(/pg_current_xact_id\(\)/);
-    expect(statements[2]).toMatch(/^with admitted as .* insert into "native_runner_checkpoints"/);
-    expect(statements[3]).toMatch(/^commit/i);
+    expect(statements).toHaveLength(1);
+    expect(statements[0]).toMatch(/pg_advisory_xact_lock[\s\S]*insert into "native_runner_checkpoints"/i);
     expect(await parts(f.runId)).toEqual(["cmd:snap1", "cmd:snap1b", "cursor", "header"]);
 
     // Fail-closed: new work command on a settled run must be refused.
@@ -874,6 +872,45 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(migratedBytes!.total).toBeLessThan(beforeBytesRow!.total / 5);
     } finally {
       for (const dir of roots) rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("pins registerNativeRunnerCheckpoint to the resolved generation and leaseOwner and refuses saves after same-boot takeover", async () => {
+    const dir = mkdtempSync(resolve(tmpdir(), "checkpoint-pin-"));
+    const f = await fixture(new Date(Date.now() + 3_600_000));
+    const core = new DurablePrpControlPlane({
+      stateDirectory: resolve(dir, "cp"),
+      identity: {
+        runnerInstanceId: `runner-${randomUUID()}`,
+        environmentLeaseId: `lease-${f.runId}`,
+        runId: f.runId,
+        normalizedSessionId: randomUUID(),
+        turnId: `turn-${f.runId}`,
+        itemId: `item-${f.runId}`,
+      },
+      expectedRunnerVersion: "test",
+      expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+    });
+    try {
+      const registration = registerNativeRunnerCheckpoint({
+        db,
+        binding: { companyId: f.companyId, issueId: f.issueId, runId: f.runId },
+        bootId: f.bootId,
+        authority: core,
+      });
+      core.queueCommand("session.snapshot", { quiesceForWarmAttach: false });
+      const concurrentFlush = core.flushCheckpoint();
+      await Promise.all([registration, concurrentFlush]);
+
+      await db.update(nativeRunFinalizations)
+        .set({ leaseOwner: randomUUID(), controllerGeneration: 2 })
+        .where(eq(nativeRunFinalizations.runId, f.runId));
+
+      core.queueCommand("session.snapshot", { quiesceForWarmAttach: false });
+      await expect(core.flushCheckpoint()).rejects.toThrow("native_runner_checkpoint_owner_lost");
+    } finally {
+      await core.stop().catch(() => undefined);
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

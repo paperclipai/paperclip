@@ -67,7 +67,7 @@
     {
       "scenarioId": "agents.configure-required-agent",
       "readinessClass": "implemented",
-      "needs": "Public built-in summarizer provision; change only supported config with protected identity/history unchanged."
+      "needs": "Public built-in Reflection Coach provision; change only supported config with protected identity/history unchanged."
     },
     {
       "scenarioId": "agents.agent-api-key",

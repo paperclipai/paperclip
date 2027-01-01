@@ -28,9 +28,13 @@ export function deriveNativeAcceptedOutcome(input: {
   providerExplanation: ProviderFailure | null;
 }): NativeAcceptedOutcome | null {
   if (!nativeAcceptedResultOutlivesProviderFailure(input)) return null;
+  const diagnostic = record(input.providerFailure?.diagnostic);
   const source = input.providerExplanation
     ? { provider: input.providerExplanation.provider, category: input.providerExplanation.category }
-    : record(input.providerFailure?.diagnostic);
+    : {
+        provider: diagnostic.provider ?? (input.providerFailure?.errorCode === "provider_tool_call_retired" ? "acpx" : undefined),
+        category: diagnostic.category ?? (input.providerFailure?.errorCode === "provider_tool_call_retired" ? "provider_tool_call_retired" : undefined),
+      };
   const provider = typeof source.provider === "string" && CLOSED_VALUE.test(source.provider) ? source.provider : "unknown";
   const category = typeof source.category === "string" && CLOSED_VALUE.test(source.category) ? source.category : "unknown";
   return { schema: SCHEMA, cause: CAUSE, runTerminalState: "succeeded", turnTerminalState: "completed",

@@ -505,6 +505,7 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
         if (current.nativePresentationPending) throw conflict("GitHub native response presentation is still being resolved");
         if (awaitsAutomaticContinuation(current, true)) throw conflict("GitHub run continues automatically");
         if (isMainPullResponse(source) && current.passiveResponseWait) throw forbidden("GitHub run intentionally yielded without a new response");
+        if (current.governedResponseWait) throw forbidden("GitHub run is waiting on a governed response");
         if (await githubRunReplyState(db, input) !== "none") throw conflict("GitHub reply is still being resolved");
       };
       const source = await context(link.deliveryId);

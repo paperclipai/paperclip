@@ -2,7 +2,11 @@ import { onboardingWelcomeQuestionPayload, type AskUserQuestionsAnswer, type Ask
 import { isOnboardingWelcomeChoice } from "@/lib/onboarding-chat";
 import { QuestionForm, type QuestionFormProps } from "./QuestionForm";
 
-import { questionResponseForInteraction, questionSetForInteraction } from "@/lib/question-card";
+import {
+  questionCardDescription,
+  questionResponseForInteraction,
+  questionSetForInteraction,
+} from "@/lib/question-card";
 
 export { questionSetForInteraction } from "@/lib/question-card";
 
@@ -15,8 +19,9 @@ export function InteractionQuestionForm({
   onUploadImage,
   mentions,
   draftView,
+  summaryStated = false,
   ...presentation
-}: Pick<QuestionFormProps, "presentation" | "footerSlot" | "promptStated" | "draftView"> & {
+}: Pick<QuestionFormProps, "presentation" | "headerTitle" | "footerSlot" | "promptStated" | "draftView"> & {
   interaction: AskUserQuestionsInteraction;
   onSubmitInteractionAnswers?: (interaction: AskUserQuestionsInteraction, answers: AskUserQuestionsAnswer[]) => Promise<void> | void;
   onCancelInteraction?: (interaction: AskUserQuestionsInteraction) => Promise<void> | void;
@@ -24,8 +29,15 @@ export function InteractionQuestionForm({
   draftKey?: string;
   onUploadImage?: QuestionFormProps["imageUploadHandler"];
   mentions?: QuestionFormProps["mentions"];
+  summaryStated?: boolean;
 }) {
-  const questionSet = isOnboardingWelcomeChoice(interaction) ? onboardingWelcomeQuestionPayload().questionSet! : questionSetForInteraction(interaction);
+  const baseQuestionSet = isOnboardingWelcomeChoice(interaction) ? onboardingWelcomeQuestionPayload().questionSet! : questionSetForInteraction(interaction);
+  const resolvedDescription = presentation.presentation === "decision" || summaryStated
+    ? baseQuestionSet.description
+    : questionCardDescription(interaction, baseQuestionSet);
+  const questionSet = resolvedDescription && resolvedDescription !== baseQuestionSet.description
+    ? { ...baseQuestionSet, description: resolvedDescription }
+    : baseQuestionSet;
   const [startingPoint, taskDescription] = questionSet.questions;
   const taskOption = isOnboardingWelcomeChoice(interaction)
     ? startingPoint?.options?.find(option => option.id === "do_task")
@@ -46,6 +58,7 @@ export function InteractionQuestionForm({
       {...presentation}
       draftView={draftView}
       draftKey={draftKey}
+      serverChecksPatterns
       disabled={!onSubmitInteractionAnswers}
       imageUploadHandler={onUploadImage}
       mentions={mentions}

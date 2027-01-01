@@ -2,6 +2,7 @@ import { and, eq } from "drizzle-orm";
 import { agents, heartbeatRuns, issues, projects } from "@paperclipai/db";
 import type { RecordPermissionAction } from "@paperclipai/shared";
 import { readObject } from "../../lib/objects.js";
+import { normalizeAgentPermissions } from "../../lib/agent-permissions.js";
 import type { AuthorizationActor } from "../authorization.js";
 import { getActorTeamIds } from "../authorization-read-scope.js";
 import {
@@ -21,6 +22,7 @@ export interface ResolvedRecordAgentTrust {
   agentRole: string | null;
   trustPreset: "standard" | "low_trust_review";
   isPositivelyLowTrust: boolean;
+  canManageRecordDatabases: boolean;
   unverifiedRun: boolean;
   sourceIssueId: string | null;
   trustDeniedDetail: string | null;
@@ -123,11 +125,17 @@ export async function resolveAgentTrustForRecords(
     teamBoundary,
   });
 
+  const canManageRecordDatabases = Boolean(
+    agent &&
+      normalizeAgentPermissions(agent.permissions, { role: agent.role }).canManageRecordDatabases,
+  );
+
   if (resolution.kind === "denied") {
     return {
       agentRole,
       trustPreset: "low_trust_review",
       isPositivelyLowTrust: false,
+      canManageRecordDatabases: false,
       unverifiedRun,
       sourceIssueId: candidateIssueId,
       trustDeniedDetail: resolution.detail,
@@ -139,6 +147,7 @@ export async function resolveAgentTrustForRecords(
       agentRole,
       trustPreset: "low_trust_review",
       isPositivelyLowTrust: !unverifiedRun,
+      canManageRecordDatabases: !unverifiedRun && canManageRecordDatabases,
       unverifiedRun,
       sourceIssueId: candidateIssueId ?? resolution.boundary.rootIssueId ?? null,
       trustDeniedDetail: null,
@@ -149,6 +158,7 @@ export async function resolveAgentTrustForRecords(
     agentRole,
     trustPreset: "standard",
     isPositivelyLowTrust: false,
+    canManageRecordDatabases,
     unverifiedRun,
     sourceIssueId: candidateIssueId,
     trustDeniedDetail: null,
@@ -295,6 +305,12 @@ export function evaluateLowTrustRecordDatabasePermissions(
     Boolean(directAgentRow?.canDelete) ||
     ownedByActorTeam ||
     teamRows.some((r) => r.canDelete);
+  const rawManageSchema =
+    Boolean(actor.canManageRecordDatabases) &&
+    !actor.unverifiedRun &&
+    (Boolean(directAgentRow?.canManageSchema) ||
+      ownedByActorTeam ||
+      teamRows.some((r) => r.canManageSchema));
 
   let effectivePerms: Record<RecordPermissionAction, boolean> = {
     read:
@@ -304,7 +320,7 @@ export function evaluateLowTrustRecordDatabasePermissions(
     create: writesBlocked ? false : rawCreate,
     update: writesBlocked ? false : rawUpdate,
     delete: writesBlocked ? false : rawDelete,
-    manage_schema: false,
+    manage_schema: writesBlocked ? false : rawManageSchema,
   };
 
   // Enforce per-action agent ∩ every responsibleUser intersection for any team-scoped DB.
@@ -366,6 +382,7 @@ export async function buildAgentRecordServiceActor(
     authActor,
     trustPreset: trust.trustPreset,
     isPositivelyLowTrust: trust.isPositivelyLowTrust,
+    canManageRecordDatabases: trust.canManageRecordDatabases,
     unverifiedRun: trust.unverifiedRun,
     sourceIssueId: trust.sourceIssueId,
     trustDeniedDetail: trust.trustDeniedDetail,

@@ -83,6 +83,12 @@ const microsoftFoundryEnvironmentDescriptor: EnvironmentDescriptor = {
   title: "Microsoft Foundry - Provider-hosted",
 };
 
+const awsAgentCoreEnvironmentDescriptor: EnvironmentDescriptor = {
+  label: "AWS AgentCore",
+  detail: "Provider-hosted",
+  title: "AWS AgentCore - Provider-hosted",
+};
+
 const cursorCloudEnvironmentDescriptor: EnvironmentDescriptor = {
   label: "Cursor Cloud",
   detail: "Provider-hosted",
@@ -177,9 +183,13 @@ export function resolveAgentEnvironment(
   capabilities?: EnvironmentCapabilities | null,
 ): EnvironmentDescriptor {
   if (isProviderApiPlacementAgent(agent)) {
-    return agent.adapterConfig?.provider === "azure_foundry"
-      ? microsoftFoundryEnvironmentDescriptor
-      : cursorCloudEnvironmentDescriptor;
+    if (agent.adapterConfig?.provider === "azure_foundry") {
+      return microsoftFoundryEnvironmentDescriptor;
+    }
+    if (agent.adapterConfig?.provider === "aws_agentcore") {
+      return awsAgentCoreEnvironmentDescriptor;
+    }
+    return cursorCloudEnvironmentDescriptor;
   }
   if (agent.defaultEnvironmentId) {
     const environment = environmentsById.get(agent.defaultEnvironmentId);

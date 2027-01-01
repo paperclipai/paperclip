@@ -47,12 +47,12 @@ export function toDatabaseRef(
     path,
     name: db?.name ?? humanized.name,
     singularName: db?.singularName ?? humanized.singularName,
-    href: `/records/${path}`,
+    href: `/databases/${path}`,
   };
 }
 
 export function recordHref(recordId: string): string {
-  return `/records/item/${recordId}`;
+  return `/databases/item/${recordId}`;
 }
 
 export function formatShortTimestamp(iso: string | null | undefined): string | undefined {

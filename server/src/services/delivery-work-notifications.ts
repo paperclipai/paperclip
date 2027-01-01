@@ -100,6 +100,7 @@ export const DELIVERY_QUEUES = {
   budgetEnforcement: "budget-enforcement",
   accounting: "cost-accounting",
   taskDrainExpiry: "task-drain-expiry",
+  managedConfigRefresh: "managed-config-refresh",
   controllerInstanceLease: "controller-instance-lease",
   agentLifecycle: "agent-lifecycle",
   chatBoardMessages: "chat-board-messages",

@@ -20,7 +20,7 @@ const environment: RunnerProviderLaunchEnvironment = {
 };
 
 describe("built-in provider launch preparation", () => {
-  it.each(["openai_dot", "grok_bot", "muse"] as const)("prepares a controller-only %s launch without a local model command", provider => {
+  it.each(["openai_dot", "grok_bot", "claude_duet", "muse"] as const)("prepares a controller-only %s launch without a local model command", provider => {
     const controller = { ...requirements, provider, model: null, instructions: "", approvalPolicy: "never" as const };
     const launch = createRunnerProviderLaunch(controller, environment);
     expect(launch).toEqual({ kind: provider, model: null });

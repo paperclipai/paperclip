@@ -647,7 +647,7 @@ export function NamespaceShareDialog({
                 >
                   {permissions.length === 0 && permissionsReady ? (
                     <p className="py-2.5 text-xs text-muted-foreground">
-                      Only company owners and admins have access until you add members.
+                      Only the creator and explicitly added members have access.
                     </p>
                   ) : null}
 

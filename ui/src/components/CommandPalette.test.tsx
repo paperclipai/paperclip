@@ -198,7 +198,7 @@ describe("CommandPalette", () => {
       ["Routines", "/routines"],
       ["Routines Directory", "/routines/directory"],
       ["Artifacts", "/artifacts"],
-      ["Databases", "/records"],
+      ["Databases", "/databases"],
       ["Skills", "/skills"],
       ["Skill Sources", "/skills/sources"],
       ["My Skills", "/skills/studio"],
@@ -269,7 +269,7 @@ describe("CommandPalette", () => {
       ["Inbox", "/decisions"],
       ["My work", "/issues?view=mine"],
       ["Teams", "/company/settings/teams"],
-      ["Databases", "/records"],
+      ["Databases", "/databases"],
       ["Workspaces", "/workspaces"],
     ];
 
@@ -547,5 +547,30 @@ describe("CommandPalette", () => {
       input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     });
     expect(mocks.navigate).toHaveBeenCalledWith("/chats/mira-vale-2");
+  });
+
+  it("opens on Cmd+K / Ctrl+K dispatched from a focused contenteditable composer", async () => {
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <div>
+            <div data-testid="focused-composer" contentEditable suppressContentEditableWarning>
+              Draft reply
+            </div>
+            <CommandPalette />
+          </div>
+        </QueryClientProvider>,
+      );
+    });
+
+    const composer = container.querySelector<HTMLElement>('[data-testid="focused-composer"]');
+    expect(composer).not.toBeNull();
+    composer!.focus();
+
+    await act(async () => {
+      composer!.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true }));
+    });
+
+    expect(document.body.querySelector('[data-slot="command-input"]')).not.toBeNull();
   });
 });

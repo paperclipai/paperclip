@@ -32,7 +32,7 @@ export function agentPermissionGrantRoutes(db: Db) {
         })
         .from(agents)
         .where(eq(agents.id, id))
-        .for("update")
+        .for("no key update")
         .then((rows) => rows[0]);
       if (!agent || !hasCompanyAccess(req, agent.companyId)) throw notFound("Agent not found");
       assertCompanyAccess(req, agent.companyId);

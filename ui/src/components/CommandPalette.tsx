@@ -197,7 +197,7 @@ export function CommandPalette({
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
-      if (e.key === "k" && (e.metaKey || e.ctrlKey)) {
+      if (e.key.toLowerCase() === "k" && (e.metaKey || e.ctrlKey) && !e.altKey) {
         e.preventDefault();
         setOpen(true);
         if (isMobile) setSidebarOpen(false);
@@ -422,7 +422,7 @@ export function CommandPalette({
       { label: "Routines", path: "/routines", icon: Repeat, keywords: ["schedules", "cron", "recurring", "automation"] },
       { label: "Routines Directory", path: "/routines/directory", icon: BookOpen, keywords: ["routine templates", "templates", "catalog"] },
       { label: "Artifacts", path: "/artifacts", icon: Package, keywords: ["files", "deliverables", "outputs"] },
-      { label: "Databases", path: "/records", icon: Database, keywords: ["records", "tables", "data"] },
+      { label: "Databases", path: "/databases", icon: Database, keywords: ["records", "tables", "data"] },
     ];
     items.push({ label: "Goals", path: "/goals", icon: Target, keywords: ["okrs", "objectives", "mission"] });
     if (isolatedWorkspacesEnabled) {
