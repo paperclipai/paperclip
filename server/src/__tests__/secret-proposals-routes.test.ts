@@ -16,6 +16,7 @@ import {
   agentWakeupRequests,
   agents,
   companies,
+  companyMemberships,
   companySecretBindings,
   companySecretProposals,
   companySecretProviderConfigs,
@@ -26,6 +27,7 @@ import {
   issueComments,
   issueThreadInteractions,
   issues,
+  principalPermissionGrants,
   userSecretDeclarations,
   userSecretDefinitions,
 } from "@paperclipai/db";
@@ -81,6 +83,8 @@ describeEmbeddedPostgres("secret proposal routes", () => {
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
     await db.delete(agents);
+    await db.delete(principalPermissionGrants);
+    await db.delete(companyMemberships);
     await db.delete(companies);
   });
 
@@ -2372,5 +2376,129 @@ describeEmbeddedPostgres("secret proposal routes", () => {
     expect(withdrawRes.body.status).toBe("cancelled");
     const [withdrawnProposal] = await db.select().from(companySecretProposals).where(eq(companySecretProposals.id, fourth.id));
     expect(withdrawnProposal?.status).toBe("withdrawn");
+  });
+
+  it("enforces secret-proposal authorization at the interaction service layer for userId-only callers on secret and binding proposals", async () => {
+    const fixture = await seedRun("SVC-AUTH");
+    const interactionSvc = issueThreadInteractionService(db);
+    const nonAdminUserId = `non-admin-svc-${randomUUID()}`;
+    const adminUserId = `admin-svc-${randomUUID()}`;
+    await db.insert(companyMemberships).values([
+      {
+        companyId: fixture.companyId,
+        principalType: "user",
+        principalId: nonAdminUserId,
+        status: "active",
+        membershipRole: "member",
+      },
+      {
+        companyId: fixture.companyId,
+        principalType: "user",
+        principalId: adminUserId,
+        status: "active",
+        membershipRole: "admin",
+      },
+    ]);
+    await db.insert(principalPermissionGrants).values({
+      companyId: fixture.companyId,
+      principalType: "user",
+      principalId: adminUserId,
+      permissionKey: "agents:configure",
+    });
+
+    const issueRef = { id: fixture.issueId, companyId: fixture.companyId, status: "in_progress" };
+
+    // 1. Secret-kind proposal: non-admin userId-only caller (e.g. plugin-host-services / attention close) is denied
+    const secretPropRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "SERVICE_LAYER_SECRET_AUTH",
+        value: "secret-val-123",
+        justification: "Verify service-layer secret-proposal authorization",
+      });
+    expect(secretPropRes.status).toBe(201);
+    const secretProp = secretPropRes.body as { id: string; interactionId: string };
+
+    await expect(
+      interactionSvc.acceptInteraction(issueRef, secretProp.interactionId, {}, { userId: nonAdminUserId }),
+    ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      interactionSvc.rejectInteraction(issueRef, secretProp.interactionId, { reason: "no" }, { userId: nonAdminUserId }),
+    ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      interactionSvc.withdrawInteraction(issueRef, secretProp.interactionId, { reason: "no" }, { userId: nonAdminUserId }),
+    ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      interactionSvc.skipInteraction(issueRef, secretProp.interactionId, { reason: "no" }, { userId: nonAdminUserId }),
+    ).rejects.toMatchObject({ status: 403 });
+
+    const [secretStillPending] = await db
+      .select()
+      .from(companySecretProposals)
+      .where(eq(companySecretProposals.id, secretProp.id));
+    expect(secretStillPending?.status).toBe("pending");
+
+    // Admin userId-only caller succeeds on reject
+    const rejectedSecret = await interactionSvc.rejectInteraction(
+      issueRef,
+      secretProp.interactionId,
+      { reason: "Admin rejected via service" },
+      { userId: adminUserId },
+    );
+    expect(rejectedSecret.status).toBe("rejected");
+    const [secretAfterAdminReject] = await db
+      .select()
+      .from(companySecretProposals)
+      .where(eq(companySecretProposals.id, secretProp.id));
+    expect(secretAfterAdminReject?.status).toBe("rejected");
+
+    // 2. Binding-kind proposal: non-admin member without agent_config:update grant is denied across all 4 methods
+    const bindingParentRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "SERVICE_LAYER_BINDING_PARENT",
+        value: "secret-val-456",
+        justification: "Parent secret for binding authorization test",
+      });
+    expect(bindingParentRes.status).toBe(201);
+    const bindingPropRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "binding",
+        secretProposalId: bindingParentRes.body.id,
+        configPath: "env.SERVICE_LAYER_BINDING_AUTH",
+        justification: "Verify service-layer binding-proposal authorization",
+      });
+    expect(bindingPropRes.status).toBe(201);
+    const bindingProp = bindingPropRes.body as { id: string; interactionId: string };
+
+    await expect(
+      interactionSvc.acceptInteraction(issueRef, bindingProp.interactionId, {}, { userId: nonAdminUserId }),
+    ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      interactionSvc.rejectInteraction(issueRef, bindingProp.interactionId, { reason: "no" }, { userId: nonAdminUserId }),
+    ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      interactionSvc.withdrawInteraction(issueRef, bindingProp.interactionId, { reason: "no" }, { userId: nonAdminUserId }),
+    ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      interactionSvc.skipInteraction(issueRef, bindingProp.interactionId, { reason: "no" }, { userId: nonAdminUserId }),
+    ).rejects.toMatchObject({ status: 403 });
+
+    // Admin userId-only caller succeeds on withdraw
+    const withdrawnBinding = await interactionSvc.withdrawInteraction(
+      issueRef,
+      bindingProp.interactionId,
+      { reason: "Admin withdrew via service" },
+      { userId: adminUserId },
+    );
+    expect(withdrawnBinding.status).toBe("cancelled");
+    const [bindingAfterAdminWithdraw] = await db
+      .select()
+      .from(companySecretProposals)
+      .where(eq(companySecretProposals.id, bindingProp.id));
+    expect(bindingAfterAdminWithdraw?.status).toBe("withdrawn");
   });
 });

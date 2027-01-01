@@ -43,10 +43,35 @@ export async function assertCanResolveProposal(input: {
       input.assertSecretDefinitionAdmin();
       return;
     }
-    if (!hasSecretDefinitionAdminForActor(input.actor as BoardAdminActor, input.companyId)) {
-      throw forbidden("Company admin access required");
+    const boardActor = input.actor as BoardAdminActor;
+    if (hasSecretDefinitionAdminForActor(boardActor, input.companyId)) {
+      return;
     }
-    return;
+    if (
+      boardActor.type === "board" &&
+      boardActor.userId &&
+      boardActor.memberships === undefined
+    ) {
+      const access = accessService(input.db);
+      if (
+        !boardActor.ignoreInstanceAdmin &&
+        (await access.isInstanceAdmin(boardActor.userId))
+      ) {
+        return;
+      }
+      const membership = await access.getMembership(
+        input.companyId,
+        "user",
+        boardActor.userId,
+      );
+      if (
+        membership?.status === "active" &&
+        ["owner", "admin"].includes(String(membership.membershipRole))
+      ) {
+        return;
+      }
+    }
+    throw forbidden("Company admin access required");
   }
   if (input.proposal.kind !== "binding" || !input.proposal.targetId) {
     throw unprocessable("Binding proposal target is missing");

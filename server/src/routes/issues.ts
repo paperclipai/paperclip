@@ -524,6 +524,7 @@ import {
   issueReadSqlCondition,
   resolveBoardIssueReadShape,
   projectReadSqlCondition,
+  type AuthorizationActor,
 } from "../services/authorization.js";
 import { stalledReviewDecisionService } from "../services/stalled-review-decisions.js";
 import { environmentService } from "../services/environments.js";
@@ -2680,6 +2681,7 @@ export async function withdrawIssueThreadInteractionAndNotify(input: {
   interactionId: string;
   body: WithdrawIssueThreadInteraction;
   actor: ReturnType<typeof getActorInfo>;
+  authorizationActor?: AuthorizationActor;
   /** A person may withdraw a card that outlived its closed task. */
   allowClosedIssueForHuman?: boolean;
   /**
@@ -2703,6 +2705,7 @@ export async function withdrawIssueThreadInteractionAndNotify(input: {
     input.interactionId,
     input.body,
     {
+      authorizationActor: input.authorizationActor,
       agentId: actor.agentId,
       runId: actor.runId,
       source: actor.actorSource,
@@ -21069,24 +21072,6 @@ export function issueRoutes(
         throw unprocessable(
           "Remembered permission is only supported for tool reviews",
         );
-      if (
-        current.kind === "request_confirmation" &&
-        current.payload.secretProposal?.proposalId &&
-        !opts.approveSecretProposal
-      ) {
-        const linkedProposal = await secretProposals.getById(
-          issue.companyId,
-          current.payload.secretProposal.proposalId,
-        );
-        if (linkedProposal) {
-          await assertCanResolveProposal({
-            db,
-            actor: req.actor,
-            companyId: issue.companyId,
-            proposal: linkedProposal,
-          });
-        }
-      }
       // Who the card was for, read before the answer (PAP-749 plan §6).
       const handledFor = await attentionHandledFor(
         db,
@@ -21445,23 +21430,6 @@ export function issueRoutes(
         res.json(await interactionSvc.getById(current.id));
         return;
       }
-      if (
-        current.kind === "request_confirmation" &&
-        current.payload.secretProposal?.proposalId
-      ) {
-        const linkedProposal = await secretProposals.getById(
-          issue.companyId,
-          current.payload.secretProposal.proposalId,
-        );
-        if (linkedProposal) {
-          await assertCanResolveProposal({
-            db,
-            actor: req.actor,
-            companyId: issue.companyId,
-            proposal: linkedProposal,
-          });
-        }
-      }
       // Who the card was for, read before the answer (PAP-749 plan §6).
       const handledFor = await attentionHandledFor(
         db,
@@ -21474,6 +21442,7 @@ export function issueRoutes(
         interactionId,
         req.body,
         {
+          authorizationActor: req.actor,
           agentId: actor.agentId,
           runId: actor.runId,
           source: actor.actorSource,
@@ -21846,31 +21815,6 @@ export function issueRoutes(
       )
         return;
       await assertPendingReviewInteractionVerdictAllowed(req, issue, current);
-      if (
-        current.kind === "request_confirmation" &&
-        current.payload.secretProposal?.proposalId
-      ) {
-        const linkedProposal = await secretProposals.getById(
-          issue.companyId,
-          current.payload.secretProposal.proposalId,
-        );
-        if (linkedProposal) {
-          if (req.actor.type === "agent") {
-            if (linkedProposal.proposedByAgentId !== req.actor.agentId) {
-              throw forbidden(
-                "Only the proposing agent or an authorized resolver may withdraw a secret proposal interaction",
-              );
-            }
-          } else {
-            await assertCanResolveProposal({
-              db,
-              actor: req.actor,
-              companyId: issue.companyId,
-              proposal: linkedProposal,
-            });
-          }
-        }
-      }
 
       const interaction = await withdrawIssueThreadInteractionAndNotify({
         db,
@@ -21879,6 +21823,7 @@ export function issueRoutes(
         interactionId,
         body: req.body,
         actor: getActorInfo(req),
+        authorizationActor: req.actor,
       });
       res.json(interaction);
     },
@@ -21932,26 +21877,6 @@ export function issueRoutes(
       }
       assertBoard(req);
 
-      const interactionSvc = issueThreadInteractionService(db);
-      const current = await interactionSvc.getForIssue(issue, interactionId);
-      if (
-        current.kind === "request_confirmation" &&
-        current.payload.secretProposal?.proposalId
-      ) {
-        const linkedProposal = await secretProposals.getById(
-          issue.companyId,
-          current.payload.secretProposal.proposalId,
-        );
-        if (linkedProposal) {
-          await assertCanResolveProposal({
-            db,
-            actor: req.actor,
-            companyId: issue.companyId,
-            proposal: linkedProposal,
-          });
-        }
-      }
-
       const actor = getActorInfo(req);
       // Who the card was for, read before the skip (PAP-749 plan §6).
       const handledFor = await attentionHandledFor(
@@ -21960,11 +21885,14 @@ export function issueRoutes(
         { sourceKind: "issue_thread_interaction", sourceId: interactionId },
         actor.actorType === "user" ? actor.actorId : null,
       );
-      const interaction = await interactionSvc.skipInteraction(
+      const interaction = await issueThreadInteractionService(
+        db,
+      ).skipInteraction(
         issue,
         interactionId,
         req.body,
         {
+          authorizationActor: req.actor,
           agentId: actor.agentId,
           runId: actor.runId,
           userId: actor.actorType === "user" ? actor.actorId : null,

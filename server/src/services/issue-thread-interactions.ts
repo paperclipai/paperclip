@@ -29,6 +29,7 @@ import {
 } from "./low-trust-privacy.js";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { cascadeRejectDependentProposals } from "./secret-proposal-interactions.js";
+import { assertCanResolveProposal } from "./secret-proposal-authorization.js";
 import { isUniqueViolation } from "../db-errors.js";
 import { inUuidArray } from "../database-id-filter.js";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
@@ -1651,6 +1652,68 @@ function linkedSecretProposalId(
     : null;
 }
 
+function toSecretProposalAuthorizationActor(
+  actor: InteractionActor,
+  companyId: string,
+): AuthorizationActor | null {
+  if (actor.authorizationActor) return actor.authorizationActor;
+  if (actor.userId) {
+    return {
+      type: "board",
+      userId: actor.userId,
+      ...(actor.source
+        ? { source: actor.source as AuthorizationActor["source"] }
+        : {}),
+    };
+  }
+  if (actor.agentId) {
+    return {
+      type: "agent",
+      agentId: actor.agentId,
+      companyId,
+      runId: actor.runId ?? null,
+    };
+  }
+  return null;
+}
+
+async function assertLinkedSecretProposalActorAllowed(
+  db: Db,
+  companyId: string,
+  proposal: {
+    kind: string;
+    targetId: string | null;
+    proposedByAgentId: string;
+  },
+  actor: InteractionActor,
+  mode: "resolve" | "withdraw",
+) {
+  if (mode === "withdraw") {
+    const isAgentActor =
+      actor.authorizationActor?.type === "agent" ||
+      (!actor.authorizationActor && Boolean(actor.agentId) && !actor.userId);
+    if (isAgentActor) {
+      const agentId = actor.agentId ?? actor.authorizationActor?.agentId ?? null;
+      if (agentId && proposal.proposedByAgentId === agentId) return;
+      throw forbidden(
+        "Only the proposing agent or an authorized resolver may withdraw a secret proposal interaction",
+      );
+    }
+  }
+  const authActor = toSecretProposalAuthorizationActor(actor, companyId);
+  if (!authActor) {
+    throw forbidden(
+      "Authorized resolver required for secret proposal interaction",
+    );
+  }
+  await assertCanResolveProposal({
+    db,
+    actor: authActor,
+    companyId,
+    proposal,
+  });
+}
+
 async function lockLinkedSecretProposal(
   db: Db,
   interaction: Pick<
@@ -1659,9 +1722,15 @@ async function lockLinkedSecretProposal(
   >,
 ) {
   const proposalId = linkedSecretProposalId(interaction);
-  if (!proposalId) return;
-  await db
-    .select({ id: companySecretProposals.id })
+  if (!proposalId) return null;
+  const [proposal] = await db
+    .select({
+      id: companySecretProposals.id,
+      kind: companySecretProposals.kind,
+      targetId: companySecretProposals.targetId,
+      proposedByAgentId: companySecretProposals.proposedByAgentId,
+      status: companySecretProposals.status,
+    })
     .from(companySecretProposals)
     .where(
       and(
@@ -1671,6 +1740,7 @@ async function lockLinkedSecretProposal(
       ),
     )
     .for("update");
+  return proposal ?? null;
 }
 
 async function resolveLinkedSecretProposal(
@@ -1681,6 +1751,7 @@ async function resolveLinkedSecretProposal(
   >,
   outcome: {
     status: "rejected" | "withdrawn" | "expired";
+    authorizationMode?: "resolve" | "withdraw" | "system_expire";
     actor: InteractionActor;
     reason?: string | null;
     now: Date;
@@ -1688,6 +1759,26 @@ async function resolveLinkedSecretProposal(
 ) {
   const proposalId = linkedSecretProposalId(interaction);
   if (!proposalId) return;
+  const existingProposal = await lockLinkedSecretProposal(db, interaction);
+  if (!existingProposal || existingProposal.status !== "pending") {
+    throw conflict("Linked secret proposal is no longer pending");
+  }
+  const authMode =
+    outcome.authorizationMode ??
+    (outcome.status === "expired"
+      ? "system_expire"
+      : outcome.status === "withdrawn"
+        ? "withdraw"
+        : "resolve");
+  if (authMode !== "system_expire") {
+    await assertLinkedSecretProposalActorAllowed(
+      db,
+      interaction.companyId,
+      existingProposal,
+      outcome.actor,
+      authMode,
+    );
+  }
   await notifyDeliveryWork(db, DELIVERY_QUEUES.secretProposalExpiry, interaction.companyId);
   const [proposal] = await db
     .update(companySecretProposals)
@@ -3203,7 +3294,10 @@ export function issueThreadInteractionService(
         throw notFound("Issue not found");
       }
 
-      await lockLinkedSecretProposal(tx as unknown as Db, args.current);
+      const lockedSecretProposal = await lockLinkedSecretProposal(
+        tx as unknown as Db,
+        args.current,
+      );
 
       const lockedCurrent = await tx
         .select()
@@ -3235,6 +3329,15 @@ export function issueThreadInteractionService(
         lockedCurrent,
         args.actor,
       );
+      if (lockedSecretProposal) {
+        await assertLinkedSecretProposalActorAllowed(
+          tx as unknown as Db,
+          lockedCurrent.companyId,
+          lockedSecretProposal,
+          args.actor,
+          "resolve",
+        );
+      }
 
       const lockedTarget = (hydrateInteraction(lockedCurrent) as RequestConfirmationLikeInteraction).payload.target;
       await assertRequestConfirmationTargetIsCurrent(tx, {
@@ -8476,6 +8579,7 @@ export function issueThreadInteractionService(
         });
         await resolveLinkedSecretProposal(tx as unknown as Db, current, {
           status: "withdrawn",
+          authorizationMode: "resolve",
           actor,
           reason: reason ?? "Skipped from the task composer",
           now,
