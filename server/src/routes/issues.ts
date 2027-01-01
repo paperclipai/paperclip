@@ -18278,10 +18278,8 @@ export function issueRoutes(
           ? { expectedPersonalProjectResponsibleUserId }
           : {}),
       };
-      const shouldCollectCompletionPublication =
-        actor.actorType === "user" &&
-        existing.status !== "done" &&
-        updateFields.status === "done";
+      const humanCompletionRequested = actor.actorType === "user" && updateFields.status === "done";
+      const shouldCollectCompletionPublication = humanCompletionRequested && existing.status !== "done";
       const shouldCollectTerminalIssueActions =
         updateFields.status === "done" || updateFields.status === "cancelled";
       const minimalIssueUpdateResponse = prefersMinimalIssueUpdateResponse(req);
@@ -18353,6 +18351,9 @@ export function issueRoutes(
             actor: { type: actor.actorType, id: actor.actorId },
             reviewPolicy: lockedExisting.reviewPolicy,
           });
+        }
+        if (humanCompletionRequested && existing.status === "done" && lockedExisting.status !== "done") {
+          throw conflict("The task status changed. Read the task again and retry.");
         }
         return true;
       };
