@@ -1320,11 +1320,18 @@ function createBroker(db: Db) {
           "When that step succeeds, repeat paperclip_dot_accept_and_reply with the original arguments. Keep finishRequestId as the reply call's requestId.",
       };
       if (new Set([requestId, reportRequestId, acceptRequestId]).size !== 3) throw fail("Use distinct operation IDs.");
-      const { assignment, binding } = await authorizeAssignment(principal, assignmentId, true);
-      if (binding.providerKind !== "openai_dot" || !matchesDirectChatReplyContract(report, assignment.projection.completionContract)) {
-        throw fail("Use the completion contract from the current Dot chat.");
-      }
-      if (assignment.status !== "settled") {
+      const ids: DotReplyIds = { kind: "combined", acceptRequestId, reportRequestId, finishRequestId: requestId };
+      const currentChat = async () => {
+        const current = await authorizeAssignment(principal, assignmentId, true);
+        if (current.binding.providerKind !== "openai_dot" ||
+            !matchesDirectChatReplyContract(report, current.assignment.projection.completionContract)) {
+          throw fail("Use the completion contract from the current Dot chat.");
+        }
+        return current;
+      };
+      try {
+        const { assignment, binding } = await currentChat();
+        if (assignment.status === "settled") return readSettledDotReply(principal, assignmentId, ids, report);
         const acceptance = await nativeBroker.operation(principal, assignmentId, acceptRequestId, "accept", {}, undefined, {
           deadline,
           waitForConnectedDotReply: true,
@@ -1346,15 +1353,18 @@ function createBroker(db: Db) {
         if (acceptance.status !== "accepted") {
           return { ...acceptance, phase: "accept", requestId: acceptRequestId, ...(acceptance.status === "pending" ? pending : {}) };
         }
+        const outcome = await this.dotFinishInline(principal, assignmentId, ids, report, [], deadline);
+        if (outcome.status === "pending" && outcome.phase === "report") return { ...outcome, ...pending };
+        if (outcome.status === "feedback_required") {
+          return { ...outcome, message: `Already accepted. ${outcome.message} Use paperclip_dot_finish with the same IDs, corrected report and feedbackReceipts. Do not accept again.` };
+        }
+        return outcome;
+      } catch (error) {
+        if (!(error instanceof HttpError && error.status === 409 ||
+          error instanceof McpOAuthError && error.status === 409 && error.code === "access_denied")) throw error;
+        if ((await currentChat()).assignment.status !== "settled") throw error;
+        return readSettledDotReply(principal, assignmentId, ids, report);
       }
-      const outcome = await this.dotFinishInline(principal, assignmentId, {
-        kind: "combined", acceptRequestId, reportRequestId, finishRequestId: requestId,
-      }, report, [], deadline);
-      if (outcome.status === "pending" && outcome.phase === "report") return { ...outcome, ...pending };
-      if (outcome.status === "feedback_required") {
-        return { ...outcome, message: `Already accepted. ${outcome.message} Use paperclip_dot_finish with the same IDs, corrected report and feedbackReceipts. Do not accept again.` };
-      }
-      return outcome;
     },
     async dotFinishInline(
       principal: McpPrincipal,

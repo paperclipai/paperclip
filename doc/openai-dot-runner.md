@@ -260,8 +260,10 @@ finish `requestId`. Paperclip binds acceptance to that exact proposal.
 Runner records acceptance, the report and finish separately. When the Runner
 is connected to the server handling the request, Paperclip shares one
 12-second receipt wait budget across all three phases.
-After a lost response, repeat the same call with identical arguments. For a
-pending phase, check the returned request ID with
+After a lost response, repeat the same call with identical arguments.
+If the original finishes during the retry, Paperclip checks the pairing
+and returns the saved result only for the same request IDs and report.
+For a pending phase, check the returned request ID with
 `paperclip_dot_operation_status`. After acceptance or report success,
 repeat the identical call. A successful finish ends the turn. If the
 response says `feedback_required`, the assignment is already accepted.
