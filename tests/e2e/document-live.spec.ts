@@ -206,6 +206,8 @@ test("people who can only read a record suggest changes to its notes", async ({ 
     await expect(suggestion).toBeVisible();
     await expect(suggestion.getByRole("button", { name: "Accept suggestion" })).toHaveCount(0);
     expect((await json(await request.get(recordUrl))).document.body).toBe("The hall has 200 seats.");
+    await suggestion.getByRole("button", { name: "Withdraw suggestion" }).click();
+    await expect(text.getByText("Entry is free.")).toHaveCount(0);
   } finally {
     await context.close();
     await company.archive();
