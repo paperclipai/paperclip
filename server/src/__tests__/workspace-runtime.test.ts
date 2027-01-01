@@ -993,17 +993,23 @@ describeEmbeddedPostgres("repository-scoped task worktree preparation", () => {
     const branch = "tasks/TASK-1-concurrent-preparation";
     const configLock = path.join(repoRoot, ".git", "config.lock");
     const recorder = await operationRecorder();
+    const longerThanGitWaitsMs = 2_000;
     const briefLock: WorkspaceOperationRecorder = {
       ...recorder,
       recordOperation: async operation => {
         if (!operation.command?.includes("--set-upstream-to=")) return recorder.recordOperation(operation);
-        await fs.writeFile(configLock, "test-owned config lock\n", { flag: "wx" });
-        const release = setTimeout(() => { void fs.rm(configLock, { force: true }); }, 300);
-        try { return await recorder.recordOperation(operation); }
-        finally {
-          clearTimeout(release);
-          await fs.rm(configLock, { force: true });
-        }
+        return recorder.recordOperation({
+          ...operation,
+          run: async reportProgress => {
+            await fs.writeFile(configLock, "test-owned config lock\n", { flag: "wx" });
+            const release = setTimeout(() => { void fs.rm(configLock, { force: true }); }, longerThanGitWaitsMs);
+            try { return await operation.run(reportProgress); }
+            finally {
+              clearTimeout(release);
+              await fs.rm(configLock, { force: true });
+            }
+          },
+        });
       },
     };
 
