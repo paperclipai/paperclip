@@ -152,7 +152,12 @@ If the server reaches its scan limit, narrow the search text.
 If a response is lost, retry the same task change or work request with the
 original request UUID and unchanged inputs. Letter case in that UUID does
 not start new work. A failed or cancelled run keeps its original receipt.
-If older records conflict, check the original task and run before continuing.
+An older work request interrupted before it entered the queue may have
+saved the UUID without its original letter case. An older task change
+can also lose that spelling when its activity history expires. If Paperclip
+cannot match the request, use the exact UUID spelling and inputs from the Muse
+journal. If you cannot recover them, check the original task and run
+before continuing.
 
 A lookup returns current facts and a task link. It starts no task, run,
 workspace or wake. Direct changes need no extra intake. Client 10 supports

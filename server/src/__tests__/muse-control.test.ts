@@ -2243,16 +2243,23 @@ describe("personal Muse control plane",()=>{
     const id = "aB45cd91-4F00-4781-98af-abcDEf123456";
     const command = { version: 1, command: "task.create", title: "Exact case", requestId: id } as const;
     const saved = await f.broker.act(f.subject, command);
-    await db.update(museIdleReceipts).set({ digest: externalOperationDigest("tool", { command }) })
+    const receiptTime = sql`timestamptz '2026-01-01 12:00:00.123456+00'`;
+    await db.update(museIdleReceipts).set({ digest: externalOperationDigest("tool", { command }), createdAt: receiptTime })
       .where(eq(museIdleReceipts.bindingId, f.binding.id));
-    await db.update(activityLog).set({ details: { authorizingUserId: f.operatorId, requestId: id } })
-      .where(and(eq(activityLog.companyId, f.company.id), eq(activityLog.action, "muse.task.create")));
+    const activity = and(eq(activityLog.companyId, f.company.id), eq(activityLog.action, "muse.task.create"));
+    await db.update(activityLog).set({ createdAt: receiptTime, details: { authorizingUserId: f.operatorId, requestId: id } })
+      .where(activity);
     const retry = { ...command, requestId: id.toLowerCase() };
     await expect(f.broker.act(f.subject, retry)).resolves.toEqual(saved);
     await expect(f.broker.act(f.subject, { ...retry, title: "exact case" })).rejects.toMatchObject({ status: 409 });
+    await db.update(activityLog).set({ createdAt: sql`${receiptTime} + interval '1 microsecond'` }).where(activity);
+    await expect(f.broker.act(f.subject, retry)).rejects.toMatchObject({
+      status: 409, details: { code: "muse_reservation_conflict" },
+    });
+    await expect(f.broker.act(f.subject, command)).resolves.toEqual(saved);
     expect(await db.select().from(issues).where(eq(issues.companyId, f.company.id))).toHaveLength(1);
   });
-  it("recovers an interrupted Muse direct wake exactly once after the issue committed", async () => {
+  it.each(["current", "legacy"])("recovers an interrupted Muse direct wake exactly once from a %s receipt", async (format) => {
     const f = await fixture();
     await f.broker.inspect(f.subject, { version: 1, query: "identify", clientVersion: "11" });
     const wakeup = vi.fn().mockRejectedValueOnce(new Error("Interrupted before enqueue"))
@@ -2267,8 +2274,15 @@ describe("personal Muse control plane",()=>{
         throw new Error("Response lost after enqueue");
       });
     museRunnerBroker(db, { heartbeat: { wakeup, cancelRun: vi.fn() } });
-    const change = { version: 1, command: "task.create", requestId: randomUUID(), title: "Recover delivery", assigneeAgentId: f.agent.id } as const;
+    const requestId = "aB45cd91-4F00-4781-98af-abcDEf123456";
+    const change = { version: 1, command: "task.create", requestId, title: "Recover delivery", assigneeAgentId: f.agent.id } as const;
     await expect(f.broker.act(f.subject, change)).rejects.toThrow();
+    if (format === "legacy") {
+      await db.update(museIdleReceipts).set({
+        digest: externalOperationDigest("tool", { command: change }),
+        outcome: sql`jsonb_set(${museIdleReceipts.outcome}, '{_pendingWake,wake,requestId}', to_jsonb(${requestId}::text))`,
+      }).where(eq(museIdleReceipts.bindingId, f.binding.id));
+    }
     const [saved] = await db.select().from(issues).where(eq(issues.companyId, f.company.id));
     expect(saved.title).toBe(change.title);
     await expect(f.broker.act(f.subject, { ...change, title: "other" })).rejects.toMatchObject({ status: 409 });
@@ -2287,7 +2301,8 @@ describe("personal Muse control plane",()=>{
     expect(wakeup).toHaveBeenCalledTimes(2);
     const { authorize: first, ...original } = wakeup.mock.calls[0][1].durableIssueWake;
     const { authorize: retry, ...replayed } = wakeup.mock.calls[1][1].durableIssueWake;
-    expect(original).toEqual(replayed);
+    const savedId = format === "legacy" ? requestId : requestId.toLowerCase();
+    expect(replayed).toEqual({ ...original, idempotencyKey: `muse-direct:${f.binding.id}:1:${savedId}` });
     expect(first).toBeTypeOf("function");
     expect(retry).toBeTypeOf("function");
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.company.id))).toHaveLength(1);
@@ -2942,12 +2957,12 @@ describe("personal Muse control plane",()=>{
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agent.id))).toHaveLength(0);
     expect(await db.select().from(museIdleReceipts).where(eq(museIdleReceipts.bindingId, f.binding.id))).toHaveLength(0);
   });
-  it("keeps the saved Muse work key when an older reservation is interrupted before enqueue", async () => {
+  it.each(["uppercase", "mixed"])("keeps the saved Muse work key when an older reservation is interrupted before enqueue (%s)", async (format) => {
     const f = await fixture();
     const [task] = await db.insert(issues).values({
       companyId: f.company.id, title: "Unfinished request", status: "todo", assigneeAgentId: f.agent.id, responsibleUserId: f.operatorId,
     }).returning();
-    const requestId = randomUUID().toUpperCase();
+    const requestId = format === "uppercase" ? randomUUID().toUpperCase() : "aB45cd91-4F00-4781-98af-abcDEf123456";
     const original = { version: 1, command: "work.request", issueId: task.id, requestId } as const;
     await db.insert(museIdleReceipts).values({
       companyId: f.company.id, bindingId: f.binding.id, bindingGeneration: 1, requestId,
@@ -2957,9 +2972,18 @@ describe("personal Muse control plane",()=>{
     const wakeup = vi.fn(heartbeat.wakeup);
     museRunnerBroker(db, { heartbeat: { wakeup, cancelRun: heartbeat.cancelRun } });
     await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: false } } }).where(eq(agents.id, f.agent.id));
-    const retry = await f.broker.act(f.subject, { ...original, requestId: requestId.toLowerCase() });
+    const lower = { ...original, requestId: requestId.toLowerCase() };
+    if (format === "mixed") {
+      await expect(f.broker.act(f.subject, lower)).rejects.toMatchObject({
+        status: 409, details: { code: "muse_reservation_conflict" }, message: expect.stringContaining("original UUID spelling"),
+      });
+      await expect(f.broker.act(f.subject, { ...original, issueId: randomUUID() })).rejects.toMatchObject({ status: 409 });
+      expect(wakeup).not.toHaveBeenCalled();
+    }
+    const retry = await f.broker.act(f.subject, format === "mixed" ? original : lower);
     expect(retry).toMatchObject({ status: "admission_failed", admissionStatus: "skipped" });
     expect(await f.broker.act(f.subject, original)).toEqual(retry);
+    expect(await f.broker.act(f.subject, lower)).toEqual(retry);
     expect(wakeup).toHaveBeenCalledTimes(1);
     expect(wakeup.mock.calls[0][1]?.idempotencyKey).toBe(`muse-work:${f.binding.id}:1:${requestId}`);
   });
