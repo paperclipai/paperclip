@@ -10463,6 +10463,21 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
     clearCheckoutRunIfTerminal,
     addStopRelayCommentIfNeeded,
 
+    resolveNativeSearchIdleExternalChatIssueIds: async (
+      companyId: string,
+      filters: { includeChannelScope: boolean; statuses: string[] },
+    ): Promise<readonly string[] | undefined> => {
+      const scope = filters.includeChannelScope ? ["board", "agent", "channel"] as const : undefined;
+      const visibilityFilters: IssueFilters = { scope };
+      const { scopes } = surfaceScopeCondition({ ...visibilityFilters, companyId });
+      if (!shouldOmitAmbientIdleSlackIssues(visibilityFilters, scopes, filters.statuses)) {
+        return [];
+      }
+      return typeof (db as { execute?: unknown }).execute === "function"
+        ? await loadIdleExternalChatIssueIds(db, companyId)
+        : undefined;
+    },
+
     listNativeSearchBatch: async (companyId: string, filters: {
       readCondition: SQL<boolean>;
       includeChannelScope: boolean;
@@ -10470,6 +10485,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       afterId: string | null;
       query: string;
       limit: number;
+      idleExternalChatIssueIds?: readonly string[];
     }) => {
       const scope = filters.includeChannelScope ? ["board", "agent", "channel"] as const : undefined;
       const visibilityFilters: IssueFilters = {
@@ -10482,9 +10498,15 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         deferAmbientIdleSlackFilter: true,
       });
       if (shouldOmitAmbientIdleSlackIssues(visibilityFilters, scopes, filters.statuses)) {
+        const resolvedIdleIds =
+          filters.idleExternalChatIssueIds !== undefined
+            ? filters.idleExternalChatIssueIds
+            : typeof (db as { execute?: unknown }).execute === "function"
+              ? await loadIdleExternalChatIssueIds(db, companyId)
+              : undefined;
         const nonIdleCondition =
-          typeof (db as { execute?: unknown }).execute === "function"
-            ? scopedNonIdleSlackIssueCondition(await loadIdleExternalChatIssueIds(db, companyId))
+          resolvedIdleIds !== undefined
+            ? scopedNonIdleSlackIssueCondition(resolvedIdleIds)
             : nonIdleSlackIssueCondition();
         if (nonIdleCondition) conditions.push(nonIdleCondition);
       }
@@ -10818,16 +10840,24 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       ];
       const { scopes: listScopes } = surfaceScopeCondition({ ...filters, companyId });
       if (shouldOmitAmbientIdleSlackIssues(filters, listScopes, statuses, assigneeAgentFilter)) {
-        const issueCondition = buildIdleSlackScalarPreFilter(filters, assigneeAgentFilter);
-        const nonIdleCondition =
-          typeof (db as { execute?: unknown }).execute === "function"
-            ? scopedNonIdleSlackIssueCondition(
-                await timePhase("candidates", () =>
-                  loadIdleExternalChatIssueIds(db, companyId, { issueCondition }),
-                ),
-              )
-            : nonIdleSlackIssueCondition();
-        if (nonIdleCondition) conditions.push(nonIdleCondition);
+        const shouldPreResolveIdleSlack =
+          typeof (db as { execute?: unknown }).execute === "function" &&
+          !participationCandidates &&
+          !agentParticipationCandidates &&
+          !createdFromCandidates &&
+          !hasSearch &&
+          !(filters?.projectId && filters?.sortField === "updated" && filters?.sortDir !== "asc");
+        if (shouldPreResolveIdleSlack) {
+          const issueCondition = buildIdleSlackScalarPreFilter(filters, assigneeAgentFilter);
+          const nonIdleCondition = scopedNonIdleSlackIssueCondition(
+            await timePhase("candidates", () =>
+              loadIdleExternalChatIssueIds(db, companyId, { issueCondition }),
+            ),
+          );
+          if (nonIdleCondition) conditions.push(nonIdleCondition);
+        } else {
+          conditions.push(nonIdleSlackIssueCondition());
+        }
       }
       const paginate = <Q extends { limit(limit: number): Q; offset(offset: number): Q }>(query: Q) =>
         offset > 0
