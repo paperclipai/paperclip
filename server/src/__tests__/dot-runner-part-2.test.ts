@@ -311,6 +311,12 @@ describe("durable Dot Runner integration (part 2)", () => {
       const answer = "Twenty-one plus twenty-one is forty-two.";
       const reply = grokChatReplyInput(assignmentId, finishRequestId, reportRequestId, work, answer);
       const input = { ...reply, name: "paperclip_grok_accept_and_reply", arguments: { ...reply.arguments, acceptRequestId } };
+      for (const duplicate of [reportRequestId, acceptRequestId]) {
+        expect((await call.send("paperclip_grok_tool", { ...input, requestId: duplicate.toUpperCase() })).body.result)
+          .toMatchObject({ isError: true });
+      }
+      expect(await db.select({ id: dotRunnerOperations.requestId }).from(dotRunnerOperations)
+        .where(eq(dotRunnerOperations.assignmentId, assignmentId))).toEqual([]);
       const invalid = { ...input, arguments: { ...input.arguments, report: {
         ...input.arguments.report, arguments: { ...input.arguments.report.arguments, evidence: [{ id: "must-not-be-evidence" }] },
       } } };
@@ -490,10 +496,15 @@ describe("durable Dot Runner integration (part 2)", () => {
       expect(acceptance.completionInstructions).toContain("set its arguments.summary to your exact reply, and fill in its completion claim");
       const summary = "Forty-five.";
       const input = grokChatReplyInput(assignmentId, requestId, reportRequestId, work, summary);
-      const invalid = await call.send("paperclip_grok_tool", {
-        ...input, arguments: { ...input.arguments, reportRequestId: requestId },
-      });
-      expect(invalid.body.result).toMatchObject({ isError: true });
+      for (const finishId of [requestId, requestId.toUpperCase()]) {
+        const invalid = await call.send("paperclip_grok_tool", {
+          ...input, requestId: finishId, arguments: { ...input.arguments, reportRequestId: requestId },
+        });
+        expect(invalid.body.result).toMatchObject({ isError: true });
+      }
+      expect(await db.select({ id: dotRunnerOperations.requestId }).from(dotRunnerOperations)
+        .where(and(eq(dotRunnerOperations.assignmentId, assignmentId), eq(dotRunnerOperations.requestId, requestId))))
+        .toEqual([]);
       const [finished] = await Promise.all([
         call("paperclip_grok_tool", input),
         (async () => {

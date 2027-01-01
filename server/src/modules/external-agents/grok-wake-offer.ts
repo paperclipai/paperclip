@@ -45,27 +45,6 @@ export function grokOperationRequestId(scope: string, phase: string) {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-export function grokShortReplyIds(assignmentId: string, requestId: string, priorAcceptId?: string, recordedFinishId?: string) {
-  const assignment = assignmentId.toLowerCase();
-  const finish = requestId.toLowerCase();
-  const assignments = new Set([assignment, assignmentId, assignmentId.toUpperCase()]);
-  const finishes = new Set([finish, requestId, requestId.toUpperCase()]);
-  if (recordedFinishId?.toLowerCase() === finish) {
-    finishes.add(recordedFinishId);
-    if (assignment === finish) assignments.add(recordedFinishId);
-  }
-  for (const assignmentSpelling of assignments) {
-    for (const finishRequestId of finishes) {
-      const scope = `${assignmentSpelling}:${finishRequestId}`;
-      const acceptRequestId = grokOperationRequestId(scope, "accept");
-      if (!priorAcceptId || priorAcceptId === acceptRequestId) {
-        return { acceptRequestId, reportRequestId: grokOperationRequestId(scope, "report"),
-          finishRequestId, feedbackAssignmentId: assignmentSpelling };
-      }
-    }
-  }
-}
-
 export const GROK_INLINE_FEEDBACK_MAX_BYTES = 8 * 1024;
 
 export type GrokFeedbackComment = { id: string; body: string; updatedAt: string };
