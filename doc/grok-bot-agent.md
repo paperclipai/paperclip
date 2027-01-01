@@ -457,6 +457,11 @@ outcome needs inspection and explicit recovery; it is never sent again automatic
 Saved work remains on the task if execution fails. Reverify after clearing an
 inspected recovery hold before admitting another assignment.
 
+If an accepted assignment expires, the task and Inbox can warn that Grok Bot
+may still be working. Before choosing **Retry**, check the Grok Bot desktop
+app for unfinished work and review any recovery hold in the agent’s **Runtime**
+tab. Retry does not clear a hold or verify the routine.
+
 New assignments remain in the durable queue while the Grok connection is
 unverified, revoked, or held for recovery. Readiness is checked before claiming
 a new run or allocating its Runner. Already-admitted session reconciliation

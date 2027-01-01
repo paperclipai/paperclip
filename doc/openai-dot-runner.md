@@ -309,6 +309,10 @@ and task admission while idle follow their usual wake policy.
 - Cancel, pause, reassignment and revocation fence Paperclip authority. They do
   not confirm that Dot stopped all external activity. A fence acknowledgement
   records receipt only.
+- If the task or Inbox warns that an assignment expired after Dot accepted
+  it, check your Dot conversation in ChatGPT before choosing **Retry**.
+  Paperclip revoked the assignment’s access. Dot may still be working in
+  other apps, and retrying could repeat an action.
 - Controller recovery restores the same bridge and assignment. A missing or
   invalid advertised checkpoint requires reconciliation. Automatic bounded
   retries do not create replacement Dot assignments. A tool effect still in

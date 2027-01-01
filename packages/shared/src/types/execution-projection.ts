@@ -149,7 +149,8 @@ export interface ExecutionReconciliation {
 /** A task-level view of one interruption. Diagnostics keep the underlying runs
  * and recovery records; ordinary product surfaces render this projection. */
 export interface TaskInterruptionPresentation {
-  expiredAcceptedAssignment?: "claude_duet";
+  /** The run expired after acceptance without confirmation that external work stopped. */
+  expiredAcceptedAssignment?: "openai_dot" | "grok_bot" | "claude_duet";
   providerFailure?: import("../provider-failure.generated.js").ProviderFailure;
   workspaceFailure?: { message: string };
   runtimeSecretFailure?: { body: string; nextAction: string };

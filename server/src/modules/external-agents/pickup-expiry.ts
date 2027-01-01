@@ -1,5 +1,5 @@
 import { dotMailboxItems as receipt, dotRunnerAssignments as dot, heartbeatRuns as run, museRunnerAssignments as muse, nativeRunFinalizations as finalization } from "@paperclipai/db";
-import type { ExecutionProjection } from "@paperclipai/shared";
+import type { ExecutionProjection, TaskInterruptionPresentation } from "@paperclipai/shared";
 import { sql, type SQLWrapper } from "drizzle-orm";
 
 // Runner uses the same expiry code before and after acceptance. Only inspect
@@ -20,24 +20,29 @@ export function unacceptedExpirySql() {
 }
 
 export function expiredAcceptedAssignmentSql(coordinator: Record<"phase" | "issueId" | "resultId" | "failureDetail", SQLWrapper>) {
-  return sql<"claude_duet" | null>`case when ${run.driverKind} = 'claude_duet_mcp'
+  // Dot, Grok and Duet share the assignment journal. Identify the worker from
+  // the failed run even when the agent has since changed providers.
+  return sql`case when ${run.driverKind} in ('openai_dot_mcp', 'grok_bot_mcp', 'claude_duet_mcp')
     and ${run.status} = 'failed' and ${run.errorCode} = 'native_provider_terminal_failed'
     and ${coordinator.issueId} = ${run.nativeIssueId} and ${coordinator.phase} = 'terminal_failure'
     and ${coordinator.resultId} is null and coalesce(${coordinator.failureDetail}->>'successorRunId', '') = ''
     and ${coordinator.failureDetail}->>'originalFailureCode' = 'dot_assignment_expired'
-    then (select 'claude_duet' from ${dot}
+    then (select ${run.driverKind} from ${dot}
       left join ${receipt} on ${receipt.assignmentId} = ${dot.id} and ${receipt.companyId} = ${dot.companyId}
         and ${receipt.bindingId} = ${dot.bindingId} and ${receipt.bindingGeneration} = ${dot.bindingGeneration}
         and ${receipt.kind} = 'authority_revoked' and ${receipt.references}->'externalStopConfirmed' = 'true'::jsonb
       where ${dot.companyId} = ${run.companyId} and ${dot.runId} = ${run.id}
       having count(*) = 1 and count(${receipt.id}) = 0 and bool_and(${dot.agentId} = ${run.agentId}
         and ${dot.status} = 'fenced' and ${dot.acceptedAt} is not null and ${dot.settledAt} is null))
-    end`;
+    end`.mapWith(expiredMcpProvider);
 }
 
 export function expiredPickupProvider(driver: string | null, code: unknown): ExecutionProjection["pickupExpiredFor"] {
   if (code === "muse_assignment_expired" && driver === "muse_external") return "muse";
-  if (code !== "dot_assignment_expired") return;
+  if (code === "dot_assignment_expired") return expiredMcpProvider(driver);
+}
+
+function expiredMcpProvider(driver: string | null): TaskInterruptionPresentation["expiredAcceptedAssignment"] {
   if (driver === "openai_dot_mcp") return "openai_dot";
   if (driver === "grok_bot_mcp") return "grok_bot";
   if (driver === "claude_duet_mcp") return "claude_duet";
