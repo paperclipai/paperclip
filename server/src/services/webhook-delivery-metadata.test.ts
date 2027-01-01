@@ -34,6 +34,24 @@ describe("collectFireWebhookMetadata", () => {
     expect(out.sender).toHaveLength(128);
   });
 
+  it("truncates on code-point boundaries without splitting surrogate pairs", () => {
+    const branch = "x".repeat(127) + "🚀";
+    const out = collectFireWebhookMetadata({ branch });
+    expect(out.branch).toHaveLength(127);
+    expect(out.branch).toBe("x".repeat(127));
+    expect(Array.from(out.branch).some((ch) => ch.codePointAt(0)! >= 0xd800 && ch.codePointAt(0)! <= 0xdfff)).toBe(false);
+    const fits = "y".repeat(126) + "🚀";
+    expect(collectFireWebhookMetadata({ branch: fits }).branch).toBe("y".repeat(126) + "🚀");
+    expect(collectFireWebhookMetadata({ branch: fits }).branch).toHaveLength(128);
+  });
+
+  it("strips NUL bytes and lone surrogates that PostgreSQL jsonb rejects", () => {
+    const out = collectFireWebhookMetadata({ sender: "octo\u0000cat\uD83D" });
+    expect(out.sender).toBe("octocat");
+    expect(out.sender).not.toContain("\u0000");
+    expect(out.sender).not.toContain("\uD83D");
+  });
+
   it("returns an empty object for non-object payloads", () => {
     expect(collectFireWebhookMetadata(null)).toEqual({});
     expect(collectFireWebhookMetadata(undefined)).toEqual({});

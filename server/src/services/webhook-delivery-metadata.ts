@@ -13,8 +13,23 @@ const FIRE_WEBHOOK_METADATA_FIELDS: Array<[key: string, paths: string[]]> = [
 
 const FIRE_METADATA_VALUE_LIMIT = 128;
 
+function isLoneSurrogate(codePoint: number, unitCount: number): boolean {
+  return unitCount === 1 && codePoint >= 0xd800 && codePoint <= 0xdfff;
+}
+
+function fireMetadataSanitize(value: string): string {
+  let out = "";
+  for (const ch of value) {
+    const codePoint = ch.codePointAt(0) ?? 0;
+    if (codePoint === 0 || isLoneSurrogate(codePoint, ch.length)) continue;
+    if (out.length + ch.length > FIRE_METADATA_VALUE_LIMIT) break;
+    out += ch;
+  }
+  return out;
+}
+
 function fireMetadataScalar(value: unknown): string | null {
-  if (typeof value === "string") return value.slice(0, FIRE_METADATA_VALUE_LIMIT);
+  if (typeof value === "string") return fireMetadataSanitize(value);
   if (typeof value === "number" || typeof value === "boolean") return String(value).slice(0, FIRE_METADATA_VALUE_LIMIT);
   return null;
 }
