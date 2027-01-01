@@ -1,6 +1,6 @@
 import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
-import { withExternalAdmissionGuard, withExternalExecutionAdmission } from "./admission.js";
+import { waitForExternalBindingWriters, withExternalAdmissionGuard, withExternalExecutionAdmission } from "./admission.js";
 import { connectionActivity } from "./connection-activity.js";
 import { assignmentStopRequested, fenceTerminalDotAssignments } from "./dot-assignment-fencing.js";
 import { createNativeExternalBroker, CONNECTED_RECEIPT_WAIT_MS, type NativeOperationOptions } from "./native-broker.js";
@@ -923,10 +923,14 @@ function createBroker(db: Db) {
         }
         throw error;
       }
-      await this.reconcileTerminalAssignments(companyId, agentId, bindingId);
+      if (!state.assignment) await waitForExternalBindingWriters(db, companyId, agentId, bindingId);
+      const needsReconciliation = !!state.assignment || (await dotActiveAssignmentStatement(db).execute({ bindingId })).length > 0;
+      if (needsReconciliation) await this.reconcileTerminalAssignments(companyId, agentId, bindingId);
       if (state.providerKind === "grok_bot" && await grokRoutineService(db).recoveryNeeded(companyId, agentId)) throw fail("Recover remote activity before another assignment.");
-      const [active] = await db.select({ id: assignments.id }).from(assignments).where(and(eq(assignments.bindingId, bindingId), inArray(assignments.status, ["offered", "accepted"])));
-      if (active) throw fail("This external agent already has an active assignment. Reconcile it before assigning another task.");
+      if (needsReconciliation || state.providerKind === "grok_bot") {
+        const [active] = await dotActiveAssignmentStatement(db).execute({ bindingId });
+        if (active) throw fail("This external agent already has an active assignment. Reconcile it before assigning another task.");
+      }
       return { companyId, agentId, bindingId, bindingGeneration: state.generation,
         acceptByUnixMs: Date.now() + 10 * 60_000, expiresAtUnixMs: Date.now() + 2 * 60 * 60_000 };
     },
