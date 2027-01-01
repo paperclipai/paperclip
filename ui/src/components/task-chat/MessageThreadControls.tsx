@@ -251,7 +251,7 @@ export function MessageReactions({
     <div
       className={cn(
         "flex flex-wrap gap-1.5 px-1",
-        overlapBubble && "relative z-10 -mt-3.5 justify-end pr-2",
+        overlapBubble && "relative z-10 -translate-y-3.5 justify-end pr-2",
         className,
       )}
       data-testid="task-chat-reactions"

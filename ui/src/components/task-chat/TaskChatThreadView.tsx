@@ -36,6 +36,7 @@ import type {
 } from "./task-chat-model";
 import { TaskChatTurn } from "./TaskChatTurn";
 import { TaskChatBubble } from "./TaskChatBubble";
+import { MessageReactions } from "./MessageThreadControls";
 import { TaskChatMarker } from "./TaskChatMarker";
 import { TaskChatStatusPill } from "./TaskChatStatusPill";
 import { TaskChatToolCard } from "./TaskChatToolCard";
@@ -380,6 +381,15 @@ function renderItem(
             attachedTurnItem.standaloneHeader ? undefined : item.timestamp
           }
           leading={attachedTurnItem.standaloneHeader ? undefined : actions}
+          reactions={
+            attachedTurnItem.standaloneHeader ? undefined : (
+              <MessageReactions
+                messageId={item.id}
+                reactions={item.reactions}
+                className="min-w-0 px-0"
+              />
+            )
+          }
           renderChild={(child) =>
             renderItem(
               child,
