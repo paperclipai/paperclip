@@ -2768,7 +2768,10 @@ describe("durable Dot Runner integration", () => {
     }
   }, 30_000);
 
-  it.each(["openai_dot", "claude_duet", "grok_bot"] as const)("rechecks idle %s startup after a concurrent writer commits", async provider => {
+  it.each([
+    ["openai_dot", "terminal"], ["claude_duet", "live"], ["grok_bot", "recovery"],
+    ["openai_dot", "revoked"], ["claude_duet", "replaced"],
+  ] as const)("rechecks idle %s startup after a concurrent writer commits (%s)", async (provider, change) => {
     const f = await fixture({ provider });
     const { companyId, agentId, bindingId } = f.snapshot;
     try {
@@ -2786,7 +2789,7 @@ describe("durable Dot Runner integration", () => {
           }, { timeout: 5000, interval: 20 });
           return { pending };
         };
-        if (provider === "grok_bot") {
+        if (change === "recovery") {
           await lockBinding();
           const started = await startDuringWrite();
           await tx.update(grokBotRoutines).set({ recoveryRequiredAt: new Date(), recoveryReason: "dispatch" })
@@ -2796,17 +2799,24 @@ describe("durable Dot Runner integration", () => {
         return withExternalAdmissionGuard(tx, companyId, agentId, async () => {
           const started = await startDuringWrite();
           await lockBinding();
+          if (change === "revoked" || change === "replaced") {
+            await tx.update(dotAgentBindings).set(change === "revoked" ? { revokedAt: new Date() }
+              : { generation: f.snapshot.bindingGeneration + 1 }).where(eq(dotAgentBindings.id, bindingId));
+            return started;
+          }
           const { run } = await offeredWork({ ...f, db: tx as unknown as typeof db });
-          if (provider === "openai_dot") await tx.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, run.id));
+          if (change === "terminal") await tx.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, run.id));
           return started;
         });
       });
-      if (provider === "openai_dot") {
+      if (change === "terminal") {
         expect(await pending).toEqual(bindingId);
         const inbox = await f.broker.mailbox(f.principal);
         expect(inbox.items.filter(item => item.kind === "authority_revoked")).toHaveLength(1);
+      } else if (change === "revoked" || change === "replaced") {
+        expect(await pending).toContain("Binding authority changed");
       } else {
-        expect(await pending).toContain(provider === "grok_bot" ? "Recover remote activity" : "active assignment");
+        expect(await pending).toContain(change === "recovery" ? "Recover remote activity" : "active assignment");
       }
     } finally {
       await f.events.stop();

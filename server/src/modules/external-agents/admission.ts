@@ -6,23 +6,14 @@ import { agentMutationInFlightSql } from "../../services/public-mcp/agent-mutati
 import { fenceTerminalDotAssignments } from "./dot-assignment-fencing.js";
 export type ExternalAdmissionTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
-function externalAdmissionLock(companyId: string, agentId: string) {
+export function externalAdmissionLockSql(companyId: string, agentId: string) {
   return sql`pg_advisory_xact_lock(hashtextextended(${`paperclip:external-admission:${companyId}:${agentId}`},0))`;
 }
 
 /** Acquire only after the queue's issue/wake/run locks. Generation/stop operations acquire this guard before binding locks. */
 export async function withExternalAdmissionGuard<T>(tx: ExternalAdmissionTransaction, companyId: string, agentId: string, action: () => Promise<T>): Promise<T> {
-  await tx.execute(sql`select ${externalAdmissionLock(companyId, agentId)}`);
+  await tx.execute(sql`select ${externalAdmissionLockSql(companyId, agentId)}`);
   return action();
-}
-
-export async function waitForExternalBindingWriters(db: Db, companyId: string, agentId: string, bindingId: string) {
-  await db.execute(sql`
-    with admission as materialized (select ${externalAdmissionLock(companyId, agentId)})
-    select b.id from admission cross join ${dotAgentBindings} b
-    where b.id = ${bindingId} and b.company_id = ${companyId} and b.agent_id = ${agentId} and b.revoked_at is null
-    for update of b
-  `);
 }
 
 export async function fenceCancelledDuetRun(tx: ExternalAdmissionTransaction, run: Pick<typeof heartbeatRuns.$inferSelect,
