@@ -2556,6 +2556,27 @@ describe("TaskChatThread runtime transcript selection", () => {
     } finally {
       vi.useRealTimers();
     }
+
+    renderThread({ ...props, activeRun, stoppingRunId: "another-run", stopPending: true });
+    expect(copy()).not.toBeNull();
+    write.mockClear();
+    let releaseCheck: ((value: DotConnection) => void) | undefined;
+    readConnection.mockImplementationOnce(() => new Promise(resolve => { releaseCheck = resolve; }));
+    await act(async () => { copy()!.click(); });
+    expect(releaseCheck).toBeDefined();
+    renderThread({ ...props, activeRun, stoppingRunId: run.id });
+    expect(copy()).toBeNull();
+    await act(async () => { releaseCheck!(connection); });
+    expect(write).not.toHaveBeenCalled();
+
+    renderThread({ ...props, activeRun });
+    await vi.waitFor(() => expect(copy()).not.toBeNull());
+    nativeTranscriptState.transcriptByRun.set(run.id, [assistantEntry(new Date().toISOString(), "Answer arrived.", "final")]);
+    renderThread({ ...props, activeRun });
+    expect(container.textContent).toContain("Answer arrived.");
+    expect(copy()).toBeNull();
+    expect(approvalLink()).toBeNull();
+    nativeTranscriptState.transcriptByRun.delete(run.id);
   });
 
   it("copies only the current Duet run for queued and offered work and removes the link on acceptance", async () => {
@@ -2597,6 +2618,10 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(await copyPickup()).toBe(prompt);
     expect(write).toHaveBeenCalledTimes(2);
     expect(container.querySelector('a[href="/agents/leo/runtime"]')?.textContent).toBe("View Claude Duet connection");
+    renderThread({ ...props, activeRun: { ...run, execution }, stopPending: true, stoppingRunId: "other" });
+    expect(link()).not.toBeNull();
+    renderThread({ ...props, activeRun: { ...run, execution }, stopPending: true });
+    expect(link()).toBeNull();
     renderThread({ ...props, activeRun: { ...run, execution: { ...execution, phase: "working", label: "Working" } } });
     expect(link()).toBeNull();
     renderThread({ ...props, activeRun: { ...run, status: "queued", startedAt: null,
@@ -2671,6 +2696,47 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(write.mock.calls.at(-1)?.[0]).toContain("Only work on run queued-2");
     render(<Thread key="reload" {...props} issueStatus="cancelled" />);
     expect(buttons()).toHaveLength(0);
+  });
+
+  it.each([
+    { conversationMode: true, fastOpening: false },
+    { conversationMode: true, fastOpening: true },
+    { conversationMode: false, fastOpening: false },
+  ])("retires delayed Grok advice on stop or reply (chat=$conversationMode, fast opening=$fastOpening)", ({ conversationMode, fastOpening }) => {
+    const run = nativeRunningRun();
+    const grok = grokRunnerAgent(run.agentId);
+    const question = { ...createLongThreadComments()[0], consumedByRunId: run.id, body: "Add one and two." };
+    const opening = { ...question, id: "grok-receipt", authorType: "agent" as const, authorUserId: null, authorAgentId: grok.id,
+      origin: "fast_response" as const, fastResponseSourceCommentId: question.id, body: "I’ll check." };
+    const startedAt = new Date(Date.now() - 65_000).toISOString();
+    const execution: ExecutionProjection = {
+      phase: "working", label: "Working", cause: null, canStop: true, lastConfirmedActivityAt: startedAt,
+      retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null, nextAction: null, permittedActions: [],
+      predecessorRunId: null, successorRunId: null,
+    };
+    const props = { comments: fastOpening ? [question, opening] : [question], onAdd: async () => {}, onCancelRun: vi.fn(),
+      conversationMode, issueStatus: "in_progress", agentMap: new Map([[grok.id, grok]]),
+      activeRun: { ...run, startedAt, createdAt: startedAt, execution } };
+    const advice = "You don’t need to resend your message.";
+    const link = () => container.querySelector('a[href="/agents/my-grok/runtime"]');
+    renderThread({ ...props, stoppingRunId: "other", stopPending: true });
+    if (fastOpening) expect(container.querySelector("#comment-grok-receipt")?.textContent).toContain(opening.body);
+    expect(link()).not.toBeNull();
+    expect(container.textContent?.includes(advice)).toBe(conversationMode);
+    renderThread({ ...props, stoppingRunId: run.id });
+    expect(container.textContent).not.toContain(advice);
+    expect(link()).toBeNull();
+    renderThread({ ...props, stopPending: true });
+    expect(link()).toBeNull();
+    renderThread(props);
+    expect(link()).not.toBeNull();
+    nativeTranscriptState.transcriptByRun.set(run.id, [assistantEntry(new Date().toISOString(), "Sum is three.", "final")]);
+    renderThread(props);
+    expect(container.textContent).toContain("Sum is three.");
+    expect(container.textContent).not.toContain(advice);
+    expect(link()).toBeNull();
+    expect(container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]')?.disabled).toBe(false);
+    nativeTranscriptState.transcriptByRun.delete(run.id);
   });
 
   it.each([false, true])("keeps the Grok connection and Stop available on a long working turn after reload (personal chat=%s)", async (conversationMode) => {
@@ -2807,6 +2873,8 @@ describe("TaskChatThread runtime transcript selection", () => {
         renderThread({ ...props, activeRun: { ...offered, execution: { ...offered.execution, cause } } });
         expect(container.textContent).not.toContain("pickup --brief");
       }
+      renderThread({ ...props, activeRun: offered, stoppingRunId: "other", stopPending: true });
+      expect(container.textContent).toContain("pickup --brief");
       renderThread({ ...props, activeRun: offered, stopPending: true });
       expect(container.textContent).not.toContain("pickup --brief");
       expect(props.onAdd).not.toHaveBeenCalled();

@@ -7,6 +7,7 @@ import {
 } from "@paperclipai/db";
 import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
+import { taskInterruptionPresentation } from "./task-interruption-presentation.js";
 import { activityService } from "./activity.js";
 import { meterDatabaseStatements } from "../__tests__/helpers/database-statement-meter.js";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -485,6 +486,39 @@ const now = new Date("2026-10-13T18:36:00Z");
       expect((await f.project()).get(f.runId)?.pickupExpiredFor).toBeUndefined();
     },
   );
+
+  it("warns about ongoing Duet work only after an accepted assignment expires", async () => {
+    const { runId, issueId, assignmentId } = await fixture("claude_duet");
+    const [issue] = await db.update(issues).set({ status: "blocked", executionRunId: null })
+      .where(eq(issues.id, issueId)).returning();
+    const finishedAt = new Date(Date.now() - 300_000);
+    await db.update(heartbeatRuns).set({ issueId, status: "failed", finishedAt,
+      errorCode: "native_provider_terminal_failed", error: "private provider detail" }).where(eq(heartbeatRuns.id, runId));
+    const failureDetail = { originalFailureCode: "dot_assignment_expired", replacementDenied: "provider_effect_inventory_unavailable" };
+    await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureCode: "native_provider_terminal_failed",
+      failureDetail, updatedAt: finishedAt }).where(eq(nativeRunFinalizations.runId, runId));
+    const read = () => taskInterruptionPresentation(db, issue!);
+    await db.update(dotRunnerAssignments).set({ status: "fenced" }).where(eq(dotRunnerAssignments.id, assignmentId));
+    expect((await read())?.expiredAcceptedAssignment).toBeUndefined();
+    const [assignment] = await db.update(dotRunnerAssignments).set({ acceptedAt: now })
+      .where(eq(dotRunnerAssignments.id, assignmentId)).returning();
+    const [receipt] = await db.insert(dotMailboxItems).values({ companyId: issue!.companyId, assignmentId,
+      bindingId: assignment!.bindingId, bindingGeneration: assignment!.bindingGeneration, kind: "authority_revoked",
+      sourceEventId: randomUUID(), references: { externalStopConfirmed: false } }).returning();
+    const failed = await read();
+    expect(failed).toMatchObject({ state: "failed", observedRunId: runId, canRetry: true, expiredAcceptedAssignment: "claude_duet" });
+    expect(JSON.stringify(failed)).not.toContain("private provider detail");
+    await db.update(dotMailboxItems).set({ references: { externalStopConfirmed: true } }).where(eq(dotMailboxItems.id, receipt!.id));
+    expect((await read())?.expiredAcceptedAssignment).toBeUndefined();
+    await db.delete(dotMailboxItems).where(eq(dotMailboxItems.id, receipt!.id));
+    expect((await read())?.expiredAcceptedAssignment).toBe("claude_duet");
+    await db.update(nativeRunFinalizations).set({ failureDetail: { ...failureDetail, successorRunId: randomUUID() } })
+      .where(eq(nativeRunFinalizations.runId, runId));
+    expect((await read())?.expiredAcceptedAssignment).toBeUndefined();
+    await db.update(nativeRunFinalizations).set({ failureDetail }).where(eq(nativeRunFinalizations.runId, runId));
+    await db.insert(dotRunnerAssignments).values({ ...assignment!, id: randomUUID(), turnId: randomUUID(), acceptedAt: null });
+    expect((await read())?.expiredAcceptedAssignment).toBeUndefined();
+  });
 
   it("keeps the pickup explanation after recovery stops, in recent and targeted chat history", async () => {
     const { runId, companyId, issueId, assignmentId } = await fixture("openai_dot");

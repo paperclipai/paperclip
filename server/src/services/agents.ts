@@ -18,7 +18,10 @@ import { conflict, notFound, unprocessable } from "../errors.js";
 import { inUuidArray } from "../database-id-filter.js";
 
 import { preserveAgentInteractionPermissions } from "../lib/agent-interaction-permissions.js";
-import { normalizeAgentPermissions } from "../lib/agent-permissions.js";
+import {
+  assertHumanOnlyRecordDatabasePermissionGrant,
+  normalizeAgentPermissions,
+} from "../lib/agent-permissions.js";
 import { logActivitiesBatch } from "./activity-log.js";
 import {
   areAgentsPositivelyLowTrust,
@@ -182,6 +185,12 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
         const [current] = await tx.select().from(agents).where(eq(agents.id, id)).for("update");
         if (!current) return null;
         if (current.status === "pending_approval") throw conflict("Pending approval agent permissions cannot be changed before approval");
+        assertHumanOnlyRecordDatabasePermissionGrant({
+          actorType: options?.actorAgentId ? "agent" : "board",
+          requestedPermissions: permissions,
+          savedPermissions: current.permissions,
+          role: current.role,
+        });
         const protectedPermissions = preserveAgentInteractionPermissions(current.permissions, permissions);
         const nextPermissions = normalizeAgentPermissions(
           { ...current.permissions, ...protectedPermissions },
@@ -203,6 +212,9 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
         const willBeLowTrust =
           trustResolution.kind === "low_trust_review" ||
           trustResolution.sourcePresets.agent === LOW_TRUST_REVIEW_PRESET;
+        if (!wasLowTrust && willBeLowTrust) {
+          nextPermissions.canManageRecordDatabases = false;
+        }
 
         let activeTeamIds: string[] = [];
         if (willBeLowTrust || wasLowTrust) {

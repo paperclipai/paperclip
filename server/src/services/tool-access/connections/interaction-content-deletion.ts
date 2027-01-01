@@ -355,8 +355,11 @@ export function scrubInteractionPayload(
               secretProposal: {
                 ...payload.secretProposal,
                 sourceSecretLabel: DELETED_TEXT,
-                configPath: "redacted",
-                targetAgentName: DELETED_TEXT,
+                ...(payload.secretProposal.proposedKey != null ? { proposedKey: "redacted" } : {}),
+                ...(payload.secretProposal.proposedDescription != null ? { proposedDescription: DELETED_TEXT } : {}),
+                ...(payload.secretProposal.configPath != null ? { configPath: "redacted" } : {}),
+                ...(payload.secretProposal.targetAgentName != null ? { targetAgentName: DELETED_TEXT } : {}),
+                ...(payload.secretProposal.proposedByAgentName != null ? { proposedByAgentName: DELETED_TEXT } : {}),
                 justification: DELETED_TEXT,
               },
             }

@@ -17,7 +17,7 @@ const toolFamilies = new Set([
 
 type DotOutcome = "completed" | "pending" | "rejected" | "unknown" | "failed";
 const dotAssignmentTools = new Set([
-  "paperclip_dot_inbox", "paperclip_dot_read", "paperclip_dot_accept", "paperclip_dot_tool", "paperclip_dot_finish",
+  "paperclip_dot_inbox", "paperclip_dot_read", "paperclip_dot_accept", "paperclip_dot_accept_and_reply", "paperclip_dot_tool", "paperclip_dot_finish",
   "paperclip_dot_operation_status", "paperclip_dot_renew", "paperclip_dot_read_feedback",
 ]);
 type DotObservation = {
@@ -73,6 +73,7 @@ function thrownOutcome(error: unknown): DotOutcome {
 }
 
 function knownToolName(tool: string | undefined) {
+  if (tool === "paperclip_dot_accept_and_reply") return tool;
   const match = /^paperclip_(grok|dot)_([a-z_]+)$/.exec(tool ?? "");
   return match && toolFamilies.has(match[2]!) ? match[0] : undefined;
 }
