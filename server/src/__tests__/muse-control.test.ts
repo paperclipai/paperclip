@@ -226,8 +226,8 @@ describe("personal Muse control plane",()=>{
       const beforeSettlement = [...updates];
       release();
       expect(await operation).toMatchObject({ status: "accepted" });
-      expect(pending).toMatchObject({ phase: "waiting_for_provider", label: "Muse claimed the task. Runner acceptance unconfirmed",
-        cause: "muse_claimed", canStop: true });
+      expect(pending).toMatchObject({ phase: "waiting_for_provider", label: "Acceptance unconfirmed",
+        cause: "muse_claimed", nextAction: expect.stringContaining("Muse claimed the task"), canStop: true });
       expect(beforeSettlement).toEqual([signal, signal, signal]);
       expect(await f.broker.act(f.subject, accept)).toMatchObject({ status: "accepted" });
       await f.port.settle({ sourceEventId: "settle_" + requestId, payload: {

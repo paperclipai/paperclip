@@ -73,8 +73,8 @@ export const museOfferGuidance = {
     nextAction: "Muse can no longer accept this offer. Wait for Runner to record the expiry or use Stop.",
   },
   claimed: {
-    cause: "muse_claimed", label: "Muse claimed the task. Runner acceptance unconfirmed",
-    nextAction: "Runner has not confirmed acceptance. Use Stop if you’re unsure.",
+    cause: "muse_claimed", label: "Acceptance unconfirmed",
+    nextAction: "Muse claimed the task. Runner has not confirmed acceptance. Use Stop if you’re unsure.",
   },
   presented: {
     cause: "muse_offer_presented", label: "Awaiting Muse acceptance",

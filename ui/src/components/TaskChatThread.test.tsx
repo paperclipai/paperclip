@@ -2903,8 +2903,8 @@ describe("TaskChatThread runtime transcript selection", () => {
       expect(container.textContent).toContain("No recent Muse detector check");
       expect(container.textContent).not.toContain("hasn’t offered");
       expect(container.textContent).toContain("request or safety notice");
-      show("muse_claimed", "Muse claimed the task. Runner acceptance unconfirmed");
-      expect(container.textContent).toContain("Muse claimed the task. Runner acceptance unconfirmed");
+      show("muse_claimed", "Acceptance unconfirmed");
+      expect(container.textContent).toContain("Acceptance unconfirmed");
       expect(container.textContent).not.toMatch(/Working|inspect the original|pickup --brief|request or safety notice/);
       expect(advice()).toHaveLength(0);
       for (const ms of [600_000, 686_000]) {
