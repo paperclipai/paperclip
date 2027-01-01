@@ -15,7 +15,7 @@ import express from "express";
 import request from "supertest";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { assets, budgetPolicies, costEvents, grokBotDispatches, grokBotRoutines, agents, companies, companyMemberships, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, heartbeatRunEvents, heartbeatRuns, mcpOauthGrants, issueAttachments, issueRecoveryActions, agentWakeupRequests, issueComments, issueThreadInteractions, issues, nativeRunResults, nativeRunFinalizations, completionContracts, workspaceOperations } from "@paperclipai/db";
-import { canonicalNativeRuntimeContextDigest, externalOperationDigest, type StrictCompletionContractInput } from "../vendor/paperclip-runner/index.js";
+import { canonicalNativeRuntimeContextDigest, DurablePrpControlPlane, externalOperationDigest, type StrictCompletionContractInput } from "../vendor/paperclip-runner/index.js";
 import { createDotRunnerMcpTools, dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { prepareNativeHeartbeatRun } from "../services/native-runtime/prepare-native-run.js";
@@ -1719,6 +1719,107 @@ describe("durable Dot Runner integration (part 2)", () => {
       await close();
     }
   }, 30_000);
+
+  it.each(["normal", "lost event acknowledgement"])("blocks a proactive Grok offer after Stop commits but before Runner cancellation (%s)", async mode => {
+    const f = await fixture({ provider: "grok_bot" });
+    const heartbeat = heartbeatService(db);
+    const broker = dotRunnerBroker(db, { heartbeat });
+    const routines = grokRoutineService(db, async () => ({ delivery: "accepted", httpStatus: 200 }));
+    const app = express();
+    const listener = startRunnerTestServer(app);
+    const call = grokTestClient(f, app);
+    const originalPort = broker.port;
+    const revokeStarted = Promise.withResolvers<void>();
+    const allowRevoke = Promise.withResolvers<void>();
+    let stopping: ReturnType<typeof broker.stopGrokWork> | undefined;
+    let cancellationObserved = false;
+    let runId: string | undefined;
+    let lostAck = false;
+    const decisions: string[] = [];
+    const queueCommand = DurablePrpControlPlane.prototype.queueCommand;
+    const command = vi.spyOn(DurablePrpControlPlane.prototype, "queueCommand").mockImplementation(function (
+      this: DurablePrpControlPlane, ...args: Parameters<typeof queueCommand>
+    ) {
+      const result = queueCommand.call(this, ...args);
+      if (mode === "lost event acknowledgement" && !lostAck && args[0] === "run.cancel" && this.store.state.identity.runId === runId) {
+        lostAck = true;
+        throw new Error("Disconnect after journaling cancellation, before acknowledging the offer");
+      }
+      return result;
+    });
+    const stub = vi.spyOn(broker, "port").mockImplementation(execution => {
+      const port = originalPort(execution);
+      return {
+        ...port,
+        attach: (send, revoke, checkpoint, connected) => port.attach(send, async () => {
+          revokeStarted.resolve();
+          await allowRevoke.promise;
+          await revoke?.();
+        }, checkpoint, connected),
+        dispatch: async event => {
+          if (event.payload.kind === "authority_revoked") {
+            allowRevoke.resolve();
+            const result = await port.dispatch(event);
+            cancellationObserved = true;
+            return result;
+          }
+          if (!stopping) {
+            runId = execution.binding.runId;
+            stopping = broker.stopGrokWork(f.company.id, f.agent.id, f.userId, runId);
+            await Promise.race([revokeStarted.promise, stopping]);
+            expect(await routines.recoveryNeeded(f.company.id, f.agent.id)).toBe(true);
+            expect(await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.runId, runId))).toHaveLength(0);
+          }
+          const decision = await port.dispatch(event);
+          decisions.push(decision);
+          return decision;
+        },
+      };
+    });
+    const previousSecret = process.env.PAPERCLIP_AGENT_JWT_SECRET;
+    process.env.PAPERCLIP_AGENT_JWT_SECRET = randomUUID();
+    try {
+      await listener.listening;
+      const request = { prompt: "Save the result of 22 plus 19 as a document.", requestId: randomUUID(), includeAssignment: true };
+      const receipt = await call("paperclip_grok_request_turn", request);
+      await vi.waitFor(() => expect(cancellationObserved).toBe(true), { timeout: 8_000 });
+      expect(lostAck).toBe(mode === "lost event acknowledgement");
+      expect(decisions).toEqual(lostAck ? ["cancel", "acknowledge"] : ["cancel"]);
+      expect(receipt).toMatchObject({ runId, assignment: null });
+      expect(receipt).not.toHaveProperty("offer");
+      await expect(broker.requestWork(f.principal, receipt.issueId, request.requestId, { receiptOnly: true }))
+        .rejects.toThrow("admission is unavailable");
+      expect(await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.runId, runId!))).toHaveLength(0);
+      expect(await db.select().from(dotMailboxItems).where(eq(dotMailboxItems.bindingId, f.snapshot.bindingId))).toHaveLength(0);
+    } finally {
+      allowRevoke.resolve();
+      command.mockRestore();
+      stub.mockRestore();
+      try {
+        await stopping;
+        if (runId) await heartbeat.waitForRunExecutionDrain(runId, { timeoutMs: 15_000 });
+      } finally {
+        if (previousSecret === undefined) delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
+        else process.env.PAPERCLIP_AGENT_JWT_SECRET = previousSecret;
+        await Promise.all([listener.close(), f.events.stop()]);
+      }
+    }
+    const { company: { id: companyId }, agent: { id: agentId }, snapshot: { bindingId } } = f;
+    const runs = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns)
+      .where(eq(heartbeatRuns.agentId, agentId));
+    expect(runs).toEqual([{ id: runId, status: "cancelled" }]);
+    expect(await db.select().from(grokBotDispatches).where(and(eq(grokBotDispatches.bindingId, bindingId),
+      eq(grokBotDispatches.kind, "mailbox_updated")))).toHaveLength(0);
+    expect(await routines.recoveryNeeded(companyId, agentId)).toBe(true);
+    await expect(routines.recover(companyId, agentId, f.userId)).resolves.toMatchObject({ requiresVerification: true });
+    expect(await routines.recoveryNeeded(companyId, agentId)).toBe(false);
+    expect(await broker.bindingForAgent(companyId, agentId)).toMatchObject({ wakeVerified: false });
+    const wake = await routines.reserve({ companyId, agentId, bindingId, sourceEventId: randomUUID(), kind: "verify" });
+    await routines.send(companyId, agentId, wake.id);
+    await routines.acknowledge(f.principal, { correlationId: wake.id, bindingId, bindingGeneration: wake.bindingGeneration,
+      challenge: String(wake.payload.challenge) });
+    expect(await broker.bindingForAgent(companyId, agentId)).toMatchObject({ wakeVerified: true });
+  }, 45_000);
 
   it("finishes Grok intake after creating an assigned Todo with its file instructions", async () => {
     const title = "Audit sample";

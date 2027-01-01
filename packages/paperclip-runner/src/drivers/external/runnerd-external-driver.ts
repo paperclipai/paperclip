@@ -226,7 +226,14 @@ class RunnerdExternalSession implements HarnessSession {
       connectionLeaseTtlMs: Math.min(7_200_000, Math.max(60_000, o.execution.provider.binding.expiresAtUnixMs - Date.now())),
       onProtocolIntegrityError: error => { this.#failure = error; this.#wake(); },
       onCommittedEvent: async event => {
-        if (event.eventType === "external_provider.dispatch_requested") await o.port.dispatch(event);
+        if (event.eventType === "external_provider.dispatch_requested") {
+          const cancel = this.#cancelCommand;
+          const decision = await o.port.dispatch({
+            sourceEventId: event.sourceEventId, payload: event.payload,
+            cancellationJournaled: core.getCommand(cancel.id)?.type === cancel.type,
+          });
+          if (decision === "cancel") core.queueCommand(cancel.type, cancel.payload, cancel.id, true);
+        }
         if (event.eventType === "external_provider.operation_settled") await o.port.settle(event);
         if (event.eventType === "external_provider.input_available") {
           if (!o.port.inputAvailable) throw new Error("external_input_delivery_unavailable");
@@ -403,7 +410,11 @@ class RunnerdExternalSession implements HarnessSession {
   async read() { return await this.#command("session.snapshot", {}, `${this.codec.commandPrefix}_snapshot_${randomUUID()}`); }
   async reconcile() { return { ...await this.read(), externalStopConfirmed: false, usage: null, cost: null }; }
   async usage() { return null; }
-  async interrupt() { await this.#command("run.cancel", {}, `${this.codec.commandPrefix}_cancel`); }
+  get #cancelCommand() { return { type: "run.cancel", payload: {}, id: `${this.codec.commandPrefix}_cancel` }; }
+  async interrupt() {
+    const cancel = this.#cancelCommand;
+    await this.#command(cancel.type, cancel.payload, cancel.id);
+  }
   checkProtocolIntegrityIfIdle(): boolean {
     return this.#core?.checkProtocolIntegrityIfIdle() === true && !this.#closed && this.#failure === null;
   }

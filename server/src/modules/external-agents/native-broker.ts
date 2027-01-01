@@ -609,6 +609,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
             }
             return;
           }
+          if (binding.providerKind === "grok_bot" && event.cancellationJournaled) return;
           if(binding.generation!==b.bindingGeneration)throw forbidden("Runner dispatch generation fenced.");
           if (binding.providerKind === "claude_duet" &&
               !(await collectedDuetRuns(tx, b.companyId, b.agentId, b.bindingId, [runId])).has(runId)) {
@@ -621,22 +622,34 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
           const [old]=await tx.execute<Assignment & {projection:Record<string,unknown>}>(sql`select ${assignmentColumns},projection from ${assignmentTable} where run_id=${runId}::uuid and turn_id=${b.turnId}`);
           const projection={...p,binding:b};
           if(old&&externalOperationDigest("tool",old.projection)!==externalOperationDigest("tool",projection))throw conflict("Assignment event changed its immutable projection.");
+          let grokWake: ReturnType<typeof grokRoutineService> | undefined;
+          if (binding.providerKind === "grok_bot") {
+            const [run] = await tx.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+            const routines = grokRoutineService(tx as unknown as Db);
+            if (!isGrokProactiveRequest(run?.contextSnapshot, binding)) {
+              grokWake = routines;
+            } else if (!old && await routines.recoveryNeeded(binding.companyId, binding.agentId)) {
+              return "cancel" as const;
+            }
+          }
           if (!old && provider === "muse") await notifyExternalAgentSettlement(tx, { companyId: b.companyId, bindingId: b.bindingId });
           const [a]=old?[old]:await tx.execute<Assignment>(sql`insert into ${assignmentTable} (company_id,binding_id,binding_generation,run_id,agent_id,normalized_session_id,turn_id,revision,controller_generation,catalog_digest,status,projection,accept_by,expires_at) values (${b.companyId}::uuid,${b.bindingId}::uuid,${b.bindingGeneration},${runId}::uuid,${b.agentId}::uuid,${b.normalizedSessionId},${b.turnId},${b.assignmentRevision},${owner.controllerGeneration},${externalOperationDigest("tool",{tools:p.tools})},'offered',${JSON.stringify(projection)}::jsonb,${new Date(Number(p.acceptByUnixMs)).toISOString()}::timestamptz,${new Date(Number(p.expiresAtUnixMs)).toISOString()}::timestamptz) returning ${assignmentColumns}`);
           if(!a)throw conflict("Assignment creation failed.");
           if (provider === "openai_dot") await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `binding:${a.bindingId}`);
           await tx.execute(sql`insert into ${mailboxTable} (company_id,binding_id,binding_generation,assignment_id,kind,source_event_id,"references") values (${a.companyId}::uuid,${a.bindingId}::uuid,${a.bindingGeneration},${a.id}::uuid,'assignment',${event.sourceEventId},${JSON.stringify({assignmentId:a.id,runId,revision:a.revision})}::jsonb) on conflict do nothing`);
           if (provider === "muse" && !old) await publishDeferredMuseChatFeedback(tx, binding, a);
-          if(binding.providerKind==="grok_bot"){
-            const [run]=await tx.select({contextSnapshot:heartbeatRuns.contextSnapshot}).from(heartbeatRuns).where(eq(heartbeatRuns.id,runId));
-            if(!isGrokProactiveRequest(run?.contextSnapshot,binding))await grokRoutineService(tx as unknown as Db).reserve({companyId:binding.companyId,agentId:binding.agentId,bindingId:binding.id,assignmentId:a.id,sourceEventId:event.sourceEventId,kind:"mailbox_updated"});
-          }
+          if (grokWake) await grokWake.reserve({
+            companyId: binding.companyId, agentId: binding.agentId, bindingId: binding.id,
+            assignmentId: a.id, sourceEventId: event.sourceEventId, kind: "mailbox_updated",
+          });
           return old ? undefined : { providerKind: binding.providerKind };
         }));
+        if (offered === "cancel") return offered;
         if (offered) {
           if (offered.providerKind === "grok_bot") grokIntakeOfferSignals(db).committed(runId);
           publishAssignmentProgress();
         }
+        return "acknowledge" as const;
       },
       settle:async event=>{
         const p=event.payload,b=eventBinding(p),requestId=z.uuid().parse(p.requestId),outcome=z.record(z.string(),z.unknown()).parse(p.outcome);
