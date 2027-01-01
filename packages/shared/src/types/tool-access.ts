@@ -1269,6 +1269,7 @@ export interface ToolActionRequestTaskSummary {
   identifier: string | null;
   title: string;
   status: string | null;
+  projectId?: string | null;
 }
 
 /**
@@ -1625,6 +1626,12 @@ export interface ToolActionRequest {
   resolvedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
+}
+
+export interface ApproveToolActionRequestResponse extends ToolActionRequest {
+  resultSummary?: string | null;
+  error?: string | null;
+  autoApprovedActionRequestIds?: string[];
 }
 
 export interface ToolCallEvent {
