@@ -5,6 +5,7 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Issue, IssueDocument } from "@paperclipai/shared";
 import { expect, it, vi } from "vitest";
+import { moveOlderTabDraft } from "./task-side-panel/useDocumentTabEditor";
 import { ApiError } from "../api/client";
 import { IssueDocumentsSection } from "./IssueDocumentsSection";
 
@@ -221,6 +222,37 @@ it("does not replace an existing document when a new one gets the same key", asy
   }
 });
 
+it.each([
+  ["saves a title typed while the document is created", true],
+  ["says so when a title typed while the document is created cannot be saved", false],
+])("%s", async (_name, isSaved) => {
+  const section = await openSection([]);
+  const titleField = 'input[placeholder="Optional title"]';
+  try {
+    let create = () => {};
+    api.upsertDocument.mockImplementationOnce((_issueId: string, key: string, { title, body }: { title: string; body: string }) =>
+      new Promise((resolve) => { create = () => resolve(createIssueDocument({ key, title, body, latestRevisionId: "revision-1" })); }));
+    if (isSaved) api.upsertDocument.mockImplementationOnce(async (_issueId: string, key: string, { title, body }: { title: string; body: string }) => createIssueDocument({ key, title, body }));
+    else api.upsertDocument.mockRejectedValueOnce(new ApiError("Document changed", 409, null));
+    await section.click("New document");
+    await section.type('input[placeholder="Document key"]', "first");
+    await section.type(titleField, "Early");
+    await section.type(NEW_BODY, "First text");
+    await section.click("Create document");
+    await section.type(titleField, "Later title");
+    await act(async () => create());
+    await section.until(() => expect(section.field(NEW_BODY)).toBeNull());
+    expect(api.upsertDocument).toHaveBeenLastCalledWith("issue-1", "first", expect.objectContaining({
+      title: "Later title", body: "First text", baseRevisionId: "revision-1",
+    }));
+    const warning = "its new title could not be saved";
+    if (isSaved) expect(section.container.textContent).not.toContain(warning);
+    else expect(section.container.textContent).toContain(warning);
+  } finally {
+    await section.close();
+  }
+});
+
 it("keeps the next new document when an older one is created", async () => {
   const section = await openSection([]);
   try {
@@ -255,4 +287,15 @@ it("opens unsaved text that an older version of the page stored", async () => {
   } finally {
     await section.close();
   }
+});
+
+it("recovers text of the older side panel only where the browser has one local person", () => {
+  const olderKey = "paperclip:doc-tab-draft:issue-1:report";
+  const stored = JSON.stringify({ body: "Unsaved text", baseRevisionId: null });
+  window.localStorage.setItem(olderKey, stored);
+  moveOlderTabDraft("user-1", "issue-1", "report");
+  expect(window.localStorage.getItem(olderKey)).toBe(stored);
+  moveOlderTabDraft("local-board", "issue-1", "report");
+  expect(window.localStorage.getItem(olderKey)).toBeNull();
+  expect(JSON.parse(window.localStorage.getItem("paperclip:doc-tab-draft:v2:local-board:issue-1:report")!)).toMatchObject({ body: "Unsaved text" });
 });

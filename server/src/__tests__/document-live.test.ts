@@ -97,6 +97,20 @@ describe("a live document room", () => {
     expect([ann, ben].map((who) => who.of("rejected")[0]?.reason)).toEqual(["read_only", "read_only"]);
   });
 
+  it("asks another writer for the text when the one it asked may no longer write", () => {
+    const room = new DocumentLiveRoom(() => now);
+    const [ann, ben] = [member("Ann"), member("Ben")];
+    const seed = { at: null, lineage: [], doc: { type: "doc" }, steps: [], clientIds: [], merges: [], savedVersion: null };
+    room.join(ann);
+    room.join(ben);
+    room.setCanWrite(ann, false);
+    expect(ben.of("seed")).toHaveLength(1);
+    room.seed(ann, { ...seed, doc: { type: "doc", content: ["Ann"] } }, revision(1));
+    expect(ben.of("state")).toEqual([]);
+    room.seed(ben, seed, revision(1));
+    expect(ann.of("state")).toMatchObject([{ doc: { type: "doc" }, saverId: "Ben" }]);
+  });
+
   it("moves saving to the person who types when the saver is idle or leaves, but not during a merge", () => {
     const { room, ann, ben } = openRoom();
     type(room, ann, 0);
@@ -245,7 +259,7 @@ describe("the live document socket", () => {
       await opened;
       send({ type: "join", clientId: randomUUID(), schema: "1", mode: "editing", at: null });
     };
-    return { received, closed, refused, waitFor, send, join };
+    return { received, opened, closed, refused, waitFor, send, join };
   }
 
   it("refuses people without access and closes when access ends", async () => {
@@ -316,6 +330,36 @@ describe("the live document socket", () => {
     ben.send({ type: "steps", version: -1, steps: "no" });
     expect(await ben.closed).toBe(1007);
     await ann.waitFor("left");
+  });
+
+  it("lets nobody take the place of another person, but lets a window return", async () => {
+    const id = randomUUID();
+    const clientId = randomUUID();
+    const join = { type: "join", clientId, schema: "1", mode: "editing", at: null };
+    const ann = connect(id);
+    await ann.opened;
+    ann.send(join);
+    await ann.waitFor("seed");
+    const annId = ann.received.find((message) => message.type === "welcome")!.self.id;
+    expect(annId).not.toBe(clientId);
+
+    authorizeUpgrade.mockResolvedValue({ companyId, actorId: "ben", actor: { type: "board", userId: "ben" } });
+    for (const guess of [annId, clientId]) {
+      const ben = connect(id);
+      await ben.opened;
+      ben.send({ ...join, clientId: guess });
+      await ben.waitFor("welcome");
+      expect(ben.received[0]).toMatchObject({ peers: expect.arrayContaining([expect.objectContaining({ id: annId })]) });
+    }
+    expect(ann.received.map(({ type }) => type)).not.toContain("left");
+
+    authorizeUpgrade.mockResolvedValue({ companyId, actorId: "ann", actor: { type: "board", userId: "ann" } });
+    const returned = connect(id);
+    await returned.opened;
+    returned.send(join);
+    await returned.waitFor("welcome");
+    expect(returned.received.find((message) => message.type === "welcome")!.self.id).toBe(annId);
+    expect(await ann.closed).toBe(4000);
   });
 
   it("limits how much text waits for an access check", async () => {

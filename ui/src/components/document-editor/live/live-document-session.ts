@@ -84,6 +84,7 @@ export function documentLiveSocket(companyId: string, documentId: string): LiveS
 
 export class LiveDocumentSession {
   private readonly clientId = crypto.randomUUID();
+  private peerId: string = this.clientId;
   private readonly listeners = new Set<() => void>();
   private snapshot = NOT_LIVE;
   private host: LiveContentHost | null = null;
@@ -459,6 +460,7 @@ export class LiveDocumentSession {
     switch (message.type) {
       case "welcome":
         this.canWrite = message.canWrite;
+        this.peerId = message.self.id;
         this.update({ self: message.self, peers: message.peers });
         return;
       case "access":
@@ -498,7 +500,7 @@ export class LiveDocumentSession {
         this.placeCursor(message.id, null, 0);
         return;
       case "saver":
-        this.update({ isSaver: message.id === this.clientId });
+        this.update({ isSaver: message.id === this.peerId });
         if (this.changedRevisionNumber > (this.included?.number ?? 0)) this.owner?.onChanged(this.changedRevisionNumber);
         return;
       case "included":
@@ -585,7 +587,7 @@ export class LiveDocumentSession {
     this.isJoined = true;
     this.changedRevisionNumber = 0;
     this.included = null;
-    this.update({ status: "live", isSaver: message.saverId === this.clientId });
+    this.update({ status: "live", isSaver: message.saverId === this.peerId });
     this.receiveIncluded(message.included);
     this.lastSelection = "";
     this.schedulePresence();
@@ -608,7 +610,7 @@ export class LiveDocumentSession {
     const { editor } = this.host!;
     const { stamp, pending } = collabState(editor.state);
     const count = version - stamp!.version;
-    this.remember(pending.slice(0, count), version, Array<string>(count).fill(this.clientId));
+    this.remember(pending.slice(0, count), version, Array<string>(count).fill(this.peerId));
     setCollab(editor, { stamp: { epoch: stamp!.epoch, version }, pending: pending.slice(count) });
     this.inFlight = 0;
     this.isJoinMerge = false;
@@ -651,7 +653,7 @@ export class LiveDocumentSession {
     const { stamp, pending } = collabState(editor.state);
     if (next.version !== stamp!.version + steps.length) throw new Error("Live document steps are missing");
     let own = 0;
-    while (own < steps.length && own < pending.length && clientIds[own] === this.clientId) own += 1;
+    while (own < steps.length && own < pending.length && clientIds[own] === this.peerId) own += 1;
     const { transaction, confirmed } = receiveSteps(editor.state, steps, own, next);
     this.remember(confirmed, next.version, clientIds, merges);
     editor.view.dispatch(transaction);

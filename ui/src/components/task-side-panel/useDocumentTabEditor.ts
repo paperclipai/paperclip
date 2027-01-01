@@ -8,12 +8,16 @@ import { useEditableDocument, type DocumentStore } from "@/hooks/useEditableDocu
 import { moveOlderDraft } from "@/lib/document-drafts";
 import { queryKeys } from "@/lib/queryKeys";
 
+const LOCAL_OWNER = "local-board";
+
 export function documentTabDraftKey(ownerId: string | undefined, issueId: string, documentKey: string) {
   return ownerId === undefined ? null : `paperclip:doc-tab-draft:v2:${ownerId}:${issueId}:${documentKey}`;
 }
 
 export function moveOlderTabDraft(ownerId: string | undefined, issueId: string, documentKey: string) {
-  moveOlderDraft(documentTabDraftKey(ownerId, issueId, documentKey), `paperclip:document-draft:v2:${ownerId}:${issueId}:${documentKey}`);
+  const draftKey = documentTabDraftKey(ownerId, issueId, documentKey);
+  moveOlderDraft(draftKey, `paperclip:document-draft:v2:${ownerId}:${issueId}:${documentKey}`);
+  if (ownerId === LOCAL_OWNER) moveOlderDraft(draftKey, `paperclip:doc-tab-draft:${issueId}:${documentKey}`);
 }
 
 export interface UseDocumentTabEditorOptions {

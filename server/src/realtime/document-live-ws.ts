@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { IncomingMessage, Server as HttpServer } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
@@ -40,6 +41,11 @@ interface Connection {
 function readTarget(url: string | undefined): { companyId: string; documentId: string } | null {
   const match = PATH.exec(url?.split("?")[0] ?? "");
   return match && UUID.test(match[1]!) && UUID.test(match[2]!) ? { companyId: match[1]!, documentId: match[2]! } : null;
+}
+
+function peerIdOf(userId: string, clientId: string): string {
+  const hash = createHash("sha256").update(JSON.stringify([userId, clientId])).digest("hex");
+  return [hash.slice(0, 8), hash.slice(8, 12), `8${hash.slice(13, 16)}`, `8${hash.slice(17, 20)}`, hash.slice(20, 32)].join("-");
 }
 
 function refuse(socket: Duplex, status: string) {
@@ -192,7 +198,7 @@ export function setupDocumentLiveWebSocketServer(
         if (member) room.leave(member);
         connection.member = {
           peer: {
-            id: message.clientId,
+            id: peerIdOf(userId, message.clientId),
             userId,
             name: userId === "local-board" ? "Local user" : name,
             imageUrl,

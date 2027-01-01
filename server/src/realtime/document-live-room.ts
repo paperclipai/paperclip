@@ -132,7 +132,7 @@ export class DocumentLiveRoom {
     { at, lineage, doc, steps, clientIds, merges, savedVersion }: Omit<SeedMessage, "type" | "revisionId">,
     revision: DocumentLiveRevision,
   ): void {
-    if (this.seederId !== member.peer.id || this.isSeeded) return;
+    if (this.seederId !== member.peer.id || !member.canWrite || this.isSeeded) return;
     if (steps.length !== clientIds.length || steps.length !== merges.length || steps.length > (at?.version ?? 0)) return;
     this.stopSeeding();
     const saved = at ? null : this.findSavedStamp(revision.id);
@@ -279,10 +279,10 @@ export class DocumentLiveRoom {
     member.canWrite = canWrite;
     if (this.members.get(member.peer.id) !== member) return;
     this.send(member, { type: "access", canWrite });
+    if (!canWrite && this.seederId === member.peer.id) this.stopSeeding();
     if (!canWrite && this.saverId === member.peer.id) this.assignSaver(this.nextSaver());
-    if (!canWrite) return;
     if (!this.isSeeded) this.askForSeed();
-    else if (!this.saverId && this.isAdmitted(member)) this.assignSaver(member.peer.id);
+    else if (canWrite && !this.saverId && this.isAdmitted(member)) this.assignSaver(member.peer.id);
   }
 
   closeAll(reason: string): void {

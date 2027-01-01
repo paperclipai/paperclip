@@ -336,8 +336,8 @@ function AccountIssueDocumentsSection({
   }, [issue.id, queryClient]);
 
   const createDocument = useMutation({
-    mutationFn: ({ key, title, body }: NewDocumentDraft) =>
-      issuesApi.upsertDocument(issue.id, key, { title: title || null, format: "markdown", body, baseRevisionId: null }),
+    mutationFn: ({ key, title, body, baseRevisionId = null }: NewDocumentDraft & { baseRevisionId?: string | null }) =>
+      issuesApi.upsertDocument(issue.id, key, { title: title || null, format: "markdown", body, baseRevisionId }),
   });
 
   const deleteDocument = useMutation({
@@ -455,9 +455,13 @@ function AccountIssueDocumentsSection({
       setError("Document key must start with a letter or number and use only lowercase letters, numbers, -, or _.");
       return;
     }
+    const isSameDocument = (other: NewDocumentDraft | null) => other?.key.trim().toLowerCase() === key;
+    const readLatestTitle = () => {
+      const retained = loadStoredNewDocumentDraft(newDraftScope);
+      return retained && isSameDocument(retained) && !isPlanKey(key) ? retained.title.trim() : title;
+    };
     const finish = (saved: IssueDocument) => {
       const retained = loadStoredNewDocumentDraft(newDraftScope);
-      const isSameDocument = (other: NewDocumentDraft | null) => other?.key.trim().toLowerCase() === key;
       const hasLaterText = retained !== null && isSameDocument(retained) && retained.body !== draft.body;
       if (hasLaterText) {
         saveStoredTabDraft(documentTabDraftKey(draftOwner, issue.id, key), {
@@ -474,9 +478,20 @@ function AccountIssueDocumentsSection({
       setDraft((current) => (isSameDocument(current) ? null : current));
       setEditingKey(hasLaterText || !options?.closesAfterSave ? key : null);
     };
+    let created: IssueDocument | null = null;
     try {
-      finish(await createDocument.mutateAsync({ key, title, body: draft.body }));
+      created = await createDocument.mutateAsync({ key, title, body: draft.body });
+      for (let savedTitle = title, latest = readLatestTitle(); latest !== savedTitle; latest = readLatestTitle()) {
+        created = await createDocument.mutateAsync({ key, title: latest, body: draft.body, baseRevisionId: created.latestRevisionId });
+        savedTitle = latest;
+      }
+      finish(created);
     } catch (failure) {
+      if (created) {
+        finish(created);
+        setError("The document was created, but its new title could not be saved.");
+        return;
+      }
       if (!isDocumentConflictError(failure)) {
         setError(describeError(failure, { action: "save the document" }).body);
         return;

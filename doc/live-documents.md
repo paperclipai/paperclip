@@ -52,6 +52,10 @@ the live text again.
 
 ## Reconnect and restart
 
+The server makes the id of each window from the signed-in person and the id that
+the window sends. So a window can return to its place, and nobody can take the
+place of another person.
+
 A window that loses its connection keeps its text and its unsent steps. After it
 connects again, it takes the steps that it missed.
 
