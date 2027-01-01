@@ -1681,7 +1681,7 @@ export function routineService(
               and own_routine_run.routine_id = ${routine.id}
               and (
                 (${activityLog.entityType} = 'issue'
-                  and own_issue.id = ${safeUuidTextSql(activityLog.entityId)})
+                  and own_issue.id = ${safeUuidTextSql(sql`${activityLog.entityId}`)})
                 or (${activityLog.actorType} = 'system'
                   and own_issue.id = ${safeUuidTextSql(sql`${activityLog.details} ->> 'sourceIssueId'`)})
                 or exists (
