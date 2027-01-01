@@ -17,6 +17,12 @@ grade the result. An **intake task** records a new request for the agent itself
 to do managed work. A **receipt** records the outcome of one operation so the
 caller can recover it after a lost response.
 
+For Dot, Grok Bot and Claude Duet, retry delegated work with its original
+request UUID and inputs. Uppercase and lowercase spellings of the same
+UUID identify one request on that connection. Use a new UUID for new work.
+If Paperclip finds multiple older tasks or receipts for that UUID, inspect
+the existing tasks and runs before continuing.
+
 | Request in the agent's conversation | Route | What to verify in Paperclip |
 | --- | --- | --- |
 | “Who owns ENG-42 and what did they say last?” | Read the current task and comments directly. | The answer reflects the latest visible data. No new task, run or workspace. |
