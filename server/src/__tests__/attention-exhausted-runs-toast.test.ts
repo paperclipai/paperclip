@@ -12,6 +12,7 @@ import {
 } from "@paperclipai/db";
 import { listAttentionExhaustedRuns } from "../services/attention-exhausted-runs.js";
 import { listFailedRunsWithNewerRun } from "../services/attention-source-eligibility.js";
+import { loadBlockedInboxActiveWakes } from "../services/blocked-inbox-liveness-queries.js";
 import { loadSharedAttentionLivenessFacts } from "../services/issue-review-attention-queries.js";
 import {
   createAttentionServiceHarness,
@@ -672,15 +673,20 @@ describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lo
     `);
     const allCandidateIds = Array.from(allCandidateRows).map((row) => row.id);
     expect(allCandidateIds).toHaveLength(2_100);
-    // Spread 180 active wakes evenly across the entire sorted candidate array,
-    // explicitly including both endpoints (`allCandidateIds[0]` and `allCandidateIds[2099]`).
-    const wakeIssueIds = Array.from(
-      { length: 180 },
-      (_, idx) => allCandidateIds[Math.round((idx * (allCandidateIds.length - 1)) / 179)]!,
-    );
-    expect(new Set(wakeIssueIds).size).toBe(180);
-    expect(wakeIssueIds[0]).toBe(allCandidateIds[0]);
-    expect(wakeIssueIds[179]).toBe(allCandidateIds[allCandidateIds.length - 1]);
+      // Spread 180 active wakes across the sorted candidate array, explicitly including
+      // 32-UUID bucket boundaries (`0`, `31`, `32`, and `2099`) and a duplicate wake slot.
+      const baseWakeIssueIds = Array.from(
+        { length: 180 },
+        (_, idx) => allCandidateIds[Math.round((idx * (allCandidateIds.length - 1)) / 179)]!,
+      );
+      baseWakeIssueIds[1] = allCandidateIds[31]!;
+      baseWakeIssueIds[2] = allCandidateIds[32]!;
+      const wakeIssueIds = [...new Set(baseWakeIssueIds)];
+      expect(wakeIssueIds).toHaveLength(180);
+      expect(wakeIssueIds[0]).toBe(allCandidateIds[0]);
+      expect(wakeIssueIds).toContain(allCandidateIds[31]);
+      expect(wakeIssueIds).toContain(allCandidateIds[32]);
+      expect(wakeIssueIds[179]).toBe(allCandidateIds[allCandidateIds.length - 1]);
 
     await db.execute(sql`
       INSERT INTO ${agentWakeupRequests} (id, company_id, agent_id, source, status, reason, payload)
@@ -791,6 +797,26 @@ describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lo
       expect(controlBuffers).toBeGreaterThan(2_500);
       expect(autoBuffers).toBeLessThan(900);
       expect(genericBuffers).toBeLessThan(900);
+
+      // Verify `loadBlockedInboxActiveWakes` 32-UUID bucket range pruning + 5-bit bit-planes
+      // also reads 0 TOAST blocks and < 750 buffers under both `auto` and `force_generic_plan`,
+      // even when candidate IDs are passed in reverse order with duplicates.
+      const blockedToastBefore = await readWakeToastBlocks();
+      const reversedWithDupCandidates = [...allCandidateIds].reverse().concat([allCandidateIds[31]!, allCandidateIds[32]!]);
+      const { result: blockedWakes, queries: blockedWakeQueries } = await captureClientQueries(singleConnDb, () =>
+        loadBlockedInboxActiveWakes(singleConnDb, companyId, reversedWithDupCandidates),
+      );
+      const blockedToastDelta = (await readWakeToastBlocks()) - blockedToastBefore;
+      expect(blockedWakeQueries).toHaveLength(1);
+      expect(blockedWakes).toHaveLength(180);
+      expect(blockedWakes.map((w) => w.issueId).sort()).toEqual([...wakeIssueIds].sort());
+      expect(blockedToastDelta).toBe(0);
+
+      const blockedGenericPlan = await explainGenericPlanTree(singleConnDb, blockedWakeQueries[0]!);
+      const blockedGenericBuffers =
+        Number(blockedGenericPlan["Shared Hit Blocks"] ?? 0) + Number(blockedGenericPlan["Shared Read Blocks"] ?? 0);
+      expect(JSON.stringify(blockedGenericPlan)).toContain("agent_wakeup_requests_company_active_issue_idx");
+      expect(blockedGenericBuffers).toBeLessThan(750);
 
       // Verify recoveryActionId parity when an active wake also carries recoveryActionId.
       const recoveryActionId = randomUUID();
