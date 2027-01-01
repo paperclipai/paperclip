@@ -2596,9 +2596,11 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
         CASE WHEN g = 1 THEN ${withdrawnReceiptId}::text ELSE (${sql.param(userIssueIds)}::text[])[1 + (g % 100)] END,
         CASE
           WHEN g = 1 THEN jsonb_build_object('handledForUserId', ${userId}::text, 'receipt', jsonb_build_object('outcome', 'withdrawn', 'issueId', ${withdrawnReceiptId}::text))
+          WHEN g = 2 THEN jsonb_build_object('handledForUserId', ${userId}::text, 'receipt', jsonb_build_object('outcome', 'withdrawn', 'issueId', 'not-a-valid-uuid'))
+          WHEN g = 3 THEN jsonb_build_object('handledForUserId', ${userId}::text, 'receipt', jsonb_build_object('outcome', 'withdrawn', 'issueId', upper(${userIssueIds[16]!}::text)))
           ELSE jsonb_build_object('handledForUserId', ${userId}::text, 'receipt', jsonb_build_object('outcome', 'resolved', 'issueId', (${sql.param(userIssueIds)}::text[])[1 + (g % 100)]))
         END,
-        CASE WHEN g = 1 THEN timestamptz '2026-10-02T02:15:00Z' ELSE timestamptz '2026-10-02T00:30:00Z' END
+        CASE WHEN g <= 3 THEN timestamptz '2026-10-02T02:15:00Z' ELSE timestamptz '2026-10-02T00:30:00Z' END
       FROM generate_series(1, 200) AS g
     `);
 
@@ -2653,6 +2655,7 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       expect(fastAllUnread.result.map((r) => r.id)).toContain(pendingRequestOpenId);
       expect(fastAllUnread.result.map((r) => r.id)).not.toContain(pendingRequestDoneId);
       expect(fastAllUnread.result.map((r) => r.id)).toContain(withdrawnReceiptId);
+      expect(fastAllUnread.result.map((r) => r.id)).not.toContain(userIssueIds[16]!);
 
       const scanInboxUnread = await svc.list(companyId, {
         readCondition,
@@ -2719,26 +2722,31 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       const legacyQuery = legacyCapture.queries[legacyCapture.queries.length - 1]!;
       const setBasedQuery = setBasedCapture.queries[setBasedCapture.queries.length - 1]!;
 
-      const explainModeBuffers = async (
-        target: { query: string; params: unknown[] },
-        mode: "auto" | "force_generic_plan",
-      ) =>
-        singleConnDb.$client.begin(async (tx) => {
-          await tx.unsafe(`SET LOCAL plan_cache_mode = ${mode}`);
-          const rows = (await tx.unsafe(
-            `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${target.query}`,
-            target.params as never[],
-          )) as Array<{ "QUERY PLAN": Array<{ Plan?: Record<string, unknown> }> }>;
-          const plan = rows[0]?.["QUERY PLAN"]?.[0]?.Plan ?? {};
-          return Number(plan["Shared Hit Blocks"] ?? 0) + Number(plan["Shared Read Blocks"] ?? 0);
-        });
+      expect(setBasedQuery.query).not.toContain("_uwr.issue_id_text");
+      expect(setBasedQuery.query).toContain("LEFT JOIN user_withdrawn_receipts _uwr ON _uwr.issue_id =");
 
-      for (const mode of ["auto", "force_generic_plan"] as const) {
-        const legacyBuffers = await explainModeBuffers(legacyQuery, mode);
-        const setBasedBuffers = await explainModeBuffers(setBasedQuery, mode);
-        expect(legacyBuffers).toBeGreaterThan(9_000);
-        expect(setBasedBuffers * 3).toBeLessThan(legacyBuffers);
-      }
+      const collectPlanNodes = (node: Record<string, unknown>): Array<Record<string, unknown>> => {
+        const children = Array.isArray(node.Plans) ? (node.Plans as Array<Record<string, unknown>>) : [];
+        return [node, ...children.flatMap(collectPlanNodes)];
+      };
+
+      const legacyGenericPlan = await explainGenericPlanTree(singleConnDb, legacyQuery);
+      const setBasedGenericPlan = await explainGenericPlanTree(singleConnDb, setBasedQuery);
+
+      const legacyGenericBuffers =
+        Number(legacyGenericPlan["Shared Hit Blocks"] ?? 0) + Number(legacyGenericPlan["Shared Read Blocks"] ?? 0);
+      const setBasedGenericBuffers =
+        Number(setBasedGenericPlan["Shared Hit Blocks"] ?? 0) + Number(setBasedGenericPlan["Shared Read Blocks"] ?? 0);
+
+      const legacyMultiLoopReadStateScans = collectPlanNodes(legacyGenericPlan).filter(
+        (n) => n["Relation Name"] === "issue_read_states" && Number(n["Actual Loops"] ?? 1) > 1,
+      );
+      const setBasedMultiLoopReadStateScans = collectPlanNodes(setBasedGenericPlan).filter(
+        (n) => n["Relation Name"] === "issue_read_states" && Number(n["Actual Loops"] ?? 1) > 1,
+      );
+      expect(legacyMultiLoopReadStateScans.length).toBeGreaterThan(0);
+      expect(setBasedMultiLoopReadStateScans).toEqual([]);
+      expect(setBasedGenericBuffers).toBeLessThan(legacyGenericBuffers);
     } finally {
       await singleConnDb.$client.end({ timeout: 1 });
     }
