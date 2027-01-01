@@ -385,6 +385,10 @@ export const heartbeatRuns = pgTable(
       .on(table.companyId, table.agentId)
       .where(sql`(${table.usageJson}->>'accountingLateReceiptPending') = 'true'`)
       .concurrently(),
+    companyRetryOfIdx: index("heartbeat_runs_company_retry_of_idx")
+      .on(table.companyId, table.retryOfRunId)
+      .where(sql`${table.retryOfRunId} IS NOT NULL`)
+      .concurrently(),
     companyRetryOfActiveIdx: index("heartbeat_runs_company_retry_of_active_idx")
       .on(table.companyId, table.retryOfRunId)
       .where(sql`${table.status} IN ('scheduled_retry', 'queued') AND ${table.retryOfRunId} IS NOT NULL`)
