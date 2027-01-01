@@ -6938,17 +6938,15 @@ it("includes OpenClips as a hosted MCP OAuth connector with reviewed tools and A
       scopesHint: ["mcp"],
     },
   });
-  expect(app!.reviewedTools).toMatchObject({
-    quarantineNewEntries: true,
+  expect(app!.reviewedTools).toEqual({
+    reviewedAt: "2027-01-01",
+    sourceUrl: "https://mcp.openclips.ai/.well-known/oauth-protected-resource",
+    read: [],
+    write: [],
+    destructive: [],
     unlisted: "write",
+    quarantineNewEntries: true,
   });
-  expect(app!.reviewedTools?.read).toContain("preview_cost");
-  expect(app!.reviewedTools?.read).toHaveLength(13);
-  expect(app!.reviewedTools?.write).toEqual([
-    "generate_marketplace_image",
-    "generate_marketplace_video",
-  ]);
-  expect(app!.reviewedTools?.destructive).toEqual(["call_api"]);
   expect(recommendedDefaultsForApp(app!, "mcp-oauth")).toEqual({
     access: "all_agents",
     askFirstRiskLevels: ["write", "destructive"],

@@ -24,29 +24,10 @@
   },
   "reviewedTools": {
     "reviewedAt": "2027-01-01",
-    "sourceUrl": "https://openclips.ai/mcp.md",
-    "read": [
-      "get_avatar",
-      "get_brand",
-      "get_creative",
-      "get_product",
-      "image_presets",
-      "list_avatars",
-      "list_brands",
-      "list_creatives",
-      "list_endpoints",
-      "list_products",
-      "list_skills",
-      "load_skill",
-      "preview_cost"
-    ],
-    "write": [
-      "generate_marketplace_image",
-      "generate_marketplace_video"
-    ],
-    "destructive": [
-      "call_api"
-    ],
+    "sourceUrl": "https://mcp.openclips.ai/.well-known/oauth-protected-resource",
+    "read": [],
+    "write": [],
+    "destructive": [],
     "unlisted": "write",
     "quarantineNewEntries": true
   },
@@ -73,7 +54,7 @@
           "mcp"
         ]
       },
-      "guidanceMd": "Sign in with your OpenClips account and approve access in your browser. Local Paperclip instances register automatically via OAuth 2.1 Dynamic Client Registration on loopback callbacks. Hosted HTTPS deployments that need an approved redirect URI can enter an OpenClips OAuth client ID and secret under Advanced. Reviewed read tools start Allowed while write and destructive actions default to Ask first, and newly discovered unlisted tools are quarantined for review before use.",
+      "guidanceMd": "Sign in with your OpenClips account and approve access in your browser. Local Paperclip instances register automatically via OAuth 2.1 Dynamic Client Registration on loopback callbacks. Hosted HTTPS deployments that need an approved redirect URI can enter an OpenClips OAuth client ID and secret under Advanced. Newly discovered tools are quarantined for review in Permissions before first use, write and destructive actions default to Ask first, and generated outputs save to your OpenClips Library.",
       "warnings": [
         "Generating videos and images spends credits from your OpenClips account balance. Call preview_cost before generating to verify the exact price, and note that failed generations refund automatically.",
         "Dynamic Client Registration accepts loopback redirect URIs on local instances, while non-loopback HTTPS deployments require a pre-approved redirect URI or customer OAuth client from OpenClips."

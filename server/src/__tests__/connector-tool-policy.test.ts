@@ -533,6 +533,148 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(completed.catalog.filter((entry) => entry.status === "active")).toHaveLength(0);
   });
 
+  it("quarantines all initially discovered OpenClips tools including unexpected tools until reviewed and recommends Ask-first defaults", async () => {
+    expect(connectorToolPolicy("openclips")).toMatchObject({
+      quarantineNewEntries: true,
+      quarantineInitialDiscovery: true,
+    });
+
+    const [company] = await db.insert(companies).values({
+      name: "OpenClips OAuth quarantine fixture",
+      issuePrefix: `OC${randomUUID().slice(0, 6)}`,
+    }).returning();
+    await db.insert(companyMemberships).values({
+      companyId: company!.id,
+      principalType: "user",
+      principalId: "openclips-operator",
+      status: "active",
+      membershipRole: "admin",
+    });
+
+    const issuer = "https://mcp.openclips.ai";
+    const serverUrl = "https://mcp.openclips.ai";
+    const redirectUri = "http://127.0.0.1:3100/api/tools/oauth/callback";
+    const discoveredTools: McpToolDescriptor[] = [
+      { name: "preview_cost", annotations: { readOnlyHint: true } },
+      { name: "generate_marketplace_video" },
+      { name: "unexpected_unlisted_tool" },
+      { name: "call_api", annotations: { destructiveHint: true } },
+    ];
+    const request = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes("/.well-known/oauth-protected-resource")) {
+        return Response.json({
+          resource: serverUrl,
+          authorization_servers: [issuer],
+          bearer_methods_supported: ["header"],
+          scopes_supported: ["mcp"],
+        });
+      }
+      if (url.includes("/.well-known/oauth-authorization-server")) {
+        return Response.json({
+          issuer,
+          authorization_endpoint: `${issuer}/authorize`,
+          token_endpoint: `${issuer}/token`,
+          registration_endpoint: `${issuer}/register`,
+          revocation_endpoint: `${issuer}/revoke`,
+          response_types_supported: ["code"],
+          grant_types_supported: ["authorization_code", "refresh_token"],
+          code_challenge_methods_supported: ["S256"],
+          token_endpoint_auth_methods_supported: ["client_secret_post", "none"],
+          scopes_supported: ["mcp"],
+        });
+      }
+      if (url === `${issuer}/register`) {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        return Response.json({
+          client_id: "openclips-dcr-client",
+          redirect_uris: body.redirect_uris ?? [redirectUri],
+          grant_types: body.grant_types ?? ["authorization_code", "refresh_token"],
+          response_types: body.response_types ?? ["code"],
+          token_endpoint_auth_method: body.token_endpoint_auth_method ?? "none",
+        }, { status: 201 });
+      }
+      if (url === `${issuer}/token`) {
+        return Response.json({
+          access_token: "openclips-access-token",
+          token_type: "Bearer",
+          expires_in: 3600,
+        });
+      }
+      if (url === serverUrl || url === `${serverUrl}/`) {
+        const rpc = JSON.parse(String(init?.body ?? "{}"));
+        if (rpc.method === "initialize") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              protocolVersion: "2025-03-26",
+              capabilities: { tools: {} },
+              serverInfo: { name: "openclips", version: "1" },
+            },
+          });
+        }
+        if (rpc.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (rpc.method === "tools/list") {
+          return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { tools: discoveredTools } });
+        }
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const service = toolAccessService(db, {
+      remoteHttpRequest: request,
+      remoteHttpEndpointLookup: async () => [{ address: "8.8.8.8", family: 4 }],
+    });
+    const actor = { actorType: "user" as const, actorId: "openclips-operator" };
+    const connected = await service.connectGalleryApp(
+      company!.id,
+      { galleryKey: "openclips", connectionMethodKey: "mcp-oauth", grantKind: "user" },
+      actor,
+    );
+    const start = await service.startOAuth(company!.id, connected.connectionId, { redirectUri, actor });
+    const state = new URL(start.authorizationUrl).searchParams.get("state")!;
+    const completed = await service.completeOAuthCallback({
+      state,
+      code: "openclips-auth-code",
+      iss: issuer,
+      redirectUri,
+      actor,
+    });
+
+    expect(completed.connection.config).toMatchObject({
+      sourceTemplateKey: "openclips",
+      quarantineNewEntries: true,
+    });
+    expect(completed.suggestedDefaults).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: ["write", "destructive"],
+    });
+    const byName = new Map(completed.catalog.map((entry) => [entry.toolName, entry]));
+    expect(byName.get("preview_cost")).toMatchObject({
+      riskLevel: "write",
+      status: "quarantined",
+      quarantineReason: "pending_review",
+    });
+    expect(byName.get("generate_marketplace_video")).toMatchObject({
+      riskLevel: "write",
+      status: "quarantined",
+      quarantineReason: "pending_review",
+    });
+    expect(byName.get("unexpected_unlisted_tool")).toMatchObject({
+      riskLevel: "write",
+      status: "quarantined",
+      quarantineReason: "pending_review",
+    });
+    expect(byName.get("call_api")).toMatchObject({
+      riskLevel: "destructive",
+      status: "quarantined",
+      quarantineReason: "pending_review",
+    });
+    expect(completed.catalog.filter((entry) => entry.status === "active")).toHaveLength(0);
+  });
+
   it("connects Buffer with a vaulted personal API key, Allowed read/write defaults, agent instructions, and zero secret leakage", async () => {
     const [company] = await db.insert(companies).values({
       name: "Buffer API key policy fixture",
