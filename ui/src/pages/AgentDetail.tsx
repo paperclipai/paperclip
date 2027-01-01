@@ -51,6 +51,7 @@ import { useDialogActions } from "../context/DialogContext";
 import { useToastActions } from "../context/ToastContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
+import { currentBoardAccessQueryOptions } from "../lib/issuePrivacy";
 import {
   AGENT_DETAIL_STALE_TIME_MS,
   agentDetailQueryKey,
@@ -2028,6 +2029,12 @@ export function ConfigurationTab({
   const canManageRecordDatabases = Boolean(agent.permissions?.canManageRecordDatabases);
   const isLowTrust = getTrustPreset(agent.permissions) === "low_trust_review";
   const canAssignTasks = Boolean(agent.access?.canAssignTasks);
+  const canInstallPlugins = Boolean(agent.access?.canInstallPlugins);
+  const { data: boardAccess } = useQuery(currentBoardAccessQueryOptions({ enabled: true }));
+  // Only an instance admin can change the plugin-install grant; the server
+  // refuses the change from anyone else.
+  const canManagePluginInstall =
+    boardAccess?.source === "local_implicit" || boardAccess?.isInstanceAdmin === true;
   const taskAssignSource = agent.access?.taskAssignSource ?? "none";
   const taskAssignLocked = agent.role === "ceo" || canCreateAgents;
   const taskAssignHint =
@@ -2180,6 +2187,29 @@ export function ConfigurationTab({
                 })
               }
               disabled={updatePermissions.isPending || taskAssignLocked}
+            />
+          </div>
+          <div className="flex min-h-11 items-center justify-between gap-4 px-(--agent-detail-module-inset) py-2 text-sm">
+            <div className="space-y-1">
+              <div>Can install plugins</div>
+              <p className="text-xs text-muted-foreground">
+                {canManagePluginInstall
+                  ? "Lets this agent install plugins for the whole instance. Plugins run code on the server. Off unless you turn it on here."
+                  : "Lets this agent install plugins for the whole instance. Only an instance admin can change this."}
+              </p>
+            </div>
+            <ToggleSwitch
+              aria-label="Can install plugins"
+              checked={canInstallPlugins}
+              onCheckedChange={() =>
+                updatePermissions.mutate({
+                  canCreateAgents,
+                  canCreateSkills,
+                  canAssignTasks,
+                  canInstallPlugins: !canInstallPlugins,
+                })
+              }
+              disabled={updatePermissions.isPending || !canManagePluginInstall}
             />
           </div>
         </div>

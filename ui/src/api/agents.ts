@@ -93,6 +93,7 @@ export interface AgentPermissionUpdate {
   canCreateSkills: boolean;
   canManageRecordDatabases?: boolean;
   canAssignTasks: boolean;
+  canInstallPlugins?: boolean;
   trustPreset?: AgentPermissions["trustPreset"];
   authorizationPolicy?: AgentPermissions["authorizationPolicy"];
 }

@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  updateAgentPermissionGrantSchema,
   updateCompanyMemberWithPermissionsSchema,
   updateCurrentUserProfileSchema,
+  updateMemberPermissionsSchema,
 } from "@paperclipai/shared";
 
 describe("access validators", () => {
@@ -29,5 +31,14 @@ describe("access validators", () => {
     });
 
     expect(result.grants).toEqual([]);
+  });
+
+  it("refuses plugins:install in the generic grant writers", () => {
+    const permissionKey = "plugins:install";
+    const grants = [{ permissionKey, scope: null }];
+    expect(updateMemberPermissionsSchema.safeParse({ grants }).success).toBe(false);
+    expect(updateCompanyMemberWithPermissionsSchema.safeParse({ membershipRole: "operator", grants }).success).toBe(false);
+    expect(updateAgentPermissionGrantSchema.safeParse({ permissionKey, enabled: true }).success).toBe(false);
+    expect(updateAgentPermissionGrantSchema.safeParse({ permissionKey: "tasks:assign", enabled: true }).success).toBe(true);
   });
 });

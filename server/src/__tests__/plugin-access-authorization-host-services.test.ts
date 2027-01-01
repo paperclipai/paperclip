@@ -112,6 +112,29 @@ describeEmbeddedPostgres("plugin access and authorization host services", () => 
     services.dispose();
   });
 
+  it("refuses a plugin grant of plugins:install, whoever it names as grantor", async () => {
+    const company = await createCompany(db, "PAI");
+    const agent = await db
+      .insert(agents)
+      .values({ companyId: company.id, name: "Installer", role: "engineer", adapterType: "process", adapterConfig: {}, permissions: {} })
+      .returning()
+      .then((rows) => rows[0]!);
+    const services = buildHostServices(db, pluginId, "permissions-extension", createEventBusStub());
+
+    await expect(
+      services.authorization.setGrants({
+        companyId: company.id,
+        principalType: "agent",
+        principalId: agent.id,
+        grants: [{ permissionKey: "plugins:install" }],
+        grantedByUserId: "instance-admin-user",
+      }),
+    ).rejects.toThrow("Plugins cannot grant plugins:install");
+
+    expect(await db.select().from(principalPermissionGrants)).toEqual([]);
+    services.dispose();
+  });
+
   it("redacts invite token hashes and sensitive defaults from plugin invite reads", async () => {
     const company = await createCompany(db, "PAZ");
     const services = buildHostServices(db, pluginId, "permissions-extension", createEventBusStub());

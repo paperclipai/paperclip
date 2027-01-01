@@ -6,6 +6,7 @@ import {
   JOIN_REQUEST_STATUSES,
   JOIN_REQUEST_TYPES,
   PERMISSION_KEYS,
+  isInstanceAdminOnlyPermissionKey,
 } from "../constants.js";
 import { optionalAgentAdapterTypeSchema } from "../adapter-type.js";
 
@@ -93,10 +94,16 @@ export const createBoardApiKeySchema = z.object({
 
 export type CreateBoardApiKey = z.infer<typeof createBoardApiKeySchema>;
 
+// Instance-admin-only keys have their own switch on the agent's permissions.
+const genericPermissionKeySchema = z.enum(PERMISSION_KEYS).refine(
+  (key) => !isInstanceAdminOnlyPermissionKey(key),
+  { message: "Only an instance admin can save this permission, from the agent's own permission switch" },
+);
+
 export const updateMemberPermissionsSchema = z.object({
   grants: z.array(
     z.object({
-      permissionKey: z.enum(PERMISSION_KEYS),
+      permissionKey: genericPermissionKeySchema,
       scope: z.record(z.string(), z.unknown()).optional().nullable(),
     }),
   ).max(100),
@@ -105,7 +112,7 @@ export const updateMemberPermissionsSchema = z.object({
 export type UpdateMemberPermissions = z.infer<typeof updateMemberPermissionsSchema>;
 
 export const updateAgentPermissionGrantSchema = z.object({
-  permissionKey: z.enum(PERMISSION_KEYS),
+  permissionKey: genericPermissionKeySchema,
   enabled: z.boolean(),
 }).strict();
 

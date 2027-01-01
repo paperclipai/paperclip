@@ -346,6 +346,7 @@ export const updateAgentPermissionsSchema = z.object({
   canCreateSkills: z.boolean().optional(),
   canManageRecordDatabases: z.boolean().optional(),
   canAssignTasks: z.boolean(),
+  canInstallPlugins: z.boolean().optional(),
   trustPreset: trustPresetSchema.optional(),
   authorizationPolicy: trustAuthorizationPolicySchema.optional(),
   interactions: z.never({ error: "Use /api/agents/:id/interaction-permissions to change interaction permissions" }).optional(),
