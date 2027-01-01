@@ -1,6 +1,8 @@
 import { and, eq, or, sql } from "drizzle-orm";
+import { z } from "zod";
 import { agentWakeupRequests, dotAgentBindings, issues, type Db } from "@paperclipai/db";
 import { McpOAuthError } from "../../services/public-mcp/oauth.js";
+import type { ExternalAdmissionTransaction } from "./admission.js";
 
 type Binding = Pick<typeof dotAgentBindings.$inferSelect, "companyId" | "agentId" | "id" | "generation">;
 export type WorkReceipt = Pick<typeof agentWakeupRequests.$inferSelect, "id" | "runId" | "status" | "payload">;
@@ -8,11 +10,17 @@ export type WorkReceipt = Pick<typeof agentWakeupRequests.$inferSelect, "id" | "
 export const dotIntakeOriginPrefix = (binding: Pick<Binding, "id" | "generation">) =>
   `dot-intake:${binding.id}:${binding.generation}:`;
 const workPrefix = (binding: Binding) => `dot-work:${binding.id}:${binding.generation}:`;
-export const dotWorkKey = (binding: Binding, requestId: string) => workPrefix(binding) + requestId;
+export function delegatedRequestId(raw: string) {
+  const id = z.uuid().safeParse(raw);
+  if (!id.success) throw new McpOAuthError("access_denied", "Use a stable UUID requestId.", 409);
+  return id.data.toLowerCase();
+}
+export const dotWorkKey = (binding: Binding, requestId: string) => workPrefix(binding) + delegatedRequestId(requestId);
 
 function matchesRequest(
-  column: typeof issues.originId | typeof agentWakeupRequests.idempotencyKey, prefix: string, requestId: string,
+  column: typeof issues.originId | typeof agentWakeupRequests.idempotencyKey, prefix: string, rawRequestId: string,
 ) {
+  const requestId = delegatedRequestId(rawRequestId);
   const firstLetterAfterHex = "g";
   const variants = (digit: string) => new Set([digit, digit.toUpperCase()]);
   const ranges = [];
@@ -50,5 +58,21 @@ export async function findWorkReceipt(db: Pick<Db, "select">, binding: Binding, 
 
 export function matchesWorkTask(row: WorkReceipt, issueId: string) {
   const savedId = row.payload?.issueId;
-  return typeof savedId === "string" && savedId.toLowerCase() === issueId;
+  return typeof savedId === "string" && savedId.toLowerCase() === issueId.toLowerCase();
+}
+
+export async function lockDelegatedRequest(tx: ExternalAdmissionTransaction, binding: Binding, requestId: string) {
+  const key = dotWorkKey(binding, requestId);
+  const [row] = await tx.execute<{ locked: boolean }>(
+    sql`select pg_try_advisory_xact_lock(hashtextextended(${key}, 0)) as locked`,
+  );
+  if (!row?.locked) throw new McpOAuthError("access_denied", "Request is in progress. Retry with the same request ID and arguments.", 409);
+}
+
+export async function authorizeDelegatedWork(tx: ExternalAdmissionTransaction, binding: Binding, requestId: string, issueId: string) {
+  await lockDelegatedRequest(tx, binding, requestId);
+  const intake = await findIntakeTask(tx, binding, requestId);
+  if (intake && intake.id !== issueId.toLowerCase()) {
+    throw new McpOAuthError("access_denied", "requestId was reused for another task.", 409);
+  }
 }

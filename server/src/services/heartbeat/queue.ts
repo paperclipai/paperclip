@@ -4671,17 +4671,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (durableRequest) await notifyChatInboundWakeNotices(tx, {
             companyId: durableRequest.companyId, issueId: durableRequest.issueId,
           });
-          return recordExecutionWait(tx as unknown as Db, {
+          const saved = await recordExecutionWait(tx as unknown as Db, {
             issueId: waitIssueId, request, condition: waitCondition, coalesce: coalesceExecutionWait,
           });
+          if (dotRequest) await dotRequest.authorize(tx);
+          return saved;
         });
       }
-      if (durableRequest) {
+      if (durableRequest || dotRequest) {
         await db.transaction(async tx => {
-          await notifyChatInboundWakeNotices(tx, {
+          if (durableRequest) await notifyChatInboundWakeNotices(tx, {
             companyId: durableRequest.companyId, issueId: durableRequest.issueId,
           });
           await tx.insert(agentWakeupRequests).values(request);
+          if (dotRequest) await dotRequest.authorize(tx);
         });
       } else {
         await db.insert(agentWakeupRequests).values(request);
@@ -5130,7 +5133,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // rolls back both the run and its receipt before any dispatch.
       type Evaluate = Parameters<typeof wakeQueue.admitIssueWake>[1];
       const checkOriginator = (evaluate: Evaluate): Evaluate => {
-        const request = issueWake ?? museRequest;
+        const request = issueWake ?? museRequest ?? dotRequest;
         if (!request) return evaluate;
         return async (tx, admission) => {
           const outcome = await evaluate(tx, admission);

@@ -1698,6 +1698,46 @@ describe("durable Dot Runner integration", () => {
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agent.id))).toHaveLength(0);
   });
 
+  it.each([true, false])("reserves the intake ID before a competing Dot wake commits (wake enabled %s)", async wakeOnDemand => {
+    const f = await fixture();
+    const holding = await offeredWork(f);
+    await db.update(companies).set({ defaultResponsibleUserId: f.userId }).where(eq(companies.id, f.company.id));
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand } } }).where(eq(agents.id, f.agent.id));
+    await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, holding.run.id));
+    const [other] = await db.insert(issues).values({ companyId: f.company.id, title: "Other task",
+      status: "todo", assigneeAgentId: f.agent.id, responsibleUserId: f.userId }).returning();
+    const requestId = randomUUID();
+    const key = `dot-work:${f.snapshot.bindingId}:${f.snapshot.bindingGeneration}:${requestId}`;
+    const requestWork = f.broker.requestWork.bind(f.broker);
+    const competing = vi.spyOn(f.broker, "requestWork");
+    const wakes = () => db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, f.company.id), eq(agentWakeupRequests.agentId, f.agent.id),
+      eq(agentWakeupRequests.idempotencyKey, key)));
+    try {
+      await db.transaction(async tx => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+        await expect(f.broker.requestTurn(f.principal, "Only this task", requestId.toUpperCase())).rejects.toThrow("in progress");
+        await expect(requestWork(f.principal, other!.id, requestId.toUpperCase())).rejects.toThrow("in progress");
+      });
+      expect(await wakes()).toEqual([]);
+      expect(await db.select({ id: issues.id }).from(issues).where(and(
+        eq(issues.companyId, f.company.id), eq(issues.description, "Only this task"),
+      ))).toEqual([]);
+      competing.mockImplementationOnce(async (...args) => {
+        await expect(requestWork(f.principal, other!.id, requestId)).rejects.toThrow("another task");
+        return requestWork(...args);
+      });
+      const intake = await f.broker.requestTurn(f.principal, "Only this task", requestId.toUpperCase());
+      expect(competing).toHaveBeenCalledOnce();
+      expect(await wakes()).toMatchObject([{ payload: { issueId: intake.issueId, dotRequestId: requestId } }]);
+    } finally {
+      competing.mockRestore();
+      await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.agentId, f.agent.id));
+      await f.events.unsubscribe(f.principal, f.subscription);
+      await f.events.stop();
+    }
+  });
+
   it("keeps competing Dot assignments queued and replays durable work requests", async () => {
     const f = await fixture();
     await db.update(companies).set({ defaultResponsibleUserId: f.userId }).where(eq(companies.id, f.company.id));

@@ -11,7 +11,8 @@ import { duetCanReadRun, duetRunFields, duetTaskCondition, readableDuetTaskIds }
 import { connectDuet, duetDirectTaskPolicy, duetInstructions, duetPickupInstruction, duetQuestionGuidance, duetToolDefinitions } from "./duet.js";
 import { dotDirectTaskPolicy } from "./dot-direct.js";
 import {
-  dotIntakeOriginPrefix, dotWorkKey, findIntakeTask, findWorkReceipt, matchesWorkTask, type WorkReceipt,
+  authorizeDelegatedWork, delegatedRequestId, dotIntakeOriginPrefix, dotWorkKey, findIntakeTask,
+  findWorkReceipt, lockDelegatedRequest, matchesWorkTask, type WorkReceipt,
 } from "./dot-work-receipts.js";
 import { grokDirectTaskPolicy } from "./grok-direct.js";
 import { grokChatDecline } from "./grok-chat-decline.js";
@@ -1559,8 +1560,8 @@ function createBroker(db: Db) {
     async requestTurn(principal: McpPrincipal, prompt: string, rawRequestId: string, projectId?: string) {
       const requestStartedAt = performance.now();
       const b = await principalBinding(principal);
-      if (!z.uuid().safeParse(rawRequestId).success || !prompt.trim() || prompt.length > 20_000) throw fail("Provide a bounded prompt and stable UUID requestId.");
-      const requestId = rawRequestId.toLowerCase();
+      if (!prompt.trim() || prompt.length > 20_000) throw fail("Provide a bounded prompt and stable UUID requestId.");
+      const requestId = delegatedRequestId(rawRequestId);
       if (!await enabled(b.providerKind) || !canAdmit(await this.bindingForAgent(b.companyId, b.agentId))) throw fail("External agent admission is unavailable.");
       if (projectId && !z.uuid().safeParse(projectId).success) throw fail("Use a valid project ID.");
       const fingerprint = projectId ? hash(JSON.stringify({ prompt, projectId })) : hash(prompt);
@@ -1593,6 +1594,7 @@ function createBroker(db: Db) {
         if (!decision.allowed) throw fail(decision.explanation);
         const old = await findIntakeTask(tx, b, requestId);
         if (old) { if (old.originFingerprint !== fingerprint) throw fail("requestId was reused with a different prompt."); return old; }
+        await lockDelegatedRequest(tx, b, requestId);
         if (await findWorkReceipt(tx, b, requestId)) throw fail("requestId was reused for another task.");
         const issue = await issueService(tx as unknown as Db).create(b.companyId, {
           title: `${b.providerKind === "claude_duet" ? "Claude Duet" : b.providerKind === "grok_bot" ? "Grok Bot" : "Dot"} request: ${prompt.trim().split("\n")[0]!.slice(0, 120)}`, description: prompt,
@@ -1621,8 +1623,7 @@ function createBroker(db: Db) {
     async requestWork(principal: McpPrincipal, rawIssueId: string, rawRequestId: string,
       { requestStartedAt = performance.now(), receiptOnly = false } = {}) {
       const b = await principalBinding(principal);
-      if (!z.uuid().safeParse(rawRequestId).success) throw fail("Use a stable UUID requestId.");
-      const requestId = rawRequestId.toLowerCase();
+      const requestId = delegatedRequestId(rawRequestId);
       const issueId = rawIssueId.toLowerCase();
       const state = await enabled(b.providerKind) && await this.bindingForAgent(b.companyId, b.agentId);
       if (!state || state.id !== b.id || state.generation !== b.generation || !canAdmit(state)) throw fail("External agent admission is unavailable.");
@@ -1733,7 +1734,10 @@ function createBroker(db: Db) {
       try {
         const run = await heartbeat.wakeup(b.agentId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
           payload: { issueId, dotRequestId: requestId }, contextSnapshot: { issueId, ...(b.providerKind === "grok_bot" ? { grokProactiveRequest: { requestId, bindingId: b.id, bindingGeneration: b.generation } } : {}) }, idempotencyKey: key, requestedByActorType: "agent", requestedByActorId: b.agentId,
-          allowRunCoalescing: false, durableDotRequest: { id: receiptId, companyId: b.companyId, agentId: b.agentId, issueId, requestId, idempotencyKey: key, requestedAt: new Date() } });
+          allowRunCoalescing: false, durableDotRequest: {
+            id: receiptId, companyId: b.companyId, agentId: b.agentId, issueId, requestId, idempotencyKey: key, requestedAt: new Date(),
+            authorize: tx => authorizeDelegatedWork(tx, b, requestId, issueId),
+          } });
         const reserved = await receipt();
         return reserved || waitForOffer ? replay(reserved, run?.id ?? null) : { status: "requested", runId: run?.id ?? null, message: admissionMessage };
       } catch (error) {
