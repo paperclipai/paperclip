@@ -381,18 +381,23 @@ export function githubChatReviewService(
     // no reviewedCommit and can remain relevant after the head changes.
     if (pull.number === source.number && githubCommitSchema.safeParse(currentCommit).success &&
       (closed || (pull.state === "open" && requestedCommit.toLowerCase() !== currentCommit.toLowerCase()))) {
-      try {
-        await expireReviewApprovals?.({
-          companyId: source.run.companyId, issueId: source.issue.id, agentId: source.agent.id,
-          toolNames: ["begin_review", "submit_review", "formal_review", "publish_artifact"]
-            .map(name => `github-bot.${source.endpoint.id}:${name}`),
-          matchesArguments: args => {
-            const target = z.object({ reviewedCommit: githubCommitSchema }).safeParse(args);
-            return target.success && (closed || target.data.reviewedCommit === requestedCommit.toLowerCase());
-          },
-        });
-      } catch {
-        logger.warn({ runId: source.run.id }, "Could not expire superseded GitHub review approvals");
+      // A stopped run cannot make another provider read. Retry once while
+      // the verified target is available. Expiry only touches pending rows.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          await expireReviewApprovals?.({
+            companyId: source.run.companyId, issueId: source.issue.id, agentId: source.agent.id,
+            toolNames: ["begin_review", "submit_review", "formal_review", "publish_artifact"]
+              .map(name => `github-bot.${source.endpoint.id}:${name}`),
+            matchesArguments: args => {
+              const target = z.object({ reviewedCommit: githubCommitSchema }).safeParse(args);
+              return target.success && (closed || target.data.reviewedCommit === requestedCommit.toLowerCase());
+            },
+          });
+          break;
+        } catch {
+          if (attempt === 1) logger.warn({ runId: source.run.id }, "Could not expire superseded GitHub review approvals");
+        }
       }
     }
     // A webhook in flight is useful context. Stopping the current run
