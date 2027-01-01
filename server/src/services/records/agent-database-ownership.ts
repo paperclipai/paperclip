@@ -24,10 +24,20 @@ export function isOwnerlessRestrictedDatabase(
   );
 }
 
+export type FullRecordDatabasePermissionGrant = {
+  principalType: RecordDatabasePermissionGrantDto["principalType"];
+  principalId: string;
+  canRead: boolean;
+  canCreate: boolean;
+  canUpdate: boolean;
+  canDelete: boolean;
+  canManageSchema: boolean;
+};
+
 export function fullManageGrant(
   principalType: RecordDatabasePermissionGrantDto["principalType"],
   principalId: string,
-): RecordDatabasePermissionGrantDto {
+): FullRecordDatabasePermissionGrant {
   return {
     principalType,
     principalId,
@@ -61,10 +71,10 @@ export async function upsertFullManageGrantInTx(
       databaseId,
       principalType: grant.principalType,
       principalId: grant.principalId,
-      canRead: grant.canRead ?? true,
-      canCreate: grant.canCreate ?? true,
-      canUpdate: grant.canUpdate ?? true,
-      canDelete: grant.canDelete ?? true,
+      canRead: grant.canRead,
+      canCreate: grant.canCreate,
+      canUpdate: grant.canUpdate,
+      canDelete: grant.canDelete,
       canManageSchema,
       createdAt: now,
       updatedAt: now,
