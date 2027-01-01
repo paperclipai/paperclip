@@ -70,7 +70,11 @@ import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES, isHeartbeatRunTerminalStatus } f
 import { ChatControlRecoveryUnresolvedError } from "./queue.js";
 import { readTransientRecoveryContractFromRun, readHeartbeatRunErrorFamily, isTransientWorkspacePreparationCode } from "./retries.js";
 import { isInteractionOwnedTransientSetupCode } from "../failed-preparation-retry.js";
-import { ChatCompletionSupersededError, hasPendingChatCompletionOutboxRetry } from "../chat-completion-delivery.js";
+import {
+  CHAT_COMPLETION_SUPERSEDED_CODE,
+  ChatCompletionSupersededError,
+  hasPendingChatCompletionOutboxRetry,
+} from "../chat-completion-delivery.js";
 import { RemoteWorkspacePreparationTimeoutError, REMOTE_WORKSPACE_RESTORE_FAILED_CODE, findRemoteWorkspaceRestoreError, isRemoteWorkspaceGitAuthFailedError, isRemoteWorkspaceGitNetworkFailedError, isRemoteWorkspaceSandboxDiskFullError, readRemoteWorkspaceGitAuthRepoUrl } from "../remote-workspace-transport.js";
 import { isPluginWorkspaceLifecycleChangedError, PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE } from "../plugin-workspace-lifecycle-error.js";
 import { isRemoteWorkspaceAuthorityChangedError, REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE } from "../remote-workspace-authority-error.js";
@@ -361,8 +365,6 @@ function mapErrorInCauseChain<T>(
   return null;
 }
 
-const CHAT_COMPLETION_SUPERSEDED_CODE = "chat_completion_superseded";
-
 function isChatCompletionSupersededFailure(
   error: unknown,
   thrownFailureCause: string | null,
@@ -371,7 +373,9 @@ function isChatCompletionSupersededFailure(
   return Boolean(
     mapErrorInCauseChain(error, (cause) =>
       cause instanceof ChatCompletionSupersededError ||
-      (cause instanceof Error && cause.message === CHAT_COMPLETION_SUPERSEDED_CODE)
+      (typeof cause === "object" &&
+        cause !== null &&
+        (cause as { code?: unknown }).code === CHAT_COMPLETION_SUPERSEDED_CODE)
         ? true
         : null,
     ),
@@ -1909,7 +1913,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       && run.nativeSessionId === null && run.runnerInstanceId === null && err instanceof RemoteWorkspacePreparationTimeoutError
       ? err : null;
     const nonRetryablePreflightCode = nonRetryablePreflightFailureCode(err);
-    const chatCompletionSuperseded = isChatCompletionSupersededFailure(err, thrownFailureCause);
     const predecessorRetirementUnproven =
       nativeTerminalFailureCode === null && Boolean(findNativePredecessorRetirementUnproven(err));
     const pluginTaskResumeRefusal =
@@ -1928,7 +1931,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       configurationIncompleteFailure?.code ??
       recordedResponsibleUserDenialCode ??
       nativeTerminalFailureCode ??
-      (chatCompletionSuperseded ? CHAT_COMPLETION_SUPERSEDED_CODE : null) ??
+      (isChatCompletionSupersededFailure(err, thrownFailureCause) ? CHAT_COMPLETION_SUPERSEDED_CODE : null) ??
       (storageUnavailable ? STORAGE_UNAVAILABLE_CODE : null) ??
       (runnerRevisionMismatch ? RUNNER_REVISION_MISMATCH_CODE : null) ??
       workspaceStorageRetryCode ??
@@ -2139,7 +2142,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
       keepIdleOnFailure:
         autoRetryScheduled ||
-        chatCompletionSuperseded ||
+        failureErrorCode === CHAT_COMPLETION_SUPERSEDED_CODE ||
         Boolean(nonRetryablePreflightCode) ||
         Boolean(permanentWorkspaceProviderCode) ||
         isWorkspaceSyncConflictFailure(thrownMessage) ||
@@ -2273,7 +2276,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           && runnerRevisionWait?.outcome !== "scheduled" && runnerRevisionWait?.outcome !== "retry_exhausted"
           && workspaceStorageWait?.outcome !== "scheduled" && workspaceStorageWait?.outcome !== "retry_exhausted"
           && nativePreDispatchRetry === null
-          && !chatCompletionSuperseded
+          && livenessRun.errorCode !== CHAT_COMPLETION_SUPERSEDED_CODE
           && !(predecessorRetirementFallback && !stoppedDuringFailure)) {
           fallbackRetry = await scheduleInteractionContinuationInfrastructureRetryIfEligible(
             livenessRun,
@@ -2326,7 +2329,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             || workspaceStorageWait?.outcome === "scheduled" || workspaceStorageWait?.outcome === "retry_exhausted"
             || nativePreDispatchRetry?.outcome === "scheduled"
             || nativePreDispatchTaskWait
-            || chatCompletionSuperseded
+            || livenessRun.errorCode === CHAT_COMPLETION_SUPERSEDED_CODE
             || chatCompletionOutboxRetryPending,
         });
         await handleIssueReviewPathDisposition(livenessRun);
@@ -2461,7 +2464,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const storageUnavailable = isStorageUnavailableError(outerErr);
     // Bounded code from the error or its first three causes; never message text.
     const thrownFailureCause = failureCauseFromError(outerErr, providerFailure);
-    const chatCompletionSuperseded = isChatCompletionSupersededFailure(outerErr, thrownFailureCause);
     // A lost controller lease takes the code below and its own retry, so only a
     // `storage_unavailable` failure carries the storage wait's text.
     const message = storageUnavailable && !controllerLeaseLost ? storageUnavailableMessage(outerErr) : withoutSqlStatementText(redactCurrentUserText(
@@ -2593,7 +2595,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       (isAiProviderBudgetExhaustedError(outerErr) ? AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE : null) ??
       (isCloudTrialExhaustedError(outerErr) ? CLOUD_TRIAL_EXHAUSTED_ERROR_CODE : null) ??
       (isCloudTrialWorkRequiresModelError(outerErr) ? CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE : null) ??
-      (chatCompletionSuperseded ? CHAT_COMPLETION_SUPERSEDED_CODE : null) ??
+      (isChatCompletionSupersededFailure(outerErr, thrownFailureCause) ? CHAT_COMPLETION_SUPERSEDED_CODE : null) ??
       (controllerLeaseLost && !ownedAiSelectionRejection ? CONTROLLER_LEASE_LOST_FAILURE_CODE : null) ??
       (storageUnavailable ? STORAGE_UNAVAILABLE_CODE : null) ??
       remoteWorkspacePreparationTimeout?.code ??
@@ -2861,8 +2863,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           }
         } else if (
           livenessRun.errorCode !== PROJECT_ACCESS_DENIED &&
-          !reviewedChatBindingDenied &&
-          !chatCompletionSuperseded
+          livenessRun.errorCode !== CHAT_COMPLETION_SUPERSEDED_CODE &&
+          !reviewedChatBindingDenied
         ) {
           // An accepted interaction keeps its own continuation retry, which
           // carries the interaction and escalates on exhaustion.
@@ -2916,7 +2918,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       await releaseIssueExecutionAndPromote(livenessRun, {
         suppressImmediateRecovery: storageWaitScheduled || nativePreDispatchRetryScheduled ||
           chatCompletionOutboxRetryPending ||
-          chatCompletionSuperseded ||
+          livenessRun.errorCode === CHAT_COMPLETION_SUPERSEDED_CODE ||
           readNonEmptyString(
             parseObject(livenessRun.contextSnapshot).goalControlRequestId,
           ) !== null ||
@@ -2968,7 +2970,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // misleading agent-wide error for the same rejected chat turn.
         keepIdleOnFailure:
           Boolean(nonRetryablePreflightCode) ||
-          chatCompletionSuperseded ||
+          setupFailureErrorCode === CHAT_COMPLETION_SUPERSEDED_CODE ||
           controllerLeaseLost ||
           setupRetryScheduled ||
           setupFailureErrorCode === AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE,

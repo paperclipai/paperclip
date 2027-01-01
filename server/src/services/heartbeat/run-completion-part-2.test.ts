@@ -2826,11 +2826,12 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
   );
 
   it.each([
-    ["direct ChatCompletionSupersededError", () => new ChatCompletionSupersededError()],
-    ["wrapped ChatCompletionSupersededError", () => new Error("retry setup failed", { cause: new ChatCompletionSupersededError() })],
+    ["setup", "direct ChatCompletionSupersededError", () => new ChatCompletionSupersededError()],
+    ["setup", "wrapped ChatCompletionSupersededError", () => new Error("retry setup failed", { cause: new ChatCompletionSupersededError() })],
+    ["run", "direct ChatCompletionSupersededError", () => new ChatCompletionSupersededError()],
   ] as const)(
-    "records chat_completion_superseded without setup retries when retry setup fails with %s",
-    async (_label, buildError) => {
+    "records chat_completion_superseded without retries when %s fails with %s",
+    async (phase, _label, buildError) => {
       const f = await fixture(
         {
           runtimeMode: "native",
@@ -2839,10 +2840,14 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         `CS${randomUUID().slice(0, 4)}`,
       );
 
-      await f.completion.failRunSetup({
-        ...f.setup(buildError(), false),
-        nativeDispatchMayHaveStarted: true,
-      });
+      if (phase === "setup") {
+        await f.completion.failRunSetup({
+          ...f.setup(buildError(), false),
+          nativeDispatchMayHaveStarted: true,
+        });
+      } else {
+        await f.completion.failRun(f.failure(buildError()));
+      }
 
       const failed = await read(f.run.id);
       expect(failed).toMatchObject({

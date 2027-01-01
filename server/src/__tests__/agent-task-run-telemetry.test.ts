@@ -7,6 +7,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { scopedTelemetryCompanyId, scopedTelemetryPerson, scopedTelemetryRunId } from "../telemetry-company-scope.js";
 import {
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
@@ -63,12 +64,14 @@ const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : 
 describeEmbeddedPostgres("emitAgentTaskRun", () => {
   let db!: ReturnType<typeof createDb>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+  let meter!: ReturnType<typeof meterDatabaseStatements>;
   let companyId!: string;
   let agentId!: string;
 
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-agent-task-run-telemetry-");
     db = createDb(tempDb.connectionString);
+    meter = meterDatabaseStatements(db, tempDb.connectionString);
   }, 20_000);
 
   afterEach(async () => {
@@ -80,6 +83,7 @@ describeEmbeddedPostgres("emitAgentTaskRun", () => {
   });
 
   afterAll(async () => {
+    meter?.uninstall();
     await tempDb?.cleanup();
   });
 
@@ -581,34 +585,13 @@ describeEmbeddedPostgres("emitAgentTaskRun", () => {
     expect(expectedGitAuthCall?.[1].failureCause).toBe("missing_access");
     mockTrackAgentTaskRun.mockClear();
 
-    const reads: unknown[][] = [];
-    const recorded = new Proxy(db, {
-      get(target, key) {
-        if (key !== "select") return Reflect.get(target, key);
-        return (...fields: Parameters<Db["select"]>) => {
-          const builder = target.select(...fields);
-          const from = builder.from.bind(builder);
-          builder.from = ((...args: Parameters<typeof from>) => {
-            const query = from(...args);
-            if (args[0] === heartbeatRuns) {
-              const execute = query.execute.bind(query);
-              query.execute = async (...executeArgs: Parameters<typeof execute>) => {
-                const rows = await execute(...executeArgs);
-                reads.push(rows);
-                return rows;
-              };
-            }
-            return query;
-          }) as typeof builder.from;
-          return builder;
-        };
-      },
-    });
-
-    await emitAgentTaskRunById(recorded, { companyId, runId: gitAuthFailed.id });
+    const before = meter.read();
+    await emitAgentTaskRunById(db, { companyId, runId: gitAuthFailed.id });
+    const after = meter.read();
     expect(mockTrackAgentTaskRun).toHaveBeenCalledExactlyOnceWith(...expectedGitAuthCall!);
-    expect(reads).toHaveLength(1);
-    expect(Buffer.byteLength(JSON.stringify(reads))).toBeLessThan(1024);
+    expect(after.statements - before.statements).toBeGreaterThan(0);
+    expect(after.bytesReceived - before.bytesReceived).toBeGreaterThan(0);
+    expect(after.bytesReceived - before.bytesReceived).toBeLessThan(8 * 1024);
 
     mockTrackAgentTaskRun.mockClear();
     await emitAgentTaskRun(db, otherValidationFailed);

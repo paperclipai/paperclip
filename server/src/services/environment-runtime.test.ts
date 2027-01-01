@@ -233,6 +233,7 @@ describeEmbeddedPostgres("plugin environment driver worker-unavailable classific
     const seeded = await seedPluginEnvironment(seed);
     const workerManager = {
       isRunning: vi.fn(() => false),
+      getWorker: vi.fn(() => null),
       call: vi.fn(),
     } as unknown as PluginWorkerManager;
 
