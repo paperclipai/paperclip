@@ -1,7 +1,7 @@
 import { context, ROOT_CONTEXT, trace, TraceFlags } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
-import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { DATABASE_WORK_CHANNEL, enableDatabaseWorkNotifications, installDatabaseWorkSignals, receiveDatabaseWorkNotification, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { environmentTaskErrorCodeData, JsonRpcCallError, PluginEnvironmentTaskError } from "@paperclipai/plugin-sdk";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { executionProjectionsForRuns } from "../services/execution-projection.js";
@@ -2965,6 +2965,45 @@ describe("durable Dot Runner integration", () => {
     return { f, run, assignment, issueId };
   }
 
+  it("delivers a remote Grok reservation without replaying other sends on that run", async () => {
+    const { f, run, assignment, issueId } = await grokAdmissionFixture();
+    const replica = createDb(externalUrl ?? temporary.connectionString);
+    const remote = dotRunnerBroker(replica);
+    const port = f.broker.port({
+      binding: { companyId: f.company.id, agentId: f.agent.id, runId: run.id, issueId },
+      provider: { kind: "grok_bot", binding: f.snapshot },
+    });
+    const pending = Promise.withResolvers<void>();
+    const admitted = randomUUID(), sending = randomUUID(), fresh = randomUUID();
+    const sent: string[] = [];
+    let detach: (() => Promise<void>) | undefined;
+    try {
+      detach = await port.attach(async command => {
+        sent.push(command.requestId);
+        if (command.requestId !== admitted) await pending.promise;
+      }, undefined, true);
+      const progress = (broker: typeof f.broker, requestId: string) =>
+        broker.operation(f.principal, assignment.id, requestId, "progress", {}, undefined, { deadline: 0 });
+      await progress(f.broker, admitted);
+      await vi.waitFor(async () => {
+        const [row] = await db.select().from(dotRunnerOperations).where(eq(dotRunnerOperations.requestId, admitted));
+        expect(row?.status).toBe("admitted");
+      });
+      await progress(f.broker, sending);
+      await vi.waitFor(() => expect(sent).toEqual([admitted, sending]));
+      enableDatabaseWorkNotifications(replica);
+      await replica.$client.listen(DATABASE_WORK_CHANNEL, payload => receiveDatabaseWorkNotification(db, payload));
+      await progress(remote, fresh);
+      // The hint must skip earlier commands. A slow hinted send must not
+      // block the scheduled replay of an older, unacknowledged command.
+      await vi.waitFor(() => expect(sent.slice(0, 4)).toEqual([admitted, sending, fresh, admitted]), { timeout: 7_000 });
+    } finally {
+      pending.resolve();
+      await detach?.();
+      await replica.$client.end({ timeout: 2 });
+    }
+  }, 30_000);
+
   it.each(["replacement", "recovery"] as const)("shares an in-flight Runner send during controller %s", async mode => {
     const { f, run, assignment, issueId } = await grokAdmissionFixture();
     const requestId = randomUUID();
@@ -3008,7 +3047,7 @@ describe("durable Dot Runner integration", () => {
   it.each(["concurrent retry", "detach during lookup", "detach during admission"] as const)(
     "sends only on the current controller after a %s", async mode => {
       const { f, run, assignment, issueId } = await grokAdmissionFixture();
-      const measured = drizzle(db.$client, { schema: db._.fullSchema }) as typeof db;
+      const measured = installDatabaseWorkSignals(drizzle(db.$client, { schema: db._.fullSchema }) as typeof db);
       const broker = dotRunnerBroker(measured);
       const port = broker.port({
         binding: { companyId: f.company.id, agentId: f.agent.id, runId: run.id, issueId },
@@ -4095,7 +4134,7 @@ describe("durable Dot Runner integration", () => {
     } finally { await close(); }
   }, 70_000);
 
-  it.each(["first reply", "slow connected acceptance", "slow connected report", "lost response", "settling replay",
+  it.each(["first reply", "cross-replica reply", "slow connected acceptance", "slow connected report", "lost response", "settling replay",
     "settling finish replay", "revoked replay", "pending acceptance", "correction", "late correction", "Stop"] as const)(
     "accepts and replies to a compact Dot chat through MCP and Runner (%s)", async scenario => {
       const requestId = randomUUID(), reportRequestId = randomUUID();
@@ -4105,6 +4144,7 @@ describe("durable Dot Runner integration", () => {
       let acceptId: string = explicitId;
       const slowConnected = scenario === "slow connected acceptance" || scenario === "slow connected report";
       const pendingFallback = scenario === "pending acceptance" || scenario === "late correction";
+      const calls = pendingFallback ? captureAgentCalls() : undefined;
       const held = holdDotRunnerOperation(() => {
         if (settling) return requestId;
         return scenario === "pending acceptance" || scenario === "slow connected acceptance" ? acceptId : reportRequestId;
@@ -4215,6 +4255,9 @@ describe("durable Dot Runner integration", () => {
           expect(pending).toMatchObject({ status: "pending", phase: accepting ? "accept" : "report",
             requestId: accepting ? acceptId : reportRequestId, finishRequestId: requestId,
             message: expect.stringContaining("paperclip_dot_accept_and_reply with the original arguments") });
+          expect(calls!().map(span => span.attributes)).toContainEqual(expect.objectContaining({
+            "paperclip.mcp.tool": name, "paperclip.mcp.outcome": "pending", "paperclip.mcp.reply_phase": pending.phase,
+          }));
           expect(await call(name, args)).toMatchObject({ status: "pending", requestId: pending.requestId });
           await denied(input("Different answer."));
           await denied({ ...args, requestId: randomUUID() });
@@ -4234,6 +4277,28 @@ describe("durable Dot Runner integration", () => {
           await receipt(pending.requestId, accepting ? "accepted" : "completed");
           held.setDisconnected(false);
           if (!accepting) await correct();
+        }
+        if (scenario === "cross-replica reply") {
+          const replica = createDb(externalUrl ?? temporary.connectionString);
+          try {
+            enableDatabaseWorkNotifications(replica);
+            const hints: string[] = [];
+            await replica.$client.listen(DATABASE_WORK_CHANNEL, payload => {
+              if (!payload.includes(assignment.runId)) return;
+              hints.push(payload);
+              receiveDatabaseWorkNotification(f.db, payload);
+            });
+            const remote = grokTestClient({ ...f, db: replica });
+            expect(await remote(name, args)).toMatchObject({ phase: "finish", status: "completed" });
+            await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
+            expect(hints).toHaveLength(3);
+            expect(await remote(name, args)).toMatchObject({ phase: "finish", status: "completed" });
+            expect(await receipts()).toHaveLength(3);
+            expect(await replies()).toEqual([{ body: "Eleven.", runId: assignment.runId }]);
+          } finally {
+            await replica.$client.end({ timeout: 2 });
+          }
+          return;
         }
         let response = await call(name, args);
         if (response.phase === "accept" && response.status === "pending") {
