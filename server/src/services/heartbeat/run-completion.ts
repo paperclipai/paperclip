@@ -65,6 +65,7 @@ import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { PaperclipRunnerProviderProfileError } from "../native-runtime/provider-profile.js";
 import { NativeRuntimeEligibilityError } from "../native-runtime/runtime-mode.js";
 import { isDotBindingUnavailableReason } from "../dot-runner-broker.js";
+import { DOT_SUBSCRIPTION_EXPIRED, dotSubscriptionExpiredConfiguration, isDotSubscriptionExpiredConfiguration } from "../configuration-incomplete.js";
 import { McpOAuthError } from "../public-mcp/oauth.js";
 import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES, isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import { ChatControlRecoveryUnresolvedError } from "./queue.js";
@@ -594,7 +595,7 @@ function mergeAdapterRecoveryMetadata(input: {
 }
 
 type DotConfigurationIncompleteReason =
-  | "dot_subscription_expired"
+  | typeof DOT_SUBSCRIPTION_EXPIRED
   | "dot_pairing_required"
   | "dot_disabled"
   | "dot_config_invalid";
@@ -614,10 +615,16 @@ function dotConfigIncompleteFailure(
     }
   }
   if (!reason) return null;
+  const message = error instanceof Error ? error.message : "Dot configuration is incomplete.";
+  if (reason === DOT_SUBSCRIPTION_EXPIRED) {
+    return new ConfigurationIncompleteFailure(message, {
+      configurationIncomplete: dotSubscriptionExpiredConfiguration(run.companyId, run.agentId),
+    });
+  }
   const actionUrl = reason === "dot_disabled"
     ? "/instance/settings/experimental"
     : `/agents/${run.agentId}/configuration`;
-  return new ConfigurationIncompleteFailure(error instanceof Error ? error.message : "Dot configuration is incomplete.", {
+  return new ConfigurationIncompleteFailure(message, {
     configurationIncomplete: {
       reason,
       companyId: run.companyId,
@@ -2142,6 +2149,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
       keepIdleOnFailure:
         autoRetryScheduled ||
+        isDotSubscriptionExpiredConfiguration(configurationIncompleteFailure?.resultJson.configurationIncomplete) ||
         failureErrorCode === CHAT_COMPLETION_SUPERSEDED_CODE ||
         Boolean(nonRetryablePreflightCode) ||
         Boolean(permanentWorkspaceProviderCode) ||

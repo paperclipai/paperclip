@@ -2,12 +2,13 @@ import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { resolveCompletionContinuation } from "../completion-continuation.js";
 import { createHash, randomUUID } from "node:crypto";
 import { resolve } from "node:path";
+import { waitPollDelay } from "../../live/poll-backoff.js";
 import type { HarnessRuntimeRequest, HarnessRuntimeRequestHandoff, HarnessRuntimeRequestResolution, HarnessDriver, HarnessDriverDescriptor, HarnessSession, OpenHarnessSessionInput, PersistedHarnessSession } from "../../contracts/harness-driver.js";
 import type { NativeExecutionInputV6, NativeExecutionInputV8 } from "../../contracts/native-execution.js";
 import { DUET_BRIDGE_REVISION, type ExternalProviderPort, type ExternalBotProviderKind } from "../../contracts/external-provider.js";
 import type { PrpEvent } from "../../protocol/replay-contract.js";
 import { validatePrpStructuredRunResult } from "../../protocol/replay-contract.js";
-import { DurablePrpControlPlane, spawnRunner, type RunnerProcessHandle, type DurablePrpControlPlaneOptions } from "../../control-plane/durable-prp-control-plane.js";
+import { DurablePrpControlPlane, spawnRunner, waitForProcess, type RunnerProcessHandle, type DurablePrpControlPlaneOptions } from "../../control-plane/durable-prp-control-plane.js";
 import type { DurableRecoveryIdentity } from "../../contracts/durable-recovery.js";
 import { authorizedToolSetForProvider, defaultCapabilityRunnerdBinary, readRunnerdArtifactBinding, type CapabilityRunnerdCodexTransportOptions } from "../../live/runnerd-codex-transport.js";
 import { codexSemanticToolSpecs } from "../codex/codex-driver-values.js";
@@ -155,6 +156,8 @@ class RunnerdExternalSession implements HarnessSession {
   #detachPort: (() => Promise<void>) | null = null;
   #closed = false;
   #failure: Error | null = null;
+  #dispatchRefusal: Error | null = null;
+  #refusalClose: Promise<void> | null = null;
   #resolvingRequests = new Set<string>();
   readonly handoffRuntimeRequest?: NonNullable<HarnessSession["handoffRuntimeRequest"]>;
   constructor(readonly options: RunnerdExternalDriverOptions, readonly codec: ExternalProviderCodec) {
@@ -227,12 +230,23 @@ class RunnerdExternalSession implements HarnessSession {
       onProtocolIntegrityError: error => { this.#failure = error; this.#wake(); },
       onCommittedEvent: async event => {
         if (event.eventType === "external_provider.dispatch_requested") {
+          if (this.#dispatchRefusal && event.payload.kind !== "authority_revoked") throw this.#dispatchRefusal;
           const cancel = this.#cancelCommand;
-          const decision = await o.port.dispatch({
-            sourceEventId: event.sourceEventId, payload: event.payload,
-            cancellationJournaled: core.getCommand(cancel.id)?.type === cancel.type,
-          });
-          if (decision === "cancel") core.queueCommand(cancel.type, cancel.payload, cancel.id, true);
+          try {
+            const decision = await o.port.dispatch({
+              sourceEventId: event.sourceEventId, payload: event.payload,
+              cancellationJournaled: core.getCommand(cancel.id)?.type === cancel.type,
+            });
+            if (decision === "cancel") core.queueCommand(cancel.type, cancel.payload, cancel.id, true);
+          } catch (error) {
+            if (this.codec.provider === "openai_dot" && error instanceof Error &&
+                "code" in error && error.code === "configuration_incomplete") {
+              this.#dispatchRefusal = error;
+              this.#failure ??= error;
+              this.#wake();
+            }
+            throw error;
+          }
         }
         if (event.eventType === "external_provider.operation_settled") await o.port.settle(event);
         if (event.eventType === "external_provider.input_available") {
@@ -325,8 +339,13 @@ class RunnerdExternalSession implements HarnessSession {
       completionContract: { revision: o.execution.completionContract.contract.revision,
         criterionIds: o.execution.completionContract.contract.criteria.map(c => c.id) },
     };
-    await this.#command(startupType, preparation, useAttach ? attachId : prepareId);
-    if (!useAttach) await this.#command("session.open", {}, openId);
+    try {
+      await this.#command(startupType, preparation, useAttach ? attachId : prepareId);
+      if (!useAttach) await this.#command("session.open", {}, openId);
+    } catch (error) {
+      if (error !== this.#dispatchRefusal) throw error;
+      return;
+    }
     await core.recoverPendingSemanticInputs();
     signal?.throwIfAborted();
   }
@@ -362,6 +381,7 @@ class RunnerdExternalSession implements HarnessSession {
     throw new Error("dot_runner_command_pending_reconcile_with_same_request_id");
   }
   async startTurn(input: { message: { text: string } }) {
+    if (this.#dispatchRefusal) throw this.#dispatchRefusal;
     await this.#command("turn.start", { text: input.message.text }, `${this.codec.commandPrefix}_start`);
     return { turnId: this.options.identity.turnId };
   }
@@ -447,8 +467,52 @@ class RunnerdExternalSession implements HarnessSession {
     await this.#core?.drainPendingConnectionProcessing();
     this.#core?.retireSemanticToolCallbacks();
   }
+  async #closeRefusedDispatch() {
+    if (this.#process) {
+      if (this.#process.child.exitCode === null && !this.#process.child.signalCode && !this.#process.isExitConfirmed?.()) {
+        this.#process.child.kill("SIGTERM");
+      }
+      await waitForProcess(this.#process);
+    } else {
+      const adopted = this.options.adoptExistingRunner;
+      if (!adopted) throw new Error("dot_runner_refused_offer_exit_unconfirmed");
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let timedOut = false;
+      const verifyExit = async () => {
+        if (!await adopted.isAlive()) return;
+        if (timedOut) return;
+        const signaled = await adopted.signal?.("SIGTERM");
+        if (!signaled) {
+          if (!await adopted.isAlive()) return;
+          throw new Error("dot_runner_refused_offer_exit_unconfirmed");
+        }
+        while (!timedOut && await adopted.isAlive()) await waitPollDelay(50);
+      };
+      try {
+        await Promise.race([
+          verifyExit(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              reject(new Error("dot_runner_refused_offer_exit_unconfirmed"));
+            }, 15_000);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+    await this.detachControllerForRestart();
+  }
   async close(input: { reason: string; force?: boolean }) {
     if (this.#closed) return;
+    if (this.#dispatchRefusal) {
+      return this.#refusalClose ??= this.#closeRefusedDispatch().catch(error => {
+        this.#refusalClose = null;
+        throw error;
+      });
+    }
     if (input.force) await this.interrupt();
     await this.#command("session.close", {}, `${this.codec.commandPrefix}_close`);
     await this.#command("runner.shutdown", {}, `${this.codec.commandPrefix}_shutdown`);
