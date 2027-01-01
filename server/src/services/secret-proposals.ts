@@ -1,3 +1,4 @@
+import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import {
   applyAgentSecretBinding,
@@ -774,7 +775,8 @@ export function createSecretProposalsService(db: Db) {
       await assertBindingSnapshotCurrent(proposal, txDb, true);
       return proposal;
     };
-    const saved = await db.transaction(async (tx) => {
+    // Match credential writers: acquire the company secret-mutation lock before taking DB row locks.
+    const saved = await withAccountHomeSecretMutationLock(undefined, companyId, () => db.transaction(async (tx) => {
       const txDb = tx as unknown as Db;
       const proposal = await loadForApproval(txDb);
       if (proposal.kind === "secret") {
@@ -808,7 +810,7 @@ export function createSecretProposalsService(db: Db) {
       }
       if (!secretId) throw conflict("Binding proposal has no approved secret");
       return { kind: "binding" as const, secretId };
-    });
+    }));
     if (saved.kind === "secret") return saved.proposal;
 
     // Keep the approved secret if applying its reference fails.
