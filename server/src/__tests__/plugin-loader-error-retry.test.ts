@@ -23,6 +23,7 @@ const mockRegistry = vi.hoisted(() => ({
   list: vi.fn(),
   listInstalled: vi.fn(),
   listByStatus: vi.fn(),
+  listConfigs: vi.fn(),
   update: vi.fn(),
   updateStatus: vi.fn(),
   updateStatusIf: vi.fn(),
@@ -90,7 +91,7 @@ function createLoader(runtimeServices: PluginRuntimeServices) {
 
 describe("pluginLoader.loadAll error retry", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
   });
 
   it("reports a timeout cooldown without starting another activation or masking permanent errors", async () => {
@@ -123,11 +124,13 @@ describe("pluginLoader.loadAll error retry", () => {
 
   it("flips an errored plugin to ready and retries its activation at boot", async () => {
     const erroredPlugin = createPluginRecord();
+    const flippedPlugin = { ...erroredPlugin, status: "ready", lastError: null };
     mockRegistry.listByStatus.mockImplementation(async (status: string) => {
       if (status === "error") return [erroredPlugin];
       return [];
     });
-    mockRegistry.updateStatus.mockResolvedValue({ ...erroredPlugin, status: "ready", lastError: null });
+    mockRegistry.updateStatus.mockResolvedValue(flippedPlugin);
+    mockRegistry.getById.mockResolvedValue(flippedPlugin);
 
     const runtimeServices = createRuntimeServices();
     const loader = createLoader(runtimeServices);
@@ -161,6 +164,9 @@ describe("pluginLoader.loadAll error retry", () => {
       return [];
     });
     mockRegistry.updateStatus.mockRejectedValue(new Error("db write refused"));
+    mockRegistry.getById.mockImplementation(async (id: string) =>
+      id === readyPlugin.id ? readyPlugin : erroredPlugin,
+    );
 
     const loader = createLoader(createRuntimeServices());
 

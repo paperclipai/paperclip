@@ -151,6 +151,10 @@ export const agentWakeupRequests = pgTable(
       .on(table.companyId, table.idempotencyKey)
       .where(sql`${table.idempotencyKey} IS NOT NULL`)
       .concurrently(),
+    externalWorkKeyIdx: index("agent_wakeup_requests_external_work_key_idx")
+      .on(table.companyId, sql`lower(${table.idempotencyKey})`, table.agentId)
+      .where(sql`${table.idempotencyKey} LIKE 'muse-work:%' OR ${table.idempotencyKey} LIKE 'dot-work:%'`)
+      .concurrently(),
     // Idle-sleep-safety unknown-status and coalesced wake checks (disjoint from
     // activeStatusIdx so company/active queries never compete with these).
     unknownStatusIdx: index("agent_wakeup_requests_unknown_status_idx")

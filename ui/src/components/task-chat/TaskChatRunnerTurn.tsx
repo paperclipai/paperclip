@@ -206,6 +206,7 @@ function agentQueueWaitFor({ status, execution }: Pick<RunnerHeaderProps, "statu
 export function TaskChatRunnerHeader({
   statusContent,
   waitAction,
+  waitActionAtMs,
   reportedTasks,
   replyTo,
   fromTasks,
@@ -214,6 +215,7 @@ export function TaskChatRunnerHeader({
 }: RunnerHeaderProps & {
   statusContent?: ReactNode;
   waitAction?: ReactNode;
+  waitActionAtMs?: number;
   reportedTasks?: readonly TaskChatLinkedTask[];
   replyTo?: TaskChatReplyTarget;
   fromTasks?: readonly TaskChatLinkedTask[];
@@ -234,10 +236,11 @@ export function TaskChatRunnerHeader({
       ? props.turnStartedAtMs ?? props.startedAtMs
       : props.startedAtMs;
   const workingWithAction = props.status === "running" && props.execution?.phase === "working" && Boolean(waitAction);
+  const turnWait = waitActionAtMs != null && Boolean(waitAction);
   const providerDelayed = useWaitingToStart(
-    (providerPickupWait && !museOfferHeld) || workingWithAction,
-    workingWithAction ? props.startedAtMs : pickupStartedAtMs,
-    workingWithAction ? 60_000 : undefined,
+    (providerPickupWait && !museOfferHeld) || workingWithAction || turnWait,
+    turnWait ? waitActionAtMs : workingWithAction ? props.startedAtMs : pickupStartedAtMs,
+    turnWait ? 0 : workingWithAction ? 60_000 : undefined,
   );
   const museConnectionWait = props.status === "queued"
     && (props.execution?.cause === "muse_receiver_wait" || props.execution?.cause === "muse_stop_wait");
