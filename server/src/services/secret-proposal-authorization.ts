@@ -1,4 +1,6 @@
-import type { Db } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
+import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import type { SecretVisibility } from "@paperclipai/shared";
 import { forbidden, unprocessable } from "../errors.js";
 import { accessService } from "./access.js";
 import { authorizationDeniedDetails, type AuthorizationActor } from "./authorization.js";
@@ -8,6 +10,8 @@ type ResolvableSecretProposal = {
   targetId: string | null;
   proposedByAgentId?: string | null;
   selfEnvVarName?: string | null;
+  originIssueId?: string | null;
+  originRunId?: string | null;
 };
 
 type BoardAdminActor = AuthorizationActor & {
@@ -33,44 +37,110 @@ export function hasSecretDefinitionAdminForActor(
   );
 }
 
+export async function isActorResponsibleUserForProposal(input: {
+  db: Db;
+  actor: AuthorizationActor;
+  companyId: string;
+  proposal: Pick<ResolvableSecretProposal, "originIssueId" | "originRunId">;
+}): Promise<boolean> {
+  const boardActor = input.actor as BoardAdminActor;
+  if (boardActor.type !== "board" || !boardActor.userId || boardActor.userId === "board") {
+    return false;
+  }
+  if (typeof (input.db as { select?: unknown })?.select !== "function") {
+    return false;
+  }
+  // Check active non-viewer membership
+  const inlineMembership = boardActor.memberships?.find((item) => item.companyId === input.companyId);
+  if (inlineMembership) {
+    if (inlineMembership.status !== "active" || inlineMembership.membershipRole === "viewer") {
+      return false;
+    }
+  } else {
+    const membership = await accessService(input.db).getMembership(input.companyId, "user", boardActor.userId);
+    if (!membership || membership.status !== "active" || membership.membershipRole === "viewer") {
+      return false;
+    }
+  }
+
+  const [runRow, issueRow] = await Promise.all([
+    input.proposal.originRunId
+      ? input.db
+          .select({ responsibleUserId: heartbeatRuns.responsibleUserId })
+          .from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.id, input.proposal.originRunId), eq(heartbeatRuns.companyId, input.companyId)))
+          .limit(1)
+          .then((r) => r[0] ?? null)
+      : Promise.resolve(null),
+    input.proposal.originIssueId
+      ? input.db
+          .select({ responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId })
+          .from(issues)
+          .where(and(eq(issues.id, input.proposal.originIssueId), eq(issues.companyId, input.companyId)))
+          .limit(1)
+          .then((r) => r[0] ?? null)
+      : Promise.resolve(null),
+  ]);
+
+  const effectiveResponsibleUserId =
+    runRow?.responsibleUserId ??
+    issueRow?.responsibleUserId ??
+    issueRow?.createdByUserId ??
+    null;
+
+  return effectiveResponsibleUserId === boardActor.userId;
+}
+
 export async function assertCanResolveProposal(input: {
   db: Db;
   actor: AuthorizationActor;
   companyId: string;
   proposal: ResolvableSecretProposal;
+  requestedVisibility?: SecretVisibility | null;
   assertSecretDefinitionAdmin?: () => void;
 }) {
   if (input.proposal.kind === "secret") {
-    let hasAdmin = false;
-    if (input.assertSecretDefinitionAdmin) {
-      input.assertSecretDefinitionAdmin();
-      hasAdmin = true;
-    } else {
-      const boardActor = input.actor as BoardAdminActor;
-      if (hasSecretDefinitionAdminForActor(boardActor, input.companyId)) {
+    // Non-admin operators who are the task/run's responsible user may resolve a secret proposal
+    // when creating a restricted (`visibility = "private"`) secret scoped to themselves + proposer agent.
+    let hasAdmin =
+      input.requestedVisibility === "private" &&
+      (await isActorResponsibleUserForProposal({
+        db: input.db,
+        actor: input.actor,
+        companyId: input.companyId,
+        proposal: input.proposal,
+      }));
+    if (!hasAdmin) {
+      if (input.assertSecretDefinitionAdmin) {
+        input.assertSecretDefinitionAdmin();
         hasAdmin = true;
-      } else if (
-        boardActor.type === "board" &&
-        boardActor.userId &&
-        boardActor.memberships === undefined
-      ) {
-        const access = accessService(input.db);
-        if (
-          !boardActor.ignoreInstanceAdmin &&
-          (await access.isInstanceAdmin(boardActor.userId))
-        ) {
+      } else {
+        const boardActor = input.actor as BoardAdminActor;
+        if (hasSecretDefinitionAdminForActor(boardActor, input.companyId)) {
           hasAdmin = true;
-        } else {
-          const membership = await access.getMembership(
-            input.companyId,
-            "user",
-            boardActor.userId,
-          );
+        } else if (
+          boardActor.type === "board" &&
+          boardActor.userId &&
+          boardActor.memberships === undefined
+        ) {
+          const access = accessService(input.db);
           if (
-            membership?.status === "active" &&
-            ["owner", "admin"].includes(String(membership.membershipRole))
+            !boardActor.ignoreInstanceAdmin &&
+            (await access.isInstanceAdmin(boardActor.userId))
           ) {
             hasAdmin = true;
+          } else {
+            const membership = await access.getMembership(
+              input.companyId,
+              "user",
+              boardActor.userId,
+            );
+            if (
+              membership?.status === "active" &&
+              ["owner", "admin"].includes(String(membership.membershipRole))
+            ) {
+              hasAdmin = true;
+            }
           }
         }
       }

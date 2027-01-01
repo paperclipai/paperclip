@@ -65,8 +65,20 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
     ? Object.fromEntries(Object.entries(data.permissions).filter(([key]) => key !== CEO_HIRING_DENIAL_KEY)) : data.permissions;
   const normalizedPermissions = normalizeAgentPermissions(requestedPermissions, { context: "create" });
   const adapterType = data.adapterType ?? "process";
+  const hireActor =
+    options?.createdByUserId || options?.createdByAgentId
+      ? { userId: options?.createdByUserId ?? null, agentId: options?.createdByAgentId ?? null }
+      : undefined;
   const rawAdapterConfig = isPlainRecord(data.adapterConfig)
-    ? await secretService(db).normalizeAdapterConfigForPersistence(companyId, data.adapterConfig, { adapterType })
+    ? await secretService(db).normalizeAdapterConfigForPersistence(companyId, data.adapterConfig, {
+        adapterType,
+        ...(hireActor ? { actor: hireActor } : {}),
+        target: {
+          targetType: "agent",
+          targetId: options?.setupAgentId ?? data.id ?? null,
+          isNewTarget: !options?.setupAgentId,
+        },
+      })
     : {};
   const adapterConfig = normalizePaperclipRunnerAdapterConfig(adapterType, rawAdapterConfig);
   const profile = { adapterType, adapterConfig };
@@ -128,7 +140,10 @@ export async function initializeAgentHire(txDb: Db, created: AgentHireRecord, op
       createdByUserId: install.createdByUserId,
     }))).onConflictDoNothing();
   }
-  await agentCredentialService(txDb).syncAgentSecretBindings(created, txDb);
+  await agentCredentialService(txDb).syncAgentSecretBindings(created, txDb, null, {
+    createdByUserId: options?.createdByUserId ?? null,
+    createdByAgentId: options?.createdByAgentId ?? null,
+  });
   if (!options?.setupOnly && options?.createdByUserId && !readBuiltInAgentMarker(created.metadata)) {
     await initializePrimaryAgent(txDb, companyId, options.createdByUserId, created.id);
   }

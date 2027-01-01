@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, ne } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import {
   agents,
   companySecretBindings,
@@ -481,10 +481,24 @@ export async function loadTeamDerivedLowTrustBoundary(
           .where(
             and(
               eq(companySecretBindings.companyId, companyId),
-              eq(companySecrets.scope, "team"),
-              eq(companySecrets.ownerTeamId, teamId),
               eq(companySecrets.status, "active"),
               isNull(companySecrets.deletedAt),
+              or(
+                and(eq(companySecrets.scope, "team"), eq(companySecrets.ownerTeamId, teamId)),
+                and(
+                  eq(companySecrets.visibility, "private"),
+                  or(
+                    eq(companySecrets.ownerTeamId, teamId),
+                    sql`exists (
+                      select 1 from company_secret_access_members csam
+                      where csam.company_id = ${companyId}::uuid
+                        and csam.secret_id = ${companySecrets.id}
+                        and csam.subject_type = 'team'
+                        and csam.subject_id = ${teamId}::text
+                    )`,
+                  ),
+                ),
+              ),
             ),
           ),
       ]);

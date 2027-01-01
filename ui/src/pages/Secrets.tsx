@@ -55,9 +55,11 @@ import type {
   SecretProviderConfigStatus,
   SecretProviderDescriptor,
   SecretStatus,
+  SecretVisibility,
   UserSecretCoverageSummary,
   UserSecretDefinition,
 } from "@paperclipai/shared";
+import type { ResourceAccessEntity } from "@/components/teams/types";
 import { hidesCompanySection, secretRuntimeBindingPath } from "@paperclipai/shared";
 import { useCompany } from "../context/CompanyContext";
 import { useHiddenSettings } from "../hooks/useHiddenSettings";
@@ -142,6 +144,11 @@ import {
   type SecretOrigin,
 } from "./secrets/secret-origin";
 import { HowSecretsWork, ManagedSecretGroup, SecretProvidedBy, SecretUsedBy } from "./secrets/secret-list-parts";
+import {
+  CreateSecretAccessSection,
+  SecretDetailAccessSection,
+  formatSecretAccessSummary,
+} from "./secrets/SecretAccessControls";
 import { ImportFromVaultDialog } from "./secrets/ImportFromVaultDialog";
 import { MyUserSecretsTab } from "./secrets/MyUserSecretsTab";
 import { ProposalsTab } from "./secrets/ProposalsTab";
@@ -718,13 +725,15 @@ export function getAwsManagedPathPreview(input: {
   health: SecretProviderHealthResponse | null;
   companyId: string;
   secretKeySource: string;
+  visibility?: SecretVisibility;
 }) {
   if (input.provider?.id !== "aws_secrets_manager") return null;
   const healthEntry = healthEntryForProvider(input.health, "aws_secrets_manager");
   const prefix = detailString(healthEntry?.details, "prefix") ?? "paperclip";
   const deploymentId = detailString(healthEntry?.details, "deploymentId") ?? "{deploymentId}";
   const secretKey = normalizeSecretKeyForPreview(input.secretKeySource) || "{secretKey}";
-  return `${prefix}/${deploymentId}/${input.companyId}/${secretKey}`;
+  const suffix = input.visibility === "private" ? "--{shortId}" : "";
+  return `${prefix}/${deploymentId}/${input.companyId}/${secretKey}${suffix}`;
 }
 
 export function Secrets() {
@@ -790,6 +799,7 @@ export function Secrets() {
   const [openManagedGroups, setOpenManagedGroups] = useState<ReadonlySet<string>>(() => new Set());
   const [providerFilter, setProviderFilter] = useState<SecretProvider | "all">("all");
   const [providedByFilter, setProvidedByFilter] = useState<ProvidedByFilter>("all");
+  const [includeOrphaned, setIncludeOrphaned] = useState(false);
   // The detail sheet is deep-linkable: `?secret=<id>` /
   // `?definition=<id>` are the source of truth for the current selection, so
   // every open secret has a shareable URL and Back closes the sheet.
@@ -817,6 +827,9 @@ export function Secrets() {
   const [createNamePrefix, setCreateNamePrefix] = useState<string | null>(null);
   const [createKeyDirty, setCreateKeyDirty] = useState(false);
   const [createAgentIds, setCreateAgentIds] = useState<Set<string>>(() => new Set());
+  const [createVisibility, setCreateVisibility] = useState<SecretVisibility>("private");
+  const [createAccessEntities, setCreateAccessEntities] = useState<ResourceAccessEntity[]>([]);
+  const [createTeamEnvDelivery, setCreateTeamEnvDelivery] = useState<Record<string, boolean>>({});
   const [createValueVisible, setCreateValueVisible] = useState(false);
   const [createMoreOpen, setCreateMoreOpen] = useState(false);
   const [createAttempted, setCreateAttempted] = useState(false);
@@ -858,7 +871,9 @@ export function Secrets() {
     setBreadcrumbs([{ label: "Secrets" }]);
   }, [setBreadcrumbs]);
 
-  const secretsQuery = useQuery(companySecretsQueryOptions(selectedCompanyId));
+  const secretsQuery = useQuery(
+    companySecretsQueryOptions(selectedCompanyId, includeOrphaned ? { includeOrphaned: true } : undefined),
+  );
 
   const userDefinitionsQuery = useQuery(userSecretDefinitionsWithCoverageQueryOptions(selectedCompanyId));
 
@@ -922,15 +937,23 @@ export function Secrets() {
   const secretsView = useQueryView(secretsQuery);
   const userDefinitionsView = useQueryView(userDefinitionsQuery);
   const providerConfigsView = useQueryView(providerConfigsQuery);
+  const userDefinitionsForbidden =
+    userDefinitionsView.kind === "error" &&
+    typeof userDefinitionsQuery.error === "object" &&
+    userDefinitionsQuery.error !== null &&
+    (userDefinitionsQuery.error as { status?: unknown }).status === 403;
+  const isCompanyAdmin = userDefinitionsQuery.isSuccess && !userDefinitionsForbidden;
   const secretsListLoading =
     secretsQuery.isPending ||
-    userDefinitionsQuery.isPending ||
+    (!userDefinitionsForbidden && userDefinitionsQuery.isPending) ||
     secretsView.kind === "reconnecting" ||
-    userDefinitionsView.kind === "reconnecting";
+    (!userDefinitionsForbidden && userDefinitionsView.kind === "reconnecting");
   usePageContentReady(!selectedCompanyId || !secretsListLoading);
 
   const secrets = secretsQuery.data ?? EMPTY_SECRETS;
-  const userDefinitions = userDefinitionsQuery.data ?? EMPTY_USER_SECRET_DEFINITIONS;
+  const userDefinitions = userDefinitionsForbidden
+    ? EMPTY_USER_SECRET_DEFINITIONS
+    : (userDefinitionsQuery.data ?? EMPTY_USER_SECRET_DEFINITIONS);
   const pendingProposalCount = proposalsQuery.data?.length ?? 0;
   const myUserSecrets = myUserSecretsQuery.data ?? EMPTY_MY_USER_SECRETS;
   const providers = providersQuery.data ?? EMPTY_SECRET_PROVIDERS;
@@ -986,6 +1009,7 @@ export function Secrets() {
     health: providerHealthQuery.data ?? null,
     companyId: selectedCompanyId ?? "{companyId}",
     secretKeySource: createForm.key.trim() || createForm.name,
+    visibility: secretValueProvider === "company" ? createVisibility : undefined,
   });
 
   const createVaultOptions = useMemo(
@@ -1026,8 +1050,16 @@ export function Secrets() {
     secretValueProvider === "user" && !editingDefinition && !createForm.key.trim()
       ? "Add the environment variable name agents will read."
       : null;
+  const createHasRuntimeDeliveryTargets =
+    secretValueProvider === "company" && createVisibility === "private"
+      ? createAccessEntities.some(
+          (entity) =>
+            entity.entityType === "agent" ||
+            (entity.entityType === "team" && Boolean(createTeamEnvDelivery[entity.entityId])),
+        )
+      : createAgentIds.size > 0;
   const createAccessError =
-    createAgentIds.size > 0 && !ENV_KEY_PATTERN.test(createEnvKey)
+    createHasRuntimeDeliveryTargets && !ENV_KEY_PATTERN.test(createEnvKey)
       ? "Agents can only read names made of letters, digits and underscores that don't start with a digit. Rename the secret, or remove the agents and give access later."
       : null;
   const createBlocked = Boolean(
@@ -1206,22 +1238,28 @@ export function Secrets() {
   const managedExpanded = managedOpen || searching;
   const showUpRow = showFolderView && folderPath.length > 0;
 
+  const selectedSecretIsCleanupOnlyOrphan = Boolean(
+    selectedSecret?.isOrphaned && selectedSecret.canCleanupOrphan && !selectedSecret.canManage,
+  );
+  const deleteConfirmIsCleanupOnlyOrphan = Boolean(
+    deleteConfirm?.isOrphaned && deleteConfirm.canCleanupOrphan && !deleteConfirm.canManage,
+  );
   const usageQuery = useQuery({
     queryKey: selectedSecret ? queryKeys.secrets.usage(selectedSecret.id) : ["secrets", "usage", "__disabled__"],
     queryFn: () => secretsApi.usage(selectedSecret!.id),
-    enabled: Boolean(selectedSecret),
+    enabled: Boolean(selectedSecret && !selectedSecretIsCleanupOnlyOrphan),
   });
   const deleteUsageQuery = useQuery({
     queryKey: deleteConfirm ? queryKeys.secrets.usage(deleteConfirm.id) : ["secrets", "usage", "__disabled__"],
     queryFn: () => secretsApi.usage(deleteConfirm!.id),
-    enabled: Boolean(deleteConfirm),
+    enabled: Boolean(deleteConfirm && !deleteConfirmIsCleanupOnlyOrphan),
   });
   const eventsQuery = useQuery({
     queryKey: selectedSecret
       ? queryKeys.secrets.accessEvents(selectedSecret.id)
       : ["secrets", "access-events", "__disabled__"],
     queryFn: () => secretsApi.accessEvents(selectedSecret!.id),
-    enabled: Boolean(selectedSecret),
+    enabled: Boolean(selectedSecret && !selectedSecretIsCleanupOnlyOrphan),
   });
 
   // Agents are listed with their environment variable above; this is everything else.
@@ -1237,6 +1275,7 @@ export function Secrets() {
     queryClient.invalidateQueries({ queryKey: queryKeys.secrets.providerConfigs(selectedCompanyId) });
     for (const id of extraIds) {
       queryClient.invalidateQueries({ queryKey: queryKeys.secrets.usage(id) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.secrets.access(id) });
       queryClient.invalidateQueries({ queryKey: queryKeys.secrets.accessEvents(id) });
       queryClient.invalidateQueries({ queryKey: queryKeys.secrets.userDefinitionCoverage(selectedCompanyId, id) });
     }
@@ -1244,6 +1283,9 @@ export function Secrets() {
 
   function resetCreateExtras() {
     setCreateAgentIds(new Set());
+    setCreateVisibility("private");
+    setCreateAccessEntities([]);
+    setCreateTeamEnvDelivery({});
     setCreateValueVisible(false);
     setCreateMoreOpen(false);
     setCreateAttempted(false);
@@ -1308,9 +1350,13 @@ export function Secrets() {
       }
       // Access is a second step on each chosen agent's own config. The secret
       // is already saved if one of them fails, so failures are reported, not thrown.
-      const grantAccess = async (reference: AgentAccessReference, envKey: string) => {
+      const grantAccess = async (
+        reference: AgentAccessReference,
+        envKey: string,
+        agentIdsToGrant: readonly string[],
+      ) => {
         const results = await Promise.allSettled(
-          [...createAgentIds].map((agentId) =>
+          agentIdsToGrant.map((agentId) =>
             grantAgentSecretAccess({ companyId: selectedCompanyId!, agentId, envKey, reference }),
           ),
         );
@@ -1326,17 +1372,47 @@ export function Secrets() {
           kind: "user" as const,
           item: definition,
           action: "created" as const,
-          accessFailures: await grantAccess({ kind: "user", definition }, definition.key),
+          grantedAgentCount: createAgentIds.size,
+          accessFailures: await grantAccess(
+            { kind: "user", definition },
+            definition.key,
+            [...createAgentIds],
+          ),
         };
       }
 
       const input: CreateSecretInput = {
         name: createForm.name.trim(),
+        visibility: createVisibility,
         provider: createForm.provider,
         providerConfigId: createForm.providerConfigId || null,
         managedMode: createMode === "external" ? "external_reference" : "paperclip_managed",
         description: createForm.description.trim() || null,
       };
+      if (createVisibility === "private") {
+        input.accessMembers = createAccessEntities.map((entity) => ({
+          subjectType: entity.entityType,
+          subjectId: entity.entityId,
+          accessLevel:
+            entity.entityType === "agent"
+              ? "use"
+              : entity.accessLevel === "manage"
+                ? "manage"
+                : "use",
+        }));
+        const teamBindings = createAccessEntities
+          .filter(
+            (entity) =>
+              entity.entityType === "team" && Boolean(createTeamEnvDelivery[entity.entityId]),
+          )
+          .map((entity) => ({
+            teamId: entity.entityId,
+            envKey: createEnvKey,
+          }));
+        if (teamBindings.length > 0) {
+          input.teamBindings = teamBindings;
+        }
+      }
       if (createForm.key.trim()) input.key = createForm.key.trim();
       if (createMode === "managed") {
         input.value = createForm.value;
@@ -1344,11 +1420,18 @@ export function Secrets() {
         input.externalRef = createForm.externalRef.trim();
       }
       const secret = await secretsApi.create(selectedCompanyId!, input);
+      const agentsToBind =
+        createVisibility === "private"
+          ? createAccessEntities
+              .filter((entity) => entity.entityType === "agent")
+              .map((entity) => entity.entityId)
+          : [...createAgentIds];
       return {
         kind: "company" as const,
         item: secret,
         action: "created" as const,
-        accessFailures: await grantAccess({ kind: "company", secret }, createEnvKey),
+        grantedAgentCount: agentsToBind.length,
+        accessFailures: await grantAccess({ kind: "company", secret }, createEnvKey, agentsToBind),
       };
     },
     onSuccess: (result) => {
@@ -1363,7 +1446,7 @@ export function Secrets() {
           tone: "error",
         });
       }
-      if (createAgentIds.size > 0 && selectedCompanyId) {
+      if ("grantedAgentCount" in result && (result.grantedAgentCount ?? 0) > 0 && selectedCompanyId) {
         queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(selectedCompanyId) });
       }
       resetCreateExtras();
@@ -1835,45 +1918,63 @@ export function Secrets() {
             <KeyRound className="h-4 w-4" /> Details and agent access
           </DropdownMenuItem>
           {row.kind === "company" ? (
-            <>
-              <DropdownMenuItem onSelect={() => openRotateSecret(row.secret)}>
-                <RefreshCw className="h-4 w-4" />
-                {rotateActionLabel(row.secret)}
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem
-                disabled={statusMutation.isPending}
-                onSelect={() =>
-                  statusMutation.mutate({
-                    id: row.secret.id,
-                    status: row.secret.status === "active" ? "disabled" : "active",
-                  })
-                }
-              >
-                {row.secret.status === "active" ? <Ban className="h-4 w-4" /> : <CheckCircle2 className="h-4 w-4" />}
-                {row.secret.status === "active" ? "Disable" : "Enable"}
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                disabled={statusMutation.isPending}
-                onSelect={() =>
-                  statusMutation.mutate({
-                    id: row.secret.id,
-                    status: row.secret.status === "archived" ? "active" : "archived",
-                  })
-                }
-              >
-                {row.secret.status === "archived" ? (
-                  <ArchiveRestore className="h-4 w-4" />
-                ) : (
-                  <Archive className="h-4 w-4" />
-                )}
-                {row.secret.status === "archived" ? "Restore" : "Archive"}
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem variant="destructive" onSelect={() => setDeleteConfirm(row.secret)}>
-                <Trash2 className="h-4 w-4" /> Delete secret
-              </DropdownMenuItem>
-            </>
+            (() => {
+              const canManageSecret = row.secret.canManage !== false && !row.secret.isOrphaned;
+              const canCleanupOrphan = Boolean(
+                row.secret.isOrphaned && (row.secret.canCleanupOrphan || row.secret.canManage),
+              );
+              return (
+                <>
+                  {canManageSecret ? (
+                    <DropdownMenuItem onSelect={() => openRotateSecret(row.secret)}>
+                      <RefreshCw className="h-4 w-4" />
+                      {rotateActionLabel(row.secret)}
+                    </DropdownMenuItem>
+                  ) : null}
+                  {canManageSecret || canCleanupOrphan ? (
+                    <>
+                      <DropdownMenuSeparator />
+                      {(canManageSecret || row.secret.status === "active") ? (
+                        <DropdownMenuItem
+                          disabled={statusMutation.isPending}
+                          onSelect={() =>
+                            statusMutation.mutate({
+                              id: row.secret.id,
+                              status: row.secret.status === "active" ? "disabled" : "active",
+                            })
+                          }
+                        >
+                          {row.secret.status === "active" ? <Ban className="h-4 w-4" /> : <CheckCircle2 className="h-4 w-4" />}
+                          {row.secret.status === "active" ? "Disable" : "Enable"}
+                        </DropdownMenuItem>
+                      ) : null}
+                      {(canManageSecret || row.secret.status !== "archived") ? (
+                        <DropdownMenuItem
+                          disabled={statusMutation.isPending}
+                          onSelect={() =>
+                            statusMutation.mutate({
+                              id: row.secret.id,
+                              status: row.secret.status === "archived" ? "active" : "archived",
+                            })
+                          }
+                        >
+                          {row.secret.status === "archived" ? (
+                            <ArchiveRestore className="h-4 w-4" />
+                          ) : (
+                            <Archive className="h-4 w-4" />
+                          )}
+                          {row.secret.status === "archived" ? "Restore" : "Archive"}
+                        </DropdownMenuItem>
+                      ) : null}
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem variant="destructive" onSelect={() => setDeleteConfirm(row.secret)}>
+                        <Trash2 className="h-4 w-4" /> Delete secret
+                      </DropdownMenuItem>
+                    </>
+                  ) : null}
+                </>
+              );
+            })()
           ) : (
             <>
               <DropdownMenuItem
@@ -2159,6 +2260,7 @@ export function Secrets() {
     return (
       <SecretProvidedBy
         perUser={row.kind === "user"}
+        secret={row.kind === "company" ? row.secret : undefined}
         coverage={
           row.kind === "user" ? (
             <CoverageInline companyId={selectedCompanyId!} definitionId={row.definition.id} coverage={row.definition.coverage} compact />
@@ -2240,6 +2342,9 @@ export function Secrets() {
     statusFilter !== "current"
       ? { label: statusFilter === "archived" ? "Archived" : "Disabled", clear: () => setStatusFilter("current") }
       : null,
+    includeOrphaned
+      ? { label: "Including orphaned restricted secrets", clear: () => setIncludeOrphaned(false) }
+      : null,
   ].filter((chip): chip is { label: string; clear: () => void } => chip !== null);
   const noTeamRows = folderRows.length === 0 && secretRows.length === 0;
 
@@ -2279,6 +2384,22 @@ export function Secrets() {
                 <DropdownMenuItem onSelect={() => openImportFromVault()} data-testid="import-from-vault-button">
                   <Cloud className="h-4 w-4" /> Import from a vault
                 </DropdownMenuItem>
+                {isCompanyAdmin ? (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      onSelect={() => {
+                        setActiveTab("secrets");
+                        setIncludeOrphaned((current) => !current);
+                      }}
+                    >
+                      <AlertTriangle className="h-4 w-4" />
+                      {includeOrphaned
+                        ? "Hide orphaned restricted secrets"
+                        : "Show orphaned restricted secrets"}
+                    </DropdownMenuItem>
+                  </>
+                ) : null}
               </DropdownMenuContent>
             </DropdownMenu>
             <Button data-toolbar-primary onClick={openCreateSecret} size="sm">
@@ -2413,7 +2534,7 @@ export function Secrets() {
             </div>
           ) : null}
           <div className="flex flex-1 flex-col">
-            {secretsView.kind === "error" || userDefinitionsView.kind === "error" ? (
+            {secretsView.kind === "error" || (userDefinitionsView.kind === "error" && !userDefinitionsForbidden) ? (
               <div className="py-4">
                 <QueryErrorState
                   error={secretsView.kind === "error" ? secretsQuery.error : userDefinitionsQuery.error}
@@ -2488,7 +2609,7 @@ export function Secrets() {
                         className="grid grid-cols-(--gtc-54) items-center gap-3 border-b border-border px-3 py-2 text-xs font-medium text-muted-foreground"
                       >
                         <div role="columnheader">Name</div>
-                        <div role="columnheader">Provided by</div>
+                        <div role="columnheader">Access</div>
                         <div role="columnheader">Used by</div>
                         <div role="columnheader">Updated</div>
                         <div role="columnheader" className="sr-only">Actions</div>
@@ -2642,10 +2763,12 @@ export function Secrets() {
                   </Button>
                 </div>
                 <div className="flex items-center gap-2">
-                  <Button variant="outline" size="sm" onClick={() => openRotateSecret(selectedSecret)}>
-                    <RefreshCw className="mr-1 h-3.5 w-3.5" />
-                    {rotateActionLabel(selectedSecret)}
-                  </Button>
+                  {selectedSecret.canManage !== false && !selectedSecret.isOrphaned ? (
+                    <Button variant="outline" size="sm" onClick={() => openRotateSecret(selectedSecret)}>
+                      <RefreshCw className="mr-1 h-3.5 w-3.5" />
+                      {rotateActionLabel(selectedSecret)}
+                    </Button>
+                  ) : null}
                   <DropdownMenu>
                     <DropdownMenuTrigger asChild>
                       <Button variant="ghost" size="icon-sm" aria-label={`More actions for ${selectedSecret.name}`}>
@@ -2656,43 +2779,52 @@ export function Secrets() {
                       <DropdownMenuItem onSelect={copyDetailLink}>
                         <Link2 className="h-4 w-4" /> Copy link
                       </DropdownMenuItem>
-                      <DropdownMenuSeparator />
-                      <DropdownMenuItem
-                        disabled={statusMutation.isPending}
-                        onSelect={() =>
-                          statusMutation.mutate({
-                            id: selectedSecret.id,
-                            status: selectedSecret.status === "active" ? "disabled" : "active",
-                          })
-                        }
-                      >
-                        {selectedSecret.status === "active" ? (
-                          <Ban className="h-4 w-4" />
-                        ) : (
-                          <CheckCircle2 className="h-4 w-4" />
-                        )}
-                        {selectedSecret.status === "active" ? "Disable" : "Enable"}
-                      </DropdownMenuItem>
-                      <DropdownMenuItem
-                        disabled={statusMutation.isPending}
-                        onSelect={() =>
-                          statusMutation.mutate({
-                            id: selectedSecret.id,
-                            status: selectedSecret.status === "archived" ? "active" : "archived",
-                          })
-                        }
-                      >
-                        {selectedSecret.status === "archived" ? (
-                          <ArchiveRestore className="h-4 w-4" />
-                        ) : (
-                          <Archive className="h-4 w-4" />
-                        )}
-                        {selectedSecret.status === "archived" ? "Restore" : "Archive"}
-                      </DropdownMenuItem>
-                      <DropdownMenuSeparator />
-                      <DropdownMenuItem variant="destructive" onSelect={() => setDeleteConfirm(selectedSecret)}>
-                        <Trash2 className="h-4 w-4" /> Delete secret
-                      </DropdownMenuItem>
+                      {(selectedSecret.canManage !== false ||
+                        Boolean(selectedSecret.isOrphaned && selectedSecret.canCleanupOrphan)) ? (
+                        <>
+                          <DropdownMenuSeparator />
+                          {(!selectedSecret.isOrphaned || selectedSecret.status === "active") ? (
+                            <DropdownMenuItem
+                              disabled={statusMutation.isPending}
+                              onSelect={() =>
+                                statusMutation.mutate({
+                                  id: selectedSecret.id,
+                                  status: selectedSecret.status === "active" ? "disabled" : "active",
+                                })
+                              }
+                            >
+                              {selectedSecret.status === "active" ? (
+                                <Ban className="h-4 w-4" />
+                              ) : (
+                                <CheckCircle2 className="h-4 w-4" />
+                              )}
+                              {selectedSecret.status === "active" ? "Disable" : "Enable"}
+                            </DropdownMenuItem>
+                          ) : null}
+                          {(!selectedSecret.isOrphaned || selectedSecret.status !== "archived") ? (
+                            <DropdownMenuItem
+                              disabled={statusMutation.isPending}
+                              onSelect={() =>
+                                statusMutation.mutate({
+                                  id: selectedSecret.id,
+                                  status: selectedSecret.status === "archived" ? "active" : "archived",
+                                })
+                              }
+                            >
+                              {selectedSecret.status === "archived" ? (
+                                <ArchiveRestore className="h-4 w-4" />
+                              ) : (
+                                <Archive className="h-4 w-4" />
+                              )}
+                              {selectedSecret.status === "archived" ? "Restore" : "Archive"}
+                            </DropdownMenuItem>
+                          ) : null}
+                          <DropdownMenuSeparator />
+                          <DropdownMenuItem variant="destructive" onSelect={() => setDeleteConfirm(selectedSecret)}>
+                            <Trash2 className="h-4 w-4" /> Delete secret
+                          </DropdownMenuItem>
+                        </>
+                      ) : null}
                     </DropdownMenuContent>
                   </DropdownMenu>
                 </div>
@@ -2705,10 +2837,19 @@ export function Secrets() {
                       : "Archived secrets are not given to agents and stay out of the list."}
                   </p>
                 ) : null}
-                <AgentAccessSection
+                <SecretDetailAccessSection
                   companyId={selectedCompanyId}
-                  reference={selectedSecretAccessReference!}
+                  secret={selectedSecret}
+                  defaultEnvKey={envKeyFromSecretName(secretLeafName(selectedSecret.name))}
+                  agents={agentsQuery.data ?? EMPTY_AGENTS}
+                  onInvalidated={(id) => invalidateAll([id])}
                 />
+                {!selectedSecretIsCleanupOnlyOrphan ? (
+                  <AgentAccessSection
+                    companyId={selectedCompanyId}
+                    reference={selectedSecretAccessReference!}
+                  />
+                ) : null}
                 {otherSecretUses.length > 0 ? (
                   <DetailSection title="Also set in">
                     <SecretUsageTab loading={false} bindings={otherSecretUses} />
@@ -2988,7 +3129,7 @@ export function Secrets() {
                     {
                       value: "company",
                       title: "Organization",
-                      description: "One value, shared by every agent you choose.",
+                      description: "One stored value, restricted or open to the company.",
                       icon: <Building2 className="h-4 w-4" />,
                     },
                     {
@@ -3181,7 +3322,27 @@ export function Secrets() {
               </p>
             ) : null}
 
-            {!editingDefinition ? (
+            {!editingDefinition && secretValueProvider === "company" ? (
+              <CreateSecretAccessSection
+                companyId={selectedCompanyId}
+                secretName={createForm.name}
+                envKey={createEnvKey}
+                agents={agentsQuery.data ?? EMPTY_AGENTS}
+                agentsLoading={agentsQuery.isPending}
+                visibility={createVisibility}
+                onVisibilityChange={setCreateVisibility}
+                draftEntities={createAccessEntities}
+                onDraftEntitiesChange={setCreateAccessEntities}
+                draftTeamEnvDelivery={createTeamEnvDelivery}
+                onToggleTeamEnvDelivery={(teamId, deliver) =>
+                  setCreateTeamEnvDelivery((current) => ({ ...current, [teamId]: deliver }))
+                }
+                openAgentIds={createAgentIds}
+                onOpenAgentIdsChange={setCreateAgentIds}
+                disabled={createMutation.isPending}
+                accessError={createAttempted ? createAccessError : null}
+              />
+            ) : !editingDefinition ? (
               <div className="flex flex-col gap-1.5">
                 <p className="text-sm font-medium">
                   Agents that can use it <span className="font-normal text-muted-foreground">(optional)</span>
@@ -4689,7 +4850,7 @@ function SecretDetailsTab({
   );
   return (
     <dl className="flex flex-col text-sm">
-      <DetailRow label="Provided by">Organization</DetailRow>
+      <DetailRow label="Access">{formatSecretAccessSummary(secret).label}</DetailRow>
       <DetailRow label={linked ? "Linked from" : "Stored in"}>
         {onManageVaults ? (
           <button type="button" className="text-left hover:underline" onClick={onManageVaults}>

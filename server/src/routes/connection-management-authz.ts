@@ -175,12 +175,17 @@ export function connectionManagementGuard(db: Db, purpose: "tool" | "chat" | "ai
         const [secret] = await lookup(`secret:${String(ref.secretId)}`, () => db.select().from(companySecrets).where(eq(companySecrets.id, uuid(ref.secretId))));
         bindCompany(secret);
         if (secret.deletedAt || secret.status !== "active" || (secret.scope === "user" && secret.ownerUserId !== userId)) throw forbidden("Credential binding is unavailable to the responsible user");
-        if (secret.scope === "team" && secret.ownerTeamId) {
-          const userTeams = userId ? await getActorTeamIds(db, secret.companyId, "user", userId) : [];
-          if (!userTeams.includes(secret.ownerTeamId)) throw forbidden("Credential binding is unavailable to the responsible user");
+        if (secret.visibility === "private" || secret.scope === "team" || secret.scope === "restricted") {
+          const { evaluateUserSecretAccess, isAgentAuthorizedForRestrictedSecret } = await import("../services/secret-access.js");
+          const userAccess = await evaluateUserSecretAccess(db, secret, userId);
+          if (!userAccess.allowed) {
+            throw forbidden("Credential binding is unavailable to the responsible user");
+          }
           if (req.actor.type === "agent" && req.actor.agentId) {
-            const agentTeams = await getActorTeamIds(db, secret.companyId, "agent", req.actor.agentId);
-            if (!agentTeams.includes(secret.ownerTeamId)) throw forbidden("Credential binding is unavailable to this agent");
+            const agentAllowed = await isAgentAuthorizedForRestrictedSecret(db, secret.companyId, secret, req.actor.agentId);
+            if (!agentAllowed) {
+              throw forbidden("Credential binding is unavailable to this agent");
+            }
           }
         }
       }

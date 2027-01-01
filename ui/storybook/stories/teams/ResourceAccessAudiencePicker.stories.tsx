@@ -219,3 +219,74 @@ export const ReadOnlyDowngradedState: Story = {
     />
   ),
 };
+
+export const SecretAccessPermissions: Story = {
+  args: {
+    ...baseArgs,
+    resourceName: "X_API_TOKEN",
+    accessLevelOptions: [
+      { value: "use", label: "Can use" },
+      { value: "manage", label: "Can manage" },
+    ],
+    defaultInviteLevel: "use",
+    lockAgentAccessLevel: "use",
+  },
+  render: () => {
+    function SecretShareDemo() {
+      const [open, setOpen] = useState(true);
+      const [value, setValue] = useState<ResourceAccessValue>({
+        visibility: "private",
+        entities: [
+          {
+            id: "user:user-dotta",
+            entityType: "user",
+            entityId: "user-dotta",
+            displayName: "Dotta (you)",
+            isOwner: true,
+            ownerLabel: "Owner · Can manage",
+            accessLevel: "manage",
+          },
+          {
+            id: "team:team-sales",
+            entityType: "team",
+            entityId: "team-sales",
+            displayName: "Growth",
+            memberCount: 5,
+            accessLevel: "use",
+          },
+          {
+            id: "agent:agent-mayer",
+            entityType: "agent",
+            entityId: "agent-mayer",
+            displayName: "Mayer",
+            isSharedAgent: true,
+            accessLevel: "use",
+          },
+        ],
+      });
+      return (
+        <div className="min-h-80 p-4">
+          <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
+            Share X_API_TOKEN
+          </Button>
+          <ResourceShareDialog
+            open={open}
+            onOpenChange={setOpen}
+            resourceName="X_API_TOKEN"
+            candidates={resourceAccessCandidatesFixture}
+            value={value}
+            onChange={setValue}
+            accessLevelOptions={[
+              { value: "use", label: "Can use" },
+              { value: "manage", label: "Can manage" },
+            ]}
+            defaultInviteLevel="use"
+            lockAgentAccessLevel="use"
+            sharedAgentWarning="This shared agent won't receive this secret when working for unauthorized people, but files or notes it writes in a shared workspace could persist across runs."
+          />
+        </div>
+      );
+    }
+    return <SecretShareDemo />;
+  },
+};

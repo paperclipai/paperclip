@@ -14,6 +14,8 @@ export const companySecrets = pgTable(
     id: uuid("id").primaryKey().defaultRandom(),
     companyId: uuid("company_id").notNull().references(() => companies.id),
     scope: text("scope").notNull().default("company"),
+    visibility: text("visibility").notNull().default("open"),
+    privacyOwnerUserId: text("privacy_owner_user_id"),
     systemPurpose: text("system_purpose"),
     ownerUserId: text("owner_user_id"),
     ownerAgentId: uuid("owner_agent_id"),
@@ -43,6 +45,9 @@ export const companySecrets = pgTable(
   (table) => ({
     companyIdx: index("company_secrets_company_idx").on(table.companyId),
     companyScopeIdx: index("company_secrets_company_scope_idx").on(table.companyId, table.scope),
+    companyVisibilityIdx: index("company_secrets_company_visibility_idx")
+      .on(table.companyId, table.visibility)
+      .concurrently(),
     companyOwnerIdx: index("company_secrets_company_owner_idx").on(table.companyId, table.ownerUserId),
     companyOwnerTeamIdx: index("company_secrets_company_owner_team_idx")
       .on(table.companyId, table.ownerTeamId)
@@ -66,16 +71,43 @@ export const companySecrets = pgTable(
     companyKeyUq: uniqueIndex("company_secrets_company_key_uq")
       .on(table.companyId, table.key)
       .where(sql`${table.scope} = 'company' and ${table.deletedAt} is null`),
+    privateTeamNameUq: uniqueIndex("company_secrets_private_team_name_uq")
+      .on(table.companyId, table.ownerTeamId, table.name)
+      .where(sql`${table.scope} = 'restricted' and ${table.visibility} = 'private' and ${table.ownerTeamId} is not null and ${table.deletedAt} is null`)
+      .concurrently(),
+    privateTeamKeyUq: uniqueIndex("company_secrets_private_team_key_uq")
+      .on(table.companyId, table.ownerTeamId, table.key)
+      .where(sql`${table.scope} = 'restricted' and ${table.visibility} = 'private' and ${table.ownerTeamId} is not null and ${table.deletedAt} is null`)
+      .concurrently(),
+    privateOwnerNameUq: uniqueIndex("company_secrets_private_owner_name_uq")
+      .on(table.companyId, table.privacyOwnerUserId, table.name)
+      .where(sql`${table.scope} = 'restricted' and ${table.visibility} = 'private' and ${table.ownerTeamId} is null and ${table.privacyOwnerUserId} is not null and ${table.deletedAt} is null`)
+      .concurrently(),
+    privateOwnerKeyUq: uniqueIndex("company_secrets_private_owner_key_uq")
+      .on(table.companyId, table.privacyOwnerUserId, table.key)
+      .where(sql`${table.scope} = 'restricted' and ${table.visibility} = 'private' and ${table.ownerTeamId} is null and ${table.privacyOwnerUserId} is not null and ${table.deletedAt} is null`)
+      .concurrently(),
     userDefinitionOwnerUq: uniqueIndex("company_secrets_user_definition_owner_uq")
       .on(table.companyId, table.userSecretDefinitionId, table.ownerUserId)
       .where(sql`${table.scope} = 'user' and ${table.deletedAt} is null`),
+    visibilityCheck: check(
+      "company_secrets_visibility_check",
+      sql`${table.visibility} in ('open', 'private')`,
+    ),
     scopeShapeCheck: check(
       "company_secrets_scope_shape_check",
       sql`(
         ${table.scope} = 'company'
+        and ${table.visibility} = 'open'
         and ${table.ownerUserId} is null
         and ${table.userSecretDefinitionId} is null
         and ${table.ownerAgentId} is null and ${table.ownerProjectId} is null and ${table.ownerPluginId} is null and ${table.ownerTeamId} is null
+      ) or (
+        ${table.scope} = 'restricted'
+        and ${table.visibility} = 'private'
+        and ${table.ownerUserId} is null
+        and ${table.userSecretDefinitionId} is null
+        and ${table.ownerAgentId} is null and ${table.ownerProjectId} is null and ${table.ownerPluginId} is null
       ) or (
         ${table.scope} = 'user'
         and ${table.ownerUserId} is not null

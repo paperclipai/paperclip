@@ -1,7 +1,12 @@
 import { eq } from "drizzle-orm";
 import { agents, type Db } from "@paperclipai/db";
 import { agentHarnessType } from "@paperclipai/shared";
-import { collectSecretRefs, collectUserSecretRefs, syncAgentAdapterEnvBindings } from "./agent-secret-bindings.js";
+import {
+  collectAdapterSecretRefIds,
+  collectSecretRefs,
+  collectUserSecretRefs,
+  syncAgentAdapterEnvBindings,
+} from "./agent-secret-bindings.js";
 import { logActivity } from "./activity-log.js";
 import { claudeOAuthBindingsMatchExactly, claudeOAuthClaimRejectedError,
   CLAUDE_LOCAL_ADAPTER_TYPE, readClaudeOAuthBinding, secretService, type ClaudeOAuthBindingInvariantDecision } from "./secrets.js";
@@ -17,11 +22,17 @@ export function agentCredentialService(db: Db) {
     actor: RevisionMetadata = {},
   ) {
     const scopedSecretsSvc = dbClient === db ? secretsSvc : secretService(dbClient);
+    const bindingActor =
+      actor.createdByUserId || actor.createdByAgentId
+        ? { userId: actor.createdByUserId ?? null, agentId: actor.createdByAgentId ?? null }
+        : undefined;
     await syncAgentAdapterEnvBindings({
       secretsSvc: scopedSecretsSvc,
       companyId: agent.companyId,
       agentId: agent.id,
       adapterConfig: agent.adapterConfig,
+      actor: bindingActor,
+      previouslyBoundSecretIds: collectAdapterSecretRefIds(previousAdapterConfig),
     });
     const previousRefs = new Set([
       ...collectSecretRefs(previousAdapterConfig).map((ref) => `secret:${ref.secretId}:${ref.configPath}`),

@@ -1170,4 +1170,72 @@ describe("awsSecretsManagerProvider", () => {
       },
     ]);
   });
+
+  it("disambiguates private Paperclip-managed AWS secret paths with a deterministic secretId suffix and deletes them cleanly", async () => {
+    const calls: Array<{ op: string; input: Record<string, unknown> }> = [];
+    const expectedName = "paperclip/prod-use1/company-1/x-api-token--f34668d1";
+    const expectedArn = `arn:aws:secretsmanager:us-east-1:123456789012:secret:${expectedName}-AbCdEf`;
+    const provider = createAwsSecretsManagerProvider({
+      config: {
+        region: "us-east-1",
+        endpoint: "https://secretsmanager.us-east-1.amazonaws.com",
+        deploymentId: "prod-use1",
+        prefix: "paperclip",
+        kmsKeyId: "arn:aws:kms:us-east-1:123456789012:key/test",
+        environmentTag: "production",
+        providerOwnerTag: "paperclip",
+        deleteRecoveryWindowDays: 30,
+      },
+      gateway: {
+        async createSecret(input) {
+          calls.push({ op: "createSecret", input });
+          return {
+            ARN: expectedArn,
+            VersionId: "aws-private-v1",
+          };
+        },
+        async putSecretValue(input) {
+          calls.push({ op: "putSecretValue", input });
+          return { ARN: expectedArn, VersionId: "aws-private-v2" };
+        },
+        async getSecretValue() {
+          return { SecretString: "x-private-val", VersionId: "aws-private-v1" };
+        },
+        async deleteSecret(input) {
+          calls.push({ op: "deleteSecret", input });
+          return {};
+        },
+      },
+    });
+
+    const context = {
+      companyId: "company-1",
+      secretId: "f34668d1-5d7a-49ee-9f3f-44b478f71c60",
+      secretKey: "x-api-token",
+      secretName: "X_API_TOKEN",
+      visibility: "private" as const,
+      version: 1,
+    };
+
+    const created = await provider.createSecret({
+      value: "x-private-val",
+      context,
+    });
+    expect(created.externalRef).toBe(expectedArn);
+    expect(calls[0]).toMatchObject({
+      op: "createSecret",
+      input: expect.objectContaining({ Name: expectedName }),
+    });
+
+    await provider.deleteOrArchive({
+      mode: "delete",
+      externalRef: expectedArn,
+      material: created.material,
+      context,
+    });
+    expect(calls[1]).toMatchObject({
+      op: "deleteSecret",
+      input: expect.objectContaining({ SecretId: expectedArn }),
+    });
+  });
 });

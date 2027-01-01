@@ -81,7 +81,12 @@ interface CachedAwsCredentialProvider {
   pending: Promise<AwsCredentialIdentity> | null;
 }
 
-type ManagedSecretNamespaceContext = Pick<SecretProviderWriteContext, "companyId" | "secretKey">;
+type ManagedSecretNamespaceContext = {
+  companyId: string;
+  secretKey: string;
+  secretId?: string;
+  visibility?: "open" | "private";
+};
 
 const awsCredentialProviders = new Map<string, CachedAwsCredentialProvider>();
 
@@ -437,7 +442,7 @@ function sanitizePathSegment(input: string) {
     .replace(/^\/+|\/+$/g, "");
 }
 
-function buildManagedSecretName(
+function buildManagedSecretBaseName(
   config: AwsSecretsManagerConfig,
   context: ManagedSecretNamespaceContext | undefined,
 ) {
@@ -452,6 +457,20 @@ function buildManagedSecretName(
   ]
     .filter(Boolean)
     .join("/");
+}
+
+function buildManagedSecretName(
+  config: AwsSecretsManagerConfig,
+  context: ManagedSecretNamespaceContext | undefined,
+) {
+  const baseName = buildManagedSecretBaseName(config, context);
+  if (context?.visibility === "private" && context.secretId) {
+    const shortId = context.secretId.replace(/-/g, "").slice(0, 8).toLowerCase();
+    if (shortId) {
+      return `${baseName}--${shortId}`;
+    }
+  }
+  return baseName;
 }
 
 function buildManagedSecretId(
@@ -477,9 +496,12 @@ function isManagedSecretRefForContext(
   externalRef: string | null | undefined,
 ) {
   if (!externalRef?.trim()) return false;
-  const expectedName = buildManagedSecretName(config, context);
+  const expectedBaseName = buildManagedSecretBaseName(config, context);
   const actualName = extractAwsSecretName(externalRef);
-  return new RegExp(`^${escapeRegExp(expectedName)}(?:-[A-Za-z0-9]{6})?$`).test(actualName);
+  if (new RegExp(`^${escapeRegExp(expectedBaseName)}(?:--[0-9a-f]{8})?(?:-[A-Za-z0-9]{6})?$`).test(actualName)) {
+    return true;
+  }
+  return false;
 }
 
 function isManagedSecretNamespaceRef(

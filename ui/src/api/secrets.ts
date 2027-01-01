@@ -6,12 +6,17 @@ import type {
   RemoteSecretImportPreviewResult,
   RemoteSecretImportResult,
   SecretAccessEvent,
+  SecretAccessLevel,
+  SecretAccessResponse,
+  SecretAccessSubjectType,
   SecretManagedMode,
   SecretProvider,
   SecretProviderConfigStatus,
   SecretProviderConfigHealthResponse,
   SecretProviderDescriptor,
+  SecretScope,
   SecretStatus,
+  SecretVisibility,
   SecretProposalView,
   SecretProposalStatus,
   ApproveSecretProposalInput,
@@ -70,6 +75,19 @@ export interface UpsertMyUserSecretInput {
 export interface CreateSecretInput {
   name: string;
   key?: string;
+  scope?: SecretScope;
+  visibility?: SecretVisibility;
+  ownerTeamId?: string | null;
+  accessMembers?: Array<{
+    subjectType: SecretAccessSubjectType;
+    subjectId: string;
+    accessLevel?: SecretAccessLevel;
+  }>;
+  teamBindings?: Array<{
+    teamId: string;
+    envKey: string;
+    required?: boolean;
+  }>;
   provider?: SecretProvider;
   managedMode?: SecretManagedMode;
   value?: string | null;
@@ -95,6 +113,8 @@ export interface UpdateSecretInput {
   name?: string;
   key?: string;
   status?: SecretStatus;
+  visibility?: SecretVisibility;
+  ownerTeamId?: string | null;
   description?: string | null;
   externalRef?: string | null;
   providerMetadata?: Record<string, unknown> | null;
@@ -152,10 +172,13 @@ export interface SecretProviderConfigDiscoveryPreviewInput {
 }
 
 export const secretsApi = {
-  list: (companyId: string, options?: RequestOptions) =>
-    options
-      ? api.get<CompanySecret[]>(`/companies/${companyId}/secrets`, options)
-      : api.get<CompanySecret[]>(`/companies/${companyId}/secrets`),
+  list: (companyId: string, options?: RequestOptions & { includeOrphaned?: boolean }) => {
+    const path = options?.includeOrphaned
+      ? `/companies/${companyId}/secrets?includeOrphaned=true`
+      : `/companies/${companyId}/secrets`;
+    const reqOptions = options?.signal ? { signal: options.signal } : undefined;
+    return reqOptions ? api.get<CompanySecret[]>(path, reqOptions) : api.get<CompanySecret[]>(path);
+  },
   providers: (companyId: string) =>
     api.get<SecretProviderDescriptor[]>(`/companies/${companyId}/secret-providers`),
   providerHealth: (companyId: string) =>
@@ -196,6 +219,31 @@ export const secretsApi = {
     api.patch<CompanySecret>(`/secrets/${id}`, { status: "archived" satisfies SecretStatus }),
   remove: (id: string) => api.delete<{ ok: true }>(`/secrets/${id}`),
   usage: (id: string) => api.get<SecretUsageResponse>(`/secrets/${id}/usage`),
+  access: (id: string, options?: RequestOptions) =>
+    options
+      ? api.get<SecretAccessResponse>(`/secrets/${id}/access`, options)
+      : api.get<SecretAccessResponse>(`/secrets/${id}/access`),
+  addAccessMember: (
+    id: string,
+    data: {
+      subjectType: SecretAccessSubjectType;
+      subjectId: string;
+      accessLevel?: SecretAccessLevel;
+    },
+  ) => api.post<SecretAccessResponse>(`/secrets/${id}/access`, data),
+  updateAccessMember: (
+    id: string,
+    memberId: string,
+    data: { accessLevel: SecretAccessLevel },
+  ) => api.patch<SecretAccessResponse>(`/secrets/${id}/access/${memberId}`, data),
+  removeAccessMember: (id: string, memberId: string) =>
+    api.delete<SecretAccessResponse>(`/secrets/${id}/access/${memberId}`),
+  addTeamBinding: (
+    id: string,
+    data: { teamId: string; envKey: string; required?: boolean },
+  ) => api.post<SecretAccessResponse>(`/secrets/${id}/team-bindings`, data),
+  removeTeamBinding: (id: string, bindingId: string) =>
+    api.delete<SecretAccessResponse>(`/secrets/${id}/team-bindings/${bindingId}`),
   accessEvents: (id: string) => api.get<SecretAccessEvent[]>(`/secrets/${id}/access-events`),
 
   // --- User-specific secrets ---------------------------------------------

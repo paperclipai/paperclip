@@ -102,6 +102,7 @@ const ACCESS_LEVEL_LABELS: Record<ResourceAccessLevel, string> = {
   view: "Can view",
   edit: "Can edit",
   manage: "Can manage",
+  use: "Can use",
 };
 
 function StatCell({

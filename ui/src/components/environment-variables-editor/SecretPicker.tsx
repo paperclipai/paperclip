@@ -1,6 +1,6 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { useCallback, useMemo, useState } from "react";
-import { CornerUpLeft, Folder, KeyRound, Plus } from "lucide-react";
+import { CornerUpLeft, Folder, KeyRound, Lock, Plus } from "lucide-react";
 import type { CompanySecret, SecretStatus } from "@paperclipai/shared";
 import {
   SearchableSelect,
@@ -177,8 +177,8 @@ export function SecretPicker({
           {
             key: `missing-${secretId}`,
             value: secretId,
-            label: `Missing secret (${secretId.slice(0, 8)}…)`,
-            title: `Missing secret (${secretId})`,
+            label: "Restricted or unavailable secret",
+            title: "Restricted to authorized people, agents, or teams, or no longer available",
             missing: true,
             disabled: true,
           },
@@ -270,16 +270,20 @@ export function SecretPicker({
         if (option.missing) {
           return (
             <span className="flex w-full min-w-0 items-center gap-1.5 text-destructive">
-              <KeyRound className="size-3.5 shrink-0" />
+              <Lock className="size-3.5 shrink-0" />
               <span className="min-w-0 flex-1 truncate">{option.label}</span>
             </span>
           );
         }
         const nonActive = option.status && option.status !== "active";
+        const isRestricted = option.secret?.visibility === "private" || option.secret?.scope === "team";
         return (
           <span className="flex w-full min-w-0 items-center gap-1.5" title={option.title}>
             <KeyRound className={cn("size-3.5 shrink-0", nonActive ? uiStyle("text-amber-600", "text-warning") : "text-muted-foreground")} />
             <span className="min-w-0 flex-1 truncate">{option.label}</span>
+            {isRestricted ? (
+              <Lock className="size-3 shrink-0 text-muted-foreground" aria-label="Restricted secret" />
+            ) : null}
             {nonActive ? <span className={uiStyle("text-amber-600", "text-warning")}>({option.status})</span> : null}
           </span>
         );

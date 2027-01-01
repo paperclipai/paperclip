@@ -109,7 +109,10 @@ Naming convention for Paperclip-managed secrets:
 
 ```text
 paperclip/{deploymentId}/{companyId}/{secretKey}
+paperclip/{deploymentId}/{companyId}/{secretKey}--{secretIdPrefix8}   # visibility = 'private'
 ```
+
+Restricted (`visibility = 'private'`) Paperclip-managed secrets append `--<first 8 hex characters of secret UUID>` to `{secretKey}` so separate individuals or teams in the same company can each store a private secret with the same logical name without colliding on the remote AWS Secrets Manager ARN.
 
 Tag set for Paperclip-managed secrets:
 

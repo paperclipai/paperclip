@@ -4,11 +4,18 @@ import { and, eq, inArray, ne, sql } from "drizzle-orm";
 
 export function mergeExecutionEnv<T>(scopes: {
   environment: Record<string, T>;
+  team?: Record<string, T>;
   agent: Record<string, T>;
   project: Record<string, T>;
   routine: Record<string, T>;
 }): Record<string, T> {
-  return { ...scopes.environment, ...scopes.agent, ...scopes.project, ...scopes.routine };
+  return {
+    ...scopes.environment,
+    ...(scopes.team ?? {}),
+    ...scopes.agent,
+    ...scopes.project,
+    ...scopes.routine,
+  };
 }
 
 type RoutineExecutionOrigin = { originKind: string | null; originId: string | null; originRunId: string | null };
