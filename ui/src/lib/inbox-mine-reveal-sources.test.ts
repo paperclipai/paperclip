@@ -36,6 +36,24 @@ describe("Mine reveal sources", () => {
     expect(readMineRevealSources(sources, "user-1", "company-1")).toBe(sources);
   });
 
+  it("keeps the dismissals of shared messages, so an archived share stays hidden while saved values stand in", () => {
+    const sources = buildMineRevealSources({
+      userId: "user-1", companyId: "company-1", approvals: [], joinRequests: [],
+      dismissals: [dismissal("share:share-1"), dismissal("approval:gone"), dismissal("share:share-2")],
+      failedRunIds: [],
+    });
+    expect(sources.dismissals.map((entry) => entry.itemKey)).toEqual(["share:share-1", "share:share-2"]);
+  });
+
+  it("keeps the dismissals of conversations, so an archived conversation stays hidden while saved values stand in", () => {
+    const sources = buildMineRevealSources({
+      userId: "user-1", companyId: "company-1", approvals: [], joinRequests: [],
+      dismissals: [dismissal("dm:user-2"), dismissal("run:other"), dismissal("dm:user-3")],
+      failedRunIds: [],
+    });
+    expect(sources.dismissals.map((entry) => entry.itemKey)).toEqual(["dm:user-2", "dm:user-3"]);
+  });
+
   it("replaces an oversized record with an empty incomplete one that never answers the reveal", () => {
     const big = "x".repeat(MINE_REVEAL_SOURCES_MAX_BYTES);
     const sources = buildMineRevealSources({
