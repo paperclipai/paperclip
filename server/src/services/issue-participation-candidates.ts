@@ -21,6 +21,7 @@ import {
   nonNegativeIntSqlLiteral,
   positiveIntSqlLiteral,
 } from "./issue-participation-cutoff.js";
+import { buildUnreadParticipationBaseCtesSql } from "./issue-unread-participation-ctes.js";
 
 /**
  * Local inbox audit actions that do not count as canonical task activity when
@@ -455,6 +456,7 @@ export async function selectParticipationCandidates(
   params: {
     companyId: string;
     touchedByUserId: string;
+    unreadOnly?: boolean;
     inboxArchivedByUserId?: string;
     baseConditions: SQL[];
     priorityOrder: SQL;
@@ -467,6 +469,7 @@ export async function selectParticipationCandidates(
   const {
     companyId,
     touchedByUserId,
+    unreadOnly = false,
     inboxArchivedByUserId,
     baseConditions,
     priorityOrder,
@@ -509,7 +512,17 @@ export async function selectParticipationCandidates(
   const offsetClause = offset > 0 ? sql`OFFSET ${nonNegativeIntSqlLiteral(offset)}` : sql``;
   const limitOffsetClause = sql`${limitClause} ${offsetClause}`;
 
-  const baseCtes = sql`
+  const baseCtes = unreadOnly
+    ? buildUnreadParticipationBaseCtesSql({
+        companyId,
+        touchedByUserId,
+        inboxArchivedByUserId,
+        usePgInputIsValid,
+        archiveCte,
+        baseConditions,
+        priorityOrder,
+      })
+    : sql`
     direct_issue_participants AS MATERIALIZED (
       SELECT DISTINCT id, id::text AS id_text FROM (
         SELECT ${issues.id} AS id

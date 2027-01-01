@@ -40,6 +40,7 @@ import { measureRunPhase } from "./execution-preparation-timing.js";
 import { automaticReadRecoveryCleanupCondition, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
 import { ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS, inboxArchiveReactivatedCondition } from "./issue-participation-candidates.js";
 import { selectIssueListCandidatePage } from "./issue-list-candidates.js";
+import { countUnreadParticipationCandidates } from "./issue-unread-participation-ctes.js";
 import {
   ISSUE_BATCH_CHUNK_CONCURRENCY,
   mapWithConcurrency,
@@ -10679,12 +10680,11 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           inboxVisibleForUserCondition(companyId, inboxArchivedByUserId),
         );
       }
-      if (unreadForUserId) {
-        conditions.push(
-          unreadForUserCondition(companyId, unreadForUserId, undefined, {
-            alreadyTouched: participationCandidates && participationUserId === unreadForUserId,
-          }),
-        );
+      const participationUnreadOnly = Boolean(
+        participationCandidates && unreadForUserId && participationUserId === unreadForUserId,
+      );
+      if (unreadForUserId && !participationUnreadOnly) {
+        conditions.push(unreadForUserCondition(companyId, unreadForUserId));
       }
       if (filters?.projectId)
         conditions.push(eq(issues.projectId, filters.projectId));
@@ -10812,6 +10812,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         participantAgentId: filters?.participantAgentId,
         createdFromIssueId: filters?.createdFromIssueId,
         touchedByUserId: participationUserId,
+        unreadOnly: participationUnreadOnly,
         inboxArchivedByUserId,
         hasSearch,
         taskSearch,
@@ -11331,23 +11332,22 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       userId: string,
       status?: string | readonly string[],
     ) => {
-      const conditions = [
+      const conditions: SQL[] = [
         eq(issues.companyId, companyId),
         visibleIssueCondition(),
         nonPluginOperationIssueCondition(),
-        unreadForUserCondition(companyId, userId),
       ];
       const statuses = parseStatusFilter(status);
       if (statuses.length === 1) {
-        conditions.push(eq(issues.status, statuses[0]));
+        conditions.push(eq(issues.status, statuses[0]!));
       } else if (statuses.length > 1) {
         conditions.push(inArray(issues.status, statuses));
       }
-      const [row] = await db
-        .select({ count: sql<number>`count(*)` })
-        .from(issues)
-        .where(and(...conditions));
-      return Number(row?.count ?? 0);
+      return countUnreadParticipationCandidates(db, {
+        companyId,
+        touchedByUserId: userId,
+        baseConditions: conditions,
+      });
     },
 
     markRead: async (
