@@ -176,7 +176,12 @@ it("shares the cache directory scan limit across concurrent seed publishers", as
   for (let i = 0; i < 32; i++) await fs.mkdir(path.join(f.workspace, generation(i)), { recursive: true });
 
   const opendir = fs.opendir.bind(fs);
+  const readdir = fs.readdir.bind(fs);
   let active = 0, peak = 0;
+  vi.spyOn(fs, "readdir").mockImplementation(async (...args) => {
+    peak = Math.max(peak, ++active);
+    try { return await readdir(...args); } finally { active--; }
+  });
   vi.spyOn(fs, "opendir").mockImplementation(async (...args) => {
     peak = Math.max(peak, ++active);
     const dir = await opendir(...args);
@@ -193,7 +198,7 @@ it("shares the cache directory scan limit across concurrent seed publishers", as
   expect(await Promise.all([publish(32), publish(33)])).toEqual([true, true]);
   expect(active).toBe(0);
   expect(peak).toBeGreaterThan(1);
-  expect(peak).toBeLessThanOrEqual(24);
+  expect(peak).toBeLessThanOrEqual(20);
 });
 
 it("stops new workspace generations at capacity while retaining reusable and per-run seeds", async () => {
@@ -537,6 +542,36 @@ describe("eviction", () => {
     expect(published).toBe(true);
     if (hit) expect(await fs.readFile(hit.workspaceArchivePath, "utf8")).toBe("run recovery bytes");
     else await expect(fs.access(path.join(f.workspace, generation(1)))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("keeps a recently used seed if eviction cannot read its receipt", async () => {
+    const f = await fixture();
+    const options = { companyDirectory: f.company };
+    expect(await publishWorkspaceSeedGeneration(f.workspace, generation(1), f.seed, options)).toBe(true);
+    const directory = path.join(f.workspace, generation(1));
+    const old = new Date(Date.now() - 8 * DAY);
+    await fs.utimes(directory, old, old);
+    const lstat = fs.lstat.bind(fs);
+    const receipt = path.join(directory, "receipt.json");
+    const verify = async () => {
+      vi.spyOn(fs, "lstat").mockImplementation(async (...args: Parameters<typeof fs.lstat>) => {
+        if (args[0] === receipt) throw Object.assign(new Error("too many open files"), { code: "EMFILE" });
+        return lstat(...args);
+      });
+      return true;
+    };
+    expect(await publishWorkspaceSeedGeneration(f.workspace, generation(2), f.seed, { ...options, verify })).toBe(false);
+    expect(await fs.readdir(f.workspace)).toEqual([generation(1)]);
+  });
+
+  it("rechecks the archive after verification before evicting any seed", async () => {
+    const f = await fixture();
+    const options = { companyDirectory: f.company };
+    expect(await publishWorkspaceSeedGeneration(f.workspace, generation(1), f.seed, options)).toBe(true);
+    await lastUsed(path.join(f.workspace, generation(1)), Date.now() - 8 * DAY);
+    const verify = async () => { await fs.unlink(f.archive); return true; };
+    expect(await publishWorkspaceSeedGeneration(f.workspace, generation(2), f.seed, { ...options, verify })).toBe(false);
+    expect(await fs.readdir(f.workspace)).toEqual([generation(1)]);
   });
 
   it("does not evict from a company directory replaced during verification", async () => {
