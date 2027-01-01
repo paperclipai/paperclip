@@ -10,8 +10,10 @@ import type { Agent, HeartbeatRun, HeartbeatRunEvent } from "@paperclipai/shared
 import { ConnectivityProvider, createConnectivityStore, type ConnectivityStore } from "@/lib/connectivity";
 import { ToastProvider } from "@/context/ToastContext";
 import { PanelProvider } from "@/context/PanelContext";
+import { ApiError } from "@/api/api-error";
 import { agentDetailQueryKey, fetchAgentDetailWithAliases } from "@/lib/agent-detail-query";
 import { isTerminalRunStatus } from "@/lib/heartbeat-run-cache";
+import { createAppQueryClient } from "@/lib/query-client";
 import { queryKeys } from "@/lib/queryKeys";
 import { useAgentLifecycleStatus } from "@/components/AgentLifecycleStatus";
 import { LogViewer } from "@/components/run-log/LogViewer";
@@ -240,6 +242,7 @@ describe("RunDetail and LogViewer dedup & terminal run caching", () => {
       root.unmount();
     });
     container.remove();
+    queryClient.clear();
     store.dispose();
     vi.resetAllMocks();
   });
@@ -352,6 +355,85 @@ describe("RunDetail and LogViewer dedup & terminal run caching", () => {
   }
 
   const action = (label: string) => [...container.querySelectorAll("button")].find(button => button.textContent === label);
+
+  describe("Duet replacement runs", () => {
+    beforeEach(() => {
+      queryClient = createAppQueryClient({ connectivity: store }, { defaultOptions: { queries: { staleTime: 30_000 } } });
+    });
+
+    const replacementId = "edd91ac9-8042-4978-a15f-17e025211223";
+    const replacementLinks = () => container.querySelectorAll(`a[href="/CMP/agents/run-agent/runs/${replacementId}"]`);
+    function duetAttempt() {
+      const run = failedRun("completed", "claude_duet_mcp");
+      run.execution!.successorRunId = replacementId;
+      return run;
+    }
+
+    it("links a failed Duet attempt without caching pickup controls for the replacement page", async () => {
+      const run = duetAttempt();
+      const queued = makeRun({
+        id: replacementId, retryOfRunId: run.id, status: "queued", startedAt: null, finishedAt: null,
+        execution: { ...run.execution!, phase: "queued", predecessorRunId: run.id, successorRunId: null,
+          label: "Waiting for Claude Duet pickup", cause: "manual_pickup", manualPickup: "claude_duet", canStop: true },
+      });
+      mockHeartbeatsApi.get.mockImplementation(async id => id === run.id ? run : queued);
+      await renderTree(<RunDetail run={{ ...run, execution: undefined }} agentRouteId="run-agent" adapterType="paperclip_runner" adapterConfig={{ provider: "claude_duet" }} />);
+      await flushReact();
+
+      expect(action("Retry")).toBeUndefined();
+      expect(container.querySelector('[aria-label="Copy pickup prompt"]')).toBeNull();
+      expect(replacementLinks()).toHaveLength(1);
+
+      let finish!: (run: HeartbeatRun) => void;
+      mockHeartbeatsApi.get.mockImplementationOnce(() => new Promise<HeartbeatRun>(resolve => { finish = resolve; }));
+      const settled = makeRun({ id: replacementId, status: "cancelled" });
+      await renderTree(<RunDetail key={settled.id} run={settled} agentRouteId="run-agent" adapterType="paperclip_runner" adapterConfig={{}} />);
+      await flushReact();
+      expect(container.querySelector('[aria-label="Copy pickup prompt"]')).toBeNull();
+      expect(action("Cancel")).toBeUndefined();
+      expect(container.textContent).toContain("cancelled");
+      await act(async () => finish(settled));
+      await flushReact();
+    });
+
+    it.each([false, true])("checks the listed Duet replacement without another detail request (redacted %s)", async redacted => {
+      const run = duetAttempt();
+      const listed = makeRun({ id: replacementId, redacted, status: "running", finishedAt: null });
+      mockHeartbeatsApi.get.mockResolvedValue(run);
+      await renderTree(<RunDetail run={run} runs={[run, listed]} agentRouteId="run-agent" adapterType="paperclip_runner" adapterConfig={{}} />);
+      await flushReact();
+      expect(mockHeartbeatsApi.get).toHaveBeenCalledTimes(1);
+      expect(mockHeartbeatsApi.get).toHaveBeenCalledWith(run.id, expect.anything());
+      expect(replacementLinks()).toHaveLength(redacted ? 0 : 1);
+    });
+
+    it.each([{ agentId: "other" }, { companyId: "other" }, { id: "other" }, null])("withholds an unavailable Duet replacement (%j)", async mismatch => {
+      const run = duetAttempt();
+      mockHeartbeatsApi.get.mockImplementation(async id => {
+        if (id === run.id) return run;
+        if (!mismatch) throw new ApiError("Run not found", 404, {});
+        return makeRun({ id: replacementId, ...mismatch });
+      });
+      await renderTree(<RunDetail run={run} agentRouteId="run-agent" adapterType="paperclip_runner" adapterConfig={{}} />);
+      await flushReact();
+
+      expect(mockHeartbeatsApi.get).toHaveBeenCalledWith(replacementId, expect.anything());
+      expect(container.textContent).toContain("replacement run is unavailable");
+      expect(replacementLinks()).toHaveLength(0);
+      expect(action("Retry")).toBeUndefined();
+    });
+
+    it("keeps only the winning recovery notice for a superseded Duet replacement", async () => {
+      const run = duetAttempt();
+      mockHeartbeatsApi.get.mockResolvedValue(run);
+      await renderTree(<RunDetail run={run} agentRouteId="run-agent" adapterType="paperclip_runner" adapterConfig={{}} recoveredByRunId="winner" />);
+      await flushReact();
+
+      expect(container.querySelectorAll('a[href="/CMP/agents/run-agent/runs/winner"]')).toHaveLength(1);
+      expect(replacementLinks()).toHaveLength(0);
+      expect(mockHeartbeatsApi.get).toHaveBeenCalledTimes(1);
+    });
+  });
 
   it.each(["success", "error"])("requires fresh Duet pickup after a failed stop and a refresh with %s", async outcome => {
     const run = makeRun({
