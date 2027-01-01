@@ -1,4 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
+import { MUSE_TASK_ACCESS_CLIENT_VERSION } from "@paperclipai/shared";
 import { museMailboxItems as mailbox, museRunnerAssignments as assignments, museRunnerOperations as operations } from "@paperclipai/db";
 import { conflict } from "../../errors.js";
 import { externalOperationDigest } from "../../vendor/paperclip-runner/index.js";
@@ -14,7 +15,23 @@ type Offer = {
   acceptBy: Date | string;
 };
 
-export type MuseOfferAction = { kind: "present" | "oversized" } | { kind: "recover"; revision: number } | { kind: "hold"; requestId: string };
+type PresentationVersion = "10" | typeof MUSE_TASK_ACCESS_CLIENT_VERSION;
+
+export type MuseOfferAction =
+  | { kind: "present"; version: PresentationVersion }
+  | { kind: "oversized" }
+  | { kind: "recover"; revision: number }
+  | { kind: "hold"; requestId: string };
+
+export function tracksMusePresentation(version: string | null | undefined): version is PresentationVersion {
+  return version === "10" || version === MUSE_TASK_ACCESS_CLIENT_VERSION;
+}
+
+export function permitsMuseOfferAction(version: string | null | undefined, action: MuseOfferAction) {
+  if (!tracksMusePresentation(version)) return false;
+  if (action.kind === "hold") return version === MUSE_TASK_ACCESS_CLIENT_VERSION;
+  return action.kind !== "present" || action.version === version || action.version === "10";
+}
 
 export function museOfferHeldSql() {
   return sql<boolean>`${assignments.status} = 'offered' and exists (
@@ -38,14 +55,17 @@ export async function recordMuseOfferDelivery(tx: ExternalAdmissionTransaction, 
         item.references.offerHeld === true)) throw conflict("This Muse offer cannot be recovered.");
     if (item.references.offerHeld === true) return "held" as const;
     if (!(new Date(offer.acceptBy).getTime() > Date.now())) throw conflict("Muse offer expired.");
-    if (item.references.offerPresented === true) return "already_presented" as const;
+    if (action.kind === "recover" || item.references.offerPresented === true) return "already_presented" as const;
     if (action.kind === "oversized") return "offer_too_large" as const;
-    await tx.update(mailbox).set({ references: { ...item.references, offerPresented: true } })
+    await tx.update(mailbox).set({ references: { ...item.references, offerPresented: true, offerPresentedVersion: action.version } })
       .where(and(eq(mailbox.companyId, offer.companyId), eq(mailbox.id, item.id)));
     return "presented" as const;
   }
   const holdRequestId = action.requestId;
-  if (item.references.offerPresented !== true) throw conflict("Read the Muse offer before placing it on hold.");
+  if (item.references.offerPresented !== true ||
+      (item.references.offerPresentedVersion !== undefined && item.references.offerPresentedVersion !== MUSE_TASK_ACCESS_CLIENT_VERSION)) {
+    throw conflict("Only an offer presented to Muse v11 can be placed on hold. If unsure, use Stop in Paperclip.");
+  }
   const input = { command: "offer.hold", assignmentId: offer.id };
   const digest = externalOperationDigest("tool", input);
   const scope = and(eq(operations.companyId, offer.companyId), eq(operations.assignmentId, offer.id));
@@ -69,13 +89,22 @@ export async function recordMuseOfferDelivery(tx: ExternalAdmissionTransaction, 
 
 export const previousMuseOffer = {
   status: "already_presented",
-  instructions: "This is an earlier offer. Never accept because of a repeated wake. Check the original continuation and any review notice. If uncertain, leave it unclaimed and ask the operator to use Stop in Paperclip.",
+  instructions: "Inspection only. Paperclip cannot confirm delivery or a private review. " +
+    "Do not accept, acknowledge or act on this earlier offer because of this response or a repeated wake. " +
+    "Check Stop, the original continuation and any review notice. If uncertain, leave it unclaimed and ask the operator to use Stop in Paperclip.",
 } as const;
 
-export const repeatedMuseRead = {
-  ...previousMuseOffer,
-  instructions: previousMuseOffer.instructions + " Only if the operator asks to inspect a lost response, use assignment.read with this assignmentId and the original revision as recoverRevision. Never do this during an automatic wake.",
-} as const;
+export function repeatedMuseRead(offer: Pick<Offer, "id" | "revision">) {
+  return {
+    status: "already_presented",
+    assignmentId: offer.id,
+    revision: offer.revision,
+    instructions: "Check Stop, the original continuation and any review notice first. A later pickup can replace the saved offer. " +
+      "On an automatic wake, do not read, accept or acknowledge this earlier offer again. Preserve other pending items. " +
+      "Only if the operator asks to inspect a lost response, query assignment.read with this assignmentId and this revision as recoverRevision. " +
+      "Inspection cannot restore the mailbox or authorize work. If uncertain, leave it unclaimed and ask the operator to use Stop in Paperclip.",
+  } as const;
+}
 
 export const heldMuseOffer = {
   status: "held",

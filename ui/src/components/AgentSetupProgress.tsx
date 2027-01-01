@@ -1,11 +1,13 @@
-import { useEffect, useId, useRef, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { AGENT_SETUP_PROGRESS_LIMITS } from "@paperclipai/shared";
 import type {
+  AgentSetupDiscordBotResult,
   AgentSetupOAuthClientResult,
   AgentSetupProgress,
   AgentSetupProgressHandoff,
   AgentSetupProgressItemStatus,
+  AgentSetupProgressPurpose,
   CreateAgentSetupProgress,
 } from "@paperclipai/shared";
 import { agentSetupProgressApi } from "@/api/agentSetupProgress";
@@ -32,6 +34,61 @@ export interface AgentSetupProgressClient {
   create(companyId: string, input: CreateAgentSetupProgress): Promise<AgentSetupProgressHandoff>;
   get(id: string): Promise<AgentSetupProgress>;
   getOAuthClient?(id: string): Promise<AgentSetupOAuthClientResult>;
+  getDiscordBot?(id: string): Promise<AgentSetupDiscordBotResult>;
+  consumeDiscordBot?(id: string): Promise<{ ok: boolean }>;
+}
+
+/**
+ * Clears a completed setup handoff from tab storage and the query cache after the parent setup
+ * flow has durably saved its delivered credentials (even when the credential step unmounts in the
+ * same render as submission success).
+ */
+export function consumeAgentSetupHandoff(
+  queryClient: QueryClient,
+  input: {
+    accountId: string;
+    companyId: string | null | undefined;
+    purpose: AgentSetupProgressPurpose;
+    subjectId?: string | null;
+    progressId?: string | null;
+  },
+) {
+  const storageKey = agentSetupHandoffStorageKey(
+    input.accountId,
+    input.companyId,
+    input.purpose,
+    input.subjectId ?? undefined,
+  );
+  const stored = storedAgentSetupHandoff(storageKey);
+  if (!input.progressId || !stored || stored.progress.id === input.progressId) {
+    storeAgentSetupHandoff(storageKey, null);
+  }
+  const handoffQueryKey = [
+    "agent-setup-progress-handoff",
+    input.accountId,
+    input.companyId ?? null,
+    input.purpose,
+    input.subjectId ?? null,
+  ] as const;
+  const cached = queryClient.getQueryData<{ handoff: AgentSetupProgressHandoff }>(
+    handoffQueryKey,
+  );
+  if (
+    !input.progressId ||
+    !cached ||
+    cached.handoff.progress.id === input.progressId
+  ) {
+    queryClient.removeQueries({
+      queryKey: handoffQueryKey,
+      exact: true,
+    });
+  }
+  if (input.progressId) {
+    queryClient.removeQueries({
+      queryKey: queryKeys.agentSetupProgress(input.progressId),
+      exact: true,
+    });
+  }
 }
 
 export const agentSetupProgressApiClient: AgentSetupProgressClient = agentSetupProgressApi;
@@ -56,11 +113,18 @@ export function useAgentSetupProgress({
   purpose,
   subjectId,
   enabled = true,
+  keepFinishedResult = false,
   client = agentSetupProgressApiClient,
   accountId: accountOverride,
 }: CreateAgentSetupProgress & {
   companyId: string | null | undefined;
   enabled?: boolean;
+  /**
+   * Retain a completed (`status === "done"`) checklist across step returns and reloads until the
+   * caller saves/consumes its delivered credentials (for example, an unconfigured draft or pending
+   * reconnect whose desktop agent finished while the user was on another tab).
+   */
+  keepFinishedResult?: boolean | ((progress: AgentSetupProgress) => boolean);
   client?: AgentSetupProgressClient;
   /** The signed-in account; stories and tests pass it, the app reads the session. */
   accountId?: string;
@@ -130,23 +194,38 @@ export function useAgentSetupProgress({
     void handoffQuery.refetch();
   };
 
-  // A finished checklist takes no more updates, so it is never handed to another attempt: a reload
-  // stops reusing it, and opening the step again later (such as a reconnect) starts a fresh one.
+  const retainFinishedResult =
+    typeof keepFinishedResult === "function"
+      ? Boolean(progress && finished && keepFinishedResult(progress))
+      : Boolean(keepFinishedResult && progress?.status === "done");
+
+  const consume = useCallback(() => {
+    consumeAgentSetupHandoff(queryClient, {
+      accountId,
+      companyId,
+      purpose,
+      subjectId: subjectId ?? null,
+      progressId,
+    });
+  }, [accountId, companyId, progressId, purpose, queryClient, subjectId]);
+
+  // A finished checklist takes no more updates, so it is never handed to another attempt unless the
+  // page still needs to consume its delivered result.
   useEffect(() => {
-    if (finished) storeAgentSetupHandoff(storageKey, null);
-  }, [finished, storageKey]);
+    if (finished && !retainFinishedResult) storeAgentSetupHandoff(storageKey, null);
+  }, [finished, retainFinishedResult, storageKey]);
   // Only a checklist from an earlier visit is replaced: one this page created that finishes while it is
-  // open stays on screen. "Earlier" means found in storage, or cached before this step opened. It is
-  // decided once per account-specific key, so a session that arrives late is judged on its own key.
+  // open stays on screen, and a finished checklist whose delivered credentials have not yet been saved
+  // is preserved when the person returns.
   const openedAt = useRef(Date.now());
   const checkedKey = useRef<string | null>(null);
   useEffect(() => {
     if (!handoffQuery.data || !query.isFetched || checkedKey.current === storageKey) return;
     checkedKey.current = storageKey;
     const fromEarlier = handoffQuery.data.fromEarlierVisit || handoffQuery.dataUpdatedAt < openedAt.current;
-    if (fromEarlier && finished) renew();
+    if (fromEarlier && finished && !retainFinishedResult) renew();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [handoffQuery.data, handoffQuery.dataUpdatedAt, query.isFetched, storageKey, finished]);
+  }, [handoffQuery.data, handoffQuery.dataUpdatedAt, query.isFetched, storageKey, finished, retainFinishedResult]);
 
   return {
     handoff,
@@ -159,6 +238,7 @@ export function useAgentSetupProgress({
     refreshError: query.error && progress ? describeError(query.error).body : null,
     retryRefresh: () => { void query.refetch(); },
     renew,
+    consume,
   };
 }
 

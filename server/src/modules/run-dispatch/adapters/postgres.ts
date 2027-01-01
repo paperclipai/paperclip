@@ -107,7 +107,9 @@ import {
   allowsIssueInteractionWake,
   deriveCommentId,
   isNonAssigneeWorkspaceBusyRetry,
+  isPreparationWaitRetryReason,
   isResolvedInteractionContinuationWakeContext,
+  wasAdmittedAsNonAssignee,
 } from "../domain/wake-context.js";
 import type {
   CancelStaleQueuedRunInput,
@@ -263,7 +265,7 @@ function statusEffect(run: HeartbeatRun, previousStatus: string | null): PostCom
 
 export function createPostgresRunDispatchAdapter(
   db: Db,
-): ScheduledRetryReader & RunDispatchWriter {
+): ScheduledRetryReader & RunDispatchWriter & { canClaimLockedAssignment(run: HeartbeatRun): Promise<boolean> } {
   const budgets = budgetService(db);
   const treeControlSvc = issueTreeControlService(db);
   const issuesSvc = issueService(db);
@@ -691,7 +693,10 @@ export function createPostgresRunDispatchAdapter(
         agentId: run.agentId,
         conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
         responsibleUserId: run.responsibleUserId,
-        contextSnapshot: parseObject(run.contextSnapshot),
+        // The successor of this wait keeps the authority its run was admitted with (`preparationWaitDeferredWhileAssignee`).
+        contextSnapshot: { ...parseObject(run.contextSnapshot),
+          ...(isPreparationWaitRetryReason(input.retryReasonOverride) && wasAdmittedAsNonAssignee(run)
+            ? { preparationWaitDeferredWhileAssignee: false } : {}) },
         scheduledRetryReason: run.scheduledRetryReason,
         retryReasonOverride: input.retryReasonOverride,
         wakeupRequestId: run.wakeupRequestId,
@@ -2130,6 +2135,11 @@ export function createPostgresRunDispatchAdapter(
     nextScheduledRetryAt,
     listDueRetries,
     cancelStaleQueuedRun,
+    async canClaimLockedAssignment(run) {
+      if (run.status !== "queued" || run.invocationSource !== "assignment" || run.contextSnapshot?.workspaceReconstructionActionId) return false;
+      const { facts, decision } = await decideCurrentRunStaleness(db, run, new Date());
+      return !!facts && !facts.isInteractionWake && !decision.stale;
+    },
     dispatchResolvedInteractionIfCurrent,
     promoteOrCancelDueRetry,
   };

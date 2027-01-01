@@ -970,6 +970,7 @@ function IssueChatFallbackThread({
                     lines.map((line, index) => (
                       <MarkdownBody
                         key={`${message.id}:fallback:${index}`}
+                        inlineImageLayout="thread"
                         externalReferences={externalReferences}
                       >
                         {line}
@@ -1122,6 +1123,7 @@ const IssueChatTextPart = memo(function IssueChatTextPart({
       )}
       style={recessed ? { opacity: 0.55 } : undefined}
       softBreaks
+      inlineImageLayout="thread"
       onImageClick={onImageClick}
       externalReferences={externalReferences}
     >
@@ -1162,6 +1164,7 @@ export function SuccessfulRunHandoffCommentCallout({
         <MarkdownBody
           className="min-w-0 text-sm leading-6"
           softBreaks
+          inlineImageLayout="thread"
           onImageClick={onImageClick}
         >
           {text}
@@ -3597,6 +3600,7 @@ function SystemNoticeCommentContent({
       <MarkdownBody
         className="text-sm leading-6"
         softBreaks
+        inlineImageLayout="thread"
         onImageClick={onImageClick}
       >
         {bodyText}
@@ -6785,7 +6789,7 @@ export function IssueChatThread({
                     />
                   ))
                 )}
-                {isRunning && <DuetRunPickup liveRuns={displayLiveRuns} agentMap={agentMap} />}
+                {isRunning && <DuetRunPickup liveRuns={displayLiveRuns} agentMap={agentMap} stoppingRunId={stoppingRunId} />}
                 {!isRunning && !startupBlocked && issueAssigneeAgentId && (runnerPreparing || retryPreparing) ? (
                   <TaskChatRunnerTurn items={[]} status="queued" startedAtMs={null}
                     agent={agentMap?.get(issueAssigneeAgentId)}

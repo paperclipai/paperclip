@@ -435,15 +435,15 @@ export function AgentArtifactCard({ artifact }: { artifact: CompanyArtifact }) {
 }
 
 /**
- * This agent's artifacts, newest first, filtered on the server. Pages are
+ * One agent's or one project's artifacts, newest first, filtered on the server. Pages are
  * capped so an unusually prolific agent can't stall the panel; the cap only
  * ever drops its oldest artifacts.
  */
-async function listAgentArtifacts(companyId: string, agentId: string) {
+async function listArtifacts(companyId: string, scope: { agentId: string } | { projectId: string }) {
   const artifacts: CompanyArtifact[] = [];
   let cursor: string | undefined;
   for (let page = 0; page < ARTIFACT_MAX_PAGES; page += 1) {
-    const response = await artifactsApi.list(companyId, { agentId, limit: ARTIFACT_PAGE_SIZE, cursor });
+    const response = await artifactsApi.list(companyId, { ...scope, limit: ARTIFACT_PAGE_SIZE, cursor });
     artifacts.push(...response.artifacts);
     if (!response.nextCursor) return { artifacts, truncated: false };
     cursor = response.nextCursor;
@@ -451,10 +451,11 @@ async function listAgentArtifacts(companyId: string, agentId: string) {
   return { artifacts, truncated: true };
 }
 
-export function AgentArtifactsPanel({ companyId, agentId }: { companyId: string; agentId: string }) {
+export function AgentArtifactsPanel({ companyId, agentId, projectId }: { companyId: string; agentId: string; projectId?: string | null }) {
+  const owner = projectId ? "project" : "agent";
   const artifactsQuery = useQuery({
-    queryKey: queryKeys.artifacts.byAgent(companyId, agentId),
-    queryFn: () => listAgentArtifacts(companyId, agentId),
+    queryKey: projectId ? queryKeys.artifacts.byProject(companyId, projectId) : queryKeys.artifacts.byAgent(companyId, agentId),
+    queryFn: () => listArtifacts(companyId, projectId ? { projectId } : { agentId }),
   });
 
   const artifactsView = useQueryView(artifactsQuery);
@@ -465,7 +466,7 @@ export function AgentArtifactsPanel({ companyId, agentId }: { companyId: string;
       <div className="py-4">
         <QueryErrorState
           error={artifactsQuery.error}
-          action="load this agent's artifacts"
+          action={`load this ${owner}'s artifacts`}
           onRetry={artifactsView.retry}
           retrying={artifactsView.isFetching}
         />
@@ -475,12 +476,12 @@ export function AgentArtifactsPanel({ companyId, agentId }: { companyId: string;
   const loaded = artifactsQuery.data;
   if (!loaded) return null;
   const { artifacts, truncated } = loaded;
-  if (artifacts.length === 0) return <PanelMessage>This agent hasn't produced any artifacts yet.</PanelMessage>;
+  if (artifacts.length === 0) return <PanelMessage>{projectId ? "This project doesn't have any artifacts yet." : "This agent hasn't produced any artifacts yet."}</PanelMessage>;
   return (
-    <section className="flex flex-col gap-2" aria-label="Agent artifacts">
+    <section className="flex flex-col gap-2" aria-label={projectId ? "Project artifacts" : "Agent artifacts"}>
       {artifacts.map((artifact) => <AgentArtifactCard key={artifact.id} artifact={artifact} />)}
       {truncated ? (
-        <p className="px-1 text-xs text-muted-foreground">Showing this agent's {artifacts.length} most recent artifacts.</p>
+        <p className="px-1 text-xs text-muted-foreground">Showing this {owner}'s {artifacts.length} most recent artifacts.</p>
       ) : null}
     </section>
   );

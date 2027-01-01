@@ -128,31 +128,12 @@ export function createDiscordRootThreads(db: Db, options: DiscordRootThreadsOpti
                 .for("update")
                 .then((rows) => rows[0] ?? null)
             : null;
-          const enabledCount =
-            endpoint?.status === "verifying"
-              ? await tx
-                  .select({ count: sql<number>`count(*)::int` })
-                  .from(chatEndpointResources)
-                  .where(
-                    and(
-                      eq(chatEndpointResources.endpointId, endpoint.id),
-                      eq(chatEndpointResources.type, "channel"),
-                      eq(chatEndpointResources.enabled, true),
-                      eq(chatEndpointResources.availability, "available"),
-                    ),
-                  )
-                  .then((rows) => rows[0]?.count ?? 0)
-              : 0;
-          const setupDestination =
-            endpoint?.status === "verifying" &&
-            enabledCount === 0 &&
-            resource?.availability === "available";
           if (
             !reason &&
             !(
               endpoint?.allowGroupChats &&
               resource?.availability === "available" &&
-              (resource.enabled || setupDestination)
+              resource.enabled
             )
           ) {
             reason = "Destination is not enabled in Paperclip";

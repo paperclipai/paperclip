@@ -79,7 +79,9 @@ describe("heartbeat task markdown rendering", () => {
     expect(markdown).toContain("Task clarification directive:");
     expect(markdown).toContain("Inspect the available task description, plan, conversation, prior answers, and relevant references before asking");
     expect(markdown).toContain("ask one focused question at a time in this task");
-    expect(markdown).toContain('interactionKind: "questions", payload.questions');
+    expect(markdown).toContain('interactionKind: "questions", payload.questionSet');
+    expect(markdown).toContain('answerMode: "text" with no options or customAnswer');
+    expect(markdown).not.toContain("payload.questions");
     expect(markdown).toContain('continuationPolicy: "wake_assignee"');
     expect(markdown).toContain("omit resolverPolicy");
     expect(markdown).not.toContain('resolverPolicy: "human_only"');

@@ -138,7 +138,7 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
         activeInstanceId = instanceId;
         enabled=true;
         const feature = await instanceSettingsService(db).getExperimentalReadOnly();
-        const dotProfile = feature.enableOpenAiDot ? "hosted-dot-v1" as const : undefined;
+        const dotProfile = feature.enableOpenAiDot || feature.enableGrokBot ? "hosted-dot-v1" as const : undefined;
         const assertCurrentAuthority=()=>{
           const identity=getCloudRuntimeIdentity();
           if(!identity||identity.stackId!==managedIdentity.stackId||boundStackId!==undefined&&identity.stackId!==boundStackId

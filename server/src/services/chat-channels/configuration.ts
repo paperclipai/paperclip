@@ -92,6 +92,11 @@ type ChatConfigurationOptions = Pick<ReturnType<typeof createChatCredentials>, "
   prepareResume?: (endpointId: string, authority: { responsibleUserId?: string | null; reauthorize(): Promise<void> }) => Promise<void>;
   reconcileProviderResourceRows: ReturnType<typeof createChatResourceReconciliation>["reconcileProviderResourceRows"];
   reconcileDiscordCommands: ReturnType<typeof createDiscordCommands>["reconcileDiscordCommands"];
+  syncDiscordBotAvatarBestEffort?: (
+    endpoint: EndpointRow,
+    botToken: string,
+    credentialLease: CredentialMutationLeaseGuard,
+  ) => Promise<void>;
   runtimeFor: (endpoint: EndpointRow, input?: { requireDiscordOwnership?: boolean; waitForDiscordOwnership?: boolean }) => Promise<ChatEndpointRuntime>;
   runtimeContextForRecord: (record: EndpointRecord) => RuntimeContext;
   stageTelegramMaintenance: ReturnType<typeof createTelegramMaintenance>["stageTelegramMaintenance"];
@@ -991,8 +996,16 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
       if (next.endpoint.provider === "speko") {
         await configureSpekoTools(endpoint, credentials, credentialLease, previousSpekoSigningSecret);
       }
-      if (next.endpoint.provider === "discord")
+      if (next.endpoint.provider === "discord") {
         await reconcileDiscordCommands(endpoint.id, credentialLease, true);
+        if (input.action === "configure" && credentials.botToken) {
+          await options.syncDiscordBotAvatarBestEffort?.(
+            next.endpoint,
+            credentials.botToken,
+            credentialLease,
+          );
+        }
+      }
       if (endpoint.provider === "telegram" && telegramTransportMode === "long_polling") {
         await configureTelegramPolling(endpoint, input, credentials, credentialLease, next);
       }

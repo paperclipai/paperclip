@@ -8,6 +8,7 @@ import { useSidebar } from "../context/SidebarContext";
 import type { LucideIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { TruncatedText } from "./TruncatedText";
+import { sidebarShortcutLinkProps } from "./SidebarNumberShortcuts";
 
 interface SidebarNavItemProps {
   to: string;
@@ -40,6 +41,8 @@ interface SidebarNavItemProps {
   liveAccessory?: ReactNode;
   /** Extra link handlers, such as a task's open-intent prefetch. */
   linkHandlers?: Partial<IssueNavigationPrefetchHandlers>;
+  /** Cmd+number (1–9) opens this row. */
+  shortcutNumber?: number | null;
 }
 
 export function SidebarNavItem({
@@ -61,6 +64,7 @@ export function SidebarNavItem({
   trailing,
   liveAccessory,
   linkHandlers,
+  shortcutNumber = null,
 }: SidebarNavItemProps) {
   const { isMobile, setSidebarOpen } = useSidebar();
   const hasBadge = badge != null && badge > 0;
@@ -146,6 +150,7 @@ export function SidebarNavItem({
         to={to}
         state={SIDEBAR_SCROLL_RESET_STATE}
         {...linkHandlers}
+        {...sidebarShortcutLinkProps(shortcutNumber)}
         aria-current={active ? "page" : undefined}
         onClick={() => { if (isMobile) setSidebarOpen(false); }}
         className={getClassName(active)}
@@ -161,6 +166,7 @@ export function SidebarNavItem({
       state={SIDEBAR_SCROLL_RESET_STATE}
       end={end}
       {...linkHandlers}
+      {...sidebarShortcutLinkProps(shortcutNumber)}
       onClick={() => { if (isMobile) setSidebarOpen(false); }}
       className={({ isActive }) => getClassName(isActive)}
     >

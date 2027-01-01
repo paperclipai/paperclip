@@ -12,6 +12,14 @@ describe("project chat feed", () => {
     expect(orderProjectChatRows(rows, 2).map(({ key }) => key)).toEqual(["b2", "p3", "a4"]);
   });
 
+  it("shows a request or a past answer once when several conversations track its task", () => {
+    const copies = (["pending_question", "decision_receipt"] as const).flatMap((kind, index) => ["a", "b"].map((lane) => ({
+      ...row(`${lane}-${kind}`, index, lane), item: { id: kind, kind } as unknown as ProjectChatFeedRow["item"],
+    })));
+    expect(orderProjectChatRows(copies, -Infinity).map(({ key }) => key)).toEqual(["a-pending_question", "a-decision_receipt"]);
+    expect(orderProjectChatRows(copies.filter(({ lane }) => lane === "b"), -Infinity)).toHaveLength(2);
+  });
+
   it("adds, moves and removes nodes without touching the ones that stay in place", () => {
     const host = document.createElement("div");
     const [a, b, c, d] = ["a", "b", "c", "d"].map((key) => createProjectChatFeedNode(null, key)) as HTMLDivElement[];

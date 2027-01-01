@@ -30,7 +30,6 @@ import { StandaloneBrowserControls } from "./StandaloneBrowserControls";
 import { RouteErrorBoundary } from "./RouteErrorBoundary";
 import { AgentConversationsSidebar } from "./AgentConversationsSidebar";
 import { useAgentChatEnabled } from "../hooks/useAgentChatEnabled";
-import { useExperimentalProjectBasedChats } from "@/lib/experimental-project-based-chats";
 import { SidebarShell } from "./SidebarShell";
 import { SecondarySidebar } from "./SecondarySidebar";
 import { OverlayVisibilityProvider } from "./ui/overlay-visibility";
@@ -63,7 +62,6 @@ import { pinDocumentScrollToZero } from "../lib/pin-document-scroll";
 import {
   classifyShellRoute,
   getCompanyPathSegments,
-  hasProjectChatParam,
   isProjectChatShellRoute,
   rememberContextualSidebarOrigin,
   type ContextualSidebarSurface,
@@ -229,10 +227,8 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
       ? (projectId ?? companyPathSegments[1] ?? null)
       : null;
   const { enabled: agentChatEnabled } = useAgentChatEnabled();
-  const experimentalProjectBasedChats = useExperimentalProjectBasedChats();
   const isAgentChatRoute = agentChatEnabled && companyPathSegments[0]?.toLowerCase() === "chats";
   const isProjectChatRoute =
-    (experimentalProjectBasedChats || hasProjectChatParam(location.search)) &&
     agentChatEnabled &&
     isProjectChatShellRoute(companyPathSegments, location.search);
   useLayoutEffect(() => {

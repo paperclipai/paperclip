@@ -85,7 +85,9 @@ import { claimDiscordRateLimitRetry } from "./connectors/discord-retry.js";
 import { resolveSlackTaskAuthority } from "./connectors/slack-authority.js";
 import { resolveMicrosoftTeamsTaskAuthority } from "./connectors/microsoft-teams-authority.js";
 import { resolveDiscordTaskAuthority } from "./connectors/discord-authority.js";
-import { DISCORD_TOOLS, MICROSOFT_TEAMS_TOOLS, SLACK_TOOLS } from "@paperclipai/shared";
+import { DISCORD_TOOLS, MICROSOFT_TEAMS_TOOLS, SLACK_TOOLS, TELEGRAM_TOOLS } from "@paperclipai/shared";
+import { resolveTelegramTaskAuthority } from "./connectors/telegram-authority.js";
+import { claimTelegramRateLimitRetry } from "./connectors/telegram-retry.js";
 import { MCP_APPS_CLIENT_CAPABILITY, MCP_APP_MAX_HTML_BYTES, mcpAppToolCallableFromApp, mcpAppToolVisibleToModel, readMcpAppResource, type McpAppCallToolResult, type McpAppResource, type McpAppToolUi } from "@paperclipai/shared";
 import { mcpAppCallToolResult, recordMcpAppView } from "./mcp-app-views.js";
 import { slackToolsForSession } from "./connectors/slack-catalog.js";
@@ -95,6 +97,8 @@ import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { executeSlackTool } from "./connectors/slack.js";
 import { executeMicrosoftTeamsTool } from "./connectors/microsoft-teams.js";
 import { executeDiscordTool } from "./connectors/discord.js";
+import { telegramToolsForSession } from "./connectors/telegram-catalog.js";
+import { executeTelegramTool } from "./connectors/telegram.js";
 import {
   GITHUB_DURABLE_PUBLICATION_TOOLS,
   githubGuestBotConnectionForSession,
@@ -469,6 +473,7 @@ export type ToolGatewayProviderType =
   | "paperclip_slack_chat"
   | "paperclip_microsoft_teams_chat"
   | "paperclip_discord_chat"
+  | "paperclip_telegram_chat"
   | "paperclip_speko_voice";
 
 export interface ConnectedMcpGatewayMetadata {
@@ -2309,7 +2314,7 @@ export function createToolGatewayService(
   function exactRunToolFilter(name: string) {
     const exact = exactConnectedToolScope(name);
     if (exact) return connectedAliasFilter(exact.prefix, exact.slugs);
-    if (/^(?:github-bot|slack-bot|teams-bot|discord-bot|speko-voice)\.[0-9a-f-]+:/.test(name)) {
+    if (/^(?:github-bot|slack-bot|teams-bot|discord-bot|telegram-bot|speko-voice)\.[0-9a-f-]+:/.test(name)) {
       return eq(toolCatalogEntries.toolName, name.slice(name.indexOf(":") + 1));
     }
     if (/^(?:app|mcp)\.[a-z0-9-]+:/.test(name) && mayBeBoundedMcpToolName(name)) {
@@ -4277,7 +4282,7 @@ export function createToolGatewayService(
     const tool = verifiedTool ?? [...await toolsForAgent(session.companyId, session.agentId), ...connectedTools, ...virtualTools]
       .filter(sessionVisible)
       .find((candidate) => candidate.name === toolName)
-      ?? [...await githubBotToolsForSession(db, session), ...await slackToolsForSession(db, session), ...await microsoftTeamsToolsForSession(db, session), ...await discordToolsForSession(db, session), ...await spekoToolsForSession(db, session)]
+      ?? [...await githubBotToolsForSession(db, session), ...await slackToolsForSession(db, session), ...await microsoftTeamsToolsForSession(db, session), ...await discordToolsForSession(db, session), ...await telegramToolsForSession(db, session), ...await spekoToolsForSession(db, session)]
         .filter(sessionVisible)
         .find((candidate) => candidate.name === toolName);
     if (!tool) {
@@ -4997,11 +5002,12 @@ export function createToolGatewayService(
         return connectedTools;
       };
       if (runCandidates && !candidateConnectionIds) return loadConnectedTools();
-      const [githubBotTools, slackTools, microsoftTeamsTools, discordTools, spekoTools, connectedTools] = await Promise.all([
+      const [githubBotTools, slackTools, microsoftTeamsTools, discordTools, telegramTools, spekoTools, connectedTools] = await Promise.all([
         measureRunPhase("connectors.discovery.github", () => githubBotToolsForSession(db, session, candidateConnectionIds)),
         measureRunPhase("connectors.discovery.slack", () => slackToolsForSession(db, session, candidateConnectionIds)),
         measureRunPhase("connectors.discovery.microsoft_teams", () => microsoftTeamsToolsForSession(db, session, candidateConnectionIds)),
         measureRunPhase("connectors.discovery.discord", () => discordToolsForSession(db, session, candidateConnectionIds)),
+        measureRunPhase("connectors.discovery.telegram", () => telegramToolsForSession(db, session, candidateConnectionIds)),
         measureRunPhase("connectors.discovery.speko", () => spekoToolsForSession(db, session, candidateConnectionIds)),
         loadConnectedTools(),
       ]);
@@ -5010,6 +5016,7 @@ export function createToolGatewayService(
         ...slackTools,
         ...microsoftTeamsTools,
         ...discordTools,
+        ...telegramTools,
         ...spekoTools,
         ...connectedTools,
       ];
@@ -5155,7 +5162,7 @@ export function createToolGatewayService(
       const guestBotPromise = (ordinary.length || channelIds.size || legacyRows.length)
         ? measureRunPhase("connectors.discovery.github", () => githubGuestBotConnectionForSession(db, session))
         : Promise.resolve(null);
-      const [tools, legacyTools, github, slack, microsoftTeams, discord, voice, guestBot] = await Promise.all([
+      const [tools, legacyTools, github, slack, microsoftTeams, discord, telegram, voice, guestBot] = await Promise.all([
         ordinary.length
           ? connectionToolsForContext(session, undefined, undefined, ordinary, guestBotPromise, verified.run, policyCatalog)
           : Array<ToolGatewayDescriptor>(),
@@ -5164,6 +5171,7 @@ export function createToolGatewayService(
         chatChannelIds.size ? slackToolsForSession(db, session, chatChannelIds, catalogEntryIds) : Array<ToolGatewayDescriptor>(),
         chatChannelIds.size ? microsoftTeamsToolsForSession(db, session, chatChannelIds, catalogEntryIds) : Array<ToolGatewayDescriptor>(),
         chatChannelIds.size ? discordToolsForSession(db, session, chatChannelIds, catalogEntryIds) : Array<ToolGatewayDescriptor>(),
+        chatChannelIds.size ? telegramToolsForSession(db, session, chatChannelIds, catalogEntryIds) : Array<ToolGatewayDescriptor>(),
         voiceChannelIds.size ? spekoToolsForSession(db, session, voiceChannelIds, catalogEntryIds) : Array<ToolGatewayDescriptor>(),
         guestBotPromise,
         ...(prewarmedDecisionCache ? [
@@ -5183,7 +5191,7 @@ export function createToolGatewayService(
         ] : []),
       ]);
       const channelEntries = new Map(channels.map(row => [row.id, row]));
-      for (const tool of [...github, ...slack, ...microsoftTeams, ...discord, ...voice]) {
+      for (const tool of [...github, ...slack, ...microsoftTeams, ...discord, ...telegram, ...voice]) {
         const entry = tool.catalogEntryId && channelEntries.get(tool.catalogEntryId);
         if (!entry || entry.connectionId !== tool.connectionId || !isModelVisibleTool(tool)) continue;
         if (guestBot && (guestBot !== tool.connectionId || tool.providerType !== "paperclip_github_chat")) continue;
@@ -5379,6 +5387,49 @@ export function createToolGatewayService(
         if (error instanceof HttpError) {
           const details = asRecord(error.details) ?? {};
           throw new ToolGatewayHttpError(error.status, error.message, typeof details.code === "string" ? details.code : "discord_operation_rejected", details);
+        }
+        throw error;
+      }
+    }
+    if (tool.providerType === "paperclip_telegram_chat") {
+      if (!session.agentId || !session.runId || !session.issueId) throw new ToolGatewayHttpError(403, "Telegram task binding required", "telegram_task_required");
+      try {
+        const data = await executeTelegramTool(db, { companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId, endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""), identityContextId: session.identityContextId, approvedInvocationId: session.approvedSlackInvocationId }, tool.upstreamToolName ?? "", (asRecord(parameters) ?? {}), fetch, invocationId);
+        return { content: JSON.stringify(data), data };
+      } catch (error) {
+        if (error instanceof HttpError) {
+          const details = asRecord(error.details) ?? {};
+          throw new ToolGatewayHttpError(error.status, error.message, typeof details.code === "string" ? details.code : "telegram_operation_rejected", details);
+        }
+        if (
+          error instanceof Error &&
+          error.name === "TelegramBotApiError"
+        ) {
+          const apiErr = error as Error & {
+            status?: number;
+            errorCode?: number;
+            retryAfterSeconds?: number;
+          };
+          const status =
+            typeof apiErr.status === "number" && apiErr.status >= 400 && apiErr.status < 600
+              ? apiErr.status
+              : typeof apiErr.errorCode === "number" && apiErr.errorCode >= 400 && apiErr.errorCode < 600
+                ? apiErr.errorCode
+                : 502;
+          const code =
+            status === 429
+              ? "telegram_rate_limited"
+              : status === 403
+                ? "telegram_forbidden"
+                : status === 400
+                  ? "telegram_bad_request"
+                  : "telegram_api_error";
+          throw new ToolGatewayHttpError(status, apiErr.message, code, {
+            ...(typeof apiErr.errorCode === "number" ? { errorCode: apiErr.errorCode } : {}),
+            ...(typeof apiErr.retryAfterSeconds === "number"
+              ? { retryAfterSeconds: apiErr.retryAfterSeconds }
+              : {}),
+          });
         }
         throw error;
       }
@@ -8855,6 +8906,11 @@ export function createToolGatewayService(
     if (tool.providerType === "paperclip_discord_chat") {
       if (!session.agentId || !session.runId || !session.issueId) throw new ToolGatewayHttpError(403, "Discord task binding required", "discord_task_required");
       const authority = await resolveDiscordTaskAuthority(db, { companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId, endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""), identityContextId: session.identityContextId, approvedInvocationId: session.approvedSlackInvocationId });
+      return { endpointId: authority.endpoint.id, userId: authority.userId, revision: authority.revision, identityContextId: authority.identityContextId };
+    }
+    if (tool.providerType === "paperclip_telegram_chat") {
+      if (!session.agentId || !session.runId || !session.issueId) throw new ToolGatewayHttpError(403, "Telegram task binding required", "telegram_task_required");
+      const authority = await resolveTelegramTaskAuthority(db, { companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId, endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""), identityContextId: session.identityContextId, approvedInvocationId: session.approvedSlackInvocationId });
       return { endpointId: authority.endpoint.id, userId: authority.userId, revision: authority.revision, identityContextId: authority.identityContextId };
     }
     if (
@@ -16105,6 +16161,18 @@ export function createToolGatewayService(
           input = { ...input, idempotencyKey: key };
         }
       }
+      if (tool.providerType === "paperclip_telegram_chat") {
+        const definition = TELEGRAM_TOOLS.find(t => t.name === tool.upstreamToolName);
+        const args = definition?.schema.parse(input.parameters ?? {}) as Record<string, unknown> | undefined;
+        if (!args) throw new ToolGatewayHttpError(403, "Unknown Telegram operation", "telegram_task_required");
+        if (typeof args.idempotencyKey === "string") {
+          const key = `telegram:${tool.connectionId}:${session.issueId}:${session.responsibleUserId}:${args.idempotencyKey}`;
+          const [prior] = await db.select().from(toolInvocations).where(and(eq(toolInvocations.companyId, session.companyId), eq(toolInvocations.idempotencyKey, key)));
+          const currentHash = toolRequestIdentityHash(args, options.toolActionSigningSecret);
+          if (prior && (prior.toolName !== tool.name || prior.argumentsHash !== currentHash)) throw new ToolGatewayHttpError(409, "Idempotency key belongs to a different Telegram operation", "telegram_idempotency_conflict");
+          input = { ...input, idempotencyKey: key };
+        }
+      }
       let virtualToolName: string | null = null;
       let requestedParameters: unknown = input.parameters ?? {};
 
@@ -16788,6 +16856,9 @@ export function createToolGatewayService(
         if (accessDecision.allowed && tool.providerType === "paperclip_discord_chat" && DISCORD_TOOLS.some(t => t.name === tool.upstreamToolName && t.risk === "approval")) {
           accessDecision = { ...accessDecision, allowed: false, decision: "require_approval", reasonCode: "requires_approval_policy", explanation: "Deleting Discord bot messages and unpinning messages require approval." };
         }
+        if (accessDecision.allowed && tool.providerType === "paperclip_telegram_chat" && TELEGRAM_TOOLS.some(t => t.name === tool.upstreamToolName && t.risk === "approval")) {
+          accessDecision = { ...accessDecision, allowed: false, decision: "require_approval", reasonCode: "requires_approval_policy", explanation: "Deleting, pinning, or unpinning Telegram messages requires approval." };
+        }
         const unreachableGitHubTarget = accessDecision.decision === "require_approval" && tool.risk !== "read"
           ? await checkManagedGitHubWriteReachability(session, governedRemote, effectiveParameters)
           : null;
@@ -16865,7 +16936,10 @@ export function createToolGatewayService(
         const retryingMicrosoftTeamsPendingUpload = teamsPendingUploadReplay && teamsPendingUploadPolicyAllowed && teamsGatewayBinding
           ? await claimMicrosoftTeamsPendingUploadRetry(db, teamsGatewayBinding, invocationId)
           : false;
-        const retryingChatRateLimit = retryingSlackRateLimit || retryingMicrosoftTeamsRateLimit || retryingDiscordRateLimit || retryingMicrosoftTeamsPendingUpload;
+        const retryingTelegramRateLimit = retryCandidate && accessDecision.allowed && tool.providerType === "paperclip_telegram_chat" && session.agentId && session.runId && session.issueId
+          ? await claimTelegramRateLimitRetry(db, { companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId, endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""), identityContextId: session.identityContextId }, invocationId)
+          : false;
+        const retryingChatRateLimit = retryingSlackRateLimit || retryingMicrosoftTeamsRateLimit || retryingDiscordRateLimit || retryingMicrosoftTeamsPendingUpload || retryingTelegramRateLimit;
         const gitHubPublicationReplay = retryCandidate &&
           tool.providerType === "paperclip_github_chat" &&
           (tool.upstreamToolName === "begin_review" ||

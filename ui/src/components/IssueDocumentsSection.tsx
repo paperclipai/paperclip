@@ -31,7 +31,9 @@ import { DocumentAnnotationsCountChip, IssueDocumentAnnotations } from "./IssueD
 import type { DocumentAnnotationTarget } from "@/api/document-annotations";
 import { MarkdownBody, type MarkdownExternalReferenceMap } from "./MarkdownBody";
 import { DocumentMarkdownBody } from "./DocumentMarkdownBody";
-import { LazyMarkdownEditor as MarkdownEditor, type MentionOption } from "./LazyMarkdownEditor";
+import type { MentionOption } from "./LazyMarkdownEditor";
+import { IssueDocumentEditor } from "./IssueDocumentEditor";
+import { LazyDocumentEditor } from "./document-editor/LazyDocumentEditor";
 import { OutputFeedbackButtons } from "./OutputFeedbackButtons";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -895,7 +897,8 @@ function AccountIssueDocumentsSection({
   }, [canManageDocumentLocks, documentConflict, draft, setDocumentLock]);
 
   const handleDraftBlur = async (event: React.FocusEvent<HTMLDivElement>) => {
-    if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+    const next = event.relatedTarget instanceof Element ? event.relatedTarget : null;
+    if (event.currentTarget.contains(next) || next?.closest("[data-document-floating]")) return;
     if (autosaveDebounceRef.current) {
       clearTimeout(autosaveDebounceRef.current);
     }
@@ -903,6 +906,7 @@ function AccountIssueDocumentsSection({
   };
 
   const handleDraftKeyDown = async (event: React.KeyboardEvent) => {
+    if (event.defaultPrevented) return;
     if (event.key === "Escape") {
       event.preventDefault();
       cancelDraft();
@@ -1171,15 +1175,14 @@ function AccountIssueDocumentsSection({
               placeholder="Optional title"
             />
           )}
-          <MarkdownEditor
+          <LazyDocumentEditor
             value={draft.body}
             onChange={(body) =>
               setDraft((current) => current ? { ...current, body } : current)
             }
-            placeholder="Markdown body"
-            bordered={false}
-            className="bg-transparent"
-            contentClassName="min-h-(--sz-220px) text-sm leading-7"
+            ariaLabel="New document"
+            companyId={issue?.companyId}
+            currentIssueId={issue?.id}
             mentions={mentions}
             imageUploadHandler={imageUploadHandler}
             onSubmit={() => void commitDraft(draft, { clearAfterSave: false, trackAutosave: false })}
@@ -1514,44 +1517,47 @@ function AccountIssueDocumentsSection({
                     }`}
                   >
                     {(() => {
+                      const draftEditorProps = {
+                        value: displayedBody,
+                        onChange: (body: string) => {
+                          markDocumentDirty(doc.key);
+                          setDraft((current) =>
+                            current && current.key === doc.key && !current.isNew ? { ...current, body } : current);
+                        },
+                        ariaLabel: `Edit ${doc.title || doc.key}`,
+                        mentions,
+                        imageUploadHandler,
+                        onSubmit: () => void commitDraft(activeDraft ?? draft, { clearAfterSave: false, trackAutosave: true }),
+                      };
                       // Loading and error copy must never become editor input
                       // or annotation content. A blocked draft stays editable.
                       const renderedDocumentBody = waitingForLinkedRevision && !activeDraft ? null : isHistoricalPreview ? (
                         renderFoldableBody(displayedBody, documentBodyContentClassName, externalReferences, { documentKey: doc.key, revisionId: galleryRevisionId, currentIssueId: issue?.id })
                       ) : activeDraft ? (
-                        <MarkdownEditor
-                          value={displayedBody}
-                          onChange={(body) => {
-                            markDocumentDirty(doc.key);
-                            setDraft((current) => {
-                              if (current && current.key === doc.key && !current.isNew) {
-                                return { ...current, body };
-                              }
-                              return current;
-                            });
-                          }}
-                          placeholder="Markdown body"
-                          bordered={false}
-                          className="bg-transparent"
-                          contentClassName={documentBodyContentClassName}
-                          mentions={mentions}
-                          imageUploadHandler={imageUploadHandler}
-                          onSubmit={() => void commitDraft(activeDraft ?? draft, { clearAfterSave: false, trackAutosave: true })}
-                        />
+                        documentSubject.annotations && issue && annotationTarget?.kind !== "routine" ? (
+                          <IssueDocumentEditor
+                            issueId={documentSubject.annotations.issueId}
+                            document={doc}
+                            getDocument={() => sortedDocuments.find(({ key }) => key === doc.key) ?? doc}
+                            agentMap={agentMap}
+                            userProfileMap={userProfileMap}
+                            onFlush={() => commitDraft(activeDraft, { clearAfterSave: false, trackAutosave: true })}
+                            {...draftEditorProps}
+                          />
+                        ) : (
+                          <LazyDocumentEditor {...draftEditorProps} />
+                        )
                       ) : (
                         renderFoldableBody(displayedBody, documentBodyContentClassName, externalReferences, { documentKey: doc.key, revisionId: galleryRevisionId, currentIssueId: issue?.id })
                       );
 
-                      return documentSubject.annotations && (!waitingForLinkedRevision || activeDraft) ? (
+                      return documentSubject.annotations && !waitingForLinkedRevision && !activeDraft ? (
                         <IssueDocumentAnnotations
                           issueId={documentSubject.annotations.issueId}
                           target={annotationTarget}
                           doc={doc}
                           bodyMarkdown={displayedBody}
-                          draftDirty={Boolean(activeDraft) && (
-                            (activeDraft?.body ?? doc.body) !== doc.body
-                            || (autosaveDocumentKey === doc.key && (autosaveState === "saving" || autosaveState === "waiting"))
-                          )}
+                          draftDirty={false}
                           draftConflicted={Boolean(activeConflict)}
                           historicalPreview={isHistoricalPreview}
                           locationHash={location.hash}

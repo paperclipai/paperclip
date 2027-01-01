@@ -972,6 +972,12 @@
       "localAsset": "/brands/apps/healthchecks.png"
     },
     {
+      "slug": "higgsfield",
+      "provider": "Higgsfield",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/higgsfield.png"
+    },
+    {
       "slug": "hightouch",
       "provider": "Hightouch",
       "catalogVisible": true,

@@ -10,7 +10,8 @@ import {
   continuationReviewIssueIds, readableNativeTaskContextIssueIds, reviewOutcomeIssueIds,
 } from "../../services/native-runtime/native-task-context-access.js";
 import { McpOAuthError } from "../../services/public-mcp/oauth.js";
-import { duetRunFields, duetStopRequested } from "./duet-authority.js";
+import { duetRunFields } from "./duet-authority.js";
+import { assignmentStopRequested } from "./dot-assignment-fencing.js";
 
 type Row = Record<string, unknown>;
 const record = (value: unknown): Row => value && typeof value === "object" && !Array.isArray(value) ? value as Row : {};
@@ -75,7 +76,7 @@ export async function observeDuetReceipt(
     .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, companyId)))
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.id, runId)));
   const issueId = run?.nativeIssueId ?? run?.issueId;
-  if (!run || !issueId || duetStopRequested(run.resultJson)) throw denied();
+  if (!run || !issueId || assignmentStopRequested(run.resultJson)) throw denied();
   const actor: AuthorizationActor = { type: "agent", source: "agent_jwt", companyId, agentId, runId,
     onBehalfOfUserId: run.responsibleUserId, authorizingUserId: operatorId,
     keyScope: nativeRunKeyScope({ issueId, contextSnapshot: run.contextSnapshot }) };

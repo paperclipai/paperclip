@@ -307,5 +307,11 @@ export const issues = pgTable(
       .on(table.companyId, table.projectId)
       .where(sql`${table.conversationAgentId} IS NULL AND ${table.projectId} IS NOT NULL`)
       .concurrently(),
+    companyProjectVisibleUpdatedIdx: index("issues_company_project_visible_updated_idx")
+      .on(table.companyId, table.projectId, table.updatedAt.desc().nullsFirst(), table.id.desc().nullsFirst())
+      .where(
+        sql`${table.hiddenAt} IS NULL AND ${table.conversationAgentId} IS NULL AND ${table.projectId} IS NOT NULL`,
+      )
+      .concurrently(),
   }),
 );

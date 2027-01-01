@@ -1,4 +1,4 @@
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -13,9 +13,11 @@ import {
   joinRequests,
 } from "@paperclipai/db";
 import { isUuidLike, type AttentionSourceKind } from "@paperclipai/shared";
-import { inUuidArray } from "../database-id-filter.js";
+import { inUuidArray, textAsUuid, uuidArrayParam } from "../database-id-filter.js";
 import {
   authorizationService,
+  issuePrivacyMode,
+  issueReadSqlCondition,
   type AuthorizationActor,
   type AuthorizationResource,
 } from "./authorization.js";
@@ -33,6 +35,22 @@ type ResolvedDecisionSource = {
 };
 
 type IssueResourceRow = Extract<AuthorizationResource, { type: "issue" }>;
+
+type VisibilityQueryRow = {
+  row_kind: AttentionSourceKind | "__issue__";
+  source_id: string;
+  raw_issue_id: string | null;
+  owner_agent_id: string | null;
+  project_id: string | null;
+  parent_id: string | null;
+  assignee_agent_id: string | null;
+};
+
+const ISSUE_DIRECT_KINDS: readonly AttentionSourceKind[] = [
+  "productivity_review",
+  "blocker_attention",
+  "review",
+];
 
 export function decisionSourceKey(sourceKind: AttentionSourceKind, sourceId: string): string {
   return `${sourceKind}:${sourceId}`;
@@ -69,227 +87,323 @@ export async function resolveReadableDecisionSourceKeys(
 
   if (idsByKind.size === 0) return new Set();
 
-  const resolvedByCanonicalKey = new Map<string, ResolvedDecisionSource>();
-  const referencedIssueIds = new Set<string>();
+  const authz = authorizationService(db);
+  const useBoardSqlPushdown =
+    actor.type === "board" &&
+    !actor.authorizingUserId &&
+    issuePrivacyMode() !== "shadow";
 
-  const issueDirectKinds: readonly AttentionSourceKind[] = [
-    "productivity_review",
-    "blocker_attention",
-    "review",
-  ];
-  for (const kind of issueDirectKinds) {
+  if (useBoardSqlPushdown) {
+    const companyDecision = await authz.decide({
+      actor,
+      action: "company_scope:read",
+      resource: { type: "company", companyId },
+    });
+    if (!companyDecision.allowed) {
+      return new Set();
+    }
+  }
+  const boardIssueCondition = useBoardSqlPushdown
+    ? await issueReadSqlCondition(db, actor)
+    : null;
+
+  const directIssueSet = new Set<string>();
+  for (const kind of ISSUE_DIRECT_KINDS) {
     const ids = idsByKind.get(kind);
     if (!ids) continue;
-    for (const id of ids) referencedIssueIds.add(id);
+    for (const id of ids) directIssueSet.add(id);
   }
-
-  const tasks: Array<Promise<void>> = [];
+  const directIssueIds = [...directIssueSet];
 
   const approvalIds = [...(idsByKind.get("approval") ?? [])];
-  if (approvalIds.length > 0) {
-    tasks.push(
-      (async () => {
-        const rows = await db
-          .select({ id: approvals.id, issueId: issueApprovals.issueId })
-          .from(approvals)
-          .leftJoin(
-            issueApprovals,
-            and(eq(issueApprovals.companyId, companyId), eq(issueApprovals.approvalId, approvals.id)),
-          )
-          .where(and(eq(approvals.companyId, companyId), inUuidArray(approvals.id, approvalIds)))
-          .orderBy(approvals.id, issueApprovals.createdAt, issueApprovals.issueId);
-        for (const row of rows) {
-          const key = canonicalSourceKey("approval", row.id.toLowerCase());
-          if (!resolvedByCanonicalKey.has(key)) {
-            resolvedByCanonicalKey.set(key, { exists: true, issueId: row.issueId ?? null });
-            if (row.issueId) referencedIssueIds.add(row.issueId.toLowerCase());
-          }
-        }
-      })(),
-    );
-  }
-
   const decisionIds = [...(idsByKind.get("decision") ?? [])];
-  if (decisionIds.length > 0) {
-    tasks.push(
-      (async () => {
-        const rows = await db
-          .select({ id: decisions.id, issueId: decisions.originIssueId })
-          .from(decisions)
-          .where(and(eq(decisions.companyId, companyId), inUuidArray(decisions.id, decisionIds)));
-        for (const row of rows) {
-          resolvedByCanonicalKey.set(canonicalSourceKey("decision", row.id.toLowerCase()), {
-            exists: true,
-            issueId: row.issueId ?? null,
-          });
-          if (row.issueId) referencedIssueIds.add(row.issueId.toLowerCase());
-        }
-      })(),
-    );
-  }
-
   const interactionIds = [...(idsByKind.get("issue_thread_interaction") ?? [])];
-  if (interactionIds.length > 0) {
-    tasks.push(
-      (async () => {
-        const rows = await db
-          .select({ id: issueThreadInteractions.id, issueId: issueThreadInteractions.issueId })
-          .from(issueThreadInteractions)
-          .where(
-            and(
-              eq(issueThreadInteractions.companyId, companyId),
-              inUuidArray(issueThreadInteractions.id, interactionIds),
-            ),
-          );
-        for (const row of rows) {
-          resolvedByCanonicalKey.set(canonicalSourceKey("issue_thread_interaction", row.id.toLowerCase()), {
-            exists: true,
-            issueId: row.issueId ?? null,
-          });
-          if (row.issueId) referencedIssueIds.add(row.issueId.toLowerCase());
-        }
-      })(),
-    );
-  }
-
   const recoveryIds = [...(idsByKind.get("recovery_action") ?? [])];
-  if (recoveryIds.length > 0) {
-    tasks.push(
-      (async () => {
-        const rows = await db
-          .select({ id: issueRecoveryActions.id, issueId: issueRecoveryActions.sourceIssueId })
-          .from(issueRecoveryActions)
-          .where(and(eq(issueRecoveryActions.companyId, companyId), inUuidArray(issueRecoveryActions.id, recoveryIds)));
-        for (const row of rows) {
-          resolvedByCanonicalKey.set(canonicalSourceKey("recovery_action", row.id.toLowerCase()), {
-            exists: true,
-            issueId: row.issueId ?? null,
-          });
-          if (row.issueId) referencedIssueIds.add(row.issueId.toLowerCase());
-        }
-      })(),
-    );
-  }
-
   const failedRunIds = [...(idsByKind.get("failed_run") ?? [])];
-  if (failedRunIds.length > 0) {
-    tasks.push(
-      (async () => {
-        // Extract only issueId/taskId strings in SQL instead of transferring
-        // large TOASTed context_snapshot blobs over the wire.
-        const rows = await db
-          .select({
-            id: heartbeatRuns.id,
-            agentId: heartbeatRuns.agentId,
-            issueId: sql<string | null>`case
-              when jsonb_typeof(${heartbeatRuns.contextSnapshot}->'issueId') = 'string' then ${heartbeatRuns.contextSnapshot}->>'issueId'
-              when jsonb_typeof(${heartbeatRuns.contextSnapshot}->'taskId') = 'string' then ${heartbeatRuns.contextSnapshot}->>'taskId'
-              else null
-            end`,
-          })
-          .from(heartbeatRuns)
-          .where(and(eq(heartbeatRuns.companyId, companyId), inUuidArray(heartbeatRuns.id, failedRunIds)));
-        for (const row of rows) {
-          resolvedByCanonicalKey.set(canonicalSourceKey("failed_run", row.id.toLowerCase()), {
-            exists: true,
-            issueId: row.issueId ?? null,
-            ownerAgentId: row.agentId ?? null,
-          });
-          if (row.issueId && isUuidLike(row.issueId)) {
-            referencedIssueIds.add(row.issueId.toLowerCase());
-          }
-        }
-      })(),
-    );
-  }
-
   const agentAlertIds = [...(idsByKind.get("agent_error_alert") ?? [])];
-  if (agentAlertIds.length > 0) {
-    tasks.push(
-      (async () => {
-        const rows = await db
-          .select({ id: agents.id })
-          .from(agents)
-          .where(and(eq(agents.companyId, companyId), inUuidArray(agents.id, agentAlertIds)));
-        for (const row of rows) {
-          resolvedByCanonicalKey.set(canonicalSourceKey("agent_error_alert", row.id.toLowerCase()), {
-            exists: true,
-            issueId: null,
-            agentId: row.id,
-          });
-        }
-      })(),
-    );
-  }
-
   const joinRequestIds = [...(idsByKind.get("join_request") ?? [])];
-  if (joinRequestIds.length > 0) {
-    tasks.push(
-      (async () => {
-        const rows = await db
-          .select({ id: joinRequests.id })
-          .from(joinRequests)
-          .where(and(eq(joinRequests.companyId, companyId), inUuidArray(joinRequests.id, joinRequestIds)));
-        for (const row of rows) {
-          resolvedByCanonicalKey.set(canonicalSourceKey("join_request", row.id.toLowerCase()), {
-            exists: true,
-            issueId: null,
-          });
-        }
-      })(),
-    );
-  }
-
   const budgetAlertIds = [...(idsByKind.get("budget_alert") ?? [])];
-  if (budgetAlertIds.length > 0) {
-    tasks.push(
-      (async () => {
-        const rows = await db
-          .select({ id: budgetIncidents.id })
-          .from(budgetIncidents)
-          .where(and(eq(budgetIncidents.companyId, companyId), inUuidArray(budgetIncidents.id, budgetAlertIds)));
-        for (const row of rows) {
-          resolvedByCanonicalKey.set(canonicalSourceKey("budget_alert", row.id.toLowerCase()), {
-            exists: true,
-            issueId: null,
-          });
-        }
-      })(),
-    );
+
+  const sourceArms: SQL[] = [];
+
+  if (approvalIds.length > 0) {
+    sourceArms.push(sql`
+      select
+        'approval'::text as row_kind,
+        t.id::text as source_id,
+        t.issue_id::text as raw_issue_id,
+        t.issue_id as issue_uuid,
+        null::text as owner_agent_id
+      from (
+        select distinct on (${approvals.id})
+          ${approvals.id} as id,
+          ${issueApprovals.issueId} as issue_id
+        from ${approvals}
+        left join ${issueApprovals}
+          on ${issueApprovals.companyId} = ${companyId}
+         and ${issueApprovals.approvalId} = ${approvals.id}
+        where ${approvals.companyId} = ${companyId}
+          and ${inUuidArray(approvals.id, approvalIds)}
+        order by ${approvals.id}, ${issueApprovals.createdAt}, ${issueApprovals.issueId}
+      ) t
+    `);
   }
 
-  await Promise.all(tasks);
+  if (decisionIds.length > 0) {
+    sourceArms.push(sql`
+      select
+        'decision'::text as row_kind,
+        ${decisions.id}::text as source_id,
+        ${decisions.originIssueId}::text as raw_issue_id,
+        ${decisions.originIssueId} as issue_uuid,
+        null::text as owner_agent_id
+      from ${decisions}
+      where ${decisions.companyId} = ${companyId}
+        and ${inUuidArray(decisions.id, decisionIds)}
+    `);
+  }
 
-  const issueResourcesByLowerId = new Map<string, IssueResourceRow>();
-  if (referencedIssueIds.size > 0) {
-    const rows = await db
-      .select({
-        issueId: issues.id,
-        companyId: issues.companyId,
-        projectId: issues.projectId,
-        parentIssueId: issues.parentId,
-        assigneeAgentId: issues.assigneeAgentId,
-        assigneeUserId: issues.assigneeUserId,
-        originKind: issues.originKind,
-        originId: issues.originId,
-        status: issues.status,
-      })
-      .from(issues)
-      .where(
-        and(
-          eq(issues.companyId, companyId),
-          inUuidArray(issues.id, [...referencedIssueIds]),
-          isNull(issues.hiddenAt),
-        ),
-      );
-    for (const row of rows) {
-      const lowerId = row.issueId.toLowerCase();
-      issueResourcesByLowerId.set(lowerId, { type: "issue", ...row });
+  if (interactionIds.length > 0) {
+    sourceArms.push(sql`
+      select
+        'issue_thread_interaction'::text as row_kind,
+        ${issueThreadInteractions.id}::text as source_id,
+        ${issueThreadInteractions.issueId}::text as raw_issue_id,
+        ${issueThreadInteractions.issueId} as issue_uuid,
+        null::text as owner_agent_id
+      from ${issueThreadInteractions}
+      where ${issueThreadInteractions.companyId} = ${companyId}
+        and ${inUuidArray(issueThreadInteractions.id, interactionIds)}
+    `);
+  }
+
+  if (recoveryIds.length > 0) {
+    sourceArms.push(sql`
+      select
+        'recovery_action'::text as row_kind,
+        ${issueRecoveryActions.id}::text as source_id,
+        ${issueRecoveryActions.sourceIssueId}::text as raw_issue_id,
+        ${issueRecoveryActions.sourceIssueId} as issue_uuid,
+        null::text as owner_agent_id
+      from ${issueRecoveryActions}
+      where ${issueRecoveryActions.companyId} = ${companyId}
+        and ${inUuidArray(issueRecoveryActions.id, recoveryIds)}
+    `);
+  }
+
+  if (failedRunIds.length > 0) {
+    sourceArms.push(sql`
+      select
+        'failed_run'::text as row_kind,
+        f.id::text as source_id,
+        f.raw_issue_id as raw_issue_id,
+        ${textAsUuid(sql`lower(f.raw_issue_id)`)} as issue_uuid,
+        f.agent_id::text as owner_agent_id
+      from (
+        select
+          ${heartbeatRuns.id} as id,
+          ${heartbeatRuns.agentId} as agent_id,
+          case
+            when ${heartbeatRuns.contextSnapshot} is null or jsonb_typeof(${heartbeatRuns.contextSnapshot}) <> 'object' then null
+            when jsonb_typeof(${heartbeatRuns.contextSnapshot}->'issueId') = 'string' then ${heartbeatRuns.contextSnapshot}->>'issueId'
+            when jsonb_typeof(${heartbeatRuns.contextSnapshot}->'taskId') = 'string' then ${heartbeatRuns.contextSnapshot}->>'taskId'
+            else null
+          end as raw_issue_id
+        from ${heartbeatRuns}
+        where ${heartbeatRuns.companyId} = ${companyId}
+          and ${inUuidArray(heartbeatRuns.id, failedRunIds)}
+      ) f
+    `);
+  }
+
+  if (agentAlertIds.length > 0) {
+    sourceArms.push(sql`
+      select
+        'agent_error_alert'::text as row_kind,
+        ${agents.id}::text as source_id,
+        null::text as raw_issue_id,
+        null::uuid as issue_uuid,
+        null::text as owner_agent_id
+      from ${agents}
+      where ${agents.companyId} = ${companyId}
+        and ${inUuidArray(agents.id, agentAlertIds)}
+    `);
+  }
+
+  if (joinRequestIds.length > 0) {
+    sourceArms.push(sql`
+      select
+        'join_request'::text as row_kind,
+        ${joinRequests.id}::text as source_id,
+        null::text as raw_issue_id,
+        null::uuid as issue_uuid,
+        null::text as owner_agent_id
+      from ${joinRequests}
+      where ${joinRequests.companyId} = ${companyId}
+        and ${inUuidArray(joinRequests.id, joinRequestIds)}
+    `);
+  }
+
+  if (budgetAlertIds.length > 0) {
+    sourceArms.push(sql`
+      select
+        'budget_alert'::text as row_kind,
+        ${budgetIncidents.id}::text as source_id,
+        null::text as raw_issue_id,
+        null::uuid as issue_uuid,
+        null::text as owner_agent_id
+      from ${budgetIncidents}
+      where ${budgetIncidents.companyId} = ${companyId}
+        and ${inUuidArray(budgetIncidents.id, budgetAlertIds)}
+    `);
+  }
+
+  const hasDirectIssueSources = directIssueIds.length > 0;
+  const hasIndirectIssueSources =
+    approvalIds.length > 0 ||
+    decisionIds.length > 0 ||
+    interactionIds.length > 0 ||
+    recoveryIds.length > 0 ||
+    failedRunIds.length > 0;
+
+  if (sourceArms.length === 0 && !hasDirectIssueSources) {
+    return new Set();
+  }
+
+  const issueExtraFilter = boardIssueCondition ? sql`and ${boardIssueCondition}` : sql``;
+  const issueProjection = useBoardSqlPushdown
+    ? sql`
+        null::uuid as project_id,
+        null::uuid as parent_id,
+        null::uuid as assignee_agent_id
+      `
+    : sql`
+        ${issues.projectId} as project_id,
+        ${issues.parentId} as parent_id,
+        ${issues.assigneeAgentId} as assignee_agent_id
+      `;
+
+  let combinedQuery: SQL;
+  if (sourceArms.length === 0) {
+    combinedQuery = sql`
+      select
+        '__issue__'::text as row_kind,
+        ${issues.id}::text as source_id,
+        null::text as raw_issue_id,
+        null::text as owner_agent_id,
+        ${issueProjection}
+      from ${issues}
+      where ${issues.companyId} = ${companyId}
+        and ${issues.hiddenAt} is null
+        and ${inUuidArray(issues.id, directIssueIds)}
+        ${issueExtraFilter}
+    `;
+  } else if (!hasDirectIssueSources && !hasIndirectIssueSources) {
+    combinedQuery = sql`
+      with resolved_sources as (
+        ${sql.join(sourceArms, sql` union all `)}
+      )
+      select
+        rs.row_kind,
+        rs.source_id,
+        rs.raw_issue_id,
+        rs.owner_agent_id,
+        null::uuid as project_id,
+        null::uuid as parent_id,
+        null::uuid as assignee_agent_id
+      from resolved_sources rs
+    `;
+  } else {
+    const issueIdFilter =
+      hasDirectIssueSources && hasIndirectIssueSources
+        ? sql`${issues.id} = any(array(
+            select unnest(${uuidArrayParam(directIssueIds)})
+            union all
+            select rs.issue_uuid from resolved_sources rs where rs.issue_uuid is not null
+          ))`
+        : hasDirectIssueSources
+          ? inUuidArray(issues.id, directIssueIds)
+          : sql`${issues.id} = any(array(
+              select rs.issue_uuid from resolved_sources rs where rs.issue_uuid is not null
+            ))`;
+
+    combinedQuery = sql`
+      with resolved_sources as (
+        ${sql.join(sourceArms, sql` union all `)}
+      ),
+      visible_issues as (
+        select
+          ${issues.id} as issue_id,
+          ${issueProjection}
+        from ${issues}
+        where ${issues.companyId} = ${companyId}
+          and ${issues.hiddenAt} is null
+          and ${issueIdFilter}
+          ${issueExtraFilter}
+      )
+      select
+        rs.row_kind,
+        rs.source_id,
+        rs.raw_issue_id,
+        rs.owner_agent_id,
+        null::uuid as project_id,
+        null::uuid as parent_id,
+        null::uuid as assignee_agent_id
+      from resolved_sources rs
+      union all
+      select
+        '__issue__'::text as row_kind,
+        vi.issue_id::text as source_id,
+        null::text as raw_issue_id,
+        null::text as owner_agent_id,
+        vi.project_id,
+        vi.parent_id,
+        vi.assignee_agent_id
+      from visible_issues vi
+    `;
+  }
+
+  const queryRows = (await db.execute(combinedQuery)) as unknown as VisibilityQueryRow[];
+
+  const resolvedByCanonicalKey = new Map<string, ResolvedDecisionSource>();
+  const visibleIssuesByLowerId = new Map<string, IssueResourceRow>();
+  const referencedLowerIssueIds = new Set<string>(directIssueIds);
+
+  for (const row of queryRows) {
+    if (row.row_kind === "__issue__") {
+      const lowerId = row.source_id.toLowerCase();
+      visibleIssuesByLowerId.set(lowerId, {
+        type: "issue",
+        issueId: row.source_id,
+        companyId,
+        projectId: row.project_id,
+        parentIssueId: row.parent_id,
+        assigneeAgentId: row.assignee_agent_id,
+      });
+      continue;
+    }
+
+    const lowerId = row.source_id.toLowerCase();
+    resolvedByCanonicalKey.set(canonicalSourceKey(row.row_kind, lowerId), {
+      exists: true,
+      issueId: row.raw_issue_id ?? null,
+      ownerAgentId: row.owner_agent_id ?? null,
+      agentId: row.row_kind === "agent_error_alert" ? row.source_id : undefined,
+    });
+    if (row.raw_issue_id && isUuidLike(row.raw_issue_id)) {
+      referencedLowerIssueIds.add(row.raw_issue_id.toLowerCase());
     }
   }
 
-  // Populate direct issue source kinds from the single batched issues load.
-  for (const kind of issueDirectKinds) {
+  const issueResourcesByLowerId = new Map<string, IssueResourceRow>();
+  for (const lowerId of referencedLowerIssueIds) {
+    const resource = visibleIssuesByLowerId.get(lowerId);
+    if (resource) {
+      issueResourcesByLowerId.set(lowerId, resource);
+    }
+  }
+
+  for (const kind of ISSUE_DIRECT_KINDS) {
     const ids = idsByKind.get(kind);
     if (!ids) continue;
     for (const lowerId of ids) {
@@ -305,7 +419,23 @@ export async function resolveReadableDecisionSourceKeys(
 
   if (resolvedByCanonicalKey.size === 0) return new Set();
 
-  const authz = authorizationService(db);
+  if (useBoardSqlPushdown) {
+    const readableKeys = new Set<string>();
+    for (const input of sources) {
+      if (!isUuidLike(input.sourceId)) continue;
+      const lowerId = input.sourceId.toLowerCase();
+      const source = resolvedByCanonicalKey.get(canonicalSourceKey(input.sourceKind, lowerId));
+      if (!source?.exists) continue;
+      const allowed = source.issueId
+        ? isUuidLike(source.issueId) && issueResourcesByLowerId.has(source.issueId.toLowerCase())
+        : true;
+      if (allowed) {
+        readableKeys.add(decisionSourceKey(input.sourceKind, input.sourceId));
+      }
+    }
+    return readableKeys;
+  }
+
   const uniqueIssueEntries = [...issueResourcesByLowerId.entries()];
   let needsCompanyScopeDecision = false;
   const uniqueAgentAlertsByLowerId = new Map<string, string>();

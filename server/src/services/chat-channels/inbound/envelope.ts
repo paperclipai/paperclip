@@ -18,9 +18,14 @@ import {
 } from "../slack/messages.js";
 import {
   teamsActivitySentAt,
+  teamsBotMentionNames,
   teamsMessageIsSlashCommand,
   teamsMessageMentionedBot,
 } from "../microsoft-teams/messages.js";
+import {
+  discordMessageIsSlashCommand,
+  discordMessageMentionedBot,
+} from "../discord/messages.js";
 
 import type { ChatEndpointRuntime } from "../../voice/voice-runtime.js";
 
@@ -116,8 +121,15 @@ export function createInboundEnvelope(db: Db, options: InboundEnvelopeOptions) {
       endpoint.provider === "telegram"
         ? telegramMessageMentionedBot(endpoint, trigger, message)
         : null;
+    const discordMentionedBot =
+      endpoint.provider === "discord"
+        ? discordMessageMentionedBot(endpoint, trigger, message)
+        : null;
     const providerMentionedBot =
-      slackMentionedBot ?? teamsMentionedBot ?? telegramMentionedBot;
+      slackMentionedBot ??
+      teamsMentionedBot ??
+      telegramMentionedBot ??
+      discordMentionedBot;
     const effectiveTrigger: ChatSdkMessageCallbackEvent["trigger"] =
       providerMentionedBot === false && trigger === "mention"
         ? "unaddressed_message"
@@ -325,8 +337,20 @@ export function createInboundEnvelope(db: Db, options: InboundEnvelopeOptions) {
           ? { telegramUnwrappedTaskCommand: true }
           : {}),
         text: message.text.slice(0, MAX_INBOUND_TEXT),
-        ...(endpoint.provider === "microsoft-teams" &&
-        teamsMessageIsSlashCommand(endpoint, message)
+        ...(endpoint.provider === "microsoft-teams"
+          ? (() => {
+              const botMentionNames = teamsBotMentionNames(endpoint, message)
+                .map((name) => name.slice(0, 160))
+                .slice(0, 5);
+              return botMentionNames.length > 0
+                ? { teamsBotMentionNames: botMentionNames }
+                : {};
+            })()
+          : {}),
+        ...((endpoint.provider === "microsoft-teams" &&
+          teamsMessageIsSlashCommand(endpoint, message)) ||
+        (endpoint.provider === "discord" &&
+          discordMessageIsSlashCommand(endpoint, message))
           ? { slashCommand: true }
           : {}),
         mentionedBot: providerMentionedBot ?? message.isMention === true,

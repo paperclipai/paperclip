@@ -133,19 +133,25 @@ it.each([
   }
 }, 45000);
 
-it.each([
+it.each<{
+  launch: string;
+  provider: "openai_dot" | "grok_bot" | "claude_duet";
+  catalogChange?: "description" | "schema" | "removal";
+}>([
   { launch: "local", provider: "openai_dot" },
   { launch: "local pending finish", provider: "openai_dot" },
   { launch: "custom local directory", provider: "openai_dot" },
-  { launch: "external launcher", provider: "openai_dot" },
-  { launch: "dot legacy external launcher", provider: "openai_dot" },
+  { launch: "external launcher", provider: "openai_dot", catalogChange: "description" },
+  { launch: "external launcher", provider: "openai_dot", catalogChange: "schema" },
+  { launch: "dot legacy external launcher", provider: "openai_dot", catalogChange: "description" },
   { launch: "external launcher empty controller", provider: "openai_dot" },
-  { launch: "grok external launcher", provider: "grok_bot" },
-  { launch: "grok legacy external launcher", provider: "grok_bot" },
+  { launch: "grok external launcher", provider: "grok_bot", catalogChange: "description" },
+  { launch: "grok legacy external launcher", provider: "grok_bot", catalogChange: "description" },
+  { launch: "grok legacy external launcher", provider: "grok_bot", catalogChange: "removal" },
   { launch: "duet external launcher", provider: "claude_duet" },
   { launch: "duet legacy external launcher", provider: "claude_duet" },
   { launch: "duet external launcher empty controller", provider: "claude_duet" },
-] as const)("reattaches the $launch Rust bridge without duplicate operations and refuses lost checkpoints", async ({ launch, provider }) => {
+])("replays the $launch Rust bridge with catalog change $catalogChange", async ({ launch, provider, catalogChange }) => {
   const root = await mkdtemp(join(tmpdir(), "dot-driver-recovery-"));
   await writeFile(join(root, "AGENTS.md"), "Use only the synthetic counter.");
   const input = execution(root, provider);
@@ -161,6 +167,12 @@ it.each([
   const pendingFinish = launch === "local pending finish";
   const firstCompletion = vi.fn(() => new Promise<string>(() => {}));
   const recoveredCompletion = vi.fn(async () => "Completion accepted");
+  const currentDescription = "Read the current synthetic counter.";
+  const counterTool = {
+    name: "synthetic_counter",
+    description: catalogChange ? "Read a synthetic counter." : currentDescription,
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  };
   let checkpoint: controlPlane.DurablePrpCheckpoint | undefined;
   const options: RunnerdDotDriverOptions = {
     execution: input, stateDirectory: join(root, "state"),
@@ -177,7 +189,7 @@ it.each([
       controllerPort = Number(new URL(authority.connectUrl).port);
       return { connectUrl: authority.connectUrl, release: () => authority.stop() };
     },
-    dynamicTools: [{ name: "synthetic_counter", description: "Read a synthetic counter", inputSchema: { type: "object", properties: {}, additionalProperties: false } }],
+    dynamicTools: [counterTool],
     dynamicToolHandler: async () => ({ count: ++calls }),
     ...(pendingFinish ? { completionFeedback: firstCompletion } : {}),
     port: { dispatch: async event => { dispatches.push(event); }, settle: async event => { settlements.set(String(event.payload.requestId), event.payload.outcome); },
@@ -223,6 +235,11 @@ it.each([
     expect(initialStartup.map(([type, , commandId]) => [type, commandId])).toEqual(legacy
       ? [["run.prepare", "dot_prepare"], ["session.open", "dot_open"]]
       : [["run.attach", "dot_attach"]]);
+    expect(initialStartup[0]?.[1]).toMatchObject({
+      authorizedTools: { operations: expect.arrayContaining([
+        expect.objectContaining({ operationId: counterTool.name, description: counterTool.description }),
+      ]) },
+    });
     const prompt = `${"Earlier conversation context. ".repeat(300)}
 Authorization: Bearer synthetic-provider-secret
 Current request: Read the synthetic counter.`;
@@ -279,12 +296,27 @@ Current request: Read the synthetic counter.`;
       await rm(options.stateDirectory, { recursive: true });
       checkpoint!.restoreSessionDirectory(options.stateDirectory);
     }
+    const updatedCounterTool = {
+      ...counterTool,
+      description: currentDescription,
+      inputSchema: catalogChange === "schema"
+        ? { ...counterTool.inputSchema, properties: { detailed: { type: "boolean" } } }
+        : counterTool.inputSchema,
+    };
     const recoveredDriver = new RunnerdDotDriver({ ...options,
+      dynamicTools: catalogChange === "removal" ? [] : [updatedCounterTool],
       ...(pendingFinish ? { completionFeedback: recoveredCompletion } : {}),
       ...(emptyController ? { runnerBinary: join(root, "unavailable-old-runner"),
         runnerArtifact: { version: checkpoint!.runnerVersion, digest: checkpoint!.runnerDigest } } : {}),
       adoptExistingRunner: { ...spawned!, isAlive: () => true } });
-    const recovered = await recoveredDriver.recoverSession(snapshot, { signal: new AbortController().signal });
+    const recovery = recoveredDriver.recoverSession(snapshot, { signal: new AbortController().signal });
+    if (catalogChange === "schema" || catalogChange === "removal") {
+      await expect(recovery).rejects.toThrow("Durable PRP command replay conflicts with persisted state.");
+      expect(dispatches).toEqual([offer]);
+      expect(calls).toBe(1);
+      return;
+    }
+    const recovered = await recovery;
     expect(recovered.recovered).toBe(true);
     session = recovered.session!;
     expect(startupCommands()).toEqual([...initialStartup, ...initialStartup]);

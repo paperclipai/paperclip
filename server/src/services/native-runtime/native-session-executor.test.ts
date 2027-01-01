@@ -1,3 +1,5 @@
+import { isProcessGroupAlive } from "../local-service-supervisor.js";
+import { runnerDialsServerListener } from "./native-runner-execution-driver.js";
 import { localProcessFamily, runningLocalProcessFamily } from "./native-workspace-owner-stop-proof.js";
 import { setHostProcessRestriction } from "@paperclipai/adapter-utils/host-process-policy";
 import type { NativeSession } from "../../vendor/paperclip-runner/index.js";
@@ -291,13 +293,13 @@ const state = vi.hoisted(() => ({
 
 vi.mock("../../runtime-api.js", async importOriginal => ({ ...await importOriginal<typeof import("../../runtime-api.js")>(), resolveLocalRuntimeApiUrl: state.localRuntimeApiUrl }));
 
-const accountingEvents = vi.hoisted(() => ({ committed: undefined as undefined | ((event: PrpEvent) => Promise<void>), duplicate: undefined as undefined | ((event: PrpEvent) => Promise<void>), secrets: undefined as undefined | readonly string[] }));
+const accountingEvents = vi.hoisted(() => ({ committed: undefined as undefined | ((event: PrpEvent, appendMs?: number) => Promise<void>), duplicate: undefined as undefined | ((event: PrpEvent) => Promise<void>), secrets: undefined as undefined | readonly string[] }));
 vi.mock("./paperclip-control-plane-port.js", async importOriginal => {
   const original = await importOriginal<typeof import("./paperclip-control-plane-port.js")>();
   return { ...original, PaperclipControlPlanePort: class extends original.PaperclipControlPlanePort {
     constructor(...args: ConstructorParameters<typeof original.PaperclipControlPlanePort>) {
       super(...args);
-      accountingEvents.committed = args[2]?.onCommittedEvent ? event => args[2]!.onCommittedEvent!(event, 1) : undefined;
+      accountingEvents.committed = args[2]?.onCommittedEvent ? (event, appendMs = 0) => args[2]!.onCommittedEvent!(event, 1, appendMs) : undefined;
       accountingEvents.duplicate = args[2]?.onDuplicateEvent ? event => args[2]!.onDuplicateEvent!(event, 1) : undefined;
       accountingEvents.secrets = args[2]?.secrets;
     }
@@ -539,6 +541,7 @@ import {
   captureClaimTimeRemoteBootstrapProof,
   restoreRemoteSuspendedRunnerCheckpoint,
   retireAndRelaunchSettledWarmPluginTask,
+  migrateRunnerdStateRootForExecution,
 } from "./native-session-executor.js";
 import { sameRunResumeClaimEntry } from "./scheduled-resume-continuation.js";
 import { onNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
@@ -7182,6 +7185,16 @@ describe("remote runner transport authorization", () => {
       }),
     ).toBe("dial_wss");
   });
+
+  it("knows which runners connect to this server's listener", () => {
+    const localTarget = { kind: "local" } as never;
+    const plainSandbox = { ...ingressTarget, effectiveCapabilities: undefined } as never;
+    expect(runnerDialsServerListener({ target: localTarget })).toBe(true);
+    expect(runnerDialsServerListener({ target: plainSandbox, runnerPublicUrl: "wss://core.example" })).toBe(true);
+    expect(runnerDialsServerListener({ target: sshTarget as never, runnerPublicUrl: "wss://core.example" })).toBe(true);
+    expect(runnerDialsServerListener({ target: sshTarget as never })).toBe(false);
+    expect(runnerDialsServerListener({ target: ingressTarget as never })).toBe(false);
+  });
 });
 
 describe("required remote checkpoint completion", () => {
@@ -11584,24 +11597,27 @@ describe("native resumed preparation timing", () => {
       workspace: { access: "none", cwd: null, repoUrl: null, repoRef: null, branchName: null },
       executionMode: "default", planningContext: null, runtimeContext: nativeRuntimeContextFixture(),
     });
-    const emit = (eventType: string, offset: number, payload: Record<string, unknown> = {}) =>
+    const emit = (eventType: string, offset: number, appendMs: number, payload: Record<string, unknown> = {}) =>
       accountingEvents.committed!({
         eventType, payload, turnId: "turn", emittedAt: new Date(startedAtMs + offset).toISOString(),
-      } as PrpEvent);
+      } as PrpEvent, appendMs);
     state.execute.mockReset().mockImplementationOnce(async () => {
-      await emit("session.started", 0);
-      await emit("external_provider.dispatch_requested", 150, { kind: "authority_revoked" });
-      await emit("external_provider.dispatch_requested", 300, { text: "Reply briefly." });
-      await emit("turn.started", 1_250);
+      await emit("session.started", 0, 17.6);
+      await emit("external_provider.dispatch_requested", 150, 29, { kind: "authority_revoked" });
+      await emit("external_provider.dispatch_requested", 300, 55, { text: "Reply briefly." });
+      await emit("external_provider.dispatch_requested", 320, 95, { text: "Repeated offer." });
+      await emit("turn.started", 1_250, 12);
       return { result: { summary: "cancelled" }, terminal: { runTerminalState: "cancelled" },
         turnId: "turn", normalizedSessionId: grokExecution.session.normalizedSessionId, providerSessionId: null,
-        driverKind: "grok_bot_mcp", driverVersion: "1", nativeEventCount: 4, highestContiguousSourceSeq: 4 };
+        driverKind: "grok_bot_mcp", driverVersion: "1", nativeEventCount: 5, highestContiguousSourceSeq: 5 };
     });
     await executePaperclipNativeSession({
       db: leaseDb(grokExecution), execution: grokExecution, runnerInstanceId: "runner",
       preparationSpans: [{ name: "heartbeat.queue", startedAtMs, endedAtMs: startedAtMs }],
       onEvent: async (event) => { events.push(event); },
     });
+    expect(events.filter((event) => event.payload?.span === "runner.turn.submit"))
+      .toMatchObject([{ payload: { durationMs: 300, sessionAppendMs: 18, dispatchAppendMs: 55 } }]);
     expect(events.filter((event) => event.payload?.span === "runner.turn.submitted_to_started"))
       .toMatchObject([{ payload: { parentSpan: "agent.turn", durationMs: 950 } }]);
   });
@@ -24357,6 +24373,73 @@ describe("runnerd provider runtime wiring", () => {
     await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
     expect(execute.mock.calls.some(([request]) => request.args.includes("paperclip-runner-launch")
       || request.args.includes("paperclip-runner-claim-unstarted-session"))).toBe(false);
+  });
+
+  it.each(["codex", "claude"] as const)("reattaches a local %s follow-up with the turn and item it had before the restart", async provider => {
+    const base = scopedNativeExecution(`local-follow-up-${provider}`);
+    const current = { ...base,
+      provider: provider === "codex" ? base.provider : { kind: "acpx", agent: provider, model: null },
+      session: { ...base.session, driverKind: provider === "codex" ? "codex_app_server" : "acpx_runtime" },
+    } as NativeExecutionInputV1;
+    const identity = { runId: current.binding.runId, normalizedSessionId: current.session.normalizedSessionId!,
+      runnerInstanceId: `local-${provider}`, environmentLeaseId: "local-lease",
+      turnId: `turn_attachment_${randomUUID()}`, itemId: `item_attachment_${randomUUID()}` };
+    const root = await initializeScopedRunnerRoot(current, identity.runnerInstanceId);
+    await mkdir(join(root, "control-plane"), { recursive: true });
+    await mkdir(join(root, "runner"), { recursive: true });
+    await writeFile(join(root, "control-plane", "control-plane-state.json"), JSON.stringify(durableControlPlaneState(identity)));
+    await writeFile(join(root, "runner", "runner-state.json"), JSON.stringify(durableRunnerState(identity, "ready")));
+    state.createBackend.mockClear(); state.createTransport.mockClear();
+    await createRunnerdBackend({ db: leaseDb(current), execution: current, runnerInstanceId: identity.runnerInstanceId,
+      restartRecovery: { kind: "reattach_existing_runner", runId: current.binding.runId, leaseOwner: "controller",
+        controllerGeneration: 2, providerAttempt: 1, restartKind: "graceful", recoveryRequestId: null,
+        process: { pid: process.pid, processGroupId: null, startedAt: new Date((await observedProcessStartedAt(process.pid))!).toISOString() } } });
+    state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+    expect(state.createTransport.mock.calls.at(-1)![0]).toMatchObject({ prpIdentity: identity, adoptExistingRunner: { pid: process.pid } });
+  });
+
+  it.each([
+    ["stops", "the recorded runner", 0, ""],
+    ["stops", "a recorded runner whose child ignores SIGTERM", 0, `const child = require("node:child_process").spawn(process.execPath,
+      ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); console.log('ready')"], { stdio: ["ignore", "pipe", "ignore"] });
+      child.stdout.once("data", () => console.log("child ready"));`],
+    ["stops", "a recorded runner that starts a child while it exits", 0, `process.on("SIGTERM", () => {
+      const child = require("node:child_process").spawn(process.execPath, ["-e",
+        "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); console.log('ready')"], { stdio: ["ignore", "pipe", "ignore"] });
+      child.stdout.once("data", () => process.exit(0)); }); console.log("child ready");`],
+    ["stops", "a recorded runner that ignores SIGTERM", 0, "process.on('SIGTERM', () => {});"],
+    ["leaves alone", "a later process with the runner's PID", -3_600_000, ""],
+  ] as const)("%s %s when the server stopped before the runner had moved to the run", async (outcome, _process, startOffsetMs, onTerm) => {
+    const current = scopedNativeExecution(`halfway-attachment-${startOffsetMs}-${onTerm.length}`);
+    const identity = { runId: "previous-run", normalizedSessionId: current.session.normalizedSessionId!,
+      runnerInstanceId: "halfway-runner", environmentLeaseId: "halfway-lease", turnId: "previous-turn", itemId: "previous-item" };
+    const root = await initializeScopedRunnerRoot(current, identity.runnerInstanceId);
+    await mkdir(join(root, "control-plane"), { recursive: true });
+    await writeFile(join(root, "control-plane", "control-plane-state.json"), JSON.stringify({ ...durableControlPlaneState(identity),
+      schema: "paperclip.runner.durable.control-plane-state.warm-transition.v1", warmTransition: { receipt: {} } }));
+    const runner = spawn(process.execPath, ["-e", `${onTerm} setInterval(() => {}, 1000); console.log("ready")`],
+      { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+    const exited = new Promise<void>(resolve => runner.once("exit", () => resolve()));
+    try {
+      await new Promise<void>(resolve => runner.stdout!.on("data", chunk => {
+        if (!onTerm.includes("child") || String(chunk).includes("child ready")) resolve();
+      }));
+      const startedAt = new Date((await observedProcessStartedAt(runner.pid!))! + startOffsetMs).toISOString();
+      await expect(migrateRunnerdStateRootForExecution({ db: leaseDb(current), execution: current, allowVerifiedBackup: true,
+        allowLocalRecovery: true, restartRecovery: { kind: "reattach_existing_runner", runId: current.binding.runId,
+          leaseOwner: "controller", controllerGeneration: 2, providerAttempt: 1, restartKind: "hard", recoveryRequestId: null,
+          process: { pid: runner.pid!, processGroupId: runner.pid!, startedAt } },
+        onLog: async () => { throw new Error("run log unavailable"); },
+      })).rejects.toThrow("native_runner_warm_transition_recovery_unproven");
+      if (outcome === "stops") {
+        await exited;
+        await vi.waitFor(() => expect(isProcessGroupAlive(runner.pid!)).toBe(false));
+      }
+      else expect(runner.exitCode ?? runner.signalCode).toBeNull();
+    } finally {
+      try { process.kill(-runner.pid!, "SIGKILL"); } catch { runner.kill("SIGKILL"); }
+      await exited;
+    }
   });
 
   it.each([

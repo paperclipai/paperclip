@@ -97,6 +97,11 @@ export function resolveRemoteRunnerTransportMode(input: {
   return "dial_wss";
 }
 
+export function runnerDialsServerListener(input: { target: AdapterExecutionTarget; runnerPublicUrl?: string | null }): boolean {
+  return input.target.kind === "local"
+    || resolveRemoteRunnerTransportMode({ ...input, runnerIngressAuthorized: true }) === "dial_wss";
+}
+
 type RemotePreparation = Pick<NativeRunnerExecutionDriverInput,
   "target" | "runnerIngressAuthorized" | "runnerPublicUrl" | "runnerCaBundlePath" | "acquireSshRunnerIngress" | "prepareRemote"> & { runId: string };
 

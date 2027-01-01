@@ -22,7 +22,11 @@ export async function reopenProjectThroughList(input: { page: Page; origin: stri
     const expected = `${origin}/${issuePrefix}/projects/${encodeURIComponent(projectRef)}`;
     await expect.poll(() => { const url = new URL(page.url()); return `${url.origin}${url.pathname}`; }).toBe(expected);
     await page.reload();
-    await expect(page.locator("main#main-content").getByRole("heading", { name: projectName, exact: true })).toBeVisible();
+    // Project chat puts the title in the breadcrumb bar outside main.
+    await expect(page.getByRole("heading", { level: 1, name: projectName, exact: true })).toBeVisible();
+    await page.getByRole("button", { name: `More actions for ${projectName}`, exact: true }).click();
+    await page.getByRole("menuitem", { name: "View project tasks", exact: true }).click();
+    await expect(page).toHaveURL(`${expected}/issues/all`);
   });
 }
 

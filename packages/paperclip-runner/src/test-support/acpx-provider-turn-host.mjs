@@ -82,6 +82,10 @@ class Cycles {
     return true;
   }
 
+  onWorkflow(publish) {
+    this.publishWorkflow = publish;
+  }
+
   decisionFor() {
     return this.decision?.promise ?? null;
   }
@@ -124,6 +128,7 @@ export class AcpxRuntimeHost extends Base {
     state = current.state;
     this.terminalGate = current.holdTerminal ?? null;
     if (current.cycle) void this.offerCycle(current.cycle);
+    for (const report of current.workflow ?? []) void gate(report.gate).then(() => { this.cycles.publishWorkflow?.(report.event); note(report.gate, true); });
     if (current.lose) void gate(current.lose).then(() => this.cycles.push({ type: "lost" }));
     return { requestId, promptStarted: Promise.resolve(), result: Promise.resolve({ status: "completed", stopReason: "end_turn" }),
       events: (async function* () {})() };

@@ -3,7 +3,7 @@
 import { act, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { minichatPageContextSchema, type Agent, type Issue, type MinichatPageContextPayload, type Project, type ProjectChatLane, type ProjectChatTimelineEntry, type ProjectChatTimelinePage } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
@@ -14,6 +14,7 @@ import { createProjectChatFeedNode, useProjectChatLaneSlot } from "@/components/
 import { ProjectChatRecipientPicker } from "@/components/project-chat/ProjectChatRecipientPicker";
 import { PrimaryAgentPresentationProvider } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { projectChatDraftKey, useProjectChatRecipient, useProjectChatTimeline, type ProjectChatComposerHandle, type ProjectChatRecipientValue, type ProjectChatTimeline } from "@/components/project-chat/project-chat-room";
+import { useTaskPanelPeek, type TaskPanelPeek, type TaskPanelPeekTarget } from "@/context/TaskPanelPeekContext";
 import { buildMessageDeepLink } from "@/components/task-chat/MessageThreadControls";
 import { loadDraft, saveDraft } from "@/lib/composer-draft";
 import { activeProjectChatLane } from "@/lib/project-chat-active-lane";
@@ -97,6 +98,8 @@ const mockPanelState = vi.hoisted(() => ({
 }));
 
 const surfaceSpy = vi.hoisted(() => vi.fn());
+const lanePeekOpenSpy = vi.hoisted(() => vi.fn());
+const latestEntryTaskPeek: { current: TaskPanelPeek | null } = { current: null };
 const composer = {
   text: "",
   blocked: null as string | null,
@@ -268,7 +271,12 @@ vi.mock("@/components/coordinator/CoordinatorPresentation", () => ({
   useCoordinatorPresentation: () => true,
 }));
 
-vi.mock("@/components/MarkdownBody", () => ({ MarkdownBody: ({ children }: { children: ReactNode }) => <p>{children}</p> }));
+vi.mock("@/components/MarkdownBody", () => ({
+  MarkdownBody: ({ children }: { children: ReactNode }) => {
+    latestEntryTaskPeek.current = useTaskPanelPeek();
+    return <p>{children}</p>;
+  },
+}));
 
 vi.mock("@/components/project-chat/ProjectChatPeopleComposer", () => ({
   ProjectChatPeopleComposer: () => <div data-testid="mock-people-composer"><ComposerStandIn /></div>,
@@ -283,9 +291,17 @@ vi.mock("@/pages/IssueDetail", () => ({
       projectId?: string | null;
       pageContext?: MinichatPageContextPayload | null;
       suppressBreadcrumbs?: boolean;
+      onRegisterTaskPeek?: (open: ((target: TaskPanelPeekTarget) => void) | null) => void;
     };
   }) => {
     surfaceSpy(props);
+    const registerTaskPeek = props.conversation?.onRegisterTaskPeek;
+    const agentId = props.conversation?.agent.id ?? "";
+    useEffect(() => {
+      if (!registerTaskPeek) return;
+      registerTaskPeek((target) => lanePeekOpenSpy(agentId, target));
+      return () => registerTaskPeek(null);
+    }, [registerTaskPeek, agentId]);
     return (
       <div
         data-testid="mock-task-detail-surface"
@@ -361,12 +377,19 @@ describe("ProjectChatView", () => {
     clearProjectChatPreferenceMemory();
   });
 
+  let navigateProject: ReturnType<typeof useNavigate> | null = null;
+  function NavigateProbe() {
+    navigateProject = useNavigate();
+    return null;
+  }
+
   function renderProject(project: Project, primaryAgentId: string | null = "agent-mayer", url = "/") {
     const primaryAgent = AGENTS.find((agent) => agent.id === primaryAgentId) ?? null;
     act(() => {
       root!.render(
         <QueryClientProvider client={queryClient}>
           <MemoryRouter initialEntries={[url]}>
+            <NavigateProbe />
             <PrimaryAgentPresentationProvider
               value={{
                 companyId: COMPANY_ID,
@@ -475,9 +498,10 @@ describe("ProjectChatView", () => {
     expect(mockPanelState.panelVisible).toBe(false);
   });
 
-  it("keeps Project settings reachable from the header kebab menu", async () => {
+  it("shows Project settings and View project tasks (without agent-specific items) in the header kebab menu", async () => {
     renderProject(PROJECT_A, "agent-mayer");
     await vi.waitFor(() => {
+      expect(surfaceAgent()).toBe("agent-mayer");
       expect(container.querySelector('[data-testid="project-chat-actions-menu"]')).not.toBeNull();
     });
 
@@ -488,9 +512,41 @@ describe("ProjectChatView", () => {
       menuTrigger.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0 }));
     });
 
+    const items = [...document.body.querySelectorAll<HTMLAnchorElement>('[role="menu"] [role="menuitem"]')];
+    expect(items.map((item) => item.textContent?.trim())).toEqual([
+      "Project settings",
+      "View project tasks",
+    ]);
+
     const settingsLink = document.body.querySelector<HTMLAnchorElement>('[data-testid="project-settings-link"]');
     expect(settingsLink).not.toBeNull();
     expect(settingsLink?.getAttribute("href")).toBe("/projects/paperclip-core/configuration");
+
+    const tasksLink = document.body.querySelector<HTMLAnchorElement>('[data-testid="project-tasks-link"]');
+    expect(tasksLink).not.toBeNull();
+    expect(tasksLink?.getAttribute("href")).toBe("/projects/paperclip-core/issues/all");
+  });
+
+  it("still shows Project settings and View project tasks when no active agents are available", async () => {
+    vi.mocked(agentsApi.list).mockResolvedValue([]);
+    renderProject(PROJECT_A, null);
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="mock-people-composer"]')).not.toBeNull();
+      expect(container.querySelector('[data-testid="project-chat-actions-menu"]')).not.toBeNull();
+    });
+
+    const menuTrigger = container.querySelector<HTMLButtonElement>('[data-testid="project-chat-actions-menu"]')!;
+    act(() => {
+      menuTrigger.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0 }));
+      menuTrigger.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0 }));
+    });
+
+    const items = [...document.body.querySelectorAll<HTMLAnchorElement>('[role="menu"] [role="menuitem"]')];
+    expect(items.map((item) => item.textContent?.trim())).toEqual([
+      "Project settings",
+      "View project tasks",
+    ]);
+    expect(items[1]?.getAttribute("href")).toBe("/projects/paperclip-core/issues/all");
   });
 
   it("passes schema-valid project pageContext into TaskDetailSurface and updates it when switching projects", async () => {
@@ -774,5 +830,68 @@ describe("ProjectChatView", () => {
       .filter(([, owns]) => owns)
       .map(([id]) => id);
     expect(pageOwners).toEqual(["agent-alpha"]);
+  });
+
+  it("provides TaskPanelPeekContext with opensOnClick to project chat feed entries so task links open in the right-hand task drawer", async () => {
+    latestEntryTaskPeek.current = null;
+    lanePeekOpenSpy.mockClear();
+    const mayerLane = lane("agent-mayer");
+    vi.mocked(projectsApi.listChatTimeline).mockResolvedValue({
+      lanes: [mayerLane],
+      nextCursor: null,
+      entries: [entry("people-msg-1", null, 1)],
+    });
+    renderProject(PROJECT_A, "agent-mayer");
+
+    await vi.waitFor(() => {
+      expect(latestEntryTaskPeek.current?.opensOnClick).toBe(true);
+    });
+    const entryPeek = latestEntryTaskPeek.current as TaskPanelPeek | null;
+    expect(entryPeek?.currentTaskRefs).toContain(mayerLane.issueId);
+
+    act(() => {
+      entryPeek!.open({ taskRef: "PAP-15871", title: "Confirm card" });
+    });
+    expect(lanePeekOpenSpy).toHaveBeenCalledWith("agent-mayer", {
+      taskRef: "PAP-15871",
+      title: "Confirm card",
+    });
+  });
+
+  it("moves page ownership to the linked agent when navigating to another agent's ?chat=&tab= deep link on an open project page", async () => {
+    const lanes = [lane("agent-mayer"), lane("agent-alpha")];
+    vi.mocked(projectsApi.listChatTimeline).mockResolvedValue({
+      lanes,
+      nextCursor: null,
+      entries: [entry("mayer-1", lanes[0]!.issueId, 1), entry("alpha-2", lanes[1]!.issueId, 2)],
+    });
+    renderProject(PROJECT_A, "agent-mayer", "/?chat=agent-mayer");
+    await vi.waitFor(() => expect(laneMounts).toHaveBeenCalledTimes(2));
+
+    const pageOwner = () =>
+      Array.from(new Map(surfaceSpy.mock.calls.map(([props]) => [props.conversation.agent.id, props.conversation.ownsPage])))
+        .filter(([, owns]) => owns)
+        .map(([id]) => id);
+    expect(pageOwner()).toEqual(["agent-mayer"]);
+
+    // Switching composer to Alpha while panel is open keeps Mayer as page owner (even though ?chat= becomes agent-alpha)
+    await pick("Alpha");
+    await vi.waitFor(() => expect(picker()?.textContent).toContain("Alpha"));
+    expect(pageOwner()).toEqual(["agent-mayer"]);
+
+    // Navigate in-place to Alpha's deep-linked tab: Alpha must immediately take page ownership without Mayer ever rendering ownsPage=true for the new URL
+    surfaceSpy.mockClear();
+    act(() => {
+      navigateProject!("/?chat=agent-alpha&tab=document:bugbot-report");
+    });
+    await flush();
+
+    expect(surfaceAgent()).toBe("agent-alpha");
+    expect(pageOwner()).toEqual(["agent-alpha"]);
+    expect(
+      surfaceSpy.mock.calls.some(
+        ([props]) => props.conversation.agent.id === "agent-mayer" && props.conversation.ownsPage,
+      ),
+    ).toBe(false);
   });
 });

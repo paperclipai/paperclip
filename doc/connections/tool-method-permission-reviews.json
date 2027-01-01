@@ -3495,6 +3495,26 @@
       "keyPermissions": "Copy a Read-Only or Read & Write project API key from Project Settings -> API Access."
     },
     {
+      "app": "higgsfield",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "openid",
+        "email",
+        "offline_access"
+      ],
+      "capability": "write",
+      "supportedActions": "Generate and edit AI images, videos, audio, ads, and Soul characters saved to the user's Higgsfield Assets library through Higgsfield's official hosted MCP server.",
+      "evidence": [
+        "https://mcp.higgsfield.ai/.well-known/oauth-protected-resource/mcp",
+        "https://higgsfield.ai/_clerk/.well-known/oauth-authorization-server",
+        "https://docs.higgsfield.ai/"
+      ],
+      "reviewedAt": "2026-12-31",
+      "liveProof": "protocol-only-probe: Verified GET https://mcp.higgsfield.ai/mcp (401 + WWW-Authenticate), RFC 9728 PRM (/.well-known/oauth-protected-resource/mcp -> https://higgsfield.ai/_clerk), Clerk RFC 8414 AS metadata (PKCE S256, CIMD, DCR, RFC 9207 iss), and live RFC 7591 loopback DCR on https://higgsfield.ai/_clerk/oauth/register (HTTP 201 Created, token_endpoint_auth_method=none). Post-auth tools/list and tool execution not run (active paid Higgsfield plan required); reviewedTools.quarantineNewEntries=true gates discovered tools on first connect."
+    },
+    {
       "app": "hightouch",
       "method": "rest-api-key",
       "auth": "api_key",

@@ -1,5 +1,6 @@
 import type { ActivityEvent, IssueDocumentSummary } from "@paperclipai/shared";
 import { buildDocumentAnnotationHash } from "@/lib/document-annotation-hash";
+import { isSameEditingSession, joinNames } from "@/lib/document-revisions";
 import { documentDisplayTitle } from "@/lib/issue-artifacts";
 import type { TaskChatProtocolItem } from "./task-chat-model";
 
@@ -9,8 +10,6 @@ const DOCUMENT_ACTIVITY_ACTIONS = new Set([
   "issue.document_restored",
 ]);
 
-const BURST_WINDOW_MS = 60_000;
-
 interface DocumentRevisionEvent {
   eventId: string;
   documentId: string;
@@ -18,7 +17,7 @@ interface DocumentRevisionEvent {
   title: string | null;
   revisionId: string | null;
   revisionNumber: number;
-  actorKey: string;
+  editorId: string | null;
   runId: string | null;
   createdAt: Date | string;
   timestampMs: number;
@@ -60,33 +59,44 @@ function buildRevisionHref(input: {
   });
 }
 
-function coalesceDocumentEvents(events: DocumentRevisionEvent[]): DocumentRevisionEvent[] {
+function buildLatestHref(documentKey: string): string {
+  return buildDocumentAnnotationHash({ documentKey, threadId: null, commentId: null });
+}
+
+interface DocumentEditingSession {
+  first: DocumentRevisionEvent;
+  latest: DocumentRevisionEvent;
+  editorIds: string[];
+}
+
+function wasAskedBetween(askedAt: readonly number[], earlier: DocumentRevisionEvent, laterMs: number): boolean {
+  return askedAt.some((ms) => ms >= earlier.timestampMs && ms < laterMs);
+}
+
+function groupIntoSessions(events: DocumentRevisionEvent[], askedAt: readonly number[]): DocumentEditingSession[] {
   const sorted = [...events].sort(
     (a, b) => a.timestampMs - b.timestampMs || a.revisionNumber - b.revisionNumber || a.eventId.localeCompare(b.eventId),
   );
-  const result: DocumentRevisionEvent[] = [];
+  const sessions: DocumentEditingSession[] = [];
   for (const event of sorted) {
-    const prev = result[result.length - 1];
-    const sameRun = Boolean(prev && prev.runId && event.runId && prev.runId === event.runId);
-    const sameHumanBurst = Boolean(
-      prev &&
-        !prev.runId &&
-        !event.runId &&
-        prev.actorKey === event.actorKey &&
-        event.timestampMs - prev.timestampMs <= BURST_WINDOW_MS,
-    );
-    if (sameRun || sameHumanBurst) {
-      result[result.length - 1] = event;
+    const session = sessions.at(-1);
+    const isSameRun = Boolean(session?.latest.runId) && session!.latest.runId === event.runId;
+    if (session && isSameRun) {
+      session.latest = event;
+    } else if (session?.latest.editorId && event.editorId && !wasAskedBetween(askedAt, session.latest, event.timestampMs) && isSameEditingSession(session.latest.createdAt, event.createdAt)) {
+      session.latest = event;
+      if (!session.editorIds.includes(event.editorId)) session.editorIds.push(event.editorId);
     } else {
-      result.push(event);
+      sessions.push({ first: event, latest: event, editorIds: event.editorId ? [event.editorId] : [] });
     }
   }
-  return result;
+  return sessions;
 }
 
 export function buildDocumentThreadEntries(
   documents: readonly IssueDocumentSummary[],
   creationActivity: readonly ActivityEvent[] = [],
+  nameOfUser?: (userId: string) => string | undefined,
 ): DocumentThreadEntry[] {
   const docById = new Map<string, IssueDocumentSummary>();
   const docByKey = new Map<string, IssueDocumentSummary>();
@@ -97,7 +107,10 @@ export function buildDocumentThreadEntries(
   }
 
   const eventsByDocId = new Map<string, DocumentRevisionEvent[]>();
+  const askedAtByKey = new Map<string, number[]>();
   for (const event of creationActivity) {
+    const askedKey = readString(event.details, "askedAgentId") && readString(event.details, "documentKey");
+    if (askedKey) askedAtByKey.set(askedKey, [...(askedAtByKey.get(askedKey) ?? []), toMs(event.createdAt)]);
     if (!DOCUMENT_ACTIVITY_ACTIONS.has(event.action)) continue;
     const details = event.details ?? null;
     const key = readString(details, "key");
@@ -120,7 +133,9 @@ export function buildDocumentThreadEntries(
       title: readString(details, "title"),
       revisionId: readString(details, "revisionId"),
       revisionNumber,
-      actorKey: `${event.actorType}:${event.actorId}`,
+      editorId: event.actorType === "user" && !event.runId && event.action !== "issue.document_restored" && !details?.acceptedSuggestionCount
+        ? event.actorId
+        : null,
       runId: event.runId ?? null,
       createdAt: event.createdAt,
       timestampMs: toMs(event.createdAt),
@@ -150,11 +165,7 @@ export function buildDocumentThreadEntries(
           resourceKind: "document",
           title: documentDisplayTitle(document),
           subtitle: `Document · rev ${document.latestRevisionNumber}`,
-          href: buildRevisionHref({
-            documentKey: document.key,
-            revisionId: document.latestRevisionId,
-            revisionNumber: document.latestRevisionNumber,
-          }),
+          href: buildLatestHref(document.key),
           timestamp: new Date(document.updatedAt).toISOString(),
           document,
         },
@@ -162,15 +173,35 @@ export function buildDocumentThreadEntries(
       continue;
     }
 
-    const coalesced = coalesceDocumentEvents(rawEvents);
+    const askedAt = askedAtByKey.get(document.key) ?? [];
+    const sessions = groupIntoSessions(rawEvents, askedAt);
+    const newest = sessions.at(-1)!;
+    const isNewestUnreported = document.latestRevisionNumber > newest.latest.revisionNumber;
+    if (
+      isNewestUnreported && newest.latest.editorId && document.updatedByUserId && !document.updatedByAgentId
+      && isSameEditingSession(newest.latest.createdAt, document.updatedAt)
+      && !wasAskedBetween(askedAt, newest.latest, toMs(document.updatedAt))
+    ) {
+      newest.latest = {
+        ...newest.latest,
+        title: document.title,
+        revisionId: document.latestRevisionId,
+        revisionNumber: document.latestRevisionNumber,
+        createdAt: document.updatedAt,
+      };
+      if (!newest.editorIds.includes(document.updatedByUserId)) newest.editorIds.push(document.updatedByUserId);
+    }
     let highestSeenRevision = 0;
 
-    for (const event of coalesced) {
+    for (const { first, latest: event, editorIds } of sessions) {
       highestSeenRevision = Math.max(highestSeenRevision, event.revisionNumber);
       const isLatestRevision = event.revisionNumber === document.latestRevisionNumber;
       const revisionId = event.revisionId ?? (isLatestRevision ? document.latestRevisionId : null);
       const title = event.title ?? documentDisplayTitle(document);
-      const id = `resource:document:${document.id}:rev:${event.revisionNumber}`;
+      const anchor = editorIds.length > 0 ? first : event;
+      const editors = editorIds.flatMap((userId) => nameOfUser?.(userId) ?? []);
+      const byline = editors.length > 0 ? `Edited by ${joinNames(editors)}` : undefined;
+      const id = `resource:document:${document.id}:rev:${anchor.revisionNumber}`;
       const snapshotDoc: IssueDocumentSummary = {
         ...document,
         title: event.title ?? document.title,
@@ -179,7 +210,7 @@ export function buildDocumentThreadEntries(
         updatedAt: new Date(event.createdAt),
       };
       entries.push({
-        ms: event.timestampMs,
+        ms: anchor.timestampMs,
         order: 3,
         id,
         item: {
@@ -188,13 +219,12 @@ export function buildDocumentThreadEntries(
           surface: "resource",
           resourceKind: "document",
           title,
-          subtitle: `Document · rev ${event.revisionNumber}`,
-          href: buildRevisionHref({
-            documentKey: document.key,
-            revisionId,
-            revisionNumber: event.revisionNumber,
-          }),
-          timestamp: new Date(event.createdAt).toISOString(),
+          subtitle: byline ?? `Document · rev ${event.revisionNumber}`,
+          ...(byline ? { byline } : {}),
+          href: isLatestRevision
+            ? buildLatestHref(document.key)
+            : buildRevisionHref({ documentKey: document.key, revisionId, revisionNumber: event.revisionNumber }),
+          timestamp: new Date(anchor.createdAt).toISOString(),
           document: snapshotDoc,
         },
       });
@@ -213,11 +243,7 @@ export function buildDocumentThreadEntries(
           resourceKind: "document",
           title: documentDisplayTitle(document),
           subtitle: `Document · rev ${document.latestRevisionNumber}`,
-          href: buildRevisionHref({
-            documentKey: document.key,
-            revisionId: document.latestRevisionId,
-            revisionNumber: document.latestRevisionNumber,
-          }),
+          href: buildLatestHref(document.key),
           timestamp: new Date(document.updatedAt).toISOString(),
           document,
         },

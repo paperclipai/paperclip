@@ -14,7 +14,7 @@ import {
   TerminalSquare,
   User,
 } from "lucide-react";
-import { toolTaxonomy } from "../task-chat/tool-taxonomy";
+import { meaningfulProviderToolSummary, toolTaxonomy } from "../task-chat/tool-taxonomy";
 import { ANALYTICS_MASK_CLASS, chatReplayContent } from "@/lib/analytics/privacy";
 
 /** Family glyph for a tool block/row; the taxonomy falls back to Wrench. */
@@ -551,7 +551,44 @@ function groupToolBlocks(blocks: TranscriptBlock[]): TranscriptBlock[] {
   return grouped;
 }
 
-export function normalizeTranscript(entries: TranscriptEntry[], streaming: boolean): TranscriptBlock[] {
+type ProviderBlock = Extract<TranscriptBlock, { type: "provider_activity" }>;
+
+function toolExecutionId(block: ProviderBlock) {
+  const id = block.payload.executionId;
+  return block.family === "tool_execution" && typeof id === "string" ? id.trim() : undefined;
+}
+
+function foldToolExecutions(blocks: TranscriptBlock[], limit?: number): TranscriptBlock[] {
+  const executions = new Map<string, ProviderBlock>();
+  const folded: TranscriptBlock[] = [];
+  // A long-running tool can start outside the live window. Track recency
+  // separately so the full transcript keeps its original order.
+  const recent = limit && blocks.length > limit ? new Set<TranscriptBlock>() : undefined;
+  for (const block of blocks) {
+    if (block.type === "provider_activity") {
+      const id = toolExecutionId(block);
+      const existing = id ? executions.get(id) : undefined;
+      if (existing) {
+        if (existing.status !== "running" && block.status === "running") continue;
+        existing.eventType = block.eventType;
+        existing.status = block.status;
+        existing.payload = block.payload;
+        if (block.summary !== block.eventType && meaningfulProviderToolSummary(block.summary)) {
+          existing.summary = block.summary;
+        }
+        recent?.delete(existing);
+        recent?.add(existing);
+        continue;
+      }
+      if (id) executions.set(id, block);
+    }
+    folded.push(block);
+    recent?.add(block);
+  }
+  return recent && limit && folded.length > limit ? Array.from(recent).slice(-limit) : folded;
+}
+
+export function normalizeTranscript(entries: TranscriptEntry[], streaming: boolean, limit?: number): TranscriptBlock[] {
   const blocks: TranscriptBlock[] = [];
   const pendingToolBlocks = new Map<string, Extract<TranscriptBlock, { type: "tool" }>>();
   const pendingActivityBlocks = new Map<string, Extract<TranscriptBlock, { type: "activity" }>>();
@@ -597,7 +634,16 @@ export function normalizeTranscript(entries: TranscriptEntry[], streaming: boole
     }
 
     if (entry.kind === "provider_activity") {
-      blocks.push({ type: "provider_activity", ts: entry.ts, family: entry.family, eventType: entry.eventType, status: entry.status, title: entry.title, summary: entry.summary, payload: entry.payload });
+      blocks.push({
+        type: "provider_activity",
+        ts: entry.ts,
+        family: entry.family,
+        eventType: entry.eventType,
+        status: entry.status,
+        title: entry.title,
+        summary: entry.summary,
+        payload: entry.payload,
+      });
       continue;
     }
 
@@ -824,7 +870,7 @@ export function normalizeTranscript(entries: TranscriptEntry[], streaming: boole
     }
   }
 
-  return groupToolBlocks(groupCommandBlocks(blocks));
+  return foldToolExecutions(groupToolBlocks(groupCommandBlocks(blocks)), limit);
 }
 
 /**
@@ -858,8 +904,10 @@ function transcriptBlockIdentity(block: TranscriptBlock): string {
       return `diff_group:${block.ts}`;
     case "event":
       return `event:${block.label}:${block.ts}`;
-    case "provider_activity":
-      return `provider_activity:${block.eventType}:${block.ts}`;
+    case "provider_activity": {
+      const id = toolExecutionId(block);
+      return id ? `tool_execution:${id}` : `provider_activity:${block.eventType}:${block.ts}`;
+    }
   }
 }
 
@@ -868,7 +916,12 @@ function TranscriptProviderActivity({ block, density }: { block: Extract<Transcr
   const steps = Array.isArray(block.payload.steps) ? block.payload.steps.map(asRecord).filter((value): value is Record<string, unknown> => value !== null) : [];
   const children = Array.isArray(block.payload.children) ? block.payload.children.map(asRecord).filter((value): value is Record<string, unknown> => value !== null) : [];
   const sources = Array.isArray(block.payload.sources) ? block.payload.sources.map(asRecord).filter((value): value is Record<string, unknown> => value !== null) : [];
-  const output = typeof block.payload.output === "string" ? block.payload.output.slice(-(8 * 1024)) : "";
+  // Older runners encoded absent output as the string "null". Prefer live
+  // progress while running, but always preserve literal text in the result.
+  const progress = block.family === "tool_execution" && block.status === "running" && typeof block.payload.progress === "string"
+    ? block.payload.progress : "";
+  const detail = progress || block.payload.output;
+  const output = typeof detail === "string" ? detail.slice(-(8 * 1024)) : "";
   return <div className={cn("rounded-xl border p-2", block.status === "failed" ? uiStyle("border-red-500/30 bg-red-500/[0.05]", "border-destructive/30 bg-danger-surface") : "border-border/70 bg-muted/20")} data-provider-family={block.family}>
     <button type="button" className="flex min-h-8 w-full items-center gap-2 text-left" onClick={() => setOpen((value) => !value)} aria-expanded={open}>
       <span aria-hidden="true">{block.status === "running" ? "⏳" : block.status === "failed" ? "✕" : block.status === "interrupted" ? "■" : "✓"}</span>
@@ -1865,11 +1918,10 @@ export function RunTranscriptView({
   externalReferences,
 }: RunTranscriptViewProps) {
   const toolDecisionMaps = useMemo(() => buildToolDecisionMaps(toolDecisions), [toolDecisions]);
-  const blocks = useMemo(
-    () => (mode === "raw" ? [] : normalizeTranscript(entries, streaming)),
-    [entries, mode, streaming],
+  const visibleBlocks = useMemo(
+    () => (mode === "raw" ? [] : normalizeTranscript(entries, streaming, limit)),
+    [entries, mode, streaming, limit],
   );
-  const visibleBlocks = limit ? blocks.slice(-limit) : blocks;
   const keyedBlocks = useMemo(() => keyTranscriptBlocks(visibleBlocks), [visibleBlocks]);
   const visibleEntries = limit ? entries.slice(-limit) : entries;
 

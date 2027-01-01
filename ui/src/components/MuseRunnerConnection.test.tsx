@@ -90,6 +90,34 @@ describe("Muse connection settings", () => {
     });
   }
 
+  it("directs operators to the detector when there is no assignment to pick up", async () => {
+    expect(host.textContent).not.toContain("request or safety notice");
+    const binding = {
+      ...snapshot.binding!, status: "ready", credentialState: "active",
+      lastReceiverContactAt: new Date(Date.now() - 341_000).toISOString(),
+      cleanup: { ...snapshot.binding!.cleanup, pending: false, attestationEligible: false },
+    } satisfies NonNullable<MuseConnection["binding"]>;
+    connection.mockResolvedValue({ ...snapshot, agentStatus: "idle", binding });
+    await act(async () => button("Refresh").click());
+    await vi.waitFor(() => expect(host.textContent).toContain("Queued requests stay in Paperclip"));
+    expect(host.textContent).toContain("last run");
+    expect(host.textContent).toContain("Offer task in Muse");
+    expect(host.textContent).not.toContain("request or safety notice");
+
+    connection.mockResolvedValue({ ...snapshot, agentStatus: "idle", binding: { ...binding, clientVersion: "10" } });
+    await act(async () => button("Refresh").click());
+    await vi.waitFor(() => expect(host.textContent).toContain("v10 waits for detector checks"));
+    expect(host.textContent).not.toContain("Offer task in Muse");
+    expect(host.querySelector('a[href$="#testing-the-v11-candidate"]')?.textContent).toContain("v11");
+
+    connection.mockResolvedValue({ ...snapshot, agentStatus: "running", binding: { ...binding, liveAssignments: 1 } });
+    await act(async () => button("Refresh").click());
+    await vi.waitFor(() => expect(host.textContent).toContain("request or safety notice"));
+    expect(host.textContent).not.toContain("Offer task in Muse");
+    expect(pair).not.toHaveBeenCalled();
+    expect(attestStop).not.toHaveBeenCalled();
+  });
+
   it("requires independent worker confirmation and keeps unresolved effects visible after attestation", async () => {
     const boundary = {
       bindingId, generation: 1, assignmentId: "10000000-0000-4000-8000-000000000002",
@@ -98,6 +126,7 @@ describe("Muse connection settings", () => {
     };
     const binding: NonNullable<MuseConnection["binding"]> = {
       ...snapshot.binding!, status: "ready", credentialState: "active",
+      lastReceiverContactAt: new Date(Date.now() - 686_000).toISOString(), liveAssignments: 1,
       cleanup: { ...snapshot.binding!.cleanup, pending: false, attestationEligible: false },
       stop: { status: "worker_reported", nativeEffectsUnknown: true, boundary, bindingRevision: 2 },
     };
@@ -111,6 +140,9 @@ describe("Muse connection settings", () => {
     await act(async () => button("Refresh").click());
     await vi.waitFor(() => expect(button("Attest this worker stopped")).toBeDefined());
     expect(host.textContent).toContain("blocked until an operator confirms");
+    expect(host.textContent).toContain("hasn’t checked in recently");
+    expect(host.textContent).not.toMatch(/Offer task in Muse|v11 test/);
+    expect(host.textContent).not.toMatch(/check that the Paperclip detector is enabled|request or safety notice/);
     expect(attestStop).not.toHaveBeenCalled();
     const checkRun = () => {
       const run = host.querySelector(`a[href="/QA/agents/agent/runs/${boundary.runId}"]`);
@@ -125,8 +157,9 @@ describe("Muse connection settings", () => {
     await act(async () => checkbox().click());
     await act(async () => button("Confirm worker stopped").click());
     expect(attestStop).toHaveBeenCalledExactlyOnceWith("company", "agent", { boundary, expectedRevision: 2, workerStopped: true });
-    await vi.waitFor(() => expect(host.textContent).toContain("You attested that this assignment’s Muse worker stopped."));
+    await vi.waitFor(() => expect(host.textContent).toContain("An operator attested that this assignment’s Muse worker stopped."));
     expect(host.textContent).toContain("New Muse assignments stay blocked after worker confirmation");
+    expect(host.textContent).not.toMatch(/check that the Paperclip detector is enabled|request or safety notice/);
     expect(button("Attest this worker stopped")).toBeUndefined();
     checkRun();
 
@@ -174,25 +207,40 @@ describe("Muse connection settings", () => {
     expect(host.textContent).not.toContain("Muse is connected");
   });
 
-  it("hides the setup prompt on a failed refresh until the same pending invitation is confirmed", async () => {
+  it.each(["Connect Muse", "Repair connection"])("shows the scope before copying and hides the prompt on a failed refresh for %s", async action => {
+    if (action === "Repair connection") {
+      connection.mockResolvedValue({ ...snapshot, agentStatus: "idle",
+        binding: { ...snapshot.binding!, status: "ready", credentialState: "active" } });
+      await act(async () => button("Refresh").click());
+      await vi.waitFor(() => expect(button(action)).toBeDefined());
+    }
+    const nextBindingId = "10000000-0000-4000-8000-000000000005";
     const expiresAt = new Date(Date.now() + 600_000).toISOString();
     const pending: MuseConnection = {
       ...snapshot, agentStatus: "idle",
       binding: {
-        ...snapshot.binding!, status: "pairing", credentialState: "pending", paired: false,
+        ...snapshot.binding!, id: nextBindingId, generation: 2, status: "pairing", credentialState: "pending", paired: false,
         receiverDetected: false, backgroundReplyVerified: false, clientVersion: null, pairingExpiresAt: expiresAt,
         cleanup: { ...snapshot.binding!.cleanup, pending: false, attestationEligible: false },
       },
     };
-    pair.mockResolvedValue({ bindingId, generation: 1, revision: 2, setupInstruction: "test setup", expiresAt });
+    pair.mockResolvedValue({ bindingId: nextBindingId, generation: 2, revision: 2, setupInstruction: "test setup", expiresAt });
     connection.mockResolvedValue(pending);
-    await act(async () => button("Connect Muse").click());
+    await act(async () => button(action).click());
     await vi.waitFor(() => expect(button("Copy setup prompt")).toBeDefined());
+    expect(pair).toHaveBeenCalledExactlyOnceWith("company", "agent",
+      action === "Repair connection" ? { replaceBindingId: bindingId, expectedRevision: 2 } : {});
+    const scope = Array.from(host.querySelectorAll("p")).find(p => p.textContent?.includes("Always allow"));
+    expect(scope?.textContent).toMatch(/may cover a parent domain and all its subdomains/);
+    expect(scope?.textContent).toMatch(/accept tasks assigned to this agent in this company without asking again/);
+    expect(scope?.textContent).toContain("Muse tool permissions and Paperclip approvals still apply");
+    expect(scope?.compareDocumentPosition(button("Copy setup prompt"))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
 
     connection.mockRejectedValueOnce(new Error("Connection unavailable"));
     await act(async () => button("Refresh").click());
     await vi.waitFor(() => expect(host.textContent).toContain("Connection updates paused"));
     expect(button("Copy setup prompt")).toBeUndefined();
+    expect(host.textContent).not.toContain("Always allow");
 
     await act(async () => button("Refresh").click());
     await vi.waitFor(() => expect(button("Copy setup prompt")).toBeDefined());
