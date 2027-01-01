@@ -214,6 +214,9 @@ If still offered, explicitly accept before `acceptByUnixMs`. Use
 `paperclip_dot_accept` unless the short reply option below applies.
 Reuse the same request ID for retries. Check a pending
 acceptance with `paperclip_dot_operation_status` before executing tools.
+On the same controller, overlapping retries of one operation wait for its
+receipt without sending the command again. Background recovery can still
+resend a pending command with its original ID, including after a reconnect.
 Neither a delivered webhook nor an inbox read starts work.
 
 For a low-risk direct text message from the pairing operator, the offered

@@ -1,4 +1,5 @@
 import { budgetServiceInTransaction } from "../../services/budgets.js";
+import { museReadReconciliation } from "./muse-read-reconciliation.js";
 import { renderAgentChatDirective } from "../../services/agent-conversations.js";
 import { recordMuseHandoff } from "../../services/muse-handoff-timing.js";
 import { museDetectorCheckOverdue, museStopHold, notifyWaitingMuseRuns } from "./muse-dispatch.js";
@@ -394,6 +395,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     return b.status==="revoked"&&!!b.revokedAt&&(!b.qualificationId||!!b.qualificationExpiresAt&&b.qualificationExpiresAt<=new Date()&&!!b.deadlineEnforcedAt&&b.deadlineEnforcedAt>=b.qualificationExpiresAt&&b.revokedAt>=b.qualificationExpiresAt);
   }
   const broker={
+    stoppedReads: museReadReconciliation(db),
     connectionResource,
     enabled:identity.enabled,
     async createPairing(input: {

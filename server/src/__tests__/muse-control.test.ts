@@ -5032,6 +5032,244 @@ describe("personal Muse control plane",()=>{
     }finally{await f.detach();}
   });
 
+  async function stoppedWithPendingTool(name: string) {
+    const f = await active();
+    const assignmentId = f.assignment.id, requestId = randomUUID();
+    const args = name === "read_current_wake_comments" ? {} : { key: "plan" };
+    await f.broker.act(f.subject, { version: 1, command: "accept", assignmentId, requestId: randomUUID() });
+    await f.detach();
+    const sent: ExternalProviderOperation[] = [];
+    const detach = await f.port.attach(async op => { sent.push(op); }, undefined, true);
+    try {
+      const response = await f.broker.act(f.subject, { version: 1, command: "tool", assignmentId, requestId, name, arguments: args });
+      expect(response.status).toBe("pending");
+      expect(sent.map(op => op.requestId)).toEqual([requestId]);
+    } finally { await detach(); }
+    await f.port.dispatch({ sourceEventId: randomUUID(), payload: { kind: "authority_revoked", binding: f.ref } });
+    const stop = (await f.broker.bindingForAgent(f.company.id, f.agent.id))!.stop;
+    const boundary = stop.boundary!;
+    const cleanup = await f.identity.authenticate(f.credentials.cleanupToken, "cleanup");
+    await f.broker.cleanup(cleanup, { command: "worker.quiescent", boundary, requestId: randomUUID() });
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+    await f.broker.attestStop(f.company.id, f.agent.id, f.operatorId, {
+      boundary, expectedRevision: stop.bindingRevision!, workerStopped: true,
+    });
+    await f.broker.reconcileTerminalAssignments(f.company.id, f.agent.id, f.binding.id);
+    const admit = () => db.transaction(tx => withExternalAdmissionGuard(tx, f.company.id, f.agent.id,
+      () => assertNoExternalOverlap(tx, f.company.id, f.agent.id)));
+    await ensureHumanRoleDefaultGrants(db, { companyId: f.company.id, principalId: f.operatorId,
+      membershipRole: "owner", grantedByUserId: f.operatorId });
+    const app = express();
+    app.use(express.json());
+    app.use(async (req, _res, next) => {
+      const access = await boardAuthService(db).resolveBoardAccess(f.operatorId);
+      Object.assign(req, { actor: { type: "board", source: req.get("X-Test-Source") ?? "session",
+        userId: f.operatorId, memberships: access.memberships, companyIds: access.companyIds } });
+      next();
+    });
+    app.use(museBoardRoutes(db, oauthOrigin));
+    app.use(errorHandler);
+    const path = `/companies/${f.company.id}/agents/${f.agent.id}/muse-binding`;
+    const inspect = async (source = "session") => (await request(app).get(path).set("X-Test-Source", source).expect(200)).body;
+    const post = (source = "session") => request(app).post(path + "/reconcile-reads").set("X-Test-Source", source);
+    const hold = async () => (await db.select().from(externalAgentHolds).where(eq(externalAgentHolds.assignmentId, assignmentId)))[0]!;
+    const operation = async () => (await db.select().from(operations).where(eq(operations.requestId, requestId)))[0]!;
+    return { ...f, requestId, assignmentId, boundary, sent, admit, inspect, post, hold, operation };
+  }
+  it.each(["read_document", "read_current_wake_comments", "write_document"])("checks the attested Muse fence after a pending %s", async name => {
+    const f = await stoppedWithPendingTool(name);
+    await expect(f.admit()).rejects.toMatchObject({ details: { code: "external_agent_overlap" } });
+    const before = await f.hold(), op = await f.operation();
+    const { binding, readReview } = await f.inspect();
+    expect(binding.stop).toMatchObject({ status: "operator_attested", nativeEffectsUnknown: true, boundary: f.boundary });
+    const input = { boundary: f.boundary, expectedRevision: binding.stop.bindingRevision,
+      reviewId: readReview?.reviewId ?? "sha256:" + "0".repeat(64), confirm: true };
+    if (name === "write_document") {
+      expect(readReview).toBeUndefined();
+      await f.post().send(input).expect(409);
+      expect(await f.hold()).toEqual(before);
+      expect(await f.operation()).toEqual(op);
+      return;
+    }
+    expect(readReview).toMatchObject({ documentReads: name === "read_document" ? 1 : 0,
+      wakeCommentReads: name === "read_current_wake_comments" ? 1 : 0 });
+    await f.post("board_key").send(input).expect(403);
+    await f.post().send({ ...input, expectedRevision: input.expectedRevision + 1 }).expect(409);
+    await f.post().send({ ...input, boundary: { ...input.boundary, stopNonce: randomUUID() } }).expect(409);
+    await f.post().send({ ...input, confirm: false }).expect(400);
+    expect(await f.hold()).toEqual(before);
+    const responses = await Promise.all([f.post().send(input), f.post().send(input)]);
+    expect(responses.map(r => r.status).sort()).toEqual([204, 409]);
+    await expect(f.admit()).resolves.toBeUndefined();
+    const after = await f.hold();
+    expect(after).toEqual({ ...before, nativeEffectsUnknown: false, releasedAt: expect.any(Date), updatedAt: expect.any(Date) });
+    expect(await f.operation()).toEqual({ ...op, status: "retired_read", updatedAt: expect.any(Date) });
+    const audit = await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.company.id),
+      eq(activityLog.action, "muse.operation_reconciled")));
+    expect(audit).toMatchObject([{ actorId: f.operatorId, details: { operationId: op.id, requestId: f.requestId,
+      holdId: after.id, tool: name, priorStatus: "pending", status: "retired_read", externalStopConfirmed: false } }]);
+    expect(await f.inspect()).toMatchObject({ binding: { stop: { status: "none" }, uncertainOperations: 0 } });
+    await f.port.dispatch({ sourceEventId: randomUUID(), payload: { kind: "authority_revoked", binding: f.ref } });
+    expect(await f.hold()).toEqual(after);
+    const late = { sourceEventId: randomUUID(), payload: { binding: f.ref, requestId: f.requestId, outcome: { status: "completed", result: {} } } };
+    const items = () => db.select().from(mailbox).where(eq(mailbox.assignmentId, f.assignmentId)).orderBy(mailbox.id);
+    const saved = await items();
+    await f.port.settle(late);
+    await f.port.settle(late);
+    expect(await f.operation()).toMatchObject({ status: "settled", outcome: late.payload.outcome, sourceEventId: late.sourceEventId });
+    expect(await items()).toEqual(saved);
+    expect(await f.hold()).toEqual(after);
+    expect((await db.select().from(assignments).where(eq(assignments.id, f.assignmentId)))[0].status).toBe("fenced");
+    await expect(f.admit()).resolves.toBeUndefined();
+    expect(f.sent).toHaveLength(1);
+  }, 10_000);
+
+  it("rechecks both Stop proofs, terminal state, owner and exact pending read before releasing a hold", async () => {
+    const f = await stoppedWithPendingTool("read_document");
+    const { binding, readReview } = await f.inspect("cloud_tenant");
+    const op = await f.operation(), hold = await f.hold();
+    const input = { boundary: f.boundary, expectedRevision: binding.stop.bindingRevision, reviewId: readReview.reviewId, confirm: true };
+    const stale = async () => {
+      expect((await f.inspect("cloud_tenant")).readReview).toBeUndefined();
+      await f.post("cloud_tenant").send(input).expect(409);
+    };
+    const operator = { companyId: f.company.id, agentId: f.agent.id, operatorId: f.operatorId, source: "cloud_tenant" } as const;
+    expect(await f.broker.stoppedReads.preview(operator, { ...binding, revision: binding.revision - 1 })).toBeUndefined();
+    expect(await f.broker.stoppedReads.preview({ ...operator, companyId: randomUUID() }, binding)).toBeUndefined();
+    await f.post().send(input).expect(409);
+    const owner = and(eq(companyMemberships.companyId, f.company.id), eq(companyMemberships.principalId, f.operatorId));
+    await db.update(companyMemberships).set({ membershipRole: "viewer" }).where(owner);
+    await f.post("cloud_tenant").send(input).expect(403);
+    await db.update(companyMemberships).set({ membershipRole: "admin" }).where(owner);
+    expect((await f.inspect("cloud_tenant")).readReview).toBeUndefined();
+    await f.post("cloud_tenant").send(input).expect(403);
+    await db.update(companyMemberships).set({ membershipRole: "owner" }).where(owner);
+    for (const change of [{ workerReportedAt: null }, { operatorAttestedAt: null }, { workerUnknown: true }]) {
+      await db.update(externalAgentHolds).set(change).where(eq(externalAgentHolds.id, hold.id));
+      await stale();
+      await db.update(externalAgentHolds).set({ workerReportedAt: hold.workerReportedAt,
+        operatorAttestedAt: hold.operatorAttestedAt, workerUnknown: hold.workerUnknown }).where(eq(externalAgentHolds.id, hold.id));
+    }
+    await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, f.runId));
+    await stale();
+    await db.update(heartbeatRuns).set({ status: "cancelled", nativeSessionId: randomUUID() }).where(eq(heartbeatRuns.id, f.runId));
+    await stale();
+    await db.update(heartbeatRuns).set({ nativeSessionId: f.assignment.normalizedSessionId }).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(assignments).set({ status: "accepted" }).where(eq(assignments.id, f.assignmentId));
+    await stale();
+    await db.update(assignments).set({ status: "fenced" }).where(eq(assignments.id, f.assignmentId));
+    const changes: Partial<typeof op>[] = [
+      { status: "unknown" }, { status: "reserved" }, { status: "dispatched" }, { outcome: { status: "completed" } },
+      { sourceEventId: randomUUID() }, { continuationReceiptId: randomUUID() },
+      { command: { ...op.command, action: "accept" } }, { command: { ...op.command, runId: randomUUID() } },
+      { command: { ...op.command, input: { name: "read_document", arguments: { key: "changed" } } } },
+    ];
+    for (const change of changes) {
+      await db.update(operations).set(change).where(eq(operations.id, op.id));
+      await stale();
+      await db.update(operations).set({ status: op.status, command: op.command, sourceEventId: null, outcome: null,
+        continuationReceiptId: null }).where(eq(operations.id, op.id));
+    }
+    expect(await f.hold()).toEqual(hold);
+    expect((await f.inspect("cloud_tenant")).readReview).toEqual(readReview);
+    const result = { status: "completed", result: { found: true } };
+    await f.port.settle({ sourceEventId: randomUUID(), payload: { binding: f.ref, requestId: f.requestId, outcome: result } });
+    await f.post("cloud_tenant").send(input).expect(409);
+    expect(await f.operation()).toMatchObject({ status: "settled", outcome: result });
+    expect((await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.company.id),
+      eq(activityLog.action, "muse.operation_reconciled"))))).toHaveLength(0);
+  }, 15_000);
+
+  it("blocks a mixed write and requires a new review when the set of pending reads changes", async () => {
+    const f = await stoppedWithPendingTool("read_document");
+    const { binding, readReview } = await f.inspect("cloud_tenant");
+    const input = { boundary: f.boundary, expectedRevision: binding.stop.bindingRevision, reviewId: readReview.reviewId, confirm: true };
+    const op = await f.operation(), hold = await f.hold(), requestId = randomUUID();
+    const command = (name: string) => {
+      const input = { name, arguments: { key: "another" } };
+      const digest = externalOperationDigest("tool", input);
+      return { digest, command: { ...op.command, requestId, digest, input } };
+    };
+    const id = randomUUID();
+    await db.insert(operations).values({ ...op, id, requestId, ...command("write_document"),
+      createdAt: new Date(op.createdAt.getTime() - 1) });
+    expect((await f.inspect("cloud_tenant")).readReview).toBeUndefined();
+    await f.post("cloud_tenant").send(input).expect(409);
+    expect(await f.hold()).toEqual(hold);
+    expect(await f.operation()).toEqual(op);
+    await expect(f.admit()).rejects.toMatchObject({ details: { code: "external_agent_overlap" } });
+    await db.update(operations).set(command("read_document")).where(eq(operations.id, id));
+    const changed = (await f.inspect("cloud_tenant")).readReview;
+    expect(changed).toMatchObject({ documentReads: 2, wakeCommentReads: 0 });
+    await f.post("cloud_tenant").send(input).expect(409);
+    await f.post("cloud_tenant").send({ ...input, reviewId: changed.reviewId }).expect(204);
+    const retired = await db.select().from(operations).where(and(eq(operations.assignmentId, f.assignmentId),
+      eq(operations.status, "retired_read")));
+    expect(retired.map(row => row.id).sort()).toEqual([op.id, id].sort());
+    const audit = await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.company.id),
+      eq(activityLog.action, "muse.operation_reconciled")));
+    expect(audit.map(row => row.details?.operationId).sort()).toEqual([op.id, id].sort());
+    await expect(f.admit()).resolves.toBeUndefined();
+  }, 10_000);
+
+  it.each([32, 33])("checks the whole interrupted read set at the limit with %i requests", async count => {
+    const f = await stoppedWithPendingTool("read_document");
+    const op = await f.operation();
+    const read = () => {
+      const requestId = randomUUID();
+      return { ...op, id: randomUUID(), requestId, command: { ...op.command, requestId },
+        createdAt: new Date(op.createdAt.getTime() - 1) };
+    };
+    await db.insert(operations).values(Array.from({ length: 31 }, read));
+    const { binding, readReview } = await f.inspect();
+    expect(readReview).toMatchObject({ documentReads: 32, wakeCommentReads: 0 });
+    const input = { boundary: f.boundary, expectedRevision: binding.stop.bindingRevision, reviewId: readReview.reviewId, confirm: true };
+    const rows = () => db.select().from(operations).where(eq(operations.assignmentId, f.assignmentId)).orderBy(operations.id);
+    if (count === 33) {
+      await db.insert(operations).values(read());
+      const before = await rows(), hold = await f.hold();
+      expect((await f.inspect()).readReview).toBeUndefined();
+      await f.post().send(input).expect(409);
+      expect(await rows()).toEqual(before);
+      expect(await f.hold()).toEqual(hold);
+      expect((await f.inspect()).binding.revision).toEqual(binding.revision);
+    } else {
+      await f.post().send(input).expect(204);
+      expect((await rows()).filter(row => row.status === "retired_read" && row.outcome === null)).toHaveLength(count);
+      await expect(f.admit()).resolves.toBeUndefined();
+    }
+    const log = await db.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.companyId, f.company.id),
+      eq(activityLog.action, "muse.operation_reconciled")));
+    expect(log).toHaveLength(count === 32 ? 32 : 0);
+  }, 10_000);
+
+  it("binds interrupted read confirmation to the displayed connection and preserves a revoked predecessor", async () => {
+    const f = await stoppedWithPendingTool("read_document");
+    const { binding, readReview } = await f.inspect();
+    const replacement = await f.broker.createPairing({ companyId: f.company.id, agentId: f.agent.id, operatorId: f.operatorId,
+      replaceBindingId: binding.id, expectedRevision: binding.revision });
+    const current = await f.inspect();
+    expect(current.binding.id).toBe(replacement.bindingId);
+    expect(current.binding.stop.boundary).toEqual(f.boundary);
+    const input = { boundary: f.boundary, expectedRevision: current.binding.stop.bindingRevision, confirm: true };
+    await f.post().send({ ...input, reviewId: readReview.reviewId }).expect(409);
+    await db.update(bindings).set({ revision: current.binding.revision + 1 }).where(eq(bindings.id, replacement.bindingId));
+    await f.post().send({ ...input, reviewId: current.readReview.reviewId }).expect(409);
+    const refreshed = await f.inspect();
+    const saved = await f.hold();
+    const latest = () => db.select().from(bindings).where(eq(bindings.id, replacement.bindingId));
+    const before = await latest();
+    await f.post().send({ ...input, reviewId: refreshed.readReview.reviewId }).expect(204);
+    expect(await latest()).toEqual(before);
+    expect(await f.hold()).toMatchObject({ workerReportedAt: saved.workerReportedAt,
+      operatorAttestedAt: saved.operatorAttestedAt, releasedAt: expect.any(Date) });
+    expect((await f.inspect()).binding).toMatchObject({ id: replacement.bindingId, uncertainOperations: 0,
+      cleanup: { workerQuiescenceReported: false },
+      stop: { status: "none", nativeEffectsUnknown: false, boundary: null, bindingRevision: null } });
+    const [original] = await db.select().from(bindings).where(eq(bindings.id, binding.id));
+    expect(original).toMatchObject({ status: "revoked", revokedAt: expect.any(Date) });
+  }, 10_000);
+
   it("preserves reported worker stop and independent native uncertainty on Runner replay",async()=>{
     const f=await active();try {
       await f.broker.act(f.subject,{version:1,command:"accept",assignmentId:f.assignment.id,requestId:randomUUID()});
