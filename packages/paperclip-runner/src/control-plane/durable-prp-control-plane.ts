@@ -2055,10 +2055,36 @@ export function inspectReconcilableSuspendReceiptState(input: {
     if (!allowTrailingRecoveryProbes) {
       return { ok: false, reason: "trailing_commands_disallowed" };
     }
+    const isPendingTrailingProbe =
+      command.status === "pending" &&
+      command.result == null &&
+      (command.type === "session.open" || command.type === "runner.drain" || command.type === "turn.stop");
+    const isDefinitivelyFailedDrainProbe = (() => {
+      if (
+        command.type !== "runner.drain" ||
+        command.status !== "failed" ||
+        !command.commandId.startsWith("command_resume_probe_") ||
+        (command.payload !== undefined && (!isRecord(command.payload) || Object.keys(command.payload).length !== 0)) ||
+        !isRecord(command.result)
+      ) {
+        return false;
+      }
+      const outer = command.result;
+      if (outer.status !== undefined && outer.status !== "failed") return false;
+      if (outer.commandId !== undefined && outer.commandId !== command.commandId) return false;
+      if (outer.commandType !== undefined && outer.commandType !== "runner.drain") return false;
+      if (outer.controllerSeq !== undefined && outer.controllerSeq !== command.controllerSeq) return false;
+      const inner = isRecord(outer.result) ? outer.result : null;
+      if (outer.code === "execution_indeterminate" || inner?.code === "execution_indeterminate") return false;
+      const code = typeof inner?.code === "string"
+        ? inner.code
+        : typeof outer.code === "string"
+          ? outer.code
+          : null;
+      return code !== null && code.trim().length > 0;
+    })();
     if (
-      command.status !== "pending" ||
-      command.result != null ||
-      (command.type !== "session.open" && command.type !== "runner.drain" && command.type !== "turn.stop") ||
+      (!isPendingTrailingProbe && !isDefinitivelyFailedDrainProbe) ||
       Object.prototype.hasOwnProperty.call(processed, command.commandId)
     ) {
       return { ok: false, reason: "trailing_command_unsafe" };

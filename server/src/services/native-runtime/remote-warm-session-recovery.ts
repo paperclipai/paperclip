@@ -95,19 +95,44 @@ export function isIndeterminateControllerCommand(command: Record<string, unknown
       record(record(command.result).result).code === "execution_indeterminate"));
 }
 
-/** True for an unexecuted recovery barrier (`command_resume_probe_*` `runner.drain` with empty payload). */
-export function isUnsettledRecoveryProbeDrainCommand(command: Record<string, unknown>): boolean {
-  return (
-    command.type === "runner.drain" &&
-    command.status === "pending" &&
-    command.result == null &&
-    typeof command.commandId === "string" &&
-    command.commandId.startsWith("command_resume_probe_") &&
-    Object.keys(record(command.payload)).length === 0
-  );
+function isDefinitivelyFailedRecoveryProbeDrainCommand(command: Record<string, unknown>): boolean {
+  if (command.status !== "failed" || isIndeterminateControllerCommand(command)) return false;
+  if (command.result === null || typeof command.result !== "object" || Array.isArray(command.result)) return false;
+  const outer = record(command.result);
+  if (outer.status !== undefined && outer.status !== "failed") return false;
+  if (outer.commandId !== undefined && outer.commandId !== command.commandId) return false;
+  if (outer.commandType !== undefined && outer.commandType !== "runner.drain") return false;
+  if (outer.controllerSeq !== undefined && outer.controllerSeq !== command.controllerSeq) return false;
+  const inner = record(outer.result);
+  const code = typeof inner.code === "string"
+    ? inner.code
+    : typeof outer.code === "string"
+      ? outer.code
+      : null;
+  return code !== null && code.trim().length > 0 && code !== "execution_indeterminate";
 }
 
-/** True when `commands[index]` and every subsequent command are unexecuted recovery-probe drains. */
+/** True for an unexecuted or definitively failed recovery barrier (`command_resume_probe_*` `runner.drain` with empty payload). */
+export function isUnsettledRecoveryProbeDrainCommand(command: Record<string, unknown>): boolean {
+  const payloadInvalid =
+    command.payload !== undefined &&
+    (command.payload === null ||
+      typeof command.payload !== "object" ||
+      Array.isArray(command.payload) ||
+      Object.keys(command.payload).length !== 0);
+  if (
+    command.type !== "runner.drain" ||
+    typeof command.commandId !== "string" ||
+    !command.commandId.startsWith("command_resume_probe_") ||
+    payloadInvalid
+  ) {
+    return false;
+  }
+  return (command.status === "pending" && command.result == null) ||
+    isDefinitivelyFailedRecoveryProbeDrainCommand(command);
+}
+
+/** True when `commands[index]` and every subsequent command are unexecuted or definitively failed recovery-probe drains. */
 export function isTrailingRecoveryProbeDrainCommand(
   commands: readonly Record<string, unknown>[],
   index: number,
