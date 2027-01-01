@@ -134,7 +134,7 @@ export function listAttentionExhaustedRuns(
 
   const innerUsageLimit = usageLimitFailureSql({
     errorCode: heartbeatRuns.errorCode,
-    providerFailureCategory: sql`"_pf"."provider_failure" ->> 'category'`,
+    providerFailureCategory: sql`"heartbeat_runs"."_provider_failure" ->> 'category'`,
   });
 
   const runRowsSubquery = sql`(
@@ -148,7 +148,7 @@ export function listAttentionExhaustedRuns(
       ${heartbeatRuns.errorCode} as "error_code",
       ${heartbeatRuns.issueId} as "issue_id",
       ${heartbeatRuns.nativeIssueId} as "native_issue_id",
-      "_pf"."provider_failure" as "provider_failure",
+      "heartbeat_runs"."_provider_failure" as "provider_failure",
       case
         when ${innerUsageLimit}
           then coalesce(
@@ -176,17 +176,13 @@ export function listAttentionExhaustedRuns(
       ${options.compact ? sql`null::text` : sql`"candidate_runs"."exhaustion_message"`} as "exhaustion_message"
     from ${candidateRunsSubquery}
     inner join lateral (
-      select *
+      select *, ${heartbeatRuns.resultJson} -> 'providerFailure' as "_provider_failure"
       from ${heartbeatRuns}
       where ${heartbeatRuns.id} = "candidate_runs"."run_id"
         and ${heartbeatRuns.companyId} = ${companyId}
       limit 1
       offset 0
     ) as "heartbeat_runs" on true
-    cross join lateral (
-      select ${heartbeatRuns.resultJson} -> 'providerFailure' as "provider_failure"
-      offset 0
-    ) as "_pf"
     inner join ${agents}
       on ${agents.id} = ${heartbeatRuns.agentId}
       and ${agents.companyId} = ${companyId}

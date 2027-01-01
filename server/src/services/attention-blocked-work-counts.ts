@@ -7,6 +7,10 @@ type BlockedWorkEdge = {
   issueId: string;
 };
 
+export type BlockedWorkCountOptions = {
+  walkRowCapOverride?: number;
+};
+
 const FALLBACK_CHUNK_SIZE = 1_000;
 const MIN_RECURSIVE_WALK_CAP = 8_192;
 const MAX_RECURSIVE_WALK_CAP = 32_768;
@@ -19,13 +23,47 @@ function chunkValues<T>(values: readonly T[], size: number): T[][] {
   return chunks;
 }
 
+function advanceBlockedWorkFrontier(
+  seenByRoot: Map<string, Set<string>>,
+  edges: readonly BlockedWorkEdge[],
+  rootsByFrontierId?: ReadonlyMap<string, ReadonlySet<string>>,
+): Map<string, Set<string>> {
+  const nextRootsByFrontierId = new Map<string, Set<string>>();
+  for (const edge of edges) {
+    if (!edge.fromIssueId) continue;
+    const roots = rootsByFrontierId ? rootsByFrontierId.get(edge.fromIssueId) : [edge.fromIssueId];
+    if (!roots) continue;
+    for (const rootId of roots) {
+      if (edge.issueId === rootId) continue;
+      const seen = seenByRoot.get(rootId);
+      if (!seen || seen.size >= BLOCKER_ATTENTION_MAX_NODES || seen.has(edge.issueId)) continue;
+      seen.add(edge.issueId);
+      const nextRoots = nextRootsByFrontierId.get(edge.issueId) ?? new Set<string>();
+      nextRoots.add(rootId);
+      nextRootsByFrontierId.set(edge.issueId, nextRoots);
+    }
+  }
+  return nextRootsByFrontierId;
+}
+
+async function runBlockedWorkBfs(
+  rootIds: readonly string[],
+  loadEdges: (fromIssueIds: string[], includeChildren: boolean) => Promise<readonly BlockedWorkEdge[]>,
+): Promise<Map<string, number>> {
+  const seenByRoot = new Map(rootIds.map((rootId) => [rootId, new Set<string>()]));
+  let rootsByFrontierId = advanceBlockedWorkFrontier(seenByRoot, await loadEdges([...rootIds], false));
+  for (let depth = 1; rootsByFrontierId.size > 0 && depth < BLOCKER_ATTENTION_MAX_DEPTH; depth += 1) {
+    const edges = await loadEdges([...rootsByFrontierId.keys()], true);
+    rootsByFrontierId = advanceBlockedWorkFrontier(seenByRoot, edges, rootsByFrontierId);
+  }
+  return new Map([...seenByRoot].map(([rootId, seen]) => [rootId, seen.size]));
+}
+
 async function blockedWorkCountMapMultiRoundFallback(
   db: Db,
   companyId: string,
   rootIds: readonly string[],
 ): Promise<Map<string, number>> {
-  const seenByRoot = new Map(rootIds.map((rootId) => [rootId, new Set<string>()]));
-
   const loadEdges = async (fromIssueIds: string[], includeChildren: boolean) => {
     const rows: BlockedWorkEdge[] = [];
     for (const chunk of chunkValues(fromIssueIds, FALLBACK_CHUNK_SIZE)) {
@@ -67,39 +105,7 @@ async function blockedWorkCountMapMultiRoundFallback(
     }
     return rows;
   };
-
-  let rootsByFrontierId = new Map<string, Set<string>>();
-  for (const edge of await loadEdges([...rootIds], false)) {
-    if (!edge.fromIssueId || edge.issueId === edge.fromIssueId) continue;
-    const seen = seenByRoot.get(edge.fromIssueId);
-    if (!seen || seen.size >= BLOCKER_ATTENTION_MAX_NODES || seen.has(edge.issueId)) continue;
-    seen.add(edge.issueId);
-    const roots = rootsByFrontierId.get(edge.issueId) ?? new Set<string>();
-    roots.add(edge.fromIssueId);
-    rootsByFrontierId.set(edge.issueId, roots);
-  }
-
-  for (let depth = 1; rootsByFrontierId.size > 0 && depth < BLOCKER_ATTENTION_MAX_DEPTH; depth += 1) {
-    const nextRootsByFrontierId = new Map<string, Set<string>>();
-    const edges = await loadEdges([...rootsByFrontierId.keys()], true);
-    for (const edge of edges) {
-      if (!edge.fromIssueId) continue;
-      const roots = rootsByFrontierId.get(edge.fromIssueId);
-      if (!roots) continue;
-      for (const rootId of roots) {
-        if (edge.issueId === rootId) continue;
-        const seen = seenByRoot.get(rootId);
-        if (!seen || seen.size >= BLOCKER_ATTENTION_MAX_NODES || seen.has(edge.issueId)) continue;
-        seen.add(edge.issueId);
-        const nextRoots = nextRootsByFrontierId.get(edge.issueId) ?? new Set<string>();
-        nextRoots.add(rootId);
-        nextRootsByFrontierId.set(edge.issueId, nextRoots);
-      }
-    }
-    rootsByFrontierId = nextRootsByFrontierId;
-  }
-
-  return new Map([...seenByRoot].map(([rootId, seen]) => [rootId, seen.size]));
+  return runBlockedWorkBfs(rootIds, loadEdges);
 }
 
 /**
@@ -113,14 +119,18 @@ export async function blockedWorkCountMap(
   db: Db,
   companyId: string,
   blockerIssueIds: string[],
+  options?: BlockedWorkCountOptions,
 ): Promise<Map<string, number>> {
   const rootIds = [...new Set(blockerIssueIds)];
   if (rootIds.length === 0) return new Map<string, number>();
 
-  const walkRowCap = Math.min(
-    MAX_RECURSIVE_WALK_CAP,
-    Math.max(MIN_RECURSIVE_WALK_CAP, BLOCKER_ATTENTION_MAX_NODES * 4, rootIds.length * 32),
-  );
+  const walkRowCap =
+    options?.walkRowCapOverride !== undefined
+      ? Math.max(1, Math.trunc(options.walkRowCapOverride))
+      : Math.min(
+          MAX_RECURSIVE_WALK_CAP,
+          Math.max(MIN_RECURSIVE_WALK_CAP, BLOCKER_ATTENTION_MAX_NODES * 4, rootIds.length * 32),
+        );
 
   const edgeRows = await db
     .select({
@@ -224,46 +234,23 @@ export async function blockedWorkCountMap(
     return blockedWorkCountMapMultiRoundFallback(db, companyId, rootIds);
   }
 
-  const seenByRoot = new Map(rootIds.map((rootId) => [rootId, new Set<string>()]));
-  const followupByFromId = new Map<string, string[]>();
-  let rootsByFrontierId = new Map<string, Set<string>>();
-
+  const hop1Edges: BlockedWorkEdge[] = [];
+  const followupByFromId = new Map<string, BlockedWorkEdge[]>();
   for (const row of edgeRows) {
     if (!row.fromIssueId || !row.issueId) continue;
+    const edge: BlockedWorkEdge = { fromIssueId: row.fromIssueId, issueId: row.issueId };
     if (row.edgeKind === 1) {
-      if (row.issueId === row.fromIssueId) continue;
-      const seen = seenByRoot.get(row.fromIssueId);
-      if (!seen || seen.size >= BLOCKER_ATTENTION_MAX_NODES || seen.has(row.issueId)) continue;
-      seen.add(row.issueId);
-      const roots = rootsByFrontierId.get(row.issueId) ?? new Set<string>();
-      roots.add(row.fromIssueId);
-      rootsByFrontierId.set(row.issueId, roots);
+      hop1Edges.push(edge);
     } else if (row.edgeKind === 2) {
       const list = followupByFromId.get(row.fromIssueId);
-      if (list) list.push(row.issueId);
-      else followupByFromId.set(row.fromIssueId, [row.issueId]);
+      if (list) list.push(edge);
+      else followupByFromId.set(row.fromIssueId, [edge]);
     }
   }
 
-  for (let depth = 1; rootsByFrontierId.size > 0 && depth < BLOCKER_ATTENTION_MAX_DEPTH; depth += 1) {
-    const nextRootsByFrontierId = new Map<string, Set<string>>();
-    for (const [fromIssueId, roots] of rootsByFrontierId) {
-      const targets = followupByFromId.get(fromIssueId);
-      if (!targets) continue;
-      for (const targetIssueId of targets) {
-        for (const rootId of roots) {
-          if (targetIssueId === rootId) continue;
-          const seen = seenByRoot.get(rootId);
-          if (!seen || seen.size >= BLOCKER_ATTENTION_MAX_NODES || seen.has(targetIssueId)) continue;
-          seen.add(targetIssueId);
-          const nextRoots = nextRootsByFrontierId.get(targetIssueId) ?? new Set<string>();
-          nextRoots.add(rootId);
-          nextRootsByFrontierId.set(targetIssueId, nextRoots);
-        }
-      }
-    }
-    rootsByFrontierId = nextRootsByFrontierId;
-  }
-
-  return new Map([...seenByRoot].map(([rootId, seen]) => [rootId, seen.size]));
+  return runBlockedWorkBfs(rootIds, async (fromIssueIds, includeChildren) =>
+    includeChildren
+      ? fromIssueIds.flatMap((fromId) => followupByFromId.get(fromId) ?? [])
+      : hop1Edges,
+  );
 }
