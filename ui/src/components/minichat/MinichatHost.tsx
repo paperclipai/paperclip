@@ -11,6 +11,7 @@ import {
   resolveMinichatDefaultAgentId,
   useOptionalMinichat,
 } from "@/context/MinichatContext";
+import { externalAgentProvider } from "@/lib/external-agent-provider";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { agentChatsListQuery } from "@/lib/agent-chats-query";
 import { chatCommentPositions, isConversationSessionStartComment } from "@/lib/chat-session-order";
@@ -20,7 +21,7 @@ import {
   useRecentAgentChats,
 } from "@/lib/recent-agent-chats";
 import { agentRouteRef } from "@/lib/utils";
-import { MinichatExternalRunStatus, minichatExternalProvider } from "./MinichatExternalRunStatus";
+import { MinichatExternalRunStatus } from "./MinichatExternalRunStatus";
 import { MinichatWindow } from "./MinichatWindow";
 import {
   toMinichatPageContextPayload,
@@ -161,7 +162,7 @@ export function MinichatHost() {
     [orderedAgents, activeAgentId],
   );
 
-  const externalProvider = minichatExternalProvider(activeAgent);
+  const externalProvider = externalAgentProvider(activeAgent);
 
   const unreadByAgentId = useMemo(() => {
     const map = new Map<string, number>();
@@ -324,7 +325,7 @@ export function MinichatHost() {
     && chatIssue?.companyId === selectedCompanyId && chatIssue.conversationAgentId === activeAgent.id
     && chatIssue.conversationUserId === userId
     ? <MinichatExternalRunStatus key={chatIssue.id} companyId={selectedCompanyId} issueId={chatIssue.id}
-        agent={activeAgent} comments={raw} href={fullChatHref} onOpen={minichat.closeMinichat} />
+        agent={activeAgent} href={fullChatHref} onOpen={minichat.closeMinichat} />
     : null;
 
   return (

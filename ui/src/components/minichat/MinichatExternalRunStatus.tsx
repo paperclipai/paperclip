@@ -1,50 +1,39 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
-import { aiConnectionRouterBindingSchema, type Agent, type IssueComment } from "@paperclipai/shared";
-import { heartbeatsApi } from "@/api/heartbeats";
+import { aiConnectionRouterBindingSchema, type Agent } from "@paperclipai/shared";
+import type { LiveRunForIssue } from "@/api/heartbeats";
 import { DotChatApprovalHint } from "@/components/DotRunPickup";
 import { useWaitingToStart, WAITING_TO_START_LABEL } from "@/components/task-chat/useWaitingToStart";
 import { useTaskRunLiveUpdates } from "@/context/LiveUpdatesProvider";
-import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "@/lib/issueChatBootstrapCache";
+import { externalAgentProvider } from "@/lib/external-agent-provider";
+import { issueLiveRunsQueryOptions } from "@/lib/issue-live-runs-query";
 import { liveRunRefetchInterval } from "@/lib/live-runs-cache";
-import { queryKeys } from "@/lib/queryKeys";
 
-export function minichatExternalProvider(agent: Agent | null) {
-  if (agent?.adapterType !== "paperclip_runner") return null;
-  const provider = agent.adapterConfig?.provider;
-  return provider === "openai_dot" || provider === "grok_bot" || provider === "muse" || provider === "claude_duet"
-    ? provider : null;
-}
-
-export function MinichatExternalRunStatus({ companyId, issueId, agent, comments, href, onOpen }: {
+export function MinichatExternalRunStatus({ companyId, issueId, agent, href, onOpen }: {
   companyId: string;
   issueId: string;
   agent: Agent;
-  comments: IssueComment[];
   href: string;
   onOpen: () => void;
 }) {
   const connected = useTaskRunLiveUpdates({ companyId, issueId, issueQueryRef: issueId, assigneeAgentId: agent.id });
+  const queryClient = useQueryClient();
+  const isCurrentRun = (run: LiveRunForIssue) => run.agentId === agent.id && run.adapterType === agent.adapterType
+    && (!run.issueId || run.issueId === issueId)
+    && (run.status === "running" || run.status === "queued")
+    && run.execution?.phase !== "completed" && run.execution?.phase !== "failed";
   const runs = useQuery({
-    queryKey: queryKeys.issues.liveRuns(issueId),
-    queryFn: ({ signal }) => heartbeatsApi.liveRunsForIssue(issueId, { signal }),
-    staleTime: ISSUE_CHAT_BOOTSTRAP_FRESH_MS,
+    ...issueLiveRunsQueryOptions(queryClient, issueId),
     refetchOnMount: "always",
-    refetchInterval: (query) => liveRunRefetchInterval(connected, query.state, 3000),
+    refetchInterval: ({ state }) => state.status === "success" && state.data?.some(isCurrentRun)
+      ? liveRunRefetchInterval(connected, state, 3000) : false,
   });
 
   const currentRuns = runs.isFetchedAfterMount && runs.isSuccess && runs.fetchStatus !== "paused"
-    ? runs.data.filter((run) => run.agentId === agent.id && run.adapterType === agent.adapterType
-      && (!run.issueId || run.issueId === issueId)
-      && (run.status === "running" || run.status === "queued")
-      && run.execution?.phase !== "completed" && run.execution?.phase !== "failed"
-      && !comments.some((comment) => comment.issueId === issueId && comment.companyId === companyId
-        && !comment.deletedAt && !comment.undoneAt && comment.origin !== "fast_response" && comment.body.trim()
-        && (comment.authorAgentId ?? comment.derivedAuthorAgentId) === agent.id
-        && (comment.createdByRunId ?? comment.derivedCreatedByRunId) === run.id))
+    ? runs.data.filter(isCurrentRun)
     : [];
   const run = currentRuns.find((candidate) => candidate.status === "running") ?? currentRuns[0];
-  const directDot = minichatExternalProvider(agent) === "openai_dot"
+  const directDot = externalAgentProvider(agent) === "openai_dot"
     && !aiConnectionRouterBindingSchema.safeParse(agent.runtimeConfig?.aiConnection).success;
   const waitingForDot = directDot && run?.execution?.phase === "waiting_for_provider"
     && run.execution.label === "Waiting for Dot";

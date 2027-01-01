@@ -312,7 +312,7 @@ describe("MinichatProvider and SentFromContextBadge", () => {
     }
   });
 
-  it("follows the current Dot run through navigation, a late reply, and an unavailable read", async () => {
+  it("keeps Dot status through progress and clears delayed guidance when the run finishes", async () => {
     const connectivity = createConnectivityStore({ browserOnline: true });
     const client = createAppQueryClient({ connectivity });
     const chat = { id: "chat", companyId: "company", conversationAgentId: "agent", conversationUserId: "reader" } as Issue;
@@ -373,20 +373,40 @@ describe("MinichatProvider and SentFromContextBadge", () => {
       expect(container.textContent).toContain("for any approval request");
       expect(container.textContent).not.toContain("Waiting for Dot");
 
+      readComments.mockResolvedValue([{ ...reply("next"), id: "progress", body: "Still checking" }, reply("first")]);
+      await refresh();
+      await vi.waitFor(() => expect(container.textContent).toContain("Still checking"));
+      expect(status()).toBe("Working");
+      expect(container.textContent).toContain("for any approval request");
+
+      readRuns.mockResolvedValue([{ ...successor, execution: { ...successor.execution, phase: "finishing", label: "Finishing" } }]);
       readComments.mockResolvedValue([reply("next"), reply("first")]);
       await refresh();
       await vi.waitFor(() => expect(container.textContent).toContain("Reply for next"));
-      expect(status()).toBeUndefined();
+      expect(status()).toBe("Finishing");
+      expect(container.textContent).not.toContain("for any approval request");
+
+      vi.useFakeTimers();
+      readRuns.mockResolvedValue([]);
+      await refresh();
+      await vi.waitFor(() => expect(status()).toBeUndefined());
+      readRuns.mockClear();
+      await act(async () => vi.advanceTimersByTimeAsync(6100));
+      expect(readRuns).not.toHaveBeenCalled();
       expect(container.textContent).not.toContain("for any approval request");
       expect(container.textContent).not.toContain("Working…");
 
       readRuns.mockRejectedValue(new ApiError("Forbidden", 403, null));
       await refresh();
       await vi.waitFor(() => expect(status()).toBe("Chat status unavailable"));
+      readRuns.mockClear();
+      await act(async () => vi.advanceTimersByTimeAsync(6100));
+      expect(readRuns).not.toHaveBeenCalled();
       expect(container.textContent).toContain("Open full chat");
       expect(container.textContent).not.toContain("Waiting for Dot");
       expect(container.textContent).not.toContain("Working…");
     } finally {
+      vi.useRealTimers();
       await act(async () => root?.unmount());
       root = null;
       client.clear();
