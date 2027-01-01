@@ -2752,7 +2752,7 @@ describe("TaskChatThread runtime transcript selection", () => {
       const props = { comments: [], onAdd: vi.fn(async () => {}), onCancelRun: vi.fn(async () => {}), conversationMode,
         issueStatus: "in_progress", agentMap: new Map([[agent.id, agent]]) };
       const execution: ExecutionProjection = {
-        phase: "reconnecting", label: "Confirming execution", cause: null, canStop: true,
+        phase: "working", label: "Working", cause: null, canStop: true,
         lastConfirmedActivityAt: null, retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null,
         nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
       };
@@ -2762,15 +2762,20 @@ describe("TaskChatThread runtime transcript selection", () => {
       const settings = () => container.querySelector('a[href="/agents/my-grok/runtime"]');
       renderThread({ ...props, activeRun });
       expect(details()).toBeNull();
+      expect(settings()).toBeNull();
       await act(async () => { await vi.advanceTimersByTimeAsync(1_100); });
       expect(details()?.textContent).toBe("View run details");
       expect(settings()).toBeNull();
       expect(container.textContent).toContain("Preparing workspace");
       render(<TaskChatThread key="reopened" {...props} activeRun={activeRun} />);
       expect(details()?.textContent).toBe("View run details");
-      renderThread({ ...props, activeRun: { ...activeRun, runtimeMode: "legacy" } });
-      expect(details()?.textContent).toBe("View run details");
       renderThread({ ...props, activeRun: { ...activeRun, startupStage: null } });
+      expect(settings()?.textContent).toBe("View Grok Bot connection");
+      expect(details()).toBeNull();
+      renderThread({ ...props, activeRun: { ...activeRun, runtimeMode: "legacy", execution: undefined } });
+      expect(details()?.textContent).toBe("View run details");
+      renderThread({ ...props, activeRun: { ...activeRun, startupStage: null,
+        execution: { ...execution, phase: "reconnecting", label: "Confirming execution" } } });
       expect(details()?.textContent).toBe("View run details");
       renderThread({ ...props, activeRun: { ...activeRun, startupStage: null, execution: {
         ...execution, phase: "waiting_for_provider", label: "Waiting for Grok Bot",

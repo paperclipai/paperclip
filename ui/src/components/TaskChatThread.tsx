@@ -3721,7 +3721,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const dismissChatWait = (externalProvider === "openai_dot" || externalProvider === "grok_bot")
     && (tailHasFinal || stoppingTail);
   const waitAction = dismissChatWait ? null : workingDot ? <DotChatApprovalHint /> : externalWaitAction;
-  const waitActionSince = grokWait?.since;
+  const waitActionAtMs = grokWait?.atMs;
   const tailOpeningHeaderValue = useMemo(() => {
     if (!tailOpeningId || tailHasFinal || (!tailRunId && !optimisticRunnerStartup)) return null;
     return {
@@ -3741,7 +3741,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
             execution={liveRun?.id === tailRunId ? liveRun.execution : null}
             preparationLabel={optimisticRunnerStartup && submissionTakingLonger ? "Taking longer than usual…" : undefined}
             waitAction={waitAction}
-            waitActionSince={waitActionSince}
+            waitActionAtMs={waitActionAtMs}
             startedAtMs={tailStartedAtMs}
             turnStartedAtMs={turnStartedAtMs}
             finishedAtMs={tailFinishedAtMs}
@@ -3770,7 +3770,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     liveRun,
     submissionTakingLonger,
     waitAction,
-    waitActionSince,
+    waitActionAtMs,
     tailStartedAtMs,
     turnStartedAtMs,
     tailFinishedAtMs,
@@ -4625,7 +4625,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                                     execution={liveRun?.id === tailRunId ? liveRun.execution : null}
                                     preparationLabel={optimisticRunnerStartup && submissionTakingLonger ? "Taking longer than usual…" : undefined}
                                     waitAction={waitAction}
-                                    waitActionSince={waitActionSince}
+                                    waitActionAtMs={waitActionAtMs}
                                     startedAtMs={tailStartedAtMs}
                                     turnStartedAtMs={turnStartedAtMs}
                                     finishedAtMs={tailFinishedAtMs}

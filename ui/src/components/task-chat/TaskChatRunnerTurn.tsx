@@ -206,7 +206,7 @@ function agentQueueWaitFor({ status, execution }: Pick<RunnerHeaderProps, "statu
 export function TaskChatRunnerHeader({
   statusContent,
   waitAction,
-  waitActionSince,
+  waitActionAtMs,
   reportedTasks,
   replyTo,
   fromTasks,
@@ -215,7 +215,7 @@ export function TaskChatRunnerHeader({
 }: RunnerHeaderProps & {
   statusContent?: ReactNode;
   waitAction?: ReactNode;
-  waitActionSince?: number | "immediate";
+  waitActionAtMs?: number;
   reportedTasks?: readonly TaskChatLinkedTask[];
   replyTo?: TaskChatReplyTarget;
   fromTasks?: readonly TaskChatLinkedTask[];
@@ -236,15 +236,15 @@ export function TaskChatRunnerHeader({
       ? props.turnStartedAtMs ?? props.startedAtMs
       : props.startedAtMs;
   const workingWithAction = props.status === "running" && props.execution?.phase === "working" && Boolean(waitAction);
-  const turnWait = typeof waitActionSince === "number" && Boolean(waitAction);
+  const turnWait = waitActionAtMs != null && Boolean(waitAction);
   const providerDelayed = useWaitingToStart(
     (providerPickupWait && !museOfferHeld) || workingWithAction || turnWait,
-    turnWait ? waitActionSince : workingWithAction ? props.startedAtMs : pickupStartedAtMs,
-    workingWithAction && !turnWait ? 60_000 : undefined,
+    turnWait ? waitActionAtMs : workingWithAction ? props.startedAtMs : pickupStartedAtMs,
+    turnWait ? 0 : workingWithAction ? 60_000 : undefined,
   );
   const museConnectionWait = props.status === "queued"
     && (props.execution?.cause === "muse_receiver_wait" || props.execution?.cause === "muse_stop_wait");
-  const delayedWait = waitActionSince === "immediate" || providerDelayed || (waitingToStart && waitingLabel === WAITING_TO_START_LABEL);
+  const delayedWait = providerDelayed || (waitingToStart && waitingLabel === WAITING_TO_START_LABEL);
   const museDetectorLate = waitingForProvider && props.execution?.cause === "muse_receiver_wait";
   const showWaitAction = !agentQueue && (museOfferHeld || museConnectionWait || museDetectorLate || (!statusContent && delayedWait));
   const waitingAction = showWaitAction ? waitAction : null;
