@@ -36,13 +36,14 @@ for request routing and qualification across providers.
    cannot execute as Dot.
    If Dot cannot add the plugin, expand **Set up the plugin manually** in the
    invitation or runtime settings. Follow the ChatGPT Plugins and OAuth steps
-   there, then return to your Dot conversation to finish setup. If you connected
-   manually before sending the setup prompt, expand **Finish setup in Dot** and
-   choose **Copy verification prompt**. Send it with the connected plugin
-   attached. It verifies event delivery without another pairing code, avatar
-   import or standing permission to reply in chat. Only the signed-in person
-   who paired this Dot can copy that prompt. Other operators can see the
-   connection status and ask that person to finish verification. If Paperclip
+   there. Once you allow access, the invitation shows **Copy verification prompt**
+   while it waits for Dot to enable or confirm task updates. In Runtime settings,
+   find this action under **Finish setup in Dot**. Send the prompt in your Dot
+   conversation with the connected plugin attached. It verifies event delivery
+   without another pairing code, avatar import or standing permission to reply
+   in chat. Only the signed-in person who paired this Dot can copy that prompt.
+   Other operators can see the connection status and ask that person to finish
+   verification. If Paperclip
    reports that authorization is no longer valid, open this agent’s
    **Harness / Runtime** settings. Choose **Revoke connection**, then **Pair Dot**
    to authorize a new connection before retrying any expired test event.
@@ -180,6 +181,12 @@ The plugin builder's timeout alone does not establish a blocked port or a
 missing discovery document. See [OpenAI's authentication guidance](https://developers.openai.com/plugins/build/auth).
 
 ## Assignment protocol
+
+Each Dot event worker can send callbacks for two different bindings at once.
+The worker keeps one callback in flight per binding, even if the binding has
+multiple subscriptions. A slow receiver can still delay other work when both
+slots are busy. The worker waits for active deliveries on shutdown and checks
+the durable queue again on startup.
 
 Events contain mailbox references. A successful webhook only records delivery.
 If an assignment still needs acceptance 45 seconds after delivery, Paperclip
