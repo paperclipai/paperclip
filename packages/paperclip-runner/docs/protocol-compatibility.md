@@ -353,6 +353,7 @@ fresh compatibility checks; earlier provider runs retain their original identiti
 Claude's runner-owned MCP bridge marks `set_task_title`, `paperclip_finish` and
 `paperclip_block` with `_meta["anthropic/alwaysLoad"]: true`. The pinned SDK can
 include these definitions in its first request without a ToolSearch round trip.
+In a chat the bridge also marks `react_to_message` and `create_task`.
 Other public tools keep their existing deferral policy. Private operations stay
 undiscoverable, and incoming tool definitions cannot set this metadata themselves.
 The host enables this only for Claude; Codex and Copilot catalogs are unchanged.

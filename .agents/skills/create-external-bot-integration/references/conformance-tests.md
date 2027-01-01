@@ -4,8 +4,10 @@
 
 - [Keep the evidence levels explicit](#keep-the-evidence-levels-explicit)
 - [Minimum real-provider journeys](#minimum-real-provider-journeys)
+- [Personal agent requests and mixed work](#personal-agent-requests-and-mixed-work)
 - [Select additional rows from the capability contract](#select-additional-rows-from-the-capability-contract)
 - [Record evidence that survives a handoff](#record-evidence-that-survives-a-handoff)
+- [Measure each delivery stage](#measure-each-delivery-stage)
 - [Historical Paperclip test entry point](#historical-paperclip-test-entry-point)
 
 ## Keep the evidence levels explicit
@@ -34,9 +36,10 @@ Start with a synthetic company and no binding for the new agent. Enter through
 ordinary agent creation, not its runtime deep link. Generate the prompt and give
 it to the real bot. Use only the human actions agreed in the release contract.
 
-Require all of: correct scoped grant, actual read tool invocation, verified
-subscription, correlated readiness challenge acknowledged, binding persisted,
-agent ready, UI Done, and state still correct after refresh. Do not create a work
+Verify the scoped grant and a real read. Test the provider's wake path
+(subscription, routine or detector) and match the authenticated reply to its
+readiness challenge. Finish setup and reload to confirm the saved binding
+and ready agent. Do not create a work
 task or allocate a sandbox for the readiness challenge. Save the action log and
 final screenshot. Record app attachment, reboot, manual consent, or inbox nudges
 as interventions. A repaired setup can pass functionally while failing first-try UX.
@@ -57,21 +60,23 @@ canonical completion receipt, run success, task disposition, and cleanup. A
 nonce-specific artifact proves the correct task was processed. Do not submit its
 result through a connector yourself and describe that as the bot's execution.
 
-### C03 — bot initiates work while idle
+### C03 — bot accepts delegated work while idle
 
 With no active assignment, tell the real bot:
 
 ```text
-Create a Paperclip task titled <UNIQUE_TITLE> and assign it to my responsible
-human owner. Find that person using the connection's identity/people tools.
-Start governed work yourself if necessary, then return the created task link.
+Compare the conclusions in <TASK_A> and <TASK_B>. Save the differences and the
+source links as a Paperclip task document. Send me the link to your finished work.
 ```
 
-Require one visible bot-authored intake, ordinary admission, actual human assignee,
-one created target task, and intake completion. Repeat the intake request with the
-same stable request ID before and after completion: no additional task/run. A
-different prompt with the same ID must fail. Simulate admission failure: the bot
-gets an actionable terminal result rather than waiting forever for an offer.
+Require one visible bot-authored intake, ordinary admission, one accepted run, the
+correct saved document, a working link, completion and cleanup. Repeat the intake
+request with the same stable request ID before and after completion. Require the
+original receipt and unchanged task and run counts. A changed payload under the
+same ID must fail. Send a second request for work already assigned to that bot
+and verify it reuses the existing task. Simulate admission failure and require an
+actionable terminal result. Where the provider returns the proactive offer to the
+originating conversation, verify that delivery starts no extra wake or routine.
 
 ### C04 — use native capabilities and bring back the result
 
@@ -108,6 +113,80 @@ authority. Verify rejection, fence delivery/acknowledgment, terminal run/assignm
 reconciliation, and resource release. Repeat protocol tests for pause, reassignment,
 membership loss, revoked grant, refresh replay, and budget stop as applicable.
 Do not report global provider termination without provider-level evidence.
+
+## Personal agent requests and mixed work
+
+Select the direct cases whose operations the provider actually supports. Record
+missing coverage explicitly. Use synthetic tasks, names and contents that the bot
+has yet to see, and change a fact after pairing to test live access.
+
+### C11 — personal agent answers from current Paperclip records
+
+From an idle provider conversation ask “Who owns <TASK_ID>, what is its status,
+and what did its latest posted comment say?” Verify the actual answer, task link,
+authority and absence of any new task, run, lease or outbound wake. For providers
+with task search and document reads, repeat by title and ask for a fact available
+only in the current document revision. Verify that the same request for a foreign
+company or private chat returns no protected data.
+
+### C12 — personal agent makes the exact requested change
+
+Ask for one task with an exact title and body. Include a status and human
+assignee where supported. For an unassigned-only provider, verify the saved
+task is unassigned. Request an edit where supported, then one comment. Verify the original
+task identifier, correct changes, one comment, named-agent attribution, and zero
+intakes. Lose the response to each operation after commit and resend with its
+original request ID and arguments. Require the original receipt with no duplicate
+effect. Try changed arguments with the same ID and expect a conflict. Give a new
+authorized correction its own ID once the original outcome is known.
+
+If supported, create an assigned backlog task and check for zero wakes. Then
+perform a change that ordinarily schedules work, such as assigning a ready task
+to the connected agent. Require one normal assignee wake. After pickup, retrieve
+the original receipt with the same request ID and arguments while the connection
+and task access are valid. Verify zero additional wakes.
+
+### C13 — separate question and correction during assigned work
+
+Hold a live ordinary assignment open. Ask a separate question in the bot's own
+conversation about another permitted task. Where supported, require the right
+answer with unchanged task and run counts and no cross-talk with the assignment.
+Attempt a fresh direct write while the same agent is active. Check the fence and
+confirm the requested effect is absent. Race direct-write reservation against
+assignment claim and verify whichever wins settles without overlapping effects.
+
+Post a correction through the Paperclip task thread while the assignment is active.
+Verify the running agent consumes the exact correction and saves the corrected
+result once. Where inline feedback is supported, test an eligible correction with
+its exact receipt and an overflow or truncated correction that requires a bounded
+read. Send two corrections to the same chat, one before acceptance and one
+after acceptance but before the report. Confirm the actual event order.
+Replay delivery after completion and require exactly one run and reply when
+both messages were consumed. Separately confirm an unread correction remains
+eligible for the next turn. Test a review or recovery hold and require the applicable direct
+reads and writes to respect it.
+
+### C14 — approval and human-input holds
+
+Use a delegated task with one required approval and a question whose answer is
+needed in the deliverable. Verify the durable requests, visible blockers and no
+gated effect while waiting. Have the authorized person respond and check that the
+saved work resumes and publishes one result. In a separate run deny or stop the
+request and verify zero gated effects. From idle, try an approval-controlled task
+change through a direct tool and confirm that the normal approval rule applies.
+Record any provider approval prompt and intervention separately from the
+Paperclip decision.
+
+### C15 — Paperclip chat receives one persisted answer
+
+Where supported, send a short synthetic question from the verified pairing
+operator in their Paperclip chat. Reload and verify one answer in the same thread
+from the connected agent, no second reply and no routine confirmation prompt.
+Send a correction while active. Check the final answer uses the latest effective
+instructions. Cancel and resend identical text, then require no late reply from
+the cancelled run and one reply from its successor. Repeat with a second
+authorized sender and separately with a synthetic attachment. Both cases must
+follow their normal permission checks.
 
 ## Select additional rows from the capability contract
 
@@ -187,6 +266,24 @@ limits: <which release claims this does not establish>
 Keep secrets, callback signing keys, access/refresh tokens, pairing codes, and
 private source data out of reports and public PRs. Internal IDs may belong in a
 private qualification record; follow the repo's public issue/PR rules.
+
+## Measure each delivery stage
+
+Record UTC times for user send, enqueue, claim, durable offer, outbound wake HTTP
+start and response, first authenticated provider call for that offer, managed
+acceptance, first useful output, saved result verification, terminal disposition
+and cleanup. Join the exact case, binding generation, assignment and request IDs
+in private evidence. Use the equivalent provider contact signal for native
+receivers. A webhook success, authenticated wake acknowledgment and accepted
+assignment attest to different stages. Check the final answer after reload or
+download the artifact and compare its contents and receipt.
+
+For direct questions and changes, measure authenticated call and verified saved
+result or answer. Mark unused assignment stages inapplicable. Mark missing
+observations unknown. Report warm, cold and competing cases separately, including
+failed, timed-out and assisted attempts. Set release thresholds in the candidate's
+qualification plan. Local evidence and proposed thresholds carry no production
+latency guarantee. [Grok Bot qualification plan](../../../../doc/plans/2026-12-21-grok-bot-production-qualification.md)
 
 ## Historical Paperclip test entry point
 

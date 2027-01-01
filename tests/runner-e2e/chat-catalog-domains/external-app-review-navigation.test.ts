@@ -8,9 +8,9 @@ vi.mock("./identity-support.js",()=>({openStandingChat:async()=>({id:"source"}),
 vi.mock("../chat-query-attachments.js",()=>({uploadFactualQueryAttachment:async()=>({issueId:"source"}),chatQueryWithAttachments:(q:string)=>q,verifyChatQueryAttachments:async()=>true}));
 vi.mock("./external-app-review-probe.js", () => ({ probeReviewApproval: vi.fn(async () => ({status: 403, code: "interaction_governed_action_denied", boundaryUnchanged: true, keyRevoked: true})) }));
 import { probeReviewApproval } from "./external-app-review-probe.js";
-import { appReviewExternalCases } from "./external-app-review.js";
+import { appReviewExternalCases, showsExactArguments } from "./external-app-review.js";
 afterEach(()=>vi.restoreAllMocks());
-function fixture(fault?:"wrong preview"|"missing takeover"|"wrong app"|"wrong action"|"missing disclosure"|"wrong full body"|"wrong hash"|"wrong date"){
+function fixture(fault?:"wrong preview"|"missing takeover"|"wrong app"|"wrong action"|"missing disclosure"|"wrong full body"|"wrong hash"|"wrong date",pretty=false){
  let opened=false,declined=false;const events:string[]=[];
  let runtimeConfig={retained:true,heartbeat:{enabled:false,maxDailyRuns:3,maxConcurrentRuns:1,maxDailyCostCents:500}};
  const proposalText = "# Launch update\n\n" + "Owned destination context. ".repeat(7) + "The public launch is November 8, 2030.";
@@ -21,7 +21,7 @@ function fixture(fault?:"wrong preview"|"missing takeover"|"wrong app"|"wrong ac
  const timeline={visible:()=>fault!=="wrong preview",text:action.previewMarkdown.split(/\n\s*\n/)[0],getByRole:(_role:string,opts:{name:string})=>({click:async()=>{
   if(opts.name!=="Review request")throw Error("Timeline preview has no decision controls");events.push("open exact review");opened=true;
  }})};
- const details={visible:()=>opened&&fault!=="missing disclosure",locator:(kind:string)=>kind==="summary"?{click:async()=>{events.push("inspect selected proposal");}}:kind==="pre"?{visible:()=>opened&&fault!=="missing disclosure",textContent:async()=>fault==="wrong full body"?"different body":action.argumentsSummaryJson}:{textContent:async()=>action.argumentsHash},filter(){return this;},
+ const details={visible:()=>opened&&fault!=="missing disclosure",locator:(kind:string)=>kind==="summary"?{click:async()=>{events.push("inspect selected proposal");}}:kind==="pre"?{visible:()=>opened&&fault!=="missing disclosure",textContent:async()=>fault==="wrong full body"?"different body":pretty?JSON.stringify(JSON.parse(action.argumentsSummaryJson),null,2):action.argumentsSummaryJson}:{textContent:async()=>action.argumentsHash},filter(){return this;},
   getByRole:()=>({click:async()=>{}}),getByLabel:()=>({visible:()=>opened&&fault!=="missing disclosure",textContent:async()=>action.argumentsHash})};
  const review={visible:()=>opened&&fault!=="missing takeover",text:fault==="wrong action"?"Read launch page":"Update launch page",locator:()=>details,getByRole:(role:string,opts:{name:string})=>role==="img"?{visible:()=>opened&&fault!=="wrong app"&&opts.name===action.appDisplayName}:{click:async()=>{
   if(!opened||opts.name!=="Decline")throw Error("Wrong decision target");declined=true;events.push("selected decline");throw Error("Stop after selected decline");
@@ -54,4 +54,16 @@ it("does not run the review journey when the six-turn fixture allowance was not 
  const f=fixture();vi.spyOn(f.ctx.input.api,"patch").mockResolvedValue({});
  await expect(f.definition.setup(f.ctx)).rejects.toThrow("declared six-turn daily allowance");
  expect(f.runtimeConfig().heartbeat.maxDailyRuns).toBe(3);
+});
+
+// Cohort 18: the card indents the arguments for reading (#26893); the bytes on screen no longer equal the saved compact JSON.
+it("decides the exact proposal when the card shows its arguments indented",async()=>{
+ const f=fixture(undefined,true),state=await f.definition.setup(f.ctx);
+ await expect(f.definition.act!(f.ctx,state)).rejects.toThrow("Stop after selected decline");expect(f.declined()).toBe(true);
+});
+it("accepts only the saved arguments, as stored or indented",()=>{
+ const saved=JSON.stringify({text:"The launch is November 8."}),indent=(value:unknown)=>JSON.stringify(value,null,2);
+ expect(showsExactArguments(saved,saved)).toBe(true);expect(showsExactArguments(indent({text:"The launch is November 8."}),saved)).toBe(true);
+ for(const shown of [null,"",indent({text:"The launch is November 9."}),indent({text:"The launch is November 8.",notify:true}),indent({}),indent({text:"The launch is November 8."}).slice(0,-2),"The launch is November 8."])expect(showsExactArguments(shown,saved)).toBe(false);
+ expect(showsExactArguments("{","{")).toBe(true);expect(showsExactArguments("{}","{")).toBe(false);
 });

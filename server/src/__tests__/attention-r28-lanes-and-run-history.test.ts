@@ -399,7 +399,6 @@ describe.skipIf(!support.supported)("R28 attention presentation, recovery lane, 
       companyId,
       readCondition: sql<boolean>`true`,
       timing: createAttentionReadTiming(),
-      countsOnly: true,
       includeQueues: false,
       includeApprovals: false,
       includeAllSources: true,
@@ -443,7 +442,6 @@ describe.skipIf(!support.supported)("R28 attention presentation, recovery lane, 
       loadAttentionSourceLanes({
         ...baseOpts,
         summaryOnly: false,
-        countsOnly: false,
         dismissals: new Map(),
       }),
     );
@@ -672,7 +670,6 @@ describe.skipIf(!support.supported)("R28 attention presentation, recovery lane, 
         dismissals: new Map(),
         timing: createAttentionReadTiming(),
         summaryOnly: true,
-        countsOnly: true,
         includeQueues: false,
         includeApprovals: false,
         includeAllSources: true,
@@ -681,10 +678,13 @@ describe.skipIf(!support.supported)("R28 attention presentation, recovery lane, 
       }),
     );
     expect(result.survivingFailedRows.some((r) => r.id === holdRunId)).toBe(false);
-    // Exclude the `WITH RECURSIVE` blocker-graph query, which also uses `cross join lateral`.
+    // Exclude the `WITH RECURSIVE` blocker-graph and `_shared_active_wakes` liveness queries, which also use `cross join lateral`.
     expect(
       queries.some(
-        (q) => q.query.includes("cross join lateral") && !q.query.toLowerCase().includes("with recursive"),
+        (q) =>
+          q.query.includes("cross join lateral") &&
+          !q.query.toLowerCase().includes("with recursive") &&
+          !q.query.includes("_shared_active_wakes"),
       ),
     ).toBe(false);
   });

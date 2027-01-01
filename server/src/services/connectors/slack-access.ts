@@ -31,7 +31,13 @@ export async function authorizeSlackChannel(
         String(object(error.details).code),
       )
     ) {
-      throw forbidden("This Slack channel is no longer accessible to the bot");
+      const slackCode = String(object(error.details).code);
+      throw forbidden("This Slack channel is no longer accessible to the bot", {
+        code:
+          slackCode === "slack_not_in_channel"
+            ? "slack_bot_not_in_channel"
+            : "slack_channel_not_accessible",
+      });
     }
     throw error;
   }
@@ -39,7 +45,9 @@ export async function authorizeSlackChannel(
     channel.id !== channelId ||
     (channel.is_member !== true && channel.is_im !== true)
   )
-    throw forbidden("Invite this bot to the channel before reading it");
+    throw forbidden("Invite this bot to the channel before reading it", {
+      code: "slack_bot_not_in_channel",
+    });
   const user = object(
     (await api("users.info", { user: authority.slackUserId })).user,
   );
@@ -51,10 +59,13 @@ export async function authorizeSlackChannel(
   )
     throw forbidden(
       "The linked Slack user is no longer an active workspace member",
+      { code: "slack_user_inactive" },
     );
   if (channel.is_im === true) {
     if (channel.user !== authority.slackUserId)
-      throw forbidden("Other people's bot DMs are not accessible");
+      throw forbidden("Other people's bot DMs are not accessible", {
+        code: "slack_other_user_dm_forbidden",
+      });
     return channel;
   }
   // Public channels follow workspace rules. Guests and Slack Connect users need
@@ -89,11 +100,13 @@ export async function authorizeSlackChannel(
       if (seen.size >= 100 && cursor)
         throw forbidden(
           "Channel membership could not be verified within the lookup limit",
+          { code: "slack_membership_lookup_limit" },
         );
     } while (cursor);
     if (!found)
       throw forbidden(
         "The linked user must belong to this private or restricted channel",
+        { code: "slack_user_not_in_channel" },
       );
   }
   return channel;
@@ -107,10 +120,14 @@ export async function authorizeSlackWrite(
 ) {
   const channel = await authorizeSlackChannel(authority, api, channelId);
   if (channel.is_archived === true)
-    throw forbidden("This Slack channel is archived");
+    throw forbidden("This Slack channel is archived", {
+      code: "slack_channel_archived",
+    });
   if (channel.is_im === true) {
     if (!authority.endpoint.allowDirectMessages)
-      throw forbidden("Direct messages are disabled");
+      throw forbidden("Direct messages are disabled", {
+        code: "slack_dm_disabled",
+      });
   } else {
     const [resource] = await db
       .select()
@@ -124,10 +141,18 @@ export async function authorizeSlackWrite(
           eq(chatEndpointResources.enabled, true),
         ),
       );
-    if (!resource)
+    if (!resource) {
+      if (channel.is_ext_shared === true) {
+        throw forbidden(
+          "Externally shared (Slack Connect) channels are not enabled for bot writes.",
+          { code: "slack_external_channel_not_allowed" },
+        );
+      }
       throw forbidden(
         "Responses are disabled in this channel. Enable it in connection Settings first.",
+        { code: "slack_channel_responses_disabled" },
       );
+    }
   }
   if (
     !(await slackPublicationAllowed(
@@ -141,6 +166,7 @@ export async function authorizeSlackWrite(
   )
     throw forbidden(
       "Private research may only be delivered in its source channel or a DM with the requester",
+      { code: "slack_private_research_boundary" },
     );
   return channel;
 }

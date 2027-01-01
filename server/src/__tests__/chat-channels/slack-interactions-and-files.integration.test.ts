@@ -515,7 +515,7 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
     });
     await expect(executeConnectorTool(db, binding, "slack_post_message", limited)).rejects.toMatchObject({ status: 429, details: { state: "failed", actionId: expect.any(String) } });
     const [limitedAction] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, endpoint.id), eq(chatActions.providerActionId, `slack-tool:${binding.issueId}:${limited.idempotencyKey}`)));
-    await executeConnectorTool(db, binding, "slack_post_message", limited);
+    await expect(executeConnectorTool(db, binding, "slack_post_message", limited)).rejects.toMatchObject({ reasonCode: "slack_rate_limited", details: { replayed: true, priorStatus: "rate_limited" } });
     expect(postFetch.mock.calls.filter(call => String(call[0]).endsWith("/chat.postMessage"))).toHaveLength(1);
     await db.update(chatActions).set({ result: { ...limitedAction.result, retryAt: new Date(0).toISOString() } }).where(eq(chatActions.id, limitedAction.id));
     await expect(executeConnectorTool(db, binding, "slack_post_message", limited)).resolves.toMatchObject({ status: "completed" });
@@ -531,7 +531,7 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
     await expect(executeConnectorTool(db, binding, "slack_post_message", uncertain)).rejects.toMatchObject({ details: { state: "uncertain" } });
     const [uncertainAction] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, endpoint.id), eq(chatActions.providerActionId, `slack-tool:${binding.issueId}:${uncertain.idempotencyKey}`)));
     const countBefore = postFetch.mock.calls.length;
-    await executeConnectorTool(db, binding, "slack_post_message", uncertain);
+    await expect(executeConnectorTool(db, binding, "slack_post_message", uncertain)).rejects.toMatchObject({ details: { replayed: true, priorStatus: "failed" } });
     expect(postFetch.mock.calls).toHaveLength(countBefore);
     const receiptSettled = vi.fn();
     const unsubscribeReceipt = subscribeDeliveryWork(db, DELIVERY_QUEUES.chatPublications, receiptSettled);
@@ -3291,11 +3291,11 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
       try {
         const channel = makeThread({
           channelId:
-            provider === "slack" ? "C-PARTIAL-FILES" : "333333333333332811",
+            provider === "slack" ? "C-PARTIAL-FILES" : "333333333333333333",
           id:
             provider === "slack"
               ? "slack:C-PARTIAL-FILES:4400.81"
-              : "discord:1457808928258658549:333333333333332811:555555555555552811",
+              : "discord:1457808928258658549:333333333333333333:555555555555552811",
           name: "partial-files-restart",
         });
         await deliverMessage({
@@ -3312,6 +3312,13 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
         });
         await qualifySetupRoundTrip(service, endpoint.id);
         await service.test(endpoint.id);
+        if (provider === "discord") {
+          await linkLifecycleFixtureActor({
+            companyId: fixture.companyId,
+            endpointId: endpoint.id,
+            externalId: "U-EXTERNAL",
+          });
+        }
         const [conversation] = await service.listConversations(endpoint.id);
         if (!conversation)
           throw new Error("Expected partial-file conversation");
@@ -3385,7 +3392,7 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
         ).toEqual([[], ...attachmentIds.map((id) => [id])]);
         expect(initialBatch[2]!.id).toBe(blocked.id);
         expect(initialRuntime.posts).toEqual([
-          { threadId: channel.thread.id, text: provider === "slack" ? `**Owner User (via Paperclip)**\n\n${text}` : text },
+          { threadId: channel.thread.id, text: `**Owner User (via Paperclip)**\n\n${text}` },
           {
             threadId: channel.thread.id,
             text: provider === "slack" ? "" : "Shared selected-1.txt.",
@@ -4534,7 +4541,7 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
       if (!attachmentRow) throw new Error("Expected attachment metadata");
       await db
         .update(assets)
-        .set({ contentType: "application/x-executable" })
+        .set({ contentType: "not-a-valid-mime" })
         .where(eq(assets.id, attachmentRow.assetId));
       await db
         .update(chatPublications)

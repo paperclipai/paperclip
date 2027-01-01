@@ -7,11 +7,17 @@ import {
 } from "./driver-profile.js";
 
 describe("ACPX driver profile", () => {
-  it("enables only negotiated Pi controls and keeps the static profile conservative", () => {
+  it("enables only negotiated controls and keeps the static profile conservative", () => {
     expect(acpxCapabilities("pi")).toMatchObject({ steering: false, queuedFollowUp: false });
     expect(acpxCapabilities("pi", { steering: true, queuedFollowUp: false })).toMatchObject({ steering: true, queuedFollowUp: false });
     expect(acpxCapabilities("pi", { steering: false, queuedFollowUp: true })).toMatchObject({ steering: false, queuedFollowUp: true });
-    for (const agent of ["cursor", "copilot", "codex", "claude"] as const) {
+    expect(acpxCapabilities("claude")).toMatchObject({ steering: false, queuedFollowUp: false });
+    expect(acpxCapabilities("claude", { steering: true, queuedFollowUp: true })).toMatchObject({ steering: true, queuedFollowUp: false });
+    for (const agent of ["antigravity", "grok"] as const) {
+      expect(acpxCapabilities(agent)).toMatchObject({ steering: false, queuedFollowUp: false });
+      expect(acpxCapabilities(agent, { steering: true, queuedFollowUp: true })).toMatchObject({ steering: true, queuedFollowUp: false });
+    }
+    for (const agent of ["cursor", "copilot", "codex", "kimi"] as const) {
       expect(acpxCapabilities(agent, { steering: true, queuedFollowUp: true })).toMatchObject({ steering: false, queuedFollowUp: false });
     }
   });

@@ -142,6 +142,7 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
         if (renewal) await renewal;
       }
       if (
+        !options.isShuttingDown() &&
         stopOptions.removeRuntime !== false &&
         ownership.context.endpointRuntime &&
         runtime.get(ownership.endpointId) === ownership.context.endpointRuntime
@@ -159,11 +160,16 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
       }
       // The listener is stopped before the lease is released. A standby can
       // therefore acquire immediately without overlapping Gateway sessions.
-      await releaseDiscordGatewayLeaseRow(ownership);
-      if (discordGatewayOwnerships.get(ownership.endpointId) === ownership) {
-        discordGatewayOwnerships.delete(ownership.endpointId);
+      // Service shutdown owns releasing lease rows and clearing the map after
+      // runtime.shutdown() finishes so neither an in-flight stop nor an
+      // init-failure stop during shutdown orphans a lease row.
+      if (!options.isShuttingDown()) {
+        await releaseDiscordGatewayLeaseRow(ownership);
+        if (discordGatewayOwnerships.get(ownership.endpointId) === ownership) {
+          discordGatewayOwnerships.delete(ownership.endpointId);
+        }
+        if (stopOptions.notifyStopped !== false) options.onStopped?.(ownership.endpointId);
       }
-      if (!options.isShuttingDown() && stopOptions.notifyStopped !== false) options.onStopped?.(ownership.endpointId);
     })();
     const attempt = ownership.stopPromise;
     discordGatewayStopTasks.add(attempt);
@@ -302,7 +308,7 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
     if (ownership.renewal) return ownership.renewal;
     ownership.renewal = renewDiscordGatewayOwnership(ownership)
       .then((owned) => {
-        if (owned) return;
+        if (owned || options.isShuttingDown()) return;
         logger.warn(
           { endpointId: ownership.endpointId },
           "lost Discord Gateway ownership; stopping the local listener",
@@ -314,6 +320,7 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
         void stopDiscordGatewayOwnership(ownership);
       })
       .catch((error) => {
+        if (options.isShuttingDown()) return;
         logger.warn(
           {
             endpointId: ownership.endpointId,

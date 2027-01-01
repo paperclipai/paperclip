@@ -23,6 +23,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { seedTrialInferencePluginFixture } from "./helpers/trial-inference-plugin-fixture.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.js";
 import { ensureFreshContinuation } from "../services/fresh-continuation-fallback.js";
@@ -240,19 +241,15 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
       },
     ]);
 
-    const trialController = createCloudTrialInferenceController({
-      env: {
-        PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
-        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-heartbeat-trial-key",
-        PAPERCLIP_API_URL: "http://127.0.0.1:3100",
-      },
-      fetchImpl: vi.fn(async () => new Response(JSON.stringify({ data: { limit: 1, usage: 0, limit_remaining: 1 } }), { status: 200 })),
+    const trialFixture = await seedTrialInferencePluginFixture(db, {
+      apiKey: "sk-or-v1-heartbeat-trial-key",
+      apiUrl: "http://127.0.0.1:3100",
     });
-    return { companyId, userId, pluginId, trialAgentId, preconfiguredAgentId, issueId, preconfiguredIssueId, pluginOnlyCwd, trialController };
+    return { companyId, userId, pluginId, trialAgentId, preconfiguredAgentId, issueId, preconfiguredIssueId, pluginOnlyCwd, trialController: trialFixture.controller, cleanupTrialPlugin: trialFixture.cleanup };
   }
 
   it("allows Cloud starter-trial agents through plugin Runner heartbeat admission with proxy settings while still refusing preconfigured home", async () => {
-    const { userId, trialAgentId, preconfiguredAgentId, issueId, preconfiguredIssueId, pluginOnlyCwd, trialController } = await seedStarterTrial();
+    const { userId, trialAgentId, preconfiguredAgentId, issueId, preconfiguredIssueId, pluginOnlyCwd, trialController, cleanupTrialPlugin } = await seedStarterTrial();
     const prepareSpy = vi.spyOn(trialController, "prepareCloudTrialRuntime");
     setDefaultCloudTrialInferenceController(trialController);
 
@@ -294,9 +291,11 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
       const preparedRuntime = await prepareSpy.mock.results[0]!.value;
       expect(preparedRuntime.env).toMatchObject({
         OPENROUTER_API_KEY: "",
-        PAPERCLIP_OPENROUTER_PROXY_URL: "http://127.0.0.1:3100/api/internal/cloud-inference/v1",
-        PAPERCLIP_OPENROUTER_PROXY_TOKEN: expect.stringMatching(/^pctrial_/),
+        PAPERCLIP_AI_PROXY_BASE_URL: "http://127.0.0.1:3100/api/internal/cloud-inference/v1",
+        PAPERCLIP_AI_PROXY_TOKEN: expect.stringMatching(/^pctrial_/),
       });
+      expect(preparedRuntime.env.PAPERCLIP_OPENROUTER_PROXY_URL).toBeUndefined();
+      expect(preparedRuntime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN).toBeUndefined();
       expect(enteredEligible).toHaveBeenCalled();
 
       // 2. Preconfigured home on a plugin Runner environment STILL fails before any plugin call.
@@ -339,6 +338,7 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
       expect(enteredPreconfigured).not.toHaveBeenCalled();
     } finally {
       setDefaultCloudTrialInferenceController(createCloudTrialInferenceController());
+      await cleanupTrialPlugin();
     }
   }, 25_000);
 

@@ -594,4 +594,21 @@ describe("GCS V4 and scoped query-parameter signed transfer URLs", () => {
       expect(diagnosticRedacted).not.toContain("IQoJb3JpZ2luEXAMPLESESSION");
     }
   });
+
+  it("redacts Telegram Bot API URLs and standalone bot tokens including trailing hyphens", () => {
+    const tokenWithTrailingDash = "123456789:AAH_testTokenValue_0123456789abcdef-";
+    const samples = [
+      `fetch failed for https://api.telegram.org/bot${tokenWithTrailingDash}/getUpdates`,
+      `fetch failed for https://api.telegram.org/bot123456789%3AAAH_testTokenValue_0123456789abcdef-/sendMessage`,
+      `Telegram error with token ${tokenWithTrailingDash} in message`,
+    ];
+    for (const sample of samples) {
+      const redacted = redactCommandText(sample);
+      expect(redacted).not.toContain("AAH_testTokenValue_0123456789abcdef");
+      expect(redacted).toContain(REDACTED_COMMAND_TEXT_VALUE);
+    }
+    expect(redactCommandText("connect to 127.0.0.1:3100 and 12345:short")).toBe(
+      "connect to 127.0.0.1:3100 and 12345:short",
+    );
+  });
 });

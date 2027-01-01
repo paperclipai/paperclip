@@ -10,9 +10,13 @@ describe("saved harness verification", () => {
   });
   it.each([
     ["opencode_hello_probe_auth_required", "harness_auth_failed"],
+    ["runner_hello_probe_permission", "harness_permission_denied"],
+    ["runner_hello_probe_quota_exhausted", "harness_quota_exhausted"],
     ["opencode_hello_probe_model_unavailable", "harness_model_unavailable"],
     ["opencode_command_unresolvable", "harness_command_unavailable"],
     ["opencode_cwd_invalid", "harness_cwd_invalid"],
+    ["runner_hello_probe_rate_limit", "harness_rate_limited"],
+    ["runner_hello_probe_overloaded", "harness_provider_overloaded"],
     ["opencode_hello_probe_timed_out", "harness_probe_timed_out"],
     ["codex_hello_probe_timeout", "harness_probe_timed_out"],
     ["opencode_hello_probe_timeout", "harness_probe_timed_out"],

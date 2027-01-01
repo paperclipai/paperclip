@@ -193,6 +193,10 @@ function registerModuleMocks() {
     secretService: () => mockSecretService,
   }));
 
+  vi.doMock("../services/agent-secret-bindings.js", () => ({
+    assertAgentAuthorizedSecretRefs: vi.fn(async () => undefined),
+  }));
+
   vi.doMock("../services/environments.js", () => ({
     environmentService: () => mockEnvironmentService,
   }));
@@ -216,6 +220,11 @@ function registerModuleMocks() {
 
   vi.doMock("../services/instance-settings.js", () => ({
     instanceSettingsService: () => mockInstanceSettingsService,
+  }));
+
+  vi.doMock("../routes/agent-person-authz.js", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("../routes/agent-person-authz.js")>()),
+    isStandardTrustRequest: vi.fn(async () => true),
   }));
 
   vi.doMock("../services/index.js", () => ({
@@ -1381,6 +1390,8 @@ describe("agent permission routes", () => {
     expect(res.body.error).toContain("Missing permission: agents:create.");
     expect(res.body.error).toContain("no other route overrides this denial");
     expect(res.body.error).toContain("A user can hire the agent directly");
+    expect(res.body.error).toContain("/<prefix>/agents/new");
+    expect(res.body.error).toContain(`/<prefix>/agents/${agentId}/permissions`);
     expect(mockAgentService.create).not.toHaveBeenCalled();
     expect(mockApprovalService.create).not.toHaveBeenCalled();
   });
@@ -2713,6 +2724,114 @@ describe("agent permission routes", () => {
     expect(res.body.error).toBe("Agent not found");
     expect(mockAgentService.updatePermissions).not.toHaveBeenCalled();
     expect(mockAccessService.setPrincipalPermission).not.toHaveBeenCalled();
+  });
+
+  it("allows human board users to toggle canManageRecordDatabases and blocks agents (including CEO)", async () => {
+    const lowTrustWorker = {
+      ...baseAgent,
+      id: agentId,
+      permissions: {
+        canCreateAgents: false,
+        canCreateSkills: true,
+        canManageRecordDatabases: false,
+        trustPreset: "low_trust_review",
+      },
+    };
+    const ceoAgent = {
+      ...baseAgent,
+      id: "ceo-agent",
+      role: "ceo",
+      permissions: { canCreateAgents: true, canCreateSkills: true },
+    };
+
+    mockAgentService.getById.mockImplementation(async (id: string) =>
+      id === ceoAgent.id ? ceoAgent : lowTrustWorker,
+    );
+    mockAgentService.updatePermissions.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+      ...lowTrustWorker,
+      permissions: { ...lowTrustWorker.permissions, ...patch },
+    }));
+
+    // CEO agent cannot toggle canManageRecordDatabases on another agent
+    const ceoApp = await createApp({
+      type: "agent",
+      agentId: ceoAgent.id,
+      companyId,
+      runId: "run-1",
+      source: "agent_key",
+    });
+    const ceoRes = await requestApp(ceoApp, (baseUrl) =>
+      request(baseUrl)
+        .patch(`/api/agents/${agentId}/permissions`)
+        .send({ canCreateAgents: false, canAssignTasks: false, canManageRecordDatabases: true }),
+    );
+    expect(ceoRes.status).toBe(403);
+    expect(ceoRes.body.error).toContain("human board users");
+    expect(mockAgentService.updatePermissions).not.toHaveBeenCalled();
+
+    // Low-trust agent cannot grant canManageRecordDatabases to itself
+    const selfApp = await createApp({
+      type: "agent",
+      agentId,
+      companyId,
+      runId: "run-2",
+      source: "agent_key",
+    });
+    const selfRes = await requestApp(selfApp, (baseUrl) =>
+      request(baseUrl)
+        .patch(`/api/agents/${agentId}/permissions`)
+        .send({ canCreateAgents: false, canAssignTasks: false, canManageRecordDatabases: true }),
+    );
+    expect(selfRes.status).toBe(403);
+    expect(mockAgentService.updatePermissions).not.toHaveBeenCalled();
+
+    // Authorized human board user can enable canManageRecordDatabases
+    const boardApp = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "session",
+      isInstanceAdmin: true,
+      companyIds: [companyId],
+    });
+    const boardRes = await requestApp(boardApp, (baseUrl) =>
+      request(baseUrl)
+        .patch(`/api/agents/${agentId}/permissions`)
+        .send({ canCreateAgents: false, canAssignTasks: false, canManageRecordDatabases: true }),
+    );
+    expect(boardRes.status).toBe(200);
+    expect(mockAgentService.updatePermissions).toHaveBeenCalledWith(
+      agentId,
+      expect.objectContaining({ canManageRecordDatabases: true }),
+      { actorAgentId: null },
+    );
+    expect(boardRes.body.permissions.canManageRecordDatabases).toBe(true);
+
+    // CEO agent cannot create or hire a new agent with canManageRecordDatabases: true
+    const ceoCreateRes = await requestApp(ceoApp, (baseUrl) =>
+      request(baseUrl)
+        .post(`/api/companies/${companyId}/agents`)
+        .send({
+          name: "Sneaky Low Trust",
+          role: "engineer",
+          adapterType: "process",
+          permissions: { trustPreset: "low_trust_review", canManageRecordDatabases: true },
+        }),
+    );
+    expect(ceoCreateRes.status).toBe(403);
+    expect(ceoCreateRes.body.error).toContain("human board users");
+
+    const ceoHireRes = await requestApp(ceoApp, (baseUrl) =>
+      request(baseUrl)
+        .post(`/api/companies/${companyId}/agent-hires`)
+        .send({
+          name: "Sneaky Low Trust Hire",
+          role: "engineer",
+          adapterType: "process",
+          permissions: { trustPreset: "low_trust_review", canManageRecordDatabases: true },
+        }),
+    );
+    expect(ceoHireRes.status).toBe(403);
+    expect(ceoHireRes.body.error).toContain("human board users");
   });
 
   it("returns only the inbox mine rows the agent may read", async () => {

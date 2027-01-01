@@ -8,11 +8,18 @@ export const CACHE_INVALIDATION_SCOPES = [
   "instance_user_roles",
   "principal_permission_grants",
   "auth_users",
+  "auth_sessions",
   "assigned_mcp_tools",
   "company_secrets",
   "tool_applications",
   "tool_connections",
+  "tool_profile_entries",
   "decisions",
+  "cost_events",
+  "agent_instructions",
+  "plugins",
+  "agent_interaction_permissions",
+  "environment_leases",
 ] as const;
 
 export type CacheInvalidationScope = (typeof CACHE_INVALIDATION_SCOPES)[number];

@@ -383,4 +383,192 @@ describe("Daytona session fallback poll pacing and client reuse", () => {
       stdout: "quiet\nfinal\n",
     });
   });
+
+  it("deduplicates repeated large multibyte UTF-8 fallback snapshots in O(1) without Buffer.byteLength prefix scans", async () => {
+    vi.useFakeTimers();
+    let exitCode: number | undefined = undefined;
+    const base = `✓ heading — ${"• item ".repeat(32 * 1024)}\n`;
+    let snapshot = base;
+    const emitted: string[] = [];
+    const restoreCtx = __setDaytonaPluginContextForTest({
+      execution: {
+        log: (_stream: string, text: string) => emitted.push(text),
+      },
+    } as unknown as PluginContext);
+
+    const process = {
+      createSession: vi.fn().mockResolvedValue(undefined),
+      executeSessionCommand: vi.fn().mockResolvedValue({ cmdId: "cmd-utf8" }),
+      getSessionCommand: vi.fn(async () => ({ exitCode })),
+      getSessionCommandLogs: vi.fn(
+        async (
+          _session: string,
+          _command: string,
+          stdout?: (chunk: string) => void,
+        ) => {
+          if (stdout) {
+            throw new Error("stream unavailable");
+          }
+          return { stdout: snapshot, stderr: "" };
+        },
+      ),
+    };
+    getSandbox.mockResolvedValue({ id: "sb-utf8", state: "started", process });
+
+    const byteLengthSpy = vi.spyOn(Buffer, "byteLength");
+    try {
+      const pending = plugin.definition.onEnvironmentExecute!({
+        driverKey: "daytona",
+        companyId: "comp-1",
+        environmentId: "env-1",
+        config: { apiKey: "key-1", timeoutMs: 30_000 },
+        lease: { providerLeaseId: "sb-utf8" },
+        command: "cat",
+        args: [],
+        commandTimeoutMs: 60_000,
+      });
+
+      // Base output is >256 KiB with multibyte UTF-8 characters, so snapshot
+      // floor is 2s and anchor verification should avoid Buffer.byteLength.
+      await vi.advanceTimersByTimeAsync(2_100);
+      snapshot = `${base}✓ tail-1 — done\n`;
+      await vi.advanceTimersByTimeAsync(2_100);
+      snapshot = `${base}✓ tail-1 — done\n• tail-2\n`;
+      exitCode = 0;
+      await vi.advanceTimersByTimeAsync(2_100);
+      const result = await pending;
+      expect(result).toMatchObject({
+        exitCode: 0,
+        timedOut: false,
+        stdout: `${base}✓ tail-1 — done\n• tail-2\n`,
+      });
+      expect(emitted).toEqual([base, "✓ tail-1 — done\n", "• tail-2\n"]);
+      expect(byteLengthSpy).not.toHaveBeenCalled();
+    } finally {
+      byteLengthSpy.mockRestore();
+      restoreCtx();
+    }
+  });
+
+  it("backs off quiet status polls to 2s and paces large-log snapshot downloads", async () => {
+    vi.useFakeTimers();
+    let exitCode: number | undefined = undefined;
+    const largePrefix = "a".repeat(300 * 1024);
+    let snapshot = largePrefix;
+    let tickCount = 0;
+
+    const process = {
+      createSession: vi.fn().mockResolvedValue(undefined),
+      executeSessionCommand: vi.fn().mockResolvedValue({ cmdId: "cmd-large-pace" }),
+      getSessionCommand: vi.fn(async () => ({ exitCode })),
+      getSessionCommandLogs: vi.fn(
+        async (
+          _session: string,
+          _command: string,
+          stdout?: (chunk: string) => void,
+        ) => {
+          if (stdout) {
+            throw new Error("stream unavailable");
+          }
+          tickCount += 1;
+          // Continuously append small lines so the command stays active while >256 KiB.
+          if (tickCount <= 6) {
+            snapshot += `line-${tickCount}\n`;
+          }
+          return { stdout: snapshot, stderr: "" };
+        },
+      ),
+    };
+    getSandbox.mockResolvedValue({ id: "sb-large-pace", state: "started", process });
+
+    const pending = plugin.definition.onEnvironmentExecute!({
+      driverKey: "daytona",
+      companyId: "comp-1",
+      environmentId: "env-1",
+      config: { apiKey: "key-1", timeoutMs: 30_000 },
+      lease: { providerLeaseId: "sb-large-pace" },
+      command: "stream-large",
+      args: [],
+      commandTimeoutMs: 120_000,
+    });
+
+    // Over 10s of active output on a >256 KiB log, snapshot downloads should be
+    // paced at >=2s (~5-6 snapshots), never 10+ 1s downloads.
+    await vi.advanceTimersByTimeAsync(10_500);
+    const activeSnapshots = process.getSessionCommandLogs.mock.calls.filter((c) => c[2] === undefined).length;
+    expect(activeSnapshots).toBeGreaterThanOrEqual(4);
+    expect(activeSnapshots).toBeLessThanOrEqual(7);
+
+    // Now let output go quiet for 30s and verify status polls back off to ~2s.
+    const statusBeforeQuiet = process.getSessionCommand.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(30_000);
+    const statusDuringQuiet = process.getSessionCommand.mock.calls.length - statusBeforeQuiet;
+    expect(statusDuringQuiet).toBeLessThanOrEqual(22);
+
+    exitCode = 0;
+    await vi.advanceTimersByTimeAsync(2_500);
+    const result = await pending;
+    expect(result).toMatchObject({ exitCode: 0, timedOut: false });
+  });
+
+  it("does not leak idleActivity requests after a follow socket times out on idle", async () => {
+    vi.useFakeTimers();
+    let exitCode: number | undefined = undefined;
+    const process = {
+      createSession: vi.fn().mockResolvedValue(undefined),
+      deleteSession: vi.fn().mockResolvedValue(undefined),
+      executeSessionCommand: vi.fn().mockResolvedValue({ cmdId: "cmd-idle-drain" }),
+      getSessionCommand: vi.fn(async () => ({ exitCode })),
+      getSessionCommandLogs: vi.fn(
+        async (
+          _session: string,
+          _command: string,
+          stdout?: (chunk: string) => void,
+        ) => {
+          if (stdout) {
+            stdout("started\n");
+            // Never resolves, simulating an uncancelable Daytona SDK follow socket.
+            return new Promise<void>(() => {});
+          }
+          return { stdout: "started\n", stderr: "" };
+        },
+      ),
+    };
+    const sandbox = {
+      id: "sb-idle-drain",
+      state: "started",
+      process,
+      refreshData: vi.fn().mockResolvedValue(undefined),
+      stop: vi.fn().mockResolvedValue(undefined),
+      delete: vi.fn().mockResolvedValue(undefined),
+    };
+    getSandbox.mockResolvedValue(sandbox);
+
+    const pending = plugin.definition.onEnvironmentExecute!({
+      driverKey: "daytona",
+      companyId: "comp-1",
+      environmentId: "env-1",
+      config: { apiKey: "key-1", timeoutMs: 30_000 },
+      lease: { providerLeaseId: "sb-idle-drain" },
+      command: "idle-cmd",
+      args: [],
+      commandTimeoutMs: 60_000,
+    });
+
+    await vi.advanceTimersByTimeAsync(15_500);
+    exitCode = 0;
+    await vi.advanceTimersByTimeAsync(1_100);
+    await pending;
+
+    // Release the lease and confirm idle drain reports no leaked active requests.
+    await plugin.definition.onEnvironmentReleaseLease!({
+      driverKey: "daytona",
+      companyId: "comp-1",
+      environmentId: "env-1",
+      config: { apiKey: "key-1" },
+      providerLeaseId: "sb-idle-drain",
+    });
+    const drain = await plugin.definition.onIdleDrain!({} as never);
+    expect(drain).toBe("none");
+  });
 });

@@ -46,6 +46,7 @@ import { buildNativeCompletionContract } from "../native-runtime/completion-cont
 import { currentNativeControllerIdentity } from "../native-runtime/native-restart-recovery.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT } from "../../vendor/paperclip-runner/testing.js";
 import type { ControlPlanePort, NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
+import { resetTables } from "../../__tests__/helpers/reset-tables.js";
 const postResultProvider = vi.hoisted(() => ({ execute: vi.fn() }));
 vi.mock("../../vendor/paperclip-runner/index.js", async original => ({
   ...await original<typeof import("../../vendor/paperclip-runner/index.js")>(), executeNativeSession: postResultProvider.execute,
@@ -78,7 +79,7 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterAll(async () => { await db?.$client.end(); await database?.cleanup(); vi.unstubAllEnvs(); if (home) await rm(home, { recursive: true, force: true }); });
   beforeEach(async () => {
-    await db.execute(sql`truncate table companies restart identity cascade`);
+    await resetTables(db, "companies");
     vi.clearAllMocks();
     vi.mocked(executePaperclipNativeSession).mockResolvedValue({ exitCode: 0, signal: null, timedOut: false });
   });
@@ -297,7 +298,7 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
     },
   );
 
-  it.each(["settled", "workspace-check-failed", "terminal-unreadable"] as const)("settles an accepted local result when runner close cannot prove suspension (%s)", async scenario => {
+  it.each(["settled", "scheduler-disabled", "workspace-check-failed", "terminal-unreadable"] as const)("settles an accepted local result when runner close cannot prove suspension (%s)", async scenario => {
     const { input } = await fixture(true);
     const issue = input.task.issueRef!;
     const [run] = await db.update(heartbeatRuns).set({ nativeIssueId: issue.id, contextSnapshot: { issueId: issue.id }, costAccountingPending: true }).where(eq(heartbeatRuns.id, input.run.id)).returning();
@@ -350,9 +351,33 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
       expect(after).toMatchObject({ phase: "retryable_failure", leaseOwner: null, failureCode: "workspace_finalization_failed" });
       return;
     }
-    // Runner bookkeeping after an accepted result is not an adapter failure:
-    // the result returns to ordinary completion like any successful turn.
-    const execution = await executeHeartbeatRuntime(db, input);
+    const schedulerEnabled = process.env.HEARTBEAT_SCHEDULER_ENABLED;
+    vi.stubEnv("HEARTBEAT_SCHEDULER_ENABLED", scenario === "scheduler-disabled" ? "false" : "true");
+    onTestFinished(() => { vi.stubEnv("HEARTBEAT_SCHEDULER_ENABLED", schedulerEnabled); });
+    const wakeDispatch = vi.mocked(input.services.dispatchPendingNativeStatusWakeups);
+    let notifyWakeDispatch!: () => void;
+    let releaseWakeDispatch!: () => void;
+    const wakeDispatchStarted = new Promise<"wake dispatch started">(resolve => {
+      notifyWakeDispatch = () => resolve("wake dispatch started");
+    });
+    const wakeDispatchGate = new Promise<void>(resolve => { releaseWakeDispatch = resolve; });
+    wakeDispatch.mockImplementationOnce(async () => {
+      notifyWakeDispatch();
+      await wakeDispatchGate;
+      return { scanned: 0, dispatched: 0, recovered: 0, deferred: 0 };
+    });
+    // Return the accepted result to ordinary completion without waiting for
+    // unrelated company wakeups when the durable worker owns their delivery.
+    const pending = executeHeartbeatRuntime(db, input);
+    try {
+      const first = await Promise.race([pending, wakeDispatchStarted]);
+      if (scenario === "scheduler-disabled") expect(first).toBe("wake dispatch started");
+      else expect(first).toMatchObject({ dispatched: true });
+    } finally {
+      releaseWakeDispatch();
+      await pending;
+    }
+    const execution = await pending;
     if (!execution.dispatched) throw new Error("expected a dispatched native execution");
     expect(execution.adapterResult).toMatchObject({ exitCode: 0, errorMessage: null, timedOut: false,
       resultJson: { nativePostResultFailure: { stage: "post_result_execution", category: "runner_settlement_incomplete", resultAlreadyAccepted: true } },
@@ -1270,6 +1295,64 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
       } finally {
         restorePlanSpy?.();
       }
+    },
+  );
+
+  it.each(["runtime-env", "process-env", "ssh"] as const)(
+    "derives runnerPublicUrl from HTTPS PAPERCLIP_PUBLIC_URL only for remote non-ingress sandbox targets (%s)",
+    async (scenario) => {
+      const { input } = await fixture(true);
+      if (scenario === "runtime-env") {
+        input.workspace.executionTarget = {
+          kind: "remote",
+          transport: "sandbox",
+          providerKey: "azure-foundry",
+          remoteCwd: "/workspace",
+        };
+        input.config.runtimeEnv = {
+          PAPERCLIP_PUBLIC_URL: "https://paperclip.example.test/base/",
+        };
+      } else {
+        vi.stubEnv("PAPERCLIP_RUNNER_PUBLIC_URL", "");
+        vi.stubEnv("PAPERCLIP_PUBLIC_URL", "https://process-env.example.test");
+        onTestFinished(() => {
+          vi.unstubAllEnvs();
+          vi.stubEnv("PAPERCLIP_HOME", home);
+        });
+        input.workspace.executionTarget =
+          scenario === "process-env"
+            ? {
+                kind: "remote",
+                transport: "sandbox",
+                providerKey: "azure-foundry",
+                remoteCwd: "/workspace",
+              }
+            : {
+                kind: "remote",
+                transport: "ssh",
+                remoteCwd: "/workspace",
+                spec: {
+                  host: "runner.internal",
+                  port: 22,
+                  username: "runner",
+                  remoteWorkspacePath: "/workspace",
+                  remoteCwd: "/workspace",
+                  privateKey: null,
+                  knownHosts: null,
+                  strictHostKeyChecking: true,
+                },
+              };
+      }
+
+      await expect(executeHeartbeatRuntime(db, input)).resolves.toMatchObject({ dispatched: true });
+      expect(vi.mocked(executePaperclipNativeSession).mock.calls.at(-1)?.[0]).toMatchObject({
+        runnerPublicUrl:
+          scenario === "runtime-env"
+            ? "wss://paperclip.example.test/base"
+            : scenario === "process-env"
+              ? "wss://process-env.example.test"
+              : null,
+      });
     },
   );
 });

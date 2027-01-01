@@ -143,8 +143,7 @@ function denySkillPolicy(action = "skills.import") {
 }
 
 function registerModuleMocks() {
-  vi.doMock("../services/run-identity.js", async () => ({
-    ...await vi.importActual<typeof import("../services/run-identity.js")>("../services/run-identity.js"),
+  vi.doMock("../services/run-identity.js", () => ({
     captureRunIdentity: mockCaptureRunIdentity,
   }));
   vi.doMock("../services/skill-sources.js", () => ({ skillSourceService: () => mockSkillSourceService }));
@@ -296,6 +295,7 @@ function createSkillTestRunDetails(overrides: Record<string, unknown> = {}) {
 
 describe("company skill mutation permissions", () => {
   const routeModules = hoistModuleGraph(registerModuleMocks, async () => {
+    await import("../services/run-identity.js");
     const [{ companySkillRoutes }, { errorHandler }] = await Promise.all([
       vi.importActual<typeof import("../routes/company-skills.js")>("../routes/company-skills.js"),
       vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
@@ -1091,7 +1091,22 @@ describe("company skill mutation permissions", () => {
     expect(mockCompanySkillService.createVersion).not.toHaveBeenCalled();
   });
 
-  it("blocks npx skills add imports when policy denies the canonical git source locator", async () => {
+  it.each([
+    "npx skills add Vercel-Labs/Agent-Browser --skill agent-browser -g",
+    "https://skills.sh/google-labs-code/stitch-skills/design-md",
+  ])("rejects skills.sh import source %s with 422 before importing", async (source) => {
+    const res = await request(await createApp(boardActor("board-user", "session")))
+      .post("/api/companies/company-1/skills/import")
+      .send({ source });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.error).toBe(
+      "Importing skills from skills.sh is not supported. Use a GitHub URL, HTTPS URL, or local path instead.",
+    );
+    expect(mockCompanySkillService.importFromSource).not.toHaveBeenCalled();
+  });
+
+  it("blocks owner/repo shorthand imports when policy denies the canonical git source locator", async () => {
     mockAccessService.decide.mockResolvedValue(denySkillChangeDecision());
     mockCompanySkillPolicyService.evaluate.mockImplementation(async (input: { resource?: { sourceType?: string; sourceLocator?: string } }) => {
       const resource = input.resource ?? {};
@@ -1109,7 +1124,7 @@ describe("company skill mutation permissions", () => {
 
     const res = await request(await createApp(boardActor("board-user", "session")))
       .post("/api/companies/company-1/skills/import")
-      .send({ source: "npx skills add Vercel-Labs/Agent-Browser --skill agent-browser -g" });
+      .send({ source: "Vercel-Labs/Agent-Browser" });
 
     expect(res.status, JSON.stringify(res.body)).toBe(403);
     expect(res.body.error).toBe("Skill action denied by company policy");
@@ -1323,8 +1338,8 @@ describe("company skill mutation permissions", () => {
       onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "member", status: "active" }] };
     const response = await request(createApp(agent)).post("/api/companies/company-1/skills/import")
       .send({ source: "https://github.com/acme/public-skills" });
-    expect(response.status, JSON.stringify(response.body)).toBe(201);
     expect(mockCaptureRunIdentity).toHaveBeenCalledWith(expect.anything(), { companyId: "company-1", agentId: agent.agentId, runId: "run-1" }, { readScope: "identity" });
+    expect(response.status, JSON.stringify(response.body)).toBe(201);
     expect(mockSkillSourceService.importFromUrl).toHaveBeenCalledWith("company-1", expect.anything(),
       expect.objectContaining({ setup: { userId: "validated-owner", agentId: agent.agentId, localTrusted: false } }));
   });

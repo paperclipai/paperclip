@@ -5,7 +5,6 @@ import {
   LOW_TRUST_REVIEW_RAW_OUTPUT_DISPOSITION,
   type AgentPermissions,
   type LowTrustBoundary,
-  type SourceTrustMetadata,
   type TrustAuthorizationPolicy,
   type TrustPreset,
 } from "@paperclipai/shared";
@@ -23,7 +22,7 @@ export const TRUST_PRESET_LABELS: Record<TrustPreset, string> = {
 export const TRUST_PRESET_DESCRIPTIONS: Record<TrustPreset, string> = {
   standard: "Organization-visible collaboration. This is the default for normal work.",
   low_trust_review:
-    "Contained for hostile or untrusted input. Narrow Paperclip API, quarantined output. Use for PR review and external-content triage.",
+    "Contained for hostile or untrusted input. Narrow Paperclip API, private-by-default output. Use for PR review and external-content triage.",
 };
 
 export function getTrustPreset(permissions: Partial<AgentPermissions> | null | undefined): TrustPreset {
@@ -50,12 +49,16 @@ export function buildPermissionsForTrustPreset(
 ): Partial<AgentPermissions> {
   const current = permissions ?? {};
   if (preset === LOW_TRUST_REVIEW_PRESET) {
+    const wasLowTrust = getTrustPreset(current) === LOW_TRUST_REVIEW_PRESET;
     return {
       ...current,
       // Hire authority is default-on for standard-trust agents, so demoting
       // to low-trust must drop it rather than carry the old value forward.
       // Operators can re-enable it explicitly afterwards.
       canCreateAgents: false,
+      // Record database schema/create authority is off by default when entering
+      // low-trust mode, while preserving an explicit human opt-in on boundary edits.
+      canManageRecordDatabases: wasLowTrust ? Boolean(current.canManageRecordDatabases) : false,
       trustPreset: LOW_TRUST_REVIEW_PRESET,
       authorizationPolicy: buildLowTrustReviewPolicy(current.authorizationPolicy),
     };
@@ -172,10 +175,4 @@ export function summarizeLowTrustBoundaryTarget(
 
 export function lowTrustBoundaryHasScope(boundary: LowTrustBoundary | null | undefined) {
   return countBoundaryTargets(boundary) > 0;
-}
-
-export function sourceTrustLabel(sourceTrust: SourceTrustMetadata | null | undefined) {
-  if (!sourceTrust || sourceTrust.preset !== LOW_TRUST_REVIEW_PRESET) return null;
-  if (sourceTrust.disposition === "promoted") return "Promoted from low-trust";
-  return "Low-trust source";
 }

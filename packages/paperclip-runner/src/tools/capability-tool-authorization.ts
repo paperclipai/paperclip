@@ -1,4 +1,5 @@
 import { capabilitySemanticTool, CAPABILITY_SEMANTIC_TOOL_CATALOG } from "./capability-semantic-tool-catalog.js";
+import { withInteractiveDecisionViewRequestHumanInput } from "../protocol-actions/request-human-input.js";
 import {
   CAPABILITY_CONTROL_PLANE_OWNED_OPERATION_IDS,
   type CapabilityAuthorizationRecord,
@@ -17,7 +18,13 @@ export class CapabilityToolAuthorizationEngine {
     const authorizationRecords = CAPABILITY_SEMANTIC_TOOL_CATALOG.map((tool) => {
       const decision = this.#evaluate(tool, context, undefined);
       const record = this.#record(context, tool, "exposure", decision.allowed ? "exposed" : "absent", decision.reason);
-      if (decision.allowed) tools.push(tool);
+      if (decision.allowed) {
+        tools.push(
+          tool.operationId === "request_human_input"
+            ? withInteractiveDecisionViewRequestHumanInput(tool, true)
+            : tool,
+        );
+      }
       return record;
     });
     return deepFreeze({

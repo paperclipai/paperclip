@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import DesignSandboxTaskThread from "@/components/design-sandbox/DesignSandboxTaskThread";
-import { THREAD_PREVIEW_CASES } from "@/components/design-sandbox/task-thread-fixtures";
+import DesignSandboxTaskThread from "../design-sandbox/DesignSandboxTaskThread";
+import { THREAD_PREVIEW_CASES } from "../design-sandbox/task-thread-fixtures";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/select";

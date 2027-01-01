@@ -1,10 +1,13 @@
 import type {
   ActivityEvent,
   Routine,
+  RoutineAccessMember,
+  RoutineAccessMemberSubjectType,
   RoutineAutocompleteItem,
   RoutineDetail,
   RoutineListItem,
   RoutineRevision,
+  RoutineRevisionDiffResponse,
   RoutineRun,
   RoutineRunSummary,
   RoutineTrigger,
@@ -53,11 +56,33 @@ export const routinesApi = {
       ? api.get<RoutineDetail>(`/routines/${id}`, options)
       : api.get<RoutineDetail>(`/routines/${id}`),
   update: (id: string, data: Record<string, unknown>) => api.patch<Routine>(`/routines/${id}`, data),
+  listAccessMembers: (id: string, options?: RequestOptions) =>
+    options
+      ? api.get<RoutineAccessMember[]>(`/routines/${id}/access-members`, options)
+      : api.get<RoutineAccessMember[]>(`/routines/${id}/access-members`),
+  addAccessMember: (
+    id: string,
+    data: { subjectType: RoutineAccessMemberSubjectType; subjectId: string },
+  ) => api.post<RoutineAccessMember>(`/routines/${id}/access-members`, data),
+  removeAccessMember: (id: string, memberId: string) =>
+    api.delete<RoutineAccessMember>(`/routines/${id}/access-members/${encodeURIComponent(memberId)}`),
   listRevisions: (id: string) => api.get<RoutineRevision[]>(`/routines/${id}/revisions`),
+  getRevisionDiff: (
+    id: string,
+    revisionId: string,
+    baseRevisionId?: string | null,
+    options?: RequestOptions,
+  ) => {
+    const query = baseRevisionId ? `?baseRevisionId=${encodeURIComponent(baseRevisionId)}` : "";
+    const path = `/routines/${id}/revisions/${revisionId}/diff${query}`;
+    return options?.signal
+      ? api.get<RoutineRevisionDiffResponse>(path, { signal: options.signal })
+      : api.get<RoutineRevisionDiffResponse>(path);
+  },
   restoreRevision: (
     id: string,
     revisionId: string,
-    body: { changeSummary?: string | null } = {},
+    body: { changeSummary?: string | null; expectedLatestRevisionId?: string | null } = {},
   ) =>
     api.post<RestoreRoutineRevisionResponse>(
       `/routines/${id}/revisions/${revisionId}/restore`,

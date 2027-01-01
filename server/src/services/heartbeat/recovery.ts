@@ -41,7 +41,8 @@ import {
   hasStopOnlyCleanup,
   settleStopOnlyCleanup,
 } from "../sandbox-stop-and-retain.js";
-import { discoverSettledNativeRunProcesses, inspectSettledNativeRunProcess, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, recordNativeLocalProcessStopInTransaction, retryPendingSettledNativeRunProcesses } from "../native-local-process-stop.js";
+import { discoverSettledNativeRunProcesses, inheritedLocalExecutionsStopped, inspectSettledNativeRunProcess, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, recordNativeLocalProcessStopInTransaction, retryPendingSettledNativeRunProcesses } from "../native-local-process-stop.js";
+import { checkReusedRunnerStops } from "./reused-runner-stop-checks.js";
 import { portableTaskPreparationLeaseId } from "../plugin-task-ownership.js";
 import { retireInheritedRemoteRunnerIdentity } from "../native-runtime/native-inherited-runner-retry.js";
 import {
@@ -92,6 +93,7 @@ import { logger } from "../../middleware/logger.js";
 import {
   claimNativeRestartRecoveries,
   closeIdleWarmNativeSessionsForRestart,
+  parkIdleWarmNativeSessionsForShutdown,
   currentNativeControllerIdentity,
   dispatchNativeSessionResumptions,
   detachNativeSessionsForRestart,
@@ -102,6 +104,7 @@ import {
   reconcileNativeFinalizations,
   reconcileRetainedNativeSessionCleanup,
 } from "../native-runtime/index.js";
+import { NATIVE_ATTACHMENT_SHUTDOWN_WAIT_MS, settleNativeRunAttachments } from "../native-runtime/native-run-attachments.js";
 import { settleUnstartedNativeSessionResume } from "../native-runtime/native-failed-run-owner-release.js";
 import { runningProcesses } from "../../adapters/index.js";
 import { parseObject } from "../../adapters/utils.js";
@@ -224,7 +227,7 @@ export interface HeartbeatRecoveryDependencies extends Pick<HeartbeatRetryDepend
   acknowledgeRemoteStop: (runId: string, companyId: string) => Promise<void>;
   resumeRemoteStopComments: (run: HeartbeatRun) => Promise<void>;
   dispatchPendingNativeStatusWakeups: () => Promise<unknown>;
-  cancelRunInternal: (runId: string, reason?: string, options?: Pick<CancelRunOptions, "resultJson" | "expectedStatus" | "errorCode">) => Promise<unknown>;
+  cancelRunInternal: (runId: string, reason?: string, options?: Pick<CancelRunOptions, "resultJson" | "expectedStatus" | "errorCode" | "nativeStopRecovery" | "suppressImmediateRecovery">) => Promise<unknown>;
   startNextQueuedRunForAgent: (agentId: string) => Promise<unknown>;
 }
 
@@ -1006,6 +1009,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       .select({
         runId: nativeRunFinalizations.runId,
         nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
+        recoveryState: nativeRunFinalizations.recoveryState,
       })
       .from(nativeRunFinalizations)
       .innerJoin(
@@ -1025,10 +1029,18 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       );
     for (const scheduled of scheduledNativeRetries) {
       if (scheduled.nextAttemptAt) {
-        scheduleNativeSessionResumeDispatch(
-          scheduled.runId,
-          scheduled.nextAttemptAt,
-        );
+        if (scheduled.recoveryState === "bootstrap_incomplete") {
+          scheduleNativeSessionResumeDispatch(
+            scheduled.runId,
+            scheduled.nextAttemptAt,
+            "restart",
+          );
+        } else {
+          scheduleNativeSessionResumeDispatch(
+            scheduled.runId,
+            scheduled.nextAttemptAt,
+          );
+        }
       }
     }
     const preparationRenewals = new Map<string, NativeExecutionLeaseRenewal>();
@@ -1071,6 +1083,17 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       );
       if (options?.trigger !== "same_run_retry") noteReattachRunsClaimed(claims.map(claim => claim.runId));
       for (const disposition of dispositions) {
+        if (disposition.kind === "settle_local_stop") {
+          try {
+            await cancelRunInternal(disposition.runId, "Recovered durable native run cancellation", {
+              expectedStatus: "running", nativeStopRecovery: { exitedBeforeDispatch: false }, suppressImmediateRecovery: true,
+            });
+          } catch (err) {
+            logger.warn({ err, runId: disposition.runId }, "Failed to settle a local Stop after restart");
+            if (disposition.retryAt) scheduleNativeSessionResumeDispatch(disposition.runId, disposition.retryAt, "restart");
+          }
+          continue;
+        }
         if ((disposition.kind === "awaiting_evidence" || disposition.kind === "blocked") && disposition.retryAt) {
           scheduleNativeSessionResumeDispatch(disposition.runId, disposition.retryAt, "restart");
         }
@@ -1094,8 +1117,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           await appendRunEvent(run, {
             eventType: "native.recovery.transition",
             stream: "system",
-            level: disposition.kind === "blocked" || (disposition.kind === "awaiting_evidence"
-              && disposition.reason === NATIVE_RESTART_RECOVERY_FAILED) ? "warn" : "info",
+            level: (disposition.kind === "blocked" && disposition.reason !== "unclaimed_failed_predecessor_settled")
+              || (disposition.kind === "awaiting_evidence"
+                && disposition.reason === NATIVE_RESTART_RECOVERY_FAILED) ? "warn" : "info",
             message:
               disposition.kind === "reattach_existing_runner" ||
               disposition.kind === "reattach_remote_runner"
@@ -1112,7 +1136,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
                         ? "Native restart recovery found an already-finalized result"
                         : disposition.reason === "native_startup_cleanup_pending"
                           ? "Native startup timed out; cancellation and verified cleanup are queued"
-                          : "Native restart recovery blocked ambiguous or conflicting ownership",
+                          : disposition.reason === "unclaimed_failed_predecessor_settled"
+                            ? "Native restart recovery settled an unclaimed failed predecessor so its successor can start"
+                            : "Native restart recovery blocked ambiguous or conflicting ownership",
             payload: {
               restartKind: isClaim ? disposition.restartKind : restartKind, ...(options?.trigger ? { trigger: options.trigger } : {}),
               recoveryRequestId: isClaim
@@ -1208,6 +1234,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     // the same turn.
     markHandedOffByThisController(run.id);
     const detachStartedAt = performance.now();
+    await settleNativeRunAttachments(NATIVE_ATTACHMENT_SHUTDOWN_WAIT_MS, run.id);
     await detachNativeSessionsForRestart([run.id]);
     if (timing) timing.detachMs = Math.round(performance.now() - detachStartedAt);
     const recoveryHistoryEntry = JSON.stringify({
@@ -1286,9 +1313,17 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
   async function handOffNativeRunsForShutdown(signal: "SIGINT" | "SIGTERM", now = new Date()) {
     const startedAt = performance.now();
     const elapsed = (from: number) => Math.round(performance.now() - from);
+    const idleParking = parkIdleWarmNativeSessionsForShutdown().then(idleSessions => {
+      if (idleSessions.closed > 0 || idleSessions.failed > 0) {
+        logger.info({ signal, idleSessions, durationMs: elapsed(startedAt) }, "parked idle native sessions at shutdown start");
+      }
+    }, err => { logger.warn({ err, signal }, "early idle native session parking failed; the shutdown sweep retries it"); });
     const intent = await readHotRestartIntent().catch(() => null);
     const intentReadMs = elapsed(startedAt);
-    if (intent && !intent.drainRequired && shouldHonorHotRestartIntentForProcess(intent)) return [];
+    if (intent && !intent.drainRequired && shouldHonorHotRestartIntentForProcess(intent)) {
+      await idleParking;
+      return [];
+    }
     const identityStartedAt = performance.now();
     const nativeController = await currentNativeControllerIdentity();
     const controllerIdentityMs = elapsed(identityStartedAt);
@@ -1318,6 +1353,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     logger.info({ signal, liveRuns: liveRuns.length, handedOff: handedOff.length, failed, intentReadMs,
       controllerIdentityMs, selectMs, maxDetachMs, maxTransactionMs, totalMs: elapsed(startedAt) },
     "native run shutdown hand-off phase timings");
+    await idleParking;
     return handedOff;
   }
 
@@ -2340,12 +2376,22 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       );
     const claimableNativeRunIds = new Set<string>();
     const remoteRetryRunIds: string[] = [];
+    const inheritedStops = await inheritedLocalExecutionsStopped(db, retryableNativeProcesses.map(({ run }) => run)
+      .filter(run => {
+        const profile = parseObject(run.runnerProfileJson);
+        return !isNativeRunnerOwnershipHeld(run) && profile.nativeWorkspaceSync == null && profile.remoteWorkspace == null;
+      }));
+    const reusedRunnerStops = await checkReusedRunnerStops(retryableNativeProcesses
+      .filter(({ run, nextAttemptAt }) => inheritedStops.has(run.id) && !(nextAttemptAt && nextAttemptAt > now) &&
+        !activeRunExecutions.has(run.id) && !runningProcesses.has(run.id))
+      .map(({ run }) => run));
     for (const { run, nextAttemptAt } of retryableNativeProcesses) {
       if (isNativeRunnerOwnershipHeld(run)) continue;
       if (!run.processPid && !run.processGroupId) {
         claimableNativeRunIds.add(run.id);
         continue;
       }
+      const inheritedStop = inheritedStops.has(run.id);
       if (!await nativeProcessIsLocal(run)) {
         if (nextAttemptAt && nextAttemptAt > now) continue;
         if (activeRunExecutions.has(run.id) || runningProcesses.has(run.id)) continue;
@@ -2364,8 +2410,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             sql`${environmentLeases.metadata}->>'runnerTaskLease' = 'true'`,
           )).limit(1);
           if (taskLease) remoteRetryRunIds.push(run.id);
+          else if (!inheritedStop) scope.onDeferredDeadline?.(Date.now() + 30_000);
         }
-        continue;
+        if (!inheritedStop) continue;
       }
       const processPidAlive =
         !!run.processPid && isProcessAlive(run.processPid);
@@ -2379,6 +2426,12 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         });
         scope.onDeferredDeadline?.(Date.now() + 30_000);
         continue;
+      }
+      if (inheritedStop) {
+        if (!reusedRunnerStops.stopped.has(run.id)) {
+          scope.onDeferredDeadline?.(reusedRunnerStops.recheckAt.get(run.id) ?? Date.now() + 30_000);
+          continue;
+        }
       }
       const cleared = await db.transaction(async tx => {
         const cleared = await tx

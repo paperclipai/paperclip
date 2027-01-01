@@ -68,6 +68,7 @@ export function createTelegramChaosHarness(h: ChatChannelHarness) {
       },
       "owner-user",
     );
+    await service.update(endpoint.id, { allowUnlinkedPeople: true }, "owner-user");
     await service.configure(
       endpoint.id,
       {

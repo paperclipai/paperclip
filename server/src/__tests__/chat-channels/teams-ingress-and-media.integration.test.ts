@@ -1641,6 +1641,24 @@ describeEmbeddedPostgres("chat channels: teams ingress and media", () => {
           await configuredTeamsEndpoint(fixture, { storage: storage.storage });
         let pinned: ReturnType<typeof createChatSdkEndpointRuntime> | undefined;
         try {
+          const configured = await service.get(endpoint.id);
+          const [boardPrincipal] = await db
+            .insert(chatExternalPrincipals)
+            .values({
+              companyId: fixture.companyId,
+              provider: "microsoft-teams",
+              providerAccountId: configured.providerAccountId!,
+              externalId: `teams-picture-board-${randomUUID()}`,
+            })
+            .returning();
+          await db.insert(chatIdentityLinks).values({
+            companyId: fixture.companyId,
+            endpointId: endpoint.id,
+            principalId: boardPrincipal!.id,
+            paperclipUserId: "owner-user",
+            status: "linked",
+            confirmedAt: new Date(),
+          });
           if (surface === "group") {
             await service.update(
               endpoint.id,
@@ -1839,12 +1857,33 @@ describeEmbeddedPostgres("chat channels: teams ingress and media", () => {
             if (outcome === "native_http") expect(httpBodies).toHaveLength(2);
             else {
               expect(httpBodies.length).toBeGreaterThan(2);
+              const { renderPublicationTransportText } = await import(
+                "../../services/chat-publication-text-parts.js"
+              );
+              const textParts = (
+                await db
+                  .select()
+                  .from(chatPublications)
+                  .where(eq(chatPublications.commentId, result.commentId!))
+              )
+                .filter((row) => !row.payload.attachmentIds?.length)
+                .sort((a, b) =>
+                  String(
+                    a.payload.transportPart?.orderKey ?? a.id,
+                  ).localeCompare(
+                    String(b.payload.transportPart?.orderKey ?? b.id),
+                  ),
+                );
+              expect(textParts.map((row) => row.payload.text).join("")).toBe(
+                `**Owner User (via Paperclip)**\n\n${boardText}`,
+              );
               expect(
-                providerRuntime.posts
-                  .slice(0, -1)
-                  .map((post) => post.text)
-                  .join(""),
-              ).toBe(boardText);
+                providerRuntime.posts.slice(0, -1).map((post) => post.text),
+              ).toEqual(
+                textParts.map((row) =>
+                  renderPublicationTransportText(row.payload),
+                ),
+              );
               expect(providerRuntime.posts.at(-1)!.files).toHaveLength(1);
             }
             const pictureRequest = httpBodies.at(-1)!;
@@ -3919,13 +3958,30 @@ describeEmbeddedPostgres("chat channels: teams ingress and media", () => {
             eq(companyMemberships.principalId, linkedUserId),
           ),
         );
-      const deniedSubmitResponse = {
-        action: "errors",
-        errors: {
-          [selectField.id]:
-            "This form is no longer authorized. Close it and open the linked Paperclip task.",
-        },
-      };
+      const deniedSubmitResponse =
+        provider === "microsoft-teams"
+          ? {
+              action: "update",
+              modal: expect.objectContaining({
+                callbackId: "pcfd:close",
+                title: "Form unavailable",
+                submitLabel: "Close",
+                children: [
+                  expect.objectContaining({
+                    type: "text",
+                    content:
+                      "This form is no longer authorized. Close it and open the linked Paperclip task.",
+                  }),
+                ],
+              }),
+            }
+          : {
+              action: "errors",
+              errors: {
+                [selectField.id]:
+                  "This form is no longer authorized. Close it and open the linked Paperclip task.",
+              },
+            };
       await expect(
         callbacks.onModalSubmit(
           validSubmit as Parameters<
@@ -4426,6 +4482,24 @@ describeEmbeddedPostgres("chat channels: teams ingress and media", () => {
         if (!conversation)
           throw new Error("Expected admitted active Teams conversation");
         [issue] = await readIssuesById(conversation.issueId);
+        const configuredEndpoint = await context.service.get(endpoint.id);
+        const [boardPrincipal] = await db
+          .insert(chatExternalPrincipals)
+          .values({
+            companyId: company.companyId,
+            provider: "microsoft-teams",
+            providerAccountId: configuredEndpoint.providerAccountId!,
+            externalId: `projection-board-user-${randomUUID()}`,
+          })
+          .returning();
+        await db.insert(chatIdentityLinks).values({
+          companyId: company.companyId,
+          endpointId: endpoint.id,
+          principalId: boardPrincipal!.id,
+          paperclipUserId: "owner-user",
+          status: "linked",
+          confirmedAt: new Date(),
+        });
         await expect(context.service.get(endpoint.id)).resolves.toMatchObject({
           status: "active",
         });

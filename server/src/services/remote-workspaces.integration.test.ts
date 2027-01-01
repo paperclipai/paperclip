@@ -351,6 +351,25 @@ suite("remote workspace lifecycle with real Postgres and independent filesystem 
     expect(unchanged).toMatchObject({ status, metadata: retired.metadata });
   });
 
+  it.each([["without a repository", null], ["with a repository", "https://github.com/example/site"]] as const)(
+    "keeps remote storage for a project saved with only a folder name %s", async (_name, repoUrl) => {
+      const [project] = await db.insert(projects).values({ companyId: ids.company, name: "Acorn Field Notes" }).returning();
+      const [source] = await db.insert(projectWorkspaces).values({ companyId: ids.company, projectId: project.id,
+        name: "Site", cwd: "acorn-field-notes", repoUrl }).returning();
+      await db.update(issues).set({ projectId: project.id, projectWorkspaceId: source.id }).where(eq(issues.id, ids.issue));
+      const input = { companyId: ids.company, issueId: ids.issue, agentId: ids.agent, runId: ids.run,
+        responsibleUserId: null, projectId: project.id, projectWorkspaceId: source.id, automaticEnrollment: true };
+      expect(await resolveRemoteWorkspaceSource(db, input)).toMatchObject({ authority: "remote", projectId: project.id,
+        source: repoUrl ? { kind: "git", repoUrl } : { kind: "empty" },
+        unusedSavedFolder: { savedOn: "project", folder: "acorn-field-notes" } });
+      const [other] = await db.insert(projectWorkspaces).values({ companyId: ids.company, projectId: project.id,
+        name: "Shared code", repoUrl: "https://github.com/example/shared" }).returning();
+      expect(await resolveRemoteWorkspaceSource(db, input)).toMatchObject({ authority: "remote",
+        source: { kind: repoUrl ? "git" : "empty", repositories: [{ id: other.id, repoUrl: "https://github.com/example/shared" }] } });
+      await db.update(projectWorkspaces).set({ cwd: root }).where(eq(projectWorkspaces.id, source.id));
+      expect(await resolveRemoteWorkspaceSource(db, input)).toEqual({ authority: "host" });
+    });
+
   it.each(["initial", "follow-up"] as const)("edits and cold-restores both an anchor and a referenced project's task copy (%s attachment)", async attachment => {
     vi.stubEnv("PAPERCLIP_MULTI_PROJECT_WORKSPACE_SYNC", "true");
     vi.stubEnv("PAPERCLIP_MULTI_PROJECT_WORKSPACE_SYNC_REMOTE", "true");

@@ -7,7 +7,7 @@ import {
   type ParsedFencedSchemaBlock,
 } from "./SchemaBlockCard";
 import { MarkdownWordStreaming, rehypeStreamingWords } from "./MarkdownWordStreaming";
-import { createContext, isValidElement, memo, useContext, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { cloneElement, createContext, isValidElement, memo, useContext, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Copy, MessageCircle, WrapText } from "lucide-react";
 import { useCoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
@@ -25,6 +25,7 @@ import { recognizeLinkPreview, type LinkPreviewState } from "@paperclipai/shared
 import { Link } from "@/lib/router";
 import { useTheme } from "../context/ThemeContext";
 import { useOptionalCompany } from "../context/CompanyContext";
+import { useKnownTaskStatus } from "../context/KnownTasksContext";
 import { mentionChipInlineStyle, parseMentionChipHref } from "../lib/mention-chips";
 import { issuesApi } from "../api/issues";
 import { ApiError } from "../api/client";
@@ -32,14 +33,16 @@ import { LockedIssueChip } from "./LockedIssueChip";
 import { agentsApi } from "../api/agents";
 import { getCachedIssueDetail } from "../lib/issueDetailCache";
 import { queryKeys } from "../lib/queryKeys";
-import { parseIssueReferenceFromHref, remarkLinkIssueReferences } from "../lib/issue-reference";
+import { isCompanyBoardPath, parseIssueReferenceFromHref, remarkLinkIssueReferences } from "../lib/issue-reference";
 import {
   createRemarkWorkspaceFileRefs,
   parseWorkspaceFileHref,
   WORKSPACE_FILE_HREF_PREFIX,
   type WorkspaceFileRefResolver,
 } from "../lib/remark-workspace-file-refs";
+import { remarkDocumentFormat } from "../lib/remark-document-format";
 import { remarkSoftBreaks } from "../lib/remark-soft-breaks";
+import { remarkGroupConsecutiveImages } from "../lib/remark-group-consecutive-images";
 import { StatusIcon } from "./StatusIcon";
 import { taskStatusIconProps } from "../lib/task-status-presentation";
 import { WorkspaceFileLink } from "./WorkspaceFileLink";
@@ -137,6 +140,13 @@ interface MarkdownBodyProps {
   /** Keep media inert as references, or omit images in compact text previews. */
   mediaMode?: "render" | "reference" | "omit";
   /**
+   * Inline image sizing and grouping behavior:
+   * - `"default"`: standard prose image rendering.
+   * - `"thread"`: caps inline image height (<= 1/3 vh) and groups consecutive
+   *   images into responsive wrapping rows for chat/comment threads.
+   */
+  inlineImageLayout?: "default" | "thread";
+  /**
    * Resolver that decides which inline-code workspace file paths may be linked
    * to the issue file viewer. Omitting it (or returning null) leaves every
    * path-shaped code span as ordinary inline code — the fail-closed default.
@@ -155,19 +165,103 @@ interface MarkdownBodyProps {
   replayContent?: "customer" | "work";
 }
 
+const INLINE_FORMAT_TAGS = new Set(["strong", "b", "em", "i", "del", "s", "span"]);
+const graphemeSegmenter =
+  typeof Intl !== "undefined" && "Segmenter" in Intl
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+
+function splitFirstGrapheme(text: string): [string, string] {
+  if (graphemeSegmenter) {
+    const first = graphemeSegmenter.segment(text)[Symbol.iterator]().next().value?.segment;
+    if (first) return [first, text.slice(first.length)];
+  }
+  const first = Array.from(text)[0] ?? text[0] ?? "";
+  return [first, text.slice(first.length)];
+}
+
+function isShortAtomicLabel(children: ReactNode): boolean {
+  return typeof children === "string" && children.length > 0 && children.length <= 20 && !/\s/.test(children);
+}
+
+function renderLeadingIconLabel(
+  leadingIcon: ReactNode,
+  children: ReactNode,
+  wrapShortAtomic = false,
+): ReactNode {
+  if (!leadingIcon) return children;
+  if (isShortAtomicLabel(children)) {
+    return wrapShortAtomic
+      ? <span style={{ whiteSpace: "nowrap" }}>{leadingIcon}{children}</span>
+      : <>{leadingIcon}{children}</>;
+  }
+  if (typeof children === "string" && children.length > 0) {
+    const [first, rest] = splitFirstGrapheme(children);
+    return (
+      <>
+        <span style={{ whiteSpace: "nowrap" }}>{leadingIcon}{first}</span>
+        {rest}
+      </>
+    );
+  }
+  if (
+    isValidElement<{ children?: ReactNode }>(children) &&
+    typeof children.type === "string" &&
+    INLINE_FORMAT_TAGS.has(children.type) &&
+    children.props.children != null
+  ) {
+    return cloneElement(
+      children,
+      undefined,
+      renderLeadingIconLabel(leadingIcon, children.props.children, true),
+    );
+  }
+  if (Array.isArray(children) && children.length > 0) {
+    const first = children[0];
+    if (
+      (typeof first === "string" && first.length > 0) ||
+      (isValidElement<{ children?: ReactNode }>(first) &&
+        typeof first.type === "string" &&
+        INLINE_FORMAT_TAGS.has(first.type) &&
+        first.props.children != null)
+    ) {
+      return (
+        <>
+          {renderLeadingIconLabel(leadingIcon, first, true)}
+          {children.slice(1)}
+        </>
+      );
+    }
+  }
+  return <>{leadingIcon}{children}</>;
+}
+
+function inlineRefWrapStyle(
+  style: React.CSSProperties | undefined,
+  hasLeadingIcon: boolean,
+  children: ReactNode,
+): React.CSSProperties {
+  return hasLeadingIcon && isShortAtomicLabel(children)
+    ? { ...mergeWrapStyle(style), whiteSpace: "nowrap" }
+    : mergeWrapStyle(style);
+}
+
 function MarkdownIssueLink({
   issuePathId,
   href,
   children,
   documentLink = false,
+  style,
 }: {
   issuePathId: string;
   href: string;
   children: ReactNode;
   documentLink?: boolean;
+  style?: React.CSSProperties;
 }) {
   const queryClient = useQueryClient();
   const chatReference = useCoordinatorChatReference(issuePathId);
+  const knownStatus = useKnownTaskStatus(issuePathId);
   const [engaged, setEngaged] = useState(false);
   const { data, error } = useQuery({
     queryKey: queryKeys.issues.detail(issuePathId),
@@ -186,8 +280,12 @@ function MarkdownIssueLink({
   if (chatReference && !documentLink) {
     const suffix = href.match(/[?#].*$/)?.[0] ?? "";
     return <Link to={`${chatReference.href}${suffix}`} disableIssueQuicklook
-      className="font-normal underline" data-mention-kind="chat" aria-label={chatReference.label}>
-      <MessageCircle aria-hidden className="relative -top-px mr-1 inline-block size-4 align-middle" />{chatReference.label}
+      className="font-normal underline" data-mention-kind="chat" aria-label={chatReference.label}
+      style={inlineRefWrapStyle(style, true, chatReference.label)}>
+      {renderLeadingIconLabel(
+        <MessageCircle aria-hidden className="relative -top-px mr-1 inline-block size-4 align-middle" />,
+        chatReference.label,
+      )}
     </Link>;
   }
   // Mention of an issue this viewer can't read → existence-only locked chip
@@ -207,7 +305,8 @@ function MarkdownIssueLink({
   const status = data?.status;
   // Same presentation inputs as every task view, so a covered blocked task is
   // the blue in-queue glyph here too, not the red blocked one (BUG-07).
-  const statusIconProps = data && status ? taskStatusIconProps({ ...data, status }) : null;
+  const statusIconProps = data && status ? taskStatusIconProps({ ...data, status })
+    : knownStatus;
   const issueLabel = title !== identifier ? `Issue ${identifier}: ${title}` : `Issue ${identifier}`;
 
   // Until the fetch settles we don't yet know whether this viewer can read the
@@ -234,13 +333,16 @@ function MarkdownIssueLink({
       // Boxless inline mention: the unified status glyph + a regular-weight
       // underlined link, optically centered with the body text.
       className={cn("paperclip-markdown-issue-ref", "font-normal underline")}
+      style={inlineRefWrapStyle(style, Boolean(statusIconProps), children)}
       title={title}
       aria-label={issueLabel}
     >
-      {statusIconProps ? (
-        <StatusIcon {...statusIconProps} size="md" className="relative -top-px mr-1 inline-block h-4 w-4 align-middle" />
-      ) : null}
-      {children}
+      {renderLeadingIconLabel(
+        statusIconProps ? (
+          <StatusIcon {...statusIconProps} size="md" className="relative -top-px mr-1 inline-block h-4 w-4 align-middle" />
+        ) : null,
+        children,
+      )}
     </Link>
   );
 }
@@ -249,10 +351,12 @@ function MarkdownExternalLink({
   href,
   reference,
   children,
+  style,
 }: {
   href: string;
   reference: MarkdownExternalReference;
   children: ReactNode;
+  style?: React.CSSProperties;
 }) {
   const provider = externalObjectProviderLabel(reference.providerKey);
   const displayKey = reference.displayKey?.trim() || provider;
@@ -274,7 +378,7 @@ function MarkdownExternalLink({
       : reference.statusLabel === "Draft" ? "draft"
       : reference.statusCategory === "open" ? "open"
       : reference.statusCategory === "closed" ? "closed" : "unknown";
-    return <MarkdownUrlLink href={href} title={title} knownState={knownState}
+    return <MarkdownUrlLink href={href} title={title} style={mergeWrapStyle(style)} knownState={knownState}
       externalStatus={{ category: reference.statusCategory, liveness: reference.liveness,
         ariaLabel: `${displayKey} ${statusLabel}${livenessSuffix}: ${reference.displayTitle ?? href}` }}>
       {children}
@@ -291,15 +395,18 @@ function MarkdownExternalLink({
       title={title}
       aria-label={`${displayKey} ${statusLabel}${livenessSuffix}: ${reference.displayTitle ?? href}`}
       className="paperclip-markdown-external-ref"
+      style={inlineRefWrapStyle(style, true, children)}
     >
-      <ExternalObjectStatusIcon
-        category={reference.statusCategory}
-        liveness={reference.liveness}
-        statusIconKey={reference.statusIconKey}
-        label={`${displayKey}: ${statusLabel}`}
-        inline
-      />
-      {children}
+      {renderLeadingIconLabel(
+        <ExternalObjectStatusIcon
+          category={reference.statusCategory}
+          liveness={reference.liveness}
+          statusIconKey={reference.statusIconKey}
+          label={`${displayKey}: ${statusLabel}`}
+          inline
+        />,
+        children,
+      )}
     </a>
   );
 }
@@ -918,7 +1025,12 @@ const MarkdownAnchor: NonNullable<Components["a"]> = ({
   }
   if (issueRef) {
     return (
-      <MarkdownIssueLink issuePathId={issueRef.issuePathId} href={issueRef.href} documentLink={documentLink}>
+      <MarkdownIssueLink
+        issuePathId={issueRef.issuePathId}
+        href={issueRef.href}
+        documentLink={documentLink}
+        style={linkStyle as React.CSSProperties | undefined}
+      >
         {linkChildren}
       </MarkdownIssueLink>
     );
@@ -955,16 +1067,30 @@ const MarkdownAnchor: NonNullable<Components["a"]> = ({
           : parsed.kind === "routine"
             ? `/routines/${parsed.routineId}`
             : "/company/settings/access";
+    const chipClassName = cn(
+      "paperclip-mention-chip",
+      `paperclip-mention-chip--${parsed.kind}`,
+      parsed.kind === "project" && "paperclip-project-mention-chip",
+    );
+    const chipStyle = { ...mergeWrapStyle(linkStyle as React.CSSProperties | undefined), ...mentionChipInlineStyle(parsed) };
+    if (parsed.kind === "issue") {
+      return (
+        <Link
+          to={targetHref}
+          className={chipClassName}
+          data-mention-kind={parsed.kind}
+          style={chipStyle}
+        >
+          {linkChildren}
+        </Link>
+      );
+    }
     return (
       <a
         href={targetHref}
-        className={cn(
-          "paperclip-mention-chip",
-          `paperclip-mention-chip--${parsed.kind}`,
-          parsed.kind === "project" && "paperclip-project-mention-chip",
-        )}
+        className={chipClassName}
         data-mention-kind={parsed.kind}
-        style={{ ...mergeWrapStyle(linkStyle as React.CSSProperties | undefined), ...mentionChipInlineStyle(parsed) }}
+        style={chipStyle}
       >
         {linkChildren}
       </a>
@@ -975,7 +1101,11 @@ const MarkdownAnchor: NonNullable<Components["a"]> = ({
     : null;
   if (externalReference && href) {
     return (
-      <MarkdownExternalLink href={href} reference={externalReference}>
+      <MarkdownExternalLink
+        href={href}
+        reference={externalReference}
+        style={linkStyle as React.CSSProperties | undefined}
+      >
         {linkChildren}
       </MarkdownExternalLink>
     );
@@ -988,6 +1118,13 @@ const MarkdownAnchor: NonNullable<Components["a"]> = ({
         {linkChildren}
       </Link>
     ) : <>{linkChildren}</>;
+  }
+  if (href && isCompanyBoardPath(href, knownPrefixes)) {
+    return (
+      <Link to={href} title={anchorProps.title} style={mergeWrapStyle(linkStyle as React.CSSProperties | undefined)}>
+        {linkChildren}
+      </Link>
+    );
   }
   return (
     <MarkdownUrlLink href={href} title={anchorProps.title} style={mergeWrapStyle(linkStyle as React.CSSProperties | undefined)}>
@@ -1094,6 +1231,7 @@ function MarkdownBodyImpl({
   documentIssueId,
   onImageClick,
   mediaMode = "render",
+  inlineImageLayout = "default",
   resolveWorkspaceFileRef,
   replayContent = "customer",
 }: MarkdownBodyProps) {
@@ -1133,6 +1271,7 @@ function MarkdownBodyImpl({
   const remarkPlugins = useMemo<NonNullable<Options["remarkPlugins"]>>(() => {
     const plugins: NonNullable<Options["remarkPlugins"]> = [
       remarkGfm,
+      remarkDocumentFormat,
       remarkDropHtmlComments,
       remarkSchemaCodeBlocks,
     ];
@@ -1148,8 +1287,11 @@ function MarkdownBodyImpl({
     if (softBreaks) {
       plugins.push(remarkSoftBreaks);
     }
+    if (inlineImageLayout === "thread" && mediaMode === "render") {
+      plugins.push(remarkGroupConsecutiveImages);
+    }
     return plugins;
-  }, [enableWikiLinks, wikiLinkRoot, resolveWikiLinkHref, resolveWorkspaceFileRef, linkIssueReferences, knownPrefixes, softBreaks]);
+  }, [enableWikiLinks, wikiLinkRoot, resolveWikiLinkHref, resolveWorkspaceFileRef, linkIssueReferences, knownPrefixes, softBreaks, inlineImageLayout, mediaMode]);
   const renderContext = useMemo<MarkdownRenderContextValue>(
     () => ({
       theme,
@@ -1193,6 +1335,7 @@ function MarkdownBodyImpl({
     <div
       className={cn(
         "paperclip-markdown prose prose-sm min-w-0 max-w-full break-words overflow-hidden",
+        inlineImageLayout === "thread" && "paperclip-markdown-thread-images",
         theme === "dark" && "prose-invert",
         // Customer content always masks in session replay; work content masks
         // unless the company holds no Google or Slack data. Autocapture skips both.

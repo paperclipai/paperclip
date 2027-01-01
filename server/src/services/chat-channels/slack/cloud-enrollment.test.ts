@@ -1,5 +1,4 @@
 import { HttpError } from "../../../errors.js";
-import { generateKeyPairSync } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -10,7 +9,9 @@ import { afterEach, expect, it, vi } from "vitest";
 import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "../../bundled-plugins.js";
 import { distributionBundleDigest } from "../../distribution-plugin-catalog.js";
 import { MANAGED_CONFIG_ENV_KEY } from "../../managed-config.js";
-import { PaperclipCloudConnectorError } from "../../paperclip-cloud-connector.js";
+import { PaperclipCloudConnectorError } from "../../oauth-broker-types.js";
+import * as webhookBrokerPlugin from "../../webhook-broker-plugin.js";
+import type { WebhookBrokerConnector } from "../../webhook-broker-plugin.js";
 import type { PluginWorkerManager } from "../../plugin-worker-manager.js";
 import {
   createSlackCloudEnrollment,
@@ -21,13 +22,30 @@ import {
 import type { InternalSetupState } from "../runtime-types.js";
 import type { CredentialMutationLeaseGuard } from "../../chat-credential-mutation-lease.js";
 
-afterEach(() => vi.unstubAllEnvs());
-function configureCloud() {
-  vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_BASE_URL", "https://cloud.example.test");
-  vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID", "instance");
-  vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT", "test");
-  vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY", generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" }).d!);
-  vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY", generateKeyPairSync("x25519").privateKey.export({ format: "jwk" }).d!);
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
+function mockPluginInstanceId(initial: string | null) {
+  let current = initial;
+  vi.spyOn(webhookBrokerPlugin, "hasRegisteredWebhookBrokerManager").mockReturnValue(true);
+  vi.spyOn(webhookBrokerPlugin, "resolveAuthorizedWebhookBrokerPlugin").mockImplementation(async () =>
+    current ? ({ pluginId: "test-slack-plugin", pluginKey: "test.slack-plugin", managed: true } as never) : null,
+  );
+  vi.spyOn(webhookBrokerPlugin, "probeWebhookBrokerPluginIdentityStatus").mockImplementation(async () => ({
+    identity: current ? { instanceId: current, environment: "test" as const } : null,
+    transientFailure: false,
+  }));
+  vi.spyOn(webhookBrokerPlugin, "resolveCompanyWebhookBrokerConnector").mockImplementation(async () => {
+    if (!current) return null;
+    const identity = { instanceId: current, environment: "test" as const };
+    return {
+      instanceIdentity: () => identity,
+      ensureIdentity: async () => identity,
+      ensureIdentityStatus: async () => ({ identity, transientFailure: false }),
+    } as unknown as WebhookBrokerConnector;
+  });
+  return { setInstanceId: (next: string | null) => { current = next; } };
 }
 function jsonValues(value: unknown): unknown[] {
   if (typeof value === "string") { try { return [JSON.parse(value)]; } catch { return []; } }
@@ -36,7 +54,7 @@ function jsonValues(value: unknown): unknown[] {
   return Array.isArray(chunks) ? chunks.flatMap(jsonValues) : [];
 }
 function fixture() {
-  configureCloud();
+  const { setInstanceId } = mockPluginInstanceId("instance");
   const endpoint = { id: "00000000-0000-4000-8000-000000000001", companyId: "company", connectionId: "connection", publicId: "a".repeat(43),
     provider: "slack", status: "active", providerAccountId: "TTEST", setup: { runtimeGeneration: 1 } as InternalSetupState };
   const connection = { status: "active", enabled: true };
@@ -77,7 +95,7 @@ function fixture() {
   const lease = { assertOwned: vi.fn(async () => {}) } as unknown as CredentialMutationLeaseGuard;
   const run = createSlackCloudEnrollment(db, { resolveCredentials, runtimeGeneration: setup => Number(setup.runtimeGeneration), connector });
   const stage = () => db.transaction(tx => stageSlackCloudEnrollmentIntent(tx as unknown as Db, endpoint.id, "original-authorized-user"));
-  return { db, endpoint, connection, update, connector, resolveCredentials, lease, stage, run,
+  return { db, endpoint, connection, update, connector, resolveCredentials, lease, stage, run, setInstanceId,
     rejectWrites: () => { rejectWrite = true; } };
 }
 
@@ -121,7 +139,7 @@ it("receipt identity mismatch and failed transaction guard cannot publish a live
 });
 
 it("an absent Cloud configuration creates no new intent or background retry", async () => {
-  const f = fixture(); for (const key of ["BASE_URL", "INSTANCE_ID", "SIGN_PRIVATE_KEY", "SEAL_PRIVATE_KEY", "ENVIRONMENT"]) vi.stubEnv(`PAPERCLIP_CLOUD_CONNECTOR_${key}`, "");
+  const f = fixture(); f.setInstanceId(null);
   await f.stage(); expect(f.update).not.toHaveBeenCalled(); expect(f.endpoint.setup.slackCloudIntent).toBeUndefined();
 });
 
@@ -137,7 +155,7 @@ it.each(["SLACK_ENROLLMENT_GENERATION_CHANGED", "SLACK_ENROLLMENT_DISABLED"])("c
 it("losing Cloud identity retains configured retirement responsibility as attention without an empty retry", async () => {
   const f = fixture(); await f.stage(); await f.run(f.endpoint.id, undefined, f.lease);
   f.endpoint.status = "archived"; f.connection.enabled = false; f.endpoint.setup.runtimeGeneration = 2;
-  for (const key of ["BASE_URL", "INSTANCE_ID", "SIGN_PRIVATE_KEY", "SEAL_PRIVATE_KEY", "ENVIRONMENT"]) vi.stubEnv(`PAPERCLIP_CLOUD_CONNECTOR_${key}`, "");
+  f.setInstanceId(null);
   await f.stage();
   expect(f.endpoint.setup.slackCloudIntent).toMatchObject({ active: false, instanceId: "instance", runtimeGeneration: 2,
     failureCode: "connector_configuration_unavailable", nextAttemptAt: null });
@@ -165,17 +183,17 @@ it("temporary signing-credential store failure keeps the bounded retry", async (
 it("only positive old retirement and an explicit new generation can stage a replacement instance", async () => {
   const f = fixture(); await f.stage(); await f.run(f.endpoint.id, undefined, f.lease);
   const oldDescriptor = structuredClone(f.endpoint.setup.slackCloudEvents);
-  vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID", "replacement");
+  f.setInstanceId("replacement");
   f.endpoint.setup.runtimeGeneration = 2;
   await f.stage();
   expect(f.endpoint.setup.slackCloudIntent).toMatchObject({ instanceId: "instance", subject: "original-authorized-user",
     failureCode: "instance_replacement_requires_retirement", nextAttemptAt: null });
   expect(f.endpoint.setup.slackCloudEvents).toEqual(oldDescriptor);
-  vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID", "instance");
+  f.setInstanceId("instance");
   f.endpoint.status = "paused"; f.connection.enabled = false; f.endpoint.setup.runtimeGeneration = 3;
   await f.stage(); await f.run(f.endpoint.id, undefined, f.lease);
   expect(f.endpoint.setup.slackCloudRetiredGeneration).toBe(3);
-  vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID", "replacement");
+  f.setInstanceId("replacement");
   f.endpoint.status = "active"; f.connection.enabled = true; f.endpoint.setup.runtimeGeneration = 4;
   await f.stage();
   expect(f.endpoint.setup.slackCloudIntent).toMatchObject({ instanceId: "replacement", runtimeGeneration: 4 });
@@ -197,7 +215,7 @@ it("a new config without an explicit actor cannot adopt even a retired old insta
   const f = fixture(); await f.stage(); await f.run(f.endpoint.id, undefined, f.lease);
   f.endpoint.status = "paused"; f.connection.enabled = false; f.endpoint.setup.runtimeGeneration = 2;
   await f.stage(); await f.run(f.endpoint.id, undefined, f.lease);
-  vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID", "replacement");
+  f.setInstanceId("replacement");
   f.endpoint.status = "active"; f.connection.enabled = true; f.endpoint.setup.runtimeGeneration = 3;
   await stageSlackCloudEnrollmentIntent(f.db, f.endpoint.id, undefined);
   expect(f.endpoint.setup.slackCloudIntent).toMatchObject({ instanceId: "instance", subject: "original-authorized-user",
@@ -208,7 +226,7 @@ it("removal after an unconfirmed replacement targets its pending instance withou
   const f = fixture(); await f.stage(); await f.run(f.endpoint.id, undefined, f.lease);
   f.endpoint.status = "paused"; f.connection.enabled = false; f.endpoint.setup.runtimeGeneration = 2;
   await f.stage(); await f.run(f.endpoint.id, undefined, f.lease);
-  vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID", "replacement");
+  f.setInstanceId("replacement");
   f.endpoint.status = "active"; f.connection.enabled = true; f.endpoint.setup.runtimeGeneration = 3;
   await f.stage();
   expect(f.endpoint.setup.slackCloudInstanceId).toBe("instance");

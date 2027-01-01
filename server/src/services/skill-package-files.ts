@@ -101,15 +101,20 @@ export function skillPackageManifestBytes(manifest: SkillPackageManifest): Buffe
       executable: file.executable, size: file.size, sha256: file.sha256 })) }));
 }
 
+const HASH_STREAM_HIGH_WATER_MARK = 256 * 1024;
+
 export function boundedHashStream(maxBytes: number) {
   const hash = createHash("sha256");
   let bytes = 0;
-  const stream = new Transform({ transform(chunk: Buffer, _encoding, done) {
-    bytes += chunk.length;
-    if (bytes > maxBytes) return done(new Error("Skill package stream exceeds its byte bound"));
-    hash.update(chunk);
-    done(null, chunk);
-  } });
+  const stream = new Transform({
+    highWaterMark: HASH_STREAM_HIGH_WATER_MARK,
+    transform(chunk: Buffer, _encoding, done) {
+      bytes += chunk.length;
+      if (bytes > maxBytes) return done(new Error("Skill package stream exceeds its byte bound"));
+      hash.update(chunk);
+      done(null, chunk);
+    },
+  });
   return { stream, result: () => ({ bytes, sha256: hash.digest("hex") }) };
 }
 

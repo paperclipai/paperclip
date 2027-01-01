@@ -1,7 +1,8 @@
 import type { Db } from "@paperclipai/db";
-import { agents, heartbeatRuns, issues, dotRunnerAssignments, externalAgentHolds, museRunnerAssignments } from "@paperclipai/db";
+import { agents, heartbeatRuns, issues, dotAgentBindings, dotRunnerAssignments, externalAgentHolds, museRunnerAssignments } from "@paperclipai/db";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { conflict, forbidden } from "../../errors.js";
+import { agentMutationInFlightSql } from "../../services/public-mcp/agent-mutation-fence.js";
 import { fenceTerminalDotAssignments } from "./dot-assignment-fencing.js";
 export type ExternalAdmissionTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 /** Acquire only after the queue's issue/wake/run locks. Generation/stop operations acquire this guard before binding locks. */
@@ -9,6 +10,20 @@ export async function withExternalAdmissionGuard<T>(tx: ExternalAdmissionTransac
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`paperclip:external-admission:${companyId}:${agentId}`},0))`);
   return action();
 }
+
+export async function fenceCancelledDuetRun(tx: ExternalAdmissionTransaction, run: Pick<typeof heartbeatRuns.$inferSelect,
+  "id" | "companyId" | "agentId" | "runtimeMode" | "driverKind" | "status">) {
+  if (run.runtimeMode !== "native" || run.driverKind !== "claude_duet_mcp" || run.status !== "cancelled") return;
+  const { companyId, agentId, id: runId } = run;
+  await withExternalAdmissionGuard(tx, companyId, agentId, async () => {
+    const [active] = await tx.select({ bindingId: dotRunnerAssignments.bindingId }).from(dotRunnerAssignments).where(and(
+      eq(dotRunnerAssignments.companyId, companyId), eq(dotRunnerAssignments.agentId, agentId),
+      eq(dotRunnerAssignments.runId, runId), inArray(dotRunnerAssignments.status, ["offered", "accepted"]),
+    )).limit(1);
+    if (active) await fenceTerminalDotAssignments(tx, { companyId, agentId, runId, bindingId: active.bindingId, provider: "claude_duet" });
+  });
+}
+
 export async function withExternalExecutionAdmission<T>(tx:ExternalAdmissionTransaction,companyId:string,agentId:string,runId:string,action:()=>Promise<T>) {
   const [run]=await tx.select({issueId:heartbeatRuns.nativeIssueId}).from(heartbeatRuns).where(and(eq(heartbeatRuns.id,runId),eq(heartbeatRuns.companyId,companyId),eq(heartbeatRuns.agentId,agentId)));
   if(!run?.issueId)throw forbidden("Native run task unavailable.");
@@ -17,8 +32,15 @@ export async function withExternalExecutionAdmission<T>(tx:ExternalAdmissionTran
   if(locked?.issueId!==run.issueId)throw conflict("Native run task changed during admission.");
   return withExternalAdmissionGuard(tx,companyId,agentId,action);
 }
-export function externalOverlapSubqueriesSql(companyId: string, agentId: string) {
+export function externalOverlapSubqueriesSql(companyId: string, agentId: string, mode: "managed" | "direct" = "managed") {
+  const directWrite = mode === "direct" ? sql`false`
+    : sql`case when exists (
+        select 1 from ${dotAgentBindings}
+        where ${dotAgentBindings.companyId} = ${companyId} and ${dotAgentBindings.agentId} = ${agentId}
+          and ${dotAgentBindings.providerKind} in ('grok_bot', 'openai_dot', 'claude_duet')
+      ) then ${agentMutationInFlightSql(companyId, agentId)} else false end`;
   return sql`
+    ${directWrite} AS "hasDirectWrite",
     EXISTS (
       SELECT 1 FROM ${externalAgentHolds}
       WHERE ${externalAgentHolds.companyId} = ${companyId}
@@ -45,12 +67,12 @@ export function externalOverlapSubqueriesSql(companyId: string, agentId: string)
         AND ${heartbeatRuns.agentId} = ${agentId}
         AND ${heartbeatRuns.status} = 'running'
         AND (
-          ${heartbeatRuns.driverKind} IN ('openai_dot_mcp', 'grok_bot_mcp', 'muse_external')
+          ${heartbeatRuns.driverKind} IN ('openai_dot_mcp', 'grok_bot_mcp', 'claude_duet_mcp', 'muse_external')
           OR EXISTS (
             SELECT 1 FROM ${agents}
             WHERE ${agents.id} = ${agentId}::uuid
               AND ${agents.companyId} = ${companyId}::uuid
-              AND ${agents.adapterConfig}->>'provider' IN ('openai_dot', 'grok_bot', 'muse')
+              AND ${agents.adapterConfig}->>'provider' IN ('openai_dot', 'grok_bot', 'claude_duet', 'muse')
           )
         )
     ) AS "hasClaimed"
@@ -61,8 +83,11 @@ export async function resolveExternalOverlapCheck(
   tx: ExternalAdmissionTransaction,
   companyId: string,
   agentId: string,
-  snapshot: { hasHold: boolean; hasMuse: boolean; dotBindingId: string | null; hasClaimed: boolean },
+  snapshot: { hasHold: boolean; hasMuse: boolean; dotBindingId: string | null; hasClaimed: boolean; hasDirectWrite: boolean },
 ): Promise<void> {
+  if (snapshot.hasDirectWrite) {
+    throw conflict("A direct task change is in progress. Retry managed admission when it finishes.", { code: "external_direct_write_in_progress" });
+  }
   const { hasHold, hasMuse, dotBindingId, hasClaimed } = snapshot;
   if (!hasHold && !hasMuse && !hasClaimed && dotBindingId && await fenceTerminalDotAssignments(tx, { companyId, agentId, bindingId: dotBindingId, provider: "openai_dot" })) {
     const activeDot = and(eq(dotRunnerAssignments.companyId, companyId), eq(dotRunnerAssignments.agentId, agentId), inArray(dotRunnerAssignments.status, ["offered", "accepted"]));
@@ -86,18 +111,21 @@ export function extractSingleSqlRow<T>(rows: unknown, operation: string): T {
 
 export async function assertNoExternalOverlap(tx: ExternalAdmissionTransaction, companyId: string, agentId: string): Promise<void> {
   const rows = await tx.execute<{
+    hasDirectWrite: boolean;
     hasHold: boolean;
     hasMuse: boolean;
     dotBindingId: string | null;
     hasClaimed: boolean;
   }>(sql`SELECT ${externalOverlapSubqueriesSql(companyId, agentId)}`);
   const row = extractSingleSqlRow<{
+    hasDirectWrite: boolean;
     hasHold: boolean;
     hasMuse: boolean;
     dotBindingId: string | null;
     hasClaimed: boolean;
   }>(rows, "assertNoExternalOverlap");
   await resolveExternalOverlapCheck(tx, companyId, agentId, {
+    hasDirectWrite: Boolean(row.hasDirectWrite),
     hasHold: Boolean(row.hasHold),
     hasMuse: Boolean(row.hasMuse),
     dotBindingId: row.dotBindingId ?? null,

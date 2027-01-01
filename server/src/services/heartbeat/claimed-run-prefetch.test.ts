@@ -3,11 +3,14 @@ import { CHAT_COMPLETION_WAKE_REASON } from "../chat-completion-delivery.js";
 import {
   createClaimedRunPrefetchCache,
   executePostCheckoutPreparationWave,
+  loadInitialRunAttempt,
+  loadPostCheckoutWorkspaceReads,
   needsChatCompletionPreparation,
   settleWorkspaceAndContextWave,
   type ClaimedAgentRow,
   type ClaimedRunRow,
 } from "./claimed-run-prefetch.js";
+import { resolveEarlySshAuthWithWave1 } from "./warm-attempt-preload-builders.js";
 
 function makeRun(overrides: Partial<ClaimedRunRow> = {}): ClaimedRunRow {
   return {
@@ -277,5 +280,195 @@ describe("claimed-run-prefetch", () => {
     await observed;
     expect(identitySettled).toBe(true);
     await expect(wavePromise).rejects.toThrow("workspace_boom");
+  });
+
+  it("replays transient EPIPE and CONNECTION_CLOSED reads in loadInitialRunAttempt during restart recovery", async () => {
+    const cache = createClaimedRunPrefetchCache();
+    let runCalls = 0;
+    let suppressionCalls = 0;
+    const epipe = new Error("Failed query: select 1", {
+      cause: Object.assign(new Error("write EPIPE"), { code: "EPIPE" }),
+    });
+    const closed = new Error("Failed query: select 2", {
+      cause: Object.assign(new Error("CONNECTION_CLOSED"), { code: "CONNECTION_CLOSED" }),
+    });
+
+    const result = await loadInitialRunAttempt({
+      db: {} as never,
+      runId: "run-1",
+      attemptStartedAtMs: Date.now(),
+      nativeRestartRecovery: true,
+      prefetchCache: cache,
+      getSchedulingSuppression: async () => {
+        suppressionCalls += 1;
+        if (suppressionCalls === 1) throw closed;
+        return { suppressed: false };
+      },
+      releaseSuppressedRun: async () => undefined,
+      getRun: async () => {
+        runCalls += 1;
+        if (runCalls === 1) throw epipe;
+        return makeRun({ id: "run-1" });
+      },
+      timeInitialWave: (work) => work(),
+    });
+
+    expect(result).toMatchObject({ status: "ready", run: { id: "run-1" } });
+    expect(runCalls).toBe(2);
+    expect(suppressionCalls).toBe(2);
+  });
+
+  it("replays transient EPIPE read failures in settleWorkspaceAndContextWave without re-running workspace_selection", async () => {
+    let workspaceCalls = 0;
+    let issueCalls = 0;
+    const epipe = new Error("Failed query: select issue", {
+      cause: Object.assign(new Error("write EPIPE"), { code: "EPIPE" }),
+    });
+
+    const result = await settleWorkspaceAndContextWave({
+      loadWorkspaceSelection: async () => {
+        workspaceCalls += 1;
+        return "workspace-ready";
+      },
+      loadIssueContext: async () => {
+        issueCalls += 1;
+        if (issueCalls === 1) throw epipe;
+        return "issue-ready";
+      },
+      loadDependencyReadiness: async () => null,
+      loadExperimentalSettings: async () => ({}),
+      shouldRefetchIssueContext: () => false,
+    });
+
+    expect(result).toMatchObject({
+      freshWorkspace: "workspace-ready",
+      issueContext: "issue-ready",
+    });
+    expect(workspaceCalls).toBe(1);
+    expect(issueCalls).toBe(2);
+  });
+
+  it("replays transient EPIPE and pooler-login 08P01 reads in loadPostCheckoutWorkspaceReads", async () => {
+    const epipe = new Error("Failed query: select workspace", {
+      cause: Object.assign(new Error("write EPIPE"), { code: "EPIPE" }),
+    });
+    const pooler08p01 = Object.assign(new Error("server login has been failing, try again later"), {
+      code: "08P01",
+    });
+
+    let issueSelectCalls = 0;
+    let projectWsSelectCalls = 0;
+    let storedWorkspaceCalls = 0;
+
+    // Track which table each db.select().from(table).where() targets using its SQL table name or sequence:
+    // branch 1 queries issues, branch 3 queries projectWorkspaces.
+    const db = {
+      select: (fields: Record<string, unknown>) => ({
+        from: () => ({
+          where: async () => {
+            if ("intent" in fields) {
+              issueSelectCalls += 1;
+              if (issueSelectCalls === 1) throw epipe;
+              return [{ intent: { selection: { kind: "project_workspace" } } }];
+            }
+            projectWsSelectCalls += 1;
+            if (projectWsSelectCalls === 1) throw epipe;
+            return [{ projectId: "project-from-workspace" }];
+          },
+        }),
+      }),
+    };
+
+    const first = await loadPostCheckoutWorkspaceReads({
+      db: db as never,
+      companyId: "company-1",
+      issueId: "issue-1",
+      externalProvider: null,
+      scope: {
+        taskProjectId: "project-1",
+        executionWorkspaceId: null,
+        projectWorkspaceId: "pw-1",
+      },
+      timeWorkspaceContext: (work) => work(),
+      getStoredExecutionWorkspace: async () => null,
+      loadProjectContext: async () => ({ id: "project-1", hasWorkspace: true }),
+    });
+
+    expect(issueSelectCalls).toBe(2);
+    expect(projectWsSelectCalls).toBe(2);
+    expect(first[0]).toEqual([{ intent: { selection: { kind: "project_workspace" } } }]);
+    expect(first[2]).toEqual([{ projectId: "project-from-workspace" }]);
+
+    const second = await loadPostCheckoutWorkspaceReads({
+      db: db as never,
+      companyId: "company-1",
+      issueId: null,
+      externalProvider: null,
+      scope: {
+        taskProjectId: "project-1",
+        executionWorkspaceId: "ew-1",
+        projectWorkspaceId: null,
+      },
+      timeWorkspaceContext: (work) => work(),
+      getStoredExecutionWorkspace: async () => {
+        storedWorkspaceCalls += 1;
+        if (storedWorkspaceCalls === 1) throw pooler08p01;
+        return { id: "ew-1", projectId: "project-1" };
+      },
+      loadProjectContext: async () => ({ id: "project-1", hasWorkspace: true }),
+    });
+
+    expect(storedWorkspaceCalls).toBe(2);
+    expect(second[1]).toEqual({ id: "ew-1", projectId: "project-1" });
+  });
+
+  it("returns null from resolveEarlySshAuthWithWave1 when executionMode is forced to kubernetes even with a Wave 1 SSH candidate", async () => {
+    const getById = vi.fn(async () => ({
+      id: "ssh-env-1",
+      driver: "ssh",
+      config: { useHostAuth: true },
+    }));
+    const getSettings = vi.fn(async () => ({
+      defaultEnvironmentId: null,
+      general: { executionMode: "kubernetes" as const },
+    }));
+
+    const k8sResult = await resolveEarlySshAuthWithWave1({
+      agentDefaultEnvironmentId: "ssh-env-1",
+      lowTrustIssueEnvironmentId: null,
+      wave1: {
+        hintedCandidateEnvironmentId: "ssh-env-1",
+        candidateEnvironment: { driver: "ssh", config: { useHostAuth: true } },
+      },
+      wave2: {
+        resolvedInstanceSettings: {
+          defaultEnvironmentId: null,
+          general: { executionMode: "kubernetes" },
+        },
+      },
+      environmentsSvc: { getById } as never,
+      instanceSettings: { get: getSettings } as never,
+    });
+    expect(k8sResult).toBeNull();
+    expect(getById).not.toHaveBeenCalled();
+
+    const localResult = await resolveEarlySshAuthWithWave1({
+      agentDefaultEnvironmentId: "ssh-env-1",
+      lowTrustIssueEnvironmentId: null,
+      wave1: {
+        hintedCandidateEnvironmentId: "ssh-env-1",
+        candidateEnvironment: { driver: "ssh", config: { useHostAuth: true } },
+      },
+      wave2: {
+        resolvedInstanceSettings: {
+          defaultEnvironmentId: null,
+          general: { executionMode: "any" },
+        },
+      },
+      environmentsSvc: { getById } as never,
+      instanceSettings: { get: getSettings } as never,
+    });
+    expect(localResult).toBe("host");
+    expect(getById).not.toHaveBeenCalled();
   });
 });

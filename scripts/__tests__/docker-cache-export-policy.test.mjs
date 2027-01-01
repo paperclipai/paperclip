@@ -207,7 +207,6 @@ test("every pre-app context COPY in Dockerfile is covered by isCacheableInputPat
     ["runner-lockfile", stageBody("runner-lockfile")],
     ["deps", stageBody("deps")],
     ["prod-deps", stageBody("prod-deps")],
-    ["cloud-server-deps", stageBody("cloud-server-deps")],
     ["production (pre-app)", preAppProduction],
   ];
 
@@ -256,7 +255,7 @@ test("docker.yml wires cache export policy and cache key label into Build and pu
   assert.match(buildStep, /\$\{\{ steps\.cache-policy\.outputs\.cache_label \}\}/);
 });
 
-test("Dockerfile keeps stable provider-pack archives and cloud deps in linked layers", () => {
+test("Dockerfile keeps stable provider-pack archives and cloud plugins in linked layers", () => {
   const dockerfile = readFileSync(path.join(repoRoot, "Dockerfile"), "utf8");
   const froms = [...dockerfile.matchAll(/^FROM .*$/gm)];
   const stageBody = (stageName) => {
@@ -283,17 +282,9 @@ test("Dockerfile keeps stable provider-pack archives and cloud deps in linked la
     /COPY --link --chown=0:0 --from=runner-provider-pack \/provider-pack-archives-stable\/ \/opt\/paperclip-runner\//,
   );
 
-  const cloudServerDepsStage = stageBody("cloud-server-deps");
-  assert.match(cloudServerDepsStage, /^FROM base AS cloud-server-deps/m);
-  assert.match(cloudServerDepsStage, /find \/app\/\.cloud-server-deps\/node_modules -exec touch -h -d @0/);
-
   const cloudStage = stageBody("cloud");
   assert.match(
     cloudStage,
     /COPY --link --chown=\$\{USER_UID\}:\$\{USER_GID\} --from=cloud-plugins \/app\/packages\/plugins\/sandbox-providers \/app\/packages\/plugins\/sandbox-providers/,
-  );
-  assert.match(
-    cloudStage,
-    /COPY --link --chown=\$\{USER_UID\}:\$\{USER_GID\} --from=cloud-server-deps \/app\/\.cloud-server-deps\/node_modules \/app\/server\/node_modules/,
   );
 });

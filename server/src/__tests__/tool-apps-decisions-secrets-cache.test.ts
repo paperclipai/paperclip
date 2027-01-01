@@ -10,6 +10,8 @@ import {
   issues,
   toolApplications,
   toolConnections,
+  toolProfileEntries,
+  toolProfiles,
 } from "@paperclipai/db";
 import { cacheInvalidationBus } from "../services/cache-invalidation-bus.js";
 import { attentionService } from "../services/attention.js";
@@ -32,6 +34,7 @@ import {
   readCachedToolApplicationsByIds,
   readCachedToolConnectionPoliciesByIds,
   readCachedToolConnectionPolicyById,
+  readCachedToolProfileEntriesByProfileIds,
 } from "../services/tool-access-read-cache.js";
 import {
   createToolAccessDecisionCache,
@@ -613,5 +616,81 @@ describeDatabase("tool_applications, tool_connections, decisions, and secrets.ge
       await firstRead;
       deferred.restore();
     }
+  });
+
+  it("caches tool_profile_entries reads across requests and invalidates on local writes, peer invalidations, and inside transactions", async () => {
+    const companyId = await seedCompany();
+    const profileId = randomUUID();
+    const emptyProfileId = randomUUID();
+    const entryId = randomUUID();
+
+    await db.insert(toolProfiles).values([
+      { id: profileId, companyId, profileKey: `cached-${profileId}`, name: "Cached Profile", status: "active" },
+      { id: emptyProfileId, companyId, profileKey: `empty-${emptyProfileId}`, name: "Empty Profile", status: "active" },
+    ]);
+    await db.insert(toolProfileEntries).values({
+      id: entryId,
+      companyId,
+      profileId,
+      selectorType: "tool_name",
+      toolName: "github:list_prs",
+      effect: "include",
+    });
+
+    const unsafeSpy = vi.spyOn(db.$client, "unsafe");
+    const first = await readCachedToolProfileEntriesByProfileIds(db, companyId, [profileId, emptyProfileId]);
+    expect(first.map((row) => row.id)).toEqual([entryId]);
+    expect(unsafeSpy).toHaveBeenCalledTimes(1);
+
+    // Repeated reads hit cache (including empty profiles) with 0 DB statements.
+    unsafeSpy.mockClear();
+    for (let i = 0; i < 5; i += 1) {
+      const hit = await readCachedToolProfileEntriesByProfileIds(db, companyId, [profileId, emptyProfileId]);
+      expect(hit.map((row) => row.id)).toEqual([entryId]);
+    }
+    expect(unsafeSpy).toHaveBeenCalledTimes(0);
+
+    // Local write via Drizzle settlement hook invalidates immediately (0ms).
+    const secondEntryId = randomUUID();
+    await db.insert(toolProfileEntries).values({
+      id: secondEntryId,
+      companyId,
+      profileId,
+      selectorType: "tool_name",
+      toolName: "github:get_pr",
+      effect: "include",
+    });
+    unsafeSpy.mockClear();
+    const afterInsert = await readCachedToolProfileEntriesByProfileIds(db, companyId, [profileId]);
+    expect(afterInsert.map((row) => row.id).sort()).toEqual([entryId, secondEntryId].sort());
+    expect(unsafeSpy).toHaveBeenCalledTimes(1);
+
+    // Peer invalidation clears cached profile entries.
+    cacheInvalidationBus.receivePeerInvalidation({
+      version: 1,
+      originBootId: `peer-profile-entries-${randomUUID()}`,
+      originSeq: 1,
+      emittedAtMs: Date.now(),
+      scope: "tool_profile_entries",
+    });
+    unsafeSpy.mockClear();
+    const afterPeer = await readCachedToolProfileEntriesByProfileIds(db, companyId, [profileId]);
+    expect(afterPeer).toHaveLength(2);
+    expect(unsafeSpy).toHaveBeenCalledTimes(1);
+
+    // Inside a transaction, reads fail closed and observe uncommitted writes.
+    await db.transaction(async (tx) => {
+      const txEntryId = randomUUID();
+      await tx.insert(toolProfileEntries).values({
+        id: txEntryId,
+        companyId,
+        profileId,
+        selectorType: "tool_name",
+        toolName: "github:create_pr",
+        effect: "include",
+      });
+      const txRows = await readCachedToolProfileEntriesByProfileIds(tx, companyId, [profileId]);
+      expect(txRows.map((row) => row.id)).toContain(txEntryId);
+    });
   });
 });

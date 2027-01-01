@@ -202,7 +202,7 @@ export const NewAgentConnectionModes: Story = {
     await waitFor(() => expect(canvas.getByPlaceholderText("Enter API key here")).toBeVisible());
     await userEvent.click(canvas.getByText("Advanced"));
     await userEvent.click(canvas.getByRole("combobox", { name: "Connection" }));
-    await userEvent.click(within(canvasElement.ownerDocument.body).getByRole("option", { name: "Company OpenRouter · API key · Company shared" }));
+    await userEvent.click(within(canvasElement.ownerDocument.body).getByRole("option", { name: "Company OpenRouter · Company shared" }));
     await userEvent.click(canvas.getByRole("button", { name: "Use connection" }));
     await expect(canvas.getByRole("status")).toHaveTextContent("Continue to Configure with openrouter.");
     await userEvent.click(canvas.getByRole("button", { name: "Use subscription instead" }));
@@ -258,15 +258,15 @@ export const CompatibleConnectionDropdown: Story = {
       body.getByRole("option", { name: "Responsible user’s default" }),
     ).toHaveAttribute("data-state", "checked");
     await expect(
-      body.getByRole("option", { name: "Company OpenRouter · API key · Company shared" }),
+      body.getByRole("option", { name: "Company OpenRouter · Company shared" }),
     ).toBeVisible();
-    await expect(body.getByRole("option", { name: "OpenAI · ChatGPT subscription · Company shared · engineering@example.test" })).toBeVisible();
-    await expect(body.getByRole("option", { name: "OpenAI · ChatGPT subscription · Company shared · design@example.test" })).toBeVisible();
+    await expect(body.getByRole("option", { name: "OpenAI subscription · engineering@example.test" })).toBeVisible();
+    await expect(body.getByRole("option", { name: "OpenAI subscription · design@example.test" })).toBeVisible();
     await expect(
       body.queryByRole("option", { name: /My Claude subscription/ }),
     ).not.toBeInTheDocument();
     await userEvent.click(
-      body.getByRole("option", { name: "Company OpenRouter · API key · Company shared" }),
+      body.getByRole("option", { name: "Company OpenRouter · Company shared" }),
     );
     await expect(
       within(canvasElement).getByRole("combobox", { name: "Connection" }),

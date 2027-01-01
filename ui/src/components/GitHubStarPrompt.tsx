@@ -61,7 +61,7 @@ export function GitHubStarPrompt() {
   const [milestone, setMilestone] = useState<{ companyId: string; eligible: boolean } | null>(null);
   const health = useQuery({ queryKey: queryKeys.health, queryFn: () => healthApi.get(), enabled: false });
   const chatChromeReady = useChatInitialLoadSettled();
-  const selfHosted = health.isSuccess && !health.data.cloud;
+  const selfHosted = health.isSuccess && health.data.features?.managedRuntime !== true;
   const onboardingCheckCompanyId = chatChromeReady && selfHosted && !seen && !loading && !onboardingOpen ? selectedCompanyId : null;
   const onboardingInProgress = useOnboardingInProgress(onboardingCheckCompanyId);
   const eligible = Boolean(onboardingCheckCompanyId) && !onboardingInProgress;

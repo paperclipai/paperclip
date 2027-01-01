@@ -78,8 +78,9 @@ export const PROVIDERS: ProviderCase[] = [
   },
   {
     provider: "microsoft-teams",
-    slug: "microsoft-teams",
+    slug: "microsoft-teams-bot",
     name: "Microsoft Teams",
+    catalogName: "Microsoft Teams Bot",
     accountLabel: "Acme Tenant",
     botLabel: "Maya",
     botUsername: "maya-paperclip",
@@ -102,8 +103,8 @@ export const PROVIDERS: ProviderCase[] = [
     resourceType: "channel",
     externalUrl:
       "https://discord.com/channels/1457808928258658549/1457808933082108089",
-    setupHeading: /Connect Maya to Discord/i,
-    setupButton: "Connect Discord bot",
+    setupHeading: /Create & install a Discord bot for Maya/i,
+    setupButton: "Connect bot",
   },
   {
     provider: "telegram",
@@ -296,7 +297,10 @@ export function endpointFixture(provider: ProviderCase, seed: Seed) {
               : provider.provider === "discord"
                 ? "https://discord.com/developers/applications"
                 : "https://api.slack.com/apps",
-      providerUrl: provider.externalUrl,
+      providerUrl:
+        provider.provider === "microsoft-teams"
+          ? "https://teams.microsoft.com/"
+          : provider.externalUrl,
       webhookUrl: `https://paperclip.example.test/api/chat-webhooks/public-${provider.provider}/${provider.provider}`,
       messagingEndpoint: `https://paperclip.example.test/api/chat-webhooks/public-${provider.provider}/microsoft-teams`,
       command: provider.provider === "slack" ? "/maya-public" : undefined,
@@ -349,11 +353,21 @@ export async function installChatControlPlaneMock(
   seed: Seed,
   {
     enableChatConnectors,
+    enableMicrosoftTeamsBot = provider.provider === "microsoft-teams" ? enableChatConnectors : false,
+    enableTelegramBot = provider.provider === "telegram" ? enableChatConnectors : false,
     resourceCount = 2,
     photonShared = false,
     automaticSlack = false,
     managedSlack = false,
-  }: { enableChatConnectors: boolean; resourceCount?: number; photonShared?: boolean; automaticSlack?: boolean; managedSlack?: boolean },
+  }: {
+    enableChatConnectors: boolean;
+    enableMicrosoftTeamsBot?: boolean;
+    enableTelegramBot?: boolean;
+    resourceCount?: number;
+    photonShared?: boolean;
+    automaticSlack?: boolean;
+    managedSlack?: boolean;
+  },
 ): Promise<ChatMock> {
   const endpoint = endpointFixture(provider, seed);
   if (automaticSlack || managedSlack) endpoint.setup.slackSetupMethod = managedSlack ? "managed" : "automatic";
@@ -558,6 +572,8 @@ export async function installChatControlPlaneMock(
     ) {
       await fulfill(route, {
         enableChatConnectors,
+        enableMicrosoftTeamsBot,
+        enableTelegramBot,
         enableIsolatedWorkspaces: false,
       });
       return;
@@ -676,9 +692,23 @@ export async function installChatControlPlaneMock(
       Object.assign(endpoint, {
         ...(provider.provider === "imessage-photon" ? {photonAllocation: photonShared ? "shared" : "dedicated", allowGroupChats: !photonShared} : {}),
         status: "verifying",
-        providerAccountId: `account-${provider.provider}`,
+        providerAccountId:
+          provider.provider === "microsoft-teams"
+            ? "00000000-0000-4000-8000-000000000002"
+            : provider.provider === "discord"
+              ? "1457808928258658549"
+              : `account-${provider.provider}`,
         providerAccountLabel: provider.accountLabel,
-        botExternalId: provider.provider === "imessage-photon" ? photonShared ? "photon-project:project-e2e" : "+15555550100" : `bot-${provider.provider}`,
+        botExternalId:
+          provider.provider === "imessage-photon"
+            ? photonShared
+              ? "photon-project:project-e2e"
+              : "+15555550100"
+            : provider.provider === "microsoft-teams"
+              ? "00000000-0000-4000-8000-000000000001"
+              : provider.provider === "discord"
+                ? "1457808928258658549"
+                : `bot-${provider.provider}`,
         botUsername: photonShared ? null : provider.botUsername,
         botLabel: provider.botLabel,
         setup: {
@@ -711,13 +741,30 @@ export async function installChatControlPlaneMock(
       return;
     }
 
+    if (
+      pathname ===
+        `/api/chat-endpoints/${endpoint.id}/microsoft-teams/app-package` &&
+      method === "GET"
+    ) {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          "content-type": "application/zip",
+          "content-disposition": 'attachment; filename="maya-teams-app.zip"',
+        },
+        body: Buffer.from([0x50, 0x4b, 0x05, 0x06]),
+      });
+      return;
+    }
     if (pathname === `/api/chat-endpoints/${endpoint.id}/test-status`) {
       await fulfill(route, { messageReceivedAt: null });
       return;
     }
     if (
       (pathname === `/api/chat-endpoints/${endpoint.id}/principals/principal-slack-self/link-intent` ||
-        pathname === `/api/chat-endpoints/${endpoint.id}/principals/principal-telegram-self/link-intent`) &&
+        pathname === `/api/chat-endpoints/${endpoint.id}/principals/principal-telegram-self/link-intent` ||
+        pathname === `/api/chat-endpoints/${endpoint.id}/principals/principal-microsoft-teams-self/link-intent` ||
+        pathname === `/api/chat-endpoints/${endpoint.id}/principals/principal-discord-self/link-intent`) &&
       method === "POST"
     ) {
       await fulfill(route, { confirmationUrl: `https://paperclip.example.test/${seed.prefix}/chat-identity/confirm?token=e2e-self` });
@@ -725,6 +772,9 @@ export async function installChatControlPlaneMock(
     }
     if (pathname === "/api/chat-identity-links/confirm" && method === "POST") {
       slackIdentityLinked = true;
+      if (provider.provider === "microsoft-teams") {
+        endpoint.setup.webhookVerifiedAt = new Date().toISOString();
+      }
       await fulfill(route, { endpointId: endpoint.id, companyId: seed.companyId });
       return;
     }
@@ -761,7 +811,7 @@ export async function installChatControlPlaneMock(
     ) {
       await fulfill(route, {
         principals: [
-          ...((provider.provider === "slack" || provider.provider === "telegram") && (slackIdentityLinked || endpoint.setup.step === "test") ? [{
+          ...((provider.provider === "slack" || provider.provider === "telegram" || provider.provider === "microsoft-teams" || provider.provider === "discord") && (slackIdentityLinked || endpoint.setup.step === "test") ? [{
             id: `link-${provider.provider}-self`, principalId: `principal-${provider.provider}-self`, externalLabel: "Test operator",
             externalDetail: `operator@${provider.provider}`, lastConnectAt: new Date().toISOString(),
             paperclipUserId: slackIdentityLinked ? "local-board" : null,
@@ -1004,21 +1054,27 @@ export async function fillProviderSetup(page: Page, provider: ProviderCase) {
     await page
       .getByLabel("Directory / Tenant ID")
       .fill("00000000-0000-4000-8000-000000000002");
-    await page.getByLabel("Client secret").fill("teams-client-secret");
-    const manifest = JSON.parse(
-      await page.getByLabel("Required Teams app manifest block").inputValue(),
-    ) as { webApplicationInfo?: { id?: string; resource?: string } };
-    expect(manifest.webApplicationInfo).toEqual({
-      id: clientId,
-      resource: "https://paperclip.ing",
-    });
-    await expect(
-      page.getByRole("button", { name: "Copy manifest settings" }),
-    ).toBeEnabled();
+    await page
+      .getByLabel("Client secret value")
+      .fill("teams-client-secret");
   } else if (provider.provider === "discord") {
-    await page.getByLabel("Application ID").fill("1457808928258658549");
-    await page.getByLabel("Server ID").fill("1457808928258658549");
-    await page.getByLabel("Bot token").fill("discord-e2e-redacted");
+    const appIdField = page.getByLabel("Application ID", { exact: true });
+    if ((await appIdField.count()) === 0) {
+      await page.getByTestId("discord-advanced-toggle").click();
+    }
+    await appIdField.fill("1457808928258658549");
+    await page
+      .getByLabel("Server ID", { exact: true })
+      .fill("1457808928258658549");
+    await page
+      .getByLabel("Bot token", { exact: true })
+      .fill(
+        [
+          "syntheticDiscordBotPart1",
+          "part2x",
+          "syntheticDiscordTokenValue1234567890",
+        ].join("."),
+      );
   } else {
     await page
       .getByLabel("Bot token")
@@ -1046,7 +1102,23 @@ export async function expectSetupRail(page: Page, newDraft = false) {
       : ["Choose agent", "Create Slack app", "Add credentials", "Verify Slack connection", "Connect your Slack account", "Try it"]
     : provider === "telegram"
       ? ["Choose agent", "Create bot & connect", "Bot avatar", "Connect your Telegram account", "Try it"]
-      : ["Choose agent", "Connect provider", "Try it"];
+      : provider === "microsoft-teams"
+        ? [
+            "Choose agent",
+            "Entra & Azure Bot credentials",
+            "Install Teams app (.zip)",
+            "Connect your Teams account",
+            "Try it",
+          ]
+        : provider === "discord"
+          ? [
+              "Choose agent",
+              "Create & install bot",
+              "Connect account",
+              "Allowed channels",
+              "Try it",
+            ]
+          : ["Choose agent", "Connect provider", "Try it"];
   await expect(rail.getByRole("listitem")).toHaveCount(labels.length);
   for (const label of labels) {
     await expect(rail.getByText(label, { exact: true })).toBeVisible();
@@ -1104,79 +1176,22 @@ export async function expectMinimumProviderSetup(page: Page, provider: ProviderC
       page.getByText(messagingEndpoint, { exact: true }),
     ).toBeVisible();
     await expect(
-      page.getByText(/single-tenant app registration/),
+      page.getByText(/single-tenant Microsoft Entra app registration/),
     ).toBeVisible();
     await expect(
       page.getByText(/Microsoft 365 work or school organization/),
     ).toBeVisible();
     await expect(page.getByText(/teams\.live\.com/)).toBeVisible();
     await expect(
-      page.getByText(/^In Azure, create an Azure Bot/),
-    ).toBeVisible();
-    await expect(page.getByText("Microsoft portal field map")).toBeVisible();
-    await expect(
       page.getByText(/Accounts in this organizational directory only/),
     ).toBeVisible();
     await expect(page.getByText(/Use existing app registration/)).toBeVisible();
-    await expect(
-      page.getByText(/Configure · App features · Bot/),
-    ).toBeVisible();
-    await expect(
-      page.getByText(/Upload an app · Upload a custom app/),
-    ).toBeVisible();
-    const manifest = await page
-      .getByLabel("Required Teams app manifest block")
-      .inputValue();
-    expect(manifest).toContain("ChannelMessage.Read.Group");
-    expect(manifest).toContain("ChatMessage.Read.Chat");
-    expect(manifest).toContain('"personal"');
-    expect(manifest).toContain('"team"');
-    expect(manifest).toContain('"groupChat"');
-    expect(JSON.parse(manifest)).toMatchObject({
-      bots: [
-        {
-          commandLists: [
-            {
-              scopes: ["personal", "groupChat"],
-              commands: [
-                { title: "/status" },
-                { title: "/new" },
-                { title: "/close" },
-              ],
-            },
-          ],
-        },
-      ],
-      webApplicationInfo: {
-        id: "<application-client-id>",
-        resource: "https://paperclip.ing",
-      },
-    });
-    expect(manifest).not.toContain("api://paperclip-chat/");
-    expect(manifest).not.toContain("supportsTargetedMessages");
-    await expect(
-      page.getByRole("button", { name: "Copy manifest settings" }),
-    ).toBeDisabled();
-    await expect(page.getByText(/not a complete app package/)).toBeVisible();
-    await expect(
-      page.getByText(/does not use Teams single sign-on/),
-    ).toBeVisible();
-    await expect(
-      page.getByText(/only associates the RSC permissions/),
-    ).toBeVisible();
-    await expect(page.getByText(/receive every message/).first()).toBeVisible();
-    await expect(
-      page.getByText(/One team install covers its standard channels/),
-    ).toBeVisible();
     await expect(
       page.getByRole("link", { name: "Open Microsoft Entra" }),
     ).toHaveAttribute("href", /entra\.microsoft\.com/);
     await expect(
       page.getByRole("link", { name: "Create Azure Bot" }),
     ).toHaveAttribute("href", /portal\.azure\.com/);
-    await expect(
-      page.getByRole("link", { name: "Open Teams Developer Portal" }),
-    ).toHaveAttribute("href", /dev\.teams\.microsoft\.com/);
     await expect(page.getByLabel("Application / Client ID")).toHaveAttribute(
       "type",
       "text",
@@ -1185,37 +1200,58 @@ export async function expectMinimumProviderSetup(page: Page, provider: ProviderC
       "type",
       "text",
     );
-    await expect(page.getByLabel("Client secret value")).toHaveAttribute(
-      "type",
-      "password",
-    );
+    const secretInput = page.getByLabel("Client secret value");
+    await expect(secretInput).toHaveAttribute("type", "password");
+    const secretIdMixup = "99999999-8888-4777-8666-555555555555";
+    await secretInput.fill(secretIdMixup);
+    await expect(page.getByText(/Microsoft Entra Secret ID/)).toBeVisible();
+    await expect(page.locator("body")).not.toContainText(secretIdMixup);
+    await secretInput.fill("");
     return;
   }
 
   if (provider.provider === "discord") {
-    await expect(page.getByText(/enable Message Content Intent/)).toBeVisible();
-    await expect(page.getByText(/copy its Server ID/)).toBeVisible();
-    await expect(page.getByLabel("Application ID")).toHaveAttribute(
+    await expect(
+      page.getByRole("button", { name: "Copy prompt" }),
+    ).toBeVisible();
+    await expect(
+      page.getByLabel("Bot token", { exact: true }),
+    ).toHaveCount(0);
+    await page.getByTestId("discord-advanced-toggle").click();
+    await expect(
+      page.getByText("Enable Message Content Intent in the Bot tab", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect(
+      page.getByLabel("Application ID", { exact: true }),
+    ).toHaveAttribute("type", "text");
+    await expect(page.getByLabel("Server ID", { exact: true })).toHaveAttribute(
       "type",
       "text",
     );
-    await expect(page.getByLabel("Server ID")).toHaveAttribute("type", "text");
-    await expect(page.getByLabel("Bot token")).toHaveAttribute(
-      "type",
-      "password",
-    );
+    const tokenInput = page.getByLabel("Bot token", { exact: true });
+    await expect(tokenInput).toHaveAttribute("type", "password");
+    const publicKeyMixup = "a".repeat(64);
+    await tokenInput.fill(publicKeyMixup);
+    await expect(page.getByText(/64-character Public Key/i)).toBeVisible();
+    await expect(page.locator("body")).not.toContainText(publicKeyMixup);
+    await tokenInput.fill("");
     await expect(
-      page.getByRole("button", { name: "Open Discord Developer Portal" }),
+      page.getByRole("link", { name: /Discord Developer Portal/i }).first(),
     ).toBeVisible();
-    await page.getByLabel("Application ID").fill("1457808928258658549");
-    await page.getByLabel("Server ID").fill("1457808928258658549");
+    await page
+      .getByLabel("Application ID", { exact: true })
+      .fill("1457808928258658549");
+    await page
+      .getByLabel("Server ID", { exact: true })
+      .fill("1457808928258658549");
     await expect(
       page.getByRole("link", { name: "Install bot in this server" }),
     ).toHaveAttribute(
       "href",
       /client_id=1457808928258658549&permissions=309237763136&scope=bot&guild_id=1457808928258658549&disable_guild_select=true/,
     );
-    await expect(page.getByText(/Create Public Threads/)).toBeVisible();
     return;
   }
 
@@ -1250,6 +1286,23 @@ export async function expectProviderTryInstructions(
     await expect(page.getByText(/\/task@maya_paperclip_bot/)).toBeVisible();
     return;
   }
+  if (provider.provider === "microsoft-teams") {
+    const teamsLink = page.getByRole("link", { name: /Open Microsoft Teams/ });
+    await expect(teamsLink).toBeVisible();
+    await expect(teamsLink).toHaveAttribute("href", "https://teams.microsoft.com/");
+    await expect(page.getByRole("button", { name: "Copy message" })).toBeVisible();
+    await expect(page.getByText(/Allowed Channels/)).toBeVisible();
+    return;
+  }
+  if (provider.provider === "discord") {
+    await expect(
+      page.getByRole("button", { name: "Copy message" }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("@maya-paperclip you there?", { exact: true }),
+    ).toBeVisible();
+    return;
+  }
   const expected =
     provider.provider === "github"
         ? [
@@ -1257,23 +1310,11 @@ export async function expectProviderTryInstructions(
             "Mention @maya-paperclip in a comment.",
             "Add another comment to continue the same task.",
           ]
-        : provider.provider === "microsoft-teams"
-          ? [
-              "Open an installed channel and start a new post.",
-              "Mention @maya-paperclip in the post.",
-              "Reply once beneath the post.",
-            ]
-          : provider.provider === "discord"
-            ? [
-                "Open a text channel where the bot is installed.",
-                "Mention @maya-paperclip in a new root message.",
-                "Reply once inside Maya's new Discord thread.",
-              ]
-            : [
-                "Open the bot's private chat.",
-                "Tap Start.",
-                "Send “Help me test this”.",
-              ];
+        : [
+            "Open the bot's private chat.",
+            "Tap Start.",
+            "Send “Help me test this”.",
+          ];
   for (const instruction of expected) {
     await expect(page.getByText(instruction, { exact: true })).toBeVisible();
   }

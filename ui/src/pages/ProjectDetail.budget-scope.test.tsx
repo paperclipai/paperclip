@@ -92,15 +92,18 @@ vi.mock("@/plugins/slots", () => ({
   usePluginSlots: () => ({ slots: [], isLoading: false }),
 }));
 vi.mock("@/plugins/launchers", () => ({ PluginLauncherOutlet: () => null }));
-vi.mock("@/components/SummarySlotCard", () => ({ SummarySlotCard: () => null }));
 vi.mock("@/components/ProjectProperties", () => ({
   ProjectProperties: ({ project }: { project: Project }) => <div data-project-config>{project.name}</div>,
 }));
 vi.mock("@/components/ProjectWorkspacesContent", () => ({
   ProjectWorkspacesContent: () => <div data-project-workspaces />,
 }));
-vi.mock("@/components/IssuesList", () => ({
-  IssuesList: () => <div data-issues-list />,
+vi.mock("@/components/CanonicalTasksView", () => ({
+  CanonicalTasksView: () => <div data-issues-list />,
+  prefetchCanonicalProjectTasks: vi.fn(),
+}));
+vi.mock("@/components/TaskCollection", () => ({
+  TaskCollection: () => <div data-issues-list />,
 }));
 vi.mock("@/components/BudgetPolicyCard", () => ({
   BudgetPolicyCard: ({ summary }: { summary: { scopeId: string; amount: number } }) => (

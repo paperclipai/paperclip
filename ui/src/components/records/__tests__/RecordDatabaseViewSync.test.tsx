@@ -95,6 +95,7 @@ vi.mock("@/context/BreadcrumbContext", () => ({
 
 vi.mock("@/context/ToastContext", () => ({
   useToastActions: () => ({ pushToast: vi.fn(), dismissToast: vi.fn() }),
+  useOptionalToastActions: () => ({ pushToast: vi.fn(), dismissToast: vi.fn() }),
 }));
 
 vi.mock("@/components/MarkdownEditor", () => ({
@@ -300,7 +301,7 @@ describe("URL record filter serialization and parsing", () => {
       filters: clauses,
     });
     const parsedUrl = new URL(href, "https://example.test");
-    expect(parsedUrl.pathname).toBe("/records/marketing/assets");
+    expect(parsedUrl.pathname).toBe("/databases/marketing/assets");
     expect(parsedUrl.searchParams.get("view")).toBe("view-1");
 
     expect(parseRecordFiltersFromSearchParams(parsedUrl.searchParams, columns)).toEqual(clauses);
@@ -346,7 +347,7 @@ describe("URL record filter serialization and parsing", () => {
       overrideFilters: true,
     });
     const parsedUrl = new URL(href, "https://example.test");
-    expect(parsedUrl.pathname).toBe("/records/support/plain-requests");
+    expect(parsedUrl.pathname).toBe("/databases/support/plain-requests");
     expect(parsedUrl.searchParams.get("ids")).toBe(`${id1},${id2}`);
     expect(parsedUrl.searchParams.get("filterOverride")).toBe("1");
     expect(parseRecordFiltersFromSearchParams(parsedUrl.searchParams, columns)).toEqual([
@@ -452,7 +453,7 @@ describe("URL record filter serialization and parsing", () => {
         ids: overflowIds,
         overrideFilters: true,
       }),
-    ).toBe("/records/support/plain-requests");
+    ).toBe("/databases/support/plain-requests");
   });
 });
 
@@ -528,7 +529,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
           <MemoryRouter initialEntries={[initialEntry]}>
             <LocationObserver />
             <Routes>
-              <Route path="/records/:path" element={<RecordDatabaseDetail databasePath="connectors" />} />
+              <Route path="/databases/:path" element={<RecordDatabaseDetail databasePath="connectors" />} />
             </Routes>
           </MemoryRouter>
         </QueryClientProvider>,
@@ -538,7 +539,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
   }
 
   it("syncs the active view into the URL and defaults to the last visited view on return", async () => {
-    await renderDatabasePage("/records/connectors");
+    await renderDatabasePage("/databases/connectors");
     expect(latestSearch).toBe(`?view=${TABLE_VIEW.id}`);
     expect(readLastRecordDatabaseView(SAMPLE_DATABASE.id)).toBe(TABLE_VIEW.id);
 
@@ -559,7 +560,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
       root.unmount();
     });
     root = createRoot(container);
-    await renderDatabasePage("/records/connectors");
+    await renderDatabasePage("/databases/connectors");
 
     expect(latestSearch).toBe(`?view=${BOARD_VIEW.id}`);
     const activeTab = container.querySelector('button[aria-pressed="true"], button[data-active="true"]');
@@ -569,7 +570,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
   it("honors a shared ?view= URL parameter over a different stored last view while preserving ?record=", async () => {
     persistLastRecordDatabaseView(SAMPLE_DATABASE.id, TABLE_VIEW.id);
 
-    await renderDatabasePage(`/records/connectors?view=${BOARD_VIEW.id}&record=rec-42`);
+    await renderDatabasePage(`/databases/connectors?view=${BOARD_VIEW.id}&record=rec-42`);
 
     const params = new URLSearchParams(latestSearch);
     expect(params.get("view")).toBe(BOARD_VIEW.id);
@@ -590,7 +591,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
     mockRecordsApi.queryRecords.mockClear();
     mockRecordsApi.listDatabases.mockClear();
 
-    await renderDatabasePage("/records/connectors");
+    await renderDatabasePage("/databases/connectors");
 
     expect(mockRecordsApi.listDatabases).not.toHaveBeenCalled();
     expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
@@ -631,7 +632,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
       }),
     );
     mockRecordsApi.queryRecords.mockClear();
-    await renderDatabasePage("/records/connectors");
+    await renderDatabasePage("/databases/connectors");
     expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
     expect(container.textContent).toContain("Alpha Connector");
 
@@ -711,7 +712,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
             <MemoryRouter initialEntries={[entry]}>
               <LocationObserver />
               <Routes>
-                <Route path="/records/:path" element={<RecordDatabaseDetail databasePath="connectors" />} />
+                <Route path="/databases/:path" element={<RecordDatabaseDetail databasePath="connectors" />} />
               </Routes>
             </MemoryRouter>
           </QueryClientProvider>,
@@ -724,7 +725,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
       }
     };
 
-    await mountWithSharedClient("/records/connectors");
+    await mountWithSharedClient("/databases/connectors");
     expect(mockRecordsApi.getDatabase).toHaveBeenCalledTimes(1);
     expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
 
@@ -744,7 +745,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
       root.unmount();
     });
     root = createRoot(container);
-    await mountWithSharedClient("/records/connectors");
+    await mountWithSharedClient("/databases/connectors");
     expect(mockRecordsApi.getDatabase).toHaveBeenCalledTimes(1);
     expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
   });
@@ -760,7 +761,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
     });
     mockRecordsApi.queryRecords.mockClear();
 
-    await renderDatabasePage(`/records/connectors?view=${filteredBoardView.id}`);
+    await renderDatabasePage(`/databases/connectors?view=${filteredBoardView.id}`);
     expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
     expect(mockRecordsApi.queryRecords).toHaveBeenCalledWith(
       "company-1",
@@ -796,7 +797,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
     });
     mockRecordsApi.queryRecords.mockClear();
 
-    await renderDatabasePage("/records/connectors?view=table");
+    await renderDatabasePage("/databases/connectors?view=table");
     expect(latestSearch).toBe("?view=table");
     expect(container.textContent).toContain("Fallback Item");
 
@@ -919,11 +920,11 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
     await act(async () => {
       root.render(
         <QueryClientProvider client={queryClient}>
-          <MemoryRouter initialEntries={["/records/marketing/campaigns"]}>
+          <MemoryRouter initialEntries={["/databases/marketing/campaigns"]}>
             <LocationObserver />
             <NavHarness />
             <Routes>
-              <Route path="/records/*" element={<RecordPathRoute />} />
+              <Route path="/databases/*" element={<RecordPathRoute />} />
             </Routes>
           </MemoryRouter>
         </QueryClientProvider>,
@@ -969,7 +970,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
 
     // Navigate cross-database from marketing/campaigns -> aeo/citations
     await act(async () => {
-      navigateFn!("/records/aeo/citations");
+      navigateFn!("/databases/aeo/citations");
     });
     await flushTicks(6);
 
@@ -1016,7 +1017,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
       return null;
     }
 
-    window.history.replaceState(null, "", "/records/connectors");
+    window.history.replaceState(null, "", "/databases/connectors");
     await act(async () => {
       root.render(
         <QueryClientProvider client={queryClient}>
@@ -1024,7 +1025,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
             <LocationObserver />
             <NavHarness />
             <Routes>
-              <Route path="/records/:path" element={<RecordDatabaseDetail databasePath="connectors" />} />
+              <Route path="/databases/:path" element={<RecordDatabaseDetail databasePath="connectors" />} />
             </Routes>
           </BrowserRouter>
         </QueryClientProvider>,
@@ -1123,7 +1124,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
       nextCursor: null,
     });
 
-    await renderDatabasePage("/records/connectors?view=table");
+    await renderDatabasePage("/databases/connectors?view=table");
     expect(latestSearch).toBe("?view=table");
     expect(findTitleHeader()?.getAttribute("aria-sort")).toBe("none");
 
@@ -1252,13 +1253,13 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
         <QueryClientProvider client={queryClient}>
           <MemoryRouter
             initialEntries={[
-              `/records/marketing/assets?filter=${encodeURIComponent(`campaign:eq:${campaignId}`)}`,
+              `/databases/marketing/assets?filter=${encodeURIComponent(`campaign:eq:${campaignId}`)}`,
             ]}
           >
             <LocationObserver />
             <Routes>
               <Route
-                path="/records/*"
+                path="/databases/*"
                 element={<RecordDatabaseDetail databasePath="marketing/assets" />}
               />
             </Routes>
@@ -1378,12 +1379,12 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
         <QueryClientProvider client={queryClient}>
           <MemoryRouter
             initialEntries={[
-              `/records/marketing/assets?filter=${encodeURIComponent(`campaign:eq:${campaignId}`)}`,
+              `/databases/marketing/assets?filter=${encodeURIComponent(`campaign:eq:${campaignId}`)}`,
             ]}
           >
             <Routes>
               <Route
-                path="/records/*"
+                path="/databases/*"
                 element={<RecordDatabaseDetail databasePath="marketing/assets" />}
               />
             </Routes>
@@ -1464,7 +1465,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
               <LocationObserver />
               <Routes>
                 <Route
-                  path="/records/*"
+                  path="/databases/*"
                   element={<RecordDatabaseDetail databasePath="marketing/assets" />}
                 />
               </Routes>
@@ -1476,7 +1477,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
     };
 
     await mountAt(
-      `/records/marketing/assets?view=${readyView.id}&filter=${encodeURIComponent(`campaign:eq:${campaignId}`)}`,
+      `/databases/marketing/assets?view=${readyView.id}&filter=${encodeURIComponent(`campaign:eq:${campaignId}`)}`,
     );
 
     // Remove the saved-view "Status" filter while the campaign URL filter is active
@@ -1496,7 +1497,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
     expect(mockRecordsApi.updateView).not.toHaveBeenCalled();
 
     // Remount (simulate reload/share of the updated URL): Status filter stays removed
-    const sharedUrl = `/records/marketing/assets${latestSearch}`;
+    const sharedUrl = `/databases/marketing/assets${latestSearch}`;
     await act(async () => {
       root.unmount();
     });
@@ -1525,13 +1526,13 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
         <QueryClientProvider client={queryClient}>
           <MemoryRouter
             initialEntries={[
-              `/records/marketing/assets?ids=${idA},${idB}&filter=${encodeURIComponent(`recordId:in:${idB},${idC}`)}&filter=${encodeURIComponent("title:contains:launch")}`,
+              `/databases/marketing/assets?ids=${idA},${idB}&filter=${encodeURIComponent(`recordId:in:${idB},${idC}`)}&filter=${encodeURIComponent("title:contains:launch")}`,
             ]}
           >
             <LocationObserver />
             <Routes>
               <Route
-                path="/records/*"
+                path="/databases/*"
                 element={<RecordDatabaseDetail databasePath="marketing/assets" />}
               />
             </Routes>

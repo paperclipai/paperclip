@@ -47,6 +47,8 @@ export type InternalSetupState = ChatEndpointSetupState & {
   photonIntakeAfter?: string;
   photonExternalSubject?: string;
   runtimeGeneration?: number;
+  /** SHA-256 hex digest of the verified Telegram webhook secret_token; never exposed in public APIs. */
+  webhookSecretSha256?: string | null;
   /** Binds pre-install URL verification to the signing secret later configured. */
   slackVerificationSigningFingerprint?: string;
 
@@ -91,6 +93,7 @@ export type VerifiedProviderIdentity = {
   botExternalId?: string | null;
   botUsername?: string | null;
   botLabel?: string | null;
+  canReadAllGroupMessages?: boolean;
 };
 
 export type PreparedProviderInventory = {

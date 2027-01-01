@@ -369,6 +369,37 @@ describe("list editing plugin (real Lexical)", () => {
     }
   });
 
+  it("lifts the only item of a top-level list into a paragraph without corrupting the editor state", () => {
+    const harness = createRichListEditor("enter");
+    try {
+      seedList(harness.editor, "bullet", ["only"], 0, 2);
+
+      const shiftTab = harness.pressShiftTab();
+      expect(shiftTab.defaultPrevented).toBe(true);
+      expect(serializeTree(harness.editor)).toEqual([{ type: "paragraph", text: "only" }]);
+      harness.editor.getEditorState().read(() => {
+        const selection = $getSelection();
+        expect($isRangeSelection(selection)).toBe(true);
+        if ($isRangeSelection(selection)) {
+          expect(selection.anchor.getNode().getTextContent()).toBe("only");
+          expect(selection.anchor.offset).toBe(2);
+        }
+      });
+
+      harness.typeText("!");
+      expect(serializeTree(harness.editor)).toEqual([{ type: "paragraph", text: "on!ly" }]);
+
+      seedList(harness.editor, "number", [""], 0);
+      const event = new KeyboardEvent("keydown", { cancelable: true, key: "Tab", shiftKey: true });
+      expect(harness.editor.dispatchCommand(KEY_TAB_COMMAND, event)).toBe(true);
+      expect(event.defaultPrevented).toBe(true);
+      harness.typeText("ok");
+      expect(serializeTree(harness.editor)).toEqual([{ type: "paragraph", text: "ok" }]);
+    } finally {
+      harness.cleanup();
+    }
+  });
+
   it("prevents Tab from inserting a tab character or creating an orphan nested list on the first item", () => {
     const harness = createRichListEditor("enter");
     try {

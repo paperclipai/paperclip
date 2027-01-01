@@ -63,7 +63,9 @@ pub(super) fn reports_no_live_background_tasks(payload: &Value) -> bool {
 
 impl AcpxProviderSession {
     pub fn can_continue_after_turn(&self) -> bool {
-        self.config.agent == "claude" && self.quiet_turn_observed && self.can_restart_after_turn()
+        self.config.mode.as_deref() != Some("swarm")
+            && self.quiet_turn_observed
+            && self.can_restart_after_turn()
     }
 
     pub fn continue_after_quiet_turn(&mut self) -> bool {
@@ -75,6 +77,28 @@ impl AcpxProviderSession {
 
     pub fn continues_in_process(&self) -> bool {
         self.continues_in_process
+    }
+
+    pub fn has_prepared_generation(&self) -> bool {
+        self.prepared_generation.is_some()
+    }
+
+    pub(crate) fn can_rebind_in_process(&self) -> bool {
+        self.generation_has_run_turn
+            && self.config.mode.as_deref() != Some("swarm")
+            && (self.continues_in_process || self.can_continue_after_turn())
+            && !self.closed
+            && self.failure.is_none()
+            && !self.transport_terminated
+            && !self.runtime_retired
+            && self.config.candidate_admission.is_none()
+            && self.state.active_turn_id().is_none()
+            && !self.state.has_pending_requests()
+            && !self.state.has_pending_tools()
+            && !self.has_held_tool_rejections()
+            && !self.state.settled_turn_identity_capacity_reached()
+            && !self.tool_bridge.replay_history_blocks_admission()
+            && !self.reserved_tool_bridge.replay_history_blocks_admission()
     }
 
     pub fn turn_start_replaced_provider(&self) -> bool {
@@ -109,7 +133,7 @@ impl AcpxProviderSession {
     }
 
     pub fn awaits_run_rebind(&self) -> bool {
-        self.prepared_generation.is_some()
+        self.prepared_generation.is_some() || self.can_rebind_in_process()
     }
 
     pub fn awaits_next_turn(&self) -> bool {
@@ -176,6 +200,17 @@ impl AcpxProviderSession {
                 "ACPX provider is not at a reusable generation boundary",
             ));
         }
+        if self.can_rebind_in_process() && self.background_work_is_quiet() {
+            if let Err(error) = self.verify_dormant_session() {
+                return Err(self.fail_closed(error));
+            }
+            self.continues_in_process = true;
+            self.completed_turn_observed = false;
+            self.prepared_generation = Some(generation_digest(&self.config));
+            return Ok(false);
+        }
+        self.continues_in_process = false;
+        self.quiet_turn_observed = false;
         let restarted = self.generation_has_run_turn;
         if restarted {
             self.restart_after_turn(Some(deadline))?;
@@ -193,31 +228,67 @@ impl AcpxProviderSession {
         &mut self,
         next: &AcpxProviderSessionConfig,
     ) -> Result<bool, LocalRunnerError> {
-        let Some(prepared) = self.prepared_generation.as_ref() else {
-            return Ok(false);
-        };
         if self.closed
             || self.failure.is_some()
             || self.transport_terminated
             || self.runtime_retired
-            || self.generation_has_run_turn
+            || self.config.candidate_admission.is_some()
+            || next.candidate_admission.is_some()
             || self.state.active_turn_id().is_some()
             || self.state.has_pending_requests()
+            || self.state.has_pending_tools()
+            || self.has_held_tool_rejections()
             || next.run_id == self.config.run_id
             || next.expected_identity.as_ref() != Some(&self.identity)
-            || &generation_digest(next) != prepared
             || next.validate().is_err()
         {
             return Ok(false);
         }
-        let state = AcpxProviderState::new(&next.run_id)?;
-        let mut tool_bridge = ProviderToolBridge::default();
-        tool_bridge
-            .prepare(next.tool_set.clone())
-            .map_err(|error| {
-                LocalRunnerError::invalid(format!("ACPX authorized tools are invalid: {error}"))
-            })?;
-        let reserved_tool_bridge = reserved_terminal_tool_bridge()?;
+        let rebind_in_process = self.generation_has_run_turn;
+        let expected_digest = if rebind_in_process {
+            if !self.can_rebind_in_process() {
+                return Ok(false);
+            }
+            self.prepared_generation
+                .clone()
+                .unwrap_or_else(|| generation_digest(&self.config))
+        } else {
+            let Some(prepared) = self.prepared_generation.clone() else {
+                return Ok(false);
+            };
+            prepared
+        };
+        if generation_digest(next) != expected_digest {
+            return Ok(false);
+        }
+        if rebind_in_process && !self.background_work_is_quiet() {
+            return Ok(false);
+        }
+        let (state, tool_bridge, reserved_tool_bridge) = if rebind_in_process {
+            let mut next_state = self.state.clone();
+            next_state.rebind_run(&next.run_id)?;
+            let mut next_tool_bridge = self.tool_bridge.clone();
+            next_tool_bridge
+                .prepare(next.tool_set.clone())
+                .map_err(|error| {
+                    LocalRunnerError::invalid(format!("ACPX authorized tools are invalid: {error}"))
+                })?;
+            (
+                next_state,
+                next_tool_bridge,
+                self.reserved_tool_bridge.clone(),
+            )
+        } else {
+            let state = AcpxProviderState::new(&next.run_id)?;
+            let mut tool_bridge = ProviderToolBridge::default();
+            tool_bridge
+                .prepare(next.tool_set.clone())
+                .map_err(|error| {
+                    LocalRunnerError::invalid(format!("ACPX authorized tools are invalid: {error}"))
+                })?;
+            let reserved_tool_bridge = reserved_terminal_tool_bridge()?;
+            (state, tool_bridge, reserved_tool_bridge)
+        };
         let previous_run_id = self.config.run_id.clone();
         let attached = match self.transport.request(
             GeneratedAcpxSidecarCommand::RunAttach,
@@ -251,8 +322,14 @@ impl AcpxProviderSession {
         self.config = next.clone();
         self.catalog_revision = next.catalog_revision;
         self.working_directory = next.working_directory.clone();
+        self.run_result_reported = None;
+        self.cancelled_turn_id = None;
+        self.provider_turn_offer = None;
         self.restarted_after_turn_from = None;
         self.prepared_generation = None;
+        if rebind_in_process {
+            self.continues_in_process = true;
+        }
         if let Err(error) = self.verify_dormant_session() {
             return Err(self.fail_closed(error));
         }

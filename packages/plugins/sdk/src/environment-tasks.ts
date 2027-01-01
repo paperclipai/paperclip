@@ -58,12 +58,43 @@ export const environmentTaskConfiguredEnvironmentSchema = z.record(
 });
 export type PluginEnvironmentTaskConfiguredEnvironment = z.infer<typeof environmentTaskConfiguredEnvironmentSchema>;
 
+const PI_SINGLE_CREDENTIAL_ENV_KEYS = [
+  "OPENROUTER_API_KEY",
+  "OPENAI_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_OAUTH_TOKEN",
+  "GEMINI_API_KEY",
+  "GOOGLE_CLOUD_API_KEY",
+  "XAI_API_KEY",
+  "GROQ_API_KEY",
+  "AZURE_OPENAI_API_KEY",
+  "AWS_BEARER_TOKEN_BEDROCK",
+  "MISTRAL_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "CEREBRAS_API_KEY",
+  "FIREWORKS_API_KEY",
+  "TOGETHER_API_KEY",
+  "MOONSHOT_API_KEY",
+  "KIMI_API_KEY",
+  "COPILOT_GITHUB_TOKEN",
+  "OPENCODE_API_KEY",
+  "HF_TOKEN",
+  "NVIDIA_API_KEY",
+  "AI_GATEWAY_API_KEY",
+  "BASETEN_API_KEY",
+  "CLOUDFLARE_API_KEY",
+  "MINIMAX_API_KEY",
+  "ZAI_API_KEY",
+] as const;
+
 export const ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS = {
   grok: [["XAI_API_KEY"]],
   copilot: [["COPILOT_GITHUB_TOKEN"]],
   opencode: [
     ["OPENROUTER_API_KEY"],
     ["PAPERCLIP_AI_PROVIDER_URL", "PAPERCLIP_AI_PROVIDER_KEY"],
+    ["PAPERCLIP_AI_PROXY_BASE_URL", "PAPERCLIP_AI_PROXY_TOKEN"],
     ["PAPERCLIP_OPENROUTER_PROXY_URL", "PAPERCLIP_OPENROUTER_PROXY_TOKEN"],
     ["GEMINI_API_KEY"],
     ["GOOGLE_GENERATIVE_AI_API_KEY"],
@@ -75,6 +106,17 @@ export const ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS = {
     ["OPENCODE_API_KEY"],
   ],
   antigravity: [["GEMINI_API_KEY"], ["PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET"]],
+  pi: [
+    ...PI_SINGLE_CREDENTIAL_ENV_KEYS.map(key => [key] as const),
+    ...PI_SINGLE_CREDENTIAL_ENV_KEYS.map(key => [key, "PAPERCLIP_PI_PROVIDERS"] as const),
+    ["PAPERCLIP_PI_PROVIDERS"],
+  ],
+  cursor: [
+    ["CURSOR_API_KEY"],
+    ["CURSOR_AUTH_TOKEN"],
+    ["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"],
+  ],
+  kimi: [["KIMI_API_KEY"]],
 } as const satisfies Record<string, readonly (readonly string[])[]>;
 export type PluginEnvironmentTaskCredentialProvider = keyof typeof ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS;
 const providerNames = Object.keys(ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS) as [PluginEnvironmentTaskCredentialProvider, ...PluginEnvironmentTaskCredentialProvider[]];
@@ -139,7 +181,7 @@ export type PluginEnvironmentTaskAssets = z.infer<typeof environmentTaskAssetsSc
 export const environmentRunnerLaunchRequirementsSchema = z.object({
   schema: z.literal("paperclip.runner.launch-requirements.v1"),
   identity: durableIdentity,
-  provider: z.enum(["codex", "opencode", "acpx", "claude_managed", "aws_agentcore", "openai_dot", "grok_bot", "muse"]),
+  provider: z.enum(["codex", "opencode", "acpx", "claude_managed", "aws_agentcore", "openai_dot", "grok_bot", "claude_duet", "muse"]),
   model: z.string().min(1).nullable(), instructions: z.string().max(1024 * 1024),
   /** During prepare, roots are readable on the worker host except for explicitly offered package slots. */
   runtimeContext: z.record(z.string(), z.unknown()).nullable(),
@@ -262,7 +304,9 @@ const runnerArtifact = z.object({ version: z.string().min(1), digest: z.string()
 export const environmentTaskResultSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("missing_skill_packages"), taskId: providerId,
     missing: z.array(z.number().int().nonnegative()).nonempty() }).strict(),
-  z.object({ kind: z.literal("accepted"), taskId: providerId }).strict(),
+  z.object({ kind: z.literal("accepted"), taskId: providerId,
+    /** Diagnostic only. The effective workspace of this submission. */
+    worktreeState: z.enum(["created", "reused", "none", "recovery"]).optional() }).strict(),
   z.object({ kind: z.literal("admission_rejected"), taskId: providerId,
     reason: z.enum(["session_state_unavailable", "account_binding_mismatch"]) }).strict(),
   z.object({ kind: z.literal("released"), taskId: providerId }).strict(),
@@ -326,6 +370,7 @@ export const environmentTaskResultSchema = z.discriminatedUnion("kind", [
     preparationStopped: z.boolean().optional(),
     /** The provider retains this task's recoverable session state for a later launch. */
     sessionStateAvailable: z.boolean().optional(),
+    errorCode: identifier.optional(),
   }).strict(),
   z.object({
     kind: z.literal("connection"), taskId: providerId,
@@ -370,6 +415,7 @@ export interface PluginEnvironmentTaskParams extends Omit<PluginEnvironmentDrive
   fresh?: import("./workspace-provider.js").PluginFreshWorkspace;
   operation: PluginEnvironmentTaskOperation;
   executionContextSupported?: 1;
+  statusErrorCodeSupported?: 1;
   executionContext?: PluginEnvironmentTaskExecutionContext;
 }
 

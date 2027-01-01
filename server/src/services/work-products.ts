@@ -1,8 +1,9 @@
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyApprovalQueueWork } from "./approval-work-notifications.js";
-import { and, desc, eq, inArray, or } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { preparedStatement, supportsPreparedStatements } from "./prepared-statements.js";
 import { executionWorkspaces, heartbeatRunEvents, issues, issueWorkProducts, workspaceRuntimeServices } from "@paperclipai/db";
 import type { IssueWorkProduct } from "@paperclipai/shared";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
@@ -107,6 +108,7 @@ export async function refreshPullRequestWorkProductMetadata(
   return await Promise.all(products.map(async (product) => {
     if (product.type !== "pull_request") return product;
     const metadata = product.metadata ?? {};
+    if (metadata.state === "merged") return product;
     const repo = typeof metadata.repo === "string" ? metadata.repo
       : typeof metadata.repository === "string" ? metadata.repository : null;
     const number = nonNegativeInteger(metadata.number);
@@ -254,6 +256,55 @@ function runtimeServiceJoinCondition() {
   );
 }
 
+const listPullRequestsForIssuesStatement = preparedStatement((db: Db) =>
+  db
+    .select()
+    .from(issueWorkProducts)
+    .where(and(
+      eq(issueWorkProducts.companyId, sql.placeholder("companyId")),
+      sql`${issueWorkProducts.issueId} = any(${sql.placeholder("issueIds")}::uuid[])`,
+      eq(issueWorkProducts.type, "pull_request"),
+    ))
+    .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt))
+    .prepare("issue_work_products_list_prs_for_issues"),
+);
+
+const listWorkProductsForIssuesStatement = preparedStatement((db: Db) =>
+  db
+    .select(workProductWithRuntimeServiceSelect)
+    .from(issueWorkProducts)
+    .leftJoin(workspaceRuntimeServices, runtimeServiceJoinCondition())
+    .where(and(
+      eq(issueWorkProducts.companyId, sql.placeholder("companyId")),
+      sql`${issueWorkProducts.issueId} = any(${sql.placeholder("issueIds")}::uuid[])`,
+    ))
+    .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt))
+    .prepare("issue_work_products_list_for_issues"),
+);
+
+const listWorkProductsForIssueWithCompanyStatement = preparedStatement((db: Db) =>
+  db
+    .select(workProductWithRuntimeServiceSelect)
+    .from(issueWorkProducts)
+    .leftJoin(workspaceRuntimeServices, runtimeServiceJoinCondition())
+    .where(and(
+      eq(issueWorkProducts.companyId, sql.placeholder("companyId")),
+      eq(issueWorkProducts.issueId, sql.placeholder("issueId")),
+    ))
+    .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt))
+    .prepare("issue_work_products_list_for_issue_company"),
+);
+
+const listWorkProductsForIssueStatement = preparedStatement((db: Db) =>
+  db
+    .select(workProductWithRuntimeServiceSelect)
+    .from(issueWorkProducts)
+    .leftJoin(workspaceRuntimeServices, runtimeServiceJoinCondition())
+    .where(eq(issueWorkProducts.issueId, sql.placeholder("issueId")))
+    .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt))
+    .prepare("issue_work_products_list_for_issue"),
+);
+
 export function workProductService(
   db: Db,
   opts: {
@@ -267,15 +318,17 @@ export function workProductService(
     listPullRequestsForIssues: async (companyId: string, issueIds: string[]) => {
       const byIssue = new Map<string, IssueWorkProduct[]>(issueIds.map((id) => [id, []]));
       if (byIssue.size === 0) return byIssue;
-      const rows = await db
-        .select()
-        .from(issueWorkProducts)
-        .where(and(
-          eq(issueWorkProducts.companyId, companyId),
-          inArray(issueWorkProducts.issueId, issueIds),
-          eq(issueWorkProducts.type, "pull_request"),
-        ))
-        .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt));
+      const rows = supportsPreparedStatements(db)
+        ? await listPullRequestsForIssuesStatement(db).execute({ companyId, issueIds })
+        : await db
+          .select()
+          .from(issueWorkProducts)
+          .where(and(
+            eq(issueWorkProducts.companyId, companyId),
+            inArray(issueWorkProducts.issueId, issueIds),
+            eq(issueWorkProducts.type, "pull_request"),
+          ))
+          .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt));
       for (const row of rows) {
         byIssue.get(row.issueId)?.push(toIssueWorkProduct(row));
       }
@@ -286,15 +339,18 @@ export function workProductService(
       const uniqueIds = [...new Set(issueIds)];
       const byIssue = new Map<string, IssueWorkProduct[]>(uniqueIds.map((id) => [id, []]));
       if (uniqueIds.length === 0) return byIssue;
-      const rows = await retryIdempotentDatabaseOperation(() => db
-        .select(workProductWithRuntimeServiceSelect)
-        .from(issueWorkProducts)
-        .leftJoin(workspaceRuntimeServices, runtimeServiceJoinCondition())
-        .where(and(
-          eq(issueWorkProducts.companyId, companyId),
-          inArray(issueWorkProducts.issueId, uniqueIds),
-        ))
-        .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt)));
+      const rows = await retryIdempotentDatabaseOperation(() =>
+        supportsPreparedStatements(db)
+          ? listWorkProductsForIssuesStatement(db).execute({ companyId, issueIds: uniqueIds })
+          : db
+            .select(workProductWithRuntimeServiceSelect)
+            .from(issueWorkProducts)
+            .leftJoin(workspaceRuntimeServices, runtimeServiceJoinCondition())
+            .where(and(
+              eq(issueWorkProducts.companyId, companyId),
+              inArray(issueWorkProducts.issueId, uniqueIds),
+            ))
+            .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt)));
       const reconciled = reconcileJoinedWorkProductRows(rows);
       for (const product of reconciled) {
         byIssue.get(product.issueId)?.push(product);
@@ -308,14 +364,19 @@ export function workProductService(
     ) => {
       // The select is read-only, so a dropped or timed-out pooled connection
       // can replay it. The pull-request refresh is not replayed.
-      const rows = await retryIdempotentDatabaseOperation(() => db
-        .select(workProductWithRuntimeServiceSelect)
-        .from(issueWorkProducts)
-        .leftJoin(workspaceRuntimeServices, runtimeServiceJoinCondition())
-        .where(options.companyId
-          ? and(eq(issueWorkProducts.companyId, options.companyId), eq(issueWorkProducts.issueId, issueId))
-          : eq(issueWorkProducts.issueId, issueId))
-        .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt)));
+      const rows = await retryIdempotentDatabaseOperation(() =>
+        supportsPreparedStatements(db)
+          ? (options.companyId
+            ? listWorkProductsForIssueWithCompanyStatement(db).execute({ companyId: options.companyId, issueId })
+            : listWorkProductsForIssueStatement(db).execute({ issueId }))
+          : db
+            .select(workProductWithRuntimeServiceSelect)
+            .from(issueWorkProducts)
+            .leftJoin(workspaceRuntimeServices, runtimeServiceJoinCondition())
+            .where(options.companyId
+              ? and(eq(issueWorkProducts.companyId, options.companyId), eq(issueWorkProducts.issueId, issueId))
+              : eq(issueWorkProducts.issueId, issueId))
+            .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt)));
       const reconciled = reconcileJoinedWorkProductRows(rows);
       return options.refreshPullRequests
         ? refreshPullRequestWorkProductMetadata(reconciled, resolvePullRequestDetails)

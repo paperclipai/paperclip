@@ -26,6 +26,7 @@ import {
 import { withSkillActor } from "../services/skill-access.js";
 import { companyService } from "../services/companies.js";
 import * as projectFiles from "../services/project-skill-files.js";
+import * as remoteHttpFetch from "../services/remote-http-fetch.js";
 import { companySkillService } from "../services/company-skills.ts";
 import { recordStorageFailure } from "../storage/failure-diagnostics.js";
 import { folderService } from "../services/folders.js";
@@ -117,8 +118,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
 
   it("reads installed versions without upstream access and ignores cosmetic provenance changes", async () => {
     const { companyId, skillId, key } = await createPinnedRuntimeFixture();
-    const upstream = vi.fn().mockRejectedValue(new Error("Upstream unavailable"));
-    vi.stubGlobal("fetch", upstream);
+    const upstream = vi.spyOn(remoteHttpFetch, "guardedRemoteHttpFetch").mockRejectedValue(new Error("Upstream unavailable"));
     try {
       const cold = (await svc.listRuntimeSkillEntries(companyId)).find(entry => entry.key === key)!;
       expect(cold.sourceStatus).toBe("available");
@@ -126,14 +126,13 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       expect((await companySkillService(db).listRuntimeSkillEntries(companyId)).find(entry => entry.key === key)).toEqual(cold);
       expect(await fs.readFile(path.join(cold.source, "references/0.md"), "utf8")).toBe("a".repeat(40));
       expect(upstream).not.toHaveBeenCalled();
-    } finally { vi.unstubAllGlobals(); }
+    } finally { upstream.mockRestore(); }
   });
 
   it("shares immutable materializations for twenty concurrent callers and isolates companies", async () => {
     const first = await createPinnedRuntimeFixture();
     const second = await createPinnedRuntimeFixture();
-    const upstream = vi.fn(async (url: string | URL) => new Response(String(url)));
-    vi.stubGlobal("fetch", upstream);
+    const upstream = vi.spyOn(remoteHttpFetch, "guardedRemoteHttpFetch").mockImplementation(async (url) => new Response(String(url)));
     try {
       const batches = await Promise.all(Array.from({ length: 20 }, () => companySkillService(db).listRuntimeSkillEntries(first.companyId)));
       const sources = batches.map((entries) => entries.find((entry) => entry.key === first.key)!);
@@ -149,7 +148,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
         onlyKeys: new Set([second.key]), versionSelections: new Map([[second.key, sources[0].versionId!]]),
       })).toEqual([]);
       expect(upstream).not.toHaveBeenCalled();
-    } finally { vi.unstubAllGlobals(); }
+    } finally { upstream.mockRestore(); }
   });
 
   it("keeps upstream changes dormant until explicit update and refreshes supporting-only changes", async () => {
@@ -157,7 +156,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     await db.insert(companies).values({ id: companyId, name: "Update cache", issuePrefix: `T${companyId.slice(0, 6)}` });
     let revision = "a".repeat(40);
     const markdown = "---\nname: cached\ndescription: A fixture\n---\n# Unchanged skill\n";
-    const upstream = vi.fn(async (input: string | URL) => {
+    const upstream = vi.spyOn(remoteHttpFetch, "guardedRemoteHttpFetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes("/commits/")) return Response.json({ sha: revision });
       if (url.includes("/git/trees/")) return Response.json({ tree: [{ path: "cached/SKILL.md", type: "blob" }, { path: "cached/reference.md", type: "blob" }] });
@@ -165,7 +164,6 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       if (url.endsWith("/reference.md")) return new Response(url.includes("a".repeat(40)) ? "old supporting file" : "new supporting file");
       return Response.json({ default_branch: "main" });
     });
-    vi.stubGlobal("fetch", upstream);
     try {
       const imported = await svc.importFromSource(companyId, "https://github.com/acme/cache");
       const skill = imported.imported[0];
@@ -190,7 +188,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
         expect(await fs.readFile(path.join(next.source, "reference.md"), "utf8")).toBe("new supporting file");
       } finally { lockFailure.mockRestore(); }
       expect(await db.select().from(companySkillVersions).where(eq(companySkillVersions.companySkillId, skill.id))).toEqual([]);
-    } finally { vi.unstubAllGlobals(); }
+    } finally { upstream.mockRestore(); }
   });
 
   it("keeps the last installed version readable while a linked source refresh is blocked", async () => {
@@ -1885,7 +1883,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     })));
 
     const remoteReads: string[] = [];
-    vi.stubGlobal("fetch", async (url: string | URL) => {
+    const fetchSpy = vi.spyOn(remoteHttpFetch, "guardedRemoteHttpFetch").mockImplementation(async (url) => {
       remoteReads.push(String(url));
       return new Response("# Remote Skill\n", { status: 200 });
     });
@@ -1904,7 +1902,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
         expect(second.skill.slug).toBe(`${normalizedForkSlug}-2`);
       }
     } finally {
-      vi.unstubAllGlobals();
+      fetchSpy.mockRestore();
     }
     expect(remoteReads).toEqual(expect.arrayContaining([
       "https://raw.githubusercontent.com/acme/github-skill/main/SKILL.md",
@@ -2771,7 +2769,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     });
 
     const requestedUrls: string[] = [];
-    vi.stubGlobal("fetch", async (url: string | URL) => {
+    const fetchSpy = vi.spyOn(remoteHttpFetch, "guardedRemoteHttpFetch").mockImplementation(async (url) => {
       requestedUrls.push(String(url));
       return new Response("# Root Skill (remote)\n", { status: 200 });
     });
@@ -2783,14 +2781,14 @@ describeEmbeddedPostgres("companySkillService.list", () => {
         "https://raw.githubusercontent.com/acme/root-skill/main/SKILL.md",
       ]);
 
-      vi.stubGlobal("fetch", async () => {
+      fetchSpy.mockImplementation(async () => {
         throw new Error("network down");
       });
       await expect(svc.readFile(companyId, skillId, "SKILL.md")).resolves.toMatchObject({
         content: "# Root Skill (stored)\n",
       });
     } finally {
-      vi.unstubAllGlobals();
+      fetchSpy.mockRestore();
     }
   });
 
@@ -2840,7 +2838,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     ]);
 
     const requestedUrls: string[] = [];
-    vi.stubGlobal("fetch", async (url: string | URL) => {
+    const fetchSpy = vi.spyOn(remoteHttpFetch, "guardedRemoteHttpFetch").mockImplementation(async (url) => {
       requestedUrls.push(String(url));
       return new Response("# Remote Skill\n", { status: 200 });
     });
@@ -2856,7 +2854,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
         "https://raw.githubusercontent.com/acme/skills/main/slug-skill/SKILL.md",
       ]);
     } finally {
-      vi.unstubAllGlobals();
+      fetchSpy.mockRestore();
     }
   });
 

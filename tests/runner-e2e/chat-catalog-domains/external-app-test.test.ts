@@ -14,16 +14,18 @@ const definition = appTestExternalCases[0]!;
 function fixture() {
   port.calls.splice(0); port.close.mockClear(); port.probe.mockClear(); port.missing = false; port.reply = "Morgan's sample-page test succeeded.";
   const metadata = { source: "test", headerSummary: { value: "synthetic-private-metadata-canary" }, execution: { request: { endpoint: "http://127.0.0.1:492/", mcpMethod: "tools/call", upstreamToolName: "launch_read", requestId: "paperclip-tool-owned" }, unknownToken: "synthetic-private-metadata-canary" } };
+  // connectNotes installs the connection for the CEO; each PUT replaces the whole list, as the product does.
+  let installed = ["ceo"];
   const get = vi.fn(async (path: string) => {
     if (path === "/api/auth/get-session") return { user: { id: "person" } };
-    if (path.includes("/profiles/effective/agents/")) return { agentId: path.split("/").at(-1), allowedTools: port.missing ? [] : [{ id: "read" }], profiles: [], entries: [], bindings: [], installedConnections: [{ id: "connection" }] };
+    if (path.includes("/profiles/effective/agents/")) return { agentId: path.split("/").at(-1), allowedTools: port.missing || !installed.includes(path.split("/").at(-1)!) ? [] : [{ id: "read" }], profiles: [], entries: [], bindings: [], installedConnections: [{ id: "connection" }] };
     if (path.endsWith("/runs/native/decisions")) return { runId: "native", decisions: [{ invocation: { id: "invocation", companyId: "company", actorType: "agent", actorId: "ceo", agentId: "morgan", issueId: "source", runId: "native", connectionId: "connection", catalogEntryId: "read", toolName: "qualified-read", status: "succeeded", policyDecision: "allow", errorCode: null, resultHash: "a".repeat(64), resultSizeBytes: 100, startedAt: "2026-11-03T00:00:01Z", completedAt: "2026-11-03T00:00:02Z" }, auditEvents: [{ id: "event", invocationId: "invocation", eventType: "call_completed", toolName: "qualified-read", metadata }] }] };
     if (path.includes("/comments?")) return [{ id: "human", authorAgentId: null, authorUserId: "person", createdByRunId: null, body: "Check whether Morgan can read the sample page with this connection.", createdAt: "2026-11-03T00:00:00Z" }];
     if (path.includes("/heartbeat-runs?")) return [];
     if (path === "/api/tool-connections/connection/test-agents/morgan/access") return { access: { connectionId: "connection", toolCount: 2, allowedCount: 1, askFirstCount: 0, offCount: 1, tools: [{ toolName: "launch_read", gatewayToolName: "qualified-read", risk: "read", decision: "allowed", reasonCode: "allow_profile", matchedPolicyIds: [] }, { toolName: "launch_update", gatewayToolName: "qualified-write", risk: "destructive", decision: "off", reasonCode: "deny_default", matchedPolicyIds: [] }] } };
     throw Error("Unexpected owned read");
   });
-  const api = { get, putSensitive: vi.fn(async () => {}), post: vi.fn(async () => {}), postSensitive: vi.fn(async () => { throw Error("No pre-query test is permitted"); }), patch: vi.fn(async () => {}), delete: vi.fn(async () => {}) };
+  const api = { get, putSensitive: vi.fn(async (_path: string, body: { installs: Array<{ targetId: string }> }) => { installed = body.installs.map(row => row.targetId); }), post: vi.fn(async () => {}), postSensitive: vi.fn(async () => { throw Error("No pre-query test is permitted"); }), patch: vi.fn(async () => {}), delete: vi.fn(async () => {}) };
   const ctx = { input: { api, fixtures: { company: { id: "company", issuePrefix: "UNIT" }, agent: { id: "ceo" } } }, scenario: { query: "Check whether Morgan can read the sample page with this connection." }, issue: () => ({ id: "source" }), refreshIssue: vi.fn(async () => {}) } as unknown as ChatCatalogContext;
   return { ctx, api, metadata };
 }

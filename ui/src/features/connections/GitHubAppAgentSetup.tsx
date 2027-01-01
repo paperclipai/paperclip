@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ChevronRight, ExternalLink, Loader2, Upload } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { ChevronRight, ExternalLink, Eye, EyeOff, KeyRound, Loader2, Upload, X } from "lucide-react";
 import type {
   AgentSetupGitHubAppResult,
   AgentSetupProgressHandoff,
@@ -104,6 +104,8 @@ export function GitHubAppAgentSetup({
   onSubmit,
 }: GitHubAppAgentSetupProps) {
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [showPrivateKey, setShowPrivateKey] = useState(false);
+  const [editingPrivateKey, setEditingPrivateKey] = useState(false);
   const [agentCredentialsReady, setAgentCredentialsReady] = useState(false);
   const [agentCredentialsError, setAgentCredentialsError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -134,6 +136,8 @@ export function GitHubAppAgentSetup({
         loadedRevision.current = revisionKey;
         setAgentCredentialsError(null);
         setAgentCredentialsReady(true);
+        setEditingPrivateKey(false);
+        setShowPrivateKey(false);
         onAppIdChange(result.appId);
         onInstallationIdChange(result.installationId ?? "");
         onPrivateKeyChange(result.privateKey);
@@ -294,34 +298,94 @@ export function GitHubAppAgentSetup({
                 <label htmlFor="github-app-private-key" className="text-sm font-medium text-foreground">
                   GitHub App Private Key (PEM)
                 </label>
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept=".pem,application/x-pem-file,text/plain"
-                  className="hidden"
-                  onChange={(event) => {
-                    void handlePemFile(event.target.files?.[0]);
-                    event.target.value = "";
-                  }}
-                />
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="h-7 text-xs"
-                  onClick={() => fileInputRef.current?.click()}
-                >
-                  <Upload className="mr-1.5 h-3 w-3" />
-                  Load .pem file
-                </Button>
+                <div className="flex items-center gap-1.5">
+                  {privateKey.trim() ? (
+                    <>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 px-2 text-xs text-muted-foreground"
+                        aria-label={showPrivateKey ? "Hide private key" : "Show private key"}
+                        onClick={() => setShowPrivateKey((prev) => !prev)}
+                      >
+                        {showPrivateKey ? <EyeOff className="mr-1 h-3 w-3" /> : <Eye className="mr-1 h-3 w-3" />}
+                        {showPrivateKey ? "Hide" : "Show"}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 px-2 text-xs text-muted-foreground"
+                        aria-label="Clear private key"
+                        onClick={() => {
+                          setShowPrivateKey(false);
+                          setEditingPrivateKey(false);
+                          onPrivateKeyChange("");
+                        }}
+                      >
+                        <X className="mr-1 h-3 w-3" />
+                        Clear
+                      </Button>
+                    </>
+                  ) : null}
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".pem,application/x-pem-file,text/plain"
+                    className="hidden"
+                    onChange={(event) => {
+                      setShowPrivateKey(false);
+                      setEditingPrivateKey(false);
+                      void handlePemFile(event.target.files?.[0]);
+                      event.target.value = "";
+                    }}
+                  />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7 text-xs"
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    <Upload className="mr-1.5 h-3 w-3" />
+                    Load .pem file
+                  </Button>
+                </div>
               </div>
-              <Textarea
-                id="github-app-private-key"
-                value={privateKey}
-                onChange={(event) => onPrivateKeyChange(event.target.value)}
-                placeholder={"-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----"}
-                className="mt-1.5 min-h-28 font-mono text-xs"
-              />
+              {privateKey.trim() && !showPrivateKey && !editingPrivateKey ? (
+                <div className="mt-1.5 flex h-24 items-center gap-2 rounded-md border border-input bg-muted/40 px-3 text-xs">
+                  <KeyRound className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                  <input
+                    id="github-app-private-key"
+                    type="password"
+                    readOnly
+                    value="••••••••••••••••••••••••••••••••"
+                    aria-label="GitHub App Private Key (PEM)"
+                    className="w-full bg-transparent font-mono text-xs text-foreground outline-none"
+                  />
+                  <span className="shrink-0 text-xs text-muted-foreground">
+                    PEM key loaded
+                  </span>
+                </div>
+              ) : (
+                <Textarea
+                  id="github-app-private-key"
+                  value={privateKey}
+                  onFocus={() => setEditingPrivateKey(true)}
+                  onBlur={() => setEditingPrivateKey(false)}
+                  onChange={(event) => onPrivateKeyChange(event.target.value)}
+                  placeholder={"Paste PEM private key or click Load .pem file"}
+                  autoComplete="off"
+                  spellCheck={false}
+                  style={
+                    showPrivateKey
+                      ? undefined
+                      : ({ WebkitTextSecurity: "disc" } as CSSProperties)
+                  }
+                  className="mt-1.5 h-24 resize-none font-mono text-xs"
+                />
+              )}
               <p className="mt-1.5 text-xs text-muted-foreground">
                 Stored encrypted in the Paperclip vault. Paperclip mints short-lived 1-hour installation tokens server-side and never exposes the key or raw tokens to low-trust sandboxes.
               </p>

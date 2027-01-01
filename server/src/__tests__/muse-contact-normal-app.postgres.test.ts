@@ -82,7 +82,7 @@ describe.skipIf(!databaseUrl)("normal Muse contact verification failure, durable
       { message: "Sign in as a company operator to configure Muse.", code: "company_operator_required" },
       { message: "Missing permission: agents:create.", code: "agents_create_permission_missing" },
       { message: "Permission agents:create does not cover the requested scope.", code: "agents_create_scope_denied" },
-      { message: "Enable Muse and Paperclip Runner in experimental settings.", code: "muse_runner_disabled" },
+      { message: "Enable Muse in experimental settings.", code: "muse_runner_disabled" },
     ].find(value => parsed.success && value.message === parsed.data.error);
     return fixed ? { status, ...fixed }
       : { status, code: "unclassified_invitation_response", message: "Invitation response details withheld" };

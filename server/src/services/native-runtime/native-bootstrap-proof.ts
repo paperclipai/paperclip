@@ -153,7 +153,8 @@ export function runnerdStateHasNoProviderTurn(state: Record<string, unknown>): b
   return controlPlaneMatchesPreTurnShape(state, {
     commandAllowed: command => RUNNER_MAINTENANCE_COMMAND_TYPES.has(String(command.type)) ||
       (RUNNERD_BOOTSTRAP_COMMAND_TYPES.has(String(command.type)) &&
-        (command.status === "pending" || command.status === "completed")),
+        (command.status === "pending" || command.status === "completed")) ||
+      (command.type === "session.open" && command.status === "failed"),
     allowedEventTypes: SESSION_OPEN_EVENT_TYPES,
   });
 }
@@ -395,4 +396,35 @@ export function runnerdStateIsOpenedSessionBeforeTurn(
     return false;
   }
   return ids.every(({ id, group }) => options.processGone(id, group));
+}
+
+/**
+ * Prove from a `runner-state.json` journal that no turn command, provider
+ * turn event, pending terminal/cleanup fence, warm transition, or command
+ * compaction has occurred on that runner.
+ */
+export function runnerJournalProvesNoProviderTurn(
+  runnerJournal: Record<string, unknown>,
+  expected?: { runId?: string; normalizedSessionId?: string },
+): boolean {
+  if (runnerJournal.schema !== "paperclip.runner.durable.state.v1") return false;
+  if (expected?.runId && runnerJournal.runId !== expected.runId) return false;
+  if (expected?.normalizedSessionId && runnerJournal.normalizedSessionId !== expected.normalizedSessionId) return false;
+  if (!nonEmptyString(runnerJournal.runnerInstanceId) || !nonEmptyString(runnerJournal.environmentLeaseId)) {
+    return false;
+  }
+  if (runnerJournal.compactedCommandCount !== 0) return false;
+  if (runnerJournal.warmTransition != null || runnerJournal.completedWarmTransition != null) return false;
+  if (runnerJournal.pendingTerminalDelivery != null || runnerJournal.pendingProviderCleanup != null) return false;
+  if (!Array.isArray(runnerJournal.outbox)) return false;
+  if (!runnerJournal.outbox.map(record).every(event => preTurnEventIsSafe(event, PRE_TURN_EVENT_TYPES))) {
+    return false;
+  }
+  if (!runnerJournal.processedCommands || typeof runnerJournal.processedCommands !== "object"
+    || Array.isArray(runnerJournal.processedCommands)) {
+    return false;
+  }
+  return Object.values(record(runnerJournal.processedCommands)).map(record).every(command =>
+    RUNNERD_BOOTSTRAP_COMMAND_TYPES.has(String(command.commandType))
+    || RUNNER_MAINTENANCE_COMMAND_TYPES.has(String(command.commandType)));
 }

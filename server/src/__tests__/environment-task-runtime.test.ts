@@ -33,7 +33,7 @@ function database(value: ReturnType<typeof row> | null = row(), projectRows = [{
   const sets: Record<string, unknown>[] = [];
   const update: any = { set: (value: Record<string, unknown>) => { sets.push(value); return update; }, where: () => update,
     returning: async () => [{ id: leaseId, metadata: value?.lease.metadata, heartbeatRunId: value?.lease.heartbeatRunId }], then: (resolve: (value: unknown) => unknown) => Promise.resolve([]).then(resolve) };
-  const db = { select: () => query, update: () => update,
+  const db = { select: () => query, update: () => update, execute: async () => ({ rows: ownerRows }),
     transaction: vi.fn(async (write: (tx: Db) => Promise<unknown>) => write(db as unknown as Db)) };
   return { db: db as unknown as Db, query, sets, transaction: db.transaction };
 }
@@ -156,6 +156,39 @@ describe("plugin-provided Runner execution", () => {
     await expect(settleDispatchedEnvironmentTask(fixture.db, workers as never, { companyId: "company", id: leaseId }, { executionStopObserved: true })).resolves.toBe("completed");
     expect(operations).toEqual(preparationStopped ? ["status", "complete"] : ["status", "stop", "status", "complete"]);
   });
+  it("tells the plugin on every status call that the host accepts a provider errorCode", async () => {
+    const value = row();
+    Object.assign(value.lease.metadata, { runnerTaskDispatched: false,
+      runnerTaskStartupCleanup: { contextId: "startup", requiresPreparationStop: true } });
+    const fixture = database(value), workers = worker();
+    fixture.db.select = ((...args: unknown[]) => (database(value).db.select as (...values: unknown[]) => unknown)(...args)) as Db["select"];
+    Object.assign(workers, { drainStartup: vi.fn(async () => undefined) });
+    const statusParams: Record<string, unknown>[] = [];
+    workers.call.mockImplementation(async (...args: any[]) => {
+      if (args[2].operation.kind !== "status") return { kind: "accepted", taskId: "attempt-1" };
+      statusParams.push(args[2]);
+      return { kind: "status", taskId: "attempt-1", phase: "failed", exitCode: 1, errorCode: "task_root_checkin_failed",
+        executionStopped: true, preparationStopped: true };
+    });
+    await expect(settleDispatchedEnvironmentTask(fixture.db, workers as never, { companyId: "company", id: leaseId }, { executionStopObserved: true })).resolves.toBe("completed");
+    expect(statusParams.length).toBeGreaterThan(0);
+    for (const params of statusParams) expect(params).toMatchObject({ statusErrorCodeSupported: 1 });
+
+    const reused = row();
+    Object.assign(reused.lease.metadata, { runnerTaskReused: true });
+    const describeWorkers = worker();
+    const reusedStatusParams: Record<string, unknown>[] = [];
+    describeWorkers.call.mockImplementation(async (...args: any[]) => {
+      if (args[2].operation.kind === "status") {
+        reusedStatusParams.push(args[2]);
+        return { kind: "status", taskId: "attempt-1", phase: "running", executionStopped: false };
+      }
+      return { kind: "description", taskId: "attempt-1", runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` } };
+    });
+    await executeEnvironmentTask(database(reused).db, describeWorkers as never, { companyId: "company", leaseId, operation: { kind: "describe" } });
+    expect(reusedStatusParams).toHaveLength(1);
+    expect(reusedStatusParams[0]).toMatchObject({ statusErrorCodeSupported: 1 });
+  });
   it("lets the task's plugin report a startup stage only while its operation runs", async () => {
     beginRunStartupStages({ id: "run", companyId: "company", agentId: "agent", issueId: "issue" });
     const workers = worker();
@@ -233,7 +266,7 @@ describe("plugin-provided Runner execution", () => {
     Object.assign(state.plugin.manifestJson.environmentDrivers[0], { freshWorkspaceVersion: 1 });
     const workers = worker();
     await executeEnvironmentTask(database(value, []).db, workers as never, { companyId: "company", leaseId, operation: { ...submit, projectIds: [] } });
-    expect(workers.call).toHaveBeenCalledWith("original", "environmentTask", expect.objectContaining({ fresh }), 15_000);
+    expect(workers.call).toHaveBeenCalledWith("original", "environmentTask", expect.objectContaining({ fresh }), 60_000);
     delete state.plugin.manifestJson.environmentDrivers[0].freshWorkspaceVersion;
     const denied = worker();
     await expect(executeEnvironmentTask(database(value, []).db, denied as never, { companyId: "company", leaseId,
@@ -275,7 +308,7 @@ describe("plugin-provided Runner execution", () => {
       status: "active", metadata: { workspaceProvider: binding } };
     const workers = worker();
     await executeEnvironmentTask(database(value, [], [workspace]).db, workers as never, { companyId: "company", leaseId, operation: { ...submit, projectIds: [] } });
-    expect(workers.call).toHaveBeenCalledWith(binding.pluginId, "environmentTask", expect.objectContaining({ workspace: binding }), 15_000);
+    expect(workers.call).toHaveBeenCalledWith(binding.pluginId, "environmentTask", expect.objectContaining({ workspace: binding }), 60_000);
     const denied = worker(); workspace.providerRef = "foreign";
     await expect(executeEnvironmentTask(database(value, [], [workspace]).db, denied as never, { companyId: "company", leaseId, operation: { ...submit, projectIds: [] } })).rejects.toThrow("binding changed");
     expect(denied.call).not.toHaveBeenCalled();
@@ -359,6 +392,85 @@ describe("plugin-provided Runner execution", () => {
     expect(() => parseEnvironmentTaskResult(operation, "attempt-1", { ...result, taskId: "other" })).toThrow();
     expect(environmentTaskOperationSchema.safeParse({ ...operation, path: "/arbitrary" }).success).toBe(false);
     expect(environmentTaskOperationSchema.safeParse({ kind: "archive_state", priorIdentity: identity, archiveKey: "../escape", resumeFrom: "prior" }).success).toBe(false);
+  });
+  it("allows read_state without resumeFrom on an active reused lease while runnerTaskIdentity still holds a prior run identity, and accepts verified predecessor identities in the chain", async () => {
+    const prevLeaseId = "10000000-0000-4000-8000-000000000099";
+    const priorIdentity = {
+      runnerInstanceId: "runner",
+      environmentLeaseId: prevLeaseId,
+      runId: "prior-run",
+      normalizedSessionId: "session",
+      turnId: "prior-turn",
+      itemId: "prior-item",
+    };
+    const savedPriorIdentity = {
+      runnerId: priorIdentity.runnerInstanceId,
+      leaseId: prevLeaseId,
+      runId: "prior-run",
+      sessionId: "session",
+      turnId: "prior-turn",
+      itemId: "prior-item",
+    };
+    const value = row();
+    Object.assign(value.lease, { leasePolicy: "reuse_by_environment", issueId: "issue", executionWorkspaceId: null });
+    Object.assign(value.lease.metadata, {
+      agentId: "agent",
+      runnerTaskReused: true,
+      runnerTaskPreviousLeaseId: prevLeaseId,
+      runnerTaskIdentity: savedPriorIdentity,
+    });
+    const currentIdentity = {
+      runnerInstanceId: "runner",
+      environmentLeaseId: leaseId,
+      runId: "run",
+      normalizedSessionId: "session",
+      turnId: "turn-2",
+      itemId: "item-2",
+    };
+    const operation = { kind: "read_state" as const, identity: currentIdentity };
+    const result = { kind: "state", taskId: "attempt-1", state: { schema: "paperclip.runner.durable.state.v1", ...currentIdentity, lifecycle: "suspended" } };
+    const workers = worker(result);
+    await expect(executeEnvironmentTask(database(value).db, workers as never, { companyId: "company", leaseId, operation })).resolves.toEqual(result);
+    expect(workers.call).toHaveBeenCalledOnce();
+
+    // Reading an earlier run identity from a verified predecessor lease in the reusable-lease chain also succeeds.
+    const nextValue = row();
+    Object.assign(nextValue.lease, { leasePolicy: "reuse_by_environment", provider: "plugin:original:tasks", issueId: "issue", executionWorkspaceId: null });
+    Object.assign(nextValue.lease.metadata, {
+      agentId: "agent",
+      runnerTaskReused: true,
+      runnerTaskPreviousLeaseId: prevLeaseId,
+      runnerTaskIdentity: { ...submit.runner, runnerId: "runner", leaseId, sessionId: "session" },
+    });
+    const prevLeaseRow = {
+      id: prevLeaseId,
+      companyId: "company",
+      environmentId: "environment",
+      provider: "plugin:original:tasks",
+      providerLeaseId: "attempt-1",
+      leasePolicy: "reuse_by_environment",
+      issueId: "issue",
+      executionWorkspaceId: null,
+      metadata: { agentId: "agent", runnerTaskIdentity: savedPriorIdentity },
+    };
+    const chainWorkers = worker({ kind: "state", taskId: "attempt-1", state: { schema: "paperclip.runner.durable.state.v1", ...priorIdentity, lifecycle: "suspended" } });
+    await expect(executeEnvironmentTask(database(nextValue, undefined, [], [prevLeaseRow]).db, chainWorkers as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "read_state", identity: priorIdentity },
+    })).resolves.toMatchObject({ kind: "state" });
+
+    // Mismatched session or foreign run not in chain is still rejected.
+    await expect(executeEnvironmentTask(database(value).db, worker(result) as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "read_state", identity: { ...currentIdentity, normalizedSessionId: "other-session" } },
+    })).rejects.toThrow("identity mismatch");
+    await expect(executeEnvironmentTask(database(nextValue, undefined, [], [prevLeaseRow]).db, worker(result) as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "read_state", identity: { ...priorIdentity, runId: "foreign-run" } },
+    })).rejects.toThrow("identity mismatch");
   });
   it.each(["retained", "expired"])("reads the exact successful warm owner's state during %s cleanup", async status => {
     const value = row();
@@ -542,7 +654,7 @@ describe("plugin-provided Runner execution", () => {
       } };
     const workers = worker();
     await expect(executeEnvironmentTask(database(value).db, workers as never, { companyId: "company", leaseId, operation })).resolves.toMatchObject({ kind: "accepted" });
-    expect(workers.call).toHaveBeenCalledWith("original", "environmentTask", expect.objectContaining({ runId: "probe-run", projectIds: [] }), 15_000);
+    expect(workers.call).toHaveBeenCalledWith("original", "environmentTask", expect.objectContaining({ runId: "probe-run", projectIds: [] }), 60_000);
     const lifetime = (workers.call.mock.calls[0] as unknown as [string, string, { operation: typeof operation }])[2].operation.launch.maxRuntimeMs;
     expect(lifetime).toBeGreaterThan(0); expect(lifetime).toBeLessThanOrEqual(60_000);
     expect((workers.call.mock.calls[0] as unknown as [string, string, { operation: typeof operation }])[2].operation.launch).not.toHaveProperty("maxLifetimeMs");
@@ -572,7 +684,7 @@ describe("plugin-provided Runner execution", () => {
     expect(scope.params).toEqual([leaseId, "company"]);
     expect(workers.call).toHaveBeenCalledWith("original", "environmentTask", expect.objectContaining({
       taskId: "attempt-1", companyId: "company", agentId: "agent", projectIds: [projectId], runId: "run", operation: submit,
-    }), 15_000);
+    }), 60_000);
   });
   it("validates every requested project in the task company before dispatch", async () => {
     const operation = { ...submit, projectIds: [projectId, secondProjectId] };
@@ -580,7 +692,7 @@ describe("plugin-provided Runner execution", () => {
     const { db, query } = database(value, [{ id: projectId }, { id: secondProjectId }]);
     const workers = worker();
     await executeEnvironmentTask(db, workers as never, { companyId: "company", leaseId, operation });
-    expect(workers.call).toHaveBeenCalledWith("original", "environmentTask", expect.objectContaining({ projectIds: operation.projectIds }), 15_000);
+    expect(workers.call).toHaveBeenCalledWith("original", "environmentTask", expect.objectContaining({ projectIds: operation.projectIds }), 60_000);
     const scope = new PgDialect().sqlToQuery(query.where.mock.calls[2][0]);
     expect(scope.sql).toContain('"projects"."company_id" =');
     expect(scope.params).toEqual(["company", projectId, secondProjectId]);
@@ -595,7 +707,7 @@ describe("plugin-provided Runner execution", () => {
     const workers = worker();
     const value = row(); value.lease.metadata.runnerTaskProjectAuthValidation.projectIds = [];
     await executeEnvironmentTask(database(value).db, workers as never, { companyId: "company", leaseId, operation: { ...submit, projectIds: [] } });
-    expect(workers.call).toHaveBeenCalledWith("original", "environmentTask", expect.objectContaining({ projectIds: [] }), 15_000);
+    expect(workers.call).toHaveBeenCalledWith("original", "environmentTask", expect.objectContaining({ projectIds: [] }), 60_000);
   });
   it.each(["release", "resume"] as const)("sends the prepared project and fresh scope with a retained %s", async kind => {
     const identity = { runnerInstanceId: "runner", environmentLeaseId: leaseId, runId: "run", normalizedSessionId: "session", turnId: "turn", itemId: "item" };
@@ -641,7 +753,7 @@ describe("plugin-provided Runner execution", () => {
     const value = row(); value.lease.status = "released"; value.environment!.config.pluginKey = "replacement";
     const workers = worker();
     await executeEnvironmentTask(database(value).db, workers as never, { companyId: "company", leaseId, operation: { kind: "stop" } });
-    expect(workers.call).toHaveBeenCalledWith("original", "environmentTask", expect.objectContaining({ config: {}, operation: { kind: "stop" } }), 15_000);
+    expect(workers.call).toHaveBeenCalledWith("original", "environmentTask", expect.objectContaining({ config: {}, operation: { kind: "stop" } }), 30_000);
   });
   it("keeps cleanup available after environment, run, and issue deletion", async () => {
     const value = row(); value.environment = null; value.run = null;
@@ -650,7 +762,7 @@ describe("plugin-provided Runner execution", () => {
       await executeEnvironmentTask(database(value).db, workers as never, { companyId: "company", leaseId, operation: { kind } });
       expect(workers.call).toHaveBeenCalledWith("original", "environmentTask", expect.objectContaining({
         config: {}, environmentId: null, runId: null, agentId: null, projectIds: [],
-      }), 15_000);
+      }), kind === "stop" ? 30_000 : 15_000);
     }
     await expect(executeEnvironmentTask(database(value).db, worker() as never, { companyId: "company", leaseId, operation: submit })).rejects.toThrow("not active");
   });
@@ -796,7 +908,7 @@ describe("plugin-provided Runner execution", () => {
     workers.call.mockRejectedValue(Object.assign(new JsonRpcCallError({ code: -32002, message: "private-credential",
       data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")) }), { extra: "private-credential" }));
     const error = await executeEnvironmentTask(database().db, workers as never, { companyId: "company", leaseId, operation: submit }).catch(caught => caught);
-    expect(error.message).toBe("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying");
+    expect(error.message).toBe("The remote Runner is being updated to match this Paperclip version. Paperclip will check again automatically.");
     expect(readEnvironmentTaskErrorCode(error)).toBe("runner_revision_mismatch");
     expect(JSON.stringify({ ...error, message: error.message })).not.toContain("private-credential");
     expect(error.cause).toBeUndefined();

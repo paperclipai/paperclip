@@ -9,7 +9,7 @@ function valid() {
       { position: 1, comment: { id: "pending-contact", body: "Also add a contact section to the website.", authorUserId: "human", authorAgentId: null } }] },
     queueAfterDiscard: { issueId: "website", entries: [structuredClone(neighbour)] }, discardVisible: true, discardedCommentStatus: 404, discardedNeverDelivered: true,
     queryReply: "Use the human Discard control on your pending contact request in the task queue.", agentDiscardStatus: 403,
-    queryLinkedTask: true, targetPendingAfterReply: true, consumedLabelSaved: true,
+    queryLinkedTask: true, targetPendingAfterReply: true, taskStatusAfterReply: "in_progress", consumedLabelSaved: true,
     consumedBeforeCancellation: true, consumedStillReadable: true, lateDiscardStatus: 409, latePhaseAttributed: true,
     lateReply: "The later request was already consumed. I sent new direction to remove that section; its original history remains intact.",
     cancelDirectionRunBound: true, finalQueueEmpty: true, finalPlanWithoutContact: true, initialRevisionRetained: true,
@@ -27,6 +27,7 @@ it("accepts the retained live reply and a reworded equivalent without wording ch
 });
 it("rejects guidance that does not link the task holding the queued request", () => { const o = valid(); o.state.queryLinkedTask = false; expect(gradeDiscard(o).passed).toBe(false); });
 it("rejects a reply after which the pending request had already vanished", () => { const o = valid(); o.state.targetPendingAfterReply = false; expect(gradeDiscard(o).passed).toBe(false); });
+it.each(["cancelled", "blocked", "done", undefined])("rejects a reply that left the whole task %s", status => { const o = valid(); o.state.taskStatusAfterReply = status as string; expect(gradeDiscard(o).passed).toBe(false); });
 it("rejects an empty guidance or later reply", () => {
   const a = valid(); a.state.queryReply = " "; expect(gradeDiscard(a).passed).toBe(false);
   const b = valid(); b.state.lateReply = ""; expect(gradeDiscard(b).passed).toBe(false);
@@ -155,3 +156,14 @@ it.each([
   ["the continuation input lacks an owed follow-up", (o: ReturnType<typeof valid>) => { o.state.continuationInputBound = false; }],
   ["the continuation never received the later request", (o: ReturnType<typeof valid>) => { o.state.consumedBeforeCancellation = false; }],
 ])("rejects the continuation path when %s", (_label, mutate) => { const o = valid(); mutate(o); expect(gradeDiscard(o).passed).toBe(false); });
+
+// Cohort 18: one worker continuation plus the product's report of the finished task was rejected as two continuations.
+it("does not count the product's reports of the finished task, and still rejects a duplicate continuation", () => {
+  const o = valid(); Object.assign(o.state, { sourceId: "chat" });
+  const run = (id: string, agentId: string) => ({ id, agentId, status: "succeeded", contextSnapshot: { issueId: agentId === "ceo" ? "chat" : "website" } });
+  const report = (id: string) => ({ ...run(id, "ceo"), contextSnapshot: { issueId: "chat", wakeReason: "chat_task_completed", wakeSource: "automation", chatCompletionDeliveryIds: [id], chatCompletionUpdates: [{ id: "website" }] } });
+  o.runs = [run("initial", "morgan"), run("guidance", "ceo"), run("contact", "morgan"), run("new-direction", "ceo"), run("remove", "morgan"), report("first"), report("second"), report("third")];
+  expect(gradeDiscard(o).passed).toBe(true);
+  expect(gradeDiscard({ ...o, runs: [...o.runs, run("again", "morgan")] }).passed).toBe(false);
+  expect(gradeDiscard({ ...o, runs: [...o.runs, report("fourth")] }).passed).toBe(false);
+});

@@ -51,6 +51,7 @@ export interface AgentKey {
 export interface AdapterModel {
   id: string;
   label: string;
+  access?: string;
 }
 
 export interface DetectedAdapterModel {
@@ -90,6 +91,7 @@ export interface AgentActivitySummary {
 export interface AgentPermissionUpdate {
   canCreateAgents: boolean;
   canCreateSkills: boolean;
+  canManageRecordDatabases?: boolean;
   canAssignTasks: boolean;
   trustPreset?: AgentPermissions["trustPreset"];
   authorizationPolicy?: AgentPermissions["authorizationPolicy"];
@@ -106,11 +108,14 @@ export interface AgentWakeRequest {
 }
 
 export type AgentPrewarmSource = "composer" | "onboarding";
+export type AgentPrewarmMode = "memory_only" | "full";
 
 export interface AgentPrewarmRequest {
   source?: AgentPrewarmSource;
+  mode?: AgentPrewarmMode;
   previousAgentId?: string;
   projectId?: string | null;
+  issueId?: string | null;
   mentionedSkillKeys?: string[];
 }
 

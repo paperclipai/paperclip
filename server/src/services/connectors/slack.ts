@@ -582,7 +582,10 @@ export async function executeGovernedSlackTool(
     binding.workMode !== "standard" &&
     tool.risk !== "read"
   )
-    throw forbidden("Slack writes require standard work mode");
+    throw forbidden(
+      `Slack writes require standard work mode (current task mode: ${binding.workMode})`,
+      { code: "slack_write_requires_standard_mode", workMode: binding.workMode },
+    );
   const { createToolGatewayService } = await import("../tool-gateway.js");
   const gateway = createToolGatewayService(db);
   const session = await gateway.createSession(binding);

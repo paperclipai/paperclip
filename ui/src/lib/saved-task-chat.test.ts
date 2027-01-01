@@ -118,6 +118,35 @@ describe("saved first chat frame of a recently opened task", () => {
     }
   });
 
+  it("retains settled history and retry details while waiting for current run presence", () => {
+    const liveKey = queryKeys.issues.liveRuns("ABC-1");
+    const activeKey = queryKeys.issues.activeRun("ABC-1");
+    const historyKey = recentIssueRunWindowQueryKey("ABC-1");
+    const done = { runId: "done", status: "succeeded" };
+    const retry = { runId: "retry", status: "scheduled_retry" };
+    const queued = { runId: "queued", status: "queued" };
+    const running = { id: "current", status: "running" };
+    const storage = savedPage((client) => {
+      openTask(client, 1);
+      client.setQueryData(liveKey, [running]);
+      client.setQueryData(activeKey, running);
+      client.setQueryData(historyKey, {
+        runs: [{ runId: running.id, status: running.status }, done],
+        omittedRecentRuns: [queued, retry], hasEarlierRuns: true, earlierRun: queued,
+      });
+    });
+    const { client } = page(storage);
+    expect(client.getQueryData(liveKey)).toEqual([]);
+    expect(client.getQueryData(activeKey)).toBeNull();
+    expect(client.getQueryData(historyKey)).toEqual({
+      runs: [done], omittedRecentRuns: [retry], hasEarlierRuns: true, earlierRun: null,
+    });
+    for (const key of [liveKey, activeKey, historyKey]) {
+      expect(isRestoredSavedRead(client, key)).toBe(true);
+      expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+    }
+  });
+
   it("recognises exactly the first-frame reads", () => {
     expect(taskChatFirstFrameRef(commentsKey("ABC-1"))).toBe("ABC-1");
     expect(taskChatFirstFrameRef([...issueCommentInputFactsQueryKey("ABC-1"), "batch", ["c"]])).toBe("ABC-1");
@@ -221,7 +250,7 @@ describe("saved first chat frame of a recently opened task", () => {
     });
 
     it("trims verbose multi-comment conversations to the newest tail that fits the byte budget", () => {
-      // 40 comments x 6 KB = ~240 KB (> 192 KB per-task cap), but each comment is small.
+      // 40 comments x 6 KB = ~240 KB (> 144 KB comments budget), but each comment is small.
       // Trimming from the oldest end keeps the newest tail for frame-0 warm-reload paint.
       const verbose = recentComments(1, 40, "m".repeat(6 * 1024));
       const storage = savedPage((client) => { openTask(client, 1, { comments: verbose }); });
@@ -233,6 +262,36 @@ describe("saved first chat frame of a recently opened task", () => {
       expect(restored!.comments.at(-1)?.id).toBe("comment-1-39");
       expect(restored!.hasMore).toBe(true);
       expect(restored!.oldestCommentId).toBe(restored!.comments[0]?.id);
+    });
+
+    it("saves a full comment window beside heavy run and interaction data", () => {
+      const interactions = [{ id: "interaction-1", detail: "i".repeat(120 * 1024) }];
+      const storage = savedPage((client) => {
+        openTask(client, 1, { comments: recentComments(1, 40, "m".repeat(3 * 1024)) });
+        client.setQueryData(queryKeys.issues.interactions("ABC-1"), interactions);
+      });
+      const { client } = page(storage);
+      expect(client.getQueryData(queryKeys.issues.interactions("ABC-1"))).toEqual(interactions);
+      expect(client.getQueryData<{ comments: unknown[] }>(commentsKey("ABC-1"))!.comments).toHaveLength(40);
+    });
+
+    it("keeps the newest comments when the other reads leave too little room for all of them", () => {
+      const interactions = [{ id: "interaction-1", detail: "i".repeat(SAVED_TASK_CHAT_MAX_TASK_BYTES - 100 * 1024) }];
+      const omitted = [{ id: "omitted-run", detail: "o".repeat(20 * 1024) }];
+      const storage = savedPage((client) => {
+        openTask(client, 1, { comments: recentComments(1, 40, "m".repeat(3 * 1024)) });
+        client.setQueryData(queryKeys.issues.interactions("ABC-1"), interactions);
+        client.setQueryData(recentIssueRunWindowQueryKey("ABC-1"), { runs: [{ id: "run-1" }], omittedRecentRuns: omitted });
+      });
+      const { client } = page(storage);
+      const restored = client.getQueryData<{ comments: Array<{ id: string }>; hasMore: boolean; oldestCommentId: string | null }>(commentsKey("ABC-1"))!;
+      expect(restored.comments.length).toBeGreaterThan(10);
+      expect(restored.comments.length).toBeLessThan(40);
+      expect(restored.comments.at(-1)?.id).toBe("comment-1-39");
+      expect(restored.hasMore).toBe(true);
+      expect(restored.oldestCommentId).toBe(restored.comments[0]?.id);
+      expect(client.getQueryData(queryKeys.issues.interactions("ABC-1"))).toEqual(interactions);
+      expect(client.getQueryData(recentIssueRunWindowQueryKey("ABC-1"))).toEqual({ runs: [{ id: "run-1" }] });
     });
 
     it("stops at the total budget, newest tasks first", () => {

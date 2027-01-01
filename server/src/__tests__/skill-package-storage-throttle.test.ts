@@ -17,7 +17,7 @@ import { createS3StorageProvider } from "../storage/s3-provider.js";
 import { createStorageService } from "../storage/service.js";
 
 const captureExceptionMock = vi.hoisted(() => vi.fn());
-vi.mock("../sentry.js", () => ({ captureException: captureExceptionMock }));
+vi.mock("../error-reporter.js", () => ({ reportServerError: captureExceptionMock }));
 vi.mock("../telemetry.js", () => ({ getTelemetryClient: () => null }));
 
 const SLOW_DOWN = `<?xml version="1.0" encoding="UTF-8"?>

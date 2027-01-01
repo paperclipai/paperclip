@@ -27,6 +27,7 @@
 //
 // Usage: node scripts/typecheck-layers.mjs [--declarations-only | --layer <name>] [--checkers <n>] [--clean]
 
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -322,12 +323,30 @@ function pruneStaleDeclarations(dtsRoot, expectedDts) {
   walk(dtsRoot, "");
 }
 
-function syncOutputDirectory({ outputRoot, layers, emptyLayers, clean }) {
+function declarationInputs(serverRoot, layers) {
+  const hash = createHash("sha256");
+  const inputs = (layers[0]?.files ?? []).filter((file) => file.endsWith(".d.ts"));
+  for (const directory of ["../packages/db", "../packages/shared"]) {
+    const root = path.resolve(serverRoot, directory);
+    if (!existsSync(path.join(root, "src"))) continue;
+    for (const file of listSourceFiles(root)) {
+      if (!isTestFile(file)) inputs.push(`${directory}/${file}`);
+    }
+  }
+  for (const file of inputs) {
+    hash.update(file).update("\0").update(readFileSync(path.resolve(serverRoot, file))).update("\0");
+  }
+  return hash.digest("hex");
+}
+
+function syncOutputDirectory({ serverRoot, outputRoot, layers, emptyLayers, clean }) {
+  const inputsPath = path.join(outputRoot, "declaration-inputs.sha256");
+  const inputs = declarationInputs(serverRoot, layers);
   const layerMapPath = path.join(outputRoot, "layer-map.json");
   const dtsRoot = path.join(outputRoot, "dts");
   let previousLayerMap = null;
 
-  if (clean) {
+  if (clean || !existsSync(inputsPath) || readFileSync(inputsPath, "utf8") !== inputs) {
     rmSync(outputRoot, { recursive: true, force: true });
   } else if (existsSync(outputRoot)) {
     try {
@@ -401,6 +420,7 @@ function syncOutputDirectory({ outputRoot, layers, emptyLayers, clean }) {
     `${JSON.stringify(declarationsConfig(layers), null, 2)}\n`,
   );
   writeIfChanged(layerMapPath, `${JSON.stringify(currentLayerMap, null, 2)}\n`);
+  writeIfChanged(inputsPath, inputs);
 }
 
 export function typecheckLayers({
@@ -419,7 +439,7 @@ export function typecheckLayers({
   const emptyLayers = new Set(["below", "cycle", "above", "tests"].filter((name) => !planned.has(name)));
 
   const outputRoot = path.join(serverRoot, OUTPUT_DIRECTORY);
-  syncOutputDirectory({ outputRoot, layers, emptyLayers, clean });
+  syncOutputDirectory({ serverRoot, outputRoot, layers, emptyLayers, clean });
 
   const extraArgs = checkerTscArgs(checkers);
   let exitCode = 0;

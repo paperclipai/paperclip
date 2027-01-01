@@ -4,16 +4,11 @@ import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useShowAgentCreatedTasks } from "../hooks/useShowAgentCreatedTasks";
 import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
 import { CoordinatorTaskViews } from "./CoordinatorTaskViews";
-import { useDesignSandbox } from "../context/DesignSandboxContext";
-import { lazy, startTransition, Suspense, useEffect, useMemo, useCallback, useRef, useState } from "react";
+import { startTransition, useEffect, useMemo, useCallback, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useLocation, useNavigate, useSearchParams } from "@/lib/router";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { prefetchInboxMineIssues } from "../hooks/useInboxMineIssues";
-
-const DesignSandboxTasks = lazy(() =>
-  import("./DesignSandboxTasks").then((module) => ({ default: module.DesignSandboxTasks })),
-);
 import { issuesApi } from "../api/issues";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { heartbeatsApi } from "../api/heartbeats";
@@ -24,9 +19,11 @@ import { usePublishSharedQueryData, useSharedPollingQuery } from "@/hooks/useSha
 import { queryKeys } from "../lib/queryKeys";
 import { createIssueDetailLocationState } from "../lib/issueDetailBreadcrumb";
 import { EmptyState } from "../components/EmptyState";
+import { AgentAvatar } from "../components/AgentAvatar";
 import { IssuesList } from "../components/IssuesList";
 import { readIssueSortParams, type IssueSort } from "../lib/issue-sort";
-import { readIssueUpdatedParams, writeIssueUpdatedParams, type IssueUpdatedFilter } from "../lib/issue-filters";
+import { readIssueUpdatedParams, resolveFilteredTaskAgent, writeIssueUpdatedParams, type IssueUpdatedFilter } from "../lib/issue-filters";
+import { uiRefresh } from "../lib/ui-refresh";
 import { TaskViewsMenu } from "../components/TaskViewsMenu";
 import { Button } from "@/components/ui/button";
 import { CircleDot, Plus } from "lucide-react";
@@ -106,15 +103,12 @@ export function buildIssuesSearchUrl(currentHref: string, search: string): strin
  * get the same Views control in their toolbar, so the switch reads as one page.
  */
 export function Issues() {
-  const designSandbox = useDesignSandbox();
   const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
   const { enabled: combinedInboxTasksEnabled } = useCombinedInboxTasksEnabled();
   const { enabled: coordinatorEnabled } = useCoordinatorWorkspaceEnabled();
   // The merged surface is Combined Inbox + Task List only. With the flag off, and always in
   // the legacy shell, Tasks is the plain task list and Inbox keeps its pages.
-  return designSandbox ? (
-    <Suspense fallback={null}><DesignSandboxTasks /></Suspense>
-  ) : coordinatorEnabled ? (
+  return coordinatorEnabled ? (
     <CoordinatorTaskViews />
   ) : streamlinedUiEnabled && combinedInboxTasksEnabled ? (
     <StreamlinedTasks />
@@ -264,6 +258,15 @@ function OrganizationIssues({
     });
   }, [writeTaskParams]);
   const participantAgentId = searchParams.get("participantAgentId") ?? undefined;
+  const handleParticipantAgentIdChange = useCallback((nextAgentId: string | null) => {
+    writeTaskParams(next => {
+      if (nextAgentId) next.set("participantAgentId", nextAgentId);
+      else next.delete("participantAgentId");
+    });
+  }, [writeTaskParams]);
+  const [activeAssignees, setActiveAssignees] = useState<string[]>(() =>
+    searchParams.get("assignee") ? [searchParams.get("assignee")!] : [],
+  );
   const initialWorkspaces = searchParams.getAll("workspace").filter((workspaceId) => workspaceId.length > 0);
   const workspaceIdFilter = initialWorkspaces.length === 1 ? initialWorkspaces[0] : undefined;
   const handleSearchChange = useCallback((search: string) => {
@@ -304,19 +307,36 @@ function OrganizationIssues({
   });
   usePublishSharedQueryData(sharedLiveRuns, liveRuns, liveRunsUpdatedAt);
 
+  const filteredAgent = useMemo(
+    () => resolveFilteredTaskAgent(agents, participantAgentId, activeAssignees),
+    [agents, participantAgentId, activeAssignees],
+  );
+  const pageTitle = filteredAgent ? `${filteredAgent.name}'s Tasks` : "Tasks";
+  const filteredAgentLeadingKey = filteredAgent
+    ? JSON.stringify([filteredAgent.id, filteredAgent.avatarUrl ?? null, filteredAgent.appearance ?? null])
+    : undefined;
+
   const issueLinkState = useMemo(
     () =>
       createIssueDetailLocationState(
-        "Tasks",
+        pageTitle,
         `${location.pathname}${location.search}${location.hash}`,
         "issues",
       ),
-    [location.pathname, location.search, location.hash],
+    [pageTitle, location.pathname, location.search, location.hash],
   );
 
   useEffect(() => {
-    setBreadcrumbs([{ label: "Tasks" }]);
-  }, [setBreadcrumbs]);
+    setBreadcrumbs([
+      filteredAgent
+        ? {
+            label: `${filteredAgent.name}'s Tasks`,
+            leading: <AgentAvatar agent={filteredAgent} size={uiRefresh ? 32 : 24} />,
+            leadingKey: `agent-tasks:${filteredAgentLeadingKey}`,
+          }
+        : { label: "Tasks" },
+    ]);
+  }, [setBreadcrumbs, filteredAgent?.id, filteredAgent?.name, filteredAgentLeadingKey]);
 
   const issuePageSize = workspaceIdFilter ? WORKSPACE_FILTER_ISSUE_LIMIT : ISSUES_PAGE_SIZE;
 
@@ -441,6 +461,9 @@ function OrganizationIssues({
         initialSearch={syncedSearch}
         onSearchChange={handleSearchChange}
         enableAgentCreatedVisibilityFilter
+        participantAgentId={participantAgentId ?? null}
+        onParticipantAgentIdChange={handleParticipantAgentIdChange}
+        onAssigneesChange={setActiveAssignees}
         routineTasksOnly={routineTasksOnly}
         onRoutineTasksOnlyChange={handleRoutineTasksOnlyChange}
         sort={sort}

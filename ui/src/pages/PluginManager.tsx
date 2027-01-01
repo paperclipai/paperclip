@@ -199,7 +199,11 @@ export function PluginManager() {
     [installedPlugins]
   );
 
-  if (isLoading || pluginsView.kind === "reconnecting") {
+  if (
+    isLoading ||
+    pluginsView.kind === "reconnecting" ||
+    (pluginsView.kind !== "error" && (bundledQuery.isLoading || bundledView.kind === "reconnecting"))
+  ) {
     return <div className="p-4 text-sm text-muted-foreground">Loading plugins...</div>;
   }
   if (pluginsView.kind === "error") {

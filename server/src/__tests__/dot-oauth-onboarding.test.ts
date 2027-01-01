@@ -1,26 +1,45 @@
-import { readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { createDb, authUsers, companies, companyMemberships, agents, dotAgentBindings, dotMailboxItems, mcpEventSubscriptions, mcpOauthClientMirrorState, mcpOauthDeviceRequests, mcpOauthGrants, mcpOauthRequests, mcpOauthTokens } from "@paperclipai/db";
+import { createDb, activityLog, authUsers, channels, companies, companyMemberships, agents, agentAccessMembers, dotAgentBindings, dotMailboxItems, heartbeatRuns, instanceSettings, issues, mcpEventSubscriptions, mcpOauthClientMirrorState, mcpOauthDeviceRequests, mcpOauthGrants, mcpOauthRequests, mcpOauthTokens, plugins, teamMembers, teams } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { createPublicMcpOAuth, publicMcpConfig, hashMcpSecret, DEVICE_GRANT } from "../services/public-mcp/oauth.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { invalidateInstanceSettingsCache } from "../services/instance-settings-cache.js";
+import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import {
   applyCloudRuntimeIdentityAssertion, CLOUD_CONTROL_AUDIENCE, CLOUD_CONTROL_HEADER, CLOUD_CONTROL_JWS_TYPE,
   CLOUD_RUNTIME_IDENTITY_AUDIENCE, CLOUD_RUNTIME_IDENTITY_ISSUER, CLOUD_RUNTIME_IDENTITY_JWS_TYPE,
-  initializeCloudRuntimeIdentity, resetCloudRuntimeIdentityForTests,
+  initializeCloudRuntimeIdentity, resetCloudControlReplayFenceForTests, resetCloudRuntimeIdentityForTests,
 } from "../services/cloud-runtime-identity.js";
+import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "../services/bundled-plugins.js";
+import { distributionBundleDigest } from "../services/distribution-plugin-catalog.js";
+import { MANAGED_CONFIG_ENV_KEY } from "../services/managed-config.js";
+import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
+import { registerDbPluginWorkerManager, unregisterDbPluginWorkerManager } from "../services/plugin-worker-registry.js";
 import { mcpClientMirrorGeneration } from "../services/public-mcp/client-mirror-contract.js";
-import { dotRunnerBroker } from "../services/dot-runner-broker.js";
+import { createDotRunnerMcpTools, dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { publicMcpManagementRoutes, publicMcpIngressRoutes } from "../routes/public-mcp.js";
+import { createPublicMcpEvents } from "../services/public-mcp/events.js";
+import { createPublicMcpExecutor, type ApiDispatch } from "../services/public-mcp/capabilities.js";
 import { accessService } from "../services/access.js";
 import { grokRoutineService } from "../services/grok-bot/routine.js";
+import { uncollectedDuetRunSql } from "../modules/external-agents/index.js";
+import { observeDuetReceipt } from "../modules/external-agents/duet-receipt-access.js";
+import { availableDuetBindings } from "../services/external-bot-authority.js";
+import { agentHarnessVerificationService } from "../services/agent-harness-verification.js";
+import { createQueuedRunRedriveSchedule, listUndispatchedQueuedRuns, QUEUED_RUN_NOT_DISPATCHED } from "../services/queued-run-dispatch-liveness.js";
+import { createOwnershipReportState, runOwnershipReconciliationPass } from "../services/recovery/ownership-invariant-report.js";
 
 const config = { origin: "https://paperclip.example", resource: "https://paperclip.example/mcp/runner" };
 const callback = "https://chatgpt.com/connector_platform_oauth_redirect";
+const duetCallback = "https://claude.ai/api/mcp/auth_callback";
 describe("Dot onboarding with an operator-issued pairing capability", () => {
   let temp: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
@@ -28,36 +47,421 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     temp = await startEmbeddedPostgresTestDatabase("paperclip-dot-onboarding-");
     db = createDb(temp.connectionString);
   }, 120000);
-  beforeEach(async () => { await instanceSettingsService(db).updateExperimental({ enablePublicMcp: true, enableOpenAiDot: true, enableGrokBot: false, enableNativeRunner: false }); });
+  beforeEach(async () => { await instanceSettingsService(db).updateExperimental({ enablePublicMcp: true, enableOpenAiDot: true, enableGrokBot: false, enableClaudeDuet: false, enableNativeRunner: false }); });
   afterAll(async () => { await db?.$client.end({ timeout: 1 }); await temp?.cleanup(); });
   async function fixture(authorizationOrigin?: string, lifecycleState: NonNullable<typeof agents.$inferInsert["lifecycleState"]> = "ready",
-    provider: "openai_dot" | "grok_bot" = "openai_dot") {
+    provider: "openai_dot" | "grok_bot" | "claude_duet" = "openai_dot",
+    redirectUri = provider === "claude_duet" ? duetCallback : callback) {
     if (provider === "grok_bot") await instanceSettingsService(db).updateExperimental({ enableGrokBot: true, enableNativeRunner: true });
+    if (provider === "claude_duet") await instanceSettingsService(db).updateExperimental({ enableClaudeDuet: true, enableOpenAiDot: false, enableNativeRunner: true });
     const userId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Operator", email: userId + "@example.test", createdAt: new Date(), updatedAt: new Date() });
     const [company] = await db.insert(companies).values({ name: "Dot onboarding", issuePrefix: "DO" + randomBytes(3).toString("hex") }).returning();
     await db.insert(companyMemberships).values({ companyId: company!.id, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" });
-    if (provider === "grok_bot") await accessService(db).setPrincipalPermission(company!.id, "user", userId, "agents:create", true, userId);
-    const [agent] = await db.insert(agents).values({ companyId: company!.id, name: provider === "grok_bot" ? "Grok Bot" : "Dot",
-      adapterType: "paperclip_runner", adapterConfig: { provider, ...(provider === "grok_bot" ? { allowUnmeteredProvider: true } : {}) },
+    if (provider !== "openai_dot") await accessService(db).setPrincipalPermission(company!.id, "user", userId, "agents:create", true, userId);
+    if (provider === "claude_duet") await accessService(db).setPrincipalPermission(company!.id, "user", userId, "agents:configure", true, userId);
+    const [agent] = await db.insert(agents).values({ companyId: company!.id, name: provider === "grok_bot" ? "Grok Bot" : provider === "claude_duet" ? "My Duet" : "Dot",
+      adapterType: "paperclip_runner", adapterConfig: { provider, ...(provider !== "openai_dot" ? { allowUnmeteredProvider: true } : {}) },
       lifecycleState, status: lifecycleState === "ready" ? "active" : "paused" }).returning();
     const oauth = createPublicMcpOAuth(db, { ...config, ...(authorizationOrigin ? { authorizationOrigin } : {}) });
-    const client = await oauth.register({ client_name: "Dot", redirect_uris: [callback], grant_types: ["authorization_code", "refresh_token", DEVICE_GRANT] }, randomUUID());
+    const source = randomUUID();
+    const client = await oauth.register({ client_name: "Dot", redirect_uris: [redirectUri], grant_types: ["authorization_code", "refresh_token", DEVICE_GRANT] }, source);
     const verifier = randomBytes(32).toString("base64url");
-    const input = { client_id: client.client_id, redirect_uri: callback, response_type: "code", resource: config.resource,
+    const input = { client_id: client.client_id, redirect_uri: redirectUri, response_type: "code", resource: config.resource,
       scope: "paperclip:agent offline_access", code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" };
-    const begin = async (extra = {}) => (await oauth.authorize({ ...input, ...extra })).split("/").at(-1)!;
+    const begin = async (extra = {}) => (await oauth.authorize({ ...input, ...extra }, source)).split("/").at(-1)!;
     const pairing = await dotRunnerBroker(db).createPairing({ companyId: company!.id, agentId: agent!.id, operatorId: userId, provider });
     const id = await begin();
     return { userId, company: company!, agent: agent!, oauth, client, verifier, input, pairing, id, begin };
   }
   function exchange(f: Awaited<ReturnType<typeof fixture>>, consent: { redirectUrl: string }) {
     return f.oauth.token({ grant_type: "authorization_code", client_id: f.client.client_id,
-      redirect_uri: callback, resource: config.resource, code: new URL(consent.redirectUrl).searchParams.get("code"), code_verifier: f.verifier });
+      redirect_uri: f.input.redirect_uri, resource: config.resource, code: new URL(consent.redirectUrl).searchParams.get("code"), code_verifier: f.verifier });
   }
   async function connect(f: Awaited<ReturnType<typeof fixture>>) {
     return exchange(f, await f.oauth.consentDotPairing(f.id, f.pairing.pairingCode));
   }
+
+  it.each(["private", "lost configuration access"])("rechecks Duet operator access at consent after a valid preview (%s)", async change => {
+    const f = await fixture(undefined, "ready", "claude_duet");
+    const preview = () => f.oauth.describeDotPairing(f.id, f.pairing.pairingCode);
+    expect((await preview()).agent.id).toBe(f.agent.id);
+    if (change === "private") {
+      const other = randomUUID();
+      await db.insert(authUsers).values({ id: other, name: "New owner", email: other + "@example.test", createdAt: new Date(), updatedAt: new Date() });
+      await db.insert(companyMemberships).values({ companyId: f.company.id, principalType: "user", principalId: other, membershipRole: "owner", status: "active" });
+      await db.update(agents).set({ visibility: "private", privacyOwnerUserId: other }).where(eq(agents.id, f.agent.id));
+    } else {
+      await accessService(db).setPrincipalPermission(f.company.id, "user", f.userId, "agents:configure", false, f.userId);
+    }
+    await expect(preview()).rejects.toMatchObject({ code: "invalid_grant" });
+    await expect(f.oauth.consentDotPairing(f.id, f.pairing.pairingCode)).rejects.toMatchObject({ code: "invalid_grant" });
+    const [binding] = await db.select().from(dotAgentBindings).where(eq(dotAgentBindings.id, f.pairing.bindingId));
+    expect(binding).toMatchObject({ status: "pairing", grantId: null });
+  });
+
+  it("pairs Duet only through renewable Claude browser consent and keeps wake unverified", async () => {
+    const f = await fixture(undefined, "ready", "claude_duet");
+    const short = await f.begin({ scope: "paperclip:agent" });
+    await expect(f.oauth.describeDotPairing(short, f.pairing.pairingCode)).resolves.toMatchObject({
+      providerKind: "claude_duet", accessDuration: expect.stringContaining("offline_access"),
+    });
+    await expect(f.oauth.consentDotPairing(short, f.pairing.pairingCode)).rejects.toMatchObject({ code: "invalid_scope" });
+    await expect(f.oauth.consent(f.id, { type: "board", source: "session", userId: f.userId },
+      { decision: "approve", companyId: f.company.id, allowWrites: false })).rejects.toMatchObject({ code: "access_denied" });
+    const preview = await f.oauth.describeDotPairing(f.id, f.pairing.pairingCode);
+    expect(preview).toMatchObject({ providerKind: "claude_duet", agent: { id: f.agent.id, name: "My Duet" },
+      company: { id: f.company.id }, authorizingPerson: "Operator" });
+    const tokens = await connect(f);
+    expect(Boolean(tokens.refresh_token)).toBe(true);
+    const principal = await f.oauth.authenticate(tokens.access_token);
+    expect(principal.actor).toMatchObject({ type: "agent", companyId: f.company.id, agentId: f.agent.id });
+    expect(principal.grant).toMatchObject({ purpose: "agent", userId: f.userId, scopes: ["paperclip:agent", "offline_access"] });
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agent.id));
+    expect(agent?.adapterConfig).toMatchObject({ provider: "claude_duet", externalBindingId: f.pairing.bindingId });
+    const broker = dotRunnerBroker(db);
+    expect(await broker.bindingForAgent(f.company.id, f.agent.id)).toMatchObject({
+      providerKind: "claude_duet", connected: true, status: "connected", wakeVerified: false, subscriptionVerified: false,
+    });
+    await expect(broker.authorizeBinding(principal, f.company.id, f.pairing.bindingId)).rejects.toMatchObject({ code: "access_denied" });
+    await expect(f.oauth.consentDotPairing(await f.begin(), f.pairing.pairingCode)).rejects.toMatchObject({ code: "invalid_grant" });
+    // A different enabled provider keeps the issuer alive. It cannot keep a
+    // disabled Duet grant alive, including during refresh or discovery.
+    await instanceSettingsService(db).updateExperimental({ enableClaudeDuet: false, enableOpenAiDot: true });
+    await expect(f.oauth.authenticate(tokens.access_token)).rejects.toMatchObject({ code: "invalid_token" });
+    const refresh = () => f.oauth.token({ client_id: f.client.client_id, grant_type: "refresh_token",
+      refresh_token: tokens.refresh_token, resource: config.resource });
+    await expect(refresh()).rejects.toMatchObject({ code: "invalid_grant" });
+    await instanceSettingsService(db).updateExperimental({ enableClaudeDuet: true });
+    await accessService(db).setPrincipalPermission(f.company.id, "user", f.userId, "agents:create", false, f.userId);
+    expect(await broker.bindingForAgent(f.company.id, f.agent.id)).toMatchObject({ connected: false, wakeVerified: false });
+    await expect(f.oauth.authenticate(tokens.access_token)).rejects.toMatchObject({ code: "invalid_token" });
+    await expect(refresh()).rejects.toMatchObject({ code: "invalid_grant" });
+    await accessService(db).setPrincipalPermission(f.company.id, "user", f.userId, "agents:create", true, f.userId);
+    await expect(f.oauth.authenticate(tokens.access_token)).resolves.toMatchObject({ actor: { agentId: f.agent.id } });
+    await broker.revoke(f.company.id, f.agent.id, f.userId, undefined, f.pairing.bindingId);
+    await expect(f.oauth.authenticate(tokens.access_token)).rejects.toMatchObject({ code: "invalid_token" });
+  });
+
+  it("rechecks a paired Duet operator's private agent access on every use", async () => {
+    const f = await fixture(undefined, "ready", "claude_duet");
+    const companyId = f.company.id, agentId = f.agent.id, bindingId = f.pairing.bindingId;
+    const tokens = await connect(f);
+    const broker = dotRunnerBroker(db);
+    const harness = agentHarnessVerificationService(db, {} as PluginWorkerManager);
+    const available = () => availableDuetBindings(db, companyId, [agentId]);
+    const snapshot = () => broker.snapshot(companyId, agentId, bindingId, "claude_duet");
+    const principal = await f.oauth.authenticate(tokens.access_token);
+    await createDotRunnerMcpTools(db).callTool(principal, "paperclip_duet_connect", { companyId, agentId });
+    const other = randomUUID();
+    await db.insert(authUsers).values({ id: other, name: "New owner", email: other + "@example.test", createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: other, membershipRole: "owner", status: "active" });
+
+    await db.update(agents).set({ visibility: "private", privacyOwnerUserId: f.userId }).where(eq(agents.id, agentId));
+    const refresh = (refresh_token: string) => f.oauth.token({ grant_type: "refresh_token", client_id: f.client.client_id,
+      resource: config.resource, refresh_token });
+    const renewed = await refresh(tokens.refresh_token!);
+    const current = await f.oauth.authenticate(renewed.access_token);
+    expect(await broker.tasks(current)).toEqual([]);
+    expect((await available()).get(agentId)).toBe(bindingId);
+    expect(await snapshot()).toMatchObject({ bindingId });
+    expect(await harness.verify(f.agent)).toBe("complete");
+
+    // Keep company membership and all configure permissions intact. Only private access changes.
+    await db.update(agents).set({ privacyOwnerUserId: other }).where(eq(agents.id, agentId));
+    await expect(broker.tasks(current)).rejects.toMatchObject({ code: "access_denied" });
+    expect((await available()).has(agentId)).toBe(false);
+    expect(await broker.bindingForAgent(companyId, agentId)).toMatchObject({ connected: false });
+    await expect(snapshot()).rejects.toMatchObject({ code: "access_denied" });
+    expect(await harness.verify(f.agent)).toBe("waiting");
+    await expect(f.oauth.authenticate(renewed.access_token)).rejects.toMatchObject({ code: "invalid_token" });
+    await expect(refresh(renewed.refresh_token!)).rejects.toMatchObject({ code: "invalid_grant" });
+
+    // Private agents also support active team access and explicit user access.
+    const teamId = randomUUID();
+    await db.insert(teams).values({ companyId, id: teamId, slug: "review", name: "Review" });
+    await db.insert(teamMembers).values({ companyId, teamId, subjectType: "user", subjectId: f.userId });
+    await db.update(agents).set({ ownerTeamId: teamId }).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    await expect(broker.tasks(current)).resolves.toEqual([]);
+    await db.update(agents).set({ ownerTeamId: null }).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    await db.insert(agentAccessMembers).values({ companyId, agentId, subjectType: "team", subjectId: teamId });
+    expect((await available()).get(agentId)).toBe(bindingId);
+    await db.update(teams).set({ archivedAt: new Date() }).where(and(eq(teams.companyId, companyId), eq(teams.id, teamId)));
+    await expect(broker.tasks(current)).rejects.toMatchObject({ code: "access_denied" });
+    await db.insert(agentAccessMembers).values({ companyId, agentId, subjectType: "user", subjectId: f.userId });
+    await expect(broker.tasks(current)).resolves.toEqual([]);
+  });
+
+  it("parks unfinished Duet verification until a connector check signals the lifecycle worker", async () => {
+    const f = await fixture(undefined, "verifying", "claude_duet");
+    const companyId = f.company.id, agentId = f.agent.id;
+    const principal = await f.oauth.authenticate((await connect(f)).access_token);
+    const harness = agentHarnessVerificationService(db, {} as PluginWorkerManager);
+    const tools = createDotRunnerMcpTools(db);
+    for (const initial of ["waiting", "complete"]) {
+      const [parked] = await db.update(agents).set({ lifecycleState: "verifying", status: "paused",
+        lifecycleOperation: { id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 1, waitingForSignal: true },
+      }).where(eq(agents.id, agentId)).returning();
+      expect(await harness.verify(parked!)).toBe(initial);
+      await tools.callTool(principal, "paperclip_duet_connect", { companyId, agentId });
+      const [signaled] = await db.select().from(agents).where(eq(agents.id, agentId));
+      expect(signaled?.lifecycleOperation?.waitingForSignal).toBeUndefined();
+      expect(signaled?.lifecycleOperation?.retryAt).toBeUndefined();
+      expect(signaled?.status).toBe("paused");
+      expect(await harness.verify(signaled!)).toBe("complete");
+    }
+  });
+
+  it("lists a Duet task after 50 policy-denied assignments without disclosing their titles", async () => {
+    const f = await fixture(undefined, "ready", "claude_duet");
+    const companyId = f.company.id, agentId = f.agent.id;
+    const principal = await f.oauth.authenticate((await connect(f)).access_token);
+    await createDotRunnerMcpTools(db).callTool(principal, "paperclip_duet_connect", { companyId, agentId });
+    const ids = Array.from({ length: 51 }, () => randomUUID()).sort();
+    // All pass the privacy filter. Low-trust tasks with no boundary fail the policy decision.
+    await db.insert(issues).values(ids.map((id, index) => ({
+      id, companyId, assigneeAgentId: agentId, status: "todo", visibility: "open",
+      title: index < 50 ? `Restricted assignment ${index}` : "Visible assignment",
+      executionPolicy: index < 50 ? { trustPreset: "low_trust_review" } : null,
+    })));
+    const broker = dotRunnerBroker(db);
+    const visible = [{ id: ids[50], identifier: null, title: "Visible assignment", status: "todo" }];
+    expect(await broker.tasks(principal)).toEqual(visible);
+    expect(await broker.tasks(principal, ids[49]!)).toEqual(visible);
+    expect(await broker.tasks(principal, ids[50]!)).toEqual([]);
+  });
+
+  it("offers the next readable Duet run past a full page of collected runs still queued for dispatch", async () => {
+    const f = await fixture(undefined, "ready", "claude_duet");
+    const companyId = f.company.id, agentId = f.agent.id, bindingId = f.pairing.bindingId;
+    const principal = await f.oauth.authenticate((await connect(f)).access_token);
+    const [binding] = await db.update(dotAgentBindings).set({ status: "ready", readyAt: new Date() })
+      .where(and(eq(dotAgentBindings.id, bindingId), eq(dotAgentBindings.grantId, principal.grant.id),
+        eq(dotAgentBindings.operatorId, f.userId))).returning();
+    const other = randomUUID();
+    await db.insert(authUsers).values({ id: other, name: "Private owner", email: other + "@example.test", createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: other, membershipRole: "owner", status: "active" });
+    // The connector operator retains agents:create but cannot read the other owner's private task.
+    await db.update(companyMemberships).set({ membershipRole: "member" })
+      .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, f.userId)));
+    const queued = () => ({ id: randomUUID(), issueId: randomUUID() });
+    const collected = Array.from({ length: 51 }, queued);
+    const privateRun = queued(), next = queued();
+    const runs = [...collected, privateRun, next];
+    const now = Date.now();
+    await db.insert(issues).values(runs.map((run, i) => ({
+      id: run.issueId, companyId, title: `Synthetic task ${i}`, status: "todo", assigneeAgentId: agentId,
+      ...(run === privateRun ? { visibility: "private", privacyRootIssueId: run.issueId, createdByUserId: other, responsibleUserId: other } : {}),
+    })));
+    await db.insert(heartbeatRuns).values(runs.map((run, i) => ({
+      ...run, companyId, agentId, scopeKind: "issue" as const, status: "queued", createdAt: new Date(now - runs.length + i),
+      responsibleUserId: run === privateRun || i % 2 ? other : f.userId,
+    })));
+    const receipt = (runId: string, bindingGeneration = binding!.generation) => ({
+      companyId, bindingId, bindingGeneration, kind: "pickup" as const, sourceEventId: `duet-pickup:${runId}`, references: { runId },
+    });
+    const reader = createDb(temp.connectionString);
+    const meter = meterDatabaseStatements(reader, temp.connectionString);
+    try {
+      const inbox = () => dotRunnerBroker(reader).mailbox(principal);
+      await inbox(); // Warm the client before measuring a full page and a single candidate.
+      const before = meter.read();
+      expect(await inbox()).toMatchObject({ pendingPickup: { runId: collected[0]!.id } });
+      const fullPage = meter.read().statements - before.statements;
+      await db.insert(dotMailboxItems).values([
+        ...collected.map(run => receipt(run.id)), receipt(next.id, binding!.generation - 1),
+      ]);
+      const after = meter.read();
+      expect(await inbox()).toMatchObject({ pendingPickup: { runId: next.id } });
+      const single = meter.read().statements - after.statements;
+      expect(single).toBeGreaterThan(0);
+      expect(fullPage).toBeLessThanOrEqual(single + 2);
+      await db.insert(dotMailboxItems).values(receipt(next.id));
+      expect(await inbox()).toMatchObject({ pendingPickup: null });
+      await db.update(issues).set({ visibility: "open", privacyRootIssueId: null }).where(eq(issues.id, privateRun.issueId));
+      expect(await inbox()).toMatchObject({ pendingPickup: { runId: privateRun.id } });
+    } finally {
+      meter.uninstall();
+      await reader.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("offers Duet the first visible run after 50 denied by their responsible person's membership", async () => {
+    const f = await fixture(undefined, "ready", "claude_duet");
+    const companyId = f.company.id, agentId = f.agent.id;
+    const principal = await f.oauth.authenticate((await connect(f)).access_token);
+    await db.update(dotAgentBindings).set({ status: "ready", readyAt: new Date() })
+      .where(eq(dotAgentBindings.id, f.pairing.bindingId));
+    const formerMember = randomUUID();
+    await db.insert(authUsers).values({ id: formerMember, name: "Former member", email: formerMember + "@example.test",
+      createdAt: new Date(), updatedAt: new Date() });
+    // All tasks are visible to the operator. Only the last run acts for a current member.
+    const ids = Array.from({ length: 51 }, () => randomUUID()).sort();
+    const runs = ids.map(id => ({ id, issueId: randomUUID() }));
+    await db.insert(issues).values(runs.map(({ issueId }) => ({
+      id: issueId, companyId, title: "Synthetic pickup", status: "todo", assigneeAgentId: agentId,
+    })));
+    await db.insert(heartbeatRuns).values(runs.map(run => ({
+      ...run, companyId, agentId, scopeKind: "issue" as const, status: "queued",
+      responsibleUserId: run.id === ids[50] ? f.userId : formerMember,
+      // A tied, sub-millisecond timestamp requires the complete database cursor.
+      createdAt: sql`'2026-10-30T12:00:00.123456Z'::timestamptz`,
+    })));
+    expect(await dotRunnerBroker(db).mailbox(principal)).toMatchObject({ pendingPickup: { runId: ids[50] } });
+  });
+
+  it("preserves Duet recovery errors and rechecks saved channels and membership after access changes", async () => {
+    const f = await fixture(undefined, "ready", "claude_duet");
+    const companyId = f.company.id, agentId = f.agent.id;
+    const binding = { companyId, agentId, operatorId: f.userId };
+    const channelId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
+    const path = "delivery";
+    await db.insert(channels).values({ companyId, id: channelId, path });
+    await db.insert(issues).values({ companyId, id: issueId, title: "Delivery", assigneeAgentId: agentId, channelId });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, scopeKind: "issue",
+      responsibleUserId: f.userId, status: "running" });
+    const observe = (name: string, result: unknown) => observeDuetReceipt(db, binding, runId,
+      { action: "tool", input: { name } }, { status: "completed", isError: false, result });
+    const recovered = { status: "completed", isError: true, result: { success: false,
+      contentItems: [{ type: "inputText", text: "paperclip_runner_agent_not_found: No accessible agent has this id." }] } };
+    const missingAgent = { action: "tool", input: { name: "get_agent" } };
+    await expect(observeDuetReceipt(db, binding, runId, missingAgent, recovered)).resolves.toEqual(recovered);
+    await expect(observeDuetReceipt(db, binding, runId, missingAgent, {
+      ...recovered, result: { ...recovered.result, actor: { id: randomUUID() } },
+    })).rejects.toMatchObject({ code: "access_denied" });
+    const search = () => observe("search_tasks", { tasks: [{ id: issueId, channelId, channelPath: path }] });
+    await expect(search()).resolves.toMatchObject({ status: "completed" });
+    await db.update(issues).set({ channelId: null }).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    await db.update(channels).set({ visibility: "private" }).where(and(eq(channels.companyId, companyId), eq(channels.id, channelId)));
+    await expect(search()).rejects.toMatchObject({ code: "access_denied" });
+    await expect(observe("search_tasks", { tasks: [{ id: issueId }] })).resolves.toMatchObject({ status: "completed" });
+
+    const person = "member-" + randomUUID();
+    await db.insert(authUsers).values({ id: person, name: "Former member", email: person + "@example.test",
+      createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: person, membershipRole: "member", status: "active" });
+    const people = () => observe("list_people", [{ id: person, name: "Former member" }]);
+    await expect(people()).resolves.toMatchObject({ status: "completed" });
+    await db.delete(companyMemberships).where(and(eq(companyMemberships.companyId, companyId),
+      eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, person)));
+    await expect(people()).rejects.toMatchObject({ code: "access_denied" });
+  });
+
+  it("parks uncollected Duet runs across restart and starts dispatch and I7 deadlines on pickup", async () => {
+    const f = await fixture(undefined, "ready", "claude_duet");
+    await connect(f);
+    const companyId = f.company.id, agentId = f.agent.id, bindingId = f.pairing.bindingId;
+    const [binding] = await db.update(dotAgentBindings).set({ status: "ready", readyAt: new Date() })
+      .where(eq(dotAgentBindings.id, bindingId)).returning();
+    const [issue] = await db.insert(issues).values({ companyId, title: "Synthetic pickup", assigneeAgentId: agentId }).returning();
+    let now = Date.now();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: issue!.id, status: "queued",
+      createdAt: new Date(now - 10 * 60_000) }).returning();
+    const receipt = { companyId, bindingId, kind: "pickup" as const, sourceEventId: `duet-pickup:${run!.id}`, references: { runId: run!.id } };
+    await db.insert(dotMailboxItems).values({ ...receipt, bindingGeneration: binding!.generation - 1 });
+    const pending = async () => {
+      const available = await availableDuetBindings(db, companyId, [agentId]);
+      return db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), uncollectedDuetRunSql([...available.values()])));
+    };
+    const [snapshot] = await db.select().from(agents).where(eq(agents.id, agentId));
+    const harness = agentHarnessVerificationService(db, {} as PluginWorkerManager);
+    const read = () => listUndispatchedQueuedRuns(db, { companyId, pageSize: 1 });
+    const redrive = createQueuedRunRedriveSchedule(() => now);
+    const overdue = async () => (await runOwnershipReconciliationPass(db, {
+      state: createOwnershipReportState(), kinds: [], now: new Date(now), record: false,
+    })).violations.filter(v => v.reason === QUEUED_RUN_NOT_DISPATCHED && v.recordId === run!.id);
+    vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
+    try {
+      expect(redrive.refresh("all", await read())).toEqual({ companyIds: [], nextAt: null });
+      expect(await pending()).toEqual([{ id: run!.id }]);
+      expect(await overdue()).toEqual([]);
+      expect(await harness.verify(snapshot!)).toBe("complete");
+      await instanceSettingsService(db).updateExperimental({ enableClaudeDuet: false });
+      expect(await harness.verify(snapshot!)).toBe("waiting");
+      expect(await read()).toMatchObject([{ runId: run!.id }]);
+      expect(await overdue()).toHaveLength(1);
+      await instanceSettingsService(db).updateExperimental({ enableClaudeDuet: true });
+      await accessService(db).setPrincipalPermission(companyId, "user", f.userId, "agents:create", false, f.userId);
+      expect(await harness.verify(snapshot!)).toBe("waiting");
+      expect(await read()).toMatchObject([{ runId: run!.id }]);
+      expect(await overdue()).toHaveLength(1);
+      await accessService(db).setPrincipalPermission(companyId, "user", f.userId, "agents:create", true, f.userId);
+      expect(await read()).toEqual([]);
+      expect(await harness.verify(snapshot!)).toBe("complete");
+      await db.insert(dotMailboxItems).values({ ...receipt, bindingGeneration: binding!.generation, createdAt: new Date(now) });
+      expect(await pending()).toEqual([]);
+      expect(redrive.refresh("all", await read())).toEqual({ companyIds: [], nextAt: now + 60_000 });
+      expect(await overdue()).toEqual([]);
+      now += 5 * 60_000 + 1;
+      expect(createQueuedRunRedriveSchedule(() => now).refresh("all", await read()).companyIds).toEqual([companyId]);
+      expect(await overdue()).toHaveLength(1);
+      const [waiting] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: issue!.id, status: "queued" }).returning();
+      expect(await pending()).toEqual([{ id: waiting!.id }]);
+      await db.update(dotAgentBindings).set({ revokedAt: new Date(), status: "revoked" }).where(eq(dotAgentBindings.id, bindingId));
+      expect(await pending()).toEqual([]);
+      expect(await read()).toMatchObject([{ runId: run!.id }, { runId: waiting!.id }]);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it.each([callback, duetCallback + "?extra=1", "https://claude.ai.example/api/mcp/auth_callback"])(
+    "refuses a Duet code on an unrelated redirect %s, including compatibility pairing", async redirect => {
+      const f = await fixture(undefined, "ready", "claude_duet", redirect);
+      await expect(f.oauth.describeDotPairing(f.id, f.pairing.pairingCode)).rejects.toMatchObject({ code: "invalid_grant" });
+      await expect(f.oauth.consentDotPairing(f.id, f.pairing.pairingCode)).rejects.toMatchObject({ code: "invalid_grant" });
+      const consent = f.oauth.consent(f.id, { type: "board", source: "session", userId: f.userId },
+        { decision: "approve", companyId: f.company.id, allowWrites: false });
+      if (new URL(redirect).origin === "https://claude.ai") {
+        await expect(consent).rejects.toMatchObject({ code: "access_denied" });
+      } else {
+        const tokens = await exchange(f, await consent);
+        const principal = await f.oauth.authenticate(tokens.access_token);
+        await expect(dotRunnerBroker(db).pair(principal, f.pairing.pairingCode)).rejects.toMatchObject({ code: "access_denied" });
+      }
+      expect(await dotRunnerBroker(db).bindingForAgent(f.company.id, f.agent.id)).toMatchObject({ connected: false, status: "pairing" });
+    },
+  );
+
+  it("rejects a different metadata origin and a different provider on the Claude callback", async () => {
+    const f = await fixture(undefined, "ready", "claude_duet");
+    const oneShot = await f.oauth.register({ client_name: "Claude", redirect_uris: [duetCallback],
+      grant_types: ["authorization_code"] }, randomUUID());
+    await expect(f.begin({ client_id: oneShot.client_id })).rejects.toMatchObject({ code: "invalid_request" });
+    const oauth = createPublicMcpOAuth(db, config, { metadataFetch: async url => Response.json({
+      client_id: url.href, client_name: "Claude", redirect_uris: [duetCallback], grant_types: ["authorization_code", "refresh_token"],
+    }) });
+    const foreign = await oauth.authorize({ ...f.input, client_id: "https://assistant.example/metadata.json" }, randomUUID());
+    await expect(oauth.consentDotPairing(foreign.split("/").at(-1)!, f.pairing.pairingCode)).rejects.toMatchObject({ code: "invalid_grant" });
+    await instanceSettingsService(db).updateExperimental({ enableOpenAiDot: true });
+    const dot = await fixture(undefined, "ready", "openai_dot", duetCallback);
+    await expect(dot.oauth.consentDotPairing(dot.id, dot.pairing.pairingCode)).rejects.toMatchObject({ code: "invalid_grant" });
+  });
+
+  it.each(["claude_duet", "openai_dot"] as const)("advertises only the event catalog available to %s", async provider => {
+    const f = await fixture(undefined, "ready", provider);
+    const tokens = await connect(f);
+    const dispatch: ApiDispatch = async () => { throw new Error("Discovery cannot dispatch task tools"); };
+    const events = createPublicMcpEvents(db, f.oauth, dispatch, { enableDotRunner: true });
+    const app = express();
+    app.use(express.json());
+    app.use(publicMcpIngressRoutes(f.oauth, createPublicMcpExecutor(db, f.oauth, dispatch), events));
+    const version = "2026-07-28";
+    const rpc = (method: string) => request(app).post("/mcp/runner")
+      .set({ Authorization: `Bearer ${tokens.access_token}`, "MCP-Protocol-Version": version, "Mcp-Method": method })
+      .send({ jsonrpc: "2.0", id: 1, method, params: { _meta: {
+        "io.modelcontextprotocol/protocolVersion": version, "io.modelcontextprotocol/clientCapabilities": {},
+      } } });
+    const discovery = await rpc("server/discover").expect(200);
+    if (provider === "claude_duet") {
+      expect(discovery.body.result.capabilities).toEqual({ tools: {} });
+      for (const method of ["events/list", "events/subscribe", "events/unsubscribe"]) {
+        expect((await rpc(method).expect(404)).body.error.code).toBe(-32601);
+      }
+    } else {
+      expect(discovery.body.result.capabilities).toHaveProperty("events");
+      expect((await rpc("events/list").expect(200)).body.result.events).toMatchObject([{ name: "paperclip.dot.mailbox_updated" }]);
+    }
+  });
 
   it("requires renewable access for a new Grok pairing through browser consent and the compatibility tool", async () => {
     const f = await fixture(undefined, "ready", "grok_bot");
@@ -83,6 +487,202 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     expect((await f.oauth.authenticate(renewable.access_token)).actor).toMatchObject({
       type: "agent", companyId: f.company.id, agentId: f.agent.id,
     });
+  });
+
+  it("attributes a Grok pairing through the consent page to Grok", async () => {
+    const f = await fixture(undefined, "ready", "grok_bot");
+    await connect(f);
+    expect(await db.select({ action: activityLog.action, details: activityLog.details }).from(activityLog).where(and(
+      eq(activityLog.companyId, f.company.id), eq(activityLog.entityId, f.agent.id),
+      sql`${activityLog.details}->>'via' = 'oauth_pairing_code'`,
+    ))).toMatchObject([{ action: "grok.paired", details: { provider: "grok_bot", bindingId: f.pairing.bindingId } }]);
+  });
+
+  it.each(["openai_dot", "grok_bot"] as const)("blocks %s grants independently while the other Runner provider stays enabled", async provider => {
+    const disabled = await fixture(undefined, "ready", provider);
+    const active = await fixture(undefined, "ready", provider === "openai_dot" ? "grok_bot" : "openai_dot");
+    const tokens = await connect(disabled);
+    const live = await connect(active);
+    const { grant } = await disabled.oauth.authenticate(tokens.access_token);
+    const pending = await fixture(undefined, "ready", provider);
+    const consent = await pending.oauth.consentDotPairing(pending.id, pending.pairing.pairingCode);
+    const refresh = (f: typeof active, refresh_token: string) => f.oauth.token({
+      grant_type: "refresh_token", client_id: f.client.client_id, resource: config.resource, refresh_token,
+    });
+
+    await instanceSettingsService(db).updateExperimental({ enableOpenAiDot: provider !== "openai_dot", enableGrokBot: provider !== "grok_bot" });
+    await expect(disabled.oauth.authenticate(tokens.access_token)).rejects.toMatchObject({ code: "invalid_token", status: 401 });
+    await expect(disabled.oauth.authorizeGrant(grant.id)).rejects.toMatchObject({ code: "invalid_grant" });
+    await expect(exchange(pending, consent)).rejects.toMatchObject({ code: "invalid_grant" });
+    await expect(refresh(disabled, tokens.refresh_token!)).rejects.toMatchObject({ code: "invalid_grant" });
+    await disabled.oauth.revokeToken(tokens.refresh_token!, disabled.client.client_id);
+    const actor = { type: "agent", agentId: active.agent.id, companyId: active.company.id };
+    expect((await active.oauth.authenticate(live.access_token)).actor).toMatchObject(actor);
+    const renewed = await refresh(active, live.refresh_token!);
+    expect((await active.oauth.authenticate(renewed.access_token)).actor).toMatchObject(actor);
+
+    await instanceSettingsService(db).updateExperimental({ enableOpenAiDot: true, enableGrokBot: true });
+    await expect(disabled.oauth.authenticate(tokens.access_token)).rejects.toMatchObject({ code: "invalid_token" });
+    await expect(refresh(disabled, tokens.refresh_token!)).rejects.toMatchObject({ code: "invalid_grant" });
+  });
+
+  it.each(["openai_dot", "grok_bot"] as const)("keeps an unpaired Runner grant unprivileged when %s is off", async provider => {
+    const f = await fixture(undefined, "ready", provider);
+    await instanceSettingsService(db).updateExperimental({ enableOpenAiDot: provider !== "openai_dot", enableGrokBot: provider !== "grok_bot" });
+    await expect(f.oauth.consentDotPairing(f.id, f.pairing.pairingCode)).rejects.toMatchObject({ code: "invalid_grant" });
+    const consent = await f.oauth.consent(f.id, { type: "board", source: "session", userId: f.userId },
+      { decision: "approve", companyId: f.company.id, allowWrites: false });
+    const unpaired = await f.oauth.authenticate((await exchange(f, consent)).access_token);
+    expect(unpaired.actor).toMatchObject({ type: "none" });
+    const broker = dotRunnerBroker(db);
+    await expect(broker.mailbox(unpaired)).rejects.toMatchObject({ code: "access_denied" });
+    await expect(broker.pair(unpaired, f.pairing.pairingCode)).rejects.toMatchObject({ code: "access_denied" });
+  });
+
+  it("checks the paired provider before cache invalidation arrives from another server", async () => {
+    const f = await fixture(undefined, "ready", "grok_bot");
+    const tokens = await connect(f);
+    const other = createDb(temp.connectionString);
+    try {
+      await f.oauth.authenticate(tokens.access_token);
+      await other.update(instanceSettings).set({
+        experimental: sql`${instanceSettings.experimental} || '{"enableGrokBot":false}'::jsonb`,
+      }).where(eq(instanceSettings.singletonKey, "default"));
+      await expect(f.oauth.authenticate(tokens.access_token)).rejects.toMatchObject({ code: "invalid_token" });
+      await expect(f.oauth.token({ grant_type: "refresh_token", client_id: f.client.client_id,
+        resource: config.resource, refresh_token: tokens.refresh_token })).rejects.toMatchObject({ code: "invalid_grant" });
+    } finally {
+      invalidateInstanceSettingsCache();
+      await other.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("does not turn a failed binding lookup into a request to reconnect", async () => {
+    const f = await fixture(undefined, "ready", "grok_bot");
+    const { access_token } = await connect(f);
+    const fault = new Error("binding lookup unavailable");
+    const select = db.select.bind(db);
+    const read = vi.spyOn(db, "select").mockImplementation(((...args: Parameters<typeof db.select>) => {
+      if (args[0]?.bindingProvider === dotAgentBindings.providerKind) throw fault;
+      return select(...args);
+    }) as typeof db.select);
+    try {
+      await expect(f.oauth.authenticate(access_token)).rejects.toBe(fault);
+    } finally {
+      read.mockRestore();
+    }
+    await expect(f.oauth.authenticate(access_token)).resolves.toMatchObject({ actor: { agentId: f.agent.id } });
+  });
+
+  it.each([
+    ["openai_dot", "cold"], ["openai_dot", "warm"],
+    ["grok_bot", "cold"], ["grok_bot", "warm"],
+  ] as const)("authenticates %s with a %s settings cache within three database statements", async (provider, cache) => {
+    const f = await fixture(undefined, "ready", provider);
+    const tokens = await connect(f);
+    if (cache === "warm") await f.oauth.authenticate(tokens.access_token);
+    else invalidateInstanceSettingsCache();
+    const meter = meterDatabaseStatements(db, temp.connectionString);
+    try {
+      const before = meter.read();
+      meter.startLog();
+      await expect(f.oauth.authenticate(tokens.access_token)).resolves.toMatchObject({
+        actor: { type: "agent", source: "mcp_oauth", companyId: f.company.id, agentId: f.agent.id },
+      });
+      const statements = meter.stopLog();
+      const after = meter.read();
+      expect(after.statements - before.statements).toBeLessThanOrEqual(3);
+      expect(after.waits - before.waits).toBeLessThanOrEqual(3);
+      expect(statements.filter(statement => !statement.sql.includes('"instance_settings"'))).toHaveLength(2);
+    } finally {
+      meter.uninstall();
+    }
+  });
+
+  it("rechecks the bound company and agent on each request", async () => {
+    const f = await fixture();
+    const tokens = await connect(f);
+    const auth = () => f.oauth.authenticate(tokens.access_token);
+    const { grant } = await auth();
+    const [otherCompany] = await db.insert(companies).values({ name: "Other company", issuePrefix: "DOT-AUTH-OTHER" }).returning();
+    await db.insert(companyMemberships).values({
+      companyId: otherCompany.id, principalType: "user", principalId: f.userId, membershipRole: "owner", status: "active",
+    });
+    const [otherAgent] = await db.insert(agents).values({
+      companyId: otherCompany.id, name: "Other company Dot", adapterType: "paperclip_runner", adapterConfig: { provider: "openai_dot" },
+    }).returning();
+    const membership = and(eq(companyMemberships.companyId, f.company.id), eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, f.userId));
+    const denied = { code: "invalid_token", status: 401 };
+
+    await db.update(agents).set({ adapterConfig: f.agent.adapterConfig }).where(eq(agents.id, f.agent.id));
+    await expect(auth()).resolves.toMatchObject({ actor: { type: "agent", agentId: f.agent.id } });
+    await db.update(agents).set({ adapterConfig: { provider: "grok_bot" } }).where(eq(agents.id, f.agent.id));
+    await expect(auth()).rejects.toMatchObject(denied);
+    await db.update(agents).set({ adapterConfig: f.agent.adapterConfig }).where(eq(agents.id, f.agent.id));
+    await db.update(dotAgentBindings).set({ revokedAt: new Date() }).where(eq(dotAgentBindings.id, f.pairing.bindingId));
+    await expect(auth()).rejects.toMatchObject(denied);
+    await db.update(dotAgentBindings).set({ revokedAt: null }).where(eq(dotAgentBindings.id, f.pairing.bindingId));
+
+    await db.update(companyMemberships).set({ status: "inactive" }).where(membership);
+    await expect(auth()).rejects.toMatchObject(denied);
+    await db.update(companyMemberships).set({ status: "active", membershipRole: "viewer" }).where(membership);
+    await expect(auth()).rejects.toMatchObject(denied);
+    await db.update(companyMemberships).set({ membershipRole: null }).where(membership);
+    await expect(auth()).resolves.toMatchObject({ actor: { type: "agent", agentId: f.agent.id } });
+
+    await db.update(mcpOauthGrants).set({ agentId: otherAgent.id }).where(eq(mcpOauthGrants.id, grant.id));
+    await expect(auth()).rejects.toMatchObject(denied);
+    await db.update(mcpOauthGrants).set({ agentId: f.agent.id }).where(eq(mcpOauthGrants.id, grant.id));
+
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agent.id));
+    await expect(auth()).resolves.toMatchObject({ actor: { type: "agent", agentId: f.agent.id } });
+    for (const status of ["pending_approval", "terminated"]) {
+      await db.update(agents).set({ status }).where(eq(agents.id, f.agent.id));
+      await expect(auth()).rejects.toMatchObject(denied);
+    }
+    await db.update(agents).set({ status: "active" }).where(eq(agents.id, f.agent.id));
+
+    await db.update(companies).set({ status: "archived" }).where(eq(companies.id, f.company.id));
+    await expect(auth()).rejects.toMatchObject(denied);
+    await db.update(companies).set({ status: "active" }).where(eq(companies.id, f.company.id));
+    await expect(auth()).resolves.toMatchObject({ actor: { type: "agent", agentId: f.agent.id } });
+
+    await db.update(mcpOauthGrants).set({ agentId: null }).where(eq(mcpOauthGrants.id, grant.id));
+    await expect(auth()).resolves.toMatchObject({ actor: { type: "none", source: "mcp_oauth", companyId: f.company.id } });
+    await db.update(mcpOauthGrants).set({ scopes: ["offline_access"] }).where(eq(mcpOauthGrants.id, grant.id));
+    await expect(auth()).rejects.toMatchObject(denied);
+    await db.update(mcpOauthGrants).set({ scopes: grant.scopes, revokedAt: new Date() }).where(eq(mcpOauthGrants.id, grant.id));
+    await expect(auth()).rejects.toMatchObject(denied);
+  });
+
+  it("reports the remaining lifetime of the last active Dot subscription", async () => {
+    const f = await fixture();
+    const principal = await f.oauth.authenticate((await connect(f)).access_token);
+    const broker = dotRunnerBroker(db);
+    const now = Date.now();
+    const bindingId = f.pairing.bindingId;
+    await db.update(dotAgentBindings).set({ status: "ready", readyAt: new Date(now) }).where(eq(dotAgentBindings.id, bindingId));
+    const subscription = { companyId: f.company.id, grantId: principal.grant.id, name: "paperclip.dot.mailbox_updated",
+      bindingId, arguments: {}, deliveryMaterial: {}, verifiedAt: new Date(now) };
+    await db.insert(mcpEventSubscriptions).values([
+      { ...subscription, id: randomUUID(), expiresAt: new Date(now + 30_000) },
+      { ...subscription, id: randomUUID(), expiresAt: new Date(now + 60_000) },
+      { ...subscription, id: randomUUID(), expiresAt: new Date(now + 90_000), stoppedAt: new Date(now) },
+    ]);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(now);
+      expect(await broker.bindingForAgent(f.company.id, f.agent.id)).toMatchObject({
+        subscriptionVerified: true, subscriptionExpiresInMs: 60_000, subscriptionExpired: false, wakeVerified: true,
+      });
+      vi.setSystemTime(now + 60_000);
+      expect(await broker.bindingForAgent(f.company.id, f.agent.id)).toMatchObject({
+        subscriptionVerified: false, subscriptionExpiresInMs: null, subscriptionExpired: true, wakeVerified: false,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("continues to issue explicitly time-limited credentials for Dot", async () => {
@@ -137,6 +737,19 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     }
   });
 
+  it("directs Dot to the inbox after OAuth consumes the one-use pairing code", async () => {
+    const f = await fixture();
+    const principal = await f.oauth.authenticate((await connect(f)).access_token);
+    const broker = dotRunnerBroker(db);
+    const { bindingId, pairingCode, instructions } = f.pairing;
+    await expect(broker.mailbox(principal, 0)).resolves.toMatchObject({ bindingId });
+    await expect(broker.pair(principal, pairingCode)).rejects.toThrow("Pairing code expired or was consumed");
+    expect(instructions).not.toContain(pairingCode);
+    expect(instructions).toContain("Approval completes pairing");
+    expect(instructions).toMatch(/paperclip_dot_pair only with an unpaired dedicated agent grant and an unused code/);
+    expect(instructions).toMatch(/paperclip_dot_inbox.*paperclip\.dot\.mailbox_updated.*companyId.*bindingId.*paperclip_dot_confirm_event/);
+  });
+
   it("invalidates setup when a broker pairing is applied or revoked", async () => {
     const f = await fixture(undefined, "verifying");
     const consent = await f.oauth.consent(f.id, { type: "board", source: "session", userId: f.userId },
@@ -145,7 +758,10 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
       redirect_uri: callback, resource: config.resource, code: new URL(consent.redirectUrl).searchParams.get("code"), code_verifier: f.verifier });
     const principal = await f.oauth.authenticate(tokens.access_token);
     const broker = dotRunnerBroker(db);
-    await broker.pair(principal, f.pairing.pairingCode);
+    expect(principal.grant.agentId).toBeNull();
+    await expect(broker.pair(principal, f.pairing.pairingCode)).resolves.toMatchObject({ bindingId: f.pairing.bindingId });
+    const connected = await f.oauth.authenticate(tokens.access_token);
+    await expect(broker.mailbox(connected, 0)).resolves.toMatchObject({ bindingId: f.pairing.bindingId });
     const [paired] = await db.select().from(agents).where(eq(agents.id, f.agent.id));
     expect(paired.adapterConfig.dotBindingId).toBe(f.pairing.bindingId);
     expect(paired.lifecycleVersion).toBe(f.agent.lifecycleVersion + 1);
@@ -171,8 +787,50 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     const inbox = await broker.mailbox(principal);
     expect(inbox.items.map(item => item.kind)).toEqual(["readiness_challenge"]);
     expect(inbox.nextCursor).toBe(0);
-    await expect(broker.confirmChallenge(principal, String(inbox.items[0]!.references.challenge))).resolves.toEqual({ status: "ready" });
-    expect(await broker.capabilities(principal)).toMatchObject({ ready: false });
+    const nonce = String(inbox.items[0]!.references.challenge);
+    const retryAt = new Date(Date.now() + 10 * 60_000).toISOString();
+    const lifecycle = { id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 1, retryAt };
+    const readAgent = async () => (await db.select().from(agents).where(eq(agents.id, f.agent.id)))[0];
+    await db.update(agents).set({ lifecycleOperation: lifecycle }).where(eq(agents.id, f.agent.id));
+    await expect(broker.confirmChallenge(principal, "invalid-test-challenge")).rejects.toThrow("does not match");
+    expect((await readAgent())?.lifecycleOperation).toMatchObject({ retryAt });
+    let committed = false;
+    const publicationCommitStates: boolean[] = [];
+    const unsubscribe = subscribeCompanyLiveEvents(f.company.id, event => {
+      if (event.type === "activity.logged" && event.payload.action === "dot.event_test_completed") {
+        publicationCommitStates.push(committed);
+      }
+    });
+    const transaction = db.transaction.bind(db);
+    const transactionSpy = vi.spyOn(db, "transaction").mockImplementationOnce(async (work, config) => {
+      const result = await transaction(work, config);
+      committed = true;
+      return result;
+    });
+    try {
+      await expect(broker.confirmChallenge(principal, nonce)).resolves.toEqual({
+        status: "ready",
+        avatarSetupInstructions: expect.stringContaining("paperclip_dot_set_avatar"),
+      });
+      expect(publicationCommitStates).toEqual([true]);
+    } finally {
+      transactionSpy.mockRestore();
+      unsubscribe();
+    }
+    expect(await readAgent()).toMatchObject({ lifecycleState: state, status: "paused" });
+    expect((await readAgent())?.lifecycleOperation?.retryAt).toBeUndefined();
+    await db.update(agents).set({ lifecycleOperation: lifecycle }).where(eq(agents.id, f.agent.id));
+    await expect(broker.confirmChallenge(principal, nonce)).rejects.toThrow("does not match");
+    expect((await readAgent())?.lifecycleOperation).toMatchObject({ retryAt });
+    await broker.challenge(f.company.id, f.agent.id);
+    const repeat = (await broker.mailbox(principal)).items.findLast(item => item.kind === "readiness_challenge");
+    expect(repeat).toBeDefined();
+    await expect(broker.confirmChallenge(principal, String(repeat!.references.challenge))).resolves.toEqual({ status: "ready" });
+    expect((await readAgent())?.lifecycleOperation).toMatchObject({ retryAt });
+    expect(await broker.capabilities(principal)).toMatchObject({
+      ready: false,
+      toolUsageInstructions: expect.stringMatching(/follow_up.*get_task_history/),
+    });
     await expect(broker.tasks(principal)).rejects.toThrow("authority");
     await expect(broker.snapshot(f.company.id, f.agent.id, f.pairing.bindingId)).rejects.toThrow("authority");
     await db.update(agents).set({ lifecycleState: "paused" }).where(eq(agents.id, f.agent.id));
@@ -277,18 +935,91 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     const devices = () => db.select({ clientId: mcpOauthDeviceRequests.clientId, ingressOwner: mcpOauthDeviceRequests.ingressOwner,
       requestedCompanyId: mcpOauthDeviceRequests.requestedCompanyId, scopes: mcpOauthDeviceRequests.scopes }).from(mcpOauthDeviceRequests)
       .where(eq(mcpOauthDeviceRequests.clientId, f.client.client_id));
+    const catalogRoot = await mkdtemp(path.join(tmpdir(), "dot-mint-broker-"));
+    const catalogKey = "cloud-mcp-broker";
+    const pluginKey = "paperclip.cloud-mcp-broker";
+    const pluginId = randomUUID();
+    const processToken = Symbol("dot-mint-broker-worker");
+    const pluginDir = path.join(catalogRoot, "distribution", catalogKey);
+    await mkdir(path.join(pluginDir, "dist"), { recursive: true });
+    await writeFile(
+      path.join(pluginDir, "package.json"),
+      JSON.stringify({ version: "1.0.0", paperclipPlugin: { manifest: "./dist/manifest.js", worker: "./dist/worker.js" } }),
+    );
+    await writeFile(path.join(pluginDir, "dist/manifest.js"), "export default {};");
+    await writeFile(path.join(pluginDir, "dist/worker.js"), "export {};");
+    await writeFile(
+      path.join(catalogRoot, "distribution/catalog.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        plugins: [{ key: catalogKey, pluginKey, version: "1.0.0", directory: catalogKey, digest: distributionBundleDigest(pluginDir) }],
+      }),
+    );
+    const workerManager = {
+      isRunning: (id: string) => id === pluginId,
+      getWorker: (id: string) =>
+        id === pluginId
+          ? {
+              pluginId,
+              processToken,
+              supportedMethods: ["getMcpBrokerIdentity", "syncMcpClientMirror"],
+              manifest: { id: pluginKey, capabilities: ["mcp.broker.provide"] },
+            }
+          : undefined,
+      listRunningWorkers: () => [
+        {
+          pluginId,
+          processToken,
+          supportedMethods: ["getMcpBrokerIdentity", "syncMcpClientMirror"],
+          manifest: { id: pluginKey, capabilities: ["mcp.broker.provide"] },
+        },
+      ],
+      call: vi.fn(async (_id: string, method: string) => {
+        if (method === "getMcpBrokerIdentity") {
+          return { configured: true, instanceId, environment: "test" };
+        }
+        return null;
+      }),
+    } as unknown as PluginWorkerManager;
     try {
+      await db.insert(plugins).values({
+        id: pluginId,
+        pluginKey,
+        packageName: "@paperclipai/test-cloud-mcp-broker",
+        version: "1.0.0",
+        apiVersion: 1,
+        categories: ["connector"],
+        manifestJson: {
+          id: pluginKey,
+          apiVersion: 1,
+          version: "1.0.0",
+          displayName: "Test Cloud MCP Broker",
+          description: "Test MCP broker",
+          author: "Tests",
+          categories: ["connector"],
+          capabilities: ["mcp.broker.provide"],
+          entrypoints: { worker: "./dist/worker.js" },
+        },
+        status: "ready",
+      });
+      registerDbPluginWorkerManager(db, workerManager);
       await initializeCloudRuntimeIdentity(db, env);
       await applyCloudRuntimeIdentityAssertion({ db, env, compactJws: signed(CLOUD_RUNTIME_IDENTITY_JWS_TYPE,
         CLOUD_RUNTIME_IDENTITY_AUDIENCE, { claimId: randomUUID(), previousOrigin: config.origin, canonicalOrigin: config.origin,
           stackSlug: "paperclip" }, now, now + 60) });
       vi.stubEnv("PAPERCLIP_CLOUD_STACK_ID", stackId);
       vi.stubEnv("PAPERCLIP_CLOUD_RUNTIME_IDENTITY_JWKS", jwks);
-      vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID", instanceId);
-      vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY", "unused-test-key");
-      vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY", "unused-test-key");
-      vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT", "test");
-      vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_BASE_URL", "https://test.paperclip.app");
+      vi.stubEnv(BUNDLED_CATALOG_ROOT_ENV_VAR, catalogRoot);
+      vi.stubEnv(
+        MANAGED_CONFIG_ENV_KEY,
+        JSON.stringify({
+          v: 1,
+          mode: "cloud",
+          catalogVersion: "1",
+          features: {},
+          plugins: { autoInstall: [catalogKey] },
+        }),
+      );
       await db.insert(mcpOauthClientMirrorState).values({ id: "public", ...mirror })
         .onConflictDoUpdate({ target: mcpOauthClientMirrorState.id, set: mirror });
 
@@ -308,10 +1039,15 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
       expect(stale.body.error).toBe("temporarily_unavailable");
       expect(await devices()).toEqual(durable);
     } finally {
+      unregisterDbPluginWorkerManager(db);
+      await db.delete(plugins).where(eq(plugins.id, pluginId));
+      await db.delete(instanceSettings).where(eq(instanceSettings.singletonKey, "cloud-runtime-identity/v1"));
       await db.update(mcpOauthClientMirrorState).set({ dotDeviceCutover: null, receipt: null })
         .where(eq(mcpOauthClientMirrorState.id, "public"));
       vi.unstubAllEnvs();
+      resetCloudControlReplayFenceForTests();
       resetCloudRuntimeIdentityForTests();
+      await rm(catalogRoot, { recursive: true, force: true });
     }
   });
 

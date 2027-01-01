@@ -341,6 +341,46 @@ test("production account menu fits profile, settings, Invite and theme actions",
   await expect(account).toBeHidden();
 });
 
+test("account appearance stays open on slow mouse paths to every theme", async ({ page }) => {
+  await page.clock.install();
+  await page.goto("/iframe.html?id=product-navigation-layout--cloud-slack-feedback&viewMode=story&globals=theme:dark");
+  const account = page.getByRole("button", { name: "Open account menu" });
+  const appearance = page.getByRole("button", { name: "Appearance" });
+  const menu = page.getByRole("menu", { name: "Appearance" });
+
+  for (const name of ["System", "Light mode", "Dark mode"]) {
+    await account.click();
+    await appearance.hover();
+    const option = page.getByRole("menuitemradio", { name });
+    await expect(option).toBeVisible();
+    const row = (await appearance.boundingBox())!;
+    const panel = (await menu.boundingBox())!;
+    const target = (await option.boundingBox())!;
+    const startX = row.x + row.width / 2;
+    const startY = row.y + row.height / 2;
+    const endX = target.x + target.width / 2;
+    const endY = target.y + target.height / 2;
+    const gapX = (row.x + row.width + panel.x) / 2;
+    const gapY = startY + (endY - startY) * (gapX - startX) / (endX - startX);
+    for (const fraction of [0.75, 1]) {
+      await page.mouse.move(startX + (gapX - startX) * fraction, startY + (gapY - startY) * fraction, { steps: 8 });
+      await page.clock.fastForward(500);
+      await expect(appearance).toHaveAttribute("aria-expanded", "true");
+    }
+    await page.mouse.move(endX, endY, { steps: 10 });
+    await option.click();
+    await expect(appearance).toBeHidden();
+  }
+
+  await account.click();
+  await appearance.hover();
+  await expect(menu).toBeVisible();
+  await page.mouse.move(0, 0);
+  await page.clock.fastForward(500);
+  await expect(menu).toBeHidden();
+  await expect(appearance).toBeVisible();
+});
+
 test("account appearance supports pointer and keyboard selection and restores System", async ({ page }) => {
   await page.clock.install();
   await page.emulateMedia({ colorScheme: "light" });

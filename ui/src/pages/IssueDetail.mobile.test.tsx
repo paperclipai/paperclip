@@ -202,10 +202,6 @@ vi.mock("../hooks/useStreamlinedUiEnabled", () => ({
   useStreamlinedUiEnabled: () => ({ enabled: true, loaded: true }),
 }));
 
-vi.mock("../hooks/useClassicTaskInterfaceEnabled", () => ({
-  useClassicTaskInterfaceEnabled: () => ({ enabled: false, loaded: true }),
-}));
-
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
   useCoordinatorWorkspaceEnabled: () => ({ enabled: false, loaded: true, userId: "user-1" }),
 }));
@@ -270,7 +266,7 @@ function installMockFetch() {
       });
 
     if (pathname === "/api/auth/get-session") {
-      return json({ session: { id: "session-1", userId: "user-1" }, user: { id: "user-1", email: "riley@example.com", name: "Riley Board", image: null }, sentryDsn: null });
+      return json({ session: { id: "session-1", userId: "user-1" }, user: { id: "user-1", email: "riley@example.com", name: "Riley Board", image: null } });
     }
     if (pathname === "/api/instance/settings/experimental") {
       return json({ enableStreamlinedUi: true, enableAgentChat: true, enableChatConnectors: true });
@@ -582,6 +578,66 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     expect(document.querySelector('[data-testid="mobile-task-side-panel"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="task-side-panel-sentinel"]')?.textContent).toContain("PAP-9001");
     expect(container.querySelector<HTMLButtonElement>('button[aria-label="Hide properties"]')).not.toBeNull();
+  });
+
+  it("tracks visualViewport height and keyboard state on the portalled mobile task side panel", async () => {
+    testState.issue = CHAT_ISSUE;
+    const viewport = Object.assign(new EventTarget(), { height: 695, offsetTop: 0, scale: 1 });
+    const prevClientHeight = Object.getOwnPropertyDescriptor(document.documentElement, "clientHeight");
+    Object.defineProperty(document.documentElement, "clientHeight", { configurable: true, value: 695 });
+    vi.stubGlobal("visualViewport", viewport);
+
+    try {
+      await act(async () => {
+        root.render(
+          <Harness initialEntry="/PAP/chats/chief-of-staff">
+            <BreadcrumbBar showPropertiesToggle />
+            <TaskDetailSurface
+              conversation={{
+                agent: AGENT,
+                issue: CHAT_ISSUE,
+                ensureIssue: async () => CHAT_ISSUE,
+              }}
+            />
+          </Harness>,
+        );
+      });
+      await flush();
+
+      const showToggle = container.querySelector<HTMLButtonElement>('button[aria-label="Show properties"]');
+      expect(showToggle).not.toBeNull();
+      await act(async () => {
+        showToggle!.click();
+      });
+      await flush();
+
+      const sheet = document.querySelector<HTMLElement>('[data-testid="mobile-task-side-panel"]');
+      expect(sheet).not.toBeNull();
+      expect(sheet!.dataset.mobile).toBe("true");
+      expect(sheet!.style.getPropertyValue("--mobile-chat-viewport-height")).toBe("695px");
+      expect(sheet!.dataset.keyboardOpen).toBeUndefined();
+
+      await act(async () => {
+        viewport.height = 358;
+        viewport.dispatchEvent(new Event("resize"));
+      });
+      expect(sheet!.style.getPropertyValue("--mobile-chat-viewport-height")).toBe("358px");
+      expect(sheet!.dataset.keyboardOpen).toBe("true");
+
+      await act(async () => {
+        viewport.height = 695;
+        viewport.dispatchEvent(new Event("resize"));
+      });
+      expect(sheet!.style.getPropertyValue("--mobile-chat-viewport-height")).toBe("695px");
+      expect(sheet!.dataset.keyboardOpen).toBeUndefined();
+    } finally {
+      if (prevClientHeight) {
+        Object.defineProperty(document.documentElement, "clientHeight", prevClientHeight);
+      } else {
+        Reflect.deleteProperty(document.documentElement, "clientHeight");
+      }
+      vi.unstubAllGlobals();
+    }
   });
 
   it("does not move an existing Recents task to the top when opened passively", async () => {
@@ -988,5 +1044,66 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     const desktopTextarea = container.querySelector<HTMLTextAreaElement>("#external-board-update");
     expect(desktopTextarea).not.toBeNull();
     expect(desktopTextarea?.value).toBe("Draft update before rotation");
+  });
+
+  it.each([
+    { label: "mobile", isMobile: true },
+    { label: "desktop", isMobile: false },
+  ])("renders only one working scroll-to-latest button above the composer on $label", async ({ isMobile }) => {
+    testState.isMobile = isMobile;
+    const origInnerHeight = window.innerHeight;
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 500 });
+    const scrollHeightSpy = vi.spyOn(document.documentElement, "scrollHeight", "get").mockReturnValue(2000);
+
+    try {
+      await act(async () => {
+        root.render(
+          <Harness initialEntry="/PAP/issues/PAP-6794">
+            <main id="main-content" style={{ overflowY: isMobile ? "visible" : "auto" }}>
+              <Routes>
+                <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+              </Routes>
+            </main>
+          </Harness>,
+        );
+      });
+      await flush();
+
+      const main = document.getElementById("main-content")!;
+      Object.defineProperty(main, "clientHeight", { configurable: true, value: 500 });
+      Object.defineProperty(main, "scrollHeight", { configurable: true, value: 2000 });
+      await act(async () => {
+        main.dispatchEvent(new Event("scroll"));
+        window.dispatchEvent(new Event("scroll"));
+      });
+      await flush();
+
+      const scroller = container.querySelector<HTMLElement>('[data-testid="task-chat-scroller"]');
+      expect(scroller).not.toBeNull();
+      Object.defineProperty(scroller!, "clientHeight", { configurable: true, value: 300 });
+      Object.defineProperty(scroller!, "scrollHeight", { configurable: true, value: 1400 });
+      scroller!.scrollTop = 0;
+      await act(async () => {
+        scroller!.dispatchEvent(new Event("scroll"));
+      });
+      await flush();
+
+      const scrollButtons = document.querySelectorAll<HTMLButtonElement>(
+        'button[aria-label="Scroll to latest"], button[aria-label="Scroll to bottom"]',
+      );
+      expect(scrollButtons).toHaveLength(1);
+      expect(scrollButtons[0]!.getAttribute("aria-label")).toBe("Scroll to latest");
+
+      const dock = container.querySelector('[data-testid="task-chat-composer-dock"]');
+      expect(dock?.querySelector('button[aria-label="Scroll to bottom"]')).toBeNull();
+
+      await act(async () => {
+        scrollButtons[0]!.click();
+      });
+      expect(scroller!.scrollTop).toBe(1400);
+    } finally {
+      scrollHeightSpy.mockRestore();
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: origInnerHeight });
+    }
   });
 });

@@ -35,6 +35,10 @@ const ACTIVITY_ROW_VERBS: Record<string, string> = {
   "issue.queued_comments_reordered": "reordered queued comments on",
   "issue.queued_comment_discarded": "discarded a queued comment on",
   "issue.comment_deleted": "deleted a comment on",
+  "issue.message_undone": "undid their last message on",
+  "issue.comment_reaction_added": "reacted to a message on",
+  "issue.comment_reaction_removed": "removed a reaction on",
+  "issue.chat_settings_updated": "changed the update setting on",
   "issue.attachment_added": "attached file to",
   "issue.attachment_removed": "removed attachment from",
   "issue.document_created": "created document for",
@@ -45,6 +49,10 @@ const ACTIVITY_ROW_VERBS: Record<string, string> = {
   "issue.monitor_scheduled": "scheduled monitor on",
   "issue.monitor_triggered": "triggered monitor for",
   "issue.monitor_cleared": "cleared monitor on",
+  "issue.timer_scheduled": "scheduled timer on",
+  "issue.timer_rescheduled": "rescheduled timer on",
+  "issue.timer_cancelled": "cancelled timer on",
+  "issue.timer_triggered": "triggered timer for",
   "issue.monitor_skipped": "skipped monitor for",
   "issue.monitor_exhausted": "exhausted monitor on",
   "issue.monitor_recovery_wake_queued": "queued monitor recovery for",
@@ -149,6 +157,10 @@ const ISSUE_ACTIVITY_LABELS: Record<string, string> = {
   "issue.queued_comments_reordered": "reordered queued comments",
   "issue.queued_comment_discarded": "discarded a queued comment",
   "issue.comment_deleted": "deleted a comment",
+  "issue.message_undone": "undid their last message",
+  "issue.comment_reaction_added": "reacted to a message",
+  "issue.comment_reaction_removed": "removed a reaction",
+  "issue.chat_settings_updated": "changed the update setting",
   "issue.feedback_vote_saved": "saved feedback on an AI output",
   "issue.attachment_added": "added an attachment",
   "issue.attachment_removed": "removed an attachment",
@@ -160,6 +172,10 @@ const ISSUE_ACTIVITY_LABELS: Record<string, string> = {
   "issue.monitor_scheduled": "scheduled a monitor",
   "issue.monitor_triggered": "triggered a monitor",
   "issue.monitor_cleared": "cleared a monitor",
+  "issue.timer_scheduled": "scheduled a timer",
+  "issue.timer_rescheduled": "rescheduled a timer",
+  "issue.timer_cancelled": "cancelled a timer",
+  "issue.timer_triggered": "triggered a timer",
   "issue.monitor_skipped": "skipped a monitor",
   "issue.monitor_exhausted": "exhausted a monitor",
   "issue.monitor_recovery_wake_queued": "queued a monitor recovery wake",
@@ -505,6 +521,23 @@ function formatStructuredIssueChange(input: {
   return null;
 }
 
+function connectionActivityVerb(action: string, details: ActivityDetails): string | null {
+  const [key, event, extra] = action.split(".");
+  if (extra !== undefined || (key !== "dot" && key !== "grok" && key !== "duet")) return null;
+  const name = key === "duet" ? "Claude Duet" : key === "grok" ? "Grok Bot" : details?.provider === "openai_dot" ? "Dot" : null;
+  switch (event) {
+    case "pairing_created": return name ? `created a ${name} invitation for` : "created an invitation for";
+    case "paired": return name ? `connected ${name} to` : "connected an external agent to";
+    case "intake_created": return name ? `requested work through ${name} on` : "requested work on";
+    case "assignment_fenced": return name ? `ended ${name} access to an assignment for` : "ended access to an assignment for";
+    case "binding_revoked": return name ? `revoked ${name} access for` : "revoked external access for";
+    case "authority_fence_acknowledged": return name
+      ? `acknowledged that ${name} lost Paperclip access to an assignment for`
+      : "acknowledged the end of Paperclip access to an assignment for";
+    default: return null;
+  }
+}
+
 export function formatActivityVerb(
   action: string,
   details?: Record<string, unknown> | null,
@@ -546,7 +579,7 @@ export function formatActivityVerb(
   });
   if (structuredChange) return structuredChange;
 
-  return ACTIVITY_ROW_VERBS[action] ?? action.replace(/[._]/g, " ");
+  return ACTIVITY_ROW_VERBS[action] ?? connectionActivityVerb(action, details) ?? action.replace(/[._]/g, " ");
 }
 
 export function formatIssueActivityAction(
@@ -604,5 +637,5 @@ export function formatIssueActivityAction(
     return `${ISSUE_ACTIVITY_LABELS[action] ?? action} ${key}${title}`;
   }
 
-  return ISSUE_ACTIVITY_LABELS[action] ?? action.replace(/[._]/g, " ");
+  return ISSUE_ACTIVITY_LABELS[action] ?? connectionActivityVerb(action, details) ?? action.replace(/[._]/g, " ");
 }

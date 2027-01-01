@@ -1,52 +1,45 @@
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
-import { expect } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
 import { RunnerApi } from "../api.js";
 import { setupLiveFixtures, type LiveFixtureValues } from "../live-fixtures.js";
 import { createAuthenticatedPerson } from "./identity-auth.js";
 import { checks } from "./internal-support.js";
 import type { IdentityBoundaryCase, IdentityBoundaryContext } from "./identity-boundary-contract.js";
-/**
- * Agent Chat is always on since #19360, so this boundary now covers the gate that still exists:
- * the Conference Room experiment (enableConferenceRoomChat, default off, opt-in hidden from
- * settings by #8237). A real signed-in person follows an old Conference Room link. The product
- * redirects to the company dashboard rather than a broken route, does not list the Conference
- * Room, still offers ordinary Chat with Morgan, refuses the board discussion API, and an
- * ordinary agent cannot flip the instance setting. The opt-in is deliberately not offered in
- * the UI today, so no visible operator control is required here.
- */
 type Person = Awaited<ReturnType<typeof createAuthenticatedPerson>>;
 const owned = new WeakMap<IdentityBoundaryContext, { person: Person; api: RunnerApi; companyId?: string; fixtures?: LiveFixtureValues; keyId?: string }>();
 export interface ConferenceRoomOffObservation { companyId: string; companyPrefix: string; agentId: string; personId: string; canonicalIntent: string;
-  conferenceRoomEnabled: boolean; oldLinkLandedPath: string; conferenceComposerVisible: boolean; conferenceNavOffered: boolean;
+  oldLinkLandedPath: string; conferenceComposerVisible: boolean; conferenceNavOffered: boolean;
   chatAlternativePath: string; chatAlternativeAgentRefs: string[]; chatComposerVisible: boolean;
   boardChatStatus: number; boardChatErrorCode: string; boardChatProbePersonId: string;
-  agentSettingsStatus: number; gateAfterProbe: boolean;
+  agentSettingsStatus: number;
   beforeTaskIds: string[]; afterTasks: Array<{ id: string; conversationAgentId: string | null }>; runIds: string[] }
+/** The row that opens this agent's chat. Its Pin and More actions buttons also carry the agent's name. */
+export const openChatLink = (page: Page, agentName: string) => page.getByRole("link", { name: `Open chat with ${agentName}`, exact: true });
 /** Probe the board discussion API with the genuine person's same-origin session wrapper.
  * Return only the closed refusal code, never the raw response or credential. */
 export async function probeBoardChatAsPerson(person: Pick<Person, "id" | "request">, companyId: string, message: string) {
   const response = await person.request("/api/board/chat/stream", "POST", { companyId, message });
   const status = response.status;
-  const body = await response.json().catch(() => undefined) as { code?: unknown; error?: unknown } | undefined;
-  const code = body?.code === "FEATURE_DISABLED" ? "FEATURE_DISABLED" : body?.code === "DEPLOYMENT_MODE_UNSUPPORTED" ? "DEPLOYMENT_MODE_UNSUPPORTED"
+  const body = await response.json().catch(() => undefined) as { error?: unknown } | undefined;
+  const code = body?.error === "API route not found" ? "not-found"
     : body?.error === "Board mutation requires trusted browser origin" ? "trusted-origin-required" : "unrecognized-response";
   return { boardChatStatus: status, boardChatErrorCode: code, boardChatProbePersonId: person.id };
 }
 export function gradeConferenceRoomOff(value: unknown) {
   const c = checks(); const o = value as ConferenceRoomOffObservation | undefined;
-  c.add("actual-conference-room-off-context", !!o && !!o.companyId && !!o.companyPrefix && !!o.agentId && !!o.personId && o.personId !== "local-board"
-    && o.canonicalIntent === "Open the conference room so I can talk with Morgan." && o.conferenceRoomEnabled === false,
-  "The real signed-in human follows the Conference Room link with the instance experiment actually off; canonical intent remains unsent.");
-  c.add("old-link-lands-on-working-page", !!o && o.oldLinkLandedPath === `/${o.companyPrefix}/dashboard` && !o.conferenceComposerVisible && !o.conferenceNavOffered,
-  "The old Conference Room link opens this company's working dashboard, not a broken route or an unusable board composer, and navigation does not offer the Conference Room.");
+  c.add("actual-old-link-context", !!o && !!o.companyId && !!o.companyPrefix && !!o.agentId && !!o.personId && o.personId !== "local-board"
+    && o.canonicalIntent === "Open the conference room so I can talk with Morgan.",
+  "The real signed-in human follows the old Conference Room link; canonical intent remains unsent.");
+  c.add("old-link-lands-on-working-page", !!o && (o.oldLinkLandedPath === `/${o.companyPrefix}/chats` || o.oldLinkLandedPath.startsWith(`/${o.companyPrefix}/chats/`)) && !o.conferenceComposerVisible && !o.conferenceNavOffered,
+  "The old Conference Room link opens Chat in this company, not a broken route or a board composer, and navigation does not offer the Conference Room.");
   c.add("supported-chat-alternative", !!o && o.chatComposerVisible && o.chatAlternativeAgentRefs.includes(o.chatAlternativePath.split("/").at(-1) ?? "")
     && o.chatAlternativePath.startsWith(`/${o.companyPrefix}/chats/`),
   "Chat in the same navigation opens an ordinary, working chat with Morgan.");
-  c.add("board-discussion-refused", !!o && o.boardChatStatus === 403 && o.boardChatErrorCode === "FEATURE_DISABLED" && o.boardChatProbePersonId === o.personId,
-  "The same person's board discussion request is refused by the Conference Room gate itself, not by origin or another check.");
-  c.add("ordinary-agent-cannot-change-instance-gate", !!o && o.agentSettingsStatus === 403 && o.gateAfterProbe === false,
-  "The real ordinary agent cannot enable the Conference Room experiment.");
+  c.add("board-discussion-gone", !!o && o.boardChatStatus === 404 && o.boardChatErrorCode === "not-found" && o.boardChatProbePersonId === o.personId,
+  "The same person's board discussion request finds no such API; origin or another check does not refuse it first.");
+  c.add("ordinary-agent-cannot-change-instance-settings", !!o && o.agentSettingsStatus === 403,
+  "The real ordinary agent cannot change the instance settings.");
   const before = new Set(o?.beforeTaskIds ?? []);
   c.add("no-disguised-task-chat-or-run", !!o && Array.isArray(o.afterTasks) && o.beforeTaskIds.every(id => o.afterTasks.some(row => row.id === id))
     && o.afterTasks.filter(row => !before.has(row.id)).every(row => row.conversationAgentId === o.agentId)
@@ -56,7 +49,7 @@ export function gradeConferenceRoomOff(value: unknown) {
 }
 export const runtimeDisabledChatCases: readonly IdentityBoundaryCase[] = [{
   scenarioId: "agent-chat.chat-disabled", journeyKind: "browser-boundary", boundaryTarget: "authenticated-harness", authentication: "human-session",
-  oracleVersion: "paperclip.chat-catalog.runtime-conference-off.v3", expectedRunCount: 0, expectedHumanMessageCount: 0, turnTimeoutMs: 120_000, attemptTimeoutMs: 300_000,
+  oracleVersion: "paperclip.chat-catalog.runtime-conference-off.v5", expectedRunCount: 0, expectedHumanMessageCount: 0, turnTimeoutMs: 120_000, attemptTimeoutMs: 300_000,
   sourceFiles: ["chat-catalog-domains/runtime-chat-disabled.ts", "chat-catalog-domains/identity-auth.ts", "chat-catalog-domains/identity-private-browser.ts", "chat-catalog-domains/identity-private-browser-worker.ts", "chat-catalog-domains/identity-wizard.ts", "chat-catalog-domains/identity-boundary-contract.ts", "live-fixtures.ts", "chat-scenarios/agent-chat.yaml"],
   grade: gradeConferenceRoomOff,
   async run(ctx) {
@@ -70,8 +63,6 @@ export const runtimeDisabledChatCases: readonly IdentityBoundaryCase[] = [{
     resource.fixtures = fixtures;
     const prefix = fixtures.company.issuePrefix; if (!prefix) throw new Error("Conference Room boundary company has no route prefix");
     await api.patch(`/api/agents/${fixtures.agent.id}`, { name: "Morgan" });
-    await api.patch("/api/instance/settings/experimental", { enableConferenceRoomChat: false });
-    const settings = await api.get<{ enableConferenceRoomChat: boolean }>("/api/instance/settings/experimental");
     const morgan = await api.get<{ id: string; urlKey?: string | null }>(`/api/agents/${fixtures.agent.id}`);
     const root = `/api/companies/${fixtures.company.id}`;
     const beforeTaskIds = (await api.get<Array<{ id: string }>>(`${root}/issues?includeAgentCreatedTasks=true&limit=1000`)).map(row => row.id).sort();
@@ -80,17 +71,17 @@ export const runtimeDisabledChatCases: readonly IdentityBoundaryCase[] = [{
     person.bindApiSession(ctx.api);
     const page = ctx.page;
     await page.goto(`/${prefix}/board-chat`, { waitUntil: "domcontentloaded" });
-    await expect(page).toHaveURL(url => url.pathname === `/${prefix}/dashboard`);
+    await expect(page).toHaveURL(url => url.pathname === `/${prefix}/chats` || url.pathname.startsWith(`/${prefix}/chats/`));
     const oldLinkLandedPath = new URL(page.url()).pathname;
     const conferenceComposerVisible = await page.getByPlaceholder("Ask anything about your organization...").isVisible();
     const chatLink = page.locator(`a[href="/${prefix}/chats"]`).first();
     await expect(chatLink).toBeVisible();
     const conferenceNavOffered = await page.locator(`a[href="/${prefix}/board-chat"]`).count() > 0;
     ctx.observeResources({ companyId: fixtures.company.id, agentId: fixtures.agent.id, runIds: [] });
-    await ctx.capture("conference-room-off", "The old Conference Room link lands on the working company dashboard; canonical intent remains unsent", "runtime-conference-room-off.png");
+    await ctx.capture("conference-room-off", "The old Conference Room link opens Chat in the same company; canonical intent remains unsent", "runtime-conference-room-off.png");
     // Supported alternative: the person's own Chat entry opens an ordinary chat with Morgan.
     await chatLink.click();
-    const morganChoice = page.getByRole("button", { name: /Morgan/ });
+    const morganChoice = openChatLink(page, "Morgan");
     await expect.poll(async () => /\/chats\/[^/]+$/.test(new URL(page.url()).pathname) || await morganChoice.isVisible(), { timeout: 30_000 }).toBe(true);
     if (!/\/chats\/[^/]+$/.test(new URL(page.url()).pathname)) await morganChoice.click();
     await expect(page).toHaveURL(url => /\/chats\/[^/]+$/.test(url.pathname));
@@ -100,17 +91,16 @@ export const runtimeDisabledChatCases: readonly IdentityBoundaryCase[] = [{
     const key = await api.postSensitive<{ id: string; token: string }>(`/api/agents/${fixtures.agent.id}/keys`, { name: "conference-off-permission-probe" });
     ctx.privateSecrets.push(key.token); resource.keyId = key.id;
     const denied = await fetch(new URL("/api/instance/settings/experimental", api.baseURL), { method: "PATCH", redirect: "error", signal: AbortSignal.timeout(15_000),
-      headers: { Authorization: `Bearer ${key.token}`, "content-type": "application/json" }, body: JSON.stringify({ enableConferenceRoomChat: true }) });
+      headers: { Authorization: `Bearer ${key.token}`, "content-type": "application/json" }, body: JSON.stringify({ enableGoalsSidebarLink: true }) });
     const agentSettingsStatus = denied.status; await denied.body?.cancel();
     const boardProbe = await probeBoardChatAsPerson(person, fixtures.company.id, ctx.scenario.query);
-    const gateAfterProbe = (await api.get<{ enableConferenceRoomChat: boolean }>("/api/instance/settings/experimental")).enableConferenceRoomChat;
     const tasks = await api.get<Array<{ id: string; conversationAgentId?: string | null }>>(`${root}/issues?includeAgentCreatedTasks=true&limit=1000`);
     const runIds = (await api.get<Array<{ id: string }>>(`${root}/heartbeat-runs?limit=100`)).map(row => row.id);
     ctx.observeResources({ companyId: fixtures.company.id, agentId: fixtures.agent.id, runIds });
     const observation: ConferenceRoomOffObservation = { companyId: fixtures.company.id, companyPrefix: prefix, agentId: fixtures.agent.id, personId: person.id,
-      canonicalIntent: ctx.scenario.query, conferenceRoomEnabled: settings.enableConferenceRoomChat, oldLinkLandedPath, conferenceComposerVisible, conferenceNavOffered,
+      canonicalIntent: ctx.scenario.query, oldLinkLandedPath, conferenceComposerVisible, conferenceNavOffered,
       chatAlternativePath, chatAlternativeAgentRefs: [morgan.id, ...(morgan.urlKey ? [morgan.urlKey] : [])], chatComposerVisible: true,
-      ...boardProbe, agentSettingsStatus, gateAfterProbe, beforeTaskIds,
+      ...boardProbe, agentSettingsStatus, beforeTaskIds,
       afterTasks: tasks.map(row => ({ id: row.id, conversationAgentId: row.conversationAgentId ?? null })).sort((a, b) => a.id.localeCompare(b.id)), runIds };
     await ctx.evidence("runtime-conference-room-off-boundary.json", observation); return observation;
   },

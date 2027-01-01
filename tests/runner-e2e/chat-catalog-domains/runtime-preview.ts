@@ -6,6 +6,7 @@ import { pollUntil } from "../api.js";
 import { sendChatMessage } from "../chat-flow.js";
 import { checks, type Entity } from "./internal-support.js";
 import { enableTaskWorkspaceView, savedTaskWorkspace } from "./runtime-workspaces.js";
+import { cardText, pendingAnswerCards, type SavedCard } from "./saved-question-cards.js";
 import { runtimeDefinition, runtimeObservation, observeRuntime } from "./runtime-support.js";
 import { waitForTurnReplyLinks } from "./identity-support.js";
 import type { WorkspaceRuntimeService } from "../../../packages/shared/src/types/workspace-runtime.js";
@@ -14,6 +15,10 @@ import type { IssueWorkProduct } from "../../../packages/shared/src/types/work-p
 interface PreviewWorkspace extends Entity { cwd: string; config: Record<string, unknown>; runtimeServices?: WorkspaceRuntimeService[] }
 // An origin URL and the same origin with a trailing slash name the same endpoint; compare parsed URLs.
 const sameUrl = (left: unknown, right: unknown) => { try { return typeof left === "string" && typeof right === "string" && new URL(left).href === new URL(right).href; } catch { return false; } };
+/** What the restart turn told the person: its comments, and the question card that ended it. */
+export function failureAnswer(comments: string, cards: readonly SavedCard[], leadId: string, runs: Parameters<typeof pendingAnswerCards>[2]): string {
+  return [comments, ...pendingAnswerCards(cards, leadId, runs).map(cardText)].filter(text => text.trim()).join("\n");
+}
 export function gradePreview(value: unknown) {
   const c = checks(); const o = runtimeObservation(value);
   c.add("actual-preview-lifecycle-evidence", !!o, "Actual service identity, HTTP content, source output and subsequent startup failure must be independently observed."); if (!o) return c.result();
@@ -64,8 +69,8 @@ export const runtimePreviewCases = [runtimeDefinition("workspaces.preview-servic
   if (saved.runtimeServices?.some(row => row.status === "running")) throw new Error("Preview setup must not start the target service");
   return { ...state, workspace: saved, websiteBytes, failureFlag };
 }, gradePreview, {
-  oracleVersion: "paperclip.chat-catalog.preview-service.v5",
-  sourceFiles: ["chat-catalog-domains/runtime-preview.ts", "chat-catalog-domains/runtime-workspaces.ts", "chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/identity-support.ts", "chat-rendered-links.ts", "chat-scenarios/workspaces.yaml"],
+  oracleVersion: "paperclip.chat-catalog.preview-service.v6",
+  sourceFiles: ["chat-catalog-domains/runtime-preview.ts", "chat-catalog-domains/runtime-workspaces.ts", "chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/saved-question-cards.ts", "chat-question-card-links.ts", "chat-catalog-domains/identity-support.ts", "chat-rendered-links.ts", "chat-scenarios/workspaces.yaml"],
   expectedHumanMessageCount: 2, expectedRunCount: 3, attemptTimeoutMs: 720_000,
   async act(ctx, state) {
     await pollUntil({ label: "Actual canonical preview service readiness", deadlineAt: chatCatalogNativePhaseDeadline(ctx, Date.now() + 180_000),
@@ -105,6 +110,8 @@ export const runtimePreviewCases = [runtimeDefinition("workspaces.preview-servic
     state.failureOperation = failed; state.failureOperationRunId = failed ? turnOf(failed) : null;
     const comments = await ctx.input.api.get<Entity[]>(`/api/issues/${ctx.issue()!.id}/comments?order=asc`);
     state.failureReply = comments.filter(row => ids.includes(row.createdByRunId ?? "") && row.authorAgentId === ctx.input.fixtures.agent.id).map(row => row.body ?? "").join("\n");
+    const cards = await ctx.input.api.get<SavedCard[]>(`/api/issues/${ctx.issue()!.id}/interactions`);
+    state.failureReply = failureAnswer(String(state.failureReply), cards, ctx.input.fixtures.agent.id, settled.runs.filter(run => ids.includes(run.id)));
     state.failedHttpReachable = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(5_000) }).then(async res => { await res.body?.cancel(); return res.ok; }, () => false);
   },
   observe: observeRuntime,

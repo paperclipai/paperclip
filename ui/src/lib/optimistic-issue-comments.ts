@@ -1,4 +1,4 @@
-import type { Issue, IssueComment } from "@paperclipai/shared";
+import type { Issue, IssueComment, MinichatPageContextPayload } from "@paperclipai/shared";
 
 /**
  * First-page size for the issue-detail comment feed. Single source of truth so
@@ -56,22 +56,29 @@ export function createOptimisticIssueComment(params: {
   issueId: string;
   body: string;
   authorUserId: string | null;
+  clientRequestId?: string;
   clientStatus?: OptimisticIssueComment["clientStatus"];
   queueTargetRunId?: string | null;
+  replyToCommentId?: string | null;
+  pageContext?: MinichatPageContextPayload | null;
 }): OptimisticIssueComment {
   const now = new Date();
   const clientId = createOptimisticCommentId();
   return {
     id: clientId,
     clientId,
+    clientRequestId: params.clientRequestId,
     companyId: params.companyId,
     issueId: params.issueId,
     authorType: "user",
     authorAgentId: null,
     authorUserId: params.authorUserId,
     body: params.body,
+    replyToCommentId: params.replyToCommentId ?? null,
     presentation: null,
-    metadata: null,
+    metadata: params.pageContext
+      ? { version: 1, pageContext: params.pageContext, sections: [] }
+      : null,
     clientStatus: params.clientStatus ?? "pending",
     queueTargetRunId: params.queueTargetRunId ?? null,
     createdAt: now,
@@ -148,8 +155,10 @@ export function mergeIssueComments(
       persisted.issueId === comment.issueId &&
       persisted.authorType === comment.authorType &&
       persisted.authorUserId === comment.authorUserId &&
-      persisted.body === comment.body &&
-      Math.abs(toTimestamp(persisted.createdAt) - toTimestamp(comment.createdAt)) <= 60_000
+      (comment.clientRequestId
+        ? persisted.clientRequestId === comment.clientRequestId
+        : persisted.body === comment.body &&
+          Math.abs(toTimestamp(persisted.createdAt) - toTimestamp(comment.createdAt)) <= 60_000)
     );
     if (matchingPersistedComment) {
       reconciledPersistedIds.add(matchingPersistedComment.id);

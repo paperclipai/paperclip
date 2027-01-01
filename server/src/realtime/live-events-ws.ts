@@ -636,7 +636,11 @@ export function setupLiveEventsWebSocketServer(
           ? { ...event, payload: { ...event.payload, ...await recentSubtaskParents(db, context!.actor, event.companyId, payload, reads, navigationTask) } }
           : event;
       }
-      if (event.type === "agent.session.goal.changed") return issueId ? event : null;
+      if (event.type === "agent.session.goal.changed") {
+        if (!issueId) return null;
+        const { goalStatusChanged: _goalStatusChanged, ...goalPayload } = payload;
+        return { ...event, payload: goalPayload };
+      }
       if (event.type === "activity.logged") return { ...event, payload: {
         action: payload.action, entityType: payload.entityType, entityId: payload.entityId,
         // A closed boolean derived from details, so task pickers can tell a
@@ -679,6 +683,26 @@ export function setupLiveEventsWebSocketServer(
             ...(typeof payload.llmBlocked === "boolean" ? { llmBlocked: payload.llmBlocked } : {}),
             ...(typeof payload.heldIssueCount === "number" ? { heldIssueCount: payload.heldIssueCount } : {}),
             ...(typeof payload.migratedCount === "number" ? { migratedCount: payload.migratedCount } : {}),
+          },
+        };
+      }
+      if (event.type === "team.break_glass_read") {
+        const viewerId = context!.actor.type === "board" ? context!.actor.userId : null;
+        const teamLeadUserIds = Array.isArray(payload.teamLeadUserIds)
+          ? payload.teamLeadUserIds.filter((id): id is string => typeof id === "string")
+          : [];
+        if (!viewerId || !teamLeadUserIds.includes(viewerId)) return null;
+        return {
+          ...event,
+          payload: {
+            teamId: payload.teamId ?? null,
+            teamSlug: payload.teamSlug ?? null,
+            teamName: payload.teamName ?? null,
+            resourceType: payload.resourceType ?? null,
+            resourceId: payload.resourceId ?? null,
+            actorType: payload.actorType ?? null,
+            actorId: payload.actorId ?? null,
+            occurredAt: payload.occurredAt ?? null,
           },
         };
       }

@@ -6,17 +6,20 @@ import { projectEffectiveConnectionSummary } from "../profiles/projection.js";
 import { actorBinding } from "../actor.js";
 import { lockToolAssignmentAgents, lockToolConnectionRuntimeInputs } from "../assignment-locks.js";
 import type { ActorInfo } from "../types.js";
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { toolAccessAuditEvents, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+import { agents, teamMembers, teams, toolAccessAuditEvents, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import type { ToolConnection, ToolConnectionInstall, ToolConnectionInstallSnapshot, PutToolConnectionInstalls } from "@paperclipai/shared";
 import { unprocessable } from "../../../errors.js";
+import { permissionsImplyLowTrust } from "../../../lib/agent-permissions.js";
 import { logActivity } from "../../activity-log.js";
+import { agentLowTrustPermissionsSql } from "../connection-access-boundary.js";
+import { safeTeamUuidSql } from "../../authorization-read-scope.js";
 
 type InstallDependencies = {
   now: () => Date;
   getConnectionRow(idOrUid: string, companyId?: string): Promise<typeof toolConnections.$inferSelect>;
-  assertOptionalAgent(companyId: string, agentId: string | null | undefined, label: string): Promise<void>;
+  assertOptionalAgent(companyId: string, agentId: string | null | undefined, label: string): Promise<{ id: string; permissions: unknown } | void>;
 };
 
 export async function readConnectionInstallRows(
@@ -121,8 +124,25 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
   async function resolveInstalledConnectionsForAgent(
     companyId: string,
     agentId: string,
-    options?: { agentVerified?: boolean; view?: "full" | "connections" },
+    options?: { agentVerified?: boolean; view?: "full" | "connections"; lowTrust?: boolean },
   ): Promise<ToolConnection[]> {
+    const companyInstallAllowedSql = options?.lowTrust
+      ? sql`false`
+      : sql`not exists (
+          select 1 from ${agents}
+          where ${agents.id} = ${agentId}
+            and ${agents.companyId} = ${companyId}
+            and ${agentLowTrustPermissionsSql(agents.permissions)}
+        )`;
+    const teamInstallSql = sql` or (${toolConnectionInstalls.targetType} = 'team' and exists (
+      select 1 from ${teamMembers} tm
+      join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+      where tm.company_id = ${toolConnectionInstalls.companyId}
+        and tm.team_id = ${safeTeamUuidSql(sql`${toolConnectionInstalls.targetId}`)}
+        and tm.subject_type = 'agent'
+        and tm.subject_id = ${agentId}
+        and t.archived_at is null
+    ))`;
     if (options?.view === "connections") {
       const summaryQuery = db
         .select({
@@ -164,8 +184,13 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
               where ${toolConnectionInstalls.companyId} = ${toolConnections.companyId}
                 and ${toolConnectionInstalls.connectionId} = ${toolConnections.id}
                 and (
-                  (${toolConnectionInstalls.targetType} = 'company' and ${toolConnectionInstalls.targetId} = ${companyId})
-                  or (${toolConnectionInstalls.targetType} = 'agent' and ${toolConnectionInstalls.targetId} = ${agentId})
+                  (${toolConnectionInstalls.targetType} = 'agent' and ${toolConnectionInstalls.targetId} = ${agentId})
+                  ${teamInstallSql}
+                  or (
+                    ${toolConnectionInstalls.targetType} = 'company'
+                    and ${toolConnectionInstalls.targetId} = ${companyId}
+                    and ${companyInstallAllowedSql}
+                  )
                 )
             )`,
           ),
@@ -229,14 +254,17 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
       .where(
         and(
           eq(toolConnectionInstalls.companyId, companyId),
-          sql`((${toolConnectionInstalls.targetType} = 'company' and ${toolConnectionInstalls.targetId} = ${companyId}) or (${toolConnectionInstalls.targetType} = 'agent' and ${toolConnectionInstalls.targetId} = ${agentId}))`,
+          options?.lowTrust
+            ? sql`((${toolConnectionInstalls.targetType} = 'agent' and ${toolConnectionInstalls.targetId} = ${agentId})${teamInstallSql})`
+            : sql`((${toolConnectionInstalls.targetType} = 'agent' and ${toolConnectionInstalls.targetId} = ${agentId})${teamInstallSql} or (${toolConnectionInstalls.targetType} = 'company' and ${toolConnectionInstalls.targetId} = ${companyId}))`,
         ),
       );
     let installRows: Array<typeof toolConnectionInstalls.$inferSelect>;
+    let lowTrust = Boolean(options?.lowTrust);
     if (!options?.agentVerified) {
       const installRowsPromise = installRowsQuery.then((rows) => rows);
       installRowsPromise.catch(() => undefined);
-      [, installRows] = await Promise.all([
+      const [agentRow, fetchedRows] = await Promise.all([
         assertOptionalAgent(
           companyId,
           agentId,
@@ -244,8 +272,17 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
         ),
         installRowsPromise,
       ]);
+      installRows = fetchedRows;
+      if (permissionsImplyLowTrust(agentRow?.permissions)) lowTrust = true;
     } else {
       installRows = await installRowsQuery;
+    }
+    if (lowTrust) {
+      installRows = installRows.filter(
+        (install) =>
+          (install.targetType === "agent" && install.targetId === agentId)
+          || install.targetType === "team",
+      );
     }
     if (installRows.length === 0) return [];
     const connectionIds = [
@@ -290,6 +327,23 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
             throw unprocessable(
               "Company installs must target the connection company",
             );
+        } else if (install.targetType === "team") {
+          const [team] = await db
+            .select({ id: teams.id })
+            .from(teams)
+            .where(
+              and(
+                eq(teams.id, install.targetId),
+                eq(teams.companyId, connection.companyId),
+                isNull(teams.archivedAt),
+              ),
+            )
+            .limit(1);
+          if (!team) {
+            throw unprocessable(
+              "Tool connection install team must belong to the connection company",
+            );
+          }
         } else {
           await assertOptionalAgent(
             connection.companyId,
@@ -308,7 +362,7 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
       };
       const markAccessConfigured = Object.keys(accessMarkerPatch).length > 0;
       const accessExtensions: Array<{
-        targetType: "company" | "agent";
+        targetType: "company" | "agent" | "team";
         targetId: string;
         profileId: string;
       }> = [];

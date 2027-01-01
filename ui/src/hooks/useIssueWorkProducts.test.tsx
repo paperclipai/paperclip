@@ -276,3 +276,35 @@ it("switches from identifier key to canonical UUID key when issues.detail resolv
   await waitFor(() => expect(observed.data?.map((row) => row.id)).toEqual(["art-canonical"]));
   expect(fetchedPaths).toHaveLength(1);
 });
+
+it("keeps unchanged PR enriched metadata while another PR refreshes from GitHub", async () => {
+  const pr1 = product("pr-1", { updatedAt: new Date("2026-10-06T12:00:00Z") });
+  const pr2 = product("pr-2", { updatedAt: new Date("2026-10-06T12:00:00Z") });
+  saved = [pr1, pr2];
+  await render();
+  await waitFor(() => expect(requests).toHaveLength(1));
+
+  await act(async () =>
+    requests[0].resolve([
+      { ...pr1, metadata: { state: "open", checksStatus: "passing" } },
+      { ...pr2, metadata: { state: "open", checksStatus: "pending" } },
+    ]),
+  );
+  await waitFor(() => expect(observed.data?.[0].metadata?.checksStatus).toBe("passing"));
+
+  // pr-2 updates its updatedAt, starting a new provider refresh; pr-1 must keep its enriched metadata.
+  const pr2Updated = { ...pr2, updatedAt: new Date("2026-10-06T12:05:00Z") };
+  saved = [pr1, pr2Updated];
+  await liveUpdate();
+  await waitFor(() => expect(requests).toHaveLength(2));
+
+  expect(observed.data?.[0].metadata?.checksStatus).toBe("passing");
+
+  await act(async () =>
+    requests[1].resolve([
+      { ...pr1, metadata: { state: "open", checksStatus: "passing" } },
+      { ...pr2Updated, metadata: { state: "open", checksStatus: "passing" } },
+    ]),
+  );
+  await waitFor(() => expect(observed.data?.[1].metadata?.checksStatus).toBe("passing"));
+});

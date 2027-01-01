@@ -4,13 +4,36 @@ const current=vi.hoisted(()=>({identity:null as null|{stackId:string;canonicalOr
   readDotAuthority: vi.fn(),
 }));
 vi.mock("../cloud-runtime-identity.js",()=>({getCloudRuntimeIdentity:()=>current.identity}));
-vi.mock("../cloud-stack-jws.js",()=>({
-  cloudStackAuthConfigFromEnv:()=>current.instanceId?{instanceId:current.instanceId,baseUrl:"https://connector.example.test"}:null,
-  createCloudStackJwsClient:()=>({dotSubscriptionAuthority:current.readDotAuthority}),
-}));
-vi.mock("../paperclip-cloud-connector.js",()=>({
-  paperclipCloudConnectorConfigFromEnv:()=>current.instanceId?{instanceId:current.instanceId,baseUrl:"https://connector.example.test"}:null,
-  createPaperclipCloudConnector:()=>({dotSubscriptionAuthority:current.readDotAuthority}),
+vi.mock("../mcp-broker-plugin.js", () => ({
+  resolveMcpBrokerInstanceId: async () => current.instanceId,
+  sameMcpBrokerIdentity: (left: { instanceId: string }, right: { instanceId: string } | null) =>
+    right !== null && left.instanceId === right.instanceId,
+  resolveMcpBrokerClient: async () => {
+    if (!current.instanceId) return { client: null, transientFailure: false };
+    const identity = {
+      instanceId: current.instanceId,
+      environment: "test" as const,
+      brokerBaseUrl: "https://connector.example.test",
+      credentialGeneration: "gen-1",
+      pluginId: "plugin-mcp",
+      pluginKey: "paperclip.cloud-mcp-broker",
+      processToken: null,
+    };
+    return {
+      client: {
+        pluginId: identity.pluginId,
+        pluginKey: identity.pluginKey,
+        processToken: null,
+        identity,
+        isAuthorityCurrent: () => true,
+        getCurrentIdentity: async () => (current.instanceId ? { ...identity, instanceId: current.instanceId } : null),
+        syncMcpClientMirror: vi.fn(),
+        syncMcpRevocationIndex: vi.fn(),
+        verifyMcpSubscriptionAuthority: current.readDotAuthority,
+      },
+      transientFailure: false,
+    };
+  },
 }));
 vi.mock("../instance-settings.js",()=>({instanceSettingsService:()=>({getExperimentalReadOnly:async()=>{current.settingsReads++;return{};}})}));
 import {cloudEventAuthoritySchema,cloudEventValidationOrigin} from "./cloud-event-authority.js";
@@ -66,18 +89,19 @@ describe("hosted event authority transport selection",()=>{
       version: 1, stackId: "stack", instanceId: "instance", userId, companyId, grantId,
       clientId: "cloud-client", upstreamClientId: grant.clientId, resource, expiresAt: proof.expiresAt,
     };
+    const db = {} as Db;
     current.readDotAuthority.mockResolvedValueOnce(authority);
-    await authorizeDotCloudEvent(oauth, principal, proof, vi.fn(), Date.now);
+    await authorizeDotCloudEvent(oauth, principal, proof, vi.fn(), Date.now, { db });
     expect(current.readDotAuthority).toHaveBeenCalledWith({ subject: userId, companyId, serialized: JSON.stringify({ proof: proof.token, resource }) });
     expect(oauth.authorizeGrant).toHaveBeenCalledWith(grantId);
 
     current.readDotAuthority.mockResolvedValueOnce({ ...authority, upstreamClientId: "another-client" });
-    await expect(authorizeDotCloudEvent(oauth, principal, proof, vi.fn(), Date.now)).rejects.toMatchObject({ code: -32602 });
+    await expect(authorizeDotCloudEvent(oauth, principal, proof, vi.fn(), Date.now, { db })).rejects.toMatchObject({ code: -32602 });
     expect(oauth.authorizeGrant).toHaveBeenCalledTimes(1);
 
     current.readDotAuthority.mockResolvedValueOnce(authority);
     oauth.authorizeGrant.mockRejectedValueOnce(new Error("revoked while Cloud validated the proof"));
-    await expect(authorizeDotCloudEvent(oauth, principal, proof, vi.fn(), Date.now)).rejects.toMatchObject({ code: -32602 });
+    await expect(authorizeDotCloudEvent(oauth, principal, proof, vi.fn(), Date.now, { db })).rejects.toMatchObject({ code: -32602 });
     expect(oauth.authorizeGrant).toHaveBeenCalledTimes(2);
   });
 

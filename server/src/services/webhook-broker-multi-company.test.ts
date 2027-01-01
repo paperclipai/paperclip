@@ -53,6 +53,8 @@ const CONNECTION_A = "55555555-5555-4555-8555-555555555555";
 const CONNECTION_B = "66666666-6666-4666-8666-666666666666";
 const MANAGED_CATALOG_KEY = "cloud-webhook-broker";
 const MANAGED_PLUGIN_KEY = "paperclip.cloud-webhook-broker";
+const MANAGED_CATALOG_KEY_B = "cloud-webhook-broker-b";
+const MANAGED_PLUGIN_KEY_B = "paperclip.cloud-webhook-broker-b";
 const THIRD_PARTY_PLUGIN_KEY = "acme.company-webhook-broker";
 
 function makeManifest(id: string, channels: WebhookBrokerChannel[]): PaperclipPluginManifestV1 {
@@ -112,33 +114,45 @@ function createWorkerManager(
 describe("webhook broker multi-company leasing, Slack work reconciliation, and slack-events callback identity", () => {
   let root: string;
 
-  async function writeManagedDistributionPlugin(key: string, pluginKey: string) {
-    const directory = path.join(root, "distribution", key);
-    await mkdir(path.join(directory, "dist"), { recursive: true });
-    await writeFile(
-      path.join(directory, "package.json"),
-      JSON.stringify({ version: "1.0.0", paperclipPlugin: { manifest: "./dist/manifest.js", worker: "./dist/worker.js" } }),
-    );
-    await writeFile(path.join(directory, "dist/manifest.js"), "export default {};");
-    await writeFile(path.join(directory, "dist/worker.js"), "export {};");
+  async function writeManagedDistributionPlugins(entries: Array<{ key: string; pluginKey: string }>) {
+    const catalogPlugins: Array<{
+      key: string;
+      pluginKey: string;
+      version: string;
+      directory: string;
+      digest: string;
+    }> = [];
+    for (const { key, pluginKey } of entries) {
+      const directory = path.join(root, "distribution", key);
+      await mkdir(path.join(directory, "dist"), { recursive: true });
+      await writeFile(
+        path.join(directory, "package.json"),
+        JSON.stringify({ version: "1.0.0", paperclipPlugin: { manifest: "./dist/manifest.js", worker: "./dist/worker.js" } }),
+      );
+      await writeFile(path.join(directory, "dist/manifest.js"), "export default {};");
+      await writeFile(path.join(directory, "dist/worker.js"), "export {};");
+      catalogPlugins.push({
+        key,
+        pluginKey,
+        version: "1.0.0",
+        directory: key,
+        digest: distributionBundleDigest(directory),
+      });
+    }
     await writeFile(
       path.join(root, "distribution/catalog.json"),
       JSON.stringify({
         schemaVersion: 1,
-        plugins: [
-          {
-            key,
-            pluginKey,
-            version: "1.0.0",
-            directory: key,
-            digest: distributionBundleDigest(directory),
-          },
-        ],
+        plugins: catalogPlugins,
       }),
     );
   }
 
-  function managedEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  async function writeManagedDistributionPlugin(key: string, pluginKey: string) {
+    await writeManagedDistributionPlugins([{ key, pluginKey }]);
+  }
+
+  function managedEnv(extra: NodeJS.ProcessEnv = {}, autoInstall: readonly string[] = [MANAGED_CATALOG_KEY]): NodeJS.ProcessEnv {
     return {
       [BUNDLED_CATALOG_ROOT_ENV_VAR]: root,
       [MANAGED_CONFIG_ENV_KEY]: JSON.stringify({
@@ -146,7 +160,7 @@ describe("webhook broker multi-company leasing, Slack work reconciliation, and s
         mode: "cloud",
         catalogVersion: "1",
         features: {},
-        plugins: { autoInstall: [MANAGED_CATALOG_KEY] },
+        plugins: { autoInstall: [...autoInstall] },
       }),
       ...extra,
     };
@@ -345,7 +359,11 @@ describe("webhook broker multi-company leasing, Slack work reconciliation, and s
     }
   });
 
-  it("reconciles BOTH Company A (plugin identity A) and Company B (legacy identity B) for Slack form work and enrollment recovery", async () => {
+  it("reconciles BOTH Company A (managed plugin identity A) and Company B (managed plugin identity B) for Slack form work and enrollment recovery", async () => {
+    await writeManagedDistributionPlugins([
+      { key: MANAGED_CATALOG_KEY, pluginKey: MANAGED_PLUGIN_KEY },
+      { key: MANAGED_CATALOG_KEY_B, pluginKey: MANAGED_PLUGIN_KEY_B },
+    ]);
     const nowDate = new Date("2099-08-01T12:00:00.000Z");
     const dueAt = new Date("2099-08-01T11:59:00.000Z").toISOString();
     const managedRow = {
@@ -354,15 +372,30 @@ describe("webhook broker multi-company leasing, Slack work reconciliation, and s
       status: "ready",
       manifestJson: makeManifest(MANAGED_PLUGIN_KEY, ["slack-events", "slack-forms"]),
     };
-    const env = managedEnv(makeLegacyConnectorEnv("inst_legacy_B", "production"));
-    const workerManager = createWorkerManager(["plug-managed"], async (_id, _method, params) => {
+    const companyBPluginRow = {
+      id: "plug-managed-b",
+      pluginKey: MANAGED_PLUGIN_KEY_B,
+      status: "ready",
+      manifestJson: makeManifest(MANAGED_PLUGIN_KEY_B, ["slack-events", "slack-forms"]),
+    };
+    const env = managedEnv(
+      makeLegacyConnectorEnv("inst_legacy_unused", "production"),
+      [MANAGED_CATALOG_KEY, MANAGED_CATALOG_KEY_B],
+    );
+    const workerManager = createWorkerManager(["plug-managed", "plug-managed-b"], async (pluginId, _method, params) => {
       const p = params as { operation: Record<string, unknown> };
-      if (p.operation.kind === "identity") return { instanceId: "inst_plugin_A", environment: "staging" };
+      if (p.operation.kind === "identity") {
+        return pluginId === "plug-managed"
+          ? { instanceId: "inst_plugin_A", environment: "staging" }
+          : { instanceId: "inst_plugin_B", environment: "production" };
+      }
       return { ok: true };
     });
 
-    // Company A uses managed plugin (inst_plugin_A / staging); Company B disabled plugin -> uses legacy (inst_legacy_B / production)
+    // Company A uses managed plugin A (inst_plugin_A / staging);
+    // Company B disables managed plugin A and uses managed plugin B (inst_plugin_B / production).
     const companySettings = [{ pluginId: "plug-managed", companyId: COMPANY_B, enabled: false }];
+    const companyConfigs: Array<{ pluginId: string; companyId: string }> = [];
 
     // 1. Multi-company Slack enrollment recovery (connector_configuration_unavailable)
     const enrollmentEndpoints = [
@@ -391,7 +424,7 @@ describe("webhook broker multi-company leasing, Slack work reconciliation, and s
         setup: {
           runtimeGeneration: 1,
           slackCloudIntent: {
-            version: 1, id: "intent-b", subject: "user-b", instanceId: "inst_legacy_B",
+            version: 1, id: "intent-b", subject: "user-b", instanceId: "inst_plugin_B",
             companyId: COMPANY_B, endpointId: ENDPOINT_B, publicId: "b".repeat(43), connectionId: CONNECTION_B,
             runtimeGeneration: 1, active: false, attempts: 0, nextAttemptAt: null,
             failureCode: "connector_configuration_unavailable",
@@ -400,7 +433,7 @@ describe("webhook broker multi-company leasing, Slack work reconciliation, and s
       },
     ];
 
-    // 2. Multi-company Slack form work rows (Company A on inst_plugin_A, Company B on inst_legacy_B)
+    // 2. Multi-company Slack form work rows (Company A on inst_plugin_A, Company B on inst_plugin_B)
     const makeBinding = (companyId: string, endpointId: string, connectionId: string, instanceId: string) => ({
       version: 1,
       instanceId,
@@ -438,7 +471,7 @@ describe("webhook broker multi-company leasing, Slack work reconciliation, and s
         payload: {
           environment: "production",
           subject: "user-b",
-          binding: makeBinding(COMPANY_B, ENDPOINT_B, CONNECTION_B, "inst_legacy_B"),
+          binding: makeBinding(COMPANY_B, ENDPOINT_B, CONNECTION_B, "inst_plugin_B"),
           grant: { grantId: "grant-b" },
         },
         result: { phase: "staged", nextAttemptAt: dueAt },
@@ -448,7 +481,7 @@ describe("webhook broker multi-company leasing, Slack work reconciliation, and s
     const db = {
       select: () => ({
         from: (table: unknown) => {
-          if (table === plugins) return { where: () => ({ orderBy: async () => [managedRow] }) };
+          if (table === plugins) return { where: () => ({ orderBy: async () => [managedRow, companyBPluginRow] }) };
           if (table === pluginCompanySettings) {
             return {
               where: async (cond: unknown) => {
@@ -457,7 +490,14 @@ describe("webhook broker multi-company leasing, Slack work reconciliation, and s
               },
             };
           }
-          if (table === pluginConfig) return { where: async () => [] };
+          if (table === pluginConfig) {
+            return {
+              where: async (cond: unknown) => {
+                const vals = extractStrings(cond);
+                return companyConfigs.filter((row) => vals.includes(row.companyId) && vals.includes(row.pluginId));
+              },
+            };
+          }
           if (table === chatEndpoints) {
             return {
               where: (cond: unknown) => {
@@ -523,10 +563,10 @@ describe("webhook broker multi-company leasing, Slack work reconciliation, and s
       unregisterOwner();
     }
 
-    // Verify BOTH Company A (plugin identity A) and Company B (legacy identity B) form work reconcile cleanly!
+    // Verify BOTH Company A (managed plugin A) and Company B (company-scoped plugin B) form work reconcile cleanly!
     const slackForms = createSlackFormConnectorAccess(db, { workerManager, env });
     expect(await slackForms.identity(COMPANY_A)).toEqual({ instanceId: "inst_plugin_A", environment: "staging" });
-    expect(await slackForms.identity(COMPANY_B)).toEqual({ instanceId: "inst_legacy_B", environment: "production" });
+    expect(await slackForms.identity(COMPANY_B)).toEqual({ instanceId: "inst_plugin_B", environment: "production" });
 
     const publishedGrants: string[] = [];
     const formProtocol = vi.fn(async (input: { companyId: string; operation: Record<string, unknown> }) => {

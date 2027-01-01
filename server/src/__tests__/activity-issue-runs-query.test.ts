@@ -72,11 +72,17 @@ describe("buildMatchedRunsForIssuesSubquery selectedRunIds pushdown", () => {
         }),
       );
 
-      expect(query.sql).toMatch(/with\s+direct_runs\s+as\s*\(/i);
+      expect(query.sql).toMatch(/with\s+company_agents\s+as\s*\(/i);
+      expect(query.sql).toMatch(/direct_runs\s+as\s*\(/i);
       expect(query.sql).toMatch(/direct_bounds\s+as\s*\(/i);
       expect(query.sql).toMatch(/recent_activity_rows\s+as\s*\(/i);
-      expect(query.sql).toMatch(/order\s+by\s+al\.created_at\s+desc\s+limit\s+100/i);
+      expect(query.sql).toMatch(/order\s+by\s+al\.created_at\s+desc,\s*al\.id\s+desc\s+limit\s+100\s+offset\s+0/i);
       expect(query.sql).toMatch(/al\.created_at\s*>=\s*\(select\s+min_created_at\s+from\s+direct_bounds\)/i);
+      expect(query.sql).toMatch(/with\s+recursive\s+_activity_run_walk\s+as\s*\(/i);
+      expect(query.sql).toMatch(/al\.created_at\s*<\s*w\.cursor_at\s+or\s+al\.id\s*<\s*w\.cursor_id/i);
+      expect(query.sql).toMatch(/w\.raw_rows_read\s*<\s*868/i);
+      expect(query.sql).toMatch(/where\s+exists\s*\(\s*select\s+1\s+from\s+walk_final\s+wf\s+where\s+not\s+wf\.exhausted\s*\)/i);
+      expect(query.sql).not.toMatch(/al\.run_id::text/i);
     }
   });
 });

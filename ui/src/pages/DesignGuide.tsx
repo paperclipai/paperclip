@@ -222,6 +222,8 @@ import {
   warnTeam,
 } from "@/pages/TeamCatalog.fixtures";
 import type { IssueWorkProduct } from "@paperclipai/shared";
+import { composerSubmitKeyLabel } from "@/lib/composer-submit";
+import { enterKeyLabel } from "@/lib/keyboardShortcuts";
 
 /* ------------------------------------------------------------------ */
 /*  Sample data for the Issue Output surface showcase                  */
@@ -2122,7 +2124,7 @@ export function DesignGuide() {
             ["[", "Toggle Sidebar"],
             ["]", "Toggle Properties Panel"],
 
-            ["Enter / Shift+Enter", "Submit task message / add a new line (Command/Ctrl+Enter is available in Experimental settings)"],
+            [`${enterKeyLabel()} / Shift+${enterKeyLabel()}`, `Submit task message / add a new line (people can switch to ${composerSubmitKeyLabel("mod-enter")} in Settings → Profile)`],
           ].map(([key, desc]) => (
             <div key={key} className="flex items-center justify-between px-4 py-2">
               <span className="text-muted-foreground">{desc}</span>
@@ -2378,7 +2380,7 @@ export function DesignGuide() {
       </Section>
 
       <Section title="Cloud sign-in unavailable">
-        <CloudSignIn cloud={{ managed: true, managedBy: "paperclip-cloud", cloudBaseUrl: null, stackSlug: null }} returnTo="/" />
+        <CloudSignIn auth={{ externalSignInUrl: null, externalSignOutUrl: null, providerLabel: "Paperclip Cloud" }} returnTo="/" />
       </Section>
 
       <Section title="Saved provider API keys">

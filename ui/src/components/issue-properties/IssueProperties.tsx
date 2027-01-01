@@ -41,8 +41,7 @@ import { queryKeys } from "../../lib/queryKeys";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, nativeTaskModelCatalogOptions } from "../../lib/native-model-catalog";
 import { buildCompanyUserInlineOptions, buildCompanyUserLabelMap, buildCompanyUserProfileMap, isAgentTaskTarget } from "../../lib/company-members";
 import { ISSUE_OVERRIDE_ADAPTER_TYPES, type IssueModelLane } from "../../lib/issue-assignee-overrides";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
-import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
+import { useHarnessPolicy } from "@/hooks/useHarnessPolicy";
 import { useProjectOrder } from "../../hooks/useProjectOrder";
 import {
   getRecentAssigneeIds,
@@ -138,6 +137,9 @@ import {
 import { PropertyPicker } from "./property-picker";
 import { PropertyChip, PropertyRow, PropertySection } from "./primitives";
 import { IssueContextUsageRow } from "./context-usage-row";
+import { IssuePrivacySection } from "./IssuePrivacySection";
+import { IssueTimersPropertyRow } from "../IssueTimersSurface";
+import type { ShareSheetImplicitPrincipal } from "../IssueShareSheet";
 import {
   buildWorkspaceSelectionUpdate,
   currentWorkspaceSelection,
@@ -313,17 +315,8 @@ export function IssueProperties({
   const hideHostPaths =
     experimentalSettings === undefined || experimentalSettings.enableManagedSandboxOnly === true;
   const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
-  // Classic Task Interface: gate the Properties | Plans | Artifacts tab shell.
-  // Flag ON renders the legacy stacked sections verbatim (no Tabs wrapper);
-  // flag OFF — including while settings load — renders the chat-style tab
-  // shell. This pane is always task-scoped, so the flag alone is a sufficient
-  // gate.
-  // Classic Task Interface alone controls the production tabbed-vs-stacked
-  // boundary. Streamlined UI layers new relationship tabs and visual treatment
-  // onto master's tabbed task-chat pane without changing that boundary.
-  const taskChatShellEnabled = experimentalSettings?.enableClassicTaskInterface !== true;
-  const ownsPaneTabs = taskChatShellEnabled && !sidePanelContentOnly;
-  const streamlinedPropertiesEnabled = streamlinedUiEnabled && taskChatShellEnabled;
+  const ownsPaneTabs = !sidePanelContentOnly;
+  const streamlinedPropertiesEnabled = streamlinedUiEnabled;
   // When hosted by the resizable PropertiesPanel, the tab strip portals into
   // the pane's header bar (left of the window controls). The slot only exists
   // once the panel has committed, hence the effect; inline hosts (mobile sheet)
@@ -450,7 +443,6 @@ export function IssueProperties({
   const [blockedBySearch, setBlockedBySearch] = useState("");
   const [blockedByExpanded, setBlockedByExpanded] = useState(false);
   const [blockingExpanded, setBlockingExpanded] = useState(false);
-  const [subTasksExpanded, setSubTasksExpanded] = useState(false);
   const [subtasksOpen, setSubtasksOpen] = useState(false);
   const [relatedTasksExpanded, setRelatedTasksExpanded] = useState(false);
   const [parentOpen, setParentOpen] = useState(false);
@@ -478,7 +470,6 @@ export function IssueProperties({
   useEffect(() => {
     setBlockedByExpanded(false);
     setBlockingExpanded(false);
-    setSubTasksExpanded(false);
     setRelatedTasksExpanded(false);
   }, [issue.id]);
 
@@ -796,6 +787,35 @@ export function IssueProperties({
     () => buildCompanyUserProfileMap(companyMembers?.users),
     [companyMembers?.users],
   );
+  const privacyImplicitPrincipals = useMemo<ShareSheetImplicitPrincipal[]>(() => {
+    const list: ShareSheetImplicitPrincipal[] = [];
+    const seen = new Set<string>();
+    const pushUser = (userId: string | null | undefined, roleLabel: string) => {
+      if (!userId || seen.has(`user:${userId}`)) return;
+      seen.add(`user:${userId}`);
+      const profile = userProfileMap.get(userId);
+      list.push({
+        id: `user:${userId}`,
+        displayName: profile?.label ?? userId.slice(0, 5),
+        roleLabel,
+        avatarUrl: profile?.image ?? null,
+      });
+    };
+    const pushAgent = (agentId: string | null | undefined, roleLabel: string) => {
+      if (!agentId || seen.has(`agent:${agentId}`)) return;
+      seen.add(`agent:${agentId}`);
+      const agent = (agents ?? []).find((candidate) => candidate.id === agentId);
+      list.push({
+        id: `agent:${agentId}`,
+        displayName: agent?.name ?? agentId.slice(0, 8),
+        roleLabel,
+      });
+    };
+    pushUser(issue.responsibleUserId, "Owner");
+    pushAgent(issue.assigneeAgentId, "Assignee");
+    pushUser(issue.assigneeUserId, "Assignee");
+    return list;
+  }, [agents, issue.assigneeAgentId, issue.assigneeUserId, issue.responsibleUserId, userProfileMap]);
   const otherUserOptions = useMemo(
     () => buildCompanyUserInlineOptions(companyMembers?.users, { excludeUserIds: [currentUserId, issue.createdByUserId] }),
     [companyMembers?.users, currentUserId, issue.createdByUserId],
@@ -808,10 +828,9 @@ export function IssueProperties({
   const assigneeAdapterType = assignee?.adapterType ?? null;
   const assigneeAdapterOverrides = issue.assigneeAdapterOverrides ?? null;
   const showAssigneeAdapterOptions = assigneeAdapterOverrides !== null;
-  const cloud = Boolean(useCloudInstance());
-  const harnessPolicy = useCloudHarnessPolicy();
+  const harnessPolicy = useHarnessPolicy();
   const supportsAssigneeOverrides = Boolean(
-    assigneeAdapterType && (!cloud || harnessPolicy.isCloudHarnessAllowed(assigneeAdapterType, assignee?.adapterConfig))
+    assigneeAdapterType && harnessPolicy.isCloudHarnessAllowed(assigneeAdapterType, assignee?.adapterConfig)
       && (ISSUE_OVERRIDE_ADAPTER_TYPES.has(assigneeAdapterType) || nativeCatalog),
   );
   const assigneeOverrideLane = overrideLane(assigneeAdapterOverrides);
@@ -1946,6 +1965,7 @@ export function IssueProperties({
         color={issueProject?.color ?? null}
         icon={issueProject?.icon ?? null}
         size="sm"
+        appearance="icon"
       />
       <span className="text-sm truncate min-w-0" title={projectName(issue.projectId)}>{projectName(issue.projectId)}</span>
     </>
@@ -2015,10 +2035,6 @@ export function IssueProperties({
     ? blockedByRelations
     : blockedByRelations.slice(0, ISSUE_PROPERTY_RELATION_PREVIEW_COUNT);
   const hiddenBlockedByCount = blockedByRelations.length - visibleBlockedByRelations.length;
-  const visibleChildIssues = subTasksExpanded
-    ? childIssues
-    : childIssues.slice(0, ISSUE_PROPERTY_RELATION_PREVIEW_COUNT);
-  const hiddenChildIssueCount = childIssues.length - visibleChildIssues.length;
   const blockingIssues = issue.blocks ?? [];
   const visibleBlockingIssues = blockingExpanded
     ? blockingIssues
@@ -2425,6 +2441,15 @@ export function IssueProperties({
         <IssueChannelRow issue={issue} />
       </PropertySection>
 
+      <IssuePrivacySection
+        issue={issue}
+        companyId={companyId}
+        currentUserId={currentUserId}
+        implicitPrincipals={privacyImplicitPrincipals}
+        streamlined={streamlinedPropertiesEnabled}
+        isPanelSurfaceVisible={isPanelSurfaceVisible}
+      />
+
       <PropertySection title="Relationships" streamlined={streamlinedPropertiesEnabled}>
         <PropertyPicker
           inline={inline}
@@ -2548,33 +2573,10 @@ export function IssueProperties({
           >
             {subtasksContent}
           </PropertyPicker>
-        ) : !taskChatShellEnabled ? (
-          <PropertyRow label="Sub-tasks" wrap>
-            <div className="flex flex-col items-start gap-1.5">
-              {visibleChildIssues.map((child) => (
-                <IssueReferencePill key={child.id} issue={child} />
-              ))}
-              <ExpandRelationListButton
-                hiddenCount={hiddenChildIssueCount}
-                expanded={subTasksExpanded}
-                onClick={() => setSubTasksExpanded((expanded) => !expanded)}
-              />
-              {onAddSubIssue ? (
-                <button
-                  type="button"
-                  className="inline-flex items-center gap-1 rounded-full border border-border px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
-                  onClick={onAddSubIssue}
-                >
-                  <Plus className="h-3 w-3" />
-                  Add sub-task
-                </button>
-              ) : null}
-            </div>
-          </PropertyRow>
         ) : null}
 
-        {(!streamlinedPropertiesEnabled || !taskChatShellEnabled) && relatedTasks.length > 0 ? (
-          <PropertyRow label={streamlinedPropertiesEnabled ? "Referenced" : "Related tasks"} wrap>
+        {!streamlinedPropertiesEnabled && relatedTasks.length > 0 ? (
+          <PropertyRow label="Related tasks" wrap>
             <div className="flex flex-col items-start gap-1.5">
               {visibleRelatedTasks.map((related) => (
                 <IssueReferencePill key={related.id} issue={related} />
@@ -2714,6 +2716,10 @@ export function IssueProperties({
           <PropertyRow label="Computer">
             <span className="text-sm text-muted-foreground">Waiting for update</span>
           </PropertyRow>
+        ) : showScheduledRetryRow && scheduledRetry?.scheduledRetryReason === "runtime_capacity_wait" ? (
+          <PropertyRow label="Computer">
+            <span className="text-sm text-muted-foreground">Waiting for free capacity</span>
+          </PropertyRow>
         ) : showScheduledRetryRow && scheduledRetry?.scheduledRetryReason === "runner_revision_wait" ? (
           <PropertyRow label="Runner">
             <span className="text-sm text-muted-foreground">Waiting for update</span>
@@ -2771,6 +2777,8 @@ export function IssueProperties({
         >
           {watchdogContent}
         </PropertyPicker>
+
+        <IssueTimersPropertyRow issueId={issue.id} inline={inline} />
 
         {contextUsage !== undefined
           ? contextUsage ? <PropertyRow label="Context">{contextUsage}</PropertyRow> : null

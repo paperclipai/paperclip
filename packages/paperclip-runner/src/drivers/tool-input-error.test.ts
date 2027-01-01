@@ -46,3 +46,12 @@ it("keeps other validation errors after the missing fields", () => {
     'Invalid tool input: missing required fields: id, count. This call included only: child. Send every required field together in one call, alongside the fields you already sent. Missing fields example: {"id":"<id>","count":0} Also: /child must have required property \'id\'',
   );
 });
+
+it("includes field guidance when a caller sends an empty pagination token", () => {
+  const validate = new Ajv2020().compile({ type: "object", properties: {
+    cursor: { type: "string", minLength: 1, description: "Omit cursor on the first page." },
+  } });
+  expect(validate({ cursor: "" })).toBe(false);
+  expect(toolInputError(validate)).toContain("cursor: Omit cursor on the first page.");
+  expect(validate({})).toBe(true);
+});

@@ -20,7 +20,7 @@ use crate::acpx_provider_session::{
     goal_is_dormant, validate_session_open_frame_budget, AcpxPermissionMode,
     AcpxProviderRuntimePolicy, AcpxProviderSession, AcpxProviderSessionConfig,
     AcpxProviderSessionIdentity, AcpxSessionOpenFrameParams, AcpxTurnControlCapabilities,
-    PiThinkingLevel,
+    LiveRequestSnapshot, PiThinkingLevel,
 };
 use crate::acpx_sidecar_transport::{AcpxSidecarTransport, AcpxSidecarTransportConfig};
 use crate::acpx_turn_dispatch::{read_turn_dispatch_journal, TurnDispatchEvidence};
@@ -334,6 +334,13 @@ impl AcpxProviderDescriptor {
             self.agent.as_str(),
             "codex" | "claude" | "antigravity" | "grok"
         ) && self.names_qualified_release()
+            && crate::acpx_candidate_admission::release_profile(&self.agent)
+                .is_some_and(|profile| !profile.qualification_pending)
+    }
+
+    pub(super) fn supports_warm_continuation(&self) -> bool {
+        self.mode.as_deref() != Some("swarm")
+            && self.names_qualified_release()
             && crate::acpx_candidate_admission::release_profile(&self.agent)
                 .is_some_and(|profile| !profile.qualification_pending)
     }
@@ -761,6 +768,12 @@ fn settled_checkpoint_blockers(state: &AcpxDurableState) -> Vec<&'static str> {
         blockers.push("durable_pending_events");
     }
     blockers
+}
+
+struct AttachmentRollback {
+    state: AcpxDurableState,
+    candidate_admission: Option<crate::acpx_candidate_admission::AcpxCandidateAdmission>,
+    failed_turn_end_restart: Option<String>,
 }
 
 impl AcpxDurableState {
@@ -2170,17 +2183,10 @@ impl AcpxCommandExecutor {
             .with_classification(PROVIDER_STATE_INCOMPATIBLE));
         }
         let different_run = state.descriptor.run_id != attachment_context.run_id;
-        if !self.rebind_prepared_session(&descriptor, &tool_set, next_candidate.is_some()) {
-            if let Some(session) = self.session.as_mut() {
-                session
-                    .shutdown("run authority rotation")
-                    .map_err(|error| {
-                        DurableRunnerError::invalid(format!(
-                            "failed to checkpoint ACPX before attaching a new run: {error}"
-                        ))
-                    })?;
-            }
-            self.session = None;
+        let rebound_warm =
+            self.rebind_prepared_session(&descriptor, &tool_set, next_candidate.is_some());
+        if !rebound_warm {
+            self.retire_session_for_attach()?;
         }
         if let Some(admission) = next_candidate {
             self.launch_profile
@@ -2194,7 +2200,7 @@ impl AcpxCommandExecutor {
             .as_ref()
             .expect("ACPX state remains available while attaching a run")
             .clone();
-        state.launch_profile_digest = launch_profile_digest;
+        state.launch_profile_digest = launch_profile_digest.clone();
         state.descriptor = descriptor;
         state.tool_set = tool_set;
         state.semantic_result = None;
@@ -2222,6 +2228,15 @@ impl AcpxCommandExecutor {
             Ok(())
         } else if cold_candidate_attachment {
             self.commit_staged_state(state)
+        } else if rebound_warm && ended_wait.is_none() {
+            // Warm rebind already owns a verified live session; open_session()
+            // immediately transitions lifecycle to "session_open" and persists
+            // the authoritative state once via accept_goal_projection, avoiding
+            // a redundant intermediate fsync pair on the warm attach path.
+            self.ensure_persistence_healthy()?;
+            state.validate(&self.context, &launch_profile_digest)?;
+            self.state = Some(state);
+            Ok(())
         } else {
             self.state = Some(state);
             self.save_state()
@@ -2235,6 +2250,44 @@ impl AcpxCommandExecutor {
             session.disarm_provider_turn(&wait.turn_id);
         }
         saved
+    }
+
+    fn attachment_rollback(&self) -> Option<AttachmentRollback> {
+        let state = self
+            .state
+            .as_ref()
+            .filter(|state| state.descriptor.run_id == self.context.run_id)?;
+        Some(AttachmentRollback {
+            state: state.clone(),
+            candidate_admission: self
+                .launch_profile
+                .as_ref()
+                .and_then(|profile| profile.candidate_admission.clone()),
+            failed_turn_end_restart: self.failed_turn_end_restart.clone(),
+        })
+    }
+
+    fn abandon_attachment(&mut self, previous: AttachmentRollback) {
+        if self.state.as_ref().is_none_or(|state| {
+            state.provider_exit_unconfirmed || state.descriptor.run_id == self.context.run_id
+        }) || self.persistence_error.is_some()
+        {
+            return;
+        }
+        if let Some(session) = self.session.as_mut() {
+            if session.shutdown("run attachment failed").is_err() {
+                return;
+            }
+        }
+        self.session = None;
+        if let Some(profile) = self.launch_profile.as_mut() {
+            profile.candidate_admission = previous.candidate_admission;
+        }
+        self.failed_turn_end_restart = previous.failed_turn_end_restart;
+        let mut state = previous.state;
+        state.lifecycle = "suspended".to_owned();
+        self.state = Some(state);
+        let _ = self.save_state();
     }
 
     fn open_session(&mut self) -> Result<CommandExecution, DurableRunnerError> {
@@ -2786,6 +2839,7 @@ impl AcpxCommandExecutor {
             .steer_turn(turn_id, &control_id, mode, text)
             .map_err(|error| {
                 DurableRunnerError::invalid(format!("ACPX turn control failed: {error}"))
+                    .with_sidecar_rejection(error.sidecar_rejection())
             })?;
         Ok(CommandExecution {
             result: json!({"status": "accepted", "mode": mode, "providerTurnId": turn_id, "correlationId": control_id}),
@@ -3039,20 +3093,40 @@ impl AcpxCommandExecutor {
 
     fn snapshot_live_requests(&mut self) -> Result<CommandExecution, DurableRunnerError> {
         let deadline = Instant::now() + LIVE_REQUEST_SNAPSHOT_TIME_LIMIT;
+        let mut saw_turn_change = false;
         let live_requests = loop {
             let session = self.session.as_mut().ok_or_else(|| {
                 DurableRunnerError::invalid("ACPX request snapshot requires the surviving provider")
             })?;
-            let live_requests = session.read_live_request_snapshot().map_err(|error| {
-                DurableRunnerError::invalid(format!("ACPX live request snapshot failed: {error}"))
-            })?;
-            if let Some(live_requests) = live_requests {
-                break live_requests;
-            }
-            if Instant::now() >= deadline || !self.retain_buffered_provider_events()? {
-                return Err(DurableRunnerError::invalid(
-                    "ACPX live request snapshot failed: ACPX request snapshot changed session or turn",
-                ));
+            match session
+                .read_live_request_snapshot(Some(deadline))
+                .map_err(|error| {
+                    DurableRunnerError::invalid(format!(
+                        "ACPX live request snapshot failed: {error}"
+                    ))
+                })? {
+                LiveRequestSnapshot::Requests(live_requests) => break live_requests,
+                LiveRequestSnapshot::TurnChanged => {
+                    saw_turn_change = true;
+                    if Instant::now() >= deadline
+                        || !self.retain_buffered_provider_events_within(Some(deadline))?
+                        || Instant::now() >= deadline
+                    {
+                        return Err(DurableRunnerError::invalid(
+                            "ACPX live request snapshot failed: ACPX request snapshot changed session or turn",
+                        ));
+                    }
+                }
+                LiveRequestSnapshot::TimedOut(error) => {
+                    let detail = if saw_turn_change {
+                        "ACPX request snapshot changed session or turn".to_owned()
+                    } else {
+                        error.to_string()
+                    };
+                    return Err(DurableRunnerError::invalid(format!(
+                        "ACPX live request snapshot failed: {detail}"
+                    )));
+                }
             }
         };
         let session = self.session.as_ref().ok_or_else(|| {
@@ -3184,6 +3258,13 @@ impl AcpxCommandExecutor {
     }
 
     fn retain_buffered_provider_events(&mut self) -> Result<bool, DurableRunnerError> {
+        self.retain_buffered_provider_events_within(None)
+    }
+
+    fn retain_buffered_provider_events_within(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<bool, DurableRunnerError> {
         if self
             .session
             .as_ref()
@@ -3191,23 +3272,39 @@ impl AcpxCommandExecutor {
         {
             return Ok(false);
         }
-        if let Some(session) = self.session.as_mut() {
-            session.settle_park_observation().map_err(|error| {
-                DurableRunnerError::invalid(format!("ACPX observation settlement failed: {error}"))
-            })?;
-        }
-        let mut processed = false;
-        loop {
-            let count = self
-                .session
-                .as_ref()
-                .map_or(0, AcpxProviderSession::buffered_event_count);
-            if count == 0 {
-                return Ok(processed);
+        let previous_deadline = deadline.and_then(|deadline| {
+            self.session
+                .as_mut()
+                .map(|session| session.bound_requests_by(Some(deadline)))
+        });
+        let result = (|| {
+            if let Some(session) = self.session.as_mut() {
+                session.settle_park_observation().map_err(|error| {
+                    DurableRunnerError::invalid(format!(
+                        "ACPX observation settlement failed: {error}"
+                    ))
+                })?;
             }
-            self.poll_provider_events(count.min(MAX_EVENTS_PER_POLL), false)?;
-            processed = true;
+            let mut processed = false;
+            loop {
+                let count = self
+                    .session
+                    .as_ref()
+                    .map_or(0, AcpxProviderSession::buffered_event_count);
+                if count == 0 {
+                    return Ok(processed);
+                }
+                self.poll_provider_events(count.min(MAX_EVENTS_PER_POLL), false)?;
+                processed = true;
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    return Ok(processed);
+                }
+            }
+        })();
+        if let (Some(previous), Some(session)) = (previous_deadline, self.session.as_mut()) {
+            session.bound_requests_by(previous);
         }
+        result
     }
 
     /// Reads up to `count` provider outputs and saves their state once, before
@@ -3352,20 +3449,54 @@ impl AcpxCommandExecutor {
                 // A failed provider cannot answer session controls. Its
                 // terminal receipt must remain publishable without another
                 // protocol request, and must revoke future warm admission.
+                let mut sidecar_lost = false;
                 if terminal.is_some() && !provider_process_lost {
-                    let snapshot = match terminal_goal.take() {
+                    let goal_result = match terminal_goal.take() {
                         Some(goal) => {
-                            self.accept_goal_projection("session.goal.get", &Value::Null, goal)?
+                            self.accept_goal_projection("session.goal.get", &Value::Null, goal)
                         }
-                        None => self.goal_control("session.goal.get", &json!({}))?,
+                        None => self.goal_control("session.goal.get", &json!({})),
                     };
-                    let state = self.state.as_mut().expect("ACPX session has durable state");
-                    for (event_type, priority, payload) in snapshot.events {
-                        state.push(NormalizedProviderEvent {
-                            event_type,
-                            priority,
-                            payload,
-                        })?;
+                    match goal_result {
+                        Ok(snapshot) => {
+                            let state =
+                                self.state.as_mut().expect("ACPX session has durable state");
+                            for (event_type, priority, payload) in snapshot.events {
+                                state.push(NormalizedProviderEvent {
+                                    event_type,
+                                    priority,
+                                    payload,
+                                })?;
+                            }
+                        }
+                        Err(error) => {
+                            self.ensure_persistence_healthy()?;
+                            sidecar_lost = self
+                                .session
+                                .as_mut()
+                                .is_none_or(|session| !session.can_continue());
+                            let state =
+                                self.state.as_mut().expect("ACPX session has durable state");
+                            state.push(NormalizedProviderEvent {
+                                event_type: "provider.notice.recorded".to_owned(),
+                                priority: EventPriority::P0,
+                                payload: json!({
+                                    "schema": "paperclip.provider.notice.v1",
+                                    "noticeId": "acpx-goal-reconcile-failed",
+                                    "severity": "warning",
+                                    "category": "goal_reconciliation",
+                                    "scope": "session",
+                                    "recoverable": !sidecar_lost,
+                                    "userActionable": false,
+                                    "summary": if sidecar_lost {
+                                        "ACPX goal state could not be reconciled because the sidecar stopped after the turn; Paperclip settled the turn."
+                                    } else {
+                                        "ACPX goal state could not be reconciled after the turn; Paperclip retained the last durable snapshot."
+                                    },
+                                    "detail": crate::durable::redact_text(&error.to_string()),
+                                }),
+                            })?;
+                        }
                     }
                 }
                 let provider_lost = matches!(
@@ -3407,8 +3538,9 @@ impl AcpxCommandExecutor {
                 let mut run_terminal = None;
                 if let Some(event_type) = terminal {
                     state.active_turn_id = None;
-                    state.provider_exit_unconfirmed |= provider_process_lost;
+                    state.provider_exit_unconfirmed |= provider_process_lost || sidecar_lost;
                     state.lifecycle = if provider_process_lost
+                        || sidecar_lost
                         || self
                             .session
                             .as_ref()
@@ -3423,6 +3555,7 @@ impl AcpxCommandExecutor {
                     // An ACP goal has session lifetime, not prompt lifetime.
                     // Out-of-prompt goal updates remain observable after quiescence.
                     let goal_continues = !provider_process_lost
+                        && !sidecar_lost
                         && state
                             .goal_projection
                             .pointer("/goal/status")
@@ -3460,6 +3593,12 @@ impl AcpxCommandExecutor {
                 self.settle_turn_events(accepted, turn_ended, run_terminal)?;
                 if provider_lost {
                     self.end_provider_turn_wait(true)?;
+                }
+                if sidecar_lost {
+                    self.context.provider_turn_id = None;
+                    self.session = None;
+                    self.save_state()?;
+                    return Ok(());
                 }
             }
             if provider_turn_settled {
@@ -3598,12 +3737,32 @@ impl CommandExecutor for AcpxCommandExecutor {
         match command.command_type.as_str() {
             "run.prepare" => self.prepare(&command.payload),
             "run.attach" => {
+                let mut previous = None;
+                let mut staged_warm_attach = false;
                 if self.state.is_none() && command.payload.get("provider").is_some() {
                     self.prepare(&command.payload)?;
                 } else {
+                    previous = self.attachment_rollback();
                     self.attach_run(&command.payload)?;
+                    staged_warm_attach = self.session.is_some();
                 }
-                let mut execution = self.open_session()?;
+                let mut execution = match self.open_session() {
+                    Ok(execution) => execution,
+                    Err(error) => {
+                        if let Some(previous) = previous {
+                            self.abandon_attachment(previous);
+                        }
+                        if staged_warm_attach
+                            && self
+                                .state
+                                .as_ref()
+                                .is_some_and(|state| state.lifecycle == "suspended")
+                        {
+                            let _ = self.save_state();
+                        }
+                        return Err(error);
+                    }
+                };
                 execution.events.push((
                     "run.attached".to_owned(),
                     EventPriority::P0,
@@ -6700,7 +6859,8 @@ mod tests {
         assert!(error.contains("failed to start ACPX provider"), "{error}");
         assert!(sentinel.exists(), "the ordinary launch ran the sidecar");
         let updated = executor.state.as_ref().unwrap();
-        assert_eq!(updated.descriptor.run_id, "run-2");
+        assert_eq!(updated.descriptor.run_id, "run-1");
+        assert_eq!(updated.lifecycle, "suspended");
         assert_eq!(executor.context.run_id, "run-1");
         assert!(executor
             .launch_profile

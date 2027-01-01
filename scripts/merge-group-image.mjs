@@ -166,6 +166,7 @@ export const pipelineFiles = [
   "scripts/runner-image-oci.mjs",
   "scripts/standard-image-contract.mjs",
   "scripts/merge-group-image.mjs",
+  "scripts/docker-pid1-prewarm.sh",
   "scripts/assert-orphan-reaping.sh",
 ];
 

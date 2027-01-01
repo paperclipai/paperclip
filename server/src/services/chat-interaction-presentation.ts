@@ -74,6 +74,11 @@ export function chatInteractionPresentation(interaction: IssueThreadInteraction,
       context.push(payload.cadenceLabel);
       return { title: interaction.title ?? `Repeat "${payload.title}"?`, body: context.join("\n\n") };
     }
+    case "recommend_routine_template": {
+      const { payload } = interaction;
+      context.push(payload.reason, payload.cadenceLabel);
+      return { title: interaction.title ?? `Install "${payload.recommendedTitle}"?`, body: context.join("\n\n") };
+    }
     case "propose_responsibility_bar": {
       const { payload } = interaction;
       context.push(payload.bar.standard, `${payload.templateLabel}: ${payload.targetLabel}`, payload.statusRule);

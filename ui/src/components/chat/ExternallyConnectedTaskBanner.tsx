@@ -20,7 +20,7 @@ import { useToast } from "@/context/ToastContext";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { queryKeys } from "@/lib/queryKeys";
-import { useChatConnectorsEnabled, chatProviderVisible } from "@/hooks/useChatConnectorsEnabled";
+import { useIssueChatBinding } from "./useIssueChatBinding";
 import { issuesApi } from "@/api/issues";
 import { describeError } from "@/api/errors";
 import { classifySendFailure, type SendOutcome } from "@/lib/pending-send";
@@ -122,19 +122,7 @@ const filePhaseLabels: Record<ChatFileTransferPhase, string> = {
   conflict: "File delivery needs review",
 };
 
-export function useIssueChatBinding(companyId: string, issueId: string, skipExternalBinding = false) {
-  const { enabled } = useChatConnectorsEnabled();
-  const queryEnabled = !skipExternalBinding && Boolean(companyId && issueId) && !issueId.startsWith("chat:");
-  const query = useQuery({
-    queryKey: ["issue-chat-binding", companyId, issueId],
-    queryFn: () => chatEndpointsApi.getIssueBinding(issueId),
-    enabled: queryEnabled,
-  });
-  return {
-    binding: queryEnabled && chatProviderVisible(query.data?.provider, enabled) ? (query.data ?? null) : null,
-    isLoading: queryEnabled && query.isLoading,
-  };
-}
+export { useIssueChatBinding } from "./useIssueChatBinding";
 
 export type ExternalComposerDraft = {
   storageKey: string;
@@ -568,8 +556,8 @@ function ConnectedTaskComposer({
               Connected to {providerNames[binding.provider]}
             </p>
             <p className={cn("truncate text-xs text-muted-foreground", ANALYTICS_MASK_CLASS)}>
-              {binding.externalLabel} · {binding.provider === "slack"
-                ? "Messages you send here and agent replies are also posted to Slack."
+              {binding.externalLabel} · {binding.provider === "slack" || binding.provider === "telegram"
+                ? `Messages you send here and agent replies are also posted to ${providerNames[binding.provider]}.`
                 : "Agent assignment is fixed for this external task."}
             </p>
           </div>
@@ -921,8 +909,8 @@ function ConnectedTaskComposer({
           )}
           <div className="flex items-center justify-between gap-3">
             <p className="text-xs text-muted-foreground">
-              {binding.provider === "slack"
-                ? "Your message is posted to Slack with your name and starts the agent."
+              {binding.provider === "slack" || binding.provider === "telegram"
+                ? `Your message is posted to ${providerNames[binding.provider]} with your name and starts the agent.`
                 : "Ordinary task comments remain Paperclip-only."}
             </p>
             <Button

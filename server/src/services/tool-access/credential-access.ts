@@ -15,6 +15,7 @@ import { REMOTE_URL_SECRET_CONFIG_PATH, remoteUrlCredentialMatchesPublicUrl } fr
 import { secretService } from "../secrets.js";
 import { connectionCredentialConfigPath as credentialRefConfigPath, connectionGrantCredentialRef } from "../connection-credentials.js";
 import { agentGrantScope } from "./connections/agent-grant.js";
+import { canActorAccessTeamGrant } from "./connections/grants.js";
 
 import type { ToolAccessAudit } from "./audit.js";
 import type { VercelCredentialService } from "./vercel-credentials.js";
@@ -144,6 +145,25 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
       )
       .limit(1);
     if (organization?.status === "active") return organization;
+    const teamGrants = await db
+      .select()
+      .from(connectionGrants)
+      .where(
+        and(
+          eq(connectionGrants.companyId, connection.companyId),
+          eq(connectionGrants.connectionId, connection.id),
+          eq(connectionGrants.kind, "team"),
+          eq(connectionGrants.status, "active"),
+        ),
+      );
+    for (const teamGrant of teamGrants) {
+      if (
+        teamGrant.subjectTeamId
+        && await canActorAccessTeamGrant(db, connection.companyId, teamGrant.subjectTeamId, actor)
+      ) {
+        return teamGrant;
+      }
+    }
     return null;
   }
 

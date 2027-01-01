@@ -147,7 +147,7 @@ function SidebarAgentItem({
   const editHref = `${agentUrl(agent)}/configuration`;
   const isActive = activeAgentId === routeRef;
   const isPaused = agent.status === "paused";
-  const isBudgetPaused = isPaused && agent.pauseReason === "budget";
+  const isBudgetPaused = isPaused && (agent.pauseReason === "budget" || agent.pauseReason === "budget_unpriced");
   const hasInvalidOrgChain = agent.orgChainHealth?.status === "invalid_org_chain";
   const pauseResumeLabel = isPaused ? "Resume agent" : "Pause agent";
   const pauseResumeDisabled = disabled || agent.status === "pending_approval" || isBudgetPaused || (isPaused && hasInvalidOrgChain);
@@ -184,7 +184,8 @@ function SidebarAgentItem({
         ) : undefined
       }
       liveAccessory={
-        agent.pauseReason === "budget" ? <BudgetSidebarMarker title="Agent paused by budget" /> : undefined
+        agent.pauseReason === "budget" || agent.pauseReason === "budget_unpriced"
+          ? <BudgetSidebarMarker title={agent.pauseReason === "budget" ? "Agent paused by budget" : "Agent paused: a budget has usage with no known price"} /> : undefined
       }
     />
   );
@@ -262,7 +263,7 @@ function SidebarAgentItem({
               onPauseResume(agent, isPaused ? "resume" : "pause");
             }}
             disabled={pauseResumeDisabled}
-            title={isBudgetPaused ? "Agent was paused by budget limits" : undefined}
+            title={isBudgetPaused ? agent.pauseReason === "budget" ? "Agent was paused by budget limits" : "Agent was paused because a budget has usage with no known price" : undefined}
           >
             {isPaused ? <PlayCircle className="size-4" /> : <PauseCircle className="size-4" />}
             <span>{pauseResumeDisabledLabel}</span>

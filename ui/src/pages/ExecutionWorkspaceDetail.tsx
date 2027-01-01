@@ -22,9 +22,8 @@ import { heartbeatsApi } from "../api/heartbeats";
 import { issuesApi } from "../api/issues";
 import { projectsApi } from "../api/projects";
 import { routinesApi } from "../api/routines";
-import { IssuesList } from "../components/IssuesList";
+import { TaskCollection } from "../components/TaskCollection";
 import { PageTabBar } from "../components/PageTabBar";
-import { SummarySlotCard } from "../components/SummarySlotCard";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { PluginSlotMount, PluginSlotOutlet, usePluginSlots } from "@/plugins/slots";
 import { RoutineRunVariablesDialog, type RoutineRunDialogSubmitData } from "../components/RoutineRunVariablesDialog";
@@ -559,7 +558,8 @@ function ExecutionWorkspaceIssuesList({
   );
 
   return (
-    <IssuesList
+    <TaskCollection
+      companyId={companyId}
       issues={issues}
       isLoading={isLoading}
       error={error}
@@ -567,8 +567,10 @@ function ExecutionWorkspaceIssuesList({
       projects={projectOptions}
       liveIssueIds={liveIssueIds}
       projectId={project?.id}
-      viewStateKey="paperclip:execution-workspace-issues-view"
-      baseCreateIssueDefaults={createIssueDefaults}
+      collectionKey="execution-workspace-issues"
+      ariaLabel={`${workspace.name} tasks`}
+      createIssueDefaults={createIssueDefaults}
+      emptyMessage="No tasks in this workspace."
       onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
     />
   );
@@ -662,6 +664,7 @@ function ExecutionWorkspaceRoutinesList({
     mutationFn: ({ id, data }: { id: string; data?: RoutineRunDialogSubmitData }) => routinesApi.run(id, {
       ...(data?.variables && Object.keys(data.variables).length > 0 ? { variables: data.variables } : {}),
       ...(data?.assigneeAgentId !== undefined ? { assigneeAgentId: data.assigneeAgentId } : {}),
+      ...(data?.assigneeAdapterOverrides !== undefined ? { assigneeAdapterOverrides: data.assigneeAdapterOverrides } : {}),
       ...(data?.projectId !== undefined ? { projectId: data.projectId } : {}),
       ...(data?.executionWorkspaceId !== undefined ? { executionWorkspaceId: data.executionWorkspaceId } : {}),
       ...(data?.executionWorkspacePreference !== undefined
@@ -755,6 +758,7 @@ function ExecutionWorkspaceRoutinesList({
         projects={project ? [project] : []}
         defaultProjectId={workspace.projectId}
         defaultAssigneeAgentId={runDialogRoutine?.assigneeAgentId ?? null}
+        defaultAssigneeAdapterOverrides={runDialogRoutine?.assigneeAdapterOverrides ?? null}
         defaultExecutionWorkspace={workspace}
         variables={runDialogRoutine?.variables ?? []}
         isPending={runRoutine.isPending}
@@ -1076,16 +1080,27 @@ export function ExecutionWorkspaceDetail() {
             </div>
             <h1 className="truncate text-xl font-semibold sm:text-2xl">{workspace.name}</h1>
           </div>
-          <WorkspaceServiceControlBar
-            services={serviceControlEntries}
-            onAction={(action, serviceKey) => {
-              runRuntimeControlRequests(
-                resolveWorkspaceServiceControlRequests(runtimeControlSections, action, serviceKey),
-              );
-            }}
-            onViewLogs={() => handleTabChange("runtime_logs")}
-            onManageServices={() => handleTabChange("services")}
-          />
+          <div className="flex flex-wrap items-center gap-2">
+            <WorkspaceServiceControlBar
+              services={serviceControlEntries}
+              onAction={(action, serviceKey) => {
+                runRuntimeControlRequests(
+                  resolveWorkspaceServiceControlRequests(runtimeControlSections, action, serviceKey),
+                );
+              }}
+              onViewLogs={() => handleTabChange("runtime_logs")}
+              onManageServices={() => handleTabChange("services")}
+            />
+            {workspaceVisibilityLoaded && !workspaceIsolationControlsVisible && workspace.status !== "archived" ? (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setCloseDialogOpen(true)}
+              >
+                {workspace.status === "cleanup_failed" ? "Retry close" : "Close workspace"}
+              </Button>
+            ) : null}
+          </div>
         </div>
         {runtimeActionErrorMessage ? <p className="text-sm text-destructive">{runtimeActionErrorMessage}</p> : null}
         {!runtimeActionErrorMessage && runtimeActionMessage ? <p className="text-sm text-muted-foreground">{runtimeActionMessage}</p> : null}
@@ -1575,13 +1590,6 @@ export function ExecutionWorkspaceDetail() {
           </Card>
         ) : activeTab === "issues" ? (
           <div className="space-y-6">
-            <SummarySlotCard
-              companyId={workspace.companyId}
-              scopeKind="execution_workspace"
-              scopeId={workspace.id}
-              title="Workspace summary"
-              description="Summarizer keeps the latest workspace status, next step, and operator-needed items here."
-            />
             {linkedIssuesView.kind === "error" ? <QueryErrorState error={linkedIssuesView.error} action="load workspace tasks" onRetry={linkedIssuesView.retry} retrying={linkedIssuesView.isFetching} /> : (
             <ExecutionWorkspaceIssuesList
               companyId={workspace.companyId}

@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
+import { trackPendingWrite } from "@/lib/reload-safety";
 import type { NativeVoiceConversationProps } from "./NativeVoiceConversation";
 import { VoiceCallContext } from "./VoiceCallContext";
 
@@ -16,6 +17,8 @@ export function VoiceCallProvider({ children, companyId, userId }: {
   const [ended, setEnded] = useState(false);
   const current = call?.props.companyId === companyId && call.userId === userId ? call : null;
   useEffect(() => { if (call && !current) setCall(null); }, [call, current]);
+  const live = Boolean(current) && !ended;
+  useEffect(() => live ? trackPendingWrite() : undefined, [live]);
   const open = useCallback((props: NativeVoiceConversationProps) => {
     if (props.companyId !== companyId || current) return;
     returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;

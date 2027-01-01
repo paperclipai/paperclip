@@ -50,7 +50,7 @@ vi.mock("@/hooks/useDurableSubmit", async (importOriginal) => {
 });
 vi.mock("@/hooks/useChatConnectorsEnabled", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/hooks/useChatConnectorsEnabled")>(),
-  useChatConnectorsEnabled: () => ({ enabled: true, loaded: true }),
+  useChatConnectorsEnabled: () => ({ enabled: true, microsoftTeamsBotEnabled: true, loaded: true }),
 }));
 
 vi.mock("@/api/chatEndpoints", () => ({
@@ -1517,5 +1517,25 @@ describe("ExternallyConnectedTaskBanner publication truth", () => {
     expect(
       mockChatEndpointsApi.publishBoardMessage.mock.calls[1]?.[3],
     ).not.toBe(originalCall[3]);
+  });
+
+  it("explains two-way Board continuation copy for Telegram tasks", async () => {
+    mockChatEndpointsApi.getIssueBinding.mockResolvedValue({
+      endpointId: "endpoint-tg",
+      conversationId: "conversation-tg",
+      provider: "telegram",
+      externalLabel: "@dotta_e2e",
+      externalUrl: "https://t.me/paperclip_e2e_bot",
+      assignedAgentLocked: true,
+    });
+    await renderBanner();
+    expect(container.textContent).toContain("Connected to Telegram");
+    expect(container.textContent).toContain(
+      "Messages you send here and agent replies are also posted to Telegram.",
+    );
+    await act(() => findButton(container, "Send to channel").click());
+    expect(container.textContent).toContain(
+      "Your message is posted to Telegram with your name and starts the agent.",
+    );
   });
 });

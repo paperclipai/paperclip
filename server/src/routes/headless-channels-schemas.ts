@@ -25,6 +25,7 @@ import {
   primeDatabaseWorkTransactionId,
   projects,
 } from "@paperclipai/db";
+import { assertLowTrustTaskWriteAllowed } from "../services/low-trust-privacy.js";
 import {
   createChannelInputSchema,
   ISSUE_PRIORITIES,
@@ -452,6 +453,7 @@ export function headlessChannelsSchemasRoutes(
       requiredAction: "label",
     });
     await assertCanonicalIssueAccess(db, req, issue, "issue:mutate");
+    await assertLowTrustTaskWriteAllowed(db, issue.companyId, issue, req.actor);
     await assertIssueChannelScopeAccess(db, issue, actor);
     const updated = await mutateIssueKvLabels(
       db,

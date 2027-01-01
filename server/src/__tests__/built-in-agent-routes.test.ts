@@ -234,6 +234,15 @@ describe("built-in agent routes", () => {
     expect(mockBuiltInAgentService.provision).not.toHaveBeenCalled();
   });
 
+  it("names the agent that reconciles a built-in agent", async () => {
+    const app = await createApp({ type: "agent", agentId, companyId, source: "agent_key" });
+
+    const res = await request(app).post(`/api/companies/${companyId}/built-in-agents/briefs/reconcile`).send({});
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(mockBuiltInAgentService.ensure).toHaveBeenCalledWith(companyId, "briefs", {}, { createdByAgentId: agentId });
+  });
+
   it("rejects provision bodies with unknown fields", async () => {
     const app = await createApp({
       type: "board",

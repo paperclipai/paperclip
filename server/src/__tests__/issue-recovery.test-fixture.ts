@@ -223,7 +223,7 @@ export function issueRecoveryFixture(options: { meter?: boolean } = {}) {
   }
   async function savedConversation(withMessage = true) {
     const f = await fixture(), settings = instanceSettingsService(db);
-    await settings.updateExperimental({ enableAgentChat: true, enableConferenceRoomChat: false });
+    await settings.updateExperimental({ enableAgentChat: true });
     const replies: string[] = [], failures: unknown[] = [];
     const listener = createServer(async (request, response) => {
       try {

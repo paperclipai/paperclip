@@ -49,6 +49,10 @@ const INVOCATION_SCOPE_WORKER_ENTRYPOINT = path.join(
 );
 const TERMINATED_WORKER_ENTRYPOINT = path.join(FIXTURES_DIR, "plugin-worker-terminated.cjs");
 const EXECUTE_LOG_WORKER_ENTRYPOINT = path.join(FIXTURES_DIR, "plugin-worker-execute-log.cjs");
+const INSPECTION_AUTHORITY_WORKER_ENTRYPOINT = path.join(
+  FIXTURES_DIR,
+  "plugin-worker-inspection-authority.cjs",
+);
 
 const TEST_MANIFEST: PaperclipPluginManifestV1 = {
   id: "test.plugin",
@@ -514,6 +518,124 @@ describe("plugin-worker-manager stderr failure context", () => {
         { companyId: "company-1" },
         { invocationScope: { companyId: "company-1" }, traceparent: undefined, providerSpanBudget: { remaining: 256 } },
       );
+    } finally {
+      await handle.stop().catch(() => undefined);
+    }
+  });
+
+  it("derives company invocation scope for authorizeInspectionRead, authorizeInspectionLiveness, and formatInspectionResponse callbacks", async () => {
+    const configGet = vi.fn(async (params: { companyId?: string }) => ({
+      allowInspection: params.companyId === "company-a",
+      allowLiveness: params.companyId === "company-a",
+      formatterTag: `fmt-${params.companyId}`,
+    }));
+    const stateGet = vi.fn(async (params: { scopeId?: string }) => ({
+      grantId: `grant-${params.scopeId}`,
+    }));
+
+    const handlers = createHostClientHandlers({
+      pluginId: "operator.inspection-scope-test",
+      capabilities: ["inspection.authority.provide", "plugin.state.read"],
+      services: {
+        config: { get: configGet },
+        state: { get: stateGet },
+      } as unknown as HostServices,
+    });
+
+    const handle = createPluginWorkerHandle("operator.inspection-scope-test", {
+      entrypointPath: INSPECTION_AUTHORITY_WORKER_ENTRYPOINT,
+      manifest: {
+        ...TEST_MANIFEST,
+        id: "operator.inspection-scope-test",
+        capabilities: ["inspection.authority.provide", "plugin.state.read"],
+      },
+      config: {},
+      instanceInfo: { instanceId: "instance-1", hostVersion: "1.0.0" },
+      apiVersion: 1,
+      hostHandlers: handlers,
+    });
+
+    try {
+      await handle.start();
+
+      // 1. authorizeInspectionRead: derives companyId from query.companyId for ctx.config.get() and ctx.state.get().
+      const readAllowed = await handle.call("authorizeInspectionRead", {
+        requestPath: "/read",
+        query: { operation: "list", resource: "tasks", companyId: "company-a" },
+        canonicalQuery: '{"companyId":"company-a","operation":"list","resource":"tasks"}',
+        headers: { "x-operator-permit": "permit-ok" },
+      });
+      expect(readAllowed).toEqual({
+        allowed: true,
+        scopedCompanyId: "company-a",
+        audit: { grantId: "grant-company-a" },
+      });
+
+      // Cross-company host call during authorizeInspectionRead is rejected with INVOCATION_SCOPE_DENIED.
+      await expect(
+        handle.call("authorizeInspectionRead", {
+          requestPath: "/read",
+          query: { operation: "list", resource: "tasks", companyId: "company-a" },
+          canonicalQuery: '{"companyId":"company-a","operation":"list","resource":"tasks"}',
+          headers: { "x-operator-permit": "permit-ok", "x-test-cross-company": "company-b" },
+        }),
+      ).rejects.toMatchObject({
+        code: PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED,
+      });
+
+      // 2. authorizeInspectionLiveness: derives companyId from target.companyId for ctx.config.get().
+      const livenessAllowed = await handle.call("authorizeInspectionLiveness", {
+        requestPath: "/run-liveness",
+        target: {
+          companyId: "company-a",
+          agentId: "agent-1",
+          runId: "run-1",
+        },
+        canonicalTarget: '{"agentId":"agent-1","companyId":"company-a","runId":"run-1"}',
+        headers: { "x-operator-permit": "permit-ok" },
+      });
+      expect(livenessAllowed).toEqual({ allowed: true });
+
+      await expect(
+        handle.call("authorizeInspectionLiveness", {
+          requestPath: "/run-liveness",
+          target: {
+            companyId: "company-a",
+            agentId: "agent-1",
+            runId: "run-1",
+          },
+          canonicalTarget: '{"agentId":"agent-1","companyId":"company-a","runId":"run-1"}',
+          headers: { "x-operator-permit": "permit-ok", "x-test-cross-company": "company-b" },
+        }),
+      ).rejects.toMatchObject({
+        code: PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED,
+      });
+
+      // 3. formatInspectionResponse: derives companyId from query.companyId for ctx.config.get().
+      const formatted = await handle.call("formatInspectionResponse", {
+        requestPath: "/read",
+        query: { operation: "list", resource: "tasks", companyId: "company-a" },
+        result: { items: [] },
+        maxResponseBytes: 4096,
+      });
+      expect(formatted).toEqual({
+        contentType: "application/json",
+        body: {
+          formattedBy: "fmt-company-a",
+          data: { items: [] },
+        },
+      });
+
+      await expect(
+        handle.call("formatInspectionResponse", {
+          requestPath: "/read",
+          query: { operation: "list", resource: "tasks", companyId: "company-a" },
+          result: { crossCompanyId: "company-b" },
+          maxResponseBytes: 4096,
+        }),
+      ).rejects.toMatchObject({
+        code: PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED,
+      });
     } finally {
       await handle.stop().catch(() => undefined);
     }

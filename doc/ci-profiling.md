@@ -209,9 +209,12 @@ node scripts/ci-profile/export.mjs --run-id=RUN_ID --attempt=1 --historical --dr
 
 `--historical` is local-only and permits a deliberate export of an existing
 unlabeled run. It has complete GitHub job/step timing but cannot reconstruct
-test details that were never recorded. Omit `--dry-run` and supply
-`HONEYCOMB_CI_API_KEY` to send the selected baseline to Honeycomb. It is labeled
-as historical/incomplete test coverage; it is not proof of the label-triggered
+test details that were never recorded. Omit `--dry-run` and supply both
+`HONEYCOMB_CI_API_KEY` and `HONEYCOMB_CI_DATASET` to send the selected baseline
+to Honeycomb. Set `HONEYCOMB_TEAM`, `HONEYCOMB_ENVIRONMENT`, and
+`HONEYCOMB_CI_DATASET` together to include a clickable Honeycomb trace link in
+the printed summary (otherwise only the trace ID is printed). It is labeled as
+historical/incomplete test coverage; it is not proof of the label-triggered
 workflow.
 
 References: [Honeycomb trace fields](https://docs.honeycomb.io/get-started/best-practices/organizing-data/),

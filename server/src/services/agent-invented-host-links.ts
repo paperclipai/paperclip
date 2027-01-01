@@ -11,10 +11,10 @@ import { loadConfig } from "../config.js";
 // ui/src/lib/company-routes.ts (a test keeps them aligned), plus the status
 // pages agents are told to link.
 export const BOARD_ROUTE_ROOTS = new Set([
-  "dashboard", "companies", "company", "skills", "teams-catalog", "org", "agents", "chats", "apps",
+  "dashboard", "companies", "company", "skills", "teams", "teams-catalog", "org", "agents", "chats", "apps",
   "projects", "workspaces", "execution-workspaces", "issues", "tasks", "responsibilities", "routines", "goals", "artifacts",
   "tools", "approvals", "costs", "usage", "activity", "audit", "decisions", "inbox", "board-chat", "u",
-  "design-guide", "search", "settings", "timeline", "status", "status-cards", "records", "requirements",
+  "design-guide", "search", "settings", "timeline", "status", "status-cards", "databases", "records", "requirements",
 ]);
 
 const URL_PATTERN = /https?:\/\/(?:\[[0-9A-Fa-f:.]+\](?::\d+)?|[^\s/?#()<>[\]"'`]+)[^\s()<>[\]"'`]*/gi;

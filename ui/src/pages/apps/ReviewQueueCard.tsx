@@ -1,7 +1,13 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, Check, Loader2, MoreHorizontal, ShieldQuestion, X } from "lucide-react";
-import type { Agent, ToolActionRequestListItem } from "@paperclipai/shared";
+import type {
+  Agent,
+  ToolActionRequestAgentSummary,
+  ToolActionRequestListItem,
+  ToolActionRequestTaskSummary,
+  ToolActionRequestUserSummary,
+} from "@paperclipai/shared";
 import { googleWorkspaceToolTitle, humanizeConnectionDisplayName } from "@paperclipai/shared";
 import { useCompany } from "@/context/CompanyContext";
 import { useToast } from "@/context/ToastContext";
@@ -12,13 +18,16 @@ import { IssueThreadInteractionCard } from "@/components/IssueThreadInteractionC
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { toolsApi } from "@/api/tools";
 import { Button } from "@/components/ui/button";
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { describeError } from "@/api/errors";
-import { agentsApi } from "@/api/agents";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { Link } from "@/lib/router";
-import { cn } from "@/lib/utils";
+import { agentUrl, cn, issueUrl } from "@/lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { AgentAvatar } from "@/components/AgentAvatar";
+import { deriveInitials } from "@/components/Identity";
+import { StatusIcon } from "@/components/StatusIcon";
 import { DecisionCardFooter } from "@/components/DecisionCardFooter";
 import { NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "@/components/coordinator/NeedsYouCardKit";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -63,10 +72,12 @@ export function ReviewQueueCard({
   }, [query.data, connectionId]);
 
   const decisions = layout === "decisions";
+  const needsAgentFallback = items.some(
+    (item) => Boolean(item.requestedByAgentId) && !item.requestedByAgent,
+  );
   const agentsQuery = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId ?? "__none__"),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
-    enabled: decisions && !!selectedCompanyId && items.some((item) => item.requestedByAgentId),
+    ...companyAgentsQuery(selectedCompanyId ?? "__none__"),
+    enabled: !!selectedCompanyId && needsAgentFallback,
   });
   const agents = useMemo(() => indexAgentsById(agentsQuery.data ?? []), [agentsQuery.data]);
 
@@ -106,7 +117,13 @@ export function ReviewQueueCard({
       </div>
       <div className="space-y-3">
         {items.map((item) => (
-          <ReviewRow key={item.request.id} companyId={selectedCompanyId} item={item} plain={plain} />
+          <ReviewRow
+            key={item.request.id}
+            companyId={selectedCompanyId}
+            item={item}
+            plain={plain}
+            agent={item.requestedByAgentId ? agents.get(item.requestedByAgentId) ?? null : null}
+          />
         ))}
       </div>
     </section>
@@ -193,29 +210,82 @@ function ReviewRow({
     onSettled: () => setResolving(null),
   });
 
+  const resolvedAgent: ToolActionRequestAgentSummary | null = item.requestedByAgent
+    ?? (agent
+      ? {
+          id: agent.id,
+          name: agent.name,
+          urlKey: agent.urlKey,
+          status: agent.status,
+          appearance: agent.appearance ?? null,
+          avatarUrl: null,
+        }
+      : null);
+  const responsibleUser: ToolActionRequestUserSummary | null = item.responsibleUser ?? null;
+  const taskLink = (
+    <ReviewTaskLink
+      task={item.task ?? null}
+      issueId={item.request.issueId}
+      agentName={resolvedAgent?.name ?? null}
+    />
+  );
+  const hasTaskLink = Boolean(item.task?.id || item.request.issueId);
+
   if (decision && interactionQuery.isLoading) {
     return (
-      <article className="coordinator-decision-card" aria-busy="true">
+      <article className="coordinator-decision-card space-y-3" aria-busy="true">
+        <ReviewProvenanceHeader
+          label="Plugin review"
+          agent={resolvedAgent}
+          responsibleUser={responsibleUser}
+          createdAt={item.request.createdAt}
+        />
         <p className="text-sm text-muted-foreground">Loading request…</p>
       </article>
     );
   }
 
   if (linkedInteraction) {
-    const card = <IssueThreadInteractionCard
-    interaction={linkedInteraction}
-    presentationVariant={decision ? "coordinator-decision" : "default"}
-    primaryActionOnRight={decision}
-    onAcceptInteraction={async (_interaction, _keys, _options, rememberAction) => {
-      try { await toolsApi.approveActionRequest(companyId, item.request.id, rememberAction); }
-      finally { invalidate(); }
-    }}
-    onRejectInteraction={async (_interaction, reason) => {
-      try { await toolsApi.declineActionRequest(companyId, item.request.id, reason); }
-      finally { invalidate(); }
-    }}
-  />;
-    return decision ? <article className="coordinator-decision-card space-y-3">{card}</article> : card;
+    const card = (
+      <IssueThreadInteractionCard
+        interaction={linkedInteraction}
+        presentationVariant={decision ? "coordinator-decision" : "default"}
+        primaryActionOnRight={decision}
+        footerSlot={hasTaskLink ? taskLink : undefined}
+        onAcceptInteraction={async (_interaction, _keys, _options, rememberAction) => {
+          try { await toolsApi.approveActionRequest(companyId, item.request.id, rememberAction); }
+          finally { invalidate(); }
+        }}
+        onRejectInteraction={async (_interaction, reason) => {
+          try { await toolsApi.declineActionRequest(companyId, item.request.id, reason); }
+          finally { invalidate(); }
+        }}
+      />
+    );
+    if (decision) {
+      return (
+        <article className="coordinator-decision-card space-y-3">
+          <ReviewProvenanceHeader
+            label="Plugin review"
+            agent={resolvedAgent}
+            responsibleUser={responsibleUser}
+            createdAt={item.request.createdAt}
+          />
+          {card}
+        </article>
+      );
+    }
+    return (
+      <div className={cn("space-y-3", !plain && "rounded-xl border border-border bg-card p-4")}>
+        <ReviewProvenanceHeader
+          label="Plugin review"
+          agent={resolvedAgent}
+          responsibleUser={responsibleUser}
+          createdAt={item.request.createdAt}
+        />
+        {card}
+      </div>
+    );
   }
 
   const busy = resolving !== null;
@@ -226,37 +296,30 @@ function ReviewRow({
     const action = actionLabel(item);
     const app = item.applicationName ? humanizeConnectionDisplayName(item.applicationName) : null;
     const risk = item.riskLevel ? RISK_LABELS[item.riskLevel] : null;
+    const overflowMenu = canAlwaysAllow ? (
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button type="button" variant="ghost" size="icon-sm" className="-mr-1.5 size-7 text-muted-foreground" aria-label={`More for ${action}`} disabled={busy}>
+            <MoreHorizontal aria-hidden />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className={`w-72 ${ANALYTICS_MASK_CLASS}`}>
+          <DropdownMenuItem className="flex flex-col items-start gap-0.5 py-2" onSelect={() => alwaysAllow.mutate()}>
+            <span className="text-sm text-foreground">Always allow</span>
+            <span className="text-xs text-muted-foreground">This agent can run this action on this connection without asking again.</span>
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    ) : null;
     return (
       <article className={cn("coordinator-decision-card space-y-3", ANALYTICS_MASK_CLASS)} aria-label={app ? `${action} in ${app}` : action}>
-        <div className="flex items-center justify-between gap-4">
-          <span className="min-w-0 truncate text-xs leading-4.5 text-muted-foreground">Approve tool access</span>
-          <div className="flex shrink-0 items-center gap-3" data-attention-context>
-            {agent ? (
-              <span className="inline-flex min-w-0 items-center gap-2 text-xs leading-4.5 text-muted-foreground">
-                <AgentAvatar agent={agent} size={20} />
-                <span className="truncate">from {agent.name}</span>
-              </span>
-            ) : null}
-            <time className="shrink-0 text-xs leading-4.5 text-muted-foreground" dateTime={new Date(item.request.createdAt).toISOString()}>
-              {timeAgo(item.request.createdAt)}
-            </time>
-            {canAlwaysAllow ? (
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button type="button" variant="ghost" size="icon-sm" className="-mr-1.5 size-7 text-muted-foreground" aria-label={`More for ${action}`} disabled={busy}>
-                    <MoreHorizontal aria-hidden />
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" className={`w-72 ${ANALYTICS_MASK_CLASS}`}>
-                  <DropdownMenuItem className="flex flex-col items-start gap-0.5 py-2" onSelect={() => alwaysAllow.mutate()}>
-                    <span className="text-sm text-foreground">Always allow</span>
-                    <span className="text-xs text-muted-foreground">This agent can run this action on this connection without asking again.</span>
-                  </DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenu>
-            ) : null}
-          </div>
-        </div>
+        <ReviewProvenanceHeader
+          label="Approve tool access"
+          agent={resolvedAgent}
+          responsibleUser={responsibleUser}
+          createdAt={item.request.createdAt}
+          trailingAction={overflowMenu}
+        />
         <div className="space-y-1.5">
           <h2>{app ? `${action} in ${app}` : action}</h2>
           <p className="text-sm text-muted-foreground">
@@ -272,16 +335,9 @@ function ReviewRow({
             />
           ) : null}
           {preview ? <div className="text-sm"><MarkdownBody>{preview}</MarkdownBody></div> : null}
-          {agent ? <NeedsYouPanelNote>Requested by {agent.name}.</NeedsYouPanelNote> : null}
+          {resolvedAgent ? <NeedsYouPanelNote>Requested by {resolvedAgent.name}.</NeedsYouPanelNote> : null}
         </NeedsYouPanel>
-        <DecisionCardFooter
-          leading={item.request.issueId ? (
-            <Link to={`/issues/${item.request.issueId}`} className="flex max-w-full min-w-0 items-center gap-1.5 text-(length:--text-compact) leading-5 text-muted-foreground hover:text-foreground">
-              <span className="min-w-0 truncate">{agent ? `Open task · Chat with ${agent.name}` : "Open task"}</span>
-              <ArrowUpRight className="size-4 shrink-0" aria-hidden />
-            </Link>
-          ) : undefined}
-        >
+        <DecisionCardFooter leading={hasTaskLink ? taskLink : undefined}>
           <Button type="button" variant="ghost" onClick={() => decline.mutate()} disabled={busy}>
             {resolving === "decline" ? <Loader2 className="animate-spin" aria-hidden /> : null}
             Decline
@@ -296,7 +352,13 @@ function ReviewRow({
   }
 
   return (
-    <div className={plain ? "py-3" : "rounded-xl border border-border bg-card p-4"}>
+    <div className={cn("space-y-2.5", plain ? "py-3" : "rounded-xl border border-border bg-card p-4")}>
+      <ReviewProvenanceHeader
+        label="Plugin review"
+        agent={resolvedAgent}
+        responsibleUser={responsibleUser}
+        createdAt={item.request.createdAt}
+      />
       <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-sm">
         <span className="font-bold text-foreground">{actionLabel(item)}</span>
         {item.applicationName && (
@@ -304,35 +366,145 @@ function ReviewRow({
             in {humanizeConnectionDisplayName(item.applicationName)}
           </span>
         )}
-        <span className="text-xs text-muted-foreground">· asked {timeAgo(item.request.createdAt)}</span>
       </div>
 
       {preview ? (
-        <div className="mt-2 rounded-lg border border-border bg-background px-3 py-2 text-sm">
+        <div className="rounded-lg border border-border bg-background px-3 py-2 text-sm">
           <MarkdownBody>{preview}</MarkdownBody>
         </div>
       ) : (
-        <p className="mt-1 text-sm text-muted-foreground">
+        <p className="text-sm text-muted-foreground">
           An agent wants to run this action. Your connection policy requires approval first.
         </p>
       )}
 
-      {item.requestedByAgentId && item.connectionId && !item.request.approvalId ? <p className="mt-2 text-xs text-muted-foreground">Always allow lets this agent use this action with different arguments on this connection, within the current project when present.</p> : null}
-      <div className="mt-3 flex flex-wrap items-center gap-2">
-        <Button size="sm" onClick={() => allowOnce.mutate()} disabled={busy}>
-          {resolving === "allow" ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Check className="mr-1.5 h-3.5 w-3.5" />}
-          Allow once
-        </Button>
-        {item.requestedByAgentId && item.connectionId && !item.request.approvalId ? <Button size="sm" variant="outline" onClick={() => alwaysAllow.mutate()} disabled={busy}>
-          {resolving === "always" ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : null}
-          Always allow
-        </Button> : null}
+      {item.requestedByAgentId && item.connectionId && !item.request.approvalId ? <p className="text-xs text-muted-foreground">Always allow lets this agent use this action with different arguments on this connection, within the current project when present.</p> : null}
+      <DecisionCardFooter leading={hasTaskLink ? taskLink : undefined} className="pt-0.5">
         <Button size="sm" variant="ghost" onClick={() => decline.mutate()} disabled={busy}>
           {resolving === "decline" ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <X className="mr-1.5 h-3.5 w-3.5" />}
           Decline
         </Button>
+        {item.requestedByAgentId && item.connectionId && !item.request.approvalId ? (
+          <Button size="sm" variant="outline" onClick={() => alwaysAllow.mutate()} disabled={busy}>
+            {resolving === "always" ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : null}
+            Always allow
+          </Button>
+        ) : null}
+        <Button size="sm" onClick={() => allowOnce.mutate()} disabled={busy}>
+          {resolving === "allow" ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Check className="mr-1.5 h-3.5 w-3.5" />}
+          Allow once
+        </Button>
+      </DecisionCardFooter>
+    </div>
+  );
+}
+
+function ReviewProvenanceHeader({
+  label,
+  agent,
+  responsibleUser,
+  createdAt,
+  trailingAction,
+}: {
+  label: string;
+  agent: ToolActionRequestAgentSummary | null;
+  responsibleUser: ToolActionRequestUserSummary | null;
+  createdAt: Date | string;
+  trailingAction?: ReactNode;
+}) {
+  const createdDate = new Date(createdAt);
+  const createdIso = Number.isNaN(createdDate.getTime()) ? undefined : createdDate.toISOString();
+  const createdTitle = Number.isNaN(createdDate.getTime()) ? undefined : createdDate.toLocaleString();
+
+  return (
+    <div
+      className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5"
+      data-review-provenance
+    >
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
+        <span className="shrink-0 text-xs leading-4.5 text-muted-foreground">{label}</span>
+        {agent ? (
+          <span className="inline-flex min-w-0 items-center gap-1.5 border-s border-border ps-2.5 text-xs leading-4.5 text-muted-foreground">
+            <span className="shrink-0">from</span>
+            <Link
+              to={agentUrl(agent)}
+              data-review-requester-agent={agent.id}
+              className="inline-flex min-w-0 items-center gap-1.5 rounded-sm font-medium text-foreground/90 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              title={`Requested by ${agent.name}`}
+            >
+              <AgentAvatar agent={agent} name={agent.name} size={20} />
+              <span className="truncate">{agent.name}</span>
+            </Link>
+          </span>
+        ) : null}
+      </div>
+      <div className="ms-auto flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1" data-attention-context>
+        {responsibleUser ? (
+          <span
+            data-review-responsible-user={responsibleUser.id}
+            className="inline-flex min-w-0 items-center gap-1.5 text-xs leading-4.5 text-muted-foreground"
+            title={`Responsible user: ${responsibleUser.name}`}
+          >
+            <span className="shrink-0">for</span>
+            <Avatar size="xs" aria-hidden="true">
+              {responsibleUser.avatarUrl ? <AvatarImage src={responsibleUser.avatarUrl} alt="" /> : null}
+              <AvatarFallback>{deriveInitials(responsibleUser.name)}</AvatarFallback>
+            </Avatar>
+            <span className="truncate font-medium text-foreground/90">{responsibleUser.name}</span>
+          </span>
+        ) : null}
+        <time
+          className="shrink-0 whitespace-nowrap text-xs leading-4.5 text-muted-foreground"
+          dateTime={createdIso}
+          title={createdTitle}
+        >
+          {timeAgo(createdAt)}
+        </time>
+        {trailingAction}
       </div>
     </div>
+  );
+}
+
+function ReviewTaskLink({
+  task,
+  issueId,
+  agentName,
+}: {
+  task: ToolActionRequestTaskSummary | null;
+  issueId: string | null;
+  agentName: string | null;
+}) {
+  const targetId = task?.id ?? issueId;
+  if (!targetId) return null;
+  const href = issueUrl({ id: targetId, identifier: task?.identifier });
+  const identifier = task?.identifier?.trim() || null;
+  const title = task?.title?.trim() || null;
+  const tooltip = identifier && title
+    ? `${identifier} · ${title}`
+    : title ?? identifier ?? "Open task";
+
+  return (
+    <Link
+      to={href}
+      data-review-originating-task={targetId}
+      title={tooltip}
+      className="flex max-w-full min-w-0 items-center gap-1.5 rounded-sm text-(length:--text-compact) leading-5 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      {task?.status ? <StatusIcon status={task.status} size="sm" /> : null}
+      <span className="flex min-w-0 items-center gap-1.5 truncate">
+        {identifier ? (
+          <span className="shrink-0 font-mono text-xs">{identifier}</span>
+        ) : null}
+        {identifier && title ? <span aria-hidden="true">·</span> : null}
+        {title ? (
+          <span className={cn("min-w-0 truncate", ANALYTICS_MASK_CLASS)}>{title}</span>
+        ) : !identifier ? (
+          <span className="min-w-0 truncate">{agentName ? `Open task · ${agentName}` : "Open task"}</span>
+        ) : null}
+      </span>
+      <ArrowUpRight className="size-3.5 shrink-0" aria-hidden="true" />
+    </Link>
   );
 }
 

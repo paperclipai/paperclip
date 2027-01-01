@@ -724,10 +724,18 @@ const pgSupport = await getEmbeddedPostgresTestSupport();
           defaultEnvironmentId: envWithoutLeaseId,
         },
       ]);
+      const existingIssueId = randomUUID();
+      await db.insert(issues).values({
+        id: existingIssueId,
+        companyId,
+        title: "Existing Chat Issue",
+        status: "todo",
+      });
       await db.insert(environmentLeases).values([
         {
           companyId,
           environmentId: envWithLeaseId,
+          issueId: existingIssueId,
           leasePolicy: "reuse_by_environment",
           status: "retained",
           providerLeaseId: "uk-vm-123",
@@ -768,6 +776,7 @@ const pgSupport = await getEmbeddedPostgresTestSupport();
           agentId: agentWithLeaseId,
           source: "composer",
           projectId,
+          issueId: existingIssueId,
           mentionedSkillKeys: [],
           signal: new AbortController().signal,
         },

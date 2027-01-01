@@ -320,6 +320,7 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
         expect(ctx.scope).toBe(SINGLETON_LEADER_SCOPES.routinesAndSweeps);
         expect(ctx.bootId).toBe(bootId);
         expect(await countHeldAdvisoryLocks()).toBe(1);
+        expect(await countOpenTransactionsForWorkers()).toBe(0);
         return "swept-standalone";
       },
     );

@@ -23,6 +23,11 @@ import { NotFoundPage } from "./NotFound";
  * @see doc/plugins/PLUGIN_SPEC.md §24.4 — Company-Context Plugin Page
  */
 export function PluginPage() {
+  const { pluginId, pluginRoutePath } = useParams<{ pluginId?: string; pluginRoutePath?: string }>();
+  return <PluginPageContent key={`${pluginId ?? ""}/${pluginRoutePath ?? ""}`} />;
+}
+
+function PluginPageContent() {
   const params = useParams<{
     companyPrefix?: string;
     pluginId?: string;
@@ -51,10 +56,11 @@ export function PluginPage() {
     [companies, resolvedCompanyId],
   );
 
-  const { data: contributions } = useQuery({
+  const { data: contributions, isFetching } = useQuery({
     queryKey: queryKeys.plugins.uiContributions,
     queryFn: () => pluginsApi.listUiContributions(),
     enabled: !!resolvedCompanyId && (!!pluginId || !!pluginRoutePath),
+    refetchOnMount: "always",
   });
 
   const pageSlot = useMemo(() => {
@@ -135,7 +141,7 @@ export function PluginPage() {
     );
   }
 
-  if (!contributions) {
+  if (!contributions || (!pageSlot && isFetching)) {
     return <div className="text-sm text-muted-foreground">Loading…</div>;
   }
 

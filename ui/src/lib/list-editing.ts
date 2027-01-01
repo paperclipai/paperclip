@@ -182,14 +182,15 @@ function liftTopLevelListItemToParagraph(
 
   const prevSiblings = item.getPreviousSiblings();
   const nextSiblings = item.getNextSiblings();
-  item.remove();
 
   if (prevSiblings.length === 0 && nextSiblings.length === 0) {
     listNode.replace(paragraph);
   } else if (prevSiblings.length === 0) {
+    item.remove();
     listNode.insertBefore(paragraph);
     unwrapLeadingNestedLists(listNode);
   } else {
+    item.remove();
     listNode.insertAfter(paragraph);
     if (nextSiblings.length > 0) {
       const trailingList = $copyNode(listNode);
@@ -199,16 +200,18 @@ function liftTopLevelListItemToParagraph(
     }
   }
 
-  if (selection) {
+  const liveSelection = $getSelection();
+  const targetSelection = $isRangeSelection(liveSelection) ? liveSelection : selection;
+  if (targetSelection) {
     if (anchorWasItem) {
-      selection.anchor.set(
+      targetSelection.anchor.set(
         paragraph.getKey(),
         Math.min(anchorOffset, paragraph.getChildrenSize()),
         "element",
       );
     }
     if (focusWasItem) {
-      selection.focus.set(
+      targetSelection.focus.set(
         paragraph.getKey(),
         Math.min(focusOffset, paragraph.getChildrenSize()),
         "element",

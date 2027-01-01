@@ -65,15 +65,29 @@ export function buildNativeContinuationPrompt(input: {
   const humanResponses = (continuation?.humanResponses ?? []).filter((answer) => answer.id === wake.interactionId);
   // Do not substitute an unverified interaction outcome for an authorized answer.
   if (wake.interactionId && humanResponses.length === 0) return null;
+  const rejectedMessageIds = Array.isArray(delta.rejectedMessageIds)
+    ? delta.rejectedMessageIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+    : [];
+  const rejectedMessages = externalChat && rejectedMessageIds.length > 0
+    ? delta.messages.filter((message) =>
+        !message.deleted &&
+        !message.createdByRunId &&
+        rejectedMessageIds.includes(message.id) &&
+        !wake.commentIds.includes(message.id))
+    : [];
   const events = {
     ...(wake.githubReviewConfigurations.some((config) => !input.previousGitHubReviewConfigurationKeys?.includes(config.key))
       ? { reviewConfigurations: wake.githubReviewConfigurations.filter((config) => !input.previousGitHubReviewConfigurationKeys?.includes(config.key)) }
       : {}),
-    // Only the current authenticated chat delivery belongs to this turn.
+    // Only the current authenticated chat delivery (plus any unread requests
+    // from a prior provider-input-limit failure) belongs to this turn.
     // The generic delta can also include edited historical comments or an old
     // agent response; neither becomes a new provider instruction.
     messages: externalChat
-      ? wake.commentIds.map((id) => delta.messages.find((message) => message.id === id)!)
+      ? [
+          ...rejectedMessages,
+          ...wake.commentIds.map((id) => delta.messages.find((message) => message.id === id)!),
+        ]
       : delta.messages,
     ...(humanResponses.length ? { humanResponses } : {}),
     ...(Object.keys(taskChanges).length ? { taskChanges } : {}),

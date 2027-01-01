@@ -1,5 +1,5 @@
 import { approvalExecutionIssueCondition } from "./approval-visibility.js";
-import { and, asc, desc, eq, isNull, lte, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, lte, sql, type SQL } from "drizzle-orm";
 import { approvals, companies, decisionRetention, type Db } from "@paperclipai/db";
 import { DEFAULT_DECISION_ARCHIVE_DAYS } from "./decision-retention.js";
 import { createDecisionRetentionSweep } from "./decision-retention-sweep.js";
@@ -13,10 +13,12 @@ export function approvalRetentionService(db: Db) {
   function candidates(database: Db, condition?: SQL, order = asc) {
     return database.select({ id: approvals.id, companyId: approvals.companyId, at: approvals.updatedAt, cursorAt: sql<string>`${approvals.updatedAt}::text`, deadlineAt: sql<number>`ceil(extract(epoch from ${approvals.updatedAt}) * 1000 + ${archiveDelay})`.mapWith(Number) }).from(approvals)
       .innerJoin(companies, eq(companies.id, approvals.companyId))
-      .leftJoin(decisionRetention, and(eq(decisionRetention.companyId, approvals.companyId),
-        eq(decisionRetention.sourceKind, "approval"), sql`${decisionRetention.sourceId} = ${approvals.id}::text`))
       .where(and(sql`${approvals.status} = 'pending'`, eq(companies.status, "active"), approvalExecutionIssueCondition(),
-        or(isNull(decisionRetention.id), eq(decisionRetention.keep, false)), isNull(decisionRetention.archivedAt), condition))
+        sql`not exists (select 1 from ${decisionRetention} retention
+          where retention.company_id = ${approvals.companyId}
+            and retention.source_kind = 'approval'
+            and retention.source_id = ${approvals.id}::text
+            and (retention.keep = true or retention.archived_at is not null))`, condition))
       .orderBy(order(approvals.updatedAt), order(approvals.id));
   }
   return createDecisionRetentionSweep(db, {

@@ -11,19 +11,19 @@ export const QUEUED_START_GRACE_MS = 30_000;
 export const WAITING_TO_START_LABEL = "Waiting to start";
 
 /**
- * True once an eligible queued turn has waited past the grace period since
+ * True once an eligible turn has waited past the grace period since
  * `sinceMs`. One timer at the threshold; no per-second ticking.
  */
-export function useWaitingToStart(eligible: boolean, sinceMs: number | null): boolean {
+export function useWaitingToStart(eligible: boolean, sinceMs: number | null, graceMs = QUEUED_START_GRACE_MS): boolean {
   const [, rerender] = useReducer((count: number) => count + 1, 0);
-  const remainingMs = eligible && sinceMs != null ? QUEUED_START_GRACE_MS - (Date.now() - sinceMs) : null;
+  const remainingMs = eligible && sinceMs != null ? graceMs - (Date.now() - sinceMs) : null;
   const pending = remainingMs != null && remainingMs > 0;
   useEffect(() => {
     if (!eligible || sinceMs == null) return;
-    const delay = QUEUED_START_GRACE_MS - (Date.now() - sinceMs);
+    const delay = graceMs - (Date.now() - sinceMs);
     if (delay <= 0) return;
     const timer = setTimeout(rerender, delay + 50);
     return () => clearTimeout(timer);
-  }, [eligible, sinceMs, pending]);
+  }, [eligible, sinceMs, pending, graceMs]);
   return remainingMs != null && remainingMs <= 0;
 }

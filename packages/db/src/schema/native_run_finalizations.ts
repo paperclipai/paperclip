@@ -102,6 +102,12 @@ export const nativeRunFinalizations = pgTable(
     companyIssueIdx: index("native_run_finalizations_company_issue_idx")
       .on(table.companyId, table.issueId)
       .concurrently(),
+    // Native finalization reconciler: unleased uncommitted rows that already
+    // have a result (disjoint from acceptedResultLeaseIdx which requires lease_owner IS NOT NULL).
+    uncommittedUnleasedResultIdx: index("native_run_finalizations_uncommitted_unleased_result_idx")
+      .on(table.runId)
+      .where(sql`${table.resultId} IS NOT NULL AND ${table.leaseOwner} IS NULL AND ${table.phase} NOT IN ('committed', 'terminal_failure')`)
+      .concurrently(),
     issueCompanyFk: foreignKey({
       columns: [table.companyId, table.issueId],
       foreignColumns: [issues.companyId, issues.id],

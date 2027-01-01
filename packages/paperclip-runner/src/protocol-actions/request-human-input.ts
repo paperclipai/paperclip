@@ -2,6 +2,41 @@ import { questionPayloadSchema } from "./question-payload-schema.js";
 
 export const REQUEST_HUMAN_INPUT_TITLE_MAX_LENGTH = 240;
 export const REQUEST_HUMAN_INPUT_PROMPT_MAX_LENGTH = 1000;
+export const REQUEST_HUMAN_INPUT_DECISION_VIEW_DESCRIPTION_SUFFIX =
+  ' For multi-item reviews or inline edits (copy, replies, visual picks, diffs, budgets), use interactionKind="decision_view" with payload={html, data?, media?, submitLabel?} using .pv-* classes, var(--pv-*) tokens, and window.paperclip.setDraft({ value, summary, valid }).';
+
+export function withInteractiveDecisionViewRequestHumanInput<
+  T extends { readonly description: string; readonly inputSchema: object },
+>(descriptor: T, enabled: boolean): T {
+  if (!enabled) return descriptor;
+  const schema = descriptor.inputSchema as Record<string, unknown>;
+  const properties = schema.properties;
+  if (!properties || typeof properties !== "object" || Array.isArray(properties)) return descriptor;
+  const interactionKind = (properties as Record<string, unknown>).interactionKind;
+  if (!interactionKind || typeof interactionKind !== "object" || Array.isArray(interactionKind)) return descriptor;
+  const existingEnum = (interactionKind as { enum?: readonly unknown[] }).enum;
+  if (!Array.isArray(existingEnum)) return descriptor;
+  const nextEnum = existingEnum.includes("decision_view")
+    ? existingEnum
+    : [...existingEnum, "decision_view"];
+  const nextDescription = descriptor.description.includes(REQUEST_HUMAN_INPUT_DECISION_VIEW_DESCRIPTION_SUFFIX)
+    ? descriptor.description
+    : `${descriptor.description}${REQUEST_HUMAN_INPUT_DECISION_VIEW_DESCRIPTION_SUFFIX}`;
+  return {
+    ...descriptor,
+    description: nextDescription,
+    inputSchema: {
+      ...schema,
+      properties: {
+        ...(properties as Record<string, unknown>),
+        interactionKind: {
+          ...(interactionKind as Record<string, unknown>),
+          enum: nextEnum,
+        },
+      },
+    },
+  };
+}
 
 const examplePullRequestHead = "0123456789abcdef0123456789abcdef01234567";
 

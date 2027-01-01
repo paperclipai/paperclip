@@ -34,6 +34,7 @@ import {
   formatAdapterExecutionTimeoutErrorMessage,
   formatAdapterExecutionTimeoutStartLogLine,
   ensureAdapterExecutionTargetLocalWorkspace,
+  filterRuntimeMcpServersForExecutionTarget,
   prepareAdapterExecutionTargetRuntime,
   readAdapterExecutionTarget,
   resolveAdapterExecutionTargetTimeout,
@@ -2047,7 +2048,11 @@ async function buildRuntime(input: {
   const requestedModel = asString(config.model, "").trim();
   const requestedThinkingEffort = normalizeRequestedThinkingEffort(config);
   const fastMode = acpxAgent === "codex" && config.fastMode === true;
-  const runtimeMcpServers = input.ctx.runtimeMcp?.getServers() ?? [];
+  const runtimeMcpServers = filterRuntimeMcpServersForExecutionTarget(
+    input.ctx.runtimeMcp?.getServers() ?? [],
+    executionTarget,
+    input.ctx.authToken,
+  );
   const mcpIdentity = runtimeMcpServers.map(({ name, url, connectionId }) => ({
     name,
     url,

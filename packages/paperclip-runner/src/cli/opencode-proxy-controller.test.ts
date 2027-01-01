@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { createOpenCodeProxyControllerRequests } from "./opencode-proxy-controller.js";
-import { OpenCodeStoppedToolResult } from "../drivers/opencode/stopped-tool-result.js";
+import { OpenCodeFailedToolResult, OpenCodeStoppedToolResult } from "../drivers/opencode/stopped-tool-result.js";
 
 it("keeps the controller's stop outcome alongside the original content item", async () => {
   const controller = createOpenCodeProxyControllerRequests(vi.fn());
@@ -14,5 +14,6 @@ it("keeps the controller's stop outcome alongside the original content item", as
 
   const ordinary = controller.request("item/tool/call", {});
   controller.respond({ id: "opencode-2", result: { success: false, contentItems: [content] } });
-  await expect(ordinary).resolves.toEqual(content);
+  await expect(ordinary).resolves.toBeInstanceOf(OpenCodeFailedToolResult);
+  expect(await ordinary).toMatchObject({ content });
 });

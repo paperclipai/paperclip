@@ -8,7 +8,6 @@ import { conflict } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { withExecutionWorkspaceLifecycleLock } from "./execution-workspace-lifecycle-lock.js";
 import { effectiveProjectWorkspacePolicy } from "./project-workspace-provider.js";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 
 type Workspace = typeof executionWorkspaces.$inferSelect;
@@ -46,66 +45,67 @@ export async function replaceCollidingPluginWorkspaceReservation(db: Db, workspa
     && !row.metadata.workspaceProviderFresh && !row.metadata.workspaceProviderRestoration
     && !row.metadata.workspaceProviderRemoval && !row.metadata.workspaceProviderRemoved && !row.metadata.workspaceProviderRetired;
   if (!eligible(workspace)) return workspace;
-  return withExecutionWorkspaceLifecycleLock(db, workspace.id, async tx => {
-    input.assertOwned?.();
-    const [project] = await tx.select().from(projects).where(and(eq(projects.id, workspace.projectId!),
-      eq(projects.companyId, workspace.companyId))).for("update");
-    if (!project || project.archivedAt) throw conflict("Project storage changed; retry preparation");
-    const policy = await effectiveProjectWorkspacePolicy(tx as unknown as Db, workspace.companyId, project.executionWorkspacePolicy, false);
-    if (policy?.storageProviderPluginId !== workspace.metadata?.workspaceProviderOwner) return workspace;
-    const [current] = await tx.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, workspace.id),
-      eq(executionWorkspaces.companyId, workspace.companyId)));
-    if (!current || !eligible(current) || !isDeepStrictEqual(current, workspace))
-      throw conflict("Workspace reservation changed; retry preparation");
-    const [collision] = await tx.select({ id: executionWorkspaces.id }).from(executionWorkspaces).where(and(
-      eq(executionWorkspaces.companyId, current.companyId), eq(executionWorkspaces.projectId, current.projectId!),
-      eq(executionWorkspaces.branchName, current.branchName!),
-      sql`(${executionWorkspaces.createdAt}, ${executionWorkspaces.id}) < (select created_at, id from execution_workspaces
-        where company_id = ${current.companyId} and id = ${current.id})`,
-    )).limit(1);
-    if (!collision) return current;
-    const [task] = await tx.select().from(issues).where(and(eq(issues.id, input.issueId),
-      eq(issues.companyId, current.companyId))).for("update");
-    const [run] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, current.companyId), eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.agentId, input.agentId),
-      eq(heartbeatRuns.status, "running"), sql`${input.issueId}::uuid in (${heartbeatRuns.issueId}, ${heartbeatRuns.nativeIssueId})`,
-    ));
-    if (!task || !["todo", "in_progress", "in_review"].includes(task.status)
-      || task.executionWorkspaceId !== current.id || task.assigneeAgentId !== input.agentId || !run
-      || (task.executionRunId && task.executionRunId !== input.runId) || (task.checkoutRunId && task.checkoutRunId !== input.runId))
-      throw conflict("Task workspace binding changed; retry preparation");
-    if (await pluginWorkspaceReservationHasUsers(tx as unknown as Db, current, input.issueId)) return current;
-    input.assertOwned?.();
-    const id = randomUUID(), branchName = disambiguatePluginWorkspaceBranchName(current.branchName!, id);
-    const generation = ((current.metadata?.lifecycleGeneration as number) ?? 0) + 1;
-    const removal = workspaceProviderOperationSchema.parse({ kind: "remove", binding: null, expectedHeadSha: null });
-    const operationId = createHash("sha256").update(JSON.stringify([current.id, generation, removal])).digest("hex");
-    const now = new Date();
-    await notifyTerminalWorkspaceWork(tx, `workspace:${current.id}`);
-    await notifyTerminalWorkspaceWork(tx, `workspace:${id}`);
-    const [replacement] = await tx.insert(executionWorkspaces).values({
-      id, companyId: current.companyId, projectId: current.projectId, projectWorkspaceId: current.projectWorkspaceId,
-      sourceIssueId: input.issueId, mode: current.mode, strategyType: current.strategyType, name: branchName, branchName,
-      providerType: "plugin", repoUrl: current.repoUrl, baseRef: current.baseRef, status: "idle",
-      metadata: { workspaceProviderOwner: current.metadata!.workspaceProviderOwner,
-        workspaceProviderSource: current.metadata!.workspaceProviderSource, workspaceProviderBranchMode: "create",
-        workspaceProviderReservationRunId: input.runId,
-        ...(current.metadata!._issuePrivacySources ? { _issuePrivacySources: current.metadata!._issuePrivacySources } : {}),
-      },
-    }).returning();
-    await tx.update(executionWorkspaces).set({ status: "archived", closedAt: now, cleanupEligibleAt: now,
-      cleanupReason: "branch_name_collision", updatedAt: now, metadata: { ...current.metadata, lifecycleGeneration: generation,
-        workspaceProviderRemoval: { generation, operation: removal, operationId } },
-    }).where(eq(executionWorkspaces.id, current.id));
-    await notifyStatusCardIssueChange(tx, current.companyId);
-    await tx.update(issues).set({ executionWorkspaceId: id, executionWorkspacePreference: "reuse_existing",
-      workspaceBindingRevision: task.workspaceBindingRevision + 1,
-      workspacePendingSelection: task.workspacePendingSelection?.expectedBindingRevision === task.workspaceBindingRevision
-        ? { ...task.workspacePendingSelection, expectedBindingRevision: task.workspaceBindingRevision + 1 } : task.workspacePendingSelection,
-      updatedAt: now,
-    }).where(eq(issues.id, task.id));
-    return replacement;
-  });
+  return withExecutionWorkspaceLifecycleLock(db, workspace.id, (lock) =>
+    lock.transaction(async (tx) => {
+      input.assertOwned?.();
+      const [project] = await tx.select().from(projects).where(and(eq(projects.id, workspace.projectId!),
+        eq(projects.companyId, workspace.companyId))).for("update");
+      if (!project || project.archivedAt) throw conflict("Project storage changed; retry preparation");
+      const policy = await effectiveProjectWorkspacePolicy(tx as unknown as Db, workspace.companyId, project.executionWorkspacePolicy, false);
+      if (policy?.storageProviderPluginId !== workspace.metadata?.workspaceProviderOwner) return workspace;
+      const [current] = await tx.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, workspace.id),
+        eq(executionWorkspaces.companyId, workspace.companyId)));
+      if (!current || !eligible(current) || !isDeepStrictEqual(current, workspace))
+        throw conflict("Workspace reservation changed; retry preparation");
+      const [collision] = await tx.select({ id: executionWorkspaces.id }).from(executionWorkspaces).where(and(
+        eq(executionWorkspaces.companyId, current.companyId), eq(executionWorkspaces.projectId, current.projectId!),
+        eq(executionWorkspaces.branchName, current.branchName!),
+        sql`(${executionWorkspaces.createdAt}, ${executionWorkspaces.id}) < (select created_at, id from execution_workspaces
+          where company_id = ${current.companyId} and id = ${current.id})`,
+      )).limit(1);
+      if (!collision) return current;
+      const [task] = await tx.select().from(issues).where(and(eq(issues.id, input.issueId),
+        eq(issues.companyId, current.companyId))).for("update");
+      const [run] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, current.companyId), eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.agentId, input.agentId),
+        eq(heartbeatRuns.status, "running"), sql`${input.issueId}::uuid in (${heartbeatRuns.issueId}, ${heartbeatRuns.nativeIssueId})`,
+      ));
+      if (!task || !["todo", "in_progress", "in_review"].includes(task.status)
+        || task.executionWorkspaceId !== current.id || task.assigneeAgentId !== input.agentId || !run
+        || (task.executionRunId && task.executionRunId !== input.runId) || (task.checkoutRunId && task.checkoutRunId !== input.runId))
+        throw conflict("Task workspace binding changed; retry preparation");
+      if (await pluginWorkspaceReservationHasUsers(tx as unknown as Db, current, input.issueId)) return current;
+      input.assertOwned?.();
+      const id = randomUUID(), branchName = disambiguatePluginWorkspaceBranchName(current.branchName!, id);
+      const generation = ((current.metadata?.lifecycleGeneration as number) ?? 0) + 1;
+      const removal = workspaceProviderOperationSchema.parse({ kind: "remove", binding: null, expectedHeadSha: null });
+      const operationId = createHash("sha256").update(JSON.stringify([current.id, generation, removal])).digest("hex");
+      const now = new Date();
+      await notifyTerminalWorkspaceWork(tx, `workspace:${current.id}`);
+      await notifyTerminalWorkspaceWork(tx, `workspace:${id}`);
+      const [replacement] = await tx.insert(executionWorkspaces).values({
+        id, companyId: current.companyId, projectId: current.projectId, projectWorkspaceId: current.projectWorkspaceId,
+        sourceIssueId: input.issueId, mode: current.mode, strategyType: current.strategyType, name: branchName, branchName,
+        providerType: "plugin", repoUrl: current.repoUrl, baseRef: current.baseRef, status: "idle",
+        metadata: { workspaceProviderOwner: current.metadata!.workspaceProviderOwner,
+          workspaceProviderSource: current.metadata!.workspaceProviderSource, workspaceProviderBranchMode: "create",
+          workspaceProviderReservationRunId: input.runId,
+          ...(current.metadata!._issuePrivacySources ? { _issuePrivacySources: current.metadata!._issuePrivacySources } : {}),
+        },
+      }).returning();
+      await tx.update(executionWorkspaces).set({ status: "archived", closedAt: now, cleanupEligibleAt: now,
+        cleanupReason: "branch_name_collision", updatedAt: now, metadata: { ...current.metadata, lifecycleGeneration: generation,
+          workspaceProviderRemoval: { generation, operation: removal, operationId } },
+      }).where(eq(executionWorkspaces.id, current.id));
+      await tx.update(issues).set({ executionWorkspaceId: id, executionWorkspacePreference: "reuse_existing",
+        workspaceBindingRevision: task.workspaceBindingRevision + 1,
+        workspacePendingSelection: task.workspacePendingSelection?.expectedBindingRevision === task.workspaceBindingRevision
+          ? { ...task.workspacePendingSelection, expectedBindingRevision: task.workspaceBindingRevision + 1 } : task.workspacePendingSelection,
+        updatedAt: now,
+      }).where(eq(issues.id, task.id));
+      return replacement;
+    }),
+  );
 }
 
 export async function retireAbandonedPluginWorkspaceReservation(db: Db, workspace: Workspace): Promise<Workspace | null> {

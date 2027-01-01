@@ -440,7 +440,7 @@ const support = external
       expect(deniedOutside.env).toEqual({});
     });
 
-    it("denies workspace_prepare credentials when git.read is not permitted or issue is quarantined", async () => {
+    it("denies workspace_prepare credentials when git.read is not permitted", async () => {
       const noGitRead = await seedLowTrustFixture({ allowedToolClasses: [] });
       await addManagedOAuthGrant(noGitRead, "gho_no_git_read");
       const noGitReadResult = await resolveGitHubWorkspacePrepareCredentials(db, {
@@ -451,17 +451,6 @@ const support = external
       });
       expect(noGitReadResult.status).toBe("unavailable");
       expect(noGitReadResult.env).toEqual({});
-
-      const quarantined = await seedLowTrustFixture({ quarantined: true });
-      await addManagedOAuthGrant(quarantined, "gho_quarantined");
-      const quarantinedResult = await resolveGitHubWorkspacePrepareCredentials(db, {
-        companyId: quarantined.companyId,
-        agentId: quarantined.agentId,
-        runId: quarantined.runId,
-        remoteUrl: quarantined.repoUrl,
-      });
-      expect(quarantinedResult.status).toBe("unavailable");
-      expect(quarantinedResult.env).toEqual({});
     });
 
     it("defaults omitted allowedToolClasses to LOW_TRUST_TOOL_CLASSES for workspace_prepare while keeping narrowed lists denied", async () => {

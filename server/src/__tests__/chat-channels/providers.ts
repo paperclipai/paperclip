@@ -781,6 +781,7 @@ export function makeThread(input: {
 export function makeMessage(input: {
   attachments?: Attachment[];
   id: string;
+  threadId?: string;
   raw?: unknown;
   text: string;
   mentioned?: boolean;
@@ -789,6 +790,7 @@ export function makeMessage(input: {
 }) {
   return {
     id: input.id,
+    ...(input.threadId ? { threadId: input.threadId } : {}),
     raw: input.raw,
     text: input.text,
     isMention: input.mentioned ?? false,

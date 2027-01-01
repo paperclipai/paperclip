@@ -19,11 +19,15 @@ if (args.length && (args.length !== 1 || args[0] !== "--chaos")) {
   process.exit(2);
 }
 const integration = [
+  "server/src/__tests__/grok-direct-mcp.test.ts",
   "server/src/__tests__/grok-bot-routine.test.ts",
   "server/src/__tests__/dot-runner.test.ts",
 ];
 const suites = [
   ...integration,
+  "server/src/modules/external-agents/grok-direct-reads.test.ts",
+  "server/src/modules/external-agents/grok-direct-writes.test.ts",
+  "ui/src/lib/grok-bot-setup-prompt.test.ts",
   "server/src/services/grok-bot/webhook.test.ts",
   "server/src/__tests__/fast-responses.test.ts",
   "ui/src/components/GrokBotConnection.test.tsx",

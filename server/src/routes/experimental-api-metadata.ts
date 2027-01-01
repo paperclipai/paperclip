@@ -356,5 +356,55 @@ export const experimentalApiMetadata: Record<string, { successStatuses: number[]
     ],
     "boardOnly": false,
     "source": "server/src/routes/responsibility-runs.ts"
+  },
+  "GET /api/companies/{companyId}/routine-templates": {
+    "successStatuses": [
+      200
+    ],
+    "boardOnly": false,
+    "source": "server/src/routes/routine-templates.ts"
+  },
+  "GET /api/companies/{companyId}/routine-templates/{ref}": {
+    "successStatuses": [
+      200
+    ],
+    "boardOnly": false,
+    "source": "server/src/routes/routine-templates.ts"
+  },
+  "POST /api/companies/{companyId}/routine-templates/{ref}/install": {
+    "successStatuses": [
+      201
+    ],
+    "boardOnly": false,
+    "source": "server/src/routes/routine-templates.ts"
+  },
+  "POST /api/issues/{issueId}/routine-template-offers": {
+    "successStatuses": [
+      200,
+      201
+    ],
+    "boardOnly": false,
+    "source": "server/src/routes/routine-template-offers.ts"
+  },
+  "POST /api/issues/{issueId}/routine-template-offers/{interactionId}/accept": {
+    "successStatuses": [
+      200
+    ],
+    "boardOnly": true,
+    "source": "server/src/routes/routine-template-offers.ts"
+  },
+  "POST /api/issues/{issueId}/routine-template-offers/{interactionId}/decline": {
+    "successStatuses": [
+      200
+    ],
+    "boardOnly": true,
+    "source": "server/src/routes/routine-template-offers.ts"
+  },
+  "POST /api/issues/{issueId}/routine-template-offers/{interactionId}/undo-decline": {
+    "successStatuses": [
+      200
+    ],
+    "boardOnly": true,
+    "source": "server/src/routes/routine-template-offers.ts"
   }
 };

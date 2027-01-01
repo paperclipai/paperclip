@@ -1,8 +1,11 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
+import { context, trace } from "@opentelemetry/api";
+import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
+import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { and, eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
   authUsers,
@@ -538,6 +541,13 @@ async function explainGeneric(rawSql: any, query: CapturedQuery): Promise<string
     await database?.cleanup();
   });
 
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    trace.disable();
+    context.disable();
+  });
+
   it("executes GET /chats/codie, GET /chats/:uuid, and GET /chats in 1 SQL query and 1 RTT wave with index-backed generic plans", async () => {
     activeActor = {
       type: "board",
@@ -566,7 +576,7 @@ async function explainGeneric(rawSql: any, query: CapturedQuery): Promise<string
     expect(typeof slugRes.body.myLastTouchAt).toBe("string");
 
     const slugPlan = (await explainGeneric(rawSql, slugQueries[0]!)).join("\n");
-    expect(slugPlan).toContain("issues_conversation_identity_idx");
+    expect(slugPlan).toContain("issues_direct_conversation_identity_idx");
     expect(slugPlan).toContain("Index Scan Backward using issue_comments_company_issue_created_at_idx");
     expect(slugPlan).not.toContain("Seq Scan on issues");
     expect(slugPlan).not.toContain("Seq Scan on issue_comments");
@@ -580,7 +590,7 @@ async function explainGeneric(rawSql: any, query: CapturedQuery): Promise<string
     expect(uuidRes.body).toEqual(slugRes.body);
 
     const uuidPlan = (await explainGeneric(rawSql, uuidQueries[0]!)).join("\n");
-    expect(uuidPlan).toContain("issues_conversation_identity_idx");
+    expect(uuidPlan).toContain("issues_direct_conversation_identity_idx");
     expect(uuidPlan).toContain("Index Scan Backward using issue_comments_company_issue_created_at_idx");
     expect(uuidPlan).not.toContain("cost_events");
     expect(uuidPlan).not.toContain("Seq Scan on issues");
@@ -608,16 +618,23 @@ async function explainGeneric(rawSql: any, query: CapturedQuery): Promise<string
     expect(listQueries).toHaveLength(1);
     expect(countWaves(listQueries)).toBe(1);
     expect(listRes.body).toHaveLength(20);
-    expect(listRes.body[0]).toEqual(slugRes.body);
-    expect(listRes.body[1]).toEqual(unreadRes.body);
+    expect(listRes.body[0]).toEqual({ ...slugRes.body, conversationAgentStatus: "idle" });
+    expect(listRes.body[1]).toEqual({ ...unreadRes.body, conversationAgentStatus: "idle" });
     expect(listRes.body.some((row: any) => row.id === privateChatId)).toBe(false);
 
     const listPlan = (await explainGeneric(rawSql, listQueries[0]!)).join("\n");
-    expect(listPlan).toContain("issues_conversation_identity_idx");
+    expect(listPlan).toContain("issues_direct_conversation_identity_idx");
     expect(listPlan).toContain("Index Scan Backward using issue_comments_company_issue_created_at_idx");
     expect(listPlan).not.toContain("Seq Scan on issues");
     expect(listPlan).not.toContain("Seq Scan on issue_comments");
     expect(listPlan).not.toContain("Bitmap Heap Scan on issue_comments");
+
+    const chatAgentId = listRes.body[0].conversationAgentId;
+    await db.update(agents).set({ visibility: "private" }).where(eq(agents.id, chatAgentId));
+    const privateList = await request(app).get(`/api/companies/${companyId}/chats`).expect(200);
+    await db.update(agents).set({ visibility: "open" }).where(eq(agents.id, chatAgentId));
+    expect(privateList.body[0]).toEqual({ ...slugRes.body, conversationAgentStatus: null });
+    expect(privateList.body[1].conversationAgentStatus).toBe("idle");
   }, 60_000);
 
   it("preserves exact parity with withConversationReadState, slug edge cases, creation idempotency, and access control", async () => {
@@ -751,5 +768,113 @@ async function explainGeneric(rawSql: any, query: CapturedQuery): Promise<string
     };
     await request(app).get(`/api/companies/${companyId}/chats`).expect(403);
     await request(app).get(`/api/companies/${companyId}/chats/codie`).expect(403);
+  }, 60_000);
+
+  it("emits compact Server-Timing and endpoint-gated foldable OTel spans on GET /chats, GET /chats?view=picker, and GET|POST /chats/:agentRef", async () => {
+    activeActor = {
+      type: "board",
+      source: "session",
+      userId,
+      companyIds: [companyId],
+      isInstanceAdmin: false,
+    };
+
+    const exporter = new InMemorySpanExporter();
+    const provider = new TracerProvider({
+      spanProcessors: [new SimpleSpanProcessor({ exporter })],
+    });
+    const manager = new AsyncLocalStorageContextManager().enable();
+    context.setGlobalContextManager(manager);
+    trace.setGlobalTracerProvider(provider);
+
+    try {
+      vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "");
+      const listRes = await request(app).get(`/api/companies/${companyId}/chats`).expect(200);
+      const listHeader = String(listRes.headers["server-timing"] ?? "");
+      expect(listHeader).toMatch(/^paperclip_agent_chat;dur=\d+\.\d+, /);
+      expect(listHeader).toContain("agent_chat_scope;dur=");
+      expect(listHeader).toContain("agent_chat_list;dur=");
+      expect(listHeader).not.toContain(companyId);
+      expect(exporter.getFinishedSpans()).toHaveLength(0);
+
+      const pickerRes = await request(app)
+        .get(`/api/companies/${companyId}/chats?view=picker&limit=5`)
+        .expect(200);
+      const pickerHeader = String(pickerRes.headers["server-timing"] ?? "");
+      expect(pickerHeader).toMatch(/^paperclip_agent_chat;dur=\d+\.\d+, /);
+      expect(pickerHeader).toContain("agent_chat_scope;dur=");
+      expect(pickerHeader).toContain("agent_chat_list;dur=");
+
+      vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "otel-collector.internal:4318");
+      const rootTracer = trace.getTracer("http.server.test");
+
+      await rootTracer.startActiveSpan("GET /api/companies/:companyId/chats/:agentRef", async (httpSpan) => {
+        const getRes = await request(app).get(`/api/companies/${companyId}/chats/codie`).expect(200);
+        const getHeader = String(getRes.headers["server-timing"] ?? "");
+        expect(getHeader).toMatch(/^paperclip_agent_chat;dur=\d+\.\d+, /);
+        expect(getHeader).toContain("agent_chat_scope;dur=");
+        expect(getHeader).toContain("agent_chat_resolve;dur=");
+        httpSpan.end();
+      });
+
+      const getSpans = exporter.getFinishedSpans();
+      const getByName = new Map(getSpans.map((span) => [span.name, span]));
+      const getHttpSpan = getByName.get("GET /api/companies/:companyId/chats/:agentRef")!;
+      const getRootSpan = getByName.get("agent_chat.read")!;
+      const getScopeSpan = getByName.get("agent_chat.read.scope")!;
+      const getResolveSpan = getByName.get("agent_chat.read.resolve")!;
+      expect(getRootSpan.instrumentationScope.name).toBe("paperclip.agent-chat-read");
+      expect(getRootSpan.parentSpanContext?.spanId).toBe(getHttpSpan.spanContext().spanId);
+      expect(getScopeSpan.parentSpanContext?.spanId).toBe(getRootSpan.spanContext().spanId);
+      expect(getResolveSpan.parentSpanContext?.spanId).toBe(getRootSpan.spanContext().spanId);
+      expect(getRootSpan.attributes).toEqual({
+        "agent_chat.kind": "get_by_ref",
+        "agent_chat.created": false,
+        "agent_chat.item_count": 1,
+      });
+
+      exporter.reset();
+      const [newChatAgent] = await db
+        .insert(agents)
+        .values({
+          companyId,
+          name: "Telemetry Bot",
+          role: "engineer",
+          adapterType: "process",
+          status: "idle",
+        })
+        .returning({ id: agents.id });
+
+      await rootTracer.startActiveSpan("POST /api/companies/:companyId/chats/:agentRef", async (httpSpan) => {
+        const postRes = await request(app)
+          .post(`/api/companies/${companyId}/chats/${newChatAgent!.id}`)
+          .expect(200);
+        const postHeader = String(postRes.headers["server-timing"] ?? "");
+        expect(postHeader).toMatch(/^paperclip_agent_chat;dur=\d+\.\d+, /);
+        expect(postHeader).toContain("agent_chat_scope;dur=");
+        expect(postHeader).toContain("agent_chat_resolve;dur=");
+        expect(postHeader).toContain("agent_chat_create;dur=");
+        expect(postHeader).toContain("agent_chat_read_state;dur=");
+        httpSpan.end();
+      });
+
+      const postSpans = exporter.getFinishedSpans();
+      const postByName = new Map(postSpans.map((span) => [span.name, span]));
+      const postRootSpan = postByName.get("agent_chat.read")!;
+      expect(postRootSpan.attributes).toEqual({
+        "agent_chat.kind": "ensure_by_ref",
+        "agent_chat.created": true,
+        "agent_chat.item_count": 1,
+      });
+      expect(postByName.get("agent_chat.read.create")?.parentSpanContext?.spanId).toBe(
+        postRootSpan.spanContext().spanId,
+      );
+      expect(postByName.get("agent_chat.read.read_state")?.parentSpanContext?.spanId).toBe(
+        postRootSpan.spanContext().spanId,
+      );
+    } finally {
+      manager.disable();
+      await provider.shutdown();
+    }
   }, 60_000);
 });

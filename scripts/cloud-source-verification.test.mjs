@@ -646,6 +646,44 @@ describe("release candidate admission", () => {
     assert.equal(await releaseAdmitted(sha, f), true);
   });
 
+  test("polls briefly while docker.yml Admit master image build is queued or in_progress, admitting on success and stopping immediately on cancellation", async () => {
+    for (const imageOnly of [false, true]) {
+      const f = fixture();
+      const dockerRun = run("docker.yml", { status: "queued" });
+      f.runs["docker.yml"] = [dockerRun];
+      f.jobs[dockerRun.id] = [{ ...job(dockerRun, dockerMasterAdmitJob, null), status: "queued" }];
+
+      let sleeps = 0;
+      f.sleep = async (ms) => {
+        f.waits.push(ms);
+        sleeps += 1;
+        if (sleeps === 1) {
+          dockerRun.status = "in_progress";
+          f.jobs[dockerRun.id] = [{ ...job(dockerRun, dockerMasterAdmitJob, null), status: "in_progress" }];
+        } else if (sleeps === 2) {
+          f.jobs[dockerRun.id] = [job(dockerRun, dockerMasterAdmitJob, "success")];
+        }
+      };
+
+      assert.equal(await releaseAdmitted(sha, { ...f, imageOnly }), true, `imageOnly=${imageOnly}`);
+      assert.deepEqual(f.waits, [3_000, 3_000]);
+    }
+
+    // If a newer push supersedes and cancels Admit master image build while we poll, stop immediately and return false.
+    const cancelledFixture = fixture();
+    const cancelledRun = run("docker.yml", { status: "in_progress" });
+    cancelledFixture.runs["docker.yml"] = [cancelledRun];
+    cancelledFixture.jobs[cancelledRun.id] = [{ ...job(cancelledRun, dockerMasterAdmitJob, null), status: "in_progress" }];
+    cancelledFixture.sleep = async (ms) => {
+      cancelledFixture.waits.push(ms);
+      cancelledRun.status = "completed";
+      cancelledRun.conclusion = "cancelled";
+      cancelledFixture.jobs[cancelledRun.id] = [job(cancelledRun, dockerMasterAdmitJob, "cancelled")];
+    };
+    assert.equal(await releaseAdmitted(sha, cancelledFixture), false);
+    assert.deepEqual(cancelledFixture.waits, [3_000]);
+  });
+
   test("manual and retry requests admit exact source without consumer discovery", async () => {
     const api = () => assert.fail("explicit request needs no discovery");
     assert.equal(await releaseAdmitted(sha, { api, event: "workflow_dispatch" }), true);

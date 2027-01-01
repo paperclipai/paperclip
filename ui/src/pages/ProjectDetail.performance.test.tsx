@@ -6,9 +6,9 @@ import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-quer
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExecutionWorkspace, Issue, Project, ProjectWorkspace } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
-import { createPageLoadRecorder, type PageLoadMeasurement } from "@/lib/browser-tracing/page-load-recorder";
 import { readPageContentGates, resetPageContentGatesForTest } from "@/lib/browser-tracing/page-content-gates";
 import { ProjectDetail } from "./ProjectDetail";
+import { ProjectSettingsSidebar } from "@/components/ProjectSettingsSidebar";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -20,6 +20,9 @@ const api = vi.hoisted(() => ({
   listProjects: vi.fn(),
   listAllIssues: vi.fn(),
   listIssues: vi.fn(),
+  listCompactIssues: vi.fn(),
+  listLabels: vi.fn(),
+  listUserDirectory: vi.fn(),
   listExecutionWorkspaces: vi.fn(),
   listExecutionWorkspaceSummaries: vi.fn(),
   listAgents: vi.fn(),
@@ -30,8 +33,8 @@ const api = vi.hoisted(() => ({
 }));
 
 const route = vi.hoisted(() => ({
-  params: { companyPrefix: "ACME", projectId: "platform-core" } as Record<string, string | undefined>,
-  pathname: "/ACME/projects/platform-core/issues",
+  params: { companyPrefix: "ACME", projectId: "platform-core", filter: "all" } as Record<string, string | undefined>,
+  pathname: "/ACME/projects/platform-core/issues/all",
   search: "",
   navigate: vi.fn(),
 }));
@@ -47,6 +50,13 @@ vi.mock("@/api/issues", () => ({
   issuesApi: {
     listAll: api.listAllIssues,
     list: api.listIssues,
+    listCompact: api.listCompactIssues,
+    listLabels: api.listLabels,
+  },
+}));
+vi.mock("@/api/access", () => ({
+  accessApi: {
+    listUserDirectory: api.listUserDirectory,
   },
 }));
 vi.mock("@/api/execution-workspaces", () => ({
@@ -63,14 +73,34 @@ vi.mock("@/api/assets", () => ({ assetsApi: { uploadImage: vi.fn() } }));
 vi.mock("@/context/CompanyContext", () => ({
   useCompany: () => ({
     companies: [{ id: COMPANY_ID, issuePrefix: "ACME", name: "Acme" }],
+    selectedCompany: { id: COMPANY_ID, issuePrefix: "ACME", name: "Acme" },
     selectedCompanyId: COMPANY_ID,
     setSelectedCompanyId: vi.fn(),
   }),
 }));
 vi.mock("@/context/PanelContext", () => ({ usePanel: () => ({ closePanel: vi.fn() }) }));
-vi.mock("@/context/SidebarContext", () => ({ useSidebar: () => ({ isMobile: false }) }));
-vi.mock("@/context/ToastContext", () => ({ useToastActions: () => ({ pushToast: vi.fn() }) }));
-vi.mock("@/context/BreadcrumbContext", () => ({ useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }) }));
+vi.mock("@/context/SidebarContext", () => ({ useSidebar: () => ({ isMobile: false, setSidebarOpen: vi.fn() }) }));
+vi.mock("@/context/ToastContext", () => ({
+  useToastActions: () => ({ pushToast: vi.fn() }),
+  useOptionalToastActions: () => ({ pushToast: vi.fn() }),
+}));
+const breadcrumbState = vi.hoisted(() => ({
+  breadcrumbs: [] as Array<{ label: string; href?: string }>,
+  toolbarAction: null as ReactNode,
+  setBreadcrumbs: vi.fn((crumbs: Array<{ label: string; href?: string }>) => {
+    breadcrumbState.breadcrumbs = crumbs;
+  }),
+  setBreadcrumbToolbarAction: vi.fn((node: ReactNode) => {
+    breadcrumbState.toolbarAction = node;
+  }),
+}));
+
+vi.mock("@/context/BreadcrumbContext", () => ({
+  useBreadcrumbs: () => ({
+    setBreadcrumbs: breadcrumbState.setBreadcrumbs,
+    setBreadcrumbToolbarAction: breadcrumbState.setBreadcrumbToolbarAction,
+  }),
+}));
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
   useCoordinatorWorkspaceEnabled: () => ({ loaded: true, enabled: true }),
 }));
@@ -94,7 +124,6 @@ vi.mock("@/plugins/slots", () => ({
   usePluginSlots: () => ({ slots: [], isLoading: false }),
 }));
 vi.mock("@/plugins/launchers", () => ({ PluginLauncherOutlet: () => null }));
-vi.mock("@/components/SummarySlotCard", () => ({ SummarySlotCard: () => null }));
 vi.mock("@/components/ProjectProperties", () => ({
   ProjectProperties: ({ project }: { project: Project }) => <div data-project-config>{project.name}</div>,
 }));
@@ -103,24 +132,43 @@ vi.mock("@/components/ProjectWorkspacesContent", () => ({
     <div data-project-workspaces>{summaries.map((s) => s.key).join(",")}</div>
   ),
 }));
-vi.mock("@/components/IssuesList", () => ({
-  IssuesList: ({ issues, isLoading }: { issues: Issue[]; isLoading?: boolean }) => (
-    <div data-issues-list data-loading={String(Boolean(isLoading))}>
-      {issues.map((issue) => (
+vi.mock("@/components/PageSkeleton", () => ({
+  PageSkeleton: ({ variant }: { variant?: string }) => <div data-page-skeleton={variant ?? "default"} />,
+}));
+vi.mock("@/context/DialogContext", () => ({ useDialogActions: () => ({ openNewIssue: vi.fn() }) }));
+vi.mock("@/hooks/useTaskCancellation", () => ({
+  TaskCancellationDismissedError: class extends Error {},
+  useTaskCancellation: () => vi.fn(),
+}));
+vi.mock("@/hooks/useWarmTaskDetailCode", () => ({ useWarmTaskDetailCode: () => {} }));
+vi.mock("@/hooks/useIssueRowDetails", () => ({
+  useIssueRowDetails: () => ({ enrichIssueRow: (issue: Issue) => issue, error: null, retry: vi.fn() }),
+}));
+vi.mock("@/components/TaskListToolbar", () => ({
+  TaskListToolbar: () => <div data-task-list-toolbar />,
+}));
+vi.mock("@/components/TaskList", () => ({
+  includeTaskListAncestors: <T,>(_all: readonly T[], matching: readonly T[]) => [...matching],
+  TaskList: ({ items }: { items: Array<{ issue: Issue }> }) => (
+    <div data-issues-list>
+      {items.map(({ issue }) => (
         <span key={issue.id} data-project-issue>{issue.title}</span>
       ))}
     </div>
   ),
 }));
-vi.mock("@/components/PageSkeleton", () => ({
-  PageSkeleton: ({ variant }: { variant?: string }) => <div data-page-skeleton={variant ?? "default"} />,
-}));
 vi.mock("@/lib/router", () => ({
   useParams: () => route.params,
   useNavigate: () => route.navigate,
   useLocation: () => ({ pathname: route.pathname, search: route.search, hash: "" }),
+  useSearchParams: () => [new URLSearchParams(route.search), vi.fn()] as const,
   Navigate: ({ to }: { to: string }) => <div data-navigate={to} />,
-  Link: ({ children, to }: { children: ReactNode; to: string }) => <a href={to}>{children}</a>,
+  Link: ({ children, to, ...rest }: { children: ReactNode; to: string; [key: string]: unknown }) => (
+    <a href={to} {...rest}>{children}</a>
+  ),
+  NavLink: ({ children, to, className }: { children: ReactNode; to: string; className?: string | ((args: { isActive: boolean }) => string) }) => (
+    <a href={to} className={typeof className === "function" ? className({ isActive: false }) : className}>{children}</a>
+  ),
 }));
 
 function makeWorkspace(overrides: Partial<ProjectWorkspace> = {}): ProjectWorkspace {
@@ -207,13 +255,15 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    breadcrumbState.breadcrumbs = [];
+    breadcrumbState.toolbarAction = null;
     localStorage.clear();
     resetPageContentGatesForTest();
     ({ createIssue } = await vi.importActual<typeof import("../../storybook/fixtures/paperclipData")>(
       "../../storybook/fixtures/paperclipData",
     ));
-    route.params = { companyPrefix: "ACME", projectId: "platform-core" };
-    route.pathname = "/ACME/projects/platform-core/issues";
+    route.params = { companyPrefix: "ACME", projectId: "platform-core", filter: "all" };
+    route.pathname = "/ACME/projects/platform-core/issues/all";
     route.search = "";
 
     const never = () => new Promise<never>(() => {});
@@ -221,6 +271,9 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     api.listProjects.mockImplementation(never);
     api.listAllIssues.mockResolvedValue([]);
     api.listIssues.mockResolvedValue([]);
+    api.listCompactIssues.mockResolvedValue([]);
+    api.listLabels.mockResolvedValue([]);
+    api.listUserDirectory.mockResolvedValue({ users: [] });
     api.listExecutionWorkspaces.mockResolvedValue([]);
     api.listExecutionWorkspaceSummaries.mockResolvedValue([]);
     api.listAgents.mockImplementation(never);
@@ -247,7 +300,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
   it("renders immediately from cached projects.list without PageSkeleton and starts project issues fetch in Wave 1", async () => {
     const project = makeProject();
     client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [project]);
-    api.listAllIssues.mockResolvedValue([
+    api.listCompactIssues.mockResolvedValue([
       createIssue({ id: "issue-1", companyId: COMPANY_ID, projectId: PROJECT_ID, title: "Wave-1 task" }),
     ]);
 
@@ -263,11 +316,12 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     });
 
     expect(container.querySelector("[data-page-skeleton]")).toBeNull();
-    expect(container.textContent).toContain("Platform Core");
-    expect(api.listAllIssues).toHaveBeenCalledTimes(1);
-    expect(api.listAllIssues).toHaveBeenCalledWith(
+    expect(breadcrumbState.breadcrumbs).toHaveLength(1);
+    expect(breadcrumbState.breadcrumbs[0]?.label).toBe("Platform Core");
+    expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
+    expect(api.listCompactIssues).toHaveBeenCalledWith(
       COMPANY_ID,
-      expect.objectContaining({ projectId: PROJECT_ID }),
+      expect.objectContaining({ projectId: PROJECT_ID, projection: "index" }),
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
     await vi.waitFor(() => {
@@ -297,11 +351,11 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
 
     // Ambiguous slug must wait for server resolution (409) instead of picking the first cached UUID.
     expect(container.querySelector("[data-page-skeleton='detail']")).not.toBeNull();
-    expect(api.listAllIssues).not.toHaveBeenCalled();
+    expect(api.listCompactIssues).not.toHaveBeenCalled();
 
     // Navigating by exact UUID remains unambiguous even when two projects share a slug.
-    route.params = { companyPrefix: "ACME", projectId: duplicateProjectId };
-    route.pathname = `/ACME/projects/${duplicateProjectId}/issues`;
+    route.params = { companyPrefix: "ACME", projectId: duplicateProjectId, filter: "all" };
+    route.pathname = `/ACME/projects/${duplicateProjectId}/issues/all`;
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -311,19 +365,21 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     });
 
     expect(container.querySelector("[data-page-skeleton]")).toBeNull();
-    expect(api.listAllIssues).toHaveBeenCalledWith(
+    expect(api.listCompactIssues).toHaveBeenCalledWith(
       COMPANY_ID,
-      expect.objectContaining({ projectId: duplicateProjectId }),
+      expect.objectContaining({ projectId: duplicateProjectId, projection: "index" }),
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
   });
 
-  it("avoids duplicate issues?projectId and execution-workspaces?projectId fetches on the Tasks tab while keeping Workspaces tab visibility accurate", async () => {
+  it("renders tasks directly on the project tasks URL with unified header actions and zero workspace/budget probes", async () => {
     const project = makeProject();
+    route.params = { companyPrefix: "ACME", projectId: "platform-core", filter: "all" };
+    route.pathname = "/ACME/projects/platform-core/issues/all";
     client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [project]);
     client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
     api.getProject.mockResolvedValue(project);
-    api.listAllIssues.mockResolvedValue([
+    api.listCompactIssues.mockResolvedValue([
       createIssue({ id: "issue-1", companyId: COMPANY_ID, projectId: PROJECT_ID, title: "Single fetch task" }),
     ]);
 
@@ -339,33 +395,25 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
       expect(container.textContent).toContain("Single fetch task");
     });
 
-    // Primary workspace already proves the Workspaces tab belongs in the tab bar without extra Wave-2 fetches.
-    expect(container.textContent).toContain("Workspaces");
-    expect(api.listAllIssues).toHaveBeenCalledTimes(1);
+    expect(breadcrumbState.breadcrumbs).toHaveLength(1);
+    expect(breadcrumbState.breadcrumbs[0]?.label).toBe("Platform Core");
+    expect(breadcrumbState.toolbarAction).not.toBeNull();
+    expect(container.querySelector("h2")).toBeNull();
+    expect(container.querySelector("[data-navigate]")).toBeNull();
+    expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
     expect(api.listIssues).not.toHaveBeenCalled();
     expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
     expect(api.listExecutionWorkspaceSummaries).not.toHaveBeenCalled();
     expect(api.budgetsOverview).not.toHaveBeenCalled();
   });
 
-  it("discovers Workspaces tab for a workspace-less project independently of showAgentCreatedTasks=false", async () => {
+  it("discovers Workspaces in settings sidebar for a workspace-less project independently of showAgentCreatedTasks=false", async () => {
     const bareProject = makeProject({ workspaces: [], primaryWorkspace: null });
+    route.params = { companyPrefix: "ACME", projectId: "platform-core" };
+    route.pathname = "/ACME/projects/platform-core/configuration";
     client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [bareProject]);
     client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
     api.getProject.mockResolvedValue(bareProject);
-    // Filtered Tasks query (showAgentCreatedTasks=false) omits the agent-created task:
-    api.listAllIssues.mockResolvedValue([]);
-    // Unfiltered workspace probe includes the agent-created task linked to exec-ws-1:
-    api.listIssues.mockResolvedValue([
-      createIssue({
-        id: "issue-agent-isolated",
-        companyId: COMPANY_ID,
-        projectId: PROJECT_ID,
-        createdByAgentId: "agent-1",
-        executionWorkspaceId: "exec-ws-1",
-        title: "Agent isolated sandbox task",
-      }),
-    ]);
     api.listExecutionWorkspaceSummaries.mockResolvedValue([
       {
         id: "exec-ws-1",
@@ -382,6 +430,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
+          <ProjectSettingsSidebar projectRef="platform-core" />
           <ProjectDetail />
         </QueryClientProvider>,
       );
@@ -392,15 +441,15 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     });
     expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
     expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
-    expect(api.listAllIssues).toHaveBeenCalledTimes(1);
+    expect(api.listAllIssues).not.toHaveBeenCalled();
     expect(api.listIssues).not.toHaveBeenCalled();
   });
 
   it("starts projectIssuesQuery in parallel on a cold UUID route before projectsApi.get resolves", async () => {
-    route.params = { companyPrefix: "ACME", projectId: PROJECT_ID };
-    route.pathname = `/ACME/projects/${PROJECT_ID}/issues`;
+    route.params = { companyPrefix: "ACME", projectId: PROJECT_ID, filter: "all" };
+    route.pathname = `/ACME/projects/${PROJECT_ID}/issues/all`;
     api.getProject.mockImplementation(() => new Promise<never>(() => {}));
-    api.listAllIssues.mockResolvedValue([
+    api.listCompactIssues.mockResolvedValue([
       createIssue({ id: "issue-uuid", companyId: COMPANY_ID, projectId: PROJECT_ID, title: "Parallel UUID task" }),
     ]);
 
@@ -413,10 +462,10 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     });
 
     expect(api.getProject).toHaveBeenCalledTimes(1);
-    expect(api.listAllIssues).toHaveBeenCalledTimes(1);
-    expect(api.listAllIssues).toHaveBeenCalledWith(
+    expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
+    expect(api.listCompactIssues).toHaveBeenCalledWith(
       COMPANY_ID,
-      expect.objectContaining({ projectId: PROJECT_ID }),
+      expect.objectContaining({ projectId: PROJECT_ID, projection: "index" }),
       expect.anything(),
     );
     // Must not eagerly probe execution workspaces or unfiltered issues before project metadata resolves.
@@ -448,6 +497,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
+          <ProjectSettingsSidebar projectRef="platform-core" />
           <ProjectDetail />
         </QueryClientProvider>,
       );
@@ -458,7 +508,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     });
     expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledWith(
       COMPANY_ID,
-      { projectId: PROJECT_ID },
+      { projectId: PROJECT_ID, excludeArchived: true },
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
     expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
@@ -475,36 +525,21 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     api.getProject.mockResolvedValue(bareProject);
     // All issues had executionWorkspaceId cleared (e.g. after fresh_isolated_workspace recovery).
     api.listIssues.mockResolvedValue([]);
-    api.listExecutionWorkspaces.mockResolvedValue([
+    api.listExecutionWorkspaceSummaries.mockResolvedValue([
       {
         id: "exec-ws-orphaned",
-        companyId: COMPANY_ID,
-        projectId: PROJECT_ID,
         projectWorkspaceId: null,
         mode: "isolated_workspace",
-        strategyType: "git_worktree",
         name: "orphaned-worktree",
         status: "active",
-        deliveryState: "unknown",
         cwd: "/workspace/wt-orphaned",
-        repoUrl: null,
-        baseRef: null,
         branchName: "feat/orphaned",
-        providerType: "local_fs",
-        providerRef: null,
-        sourceIssueId: "issue-recovered",
-        derivedFromExecutionWorkspaceId: null,
+        baseRef: null,
         lastUsedAt: new Date("2026-04-02T00:00:00.000Z"),
-        openedAt: new Date("2026-04-02T00:00:00.000Z"),
-        closedAt: null,
-        cleanupEligibleAt: null,
-        cleanupReason: null,
-        config: null,
-        metadata: null,
-        runtimeServices: [],
-        createdAt: new Date("2026-04-02T00:00:00.000Z"),
         updatedAt: new Date("2026-04-02T00:00:00.000Z"),
-      } satisfies ExecutionWorkspace,
+        hasRuntimeConfig: false,
+        runtimeServices: [],
+      },
     ]);
 
     await act(async () => {
@@ -554,6 +589,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
+          <ProjectSettingsSidebar projectRef="platform-core" />
           <ProjectDetail />
         </QueryClientProvider>,
       );
@@ -598,6 +634,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
+          <ProjectSettingsSidebar projectRef="platform-core" />
           <ProjectDetail />
         </QueryClientProvider>,
       );
@@ -670,6 +707,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
+          <ProjectSettingsSidebar projectRef="platform-core" />
           <ProjectDetail />
         </QueryClientProvider>,
       );
@@ -686,6 +724,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
+          <ProjectSettingsSidebar projectRef="platform-core" />
           <ProjectDetail />
         </QueryClientProvider>,
       );
@@ -709,12 +748,12 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     expect(api.listIssues).not.toHaveBeenCalled();
   });
 
-  it("skips the duplicate unfiltered issues probe on a workspace-less project when it has zero execution workspaces", async () => {
+  it("skips execution-workspace probes on the main Tasks page for a workspace-less project", async () => {
     const bareProject = makeProject({ workspaces: [], primaryWorkspace: null });
     client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [bareProject]);
     client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
     api.getProject.mockResolvedValue(bareProject);
-    api.listAllIssues.mockResolvedValue([
+    api.listCompactIssues.mockResolvedValue([
       createIssue({ id: "issue-plain", companyId: COMPANY_ID, projectId: PROJECT_ID, title: "Plain project task" }),
     ]);
     api.listExecutionWorkspaces.mockResolvedValue([]);
@@ -731,38 +770,23 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     await vi.waitFor(() => {
       expect(container.textContent).toContain("Plain project task");
     });
-    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
+    expect(api.listExecutionWorkspaceSummaries).not.toHaveBeenCalled();
     expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
-    expect(api.listAllIssues).toHaveBeenCalledTimes(1);
+    expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
     expect(api.listIssues).not.toHaveBeenCalled();
     expect(container.textContent).not.toContain("Workspaces");
   });
 
-  it("finishes page.load with readySignal=content once the active tab content loads while background queries remain pending", async () => {
+  it("marks content gate ready once the active tab content loads while background queries remain pending", async () => {
     let now = 100;
     vi.spyOn(performance, "now").mockImplementation(() => now);
     const rafQueue: Array<FrameRequestCallback> = [];
     vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => rafQueue.push(cb));
     vi.stubGlobal("cancelAnimationFrame", () => {});
 
-    let frames: Array<() => void> = [];
-    const ended: PageLoadMeasurement[] = [];
-    const recorder = createPageLoadRecorder({
-      now: () => now,
-      requestFrame: (cb) => frames.push(cb),
-      cancelFrame: () => { frames = []; },
-      setTimer: () => 0,
-      clearTimer: () => {},
-      isDocumentHidden: () => false,
-      hasPendingPrimaryData: () => true,
-      readGates: readPageContentGates,
-    });
-    recorder.attachSink({ begin: () => {}, end: (m) => ended.push(m) });
-    recorder.begin({ routeTemplate: "/:companyPrefix/projects/:projectId/issues", loadType: "client", startTime: 0 });
-
     const project = makeProject();
     client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [project]);
-    api.listAllIssues.mockResolvedValue([
+    api.listCompactIssues.mockResolvedValue([
       createIssue({ id: "issue-1", companyId: COMPANY_ID, projectId: PROJECT_ID, title: "Ready project task" }),
     ]);
 
@@ -784,21 +808,16 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
       const due = rafQueue.splice(0);
       for (const cb of due) cb(now);
     }
-    for (let i = 0; i < 3; i++) {
-      const due = frames;
-      frames = [];
-      for (const cb of due) cb();
-    }
 
-    expect(ended).toHaveLength(1);
-    expect(ended[0]).toMatchObject({
-      outcome: "ready",
-      readySignal: "content",
-      routeTemplate: "/:companyPrefix/projects/:projectId/issues",
+    expect(readPageContentGates()).toMatchObject({
+      blockingCount: 0,
+      contentCount: 2,
+      pendingContentCount: 0,
     });
+    expect(readPageContentGates().lastContentReadyAt).not.toBeNull();
   });
 
-  it("uses lightweight listSummaries on non-workspaces tabs and fetches full list only on the Workspaces tab", async () => {
+  it("uses lightweight listSummaries on non-workspaces tabs and runtime-enriched listSummaries on the Workspaces tab without fetching heavy metadata", async () => {
     const bareProject = makeProject({ workspaces: [], primaryWorkspace: null });
     route.params = { companyPrefix: "ACME", projectId: "platform-core" };
     route.pathname = "/ACME/projects/platform-core/configuration";
@@ -814,44 +833,18 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
         status: "active",
         cwd: "/workspace/wt-summary",
         branchName: "feat/summary",
-        lastUsedAt: new Date("2026-04-02T00:00:00.000Z"),
-      },
-    ]);
-    api.listExecutionWorkspaces.mockResolvedValue([
-      {
-        id: "exec-ws-summary-1",
-        companyId: COMPANY_ID,
-        projectId: PROJECT_ID,
-        projectWorkspaceId: null,
-        mode: "isolated_workspace",
-        strategyType: "git_worktree",
-        name: "worktree-summary",
-        status: "active",
-        deliveryState: "unknown",
-        cwd: "/workspace/wt-summary",
-        repoUrl: null,
         baseRef: null,
-        branchName: "feat/summary",
-        providerType: "local_fs",
-        providerRef: null,
-        sourceIssueId: null,
-        derivedFromExecutionWorkspaceId: null,
         lastUsedAt: new Date("2026-04-02T00:00:00.000Z"),
-        openedAt: new Date("2026-04-02T00:00:00.000Z"),
-        closedAt: null,
-        cleanupEligibleAt: null,
-        cleanupReason: null,
-        config: null,
-        metadata: null,
-        runtimeServices: [],
-        createdAt: new Date("2026-04-02T00:00:00.000Z"),
         updatedAt: new Date("2026-04-02T00:00:00.000Z"),
-      } satisfies ExecutionWorkspace,
+        hasRuntimeConfig: false,
+        runtimeServices: [],
+      },
     ]);
 
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
+          <ProjectSettingsSidebar projectRef="platform-core" />
           <ProjectDetail />
         </QueryClientProvider>,
       );
@@ -862,7 +855,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
     expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledWith(
       COMPANY_ID,
-      { projectId: PROJECT_ID },
+      { projectId: PROJECT_ID, excludeArchived: true },
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
     expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
@@ -877,6 +870,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
+          <ProjectSettingsSidebar projectRef="platform-core" />
           <ProjectDetail />
         </QueryClientProvider>,
       );
@@ -884,30 +878,30 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     await vi.waitFor(() => {
       expect(container.querySelector("[data-project-workspaces]")?.textContent).toContain("execution:exec-ws-summary-1");
     });
-    expect(api.listExecutionWorkspaces).toHaveBeenCalledTimes(1);
-    expect(api.listExecutionWorkspaces).toHaveBeenCalledWith(
+    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(2);
+    expect(api.listExecutionWorkspaceSummaries).toHaveBeenLastCalledWith(
       COMPANY_ID,
-      { projectId: PROJECT_ID },
+      { projectId: PROJECT_ID, excludeArchived: true, includeRuntimeServices: true },
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
-    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
+    expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
 
     api.listExecutionWorkspaceSummaries.mockResolvedValue([]);
-    api.listExecutionWorkspaces.mockResolvedValue([]);
     await act(async () => {
       await client.invalidateQueries({ queryKey: queryKeys.executionWorkspaces.list(COMPANY_ID, { projectId: PROJECT_ID }) });
     });
 
-    route.pathname = "/ACME/projects/platform-core/issues";
+    route.pathname = "/ACME/projects/platform-core/configuration";
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
+          <ProjectSettingsSidebar projectRef="platform-core" />
           <ProjectDetail />
         </QueryClientProvider>,
       );
     });
     await vi.waitFor(() => {
-      expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(2);
+      expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(4);
       expect(container.textContent).not.toContain("Workspaces");
     });
 
@@ -915,7 +909,218 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
       await client.invalidateQueries({ queryKey: queryKeys.executionWorkspaces.list(COMPANY_ID) });
     });
     await vi.waitFor(() => {
-      expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(3);
+      expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(5);
     });
+  });
+
+  it("fetches only runtime-enriched workspace summaries once on a cold Workspaces load with both ProjectSettingsSidebar and ProjectDetail mounted", async () => {
+    const bareProject = makeProject({ workspaces: [], primaryWorkspace: null });
+    route.params = { companyPrefix: "ACME", projectId: "platform-core" };
+    route.pathname = "/ACME/projects/platform-core/workspaces";
+    client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [bareProject]);
+    client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
+    api.getProject.mockResolvedValue(bareProject);
+    api.listAllIssues.mockResolvedValue([]);
+    api.listExecutionWorkspaceSummaries.mockResolvedValue([
+      {
+        id: "exec-ws-cold-1",
+        projectWorkspaceId: null,
+        mode: "isolated_workspace",
+        name: "cold-worktree",
+        status: "active",
+        cwd: "/workspace/wt-cold",
+        branchName: "feat/cold",
+        baseRef: null,
+        lastUsedAt: new Date("2026-04-02T00:00:00.000Z"),
+        updatedAt: new Date("2026-04-02T00:00:00.000Z"),
+        hasRuntimeConfig: false,
+        runtimeServices: [],
+      },
+    ]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectSettingsSidebar projectRef="platform-core" />
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.querySelector("[data-project-workspaces]")?.textContent).toContain("execution:exec-ws-cold-1");
+    });
+    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
+    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledWith(
+      COMPANY_ID,
+      { projectId: PROJECT_ID, excludeArchived: true, includeRuntimeServices: true },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
+  });
+
+  it("resolves a cold slug route as soon as projects.list completes without waiting for projectsApi.get", async () => {
+    const project = makeProject();
+    let resolveList!: (projects: Project[]) => void;
+    api.listProjects.mockImplementation(
+      () => new Promise<Project[]>((resolve) => {
+        resolveList = resolve;
+      }),
+    );
+    api.getProject.mockImplementation(() => new Promise<never>(() => {}));
+    api.listCompactIssues.mockResolvedValue([
+      createIssue({ id: "issue-cold-slug", companyId: COMPANY_ID, projectId: PROJECT_ID, title: "Cold slug task" }),
+    ]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(container.querySelector("[data-page-skeleton='detail']")).not.toBeNull();
+    expect(api.listProjects).toHaveBeenCalledTimes(1);
+    expect(api.listCompactIssues).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveList([project]);
+    });
+
+    await vi.waitFor(() => {
+      expect(container.querySelector("[data-page-skeleton]")).toBeNull();
+      expect(breadcrumbState.breadcrumbs[0]?.label).toBe("Platform Core");
+      expect(container.textContent).toContain("Cold slug task");
+    });
+    expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips redundant projectsApi.get on warm navigation when projects.list is fresh, and revalidates when stale or invalidated", async () => {
+    const project = makeProject();
+    client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [project]);
+    api.getProject.mockResolvedValue(project);
+    api.listCompactIssues.mockResolvedValue([]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(breadcrumbState.breadcrumbs[0]?.label).toBe("Platform Core");
+    });
+    expect(api.getProject).not.toHaveBeenCalled();
+
+    // Explicit invalidation still revalidates via projectsApi.get.
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: queryKeys.projects.detail("platform-core") });
+    });
+    await vi.waitFor(() => {
+      expect(api.getProject).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it.each([PROJECT_ID, "platform-core"])("uses an invalidated project list only as a placeholder for %s", async (ref) => {
+    route.params.projectId = ref;
+    route.pathname = `/ACME/projects/${ref}/issues/all`;
+    const listKey = queryKeys.projects.list(COMPANY_ID, { includeArchived: true });
+    client.setQueryData(listKey, [makeProject({ workspaces: [] })]);
+    await client.invalidateQueries({ queryKey: listKey });
+    let resolveProject!: (project: Project) => void;
+    api.getProject.mockReturnValue(new Promise<Project>((resolve) => { resolveProject = resolve; }));
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(breadcrumbState.breadcrumbs[0]?.label).toBe("Platform Core");
+    expect(api.getProject).toHaveBeenCalledWith(ref, COMPANY_ID);
+    const detailKey = [...queryKeys.projects.detail(ref), COMPANY_ID];
+    expect(client.getQueryData(detailKey)).toBeUndefined();
+    const current = makeProject();
+    await act(async () => resolveProject(current));
+    expect(client.getQueryData<Project>(detailKey)?.workspaces).toEqual(current.workspaces);
+  });
+
+  it("revalidates projectsApi.get in the background when cached projects.list data is stale", async () => {
+    const project = makeProject();
+    client.setQueryData(
+      queryKeys.projects.list(COMPANY_ID, { includeArchived: true }),
+      [project],
+      { updatedAt: Date.now() - 60_000 },
+    );
+    api.getProject.mockResolvedValue(project);
+    api.listCompactIssues.mockResolvedValue([]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(breadcrumbState.breadcrumbs[0]?.label).toBe("Platform Core");
+    await vi.waitFor(() => {
+      expect(api.getProject).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("keeps page content gate pending while project tasks are still loading after project metadata resolves", async () => {
+    let now = 100;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const rafQueue: Array<FrameRequestCallback> = [];
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => rafQueue.push(cb));
+    vi.stubGlobal("cancelAnimationFrame", () => {});
+
+    const project = makeProject();
+    client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [project]);
+    let resolveTasks!: (issues: Issue[]) => void;
+    api.listCompactIssues.mockImplementation(
+      () => new Promise<Issue[]>((resolve) => {
+        resolveTasks = resolve;
+      }),
+    );
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+
+    // Flush rAFs while tasks are still pending: page must NOT report ready yet.
+    now = 200;
+    while (rafQueue.length > 0) {
+      const due = rafQueue.splice(0);
+      for (const cb of due) cb(now);
+    }
+    expect(readPageContentGates().pendingContentCount).toBeGreaterThan(0);
+
+    await act(async () => {
+      resolveTasks([
+        createIssue({ id: "issue-delayed", companyId: COMPANY_ID, projectId: PROJECT_ID, title: "Delayed task" }),
+      ]);
+    });
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Delayed task");
+    });
+
+    now = 350;
+    while (rafQueue.length > 0) {
+      const due = rafQueue.splice(0);
+      for (const cb of due) cb(now);
+    }
+    expect(readPageContentGates().pendingContentCount).toBe(0);
+    expect(readPageContentGates().lastContentReadyAt).toBe(350);
   });
 });

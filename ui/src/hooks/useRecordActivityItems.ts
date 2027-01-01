@@ -109,6 +109,18 @@ export function useRecordActivityItems(
     },
     enabled: Boolean(companyId) && hasTargets,
     staleTime: 30_000,
+    placeholderData: (previousData, previousQuery) => {
+      const prevKey = previousQuery?.queryKey;
+      if (
+        Array.isArray(prevKey) &&
+        prevKey[0] === "records" &&
+        prevKey[1] === companyId &&
+        prevKey[2] === "activity-batch"
+      ) {
+        return previousData;
+      }
+      return undefined;
+    },
   });
 
   // Propagate per-record / per-database invalidations into the batch query so
@@ -186,6 +198,17 @@ export function useRecordActivityItems(
     return { records, redacted, failed, databases, redactedDatabases };
   }, [batchQuery.data, batchQuery.error, databaseIds, preRedactedIds, recordIds]);
 
+  const pendingRecordIds = useMemo(() => {
+    if (!batchQuery.isPlaceholderData) return undefined;
+    const set = new Set<string>();
+    for (const id of recordIds) {
+      if (!hydrated.records.has(id) && !hydrated.redacted.has(id) && !hydrated.failed.has(id)) {
+        set.add(id);
+      }
+    }
+    return set.size > 0 ? set : undefined;
+  }, [batchQuery.isPlaceholderData, recordIds, hydrated.records, hydrated.redacted, hydrated.failed]);
+
   return useMemo(
     () =>
       buildRecordActivityItems(
@@ -197,6 +220,7 @@ export function useRecordActivityItems(
         {
           failedRecordErrors: hydrated.failed,
           omittedRecordIds,
+          pendingRecordIds,
           onRetry: handleRetryBatch,
         },
       ),
@@ -208,6 +232,7 @@ export function useRecordActivityItems(
       hydrated.redactedDatabases,
       hydrated.failed,
       omittedRecordIds,
+      pendingRecordIds,
       handleRetryBatch,
     ],
   );

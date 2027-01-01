@@ -1,11 +1,12 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { QueryClientContext } from "@tanstack/react-query";
 import { extractSkillMentionIds } from "@paperclipai/shared";
-import { agentsApi, type AgentPrewarmRequest, type AgentPrewarmSource } from "../api/agents";
+import { agentsApi, type AgentPrewarmMode, type AgentPrewarmRequest, type AgentPrewarmSource } from "../api/agents";
 import {
   companySkillsAutocompleteQueryOptions,
   type CompanySkillAutocompleteItem,
 } from "../lib/companySkillsAutocompleteQuery";
+import { subscribeToQueryState } from "@/lib/query-cache-events";
 
 export const DEFAULT_PREWARM_SKILL_DEBOUNCE_MS = 400;
 const MAX_PREWARM_MENTIONED_SKILL_KEYS = 20;
@@ -14,8 +15,10 @@ export interface UseAgentPrewarmOptions {
   agentId: string | null | undefined;
   companyId?: string | null;
   projectId?: string | null;
+  issueId?: string | null;
   mentionedSkillKeys?: readonly string[] | null;
   source: AgentPrewarmSource;
+  mode?: AgentPrewarmMode;
   enabled?: boolean;
   onlyOnMentionedSkills?: boolean;
   skillDebounceMs?: number;
@@ -86,9 +89,12 @@ export function useMentionedSkillKeys(
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
       if (!queryClient || !companyId) return () => {};
-      return queryClient.getQueryCache().subscribe(onStoreChange);
+      const [root] = queryKey;
+      return subscribeToQueryState(queryClient, (event) => {
+        if (event.query.queryKey[0] === root) onStoreChange();
+      });
     },
-    [queryClient, companyId],
+    [queryClient, companyId, queryKey],
   );
   const getSnapshot = useCallback(
     () =>
@@ -113,8 +119,10 @@ export function useAgentPrewarm({
   agentId,
   companyId,
   projectId,
+  issueId,
   mentionedSkillKeys,
   source,
+  mode,
   enabled = true,
   onlyOnMentionedSkills = false,
   skillDebounceMs = DEFAULT_PREWARM_SKILL_DEBOUNCE_MS,
@@ -123,7 +131,9 @@ export function useAgentPrewarm({
     agentId: string;
     companyId: string | undefined;
     projectId: string | undefined;
+    issueId: string | undefined;
     skillsSignature: string;
+    mode: AgentPrewarmMode;
   } | null>(null);
 
   const normalizedSkills = useMemo(
@@ -131,11 +141,13 @@ export function useAgentPrewarm({
     [mentionedSkillKeys],
   );
   const skillsSignature = normalizedSkills.join("\0");
+  const normalizedMode: AgentPrewarmMode = mode ?? "full";
 
   useEffect(() => {
     const trimmedAgentId = agentId?.trim() ?? "";
     const normalizedCompanyId = companyId?.trim() || undefined;
     const normalizedProjectId = projectId?.trim() || undefined;
+    const normalizedIssueId = issueId?.trim() || undefined;
     if (!enabled || !trimmedAgentId) {
       lastPrewarmedRef.current = null;
       return;
@@ -146,18 +158,36 @@ export function useAgentPrewarm({
         agentId: trimmedAgentId,
         companyId: normalizedCompanyId,
         projectId: normalizedProjectId,
+        issueId: normalizedIssueId,
         skillsSignature: "",
+        mode: normalizedMode,
       };
       return;
     }
 
     const previous = lastPrewarmedRef.current;
-    if (
+    const sameAgentProjectSkills =
       previous !== null &&
       previous.agentId === trimmedAgentId &&
       previous.companyId === normalizedCompanyId &&
       previous.projectId === normalizedProjectId &&
-      previous.skillsSignature === skillsSignature
+      previous.skillsSignature === skillsSignature;
+    const firstSendGainedIssueId =
+      sameAgentProjectSkills &&
+      previous.issueId === undefined &&
+      normalizedIssueId !== undefined &&
+      (previous.mode === normalizedMode || (previous.mode === "full" && normalizedMode === "memory_only"));
+    if (firstSendGainedIssueId) {
+      lastPrewarmedRef.current = {
+        ...previous,
+        issueId: normalizedIssueId,
+      };
+      return;
+    }
+    const sameTargetAndScope = sameAgentProjectSkills && previous.issueId === normalizedIssueId;
+    if (
+      sameTargetAndScope &&
+      (previous.mode === normalizedMode || (previous.mode === "full" && normalizedMode === "memory_only"))
     ) {
       return;
     }
@@ -168,6 +198,8 @@ export function useAgentPrewarm({
         previous.agentId === trimmedAgentId &&
         previous.companyId === normalizedCompanyId &&
         previous.projectId === normalizedProjectId &&
+        previous.issueId === normalizedIssueId &&
+        previous.mode === normalizedMode &&
         previous.skillsSignature !== skillsSignature);
 
     const firePrewarm = () => {
@@ -183,12 +215,16 @@ export function useAgentPrewarm({
         agentId: trimmedAgentId,
         companyId: normalizedCompanyId,
         projectId: normalizedProjectId,
+        issueId: normalizedIssueId,
         skillsSignature,
+        mode: normalizedMode,
       };
 
       const body: AgentPrewarmRequest = { source };
+      if (mode) body.mode = mode;
       if (previousAgentId) body.previousAgentId = previousAgentId;
       if (normalizedProjectId) body.projectId = normalizedProjectId;
+      if (normalizedIssueId) body.issueId = normalizedIssueId;
       if (normalizedSkills.length > 0) body.mentionedSkillKeys = normalizedSkills;
 
       void Promise.resolve(
@@ -202,5 +238,5 @@ export function useAgentPrewarm({
     }
 
     firePrewarm();
-  }, [agentId, companyId, projectId, skillsSignature, source, enabled, onlyOnMentionedSkills, skillDebounceMs]);
+  }, [agentId, companyId, projectId, issueId, skillsSignature, source, mode, normalizedMode, enabled, onlyOnMentionedSkills, skillDebounceMs]);
 }

@@ -33,8 +33,7 @@ export function isToolActionConfirmation(interaction: { kind: string; payload?: 
 export function discardableQueuedInteractionUserId(interaction: {
   kind: string; status: string; resolvedByUserId?: string | null; resolvedByAgentId?: string | null;
 }): string | null {
-  return interaction.kind === "connection_intent" && interaction.status === "rejected"
-    && !interaction.resolvedByAgentId ? interaction.resolvedByUserId ?? null : null;
+  return !interaction.resolvedByAgentId ? interaction.resolvedByUserId ?? null : null;
 }
 
 /**
@@ -148,6 +147,49 @@ export function queuedInteractionEntry(
   const canDiscard = actor.actorType === "user" && Boolean(response.discardableByUserId)
     && actor.actorId === response.discardableByUserId;
   return { comment: response.comment, source: response.source, position: 0, canEdit: false, canDiscard };
+}
+
+/** Matches `QUEUED_MESSAGE_DISCARD_REASON` in `modules/wake-queue` without introducing an ESM import cycle. */
+export const QUEUED_INTERACTION_DISCARD_REASON = "Queued message discarded before dispatch";
+
+/**
+ * Table-qualified EXISTS check for a discarded interaction wake so it can be
+ * embedded safely inside a `issue_thread_interactions` select list.
+ */
+export function discardedInteractionWakeExists(companyId: string, issueId: string) {
+  return sql<boolean>`exists (
+    select 1
+    from ${agentWakeupRequests}
+    where ${agentWakeupRequests.companyId} = ${companyId}
+      and ${agentWakeupRequests.status} = 'cancelled'
+      and ${agentWakeupRequests.error} = ${QUEUED_INTERACTION_DISCARD_REASON}
+      and ${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}
+      and ${agentWakeupRequests.payload} ->> 'mutation' = 'interaction'
+      and ${agentWakeupRequests.payload} ->> 'interactionId' = issue_thread_interactions.id::text
+      and ${agentWakeupRequests.payload} ->> 'interactionStatus' = issue_thread_interactions.status
+  )`;
+}
+
+export async function hasDiscardedInteractionWake(
+  db: Pick<Db, "select">,
+  input: { companyId: string; issueId: string; interactionId: string; interactionStatus: string },
+): Promise<boolean> {
+  const [row] = await db
+    .select({ id: agentWakeupRequests.id })
+    .from(agentWakeupRequests)
+    .where(
+      and(
+        eq(agentWakeupRequests.companyId, input.companyId),
+        eq(agentWakeupRequests.status, "cancelled"),
+        eq(agentWakeupRequests.error, QUEUED_INTERACTION_DISCARD_REASON),
+        sql`${agentWakeupRequests.payload} ->> 'issueId' = ${input.issueId}`,
+        sql`${agentWakeupRequests.payload} ->> 'mutation' = 'interaction'`,
+        sql`${agentWakeupRequests.payload} ->> 'interactionId' = ${input.interactionId}`,
+        sql`${agentWakeupRequests.payload} ->> 'interactionStatus' = ${input.interactionStatus}`,
+      ),
+    )
+    .limit(1);
+  return Boolean(row);
 }
 
 /** A saved answer is a live continuation, even though its card is no longer pending. */

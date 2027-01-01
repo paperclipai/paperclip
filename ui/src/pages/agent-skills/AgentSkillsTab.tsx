@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, CheckCircle2, ChevronDown, Loader2, Search, Store, X } from "lucide-react";
-import type { Agent, AgentDesiredSkillEntry } from "@paperclipai/shared";
+import { isAwsAgentCoreRuntimeAgentConfig, type Agent, type AgentDesiredSkillEntry } from "@paperclipai/shared";
 import { agentsApi } from "../../api/agents";
 import { describeError, errorCodes } from "../../api/errors";
 import { experimentalSettingsQueryOptions } from "../records/records-queries";
@@ -29,6 +29,8 @@ import {
   shouldScheduleSkillAutosave,
 } from "../../lib/agent-skills-state";
 import { AgentSkillRow, type AgentSkillRowData } from "./AgentSkillRow";
+import { AwsAgentCoreSkillsNotice } from "@/components/aws-agentcore/AwsAgentCoreSkillsNotice";
+import { FoundrySkillsNotice } from "@/components/foundry/FoundrySkillsNotice";
 import { filterAgentSkills } from "./agent-skill-filter";
 import { buildAgentSkillSourceMeta } from "./agent-skill-source";
 import { AgentSkillReleasePicker, releaseShortLabel } from "./AgentSkillReleasePicker";
@@ -48,11 +50,12 @@ export function supportsOnDemandSkillDiscovery(
   agent: Pick<Agent, "adapterType" | "adapterConfig">,
 ): boolean {
   if (agent.adapterType !== "paperclip_runner") return false;
+  if (isAwsAgentCoreRuntimeAgentConfig(agent.adapterConfig)) return false;
   const provider =
     typeof agent.adapterConfig?.provider === "string"
       ? agent.adapterConfig.provider.trim().toLowerCase()
       : null;
-  return provider !== "muse";
+  return provider !== "muse" && provider !== "azure_foundry";
 }
 
 /** Company skill key of the Paperclip core skill that carries beta releases. */
@@ -109,11 +112,21 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
   // payload on every `isPending` flip (that was an infinite 422 retry storm).
   const failedSkillDraftRef = useRef<string[] | null>(null);
 
+  const isAzureFoundryAgent =
+    agent.adapterType === "paperclip_runner" &&
+    typeof agent.adapterConfig?.provider === "string" &&
+    agent.adapterConfig.provider.trim().toLowerCase() === "azure_foundry";
+  const isAwsAgentCoreRuntimeAgent =
+    agent.adapterType === "paperclip_runner" &&
+    isAwsAgentCoreRuntimeAgentConfig(agent.adapterConfig);
+  const isExternalManagedContainerAgent =
+    isAzureFoundryAgent || isAwsAgentCoreRuntimeAgent;
+
   const skillSnapshotQuery = useQuery(
     agentOverviewSkillsSnapshotQueryOptions({
       companyId,
       agentId: agent.id,
-      enabled: Boolean(companyId),
+      enabled: Boolean(companyId) && !isExternalManagedContainerAgent,
     }),
   );
   const { data: skillSnapshot } = skillSnapshotQuery;
@@ -135,11 +148,13 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
   );
 
   usePageContentReady(
-    resolveSkillsTabPageContentReady({
-      hasCompanyId: Boolean(companyId),
-      snapshotViewKind: skillSnapshotView.kind,
-      companySkillsViewKind: companySkillsView.kind,
-    }),
+    isExternalManagedContainerAgent
+      ? true
+      : resolveSkillsTabPageContentReady({
+          hasCompanyId: Boolean(companyId),
+          snapshotViewKind: skillSnapshotView.kind,
+          companySkillsViewKind: companySkillsView.kind,
+        }),
   );
 
   const serverSearchQuery = useQuery(
@@ -482,6 +497,55 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
   const libraryEmpty = libraryRows.length === 0;
   const syncLimitExceeded =
     Boolean(syncSkills.error) && errorCodes(syncSkills.error).includes("agent_skill_limit_exceeded");
+
+  if (isAzureFoundryAgent) {
+    return (
+      <FoundrySkillsNotice
+        foundryAgentName={
+          typeof agent.adapterConfig?.foundryAgentName === "string" &&
+          agent.adapterConfig.foundryAgentName.trim()
+            ? agent.adapterConfig.foundryAgentName.trim()
+            : agent.name
+        }
+        foundryPortalUrl={
+          typeof agent.adapterConfig?.foundryPortalUrl === "string"
+            ? agent.adapterConfig.foundryPortalUrl
+            : null
+        }
+        foundryProtocol={
+          agent.adapterConfig?.foundryProtocol === "a2a" ? "a2a" : "responses"
+        }
+      />
+    );
+  }
+
+  if (isAwsAgentCoreRuntimeAgent) {
+    return (
+      <AwsAgentCoreSkillsNotice
+        agentCoreAgentName={
+          typeof agent.adapterConfig?.agentCoreAgentName === "string" &&
+          agent.adapterConfig.agentCoreAgentName.trim()
+            ? agent.adapterConfig.agentCoreAgentName.trim()
+            : agent.name
+        }
+        runtimeArn={
+          typeof agent.adapterConfig?.runtimeArn === "string"
+            ? agent.adapterConfig.runtimeArn
+            : null
+        }
+        agentCoreConsoleUrl={
+          typeof agent.adapterConfig?.agentCoreConsoleUrl === "string"
+            ? agent.adapterConfig.agentCoreConsoleUrl
+            : null
+        }
+        agentCoreProtocol={
+          agent.adapterConfig?.agentCoreProtocol === "a2a"
+            ? "a2a"
+            : "invocations"
+        }
+      />
+    );
+  }
 
   return (
     <div className="max-w-4xl space-y-4">

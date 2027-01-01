@@ -118,3 +118,107 @@ present. The server omits `managedConnection` in any of these cases:
 | `401` | Unauthenticated request. |
 | `403` | Caller lacks company access or `connections:read`. |
 | `422` | `agentId` query parameter is not a valid UUID. |
+
+## Microsoft Foundry Project Discovery & Preflight
+
+Saved Microsoft Foundry AI connections (`routing.kind === "microsoft-foundry"`)
+expose company-scoped discovery and preflight endpoints for model deployments and
+custom Hosted Agents. Every endpoint enforces company access, responsible-user
+grant visibility (organization grants or personal grants owned by the acting
+responsible user), and sets `Cache-Control: no-store`.
+
+> **Experimental feature gate (`enableAzureFoundry`, default `false`):**
+> Creating new `microsoft-foundry` AI connections and calling any
+> `/api/companies/{companyId}/microsoft-foundry/connections*` endpoint requires
+> `enableAzureFoundry: true` in instance experimental settings
+> (`PATCH /api/instance/settings/experimental`). When `enableAzureFoundry` is
+> `false` (the default), these endpoints fail with `422 Unprocessable Entity`:
+>
+> ```json
+> {
+>   "error": "Microsoft Foundry is an experimental feature and is not enabled on this instance.",
+>   "details": { "code": "microsoft_foundry_disabled" }
+> }
+> ```
+>
+> Existing saved connections remain readable via `GET /api/companies/{companyId}/ai-connections`
+> and can still be reconnected in place.
+
+### List Microsoft Foundry Connections
+
+```
+GET /api/companies/{companyId}/microsoft-foundry/connections
+```
+
+Returns Microsoft Foundry project connections visible to the acting responsible
+user:
+
+```json
+{
+  "connections": [
+    {
+      "id": "22222222-2222-4222-8222-222222222222",
+      "grantId": "33333333-3333-4333-8333-333333333333",
+      "companyId": "44444444-4444-4444-8444-444444444444",
+      "name": "Foundry Production",
+      "ownership": "shared",
+      "status": "connected",
+      "enabled": true,
+      "projectEndpoint": "https://acme-foundry.services.ai.azure.com/api/projects/core",
+      "accountName": "acme-foundry",
+      "projectName": "core",
+      "openAiBaseUrl": "https://acme-foundry.services.ai.azure.com/openai/v1",
+      "portalUrl": "https://ai.azure.com/foundryProject/core",
+      "authMode": "entra_service_principal",
+      "hasAcr": false,
+      "hasBlobStorage": false,
+      "hasByoAks": false,
+      "models": []
+    }
+  ]
+}
+```
+
+### Preflight a Microsoft Foundry Connection
+
+```
+POST /api/companies/{companyId}/microsoft-foundry/connections/preflight
+```
+
+Validates Entra Service Principal or API key credentials against a Microsoft
+Foundry project endpoint and discovers deployed models and Hosted Agents.
+Viewers cannot run preflight (`403`). Accepts either `{ "connectionId": "<uuid>" }`
+for an existing authorized connection or `{ "config": { ... }, "credential": "<secret>" }`
+for an unsaved draft connection, and returns `{ ok, projectEndpoint, accountName, projectName, openAiBaseUrl, portalUrl, authMode, models, agents, warnings }`.
+
+### Discover Models or Hosted Agents on a Saved Connection
+
+```
+GET /api/companies/{companyId}/microsoft-foundry/connections/{connectionId}/models
+GET /api/companies/{companyId}/microsoft-foundry/connections/{connectionId}/agents
+```
+
+Resolves the saved connection (requiring an active, enabled connection and an
+active grant visible to the responsible user) and returns `{ connectionId, projectEndpoint, openAiBaseUrl, models }` or `{ connection, connectionId, projectEndpoint, portalUrl, agents }`. Returns `404` when the connection is absent or belongs to another user's personal grant, and `422` when the connection is disabled, revoked, or fails upstream validation.
+
+## Run-Scoped Microsoft Foundry MCP Endpoint
+
+```
+POST /api/mcp/foundry-runs/{runId}
+Authorization: Bearer <run-scoped-hmac-token>
+```
+
+When a hired Microsoft Foundry Hosted Agent has `enablePaperclipMcp: true` and
+Paperclip has an externally reachable `https://` public URL, Paperclip attaches a
+Streamable HTTP MCP server for the duration of `{runId}`:
+
+- **Header-only credential**: `{runId}` in the URL path is the non-secret
+  `heartbeat_runs.id` UUID so HTTP access logs never record credential material.
+  Authentication requires `Authorization: Bearer <token>`, where `<token>` is an
+  instance- and company-scoped HMAC-SHA256 token binding `{ runId, companyId, agentId, issueId }`.
+- **Live run & policy enforcement**: Every JSON-RPC request verifies the HMAC
+  signature in constant time and checks `heartbeat_runs` in PostgreSQL to confirm
+  the run is still active (`running`), so tokens work across multi-replica
+  deployments without fixed-TTL cutoffs and revoke globally as soon as the run
+  settles or cancels. Tool calls enforce `decideIssueAccess`, live-run execution
+  locks (`expectedExecutionLock`), and low-trust Record Database policies.

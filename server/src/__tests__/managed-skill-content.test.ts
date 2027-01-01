@@ -20,6 +20,7 @@ import { activityLog, applyPendingMigrations, agents, heartbeatRuns, companySkil
 import { companySkillService } from "../services/company-skills.js";
 import { listCatalogSkills, readCatalogSkillFile } from "../services/skills-catalog.js";
 import * as storageModule from "../storage/index.js";
+import * as remoteHttpFetch from "../services/remote-http-fetch.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -760,7 +761,7 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
       sourceRef: commit, metadata: { owner: "fixture", repo: "skills", repoSkillDir: "fixture" },
       fileInventory: [{ path: "SKILL.md", kind: "skill" }, { path: "reference.md", kind: "reference" }],
     }).where(eq(companySkills.id, skill.id));
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("unavailable", { status: 404 }));
+    const fetchMock = vi.spyOn(remoteHttpFetch, "guardedRemoteHttpFetch").mockResolvedValue(new Response("unavailable", { status: 404 }));
     try {
       const maintenance = skillInstallationMaintenance(db);
       expect((await maintenance.eligibility({ id: skill.id })).results[0]).toMatchObject({ status: "incomplete_current_version" });
@@ -790,7 +791,7 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
       sourceLocator: `https://github.com/fixture/skills/tree/${commit}/stored`, sourceRef: commit,
       metadata: { owner: "fixture", repo: "skills", repoSkillDir: "stored" },
       fileInventory: [{ path: "SKILL.md", kind: "skill" }, { path: "reference.md", kind: "reference" }] }).returning();
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("unavailable", { status: 404 }));
+    const fetchMock = vi.spyOn(remoteHttpFetch, "guardedRemoteHttpFetch").mockResolvedValue(new Response("unavailable", { status: 404 }));
     try {
       const maintenance = skillInstallationMaintenance(db);
       expect((await maintenance.installations({ id: skill!.id, apply: true })).results[0])
@@ -820,7 +821,7 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
       sourceLocator: `https://github.com/fixture/skills/tree/${commit}/empty`, sourceRef: commit,
       metadata: { owner: "fixture", repo: "skills", repoSkillDir: "empty" },
       fileInventory: [{ path: "SKILL.md", kind: "skill" }, { path: "reference.md", kind: "reference" }] }).returning();
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("unavailable", { status: 404 }));
+    const fetchMock = vi.spyOn(remoteHttpFetch, "guardedRemoteHttpFetch").mockResolvedValue(new Response("unavailable", { status: 404 }));
     try {
       const maintenance = skillInstallationMaintenance(db);
       expect((await maintenance.eligibility({ id: skill!.id })).results[0]).toMatchObject({ status: "missing_current_version" });
@@ -850,7 +851,7 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
       sourceLocator: `https://github.com/fixture/skills/tree/${commit}/flaky`, sourceRef: commit,
       metadata: { owner: "fixture", repo: "skills", repoSkillDir: "flaky" },
       fileInventory: [{ path: "SKILL.md", kind: "skill" }, { path: "reference.md", kind: "reference" }] }).returning();
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("busy", { status: 503 }));
+    const fetchMock = vi.spyOn(remoteHttpFetch, "guardedRemoteHttpFetch").mockResolvedValue(new Response("busy", { status: 503 }));
     try {
       expect((await skillInstallationMaintenance(db).installations({ id: skill!.id, apply: true, settleUnavailableSources: true })).results[0])
         .toMatchObject({ status: "blocked", code: "remote_source_unavailable" });
@@ -868,7 +869,7 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
       fileInventory: [{ path: "SKILL.md", kind: "skill" }, { path: "reference.md", kind: "reference" }] }).returning();
     const [version] = await db.insert(companySkillVersions).values({ companyId, companySkillId: skill!.id, revisionNumber: 1, fileInventory: [] }).returning();
     await db.update(companySkills).set({ currentVersionId: version!.id }).where(eq(companySkills.id, skill!.id));
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("gone", { status: 404 }));
+    const fetchMock = vi.spyOn(remoteHttpFetch, "guardedRemoteHttpFetch").mockResolvedValue(new Response("gone", { status: 404 }));
     try {
       const maintenance = skillInstallationMaintenance(db);
       expect((await maintenance.installations({ id: skill!.id, apply: true, settleUnavailableSources: true })).results[0])
@@ -970,7 +971,7 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
       metadata: { sourceKind: "catalog", catalogId: catalog.id, originHash: catalog.contentHash, installedHash: catalog.contentHash, userModifiedAt: null },
     }).returning();
     const budget = new AbortController();
-    const download = vi.spyOn(globalThis, "fetch").mockImplementation((_url, init) => new Promise((_resolve, reject) => {
+    const download = vi.spyOn(remoteHttpFetch, "guardedRemoteHttpFetch").mockImplementation((_url, init) => new Promise((_resolve, reject) => {
       const signal = init?.signal;
       if (!signal) return;
       signal.addEventListener("abort", () => reject(signal.reason), { once: true });

@@ -20,7 +20,7 @@ afterEach(async () => {
 });
 
 describe("heartbeat instruction working copy performance", () => {
-  it("skips querying prior heartbeat_runs when readRun already carries nativeExecutionInput", async () => {
+  it.each([false, true])("uses the saved execution without querying prior runs (missing write authority: %s)", async missingAuthority => {
     const dbSelectSpy = vi.fn();
     const db = {
       select: (...args: unknown[]) => {
@@ -29,7 +29,10 @@ describe("heartbeat instruction working copy performance", () => {
       },
     } as unknown as Db;
 
-    const prepareSpy = vi.fn(async (_input?: Record<string, unknown>) => null);
+    const prepareSpy = vi.fn(async (_input?: Record<string, unknown>) => {
+      if (missingAuthority) throw Object.assign(new Error("Read-only instructions"), { status: 403 });
+      return null;
+    });
     const instructionCopies = {
       prepare: prepareSpy,
       canReuseWarm: vi.fn(async () => false),
@@ -56,6 +59,10 @@ describe("heartbeat instruction working copy performance", () => {
       },
     };
 
+    const context = {
+      paperclipTaskMarkdownAssignment: "Full assignment",
+      paperclipGrokChatOfferMarkdown: "Compact assignment",
+    };
     const workingCopy = createHeartbeatInstructionWorkingCopy({
       db,
       instructionCopies,
@@ -67,7 +74,7 @@ describe("heartbeat instruction working copy performance", () => {
         adapterConfig: {},
         runtimeConfig: {},
       } as never,
-      context: {},
+      context,
       session: {
         taskSession: { lastRunId: "prior-run-1" },
         taskSessionForRun: null,
@@ -88,6 +95,13 @@ describe("heartbeat instruction working copy performance", () => {
       nativeLifecyclePolicy: null,
     });
 
+    if (missingAuthority) {
+      expect(context.paperclipTaskMarkdownAssignment).toMatch(/^Full assignment\n\nNo editable agent instruction working copy/);
+      expect(context.paperclipGrokChatOfferMarkdown).toMatch(/^Compact assignment\n\nNo editable agent instruction working copy/);
+    } else {
+      expect(context.paperclipTaskMarkdownAssignment).toBe("Full assignment");
+      expect(context.paperclipGrokChatOfferMarkdown).toBe("Compact assignment");
+    }
     expect(dbSelectSpy).not.toHaveBeenCalled();
     expect(prepareSpy).toHaveBeenCalledTimes(1);
     expect(prepareSpy.mock.calls[0]?.[0]).toMatchObject({

@@ -27,6 +27,7 @@ import {
   listServerAdapters,
   findServerAdapter,
   findActiveServerAdapter,
+  isShippedServerAdapter,
   registerServerAdapter,
   resolveExternalAdapterRegistration,
   unregisterServerAdapter,
@@ -109,6 +110,7 @@ interface AdapterCapabilities {
   supportsLocalAgentJwt: boolean;
   requiresMaterializedRuntimeSkills: boolean;
   supportsAcp: boolean;
+  needsNoManagedSandbox: boolean;
   /**
    * The projected login capability. It is present only when the adapter
    * declares an interactive login capability. It is absent otherwise.
@@ -179,6 +181,7 @@ export function buildAdapterCapabilities(adapter: ServerAdapterModule): AdapterC
     supportsLocalAgentJwt: adapter.supportsLocalAgentJwt ?? false,
     requiresMaterializedRuntimeSkills: adapter.requiresMaterializedRuntimeSkills ?? false,
     supportsAcp: Boolean(adapter.acp),
+    needsNoManagedSandbox: isShippedServerAdapter(adapter) && adapter.needsNoManagedSandbox === true,
     ...(login
       ? {
           login: {
@@ -192,6 +195,9 @@ export function buildAdapterCapabilities(adapter: ServerAdapterModule): AdapterC
 
 function buildAdapterInfo(adapter: ServerAdapterModule, externalRecord: AdapterPluginRecord | undefined, disabledSet: Set<string>, target?: RunnerTarget): AdapterInfo {
   const fromDisk = externalRecord ? readAdapterPackageVersionFromDisk(externalRecord) : undefined;
+  const activeAdapter = isOverridePaused(adapter.type)
+    ? (findActiveServerAdapter(adapter.type) ?? adapter)
+    : adapter;
   return {
     type: adapter.type,
     label: adapter.type, // ServerAdapterModule doesn't have a separate "label" field; type serves as label
@@ -200,7 +206,7 @@ function buildAdapterInfo(adapter: ServerAdapterModule, externalRecord: AdapterP
     modelCatalogRefreshable: canRefreshAdapterModels(adapter.type),
     loaded: true, // If it's in the registry, it's loaded
     disabled: disabledSet.has(adapter.type),
-    capabilities: buildAdapterCapabilities(adapter),
+    capabilities: buildAdapterCapabilities(activeAdapter),
     ...agentRunnerAvailability(adapter.type, target, [...disabledSet]),
     ...(adapter.type === "paperclip_runner" && target?.runnerTasks && target.supportedAdapters
       ? { supportedAdapters: target.supportedAdapters } : {}),
@@ -262,7 +268,6 @@ function registerWithSessionManagement(adapter: ServerAdapterModule): void {
 
 export function adapterRoutes(options: {
   db?: Db;
-  getNativeRunnerEnabled?: () => Promise<boolean>;
   getOpenAiDotEnabled?: () => Promise<boolean>;
   resolveRunnerTarget?: (companyId: string, environmentId?: string) => Promise<RunnerTarget>;
 } = {}) {

@@ -68,5 +68,13 @@ export const workspaceOperations = pgTable(
       .on(table.id)
       .where(sql`${table.status} NOT IN ('succeeded', 'failed', 'cancelled') OR (${table.metadata}->>'uncertain') = 'true'`)
       .concurrently(),
+    activeStatusIdIdx: index("workspace_operations_active_status_id_idx")
+      .on(table.id)
+      .where(sql`${table.status} IN ('running', 'pending')`)
+      .concurrently(),
+    companyMigrationSucceededIdx: index("workspace_operations_company_migration_succeeded_idx")
+      .on(table.companyId, table.executionWorkspaceId)
+      .where(sql`${table.phase} = 'remote_workspace_migration' AND ${table.status} = 'succeeded'`)
+      .concurrently(),
   }),
 );

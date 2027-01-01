@@ -10,6 +10,7 @@ import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "../services/heartbeat/run
 import { PERMANENT_FAILURE_CODES } from "../services/continuation-cause.js";
 import {
   isIssueWithinLowTrustBoundary,
+  isRoutineTriggerableForTrust,
   resolveCoreTrustPreset,
 } from "../services/trust-preset-resolver.js";
 
@@ -238,5 +239,112 @@ describe("resolveCoreTrustPreset", () => {
   it("classifies missing_low_trust_boundary_scope as a non-retryable preflight and permanent failure", () => {
     expect(NON_RETRYABLE_PREFLIGHT_FAILURE_CODES.has("missing_low_trust_boundary_scope")).toBe(true);
     expect((PERMANENT_FAILURE_CODES as readonly string[]).includes("missing_low_trust_boundary_scope")).toBe(true);
+  });
+
+  it("allows low-trust agents to trigger a routine iff they are already assigned and have boundary project access", () => {
+    const otherAgent = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const standard = resolveCoreTrustPreset({ companyId });
+    const lowTrust = resolveCoreTrustPreset({
+      companyId,
+      agent: {
+        companyId,
+        permissions: boundaryPolicy(lowTrustBoundary({ projectIds: [projectA] })),
+      },
+    });
+    const denied = resolveCoreTrustPreset({
+      companyId,
+      agent: { companyId, permissions: { trustPreset: LOW_TRUST_REVIEW_PRESET } },
+    });
+
+    expect(isRoutineTriggerableForTrust(standard, agentA, { assigneeAgentId: otherAgent, projectId: null })).toBe(true);
+    expect(isRoutineTriggerableForTrust(denied, agentA, { assigneeAgentId: agentA, projectId: projectA })).toBe(false);
+    expect(isRoutineTriggerableForTrust(lowTrust, null, { assigneeAgentId: agentA, projectId: projectA })).toBe(false);
+
+    // Own routine with allowed project: allowed.
+    expect(isRoutineTriggerableForTrust(lowTrust, agentA, { assigneeAgentId: agentA, projectId: projectA })).toBe(true);
+    expect(
+      isRoutineTriggerableForTrust(
+        lowTrust,
+        agentA,
+        { assigneeAgentId: agentA, projectId: projectA },
+        { assigneeAgentId: agentA, projectId: projectA },
+      ),
+    ).toBe(true);
+
+    // Own routine without project access or with null project: denied.
+    expect(isRoutineTriggerableForTrust(lowTrust, agentA, { assigneeAgentId: agentA, projectId: projectB })).toBe(false);
+    expect(isRoutineTriggerableForTrust(lowTrust, agentA, { assigneeAgentId: agentA, projectId: null })).toBe(false);
+    expect(
+      isRoutineTriggerableForTrust(
+        lowTrust,
+        agentA,
+        { assigneeAgentId: agentA, projectId: null },
+        { projectId: projectA },
+      ),
+    ).toBe(false);
+
+    // Another agent's routine even with allowed project: denied.
+    expect(isRoutineTriggerableForTrust(lowTrust, agentA, { assigneeAgentId: otherAgent, projectId: projectA })).toBe(false);
+    expect(isRoutineTriggerableForTrust(lowTrust, agentA, { assigneeAgentId: null, projectId: projectA })).toBe(false);
+
+    // Overriding assignee or project outside allowed scope: denied.
+    expect(
+      isRoutineTriggerableForTrust(
+        lowTrust,
+        agentA,
+        { assigneeAgentId: agentA, projectId: projectA },
+        { assigneeAgentId: otherAgent },
+      ),
+    ).toBe(false);
+    expect(
+      isRoutineTriggerableForTrust(
+        lowTrust,
+        agentA,
+        { assigneeAgentId: agentA, projectId: projectA },
+        { projectId: projectB },
+      ),
+    ).toBe(false);
+
+    // Workspace overrides are rejected for low-trust callers (prevents cross-project workspace/branch leaks).
+    expect(
+      isRoutineTriggerableForTrust(
+        lowTrust,
+        agentA,
+        { assigneeAgentId: agentA, projectId: projectA },
+        { executionWorkspaceId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc" },
+      ),
+    ).toBe(false);
+    expect(
+      isRoutineTriggerableForTrust(
+        lowTrust,
+        agentA,
+        { assigneeAgentId: agentA, projectId: projectA },
+        { projectWorkspaceId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd" },
+      ),
+    ).toBe(false);
+    expect(
+      isRoutineTriggerableForTrust(
+        lowTrust,
+        agentA,
+        { assigneeAgentId: agentA, projectId: projectA },
+        { executionWorkspacePreference: "shared_workspace" },
+      ),
+    ).toBe(false);
+    expect(
+      isRoutineTriggerableForTrust(
+        lowTrust,
+        agentA,
+        { assigneeAgentId: agentA, projectId: projectA },
+        { executionWorkspaceSettings: { mode: "isolated_workspace" } },
+      ),
+    ).toBe(false);
+    expect(
+      isRoutineTriggerableForTrust(
+        standard,
+        agentA,
+        { assigneeAgentId: agentA, projectId: projectA },
+        { executionWorkspaceId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc" },
+      ),
+    ).toBe(true);
   });
 });

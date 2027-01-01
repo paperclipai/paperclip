@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
+import { context, trace } from "@opentelemetry/api";
+import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
+import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import {
@@ -20,7 +23,7 @@ import {
   issueComments,
   issueDocuments,
   issues,
-  issueThreadInteractions,
+  issueCommentReactions, issueThreadInteractions,
 } from "@paperclipai/db";
 import { issueRoutes } from "../routes/issues.js";
 import { activityRoutes } from "../routes/activity.js";
@@ -252,6 +255,20 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
       const batch = await request(server).get(url(f.companyId)).query({ ids: task.issueId }).expect(200);
       expect(marks(batch.body.items[0].recentComments.comments), "batch chat-bootstrap").toEqual([requested]);
     }
+  });
+
+  it("carries the reactions of a message in every read that opens a chat", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "Reactions");
+    const task = await seedTask(f.companyId, { userId: f.userId, conversation: true });
+    const commentId = task.commentIds[0]!;
+    await ctx.db.insert(issueCommentReactions).values({ companyId: f.companyId, issueId: task.issueId, commentId, emoji: "👀", userId: f.userId });
+    const emojis = (comments: Array<{ id: string; reactions?: Array<{ emoji: string }> }>) =>
+      comments.flatMap((comment) => (comment.reactions ?? []).map(({ emoji }) => `${comment.id} ${emoji}`));
+    const server = app(f.actor);
+    const get = async (path: string) => (await request(server).get(`/api/issues/${task.issueId}/${path}`).expect(200)).body;
+    expect(emojis(await get("comments"))).toEqual([`${commentId} 👀`]);
+    expect(emojis((await get("recent-comments")).comments)).toEqual([`${commentId} 👀`]);
+    expect(emojis((await get("chat-bootstrap")).recentComments.comments)).toEqual([`${commentId} 👀`]);
   });
 
   it("follows request order with mixed UUIDs and identifiers, and reads a task named twice once per ref", async () => {
@@ -542,18 +559,40 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
         authorType: i % 2 === 0 ? "user" : "agent",
         authorUserId: i % 2 === 0 ? f.userId : null,
         authorAgentId: i % 2 === 0 ? null : agent!.id,
-        body: `conv-${i}`,
+        body: i === 0 ? "/new" : `conv-${i}`,
+        conversationSessionGeneration: i === 0 ? 1 : null,
         createdAt: new Date(Date.parse("2026-11-09T10:00:00.000Z") + i * 60_000),
       });
     }
 
+    await ctx.db.update(issues).set({ conversationBoundaryCommentId: convCommentIds[0], conversationSessionGeneration: 1 })
+      .where(eq(issues.id, conversationId));
     const convRes = await request(server).get(`/api/issues/${conversationId}/recent-comments`).expect(200);
+    expect(convRes.body.conversationBoundaryCommentId).toBe(convCommentIds[0]);
+    const single = await request(server).get(`/api/issues/${conversationId}/chat-bootstrap`).expect(200);
+    const batch = await request(server).get(url(f.companyId)).query({ ids: [ordinaryId, conversationId].join(",") }).expect(200);
+    expect(single.body.recentComments).toEqual(convRes.body);
+    expect(batch.body.items[1].recentComments).toEqual(convRes.body);
     expect(convRes.body.hasMore).toBe(true);
     expect(convRes.body.comments).toHaveLength(20);
     expect(convRes.body.latestCommentId).toBe(convCommentIds[21]);
     expect(convRes.body.oldestCommentId).toBe(convCommentIds[2]);
     expect(convRes.body.comments[0].body).toBe("conv-21");
     expect(convRes.body.comments[19].body).toBe("conv-2");
+
+    const second = randomUUID();
+    await ctx.db.insert(issueComments).values(Array.from({ length: 60 }, (_, i) => ({
+      id: i === 59 ? second : randomUUID(), companyId: f.companyId, issueId: conversationId,
+      authorType: "user" as const, authorUserId: f.userId, body: i === 59 ? "/new" : "Queued",
+      conversationSessionGeneration: i === 59 ? 2 : null,
+      createdAt: new Date(Date.parse("2026-11-09T11:00:00.000Z") + i * 1000),
+    })));
+    const prior = await request(server).get(`/api/issues/${conversationId}/comments`)
+      .query({ view: "session_starts", order: "desc", after: second, limit: 1 }).expect(200);
+    expect(prior.body.map((row: { id: string }) => row.id)).toEqual([convCommentIds[0]]);
+    const other = await request(server).get(`/api/issues/${ordinaryId}/comments`)
+      .query({ view: "session_starts", after: second }).expect(200);
+    expect(other.body).toEqual([]);
   });
 
   it("includes project.created and company.skill_created sourceIssueId rows in bounded activity UNION ALL", async () => {
@@ -665,6 +704,43 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
     const activeB = await request(server).get(`/api/issues/${issueB}/active-run`).expect(200);
     const bootstrapB = await request(server).get(`/api/issues/${issueB}/chat-bootstrap`).expect(200);
     expect(bootstrapB.body.activeRun).toEqual(activeB.body);
+  });
+
+  it("returns the non-deleted comment count only on requested core and full reads", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "CommentCount");
+    const task = await seedTask(f.companyId, { userId: f.userId });
+    const server = app(f.actor);
+    const path = `/api/issues/${task.identifier}`;
+    const read = async (query: Record<string, string>) => (await request(server).get(path).query(query).expect(200)).body;
+    const views: Record<string, string>[] = [{}, { view: "core" }];
+    for (const query of views) {
+      expect(await read(query)).not.toHaveProperty("commentCount");
+      expect((await read({ ...query, includeCommentCount: "true" })).commentCount).toBe(task.commentIds.length);
+    }
+    await ctx.db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.issueId, task.issueId));
+    expect((await read({ includeCommentCount: "true" })).commentCount).toBe(0);
+  });
+
+  it("names the answered question as the input of a live answer run on every live-run read", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "AnswerRun");
+    const task = await seedTask(f.companyId, { userId: f.userId });
+    const interactionId = randomUUID();
+    const wakeCommentId = task.commentIds[0]!;
+    await ctx.db.update(heartbeatRuns).set({
+      contextSnapshot: { issueId: task.issueId, wakeReason: "issue_commented", interactionId, commentId: wakeCommentId, wakeCommentId },
+    }).where(eq(heartbeatRuns.id, task.runId));
+    const server = app(f.actor);
+    const read = async (path: string) => (await request(server).get(path).expect(200)).body;
+    const single = await read(`/api/issues/${task.issueId}/chat-bootstrap`);
+    const batch = await read(`/api/companies/${f.companyId}/issues/chat-bootstrap?ids=${task.identifier}`);
+    const runs = [
+      single.activeRun, single.liveRuns[0], batch.items[0].activeRun, batch.items[0].liveRuns[0],
+      await read(`/api/issues/${task.issueId}/active-run`),
+      (await read(`/api/issues/${task.issueId}/live-runs`))[0],
+    ];
+    for (const run of runs) {
+      expect(run).toMatchObject({ id: task.runId, contextWakeCommentId: wakeCommentId, triggeringChatInputId: interactionId });
+    }
   });
 
   it("scopes work-product, document, attachment, and run exhaustion queries by company_id and batches shared chat-bootstrap tables", async () => {
@@ -1260,6 +1336,72 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
     await request(scopedKeyServer)
       .get(`/api/companies/by-prefix/${companyRow!.issue_prefix}/chats/codie/bootstrap`)
       .expect(403);
+  });
+
+  it("emits compact Server-Timing and endpoint-gated foldable OTel spans on batch GET /companies/:companyId/issues/chat-bootstrap", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "Bootstrap batch timing");
+    const first = await seedTask(f.companyId, { userId: f.userId });
+    const second = await seedTask(f.companyId, { userId: f.userId, conversation: true });
+    const server = app(f.actor);
+
+    const exporter = new InMemorySpanExporter();
+    const provider = new TracerProvider({
+      spanProcessors: [new SimpleSpanProcessor({ exporter })],
+    });
+    const manager = new AsyncLocalStorageContextManager().enable();
+    context.setGlobalContextManager(manager);
+    trace.setGlobalTracerProvider(provider);
+
+    try {
+      vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "");
+      const noOtelRes = await request(server)
+        .get(`${url(f.companyId)}?ids=${first.issueId},${second.identifier},${randomUUID()}`)
+        .expect(200);
+      expect(noOtelRes.body.items).toHaveLength(2);
+      const noOtelHeader = String(noOtelRes.headers["server-timing"] ?? "");
+      expect(noOtelHeader).toMatch(/^paperclip_chat_boot;dur=\d+\.\d+, /);
+      expect(noOtelHeader).toContain("cb_resolve;dur=");
+      expect(noOtelHeader).toContain("cb_filter;dur=");
+      expect(noOtelHeader).toContain("cb_batch;dur=");
+      expect(noOtelHeader).not.toContain(f.companyId);
+      expect(noOtelHeader).not.toContain(first.issueId);
+      expect(exporter.getFinishedSpans()).toHaveLength(0);
+
+      vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "otel-collector.internal:4318");
+      const rootTracer = trace.getTracer("http.server.test");
+      await rootTracer.startActiveSpan("GET /api/companies/:companyId/issues/chat-bootstrap", async (httpSpan) => {
+        const tracedRes = await request(server)
+          .get(`${url(f.companyId)}?ids=${first.issueId},${second.identifier},${randomUUID()}`)
+          .expect(200);
+        expect(tracedRes.body.items).toHaveLength(2);
+        httpSpan.end();
+      });
+
+      const spans = exporter.getFinishedSpans();
+      const byName = new Map(spans.map((span) => [span.name, span]));
+      const httpSpan = byName.get("GET /api/companies/:companyId/issues/chat-bootstrap")!;
+      const rootSpan = byName.get("chat_bootstrap.read")!;
+      const resolveSpan = byName.get("chat_bootstrap.resolve")!;
+      const filterSpan = byName.get("chat_bootstrap.filter")!;
+      const batchSpan = byName.get("chat_bootstrap.batch")!;
+
+      expect(rootSpan.instrumentationScope.name).toBe("paperclip.chat-bootstrap");
+      expect(rootSpan.parentSpanContext?.spanId).toBe(httpSpan.spanContext().spanId);
+      expect(resolveSpan.parentSpanContext?.spanId).toBe(rootSpan.spanContext().spanId);
+      expect(filterSpan.parentSpanContext?.spanId).toBe(rootSpan.spanContext().spanId);
+      expect(batchSpan.parentSpanContext?.spanId).toBe(rootSpan.spanContext().spanId);
+      expect(rootSpan.attributes).toEqual({
+        "chat_bootstrap.kind": "batch_issues",
+        "chat_bootstrap.requested_count": 3,
+        "chat_bootstrap.item_count": 2,
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      trace.disable();
+      context.disable();
+      manager.disable();
+      await provider.shutdown();
+    }
   });
 });
 

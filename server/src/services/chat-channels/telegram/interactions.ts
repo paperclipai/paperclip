@@ -18,6 +18,7 @@ import type {
 import type { ChatSdkCallbackEvent, ChatSdkMessageCallbackEvent } from "../../chat-sdk-runtime.js";
 import type { ChatSdkStatePersistence } from "../../chat-sdk-state.js";
 import { projectSafeChatPublication } from "../../chat-publication-projection.js";
+import { HttpError } from "../../../errors.js";
 import { notifyChatPublicationWork } from "../../chat-work-notifications.js";
 import { issueThreadInteractionService } from "../../issue-thread-interactions.js";
 import { questionResponseDeliveryService } from "../../question-response-delivery.js";
@@ -235,7 +236,12 @@ export function createTelegramInteractions(
       safelyKnown,
     } = input;
 
-    if (actionBinding.status !== "issued" || interaction.status !== "pending") {
+    if (
+      actionBinding.status !== "issued" ||
+      interaction.status !== "pending" ||
+      (interaction.addresseeUserId &&
+        interaction.addresseeUserId !== principal.userId)
+    ) {
       return deny(safelyKnown);
     }
     const tokenPayload = actionBinding.payload;
@@ -359,6 +365,22 @@ export function createTelegramInteractions(
               initialState: casResult.nextState,
               initialVersion: casResult.writtenVersion,
               onRenderFailure: rollback,
+              isInteractionStillPending: async () => {
+                const [row] = await db
+                  .select({ status: issueThreadInteractions.status })
+                  .from(issueThreadInteractions)
+                  .where(
+                    and(
+                      eq(
+                        issueThreadInteractions.companyId,
+                        record.endpoint.companyId,
+                      ),
+                      eq(issueThreadInteractions.id, interaction.id),
+                    ),
+                  )
+                  .limit(1);
+                return row?.status === "pending";
+              },
             });
             await callbackClaim.complete();
           } catch (error) {
@@ -513,11 +535,14 @@ export function createTelegramInteractions(
 
     let conversation = outboundMatch?.conversation ?? null;
     let targetPublicationId = outboundMatch?.publicationId ?? null;
+    let matchedViaPrompt = false;
+    let promptStale = false;
     if (!conversation || !targetPublicationId) {
       const promptMatch = await db
         .select({
           conversation: chatConversations,
           payload: chatActions.payload,
+          status: chatActions.status,
         })
         .from(chatActions)
         .innerJoin(
@@ -533,7 +558,6 @@ export function createTelegramInteractions(
             eq(chatActions.companyId, endpoint.companyId),
             eq(chatActions.endpointId, endpoint.id),
             eq(chatActions.providerActionId, `telegram_reply_prompt:${replyToId}`),
-            eq(chatActions.status, "issued"),
             eq(chatConversations.externalThreadId, event.thread.id),
             inArray(chatConversations.state, ["active", "waiting"]),
           ),
@@ -546,6 +570,8 @@ export function createTelegramInteractions(
       ) {
         conversation = promptMatch.conversation;
         targetPublicationId = promptMatch.payload.publicationId;
+        matchedViaPrompt = true;
+        promptStale = promptMatch.status !== "issued";
       }
     }
     if (!conversation || !targetPublicationId) return false;
@@ -560,18 +586,29 @@ export function createTelegramInteractions(
           eq(chatActions.conversationId, conversation.id),
           eq(chatActions.providerActionId, `telegram_reply:${targetPublicationId}`),
           eq(chatActions.kind, "telegram_reply_question"),
-          eq(chatActions.status, "issued"),
         ),
       )
       .limit(1)
       .then((rows) => rows[0] ?? null);
     if (!matched) return false;
 
+    // A Q05 "Other…" prompt binds replies to the posted prompt message, never
+    // to the original option card, so replying to the main Q05 card stays an
+    // ordinary conversation reply.
+    if (!matchedViaPrompt && matched.payload.mode === "other") {
+      return false;
+    }
+
     const expiresAt =
       typeof matched.payload.expiresAt === "string"
         ? Date.parse(matched.payload.expiresAt)
         : Number.NaN;
-    if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return false;
+    const isStaleReplyBinding =
+      promptStale ||
+      matched.status !== "issued" ||
+      !Number.isFinite(expiresAt) ||
+      expiresAt <= Date.now();
+    if (isStaleReplyBinding) return true;
 
     const interactionId =
       typeof matched.payload.interactionId === "string"
@@ -591,7 +628,7 @@ export function createTelegramInteractions(
       interaction.status !== "pending" ||
       interaction.kind !== "ask_user_questions"
     ) {
-      return false;
+      return true;
     }
     const question = interaction.payload.questions.find(
       (q) => q.id === questionId,
@@ -649,11 +686,34 @@ export function createTelegramInteractions(
     ) {
       return true;
     }
-    if (principal.linkedDenied || !principal.userId) {
-      await postReplyNotice(
-        "Link your Telegram account to Paperclip with /connect before answering this question.",
-        "unauthorized",
-      );
+    if (principal.linkedDenied) {
+      if (conversation.isDirectMessage) {
+        await postReplyNotice(
+          "Your Paperclip account does not have permission to answer this question.",
+          "unauthorized",
+        );
+      }
+      return true;
+    }
+    if (!principal.userId) {
+      if (conversation.isDirectMessage) {
+        await postReplyNotice(
+          "Link your Telegram account to Paperclip with /connect before answering this question.",
+          "unauthorized",
+        );
+      }
+      return true;
+    }
+    if (
+      interaction.addresseeUserId &&
+      interaction.addresseeUserId !== principal.userId
+    ) {
+      if (conversation.isDirectMessage) {
+        await postReplyNotice(
+          "This question is assigned to another Paperclip user.",
+          "addressee_mismatch",
+        );
+      }
       return true;
     }
 
@@ -843,9 +903,27 @@ export function createTelegramInteractions(
       return true;
     } catch (error) {
       if (isExternalActionAuthorizationChange(error)) {
+        if (conversation.isDirectMessage) {
+          await postReplyNotice(
+            "Your account is no longer authorized to answer this question.",
+            "auth_changed",
+          );
+        }
+        return true;
+      }
+      if (error instanceof HttpError && error.status === 403) {
+        if (conversation.isDirectMessage) {
+          await postReplyNotice(
+            error.message || "You do not have permission to answer this question.",
+            "forbidden",
+          );
+        }
+        return true;
+      }
+      if (error instanceof HttpError && error.status === 422) {
         await postReplyNotice(
-          "Your account is no longer authorized to answer this question.",
-          "auth_changed",
+          `${error.message || "Invalid answer."} Reply directly to the question message to try again.`,
+          "validation_error",
         );
         return true;
       }

@@ -141,6 +141,41 @@ export const hubspotOperations = [
     }).strict(),
   ),
   operation(
+    "list_tasks",
+    "List CRM tasks",
+    "List HubSpot CRM tasks with subject, status, priority, type, due timestamp, owner, and pagination cursor.",
+    "read",
+    z.object({
+      limit,
+      after,
+      properties: z.array(z.string().regex(/^[a-z0-9_]{1,100}$/)).max(25).optional()
+        .describe("Optional list of HubSpot task property names to include."),
+    }).strict(),
+  ),
+  operation(
+    "create_task",
+    "Create CRM task",
+    "Create a HubSpot CRM task assigned to a HubSpot owner and optionally associated with a contact, company, or deal.",
+    "write",
+    z.object({
+      subject: z.string().min(1).max(512).describe("Task subject / title."),
+      body: z.string().max(65536).optional().describe("Optional task description or notes."),
+      status: z.enum(["NOT_STARTED", "IN_PROGRESS", "WAITING", "COMPLETED", "DEFERRED"]).optional()
+        .describe("Task status (default: NOT_STARTED)."),
+      priority: z.enum(["LOW", "MEDIUM", "HIGH"]).optional()
+        .describe("Task priority (LOW, MEDIUM, or HIGH)."),
+      type: z.enum(["TODO", "CALL", "EMAIL"]).optional()
+        .describe("Task type (default: TODO)."),
+      timestamp: z.string().max(64).optional()
+        .describe("ISO-8601 due date/timestamp (defaults to current time)."),
+      ownerId: objectId.optional().describe("Optional HubSpot owner ID to assign the task to."),
+      contactId: objectId.optional().describe("Optional contact ID to associate with this task."),
+      companyId: objectId.optional().describe("Optional company ID to associate with this task."),
+      dealId: objectId.optional().describe("Optional deal ID to associate with this task."),
+      properties: extraProperties,
+    }).strict(),
+  ),
+  operation(
     "search_lists",
     "Search CRM lists",
     "Search and filter HubSpot CRM lists (target account or contact segments) by name, object type, or processing type.",

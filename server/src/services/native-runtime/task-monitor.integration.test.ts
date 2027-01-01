@@ -119,9 +119,11 @@ describeEmbeddedPostgres("native task monitors", () => {
     const value = await fixture(), otherId = randomUUID();
     const policy = { trustPreset: "low_trust_review", authorizationPolicy: { trustPreset: "low_trust_review",
       trustBoundary: { mode: "low_trust_review", companyId: value.companyId, rootIssueId: value.issueId } } };
+    await db.update(agents).set({ permissions: { trustPreset: "low_trust_review" } })
+      .where(eq(agents.id, value.agentId));
     await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: value.issueId, executionPolicy: policy } })
       .where(eq(heartbeatRuns.id, value.runId));
-    await db.update(issues).set({ executionPolicy: policy }).where(eq(issues.id, value.issueId));
+    await db.update(issues).set({ executionPolicy: policy, visibility: "private", privacyRootIssueId: value.issueId }).where(eq(issues.id, value.issueId));
     await db.insert(issues).values({ id: otherId, companyId: value.companyId,
       title: "Owned task outside the review boundary", status: "in_progress", assigneeAgentId: value.agentId });
     await expect(value.call({ idempotencyKey: "review-check", monitor: value.monitor }))
@@ -133,6 +135,51 @@ describeEmbeddedPostgres("native task monitors", () => {
     }
     await expect(value.call({ taskId: otherId, idempotencyKey: "review-other", monitor: value.monitor })).rejects.toThrow();
     expect((await db.select().from(issues).where(eq(issues.id, otherId)))[0]!.monitorNextCheckAt).toBeNull();
+    // Timer tools enforce the same low-trust boundary: allowed on contained task, denied on out-of-boundary task
+    const ownTimer = await value.authority.execute({
+      tool: "schedule_timer",
+      callId: randomUUID(),
+      arguments: {
+        idempotencyKey: "review-timer-own",
+        fireAt: value.monitor.nextCheckAt,
+        label: "Follow up on review",
+        prompt: "Check review status.",
+      },
+    }) as { timer: { id: string } };
+    expect(ownTimer.timer.id).toBeTruthy();
+    await expect(value.authority.execute({
+      tool: "list_task_timers",
+      callId: randomUUID(),
+      arguments: { taskId: otherId },
+    })).rejects.toThrow();
+    await expect(value.authority.execute({
+      tool: "schedule_timer",
+      callId: randomUUID(),
+      arguments: {
+        taskId: otherId,
+        idempotencyKey: "review-timer-other",
+        fireAt: value.monitor.nextCheckAt,
+        label: "Injected",
+        prompt: "Should be denied.",
+      },
+    })).rejects.toThrow();
+    await expect(value.authority.execute({
+      tool: "cancel_task_timer",
+      callId: randomUUID(),
+      arguments: {
+        taskId: otherId,
+        idempotencyKey: "review-timer-cancel-other",
+        timerId: ownTimer.timer.id,
+      },
+    })).rejects.toThrow();
+    await expect(value.authority.execute({
+      tool: "cancel_task_timer",
+      callId: randomUUID(),
+      arguments: {
+        idempotencyKey: "review-timer-cancel-own",
+        timerId: ownTimer.timer.id,
+      },
+    })).resolves.toMatchObject({ taskId: value.issueId, timer: { id: ownTimer.timer.id, status: "cancelled" } });
     await expect(value.call({ idempotencyKey: "review-clear", monitor: null }))
       .resolves.toMatchObject({ taskId: value.issueId, replayed: false });
     expect((await value.read()).monitorNextCheckAt).toBeNull();

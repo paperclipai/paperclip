@@ -63,7 +63,7 @@ describe("plugin app manifests", () => {
       plugin: { pluginKey: "other.plugin", appSlug: "circleback" },
       aiConnectionRouter: { pluginKey: "example.meetings" },
       aiProvider: { pluginKey: "example.meetings", protocol: "chat" },
-      experimentalFeatureKey: "enableMemoryConnectors",
+      experimentalFeatureKey: "enableChatConnectors",
       availability: { available: true },
     };
     expect(pluginManifestV1Schema.safeParse({ ...manifest, apps: [{ ...circleback, [field]: values[field] }] }).success).toBe(false);

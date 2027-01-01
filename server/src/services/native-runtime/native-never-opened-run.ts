@@ -5,17 +5,23 @@ import { hasNativeRunnerCheckpoint, nativeRunnerCheckpointNeverOpened, nativeRun
 
 type Reader = Pick<Db, "select">;
 
+async function readPriorRemoteSandboxLeases(db: Reader, input: {
+  companyId: string; runId: string;
+}) {
+  return db.select({
+    status: environmentLeases.status,
+    releasedAt: environmentLeases.releasedAt,
+    cleanupStatus: environmentLeases.cleanupStatus,
+    providerLeaseId: environmentLeases.providerLeaseId,
+  }).from(environmentLeases)
+    .where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.runId)));
+}
+
 export async function inspectPriorRemoteSandboxLeases(db: Reader, input: {
   companyId: string; runId: string; currentProviderLeaseId?: string;
 }): Promise<"ended" | "active" | "permanent_refusal"> {
   try {
-    const leases = await db.select({
-      status: environmentLeases.status,
-      releasedAt: environmentLeases.releasedAt,
-      cleanupStatus: environmentLeases.cleanupStatus,
-      providerLeaseId: environmentLeases.providerLeaseId,
-    }).from(environmentLeases)
-      .where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.runId)));
+    const leases = await readPriorRemoteSandboxLeases(db, input);
     if (
       leases.length === 0
       || (input.currentProviderLeaseId !== undefined
@@ -32,6 +38,28 @@ export async function inspectPriorRemoteSandboxLeases(db: Reader, input: {
     return allEnded ? "ended" : "active";
   } catch {
     return "permanent_refusal";
+  }
+}
+
+/**
+ * Returns true only when `runId` has at least one recorded remote sandbox lease
+ * and every recorded lease carries a concrete provider lease ID distinct from
+ * `currentProviderLeaseId`. Fails closed (false) on missing/empty lease evidence.
+ */
+export async function priorRemoteSandboxLeasesExcludeCurrent(db: Reader, input: {
+  companyId: string; runId: string; currentProviderLeaseId?: string;
+}): Promise<boolean> {
+  if (!input.currentProviderLeaseId) return false;
+  try {
+    const leases = await readPriorRemoteSandboxLeases(db, input);
+    return leases.length > 0
+      && leases.every(
+        lease => typeof lease.providerLeaseId === "string"
+          && lease.providerLeaseId.length > 0
+          && lease.providerLeaseId !== input.currentProviderLeaseId,
+      );
+  } catch {
+    return false;
   }
 }
 

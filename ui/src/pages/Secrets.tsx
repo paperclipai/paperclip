@@ -147,6 +147,7 @@ import { HowSecretsWork, ManagedSecretGroup, SecretProvidedBy, SecretUsedBy } fr
 import { ImportFromVaultDialog } from "./secrets/ImportFromVaultDialog";
 import { MyUserSecretsTab } from "./secrets/MyUserSecretsTab";
 import { ProposalsTab } from "./secrets/ProposalsTab";
+import { CompanySuggestedSecretsCard } from "@/components/task-chat/SuggestedSecretsApprovalCard";
 import { SecretPathName } from "./secrets/SecretPathName";
 import {
   buildSecretPathBreadcrumbs,
@@ -735,26 +736,67 @@ export function getAwsManagedPathPreview(input: {
 
 export function Secrets() {
   const queryClient = useQueryClient();
-  const { selectedCompanyId } = useCompany();
+  const { selectedCompanyId, selectedCompany } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { pushToast } = useToastActions();
-  const [activeTab, setActiveTab] = useState<SecretsTab>("secrets");
+  const [searchParams, setSearchParams] = useSearchParams();
   // Operator-hidden sub-tabs (UI-only; the secrets APIs stay live for agents).
   const { hidden: hiddenSettings } = useHiddenSettings();
   const hideVaultsTab = hidesCompanySection(hiddenSettings, "company.secrets.vaults");
   const hideProposalsTab = hidesCompanySection(hiddenSettings, "company.secrets.proposals");
+  const tabParam = searchParams.get("tab");
+  const initialTab: SecretsTab =
+    tabParam === "my-secrets"
+      ? "my-secrets"
+      : tabParam === "vaults" && !hideVaultsTab
+        ? "vaults"
+        : tabParam === "proposals" && !hideProposalsTab
+          ? "proposals"
+          : "secrets";
+  const [activeTab, setActiveTabState] = useState<SecretsTab>(initialTab);
+  const setActiveTab = useCallback(
+    (nextTab: SecretsTab) => {
+      setActiveTabState(nextTab);
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          if (nextTab === "secrets") next.delete("tab");
+          else next.set("tab", nextTab);
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
   useEffect(() => {
-    if ((activeTab === "vaults" && hideVaultsTab) || (activeTab === "proposals" && hideProposalsTab)) {
-      setActiveTab("secrets");
+    if (
+      tabParam === "my-secrets" ||
+      (tabParam === "vaults" && !hideVaultsTab) ||
+      (tabParam === "proposals" && !hideProposalsTab)
+    ) {
+      setActiveTabState(tabParam);
+    } else {
+      setActiveTabState("secrets");
+      if (tabParam !== null) {
+        setSearchParams(
+          (prev) => {
+            if (!prev.has("tab")) return prev;
+            const next = new URLSearchParams(prev);
+            next.delete("tab");
+            return next;
+          },
+          { replace: true },
+        );
+      }
     }
-  }, [activeTab, hideVaultsTab, hideProposalsTab]);
+  }, [tabParam, hideVaultsTab, hideProposalsTab, setSearchParams]);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<SecretStatusFilter>("current");
   const [managedOpen, setManagedOpen] = useState(false);
   const [openManagedGroups, setOpenManagedGroups] = useState<ReadonlySet<string>>(() => new Set());
   const [providerFilter, setProviderFilter] = useState<SecretProvider | "all">("all");
   const [providedByFilter, setProvidedByFilter] = useState<ProvidedByFilter>("all");
-  const [searchParams, setSearchParams] = useSearchParams();
   // The detail sheet is deep-linkable: `?secret=<id>` /
   // `?definition=<id>` are the source of truth for the current selection, so
   // every open secret has a shareable URL and Back closes the sheet.
@@ -870,7 +912,7 @@ export function Secrets() {
       ? queryKeys.secrets.proposals(selectedCompanyId, "pending")
       : ["secret-proposals", "__disabled__"],
     queryFn: () => secretsApi.listProposals(selectedCompanyId!, "pending"),
-    enabled: Boolean(selectedCompanyId) && !hideProposalsTab,
+    enabled: Boolean(selectedCompanyId),
     ...SECRETS_READ_QUERY_OPTIONS,
   });
 
@@ -2262,77 +2304,89 @@ export function Secrets() {
         onValueChange={(value) => setActiveTab(value as SecretsTab)}
         className="flex flex-1 flex-col gap-4"
       >
-        <PageTabBar
-          items={[
-            { value: "secrets", label: "Secrets" },
-            { value: "my-secrets", label: "My secrets" },
-            ...(hideVaultsTab ? [] : [{ value: "vaults", label: "Vaults" }]),
-            ...(hideProposalsTab
-              ? []
-              : [
-                  {
-                    value: "proposals",
-                    label: (
-                      <span className="inline-flex items-center gap-1.5">
-                        Proposals
-                        {pendingProposalCount > 0 ? (
-                          <Badge
-                            variant="outline"
-                            className={`h-4 min-w-4 justify-center rounded-full ${uiStyle("border-amber-500/40 bg-amber-500/10 px-1 text-(length:--text-nano) font-medium text-amber-700 dark:text-amber-300", "border-warning/30 bg-warning-surface px-1 text-(length:--text-nano) font-medium text-warning")}`}
-                          >
-                            {pendingProposalCount}
-                          </Badge>
-                        ) : null}
-                      </span>
-                    ),
-                  },
-                ]),
-          ]}
-          align="start"
-          value={activeTab}
-          onValueChange={(value) => setActiveTab(value as SecretsTab)}
-        />
+        <div
+          data-canonical-toolbar="secrets"
+          role="toolbar"
+          aria-label="Secrets controls"
+          className="flex flex-wrap items-center justify-between gap-2"
+        >
+          <PageTabBar
+            items={[
+              { value: "secrets", label: "Secrets" },
+              { value: "my-secrets", label: "My secrets" },
+              ...(hideVaultsTab ? [] : [{ value: "vaults", label: "Vaults" }]),
+              ...(hideProposalsTab
+                ? []
+                : [
+                    {
+                      value: "proposals",
+                      label: (
+                        <span className="inline-flex items-center gap-1.5">
+                          Proposals
+                          {pendingProposalCount > 0 ? (
+                            <Badge
+                              variant="outline"
+                              className={`h-4 min-w-4 justify-center rounded-full ${uiStyle("border-amber-500/40 bg-amber-500/10 px-1 text-(length:--text-nano) font-medium text-amber-700 dark:text-amber-300", "border-warning/30 bg-warning-surface px-1 text-(length:--text-nano) font-medium text-warning")}`}
+                            >
+                              {pendingProposalCount}
+                            </Badge>
+                          ) : null}
+                        </span>
+                      ),
+                    },
+                  ]),
+            ]}
+            align="start"
+            value={activeTab}
+            onValueChange={(value) => setActiveTab(value as SecretsTab)}
+          />
+          {activeTab === "secrets" ? (
+            <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+              <ToolbarSearch
+                expandable
+                query={search}
+                onQueryChange={setSearch}
+                label="Search secrets"
+                placeholder="Search all secrets"
+                pageSearchTarget
+              />
+              <SecretsFiltersPopover
+                statusFilter={statusFilter}
+                providerFilter={providerFilter}
+                providedByFilter={providedByFilter}
+                providers={providers}
+                onStatusChange={setStatusFilter}
+                onProviderChange={setProviderFilter}
+                onProvidedByChange={setProvidedByFilter}
+              />
+            </div>
+          ) : null}
+        </div>
 
         <TabsContent value="secrets" className="flex flex-col gap-3">
-          <div data-canonical-toolbar="secrets" role="toolbar" aria-label="Secrets controls" className="flex flex-wrap items-center gap-2">
-            {uiRefresh ? (
-              <ToolbarSearch query={search} onQueryChange={setSearch} label="Search secrets" placeholder="Search all secrets" pageSearchTarget />
-            ) : (
-              <div className="relative w-full sm:w-64 md:w-80">
-                <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-                <Input
-                  value={search}
-                  onChange={(event) => setSearch(event.target.value)}
-                  placeholder="Search all secrets"
-                  className="pl-7 text-xs sm:text-sm"
-                  aria-label="Search secrets"
-                  data-page-search-target="true"
-                />
-              </div>
-            )}
-            <SecretsFiltersPopover
-              statusFilter={statusFilter}
-              providerFilter={providerFilter}
-              providedByFilter={providedByFilter}
-              providers={providers}
-              onStatusChange={setStatusFilter}
-              onProviderChange={setProviderFilter}
-              onProvidedByChange={setProvidedByFilter}
+          {filterChips.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {filterChips.map((chip) => (
+                <span key={chip.label} className="inline-flex h-8 items-center gap-1 rounded-md bg-accent pl-2.5 pr-1 text-sm">
+                  {chip.label}
+                  <button
+                    type="button"
+                    className="rounded-sm p-0.5 text-muted-foreground hover:text-foreground"
+                    aria-label={`Remove filter ${chip.label}`}
+                    onClick={chip.clear}
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          ) : null}
+          {selectedCompanyId ? (
+            <CompanySuggestedSecretsCard
+              companyId={selectedCompanyId}
+              companyPrefix={selectedCompany?.issuePrefix ?? null}
             />
-            {filterChips.map((chip) => (
-              <span key={chip.label} className="inline-flex h-8 items-center gap-1 rounded-md bg-accent pl-2.5 pr-1 text-sm">
-                {chip.label}
-                <button
-                  type="button"
-                  className="rounded-sm p-0.5 text-muted-foreground hover:text-foreground"
-                  aria-label={`Remove filter ${chip.label}`}
-                  onClick={chip.clear}
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </span>
-            ))}
-          </div>
+          ) : null}
           {newFolderOpen && showFolderView ? (
             <div className="flex flex-wrap items-start gap-2" role="group" aria-label="Create folder">
               <div className="min-w-48 flex-1 sm:max-w-80">
@@ -3677,11 +3731,32 @@ function SecretsFiltersPopover({
   onProviderChange: (value: SecretProvider | "all") => void;
   onProvidedByChange: (value: ProvidedByFilter) => void;
 }) {
+  const activeFilterCount =
+    (statusFilter !== "current" ? 1 : 0) +
+    (providerFilter !== "all" ? 1 : 0) +
+    (providedByFilter !== "all" ? 1 : 0);
+
   return (
     <Popover>
       <PopoverTrigger asChild>
-        <Button variant="outline" size="sm">
-          <Filter className="mr-1 h-3.5 w-3.5" /> Filter
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="relative shrink-0"
+          title={activeFilterCount > 0 ? `Filters: ${activeFilterCount}` : "Filter"}
+          aria-label={activeFilterCount > 0 ? `Filter secrets (${activeFilterCount})` : "Filter secrets"}
+          data-active={activeFilterCount > 0 || undefined}
+        >
+          <Filter className="h-3.5 w-3.5" aria-hidden="true" />
+          {activeFilterCount > 0 ? (
+            <span
+              aria-hidden="true"
+              className={`absolute -right-1 -top-1 ${uiStyle("flex size-3.5 items-center justify-center rounded-full bg-primary text-(length:--text-nano) font-semibold text-primary-foreground", "count-badge count-compact count-filter")}`}
+            >
+              {activeFilterCount}
+            </span>
+          ) : null}
         </Button>
       </PopoverTrigger>
       <PopoverContent align="start" className="flex w-64 flex-col gap-4 p-3">

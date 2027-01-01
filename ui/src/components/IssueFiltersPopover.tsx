@@ -32,6 +32,7 @@ import { externalObjectStatusIcon } from "../lib/status-colors";
 import { formatAssigneeUserLabel } from "../lib/assignees";
 import type { InboxApprovalFilter, InboxCategoryFilter } from "../lib/inbox";
 import { cn } from "../lib/utils";
+import { AgentAvatar, type AvatarAgent } from "./AgentAvatar";
 import { IssueFilterPanel } from "./IssueFilterPanel";
 import { IssueUpdatedRangeInputs } from "./IssueUpdatedRangeInputs";
 import { FlyoutAppearanceProvider } from "./ui/flyout";
@@ -39,6 +40,8 @@ import { FlyoutAppearanceProvider } from "./ui/flyout";
 type AgentOption = {
   id: string;
   name: string;
+  appearance?: AvatarAgent["appearance"];
+  avatarUrl?: AvatarAgent["avatarUrl"];
 };
 
 type ProjectOption = {
@@ -119,6 +122,7 @@ export function IssueFiltersPopover({
   enableLiveRunsFilter = true,
   enableAgentCreatedVisibilityFilter = false,
   enableRoutineTasksFilter = false,
+  hideProjectFilter = false,
   buttonVariant = "ghost",
   iconOnly = false,
   creators,
@@ -136,6 +140,7 @@ export function IssueFiltersPopover({
   enableLiveRunsFilter?: boolean;
   enableAgentCreatedVisibilityFilter?: boolean;
   enableRoutineTasksFilter?: boolean;
+  hideProjectFilter?: boolean;
   buttonVariant?: "ghost" | "outline";
   iconOnly?: boolean;
   creators?: CreatorOption[];
@@ -151,6 +156,10 @@ export function IssueFiltersPopover({
   const visibleAgents = useMemo(
     () => searchIssueFilterOptions(agents, assigneeSearch, (option) => option.name),
     [agents, assigneeSearch],
+  );
+  const participantAgent = useMemo(
+    () => (state.participantAgentId ? agents?.find((agent) => agent.id === state.participantAgentId) : undefined),
+    [agents, state.participantAgentId],
   );
   const visibleProjects = useMemo(
     () => searchIssueFilterOptions(projects, projectSearch, (option) => option.name),
@@ -227,7 +236,7 @@ export function IssueFiltersPopover({
           ? "w-(--sz-calc-10) max-h-(--sz-calc-9) overflow-y-auto overscroll-contain p-0"
           : "w-(--sz-calc-10) p-0"}
       >
-        {refreshed ? <IssueFilterPanel enableLiveRunsFilter={enableLiveRunsFilter} enableAgentCreatedVisibilityFilter={enableAgentCreatedVisibilityFilter} enableRoutineTasksFilter={enableRoutineTasksFilter} state={state} onChange={onChange} activeFilterCount={activeFilterCount} agents={agents} projects={projects} labels={labels} creators={creators} currentUserId={currentUserId} onClear={clearFilters} /> : <div className="space-y-3 p-3">
+        {refreshed ? <IssueFilterPanel enableLiveRunsFilter={enableLiveRunsFilter} enableAgentCreatedVisibilityFilter={enableAgentCreatedVisibilityFilter} enableRoutineTasksFilter={enableRoutineTasksFilter} hideProjectFilter={hideProjectFilter} state={state} onChange={onChange} activeFilterCount={activeFilterCount} agents={agents} projects={projects} labels={labels} creators={creators} currentUserId={currentUserId} onClear={clearFilters} /> : <div className="space-y-3 p-3">
           <div className="flex items-center justify-between">
             <span className="text-sm font-medium">Filters</span>
             {activeFilterCount > 0 ? (
@@ -392,6 +401,20 @@ export function IssueFiltersPopover({
             </div>
 
             <div className="min-w-0 space-y-3">
+              {state.participantAgentId ? (
+                <div className="space-y-1" data-filter-options="participant-agent">
+                  <span className="text-xs text-muted-foreground">Agent</span>
+                  <label className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1 hover:bg-accent/50">
+                    <Checkbox
+                      checked
+                      onCheckedChange={() => onChange({ participantAgentId: null })}
+                    />
+                    {participantAgent ? <AgentAvatar agent={participantAgent} size={16} /> : <Bot className="h-3.5 w-3.5 text-muted-foreground" />}
+                    <span className="truncate text-sm">{participantAgent?.name ?? "Selected agent"}</span>
+                  </label>
+                </div>
+              ) : null}
+
               <div className="space-y-1">
                 <span className="text-xs text-muted-foreground">Responsible</span>
                 {streamlined && (agents?.length ?? 0) + (currentUserId ? 2 : 1) > SEARCHABLE_FILTER_THRESHOLD ? (

@@ -206,3 +206,27 @@ The service worker's offline cache accepts only same-origin, hashed build assets
 under `/assets/`. It does not store or replay application HTML, extension routes
 or API data. This policy remains in effect after worker restarts and does not read
 the arbitrary-response caches created by older workers.
+
+## Optional span catalog
+
+An image operator can review and ship this field under `paperclipPlugin`
+in the plugin's package.json before computing the bundle digest.
+
+```json
+"spanCatalog": { "names": ["cache.read"], "operations": ["lookup"] }
+```
+
+For the distribution key `widget`, a worker sends `plugin.ext.cache.read`
+and the host exports `plugin.ext.widget.cache.read`. The worker can also
+set `plugin.operation` to `lookup` on an existing span. Both lists are
+required and may be empty. Each accepts up to 32 distinct entries of up
+to 64 ASCII characters. Use lowercase letters, digits and hyphens in each
+dot-separated segment. Start each segment with a letter. The unique
+distribution key must be one such segment of at most 64 characters.
+
+Use fixed terms only. Exclude identifiers, secrets and customer data.
+Only the matching plugin and version can use the verified declaration.
+Invalid or missing declarations leave the existing filters in place.
+Unknown names still become `sandbox.daytona.other`. The host drops
+unknown operations. Custom names confer no linked timing privileges.
+Remove the field and rebuild the image to withdraw the declaration.

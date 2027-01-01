@@ -11,6 +11,7 @@ import {
 } from "@paperclipai/db";
 import type { CompanyStatus, CompanyStopStatus, PauseReason } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
+import { finishRunTrace } from "../task-run-trace.js";
 import { logger } from "../middleware/logger.js";
 import { fenceActiveCompanyAgentStopsInTransaction } from "./agent-lifecycle.js";
 import { logActivity } from "./activity-log.js";
@@ -23,7 +24,6 @@ import { notifyExternalObjectRefresh } from "./external-object-refresh-notificat
 import { notifyGitHubCompanyChange } from "./github-connection-notifications.js";
 import { notifyCompanyRetentionWork } from "./retention-work-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 
@@ -190,6 +190,13 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
   };
 }
 
+const cancelledRunFields = {
+  id: heartbeatRuns.id,
+  status: heartbeatRuns.status,
+  createdAt: heartbeatRuns.createdAt,
+  finishedAt: heartbeatRuns.finishedAt,
+};
+
 export async function emergencyStopCompany(
   db: Db,
   companyId: string,
@@ -226,7 +233,6 @@ export async function emergencyStopCompany(
     await notifyExternalObjectRefresh(tx, companyId);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.routineSchedules);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-    await notifyStatusCardIssueChange(tx, companyId);
     await notifyCompanyRetentionWork(tx, companyId);
     await notifyChatInboundWakeNotices(tx, { companyId });
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle, companyId);
@@ -273,8 +279,8 @@ export async function emergencyStopCompany(
         ),
       );
 
-    if (!deps.cancelRun && runsToCancel.length > 0) {
-      await tx
+    const cancelled = !deps.cancelRun && runsToCancel.length > 0
+      ? await tx
         .update(heartbeatRuns)
         .set({
           status: "cancelled",
@@ -289,8 +295,9 @@ export async function emergencyStopCompany(
             inArray(heartbeatRuns.id, runsToCancel.map((row) => row.id)),
             inArray(heartbeatRuns.status, ["queued", "scheduled_retry", "running"]),
           ),
-        );
-    }
+        )
+        .returning(cancelledRunFields)
+      : [];
 
     // Request provider shutdown for active browser_use_sessions via the browser
     // worker (never overwrite provider-backed sessions to terminal without
@@ -385,17 +392,18 @@ export async function emergencyStopCompany(
       },
     });
 
-    return { runsToCancel, activeLeases };
+    return { runsToCancel, activeLeases, cancelled };
   });
 
   // Post-commit external cancellation & lease teardown (never hold DB locks across provider I/O).
+  for (const run of captured.cancelled) finishRunTrace(run);
   if (deps.cancelRun) {
     for (const run of captured.runsToCancel) {
       try {
         await deps.cancelRun(run.id, stopMessage, { errorCode: "company_emergency_stop" });
       } catch (error) {
         logger.warn({ err: error, companyId, runId: run.id }, "Emergency STOP run cancellation failed; falling back to direct DB cancellation");
-        await db
+        const [cancelled] = await db
           .update(heartbeatRuns)
           .set({
             status: "cancelled",
@@ -410,7 +418,9 @@ export async function emergencyStopCompany(
               eq(heartbeatRuns.companyId, companyId),
               inArray(heartbeatRuns.status, ["queued", "scheduled_retry", "running"]),
             ),
-          );
+          )
+          .returning(cancelledRunFields);
+        if (cancelled) finishRunTrace(cancelled);
       }
     }
   }
@@ -471,7 +481,6 @@ export async function emergencyResumeCompany(
     await notifyExternalObjectRefresh(tx, companyId);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.routineSchedules);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-    await notifyStatusCardIssueChange(tx, companyId);
     await notifyCompanyRetentionWork(tx, companyId);
     await notifyChatInboundWakeNotices(tx, { companyId });
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle, companyId);

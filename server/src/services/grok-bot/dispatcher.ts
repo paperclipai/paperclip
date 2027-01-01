@@ -71,6 +71,7 @@ export function createGrokRoutineDispatcher(db: Db, isBackgroundWorkEnabled: () 
       run: tick,
       next: async () => enabled && (await prepared().limit(1)).length > 0 ? Date.now() : null,
       canRun: isBackgroundWorkEnabled,
+      bypassConcurrencyLimit: true,
       retryMs: 1000,
     }),
   };

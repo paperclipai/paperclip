@@ -25,6 +25,7 @@ pub const MUSE_PROVIDER_STATE_FILE: &str = "muse-provider-state.json";
 pub enum ExternalProviderCodec {
     Dot,
     Grok,
+    Duet,
     Muse,
 }
 impl ExternalProviderCodec {
@@ -32,25 +33,40 @@ impl ExternalProviderCodec {
         match self {
             Self::Dot => "openai_dot",
             Self::Grok => "grok_bot",
+            Self::Duet => "claude_duet",
             Self::Muse => "muse",
         }
     }
     fn label(self) -> &'static str {
         match self {
-            Self::Dot | Self::Grok => "Dot",
+            Self::Dot => "Dot",
+            Self::Grok => "Grok Bot",
+            Self::Duet => "Claude Duet",
             Self::Muse => "Muse",
         }
     }
     fn assignment_expired_code(self) -> &'static str {
         match self {
-            Self::Dot | Self::Grok => "dot_assignment_expired",
+            Self::Dot | Self::Grok | Self::Duet => "dot_assignment_expired",
             Self::Muse => "muse_assignment_expired",
         }
+    }
+    fn assignment_expired_message(self, accepted: bool) -> String {
+        let provider = self.label();
+        if accepted {
+            return format!("{provider} accepted this assignment. The time limit expired. Check for ongoing work before retrying.");
+        }
+        let next_step = match self {
+            Self::Duet => "For a new assignment, send the pickup prompt in Claude Duet.",
+            _ => "Check the agent's connection in Runtime settings.",
+        };
+        format!("This assignment expired before {provider} accepted it. {next_step}")
     }
     fn driver(self) -> &'static str {
         match self {
             Self::Dot => "openai_dot_mcp",
             Self::Grok => "grok_bot_mcp",
+            Self::Duet => "claude_duet_mcp",
             Self::Muse => "muse_external",
         }
     }
@@ -58,24 +74,25 @@ impl ExternalProviderCodec {
         match self {
             Self::Dot => "dot-mcp-v1",
             Self::Grok => "grok-bot-mcp-v1",
+            Self::Duet => "claude-duet-mcp-v1",
             Self::Muse => "muse-v1",
         }
     }
     fn file(self) -> &'static str {
         match self {
-            Self::Dot | Self::Grok => DOT_PROVIDER_STATE_FILE,
+            Self::Dot | Self::Grok | Self::Duet => DOT_PROVIDER_STATE_FILE,
             Self::Muse => MUSE_PROVIDER_STATE_FILE,
         }
     }
     fn schema(self) -> &'static str {
         match self {
-            Self::Dot | Self::Grok => SCHEMA,
+            Self::Dot | Self::Grok | Self::Duet => SCHEMA,
             Self::Muse => "paperclip.runner.muse-provider-state.v1",
         }
     }
     fn event_prefix(self) -> &'static str {
         match self {
-            Self::Dot | Self::Grok => "dot_",
+            Self::Dot | Self::Grok | Self::Duet => "dot_",
             Self::Muse => "muse_",
         }
     }
@@ -120,7 +137,7 @@ struct Operation {
     input: Value,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Receipt {
     operation: Operation,
@@ -133,7 +150,7 @@ impl Receipt {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RuntimeInput {
     request: Value,
@@ -141,7 +158,7 @@ struct RuntimeInput {
     input_digest: Option<String>,
     consumed: bool,
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct State {
     schema: String,
@@ -246,6 +263,7 @@ impl State {
         match self.descriptor.kind.as_str() {
             "openai_dot" => Ok(ExternalProviderCodec::Dot),
             "grok_bot" => Ok(ExternalProviderCodec::Grok),
+            "claude_duet" => Ok(ExternalProviderCodec::Duet),
             "muse" => Ok(ExternalProviderCodec::Muse),
             _ => Err(invalid("external provider kind is invalid")),
         }
@@ -300,7 +318,11 @@ impl State {
             }
             previous = n;
         }
-        if codec == ExternalProviderCodec::Dot && !self.runtime_inputs.is_empty() {
+        if matches!(
+            codec,
+            ExternalProviderCodec::Dot | ExternalProviderCodec::Duet
+        ) && !self.runtime_inputs.is_empty()
+        {
             return Err(invalid("Dot cannot recover runtime input"));
         }
         if self.runtime_inputs.len() > 256 {
@@ -422,8 +444,11 @@ impl State {
             "commentary"
         };
         // Core selects the final chat reply by kind and channel. Emit one
-        // canonical item for new Grok messages, preserving prior event receipts.
-        let payload = if self.codec()? == ExternalProviderCodec::Grok {
+        // canonical item for new Grok, Duet and Muse messages, preserving prior event receipts.
+        let payload = if matches!(
+            self.codec()?,
+            ExternalProviderCodec::Grok | ExternalProviderCodec::Duet | ExternalProviderCodec::Muse
+        ) {
             json!({
                 "provider": self.descriptor.kind, "itemId": id, "kind": "agentMessage",
                 "status": "completed", "channel": if final_answer { "final" } else { "progress" },
@@ -484,6 +509,7 @@ pub struct ExternalCommandExecutor {
     restored: bool,
     codec: ExternalProviderCodec,
     recover_external_bot: bool,
+    retained_output_command_seq: Option<u64>,
 }
 
 impl ExternalCommandExecutor {
@@ -504,6 +530,7 @@ impl ExternalCommandExecutor {
             restored: false,
             codec,
             recover_external_bot: false,
+            retained_output_command_seq: None,
         }
     }
 
@@ -538,7 +565,9 @@ impl ExternalCommandExecutor {
                 && !(self.recover_external_bot
                     && matches!(
                         saved_codec,
-                        ExternalProviderCodec::Dot | ExternalProviderCodec::Grok
+                        ExternalProviderCodec::Dot
+                            | ExternalProviderCodec::Grok
+                            | ExternalProviderCodec::Duet
                     ))
             {
                 return Err(invalid("external checkpoint provider mismatch"));
@@ -1066,7 +1095,17 @@ impl CommandExecutor for ExternalCommandExecutor {
         self.restore()?;
         let prior = self.state.clone();
         let outcome = self.execute_inner(command).and_then(|result| {
-            self.save()?;
+            if self.state != prior {
+                self.save()?;
+                let previous_len = prior.as_ref().map_or(0, |state| state.events.len());
+                if self
+                    .state
+                    .as_ref()
+                    .is_some_and(|state| state.events.len() > previous_len)
+                {
+                    self.retained_output_command_seq = Some(command.controller_seq);
+                }
+            }
             Ok(CommandExecution::result(result))
         });
         if outcome.is_err() {
@@ -1076,6 +1115,10 @@ impl CommandExecutor for ExternalCommandExecutor {
     }
     fn rotate_authority(&mut self, config: &DurableRunnerConfig) {
         self.config = config.clone();
+        self.retained_output_command_seq = None;
+    }
+    fn retained_output_command_seq(&self) -> Option<u64> {
+        self.retained_output_command_seq
     }
     fn poll_events(&mut self) -> Result<Vec<PolledEvent>, DurableRunnerError> {
         self.restore()?;
@@ -1087,12 +1130,13 @@ impl CommandExecutor for ExternalCommandExecutor {
         if expired {
             let prior = self.state.clone();
             let s = self.state.as_mut().unwrap();
+            let accepted = s.lifecycle == "running";
             s.lifecycle = "fenced".to_owned();
             let expiry = (|| -> Result<(), DurableRunnerError> {
                 s.tools.settle_turn("authority_expired").map_err(|e| invalid(e.to_string()))?;
                 s.push("external_provider.dispatch_requested", json!({"binding":s.binding(),"kind":"authority_revoked","reason":"authority_expired","externalStopConfirmed":false}))?;
                 let codec = s.codec()?;
-                s.push("turn.failed", json!({"provider":s.descriptor.kind,"providerTurnId":s.turn_id,"error":{"code":codec.assignment_expired_code(),"message":format!("{} assignment acceptance or execution authority expired.", codec.label())}}))?;
+                s.push("turn.failed", json!({"provider":s.descriptor.kind,"providerTurnId":s.turn_id,"error":{"code":codec.assignment_expired_code(),"message":codec.assignment_expired_message(accepted)}}))?;
                 s.push("run.terminal", json!({"schema":"paperclip.prp.terminal.v1","turnTerminalState":"failed","runTerminalState":"failed","reportedWorkDisposition":"needs_review"}))?;
                 Ok(())
             })().and_then(|_| self.save());
@@ -1129,6 +1173,9 @@ impl CommandExecutor for ExternalCommandExecutor {
             ));
         }
         s.events.drain(..count);
+        if s.events.is_empty() {
+            self.retained_output_command_seq = None;
+        }
         self.save()
     }
     fn can_reconcile_result_delivery(&mut self) -> Result<bool, DurableRunnerError> {
@@ -1249,6 +1296,40 @@ mod tests {
         );
         call(&mut executor, "session.open", json!({}));
         executor
+    }
+
+    #[test]
+    fn retained_command_output_hint_tracks_only_newly_saved_events() {
+        for codec in [
+            ExternalProviderCodec::Dot,
+            ExternalProviderCodec::Grok,
+            ExternalProviderCodec::Muse,
+            ExternalProviderCodec::Duet,
+        ] {
+            let dir = TestDirectory::new();
+            let mut executor = open_codec(dir.path(), codec);
+            assert_eq!(executor.retained_output_command_seq(), Some(1));
+            let mut start = command("turn.start", json!({"text":"Save a report"}));
+            start.controller_seq = 2;
+            executor.execute(&start).unwrap();
+            assert_eq!(executor.retained_output_command_seq(), Some(2));
+            start.controller_seq = 3;
+            executor.execute(&start).unwrap();
+            assert_eq!(executor.retained_output_command_seq(), Some(2));
+            executor.acknowledge_events(1).unwrap();
+            assert_eq!(executor.retained_output_command_seq(), Some(2));
+            drop(executor);
+
+            let mut restored =
+                ExternalCommandExecutor::with_codec(dir.path(), &config(dir.path()), codec);
+            assert_eq!(restored.poll_events().unwrap().len(), 1);
+            assert_eq!(restored.retained_output_command_seq(), None);
+            accept(&mut restored);
+            assert_eq!(restored.retained_output_command_seq(), Some(1));
+            let count = restored.poll_events().unwrap().len();
+            restored.acknowledge_events(count).unwrap();
+            assert_eq!(restored.retained_output_command_seq(), None);
+        }
     }
 
     #[test]
@@ -1422,17 +1503,28 @@ mod tests {
 
     #[test]
     fn grok_identity_survives_recovery_and_revocation_without_claiming_remote_termination() {
+        verify_external_identity(ExternalProviderCodec::Grok, "grok_bot", "grok_bot_mcp");
+    }
+    #[test]
+    fn duet_identity_survives_recovery_and_revocation_without_claiming_remote_termination() {
+        verify_external_identity(
+            ExternalProviderCodec::Duet,
+            "claude_duet",
+            "claude_duet_mcp",
+        );
+    }
+    fn verify_external_identity(codec: ExternalProviderCodec, provider: &str, driver: &str) {
         let dir = TestDirectory::new();
-        let mut executor = prepared_codec(dir.path(), ExternalProviderCodec::Grok);
+        let mut executor = prepared_codec(dir.path(), codec);
         let events = executor.poll_events().unwrap();
         assert!(events.iter().any(|e| e.event_type == "session.started"
-            && e.payload["provider"] == "grok_bot"
-            && e.payload["driver"] == "grok_bot_mcp"));
+            && e.payload["provider"] == provider
+            && e.payload["driver"] == driver));
         accept(&mut executor);
         let progress = operation(
             "progress-1",
             "progress",
-            json!({"text":"Synthetic Grok progress"}),
+            json!({"text":"Synthetic progress"}),
         );
         let result = call(
             &mut executor,
@@ -1454,10 +1546,10 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].payload["kind"], "agentMessage");
         assert_eq!(messages[0].payload["channel"], "progress");
-        assert_eq!(messages[0].payload["text"], "Synthetic Grok progress");
+        assert_eq!(messages[0].payload["text"], "Synthetic progress");
         let snapshot = call(&mut recovered, "session.snapshot", json!({}));
-        assert_eq!(snapshot["provider"], "grok_bot");
-        assert_eq!(snapshot["driver"], "grok_bot_mcp");
+        assert_eq!(snapshot["provider"], provider);
+        assert_eq!(snapshot["driver"], driver);
         let state = recovered.state.as_ref().unwrap();
         let mut descriptor = serde_json::to_value(&state.descriptor).unwrap();
         descriptor["kind"] = json!("openai_dot");
@@ -1483,6 +1575,56 @@ mod tests {
                 operation("late", "progress", json!({"text":"late"}))
             ))
             .is_err());
+    }
+    #[test]
+    fn muse_progress_and_final_messages_use_the_canonical_chat_shape() {
+        let dir = TestDirectory::new();
+        let mut executor = prepared_codec(dir.path(), ExternalProviderCodec::Muse);
+        accept(&mut executor);
+        call(
+            &mut executor,
+            "external_provider.operation",
+            operation(
+                "progress-1",
+                "progress",
+                json!({"text":"Synthetic Muse progress"}),
+            ),
+        );
+        let result = json!({"schema":"paperclip.run_result.v1","reportedWorkDisposition":"done","summary":"Synthetic Muse final",
+            "completionClaim":{"contractRevision":"contract-1","objectiveSatisfied":true,"criteria":[{"criterionId":"criterion-1","status":"satisfied","evidenceRefs":[]}],"remainingWork":[]},
+            "evidence":[],"verification":[],"attentionRequests":[],"artifacts":[]});
+        call(
+            &mut executor,
+            "external_provider.operation",
+            operation(
+                "completion-1",
+                "tool",
+                json!({"name":"paperclip_finish","arguments":result}),
+            ),
+        );
+        call(
+            &mut executor,
+            "semantic_tool.result",
+            json!({"callId":"completion-1","operationId":"paperclip_finish","result":{"accepted":true},"isError":false}),
+        );
+        call(
+            &mut executor,
+            "external_provider.operation",
+            operation("finish-1", "finish", json!({"result":result})),
+        );
+        let messages: Vec<_> = executor
+            .poll_events()
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.event_type == "item.completed")
+            .collect();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].payload["kind"], "agentMessage");
+        assert_eq!(messages[0].payload["channel"], "progress");
+        assert_eq!(messages[0].payload["text"], "Synthetic Muse progress");
+        assert_eq!(messages[1].payload["kind"], "agentMessage");
+        assert_eq!(messages[1].payload["channel"], "final");
+        assert_eq!(messages[1].payload["text"], "Synthetic Muse final");
     }
 
     #[test]
@@ -1747,7 +1889,7 @@ mod tests {
     fn assert_assignment_expiry_provider(
         codec: ExternalProviderCodec,
         expected_code: &str,
-        expected_message: &str,
+        provider_name: &str,
     ) {
         for running in [false, true] {
             let dir = TestDirectory::new();
@@ -1767,6 +1909,13 @@ mod tests {
                 .filter(|event| event.event_type == "turn.failed")
                 .collect();
             assert_eq!(failed.len(), 1);
+            let expected_message = if running {
+                format!("{provider_name} accepted this assignment. The time limit expired. Check for ongoing work before retrying.")
+            } else if codec == ExternalProviderCodec::Duet {
+                "This assignment expired before Claude Duet accepted it. For a new assignment, send the pickup prompt in Claude Duet.".to_owned()
+            } else {
+                format!("This assignment expired before {provider_name} accepted it. Check the agent's connection in Runtime settings.")
+            };
             assert_eq!(
                 failed[0].payload,
                 json!({"provider":codec.kind(),"providerTurnId":"turn-1", "error":{
@@ -1807,20 +1956,12 @@ mod tests {
         }
     }
     #[test]
-    fn muse_assignment_expiry_reports_muse_and_preserves_durable_fence() {
-        assert_assignment_expiry_provider(
-            ExternalProviderCodec::Muse,
-            "muse_assignment_expired",
-            "Muse assignment acceptance or execution authority expired.",
-        );
-    }
-    #[test]
-    fn dot_assignment_expiry_preserves_exact_existing_error_and_durable_fence() {
-        assert_assignment_expiry_provider(
-            ExternalProviderCodec::Dot,
-            "dot_assignment_expired",
-            "Dot assignment acceptance or execution authority expired.",
-        );
+    fn assignment_expiry_reports_the_provider_and_phase_and_preserves_the_fence() {
+        use ExternalProviderCodec::*;
+        assert_assignment_expiry_provider(Dot, "dot_assignment_expired", "Dot");
+        assert_assignment_expiry_provider(Grok, "dot_assignment_expired", "Grok Bot");
+        assert_assignment_expiry_provider(Duet, "dot_assignment_expired", "Claude Duet");
+        assert_assignment_expiry_provider(Muse, "muse_assignment_expired", "Muse");
     }
     fn assert_assignment_authority_errors(codec: ExternalProviderCodec, expected_label: &str) {
         for condition in ["fenced", "expired", "accept_deadline"] {
@@ -1860,6 +2001,14 @@ mod tests {
     #[test]
     fn dot_assignment_rejections_preserve_exact_existing_text_and_no_effects() {
         assert_assignment_authority_errors(ExternalProviderCodec::Dot, "Dot");
+    }
+    #[test]
+    fn duet_assignment_rejections_name_duet_and_leave_no_receipt_or_event() {
+        assert_assignment_authority_errors(ExternalProviderCodec::Duet, "Claude Duet");
+    }
+    #[test]
+    fn grok_assignment_rejections_name_grok_and_leave_no_receipt_or_event() {
+        assert_assignment_authority_errors(ExternalProviderCodec::Grok, "Grok Bot");
     }
     fn muse_question() -> Value {
         json!({"schema":"paperclip.question_set.v1","questions":[{"id":"environment","prompt":"Which environment?","required":true,"answerMode":"single_select",
@@ -2162,6 +2311,26 @@ mod tests {
         assert!(dir.path().join(MUSE_PROVIDER_STATE_FILE).exists());
         assert!(!dir.path().join(DOT_PROVIDER_STATE_FILE).exists());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn muse_duplicate_operation_replay_does_not_rewrite_checkpoint() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = TestDirectory::new();
+        let mut muse = prepared_codec(dir.path(), ExternalProviderCodec::Muse);
+        accept(&mut muse);
+        let operation = operation("accept-once", "progress", json!({"text":"Muse is working"}));
+        let first = call(&mut muse, "external_provider.operation", operation.clone());
+        let checkpoint = dir.path().join(MUSE_PROVIDER_STATE_FILE);
+        let checkpoint_inode = fs::metadata(&checkpoint).unwrap().ino();
+
+        let replay = call(&mut muse, "external_provider.operation", operation);
+
+        assert_eq!(replay, first);
+        assert_eq!(fs::metadata(checkpoint).unwrap().ino(), checkpoint_inode);
+    }
+
     #[test]
     fn dot_questions_stay_disabled_and_muse_fenced_answers_do_not_revive_authority() {
         let dot_dir = TestDirectory::new();

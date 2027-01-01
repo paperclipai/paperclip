@@ -2,6 +2,7 @@ import { z } from "zod";
 import { PROJECT_STATUSES, PROJECT_ICON_NAMES } from "../constants.js";
 import { envConfigSchema } from "./secret.js";
 import { trustAuthorizationPolicySchema } from "./trust-policy.js";
+import { PROJECT_ACCESS_SUBJECT_TYPES } from "../types/project.js";
 import { objectWithoutDefaults } from "./partial.js";
 
 export const projectDiscoverySchema = z.object({
@@ -48,10 +49,18 @@ export const projectWorkspaceRuntimeConfigSchema = z.object({
 const projectWorkspaceSourceTypeSchema = z.enum(["local_path", "git_repo", "remote_managed", "non_git_path"]);
 const projectWorkspaceVisibilitySchema = z.enum(["default", "advanced"]);
 
+const FULL_FOLDER_PATH = /^\s*(?:\/|[A-Za-z]:[\\/]|\\\\)/;
+const PAPERCLIP_CREATES_FOLDER = "If there is no existing folder or repository, omit workspace and Paperclip creates a folder for the work.";
+
+const projectWorkspaceFolderSchema = z.string().min(1).refine(
+  (value) => !hasText(value) || FULL_FOLDER_PATH.test(value),
+  `Workspace cwd must be a full path to an existing folder. ${PAPERCLIP_CREATES_FOLDER}`,
+);
+
 const projectWorkspaceFields = {
   name: z.string().min(1).optional(),
   sourceType: projectWorkspaceSourceTypeSchema.optional(),
-  cwd: z.string().min(1).optional().nullable(),
+  cwd: projectWorkspaceFolderSchema.optional().nullable(),
   repoUrl: z.string().url().optional().nullable(),
   repoRef: z.string().optional().nullable(),
   defaultRef: z.string().optional().nullable(),
@@ -94,7 +103,7 @@ function validateProjectWorkspace(value: Record<string, unknown>, ctx: z.Refinem
   }
   ctx.addIssue({
     code: z.ZodIssueCode.custom,
-    message: "Workspace requires at least one of cwd or repoUrl.",
+    message: `Workspace requires at least one of cwd or repoUrl. ${PAPERCLIP_CREATES_FOLDER}`,
     path: ["cwd"],
   });
 }
@@ -119,7 +128,8 @@ const projectFields = {
   goalIds: z.array(z.string().guid()).optional(),
   name: z.string().min(1),
   description: z.string().optional().nullable(),
-  visibility: z.enum(["open", "private"]).optional().default("open"),
+  visibility: z.enum(["open", "private"]).optional(),
+  ownerTeamId: z.string().guid().optional().nullable(),
   status: z.enum(PROJECT_STATUSES).optional().default("backlog"),
   leadAgentId: z.string().guid().optional().nullable(),
   // PAP-749 task 1d: the project's decision owner (a user). `null` clears it.
@@ -132,6 +142,31 @@ const projectFields = {
   archivedAt: z.string().datetime().optional().nullable(),
 };
 
+export const projectContextFileUploadSchema = z.object({
+  assetId: z.string().uuid(),
+  relativePath: z.string().trim().min(1).max(1000).optional().nullable(),
+  title: z.string().trim().min(1).max(500).optional().nullable(),
+}).strict();
+
+export const projectContextArtifactLinkSchema = z.object({
+  source: z.enum(["document", "attachment", "work_product"]),
+  sourceId: z.string().uuid(),
+  issueId: z.string().uuid(),
+  title: z.string().trim().min(1).max(500).optional().nullable(),
+  mediaKind: z.string().trim().min(1).max(64).optional().nullable(),
+  href: z.string().trim().min(1).max(2000).optional().nullable(),
+}).strict();
+
+export const projectContextInputSchema = z.object({
+  fileUploads: z.array(projectContextFileUploadSchema).max(200).optional(),
+  chatIssueIds: z.array(z.string().uuid()).max(100).optional(),
+  artifacts: z.array(projectContextArtifactLinkSchema).max(100).optional(),
+}).strict();
+
+export type ProjectContextFileUploadInput = z.infer<typeof projectContextFileUploadSchema>;
+export type ProjectContextArtifactLinkInput = z.infer<typeof projectContextArtifactLinkSchema>;
+export type ProjectContextInput = z.infer<typeof projectContextInputSchema>;
+
 export const createProjectSchema = z.object({
   idempotencyKey: z.string().trim().min(1).max(255).optional(),
   ...projectFields,
@@ -140,7 +175,10 @@ export const createProjectSchema = z.object({
   workspace: createProjectWorkspaceSchema.optional(),
   gitAuthorizationGrantId: z.string().uuid().optional(),
   repositoryIds: z.array(z.string().regex(/^\d+$/)).optional(),
+  defaultRepositoryId: z.string().regex(/^\d+$/).optional(),
+  repositoryRefs: z.record(z.string().regex(/^\d+$/), z.string().trim().min(1).max(255)).optional(),
   repositoryUrls: z.array(z.string().url().max(2000)).max(100).optional(),
+  context: projectContextInputSchema.optional(),
 });
 
 export type CreateProject = z.infer<typeof createProjectSchema>;
@@ -152,9 +190,21 @@ export const updateProjectSchema = objectWithoutDefaults(
 export type UpdateProject = z.infer<typeof updateProjectSchema>;
 
 export const addProjectAccessMemberSchema = z.object({
-  subjectType: z.enum(["user", "agent"]),
+  subjectType: z.enum(PROJECT_ACCESS_SUBJECT_TYPES),
   subjectId: z.string().min(1),
 });
+
+export const projectChatTimelineQuerySchema = z.object({
+  cursor: z.string().max(1000).optional(),
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+}).strict();
+
+export const createProjectChatMessageSchema = z.object({
+  body: z.string().trim().min(1).max(50_000),
+  clientRequestId: z.string().trim().min(1).max(200),
+}).strict();
+
+export type CreateProjectChatMessage = z.infer<typeof createProjectChatMessageSchema>;
 
 export type AddProjectAccessMember = z.infer<typeof addProjectAccessMemberSchema>;
 

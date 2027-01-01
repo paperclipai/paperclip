@@ -12,7 +12,7 @@ const meta = {
   component: RecordsStorybookHost,
   parameters: {
     layout: "fullscreen",
-    initialEntries: ["/PAP/records/aeo/search-queries"],
+    initialEntries: ["/PAP/databases/aeo/search-queries"],
     paperclip: {
       capabilities: ["records/table-and-board-views", "records/schema-and-relations"],
       status: "current",
@@ -76,7 +76,7 @@ export const InlineCellAndSearchInteraction: Story = {
     await canvas.findByText("open source AI agent orchestration");
 
     await userEvent.click(
-      canvas.getByRole("button", { name: "Toggle search records" }),
+      canvas.getByRole("button", { name: "Search records" }),
     );
     const searchInput = await canvas.findByRole("textbox", {
       name: "Search records",

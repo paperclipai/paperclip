@@ -12,3 +12,21 @@ export function adapterCatalogQueryOptions() {
     refetchOnWindowFocus: false,
   });
 }
+
+export function adapterAvailabilityQueryOptions(
+  companyId: string | null | undefined,
+  environmentId?: string | null,
+) {
+  const normalizedEnvironmentId = environmentId || null;
+  return queryOptions({
+    queryKey: queryKeys.adapters.availability(companyId ?? null, normalizedEnvironmentId),
+    queryFn: ({ signal }) =>
+      adaptersApi.list(
+        {
+          companyId: companyId!,
+          environmentId: normalizedEnvironmentId,
+        },
+        { signal },
+      ),
+  });
+}

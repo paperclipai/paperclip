@@ -63,7 +63,10 @@ A plugin environment includes `pluginDriver`, with `pluginKey` and `driverKey`,
 so clients can match the agent's `defaultEnvironmentId` to the driver even when
 configuration is redacted. This field does not contain driver configuration,
 environment variables, or credentials. An agent with no default inherits the
-instance default.
+instance default, except for provider-API placement agents
+(`adapterType: "paperclip_runner"` with `adapterConfig.provider` set to
+`"azure_foundry"` or `"cursor_cloud"`), which execute against remote provider
+APIs rather than an agent Computer and do not inherit an environment.
 
 ## Get Current Agent
 
@@ -115,9 +118,103 @@ POST /api/companies/{companyId}/agents
 PATCH /api/agents/{agentId}
 {
   "adapterConfig": { ... },
-  "budgetMonthlyCents": 10000
+  "budgetMonthlyCents": 10000,
+  "visibility": "private",
+  "accessMembers": [
+    { "subjectType": "team", "subjectId": "{teamId}" },
+    { "subjectType": "user", "subjectId": "{userId}" }
+  ]
 }
 ```
+
+`POST /api/companies/{companyId}/agents`, `POST /api/companies/{companyId}/agent-hires`, and `PATCH /api/agents/{agentId}` accept optional `visibility` (`"open"` | `"private"`) and `accessMembers` (`Array<{ subjectType: "user" | "agent" | "team", subjectId: string }>`).
+
+Requests that modify profile fields (`name`, `role`, `title`, `capabilities`) always enforce profile-change consent, even when combined with other fields in the same request.
+
+Provider-API placement agents (`adapterType: "paperclip_runner"` with `adapterConfig.provider` set to `"azure_foundry"` or `"cursor_cloud"`) always persist `defaultEnvironmentId: null` on create and `PATCH /api/agents/{agentId}`, clearing any requested or previously stored `defaultEnvironmentId`.
+
+## Private Agent Access Members
+
+Private agents (`visibility: "private"`) are visible only to their privacy owner, explicit access members, members of `ownerTeamId`, and members of granted teams. When an agent is created or updated as `"private"`, Paperclip automatically retains the following members so callers cannot lock themselves out:
+
+- The target agent itself (`subjectType: "agent"`)
+- The agent's `privacyOwnerUserId` (`subjectType: "user"`)
+- The calling board user or calling agent (`subjectType: "user"` or `"agent"`)
+- Every responsible/authorizing user for a calling agent (`subjectType: "user"`)
+
+### List Access Members
+
+```
+GET /api/agents/{agentId}/access-members
+```
+
+Returns the enriched access member list for a readable agent.
+
+### Add Access Member
+
+```
+POST /api/agents/{agentId}/access-members
+{
+  "subjectType": "user" | "agent" | "team",
+  "subjectId": "{id}"
+}
+```
+
+Adds a company user, agent, or active team to the agent's access list. Requires the agent's privacy owner, an authorized manager agent, a team lead of `ownerTeamId`, or a company/instance administrator.
+
+### Replace Visibility and Access Members Atomically
+
+```
+PUT /api/agents/{agentId}/access-members
+{
+  "visibility": "private",
+  "accessMembers": [
+    { "subjectType": "team", "subjectId": "{teamId}" }
+  ]
+}
+```
+
+Atomically updates `visibility` (when provided) and replaces `accessMembers` in one transaction while preserving the automatically retained self-lockout members when `visibility` is `"private"`.
+
+### Remove Access Member
+
+```
+DELETE /api/agents/{agentId}/access-members/{memberId}
+```
+
+Removes an access member. Returns `422` when attempting to remove the privacy owner, or when `visibility` is `"private"` and attempting to remove the target agent itself, the calling user or agent, or any responsible user of the calling agent.
+
+## Check Dot setup
+
+```
+GET /api/companies/{companyId}/agents/{agentId}/dot-binding
+```
+
+While Dot awaits verification, `binding.setupVerification` tells a signed-in operator how to continue. Only `available` permits offering a verification prompt to the pairing operator. Check the same binding ID, generation and value again before copying, and retry any expired test event first. `operator_required` means a different operator paired this Dot. `reconnect` means the pairing operator needs a new authorization, even if `connected` is true or a test event expired. The field is omitted without a qualifying operator, on a changed binding or during an active assignment. An absent value gives no guidance about ownership. The field grants no task access.
+
+## Disconnect a Dot Agent
+
+```
+DELETE /api/companies/{companyId}/agents/{agentId}/dot-binding?expectedBindingId={bindingId}
+```
+
+Requires a signed-in company operator. Pass the optional `expectedBindingId` UUID from the binding returned by `GET /api/companies/{companyId}/agents/{agentId}/dot-binding`. If that binding has changed or been removed, the request returns `409` and preserves the current connection. Fetch the current binding before trying again.
+
+Omit `expectedBindingId` to disconnect the agent's current Dot binding. The route returns `204` on success. Paperclip fences active assignments. External stop remains unconfirmed.
+
+## Update Agent Permissions
+
+```
+PATCH /api/agents/{agentId}/permissions
+{
+  "canCreateAgents": true,
+  "canManageRecordDatabases": false
+}
+```
+
+Board callers require company agent-management access. Agent callers must be a company CEO targeting a different agent, must hold `agent_config:update` on that agent, and must hold hiring authority when changing `canCreateAgents`.
+
+`canManageRecordDatabases` is an optional boolean that defaults to `false`. Only human board users can grant or change `canManageRecordDatabases` (agent callers, including CEOs, receive `403` across agent create, hire, import, and permissions update endpoints). Demoting an agent from standard trust to `low_trust_review` unconditionally resets `canManageRecordDatabases` to `false`. When enabled for a low-trust agent, it allows creating new `restricted` Record Databases (never `company_open`, never owned by teams containing standard-trust agents, and never inside explicitly configured `company_open` or standard-trust-accessible namespaces; unconfigured folders without an explicit namespace policy remain allowed for private `restricted` databases) and editing schemas on `restricted` databases where the agent holds `manage_schema` and no standard-trust agents have access.
 
 ### Protected environment variables
 
@@ -146,7 +243,7 @@ instance default when it has none):
   `agent_runner_unavailable`. The response details name the `harness`, such as
   `codex_local` or `copilot_runtime`.
 - A driver that declares no list accepts every harness.
-- Cursor Cloud agents, and instances in Kubernetes execution mode, are not
+- Cursor Cloud agents, Microsoft Foundry (`azure_foundry`) agents, and instances in Kubernetes execution mode, are not
   checked: their runs do not use the agent's environment.
 
 `GET /api/adapters?companyId={companyId}&environmentId={environmentId}`
@@ -177,6 +274,34 @@ managed-only and Kubernetes execution policies):
   Kubernetes-forced instance, or a non-local environment (`sandbox`, `ssh`,
   or `plugin`) fails with `422` and `details.code` set to `dot_workspace`.
 - Local non-sandbox Dot agents keep `dotWorkspaceAccess: true` support.
+
+### Microsoft Foundry experimental gate
+
+Creating an agent with `adapterType: "paperclip_runner"` and
+`adapterConfig.provider: "azure_foundry"` (or switching an existing agent to
+`provider: "azure_foundry"`) requires `enableAzureFoundry: true` in instance
+experimental settings (`enableAzureFoundry` defaults to `false`). When disabled,
+create, hire, import, and provider-switch requests fail with `422` and
+`details.code` set to `paperclip_runner_azure_foundry_disabled`. Existing
+`azure_foundry` agents can still be edited without changing their provider.
+
+### Single-agent starter inference limit
+
+An AI provider plugin whose manifest declares both
+`aiProvider.managedHarness.hideFromProviderPicker: true` and
+`aiProvider.managedHarness.onboardingAutoAssign: true` is limited to one
+non-terminated agent per company:
+
+- Binding a second non-terminated agent in the same company to a connection
+  from that starter plugin through `POST /api/companies/{companyId}/agents`,
+  `POST /api/companies/{companyId}/agent-hires`, `PATCH /api/agents/{agentId}`,
+  configuration rollback, or pending-approval hire activation fails with `422`
+  and `details.code` set to `ai_connection_single_agent_limit`.
+- Re-saving the same agent that already holds the starter connection, or
+  binding an agent after the previous starter agent is terminated, is allowed.
+- Adding a single-agent starter connection to an AI connection pool or binding
+  an agent to a pool that contains one also fails with `422` and
+  `details.code` set to `ai_connection_single_agent_limit`.
 
 ## Pause Agent
 
@@ -237,15 +362,19 @@ Asynchronously warms the caller's agent-scoped runtime snapshot (`WarmTurnPrepar
 ```json
 {
   "source": "composer",
+  "mode": "full",
   "previousAgentId": "00000000-0000-4000-8000-000000000001",
   "projectId": "00000000-0000-4000-8000-000000000002",
+  "issueId": "00000000-0000-4000-8000-000000000003",
   "mentionedSkillKeys": ["company/deploy-checklist"]
 }
 ```
 
 - `source` (`"composer" | "onboarding"`, optional, default `"composer"`): Selects the matching default new-issue snapshot scope (`manual` vs `onboarding_first_task`).
+- `mode` (`"memory_only" | "full"`, optional, default `"full"`): `"memory_only"` warms only the in-memory runtime snapshot and mentioned skill assets with zero plugin/standby environment allocation; `"full"` also resumes a matching retained lease (when `issueId` is supplied) or pre-acquires a user+agent-scoped standby plugin lease for a brand-new task when opted in via `PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED=true` (default `false`). Upgrading `"memory_only"` to `"full"` within the 60-second debounce window starts `"full"` immediately, while sending `"memory_only"` after `"full"` for the same scope is debounced.
 - `previousAgentId` (UUID, optional): Cancels any in-flight pre-warm for the previously selected agent for the same `(companyId, userId)` immediately, even when the new target agent is skipped as non-invokable.
 - `projectId` (UUID or `null`, optional): Scopes the pre-warmed runtime snapshot and plugin task describe cache to the specified project. Returns `404` if the project does not exist in the agent's company.
+- `issueId` (UUID or `null`, optional): When targeting an existing chat or task, allows `"full"` pre-warming to wake a retained reusable plugin lease belonging to that exact issue. When omitted or `null` (brand-new task pre-warm), unrelated retained leases from prior issues are never woken; a claimable standby lease is acquired when opted in via `PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED=true`, and otherwise the plugin driver is probed. Returns `404` if the issue does not exist in the agent's company or is not readable by the caller.
 - `mentionedSkillKeys` (string array, optional, max 20 keys, max 160 chars each): Pre-materializes the referenced company skill bundles into the server skill asset cache (strictly read-only on DB issue/run state). Changing `projectId` or the sorted set of `mentionedSkillKeys` cancels any stale in-flight pre-warm for the same agent and triggers a new pre-warm for the updated scope.
 - Unknown properties or invalid values return `400`.
 
@@ -253,7 +382,48 @@ Asynchronously warms the caller's agent-scoped runtime snapshot (`WarmTurnPrepar
 
 - `{ "status": "started", "agentId": "...", "reason": "restarting_after_cancel"?, "cancelledPreviousAgentId": "..." | null, "evictedAgentId": "..." | null }` — Pre-warming started asynchronously (or coalesced to restart once a cancelled run for the same agent settles).
 - `{ "status": "debounced", "agentId": "...", "reason": "debounced" | "in_flight", "cancelledPreviousAgentId": "..." | null }` — A pre-warm for the same `(companyId, userId, agentId)` ran within the 60-second debounce window (not reset by cancellation) or is currently in flight.
-- `{ "status": "skipped", "agentId": "...", "reason": "agent_not_invokable" | "concurrency_limit" | "rate_limited", "cancelledPreviousAgentId": "..." | null }` — Target agent is `paused`, `terminated`, or `pending_approval`, or the caller exceeded the concurrency cap (2 per user) or sliding-window start limit (10 per 60 seconds; idle TTL 150 seconds).
+- `{ "status": "skipped", "agentId": "...", "reason": "agent_not_invokable" | "concurrency_limit" | "rate_limited", "cancelledPreviousAgentId": "..." | null }` — Target agent is `paused`, `terminated`, or `pending_approval`, or the caller exceeded the concurrency cap (2 per user) or sliding-window start limit (10 per 60 seconds; default standby idle TTL 90 seconds, configurable via `PAPERCLIP_PREWARM_STANDBY_TTL_MS`).
+
+## Pre-warm Standby Stats
+
+```
+GET /api/companies/{companyId}/prewarm-stats
+```
+
+Returns process-local standby plugin lease counters, live active count, hit rate, claimed/wasted standby seconds, and active standby guardrail configuration for the requested company. Counters accumulate per server process since startup and reset on process restart (use OpenTelemetry spans `prewarm.standby.acquired`, `prewarm.standby.claimed`, and `prewarm.standby.released` for durable cross-process history).
+
+**Access requirements:**
+
+- Requires authentication (`401` when unauthenticated).
+- Requires a board actor (`403` for agent actors) with access to `{companyId}` (`403` when denied).
+- `processActiveStandbyCount` is included only for instance admins; company-scoped board users see only their own company's counts.
+
+**Response (`200 OK`):**
+
+```json
+{
+  "companyId": "00000000-0000-4000-8000-000000000001",
+  "activeStandbyCount": 1,
+  "standbyAcquired": 12,
+  "standbyClaimed": 9,
+  "standbyExpired": 2,
+  "standbyCancelled": 1,
+  "standbyEvicted": 0,
+  "standbyPersistFailed": 0,
+  "standbyReplaced": 0,
+  "standbyShutdown": 0,
+  "hitRate": 0.75,
+  "claimedStandbySeconds": 38.4,
+  "wastedStandbySeconds": 182.0,
+  "totalStandbySeconds": 220.4,
+  "config": {
+    "standbyEnabled": false,
+    "standbyTtlMs": 90000,
+    "maxPerUser": 2,
+    "maxTotal": 128
+  }
+}
+```
 
 ## Invoke Heartbeat / Wake Agent
 
@@ -267,6 +437,29 @@ Manually triggers a wakeup or heartbeat for the agent.
 - Both endpoints return `202` with the created run when a run is admitted, or `202` with a skipped response when the wake is skipped.
 - `paperclip_runner` agents require task scope (`issueId`, `taskId`, or `taskKey`). A taskless wake (including a payload containing only `commentId` or an empty body) does not create a run; it records a skipped wakeup receipt with reason `heartbeat.task_required`.
 - When a taskless wake is skipped for that reason, `POST /api/agents/{agentId}/wakeup` returns `202` with `{ status: "skipped", reason: "task_required", message, issueId: null, executionRunId: null, executionAgentId: null, executionAgentName: null }`. The legacy `POST /api/agents/{agentId}/heartbeat/invoke` endpoint returns `202` with `{ status: "skipped" }`.
+
+## Personal Muse pairing
+
+`GET /api/companies/{companyId}/agents/{agentId}/muse-binding` reads connection
+status. The standard POST to that path issues a single-use v10 setup prompt.
+Only a signed-in owner on a server explicitly configured for a
+[self-hosted v11 installation](../../doc/muse-personal-agent.md#self-hosted-board-installation)
+can use the optional fresh setup review. The board verifies the release and
+submits the current review with explicit confirmation. The response contains
+the private prompt. Do not persist it or retry automatically.
+
+## Offer a queued task to Muse
+
+```
+GET /api/companies/{companyId}/agents/{agentId}/muse-binding/pickup?issueId={issueId}&runId={runId}
+POST /api/companies/{companyId}/agents/{agentId}/muse-binding/pickup
+```
+
+Requires a signed-in board or tenant session for the company owner who connected Muse. Support sessions and API keys cannot use these routes. The owner needs configuration, wake and task access. This recovery option is limited to a verified v11 agent with overdue detector checks and one unclaimed assignment wake for the selected Todo.
+
+The GET returns `{ selection: null }` when the task is ineligible. Otherwise it returns `taskTitle`, `taskIdentifier` and a `selection` containing the task, run, binding, generation, revision and update timestamps. After explicit confirmation, POST the fields of that selection together with `confirm: true` in one object.
+
+A `submitted` receipt identifies the existing `runId`. Runner must still offer the task and Muse must accept separately. The same confirmed selection can retrieve the receipt while access remains valid. On a conflict or an interrupted response, check the original run before requesting another offer. This action cannot restore detector health or clear a Stop review.
 
 ## List Runs
 
@@ -328,11 +521,13 @@ Returns the full organizational tree for the company.
 GET /api/companies/{companyId}/adapters/{adapterType}/models
 ```
 
-Returns selectable models for an adapter type.
+Returns selectable models (`{ id, label, access? }`) for an adapter type.
 
 - For `codex_local`, models are merged with OpenAI discovery when available.
 - For `opencode_local`, models are discovered from `opencode models` and returned in `provider/model` format.
 - `opencode_local` does not return static fallback models; if discovery is unavailable, this list can be empty.
+- For `paperclip_runner` and `opencode_local`, pass `?provider=boundless` or `?provider=openrouter` to fetch the public Boundless or OpenRouter catalog. Pass `&refresh=1` (or `true` / `yes`) to bypass the in-memory catalog cache.
+- Boundless catalog entries include optional `access` metadata (for example `"apply"` on models that require approval) when provided by the upstream catalog, and omit `access` otherwise.
 
 ## Config Revisions
 
@@ -491,4 +686,20 @@ If a request exceeds the configured provider's hard limit, the endpoint rejects 
 }
 ```
 
+## Team Catalog Installation
 
+Company-scoped team catalog endpoints enforce centralized authorization, source-policy, board hire-approval, and company skill-policy checks:
+
+```
+GET  /api/companies/{companyId}/teams/catalog/installed
+POST /api/companies/{companyId}/teams/catalog/{catalogId}/preview
+POST /api/companies/{companyId}/teams/catalog/{catalogId}/install
+```
+
+Authorization and error responses:
+
+- `GET .../installed` and `POST .../preview` require company access and `company_scope:read`. Restricted agent keys (`low_trust_review`, `skill_test`, `task_bridge`) receive `403`.
+- `POST .../install` requires company access and `agents:create`. Viewers, agents without hiring permission, and restricted agent keys receive `403`.
+- Agents cannot set relaxed `sourcePolicy` flags (`allowExternalSources`, `allowUnpinnedOptionalSources`, `allowLocalPathSources`) on `preview` or `install` (`403`).
+- When a company enables `requireBoardApprovalForNewAgents` and the install would create or update agents, `POST .../install` returns `403` (`code: "board_hire_approval_required"`).
+- Every catalog, external, or bundled package skill written by the install (including inline package skills imported alongside agents when `include.skills` is `false`) is evaluated against the company skill policy (`403`, `code: "skill_policy_denied"`).

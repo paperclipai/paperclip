@@ -1,4 +1,5 @@
 import type { McpAppToolUi, McpIcon } from "../mcp-apps.js";
+import type { AgentAppearance } from "../agent-appearance.js";
 import type {
   ConnectionTokenIssuanceOutcome,
   ConnectionTokenIssuancePath,
@@ -77,13 +78,16 @@ export type ToolConnectionOwnership =
 export type ToolConnectionCredentialSource =
   "paperclip_vault" | "vercel_connect";
 export type ToolConnectionStatus = "draft" | "active" | "disabled" | "archived";
-export type ToolConnectionInstallTargetType = "company" | "agent";
-export type ConnectionGrantKind = "organization" | "user" | "agent";
+export const TOOL_CONNECTION_INSTALL_TARGET_TYPES = ["company", "agent", "team"] as const;
+export type ToolConnectionInstallTargetType = (typeof TOOL_CONNECTION_INSTALL_TARGET_TYPES)[number];
+export const CONNECTION_GRANT_KINDS = ["organization", "user", "agent", "team"] as const;
+export type ConnectionGrantKind = (typeof CONNECTION_GRANT_KINDS)[number];
 export type ConnectionGrantStatus =
   "active" | "revoked" | "expired" | "needs_reauthorization";
 export type ToolConnectionCredentialPolicy =
   "shared" | "per_user" | "per_user_with_fallback" | "per_agent";
-export type ConnectionGrantMemberSubjectType = "user";
+export const CONNECTION_GRANT_MEMBER_SUBJECT_TYPES = ["user", "agent", "team"] as const;
+export type ConnectionGrantMemberSubjectType = (typeof CONNECTION_GRANT_MEMBER_SUBJECT_TYPES)[number];
 export type ToolCredentialPlacement = "header" | "env" | "url";
 
 export interface McpConnectionCredentialRef {
@@ -260,6 +264,7 @@ export interface ConnectionGrant {
   kind: ConnectionGrantKind;
   subjectUserId: string | null;
   subjectAgentId?: string | null;
+  subjectTeamId?: string | null;
   providerTenant: {
     name?: string;
     externalId?: string;
@@ -394,6 +399,7 @@ export interface ConnectionAudienceMember {
   userId: string;
   name: string | null;
   email: string | null;
+  image?: string | null;
 }
 
 export interface ConnectionGrantDelegation {
@@ -1243,10 +1249,32 @@ export interface ToolConnectionActivityResponse {
   >;
 }
 
+export interface ToolActionRequestAgentSummary {
+  id: string;
+  name: string;
+  urlKey: string;
+  status: string;
+  appearance: AgentAppearance | null;
+  avatarUrl: string | null;
+}
+
+export interface ToolActionRequestUserSummary {
+  id: string;
+  name: string;
+  avatarUrl: string | null;
+}
+
+export interface ToolActionRequestTaskSummary {
+  id: string;
+  identifier: string | null;
+  title: string;
+  status: string | null;
+}
+
 /**
  * A pending (or recently resolved) "Ask first" request, enriched with the
- * connection/app context the review-queue card needs to render a prosumer
- * sentence without extra round-trips.
+ * connection/app and provenance context the review-queue card needs to render
+ * without extra round-trips.
  */
 export interface ToolActionRequestListItem {
   request: ToolActionRequest;
@@ -1257,6 +1285,10 @@ export interface ToolActionRequestListItem {
   applicationName: string | null;
   riskLevel: ToolRiskLevel | null;
   requestedByAgentId: string | null;
+  requestedByAgent?: ToolActionRequestAgentSummary | null;
+  responsibleUser?: ToolActionRequestUserSummary | null;
+  task?: ToolActionRequestTaskSummary | null;
+  runId?: string | null;
 }
 
 export interface ToolActionRequestsResponse {

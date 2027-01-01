@@ -12,14 +12,19 @@ import {
   invites,
   issueAccessGrants,
   issueComments,
+  issueReadStates,
   issues,
   joinRequests,
   principalPermissionGrants,
   type Db,
 } from "@paperclipai/db";
-import { sidebarBadgeRoutes } from "../routes/sidebar-badges.js";
+import {
+  sidebarBadgeRoutes,
+} from "../routes/sidebar-badges.js";
+import { cacheInvalidationBus } from "../services/cache-invalidation-bus.js";
 import { issueService } from "../services/issues.js";
 import { sidebarBadgeService } from "../services/sidebar-badges.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import {
   describeEmbeddedPostgres,
   routeApp,
@@ -465,5 +470,228 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
       restoreViewer();
     }
     expect(viewerQueries.filter((q) => q.includes('"issues"') || q.includes('"approvals"') || q.includes('"heartbeat_runs"'))).toHaveLength(0);
+  });
+
+  it("coalesces concurrent identical badge bursts, serves strong ETag 304, recomputes sequentially, isolates actors, and retires pre-revocation in-flight entries", async () => {
+    const { companyId, userId, actor } = await seedCompanyWithBoardAccess(ctx.db, "Sidebar coalesce");
+    const viewerId = `viewer-${randomUUID()}`;
+    await ctx.db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: viewerId,
+      status: "active",
+      membershipRole: "viewer",
+      updatedAt: new Date(),
+    });
+    const t0 = new Date("2026-10-01T00:00:00.000Z");
+    const t1 = new Date("2026-10-01T00:01:00.000Z");
+    const unreadIssueId = randomUUID();
+    await ctx.db.insert(issues).values({
+      id: unreadIssueId,
+      companyId,
+      title: "Burst Unread",
+      createdByUserId: userId,
+      createdAt: t0,
+      updatedAt: t0,
+    });
+    await ctx.db.insert(issueComments).values({
+      companyId,
+      issueId: unreadIssueId,
+      authorType: "user",
+      authorUserId: "other-user",
+      body: "Reply",
+      createdAt: t1,
+    });
+
+    const freshDb = createDb(ctx.connectionString);
+    const meter = meterDatabaseStatements(freshDb, ctx.connectionString);
+    try {
+      const app = routeApp(freshDb, actor, sidebarBadgeRoutes);
+      const url = `/api/companies/${companyId}/sidebar-badges`;
+
+      const warmupRes = await request(app).get(url).expect(200);
+      expect(warmupRes.body.unreadIssueIds).toEqual([unreadIssueId]);
+
+      const burstQueries: string[] = [];
+      let releaseFirstQuery: () => void = () => {};
+      let restoreBurstCounter: () => void = () => {};
+      const firstQueryEntered = new Promise<void>((resolve) => {
+        restoreBurstCounter = countExecutedQueries(freshDb, burstQueries, undefined, async () => {
+          if (burstQueries.length === 1) {
+            resolve();
+            await new Promise<void>((unblock) => {
+              releaseFirstQuery = unblock;
+            });
+          }
+        });
+      });
+      const beforeBurst = meter.read();
+      let burstResponses: request.Response[];
+      try {
+        const burstPromise = Promise.all(Array.from({ length: 10 }, () => request(app).get(url)));
+        await firstQueryEntered;
+        releaseFirstQuery();
+        burstResponses = await burstPromise;
+      } finally {
+        restoreBurstCounter();
+      }
+      const afterBurst = meter.read();
+
+      for (const res of burstResponses) {
+        expect(res.status).toBe(200);
+        expect(res.body).toEqual(warmupRes.body);
+        expect(typeof res.headers.etag).toBe("string");
+      }
+      expect(burstResponses.filter((res) => res.headers["x-paperclip-request-cache"] === "miss")).toHaveLength(1);
+      expect(burstResponses.filter((res) => res.headers["x-paperclip-request-cache"] === "coalesced")).toHaveLength(9);
+      expect(burstQueries.filter((q) => q.includes('"top_mine"'))).toHaveLength(1);
+      expect(afterBurst.statements - beforeBurst.statements).toBeLessThanOrEqual(8);
+      expect(afterBurst.waits - beforeBurst.waits).toBeLessThanOrEqual(6);
+
+      const etag = burstResponses[0]!.headers.etag!;
+      const beforeSequential = meter.read();
+      const sequentialRes = await request(app).get(url).expect(200);
+      const notModifiedRes = await request(app).get(url).set("If-None-Match", etag).expect(304);
+      const afterSequential = meter.read();
+      expect(sequentialRes.headers["x-paperclip-request-cache"]).toBe("miss");
+      expect(sequentialRes.body).toEqual(warmupRes.body);
+      expect(notModifiedRes.text).toBe("");
+      expect(afterSequential.statements - beforeSequential.statements).toBeGreaterThan(0);
+      expect(afterSequential.waits - beforeSequential.waits).toBeGreaterThan(0);
+
+      let releasePreRevocation: () => void = () => {};
+      const preRevocationQueries: string[] = [];
+      let restorePreRevocation: () => void = () => {};
+      const preRevocationEntered = new Promise<void>((resolve) => {
+        restorePreRevocation = countExecutedQueries(freshDb, preRevocationQueries, undefined, async () => {
+          if (preRevocationQueries.length === 1) {
+            resolve();
+            await new Promise<void>((unblock) => {
+              releasePreRevocation = unblock;
+            });
+          }
+        });
+      });
+      try {
+        const preRevocationPromise = request(app).get(url).then((res) => res);
+        await preRevocationEntered;
+        cacheInvalidationBus.publish({
+          scope: "principal_permission_grants",
+          companyId,
+        });
+        const postRevocationPromise = request(app).get(url).then((res) => res);
+        const postRevocationRes = await postRevocationPromise;
+        releasePreRevocation();
+        const preRevocationRes = await preRevocationPromise;
+        expect(preRevocationRes.status).toBe(200);
+        expect(postRevocationRes.status).toBe(200);
+        expect(postRevocationRes.headers["x-paperclip-request-cache"]).toBe("miss");
+        expect(preRevocationQueries.filter((q) => q.includes('"top_mine"'))).toHaveLength(2);
+      } finally {
+        releasePreRevocation();
+        restorePreRevocation();
+      }
+
+      let releasePreMarkRead: () => void = () => {};
+      const origPrepare = (freshDb as unknown as { session: { prepareQuery: (...args: unknown[]) => { execute: (...args: unknown[]) => Promise<unknown> } } }).session.prepareQuery;
+      let heldAfterUnread = false;
+      const customRestore = (() => {
+        const session = (freshDb as unknown as { session: { prepareQuery: (...args: unknown[]) => { execute: (...args: unknown[]) => Promise<unknown> } } }).session;
+        const basePrepare = origPrepare.bind(session);
+        let markReadBarrierResolve!: () => void;
+        const barrierReady = new Promise<void>((r) => {
+          markReadBarrierResolve = r;
+        });
+        session.prepareQuery = (query: unknown, ...rest: unknown[]) => {
+          const prepared = basePrepare(query, ...rest);
+          const origExec = prepared.execute.bind(prepared);
+          prepared.execute = async (...args: unknown[]) => {
+            const sqlText = (query as { sql?: string })?.sql ?? "";
+            const resVal = await origExec(...args);
+            if (!heldAfterUnread && sqlText.includes('"top_mine"')) {
+              heldAfterUnread = true;
+              markReadBarrierResolve();
+              await new Promise<void>((unblock) => {
+                releasePreMarkRead = unblock;
+              });
+            }
+            return resVal;
+          };
+          return prepared;
+        };
+        return {
+          barrierReady,
+          restore: () => {
+            session.prepareQuery = origPrepare;
+          },
+        };
+      })();
+      try {
+        const staleInFlightPromise = request(app).get(url).then((res) => res);
+        await customRestore.barrierReady;
+        await freshDb.insert(issueReadStates).values({
+          companyId,
+          issueId: unreadIssueId,
+          userId,
+          lastReadAt: new Date("2026-10-01T00:05:00.000Z"),
+        });
+        const freshAfterMarkReadRes = await request(app).get(url).expect(200);
+        releasePreMarkRead();
+        const staleFirstRes = await staleInFlightPromise;
+        expect(staleFirstRes.body.unreadIssueIds).toEqual([unreadIssueId]);
+        expect(freshAfterMarkReadRes.headers["x-paperclip-request-cache"]).toBe("miss");
+        expect(freshAfterMarkReadRes.body.unreadIssueIds).toEqual([]);
+      } finally {
+        releasePreMarkRead();
+        customRestore.restore();
+      }
+
+      const viewerActor = {
+        type: "board" as const,
+        source: "session" as const,
+        userId: viewerId,
+        companyIds: [companyId],
+        memberships: [{ companyId, membershipRole: "viewer", status: "active" }],
+        isInstanceAdmin: false,
+      };
+      const viewerApp = routeApp(freshDb, viewerActor, sidebarBadgeRoutes);
+      const viewerRes = await request(viewerApp).get(url).expect(200);
+      expect(viewerRes.body).toEqual({
+        inbox: 0,
+        approvals: 0,
+        failedRuns: 0,
+        joinRequests: 0,
+        unreadIssueIds: [],
+      });
+      await request(viewerApp)
+        .get(`/api/companies/${randomUUID()}/sidebar-badges`)
+        .set("If-None-Match", etag)
+        .expect(403);
+
+      const agentActor = {
+        type: "agent" as const,
+        source: "agent_jwt" as const,
+        agentId: randomUUID(),
+        companyId,
+        onBehalfOfUserId: userId,
+        onBehalfOfMemberships: [{ companyId, membershipRole: "owner", status: "active" }],
+      };
+      const agentRes = await request(
+        routeApp(freshDb, agentActor as unknown as Parameters<typeof routeApp>[1], sidebarBadgeRoutes),
+      ).get(url).expect(200);
+      expect(agentRes.body.unreadIssueIds).toEqual([]);
+
+      const unrecognizedActor = {
+        ...actor,
+        customOpaqueContext: "fail-closed",
+      };
+      const unrecognizedRes = await request(
+        routeApp(freshDb, unrecognizedActor as unknown as Parameters<typeof routeApp>[1], sidebarBadgeRoutes),
+      ).get(url).expect(200);
+      expect(unrecognizedRes.headers["x-paperclip-request-cache"]).toBe("bypass");
+    } finally {
+      meter.uninstall();
+      await freshDb.$client.end({ timeout: 1 });
+    }
   });
 });

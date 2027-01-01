@@ -477,6 +477,7 @@ export function createRunStartHandover(input: {
     retryMs: t.renewMs,
     // Clearing the marker while this server drains is what lets the older one resume.
     runDuringDrain: true,
+    bypassConcurrencyLimit: true,
     // Another server's marker changed.
     onSettled: () => {
       readRequested = true;

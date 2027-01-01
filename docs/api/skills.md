@@ -11,7 +11,7 @@ Company skills provide reusable instructions and tool workflows that agents and 
 GET /api/companies/{companyId}/skills
 ```
 
-Returns all visible skills in the company library. By default (when `view` is omitted), each item is a full `CompanySkillListItem` supporting `q`, `sort`, `categories`, `scope`, `include`, `folderId`, and `includeSubtree` query parameters.
+Returns all visible skills in the company library. By default (when `view` is omitted), each item is a full `CompanySkillListItem` supporting `q`, `sort`, `categories`, `scope`, `include`, `folderId`, and `includeSubtree` query parameters. For agents with `low_trust_review` or `denied` trust resolution, `folderId` and `folderPath` are redacted to `null` on skill list and detail responses, and queries filtered by `folderId` return `[]`.
 
 Optional view query parameter:
 

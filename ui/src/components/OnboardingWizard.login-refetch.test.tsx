@@ -93,7 +93,8 @@ vi.mock("../api/instanceSettings", () => ({
   },
 }));
 
-vi.mock("../api/companies-query", () => ({
+vi.mock("../api/companies-query", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../api/companies-query")>()),
   useCompanyListQuery: () => ({
     isSuccess: true,
     isFetching: false,
@@ -141,8 +142,15 @@ vi.mock("../adapters/use-adapter-capabilities", () => ({
       : {},
 }));
 
-vi.mock("../hooks/useCloudInstance", () => ({
-  useCloudInstance: () => ({ stackId: "stack-1" }),
+vi.mock("../hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => ({
+    status: "ok",
+    features: {
+      companyCreation: { mode: "external", externalUrl: "https://app.paperclip.app/stacks/new" },
+      managedRuntime: true,
+      trialInferenceAvailable: true,
+    },
+  }),
 }));
 
 vi.mock("./onboarding/OnboardingCharacter", () => ({

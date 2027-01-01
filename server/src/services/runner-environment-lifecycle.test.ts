@@ -122,6 +122,7 @@ describe("per-turn-only harnesses on a warm environment", () => {
   const grokBot = { provider: "grok_bot", externalBindingId: "00000000-0000-4000-8000-000000000002", allowUnmeteredProvider: true };
   const muse = { provider: "muse", museBindingId: "00000000-0000-4000-8000-000000000003", allowUnmeteredProvider: true };
   const cursorCloud = { provider: "cursor_cloud", model: "claude-4.5-sonnet", repoUrl: "https://github.com/paperclipai/paperclip" };
+  const azureFoundry = { provider: "azure_foundry", connectionId: "00000000-0000-4000-8000-000000000099", foundryAgentName: "pc-langgraph-architect" };
   const pluginWarm = { driver: "plugin" as const, config: { pluginKey: "fixture", driverKey: "tasks", driverConfig: {}, runnerLifecycleMode: "warm" } };
   const sandboxWarm = { driver: "sandbox" as const, config: { provider: "daytona", runnerLifecycleMode: "warm" } };
   const sandboxWarmReusable = { driver: "sandbox" as const, config: { provider: "daytona", runnerLifecycleMode: "warm", reuseLease: true } };
@@ -131,12 +132,14 @@ describe("per-turn-only harnesses on a warm environment", () => {
     ["Grok Bot", grokBot],
     ["Muse", muse],
     ["Cursor Cloud", cursorCloud],
+    ["Azure Foundry", azureFoundry],
     // Even if profile validation refuses the config (for example missing binding or lifecycleMode: "warm"),
     // the environment view still keeps it per-turn rather than falling through to warm.
     ["refused Dot config", { provider: "openai_dot", lifecycleMode: "warm" }],
     ["refused Grok Bot config", { provider: "grok_bot", lifecycleMode: "warm" }],
     ["refused Muse config", { provider: "muse", lifecycleMode: "warm" }],
     ["refused Cursor Cloud config", { provider: "cursor_cloud", lifecycleMode: "warm" }],
+    ["refused Azure Foundry config", { provider: "azure_foundry", lifecycleMode: "warm" }],
   ] as const;
 
   it.each(perTurnHarnesses)(

@@ -60,16 +60,20 @@ const COMMAND_SLACK_TOKEN_RE = /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g;
 const COMMAND_AWS_KEY_ID_RE = /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g;
 const COMMAND_GOOGLE_API_KEY_RE = /\bAIza[0-9A-Za-z\-_]{20,}\b/g;
 const COMMAND_GITLAB_PAT_RE = /\bglpat-[A-Za-z0-9_-]{16,}\b/g;
+const COMMAND_TELEGRAM_BOT_URL_RE =
+  /(\/bot)\d{5,15}(?::|%3A)[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/gi;
+const COMMAND_TELEGRAM_BOT_TOKEN_SOURCE = String.raw`(?<![A-Za-z0-9_-])\d{5,15}:[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])`;
+const COMMAND_TELEGRAM_BOT_TOKEN_RE = new RegExp(COMMAND_TELEGRAM_BOT_TOKEN_SOURCE, "g");
 const STANDALONE_SECRET_TOKEN_RE = new RegExp(
-  `${COMMAND_OPENAI_KEY_SOURCE}|${COMMAND_GITHUB_TOKEN_SOURCE}|${COMMAND_UNDERSCORE_SECRET_KEY_SOURCE}`,
+  `${COMMAND_OPENAI_KEY_SOURCE}|${COMMAND_GITHUB_TOKEN_SOURCE}|${COMMAND_UNDERSCORE_SECRET_KEY_SOURCE}|${COMMAND_TELEGRAM_BOT_TOKEN_SOURCE}`,
 );
 const COMMAND_JWT_RE =
   /\b(?<![A-Za-z0-9_]-*)[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{8,}){2}(?:\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})?\b/g;
 const JWT_SEGMENT_RE = /^[A-Za-z0-9_-]+$/;
 const COMMAND_SECRET_WORD_OR_TOKEN_HINT_RE =
-  /api|key|token|auth|bearer|secret|pass|credential|jwt|private|cookie|connectionstring|sk-|(?:sk|rk)_(?:live|test)_|(?:gh[pousr]|github_pat)_|xox[baprs]-|akia|asia|aiza|glpat-/i;
+  /api|key|token|auth|bearer|secret|pass|credential|jwt|private|cookie|connectionstring|sk-|(?:sk|rk)_(?:live|test)_|(?:gh[pousr]|github_pat)_|xox[baprs]-|akia|asia|aiza|glpat-|\/bot\d|\b\d{5,15}:[A-Za-z0-9_-]{20}/i;
 const COMMAND_STANDALONE_TOKEN_PREFIX_RE =
-  /sk-|(?:sk|rk)_(?:live|test)_|(?:gh[pousr]|github_pat)_|xox[baprs]-|AKIA|ASIA|AIza|glpat-/;
+  /sk-|(?:sk|rk)_(?:live|test)_|(?:gh[pousr]|github_pat)_|xox[baprs]-|AKIA|ASIA|AIza|glpat-|\/bot\d|\b\d{5,15}:[A-Za-z0-9_-]{20}/i;
 const COMMAND_BEARER_HINT_RE = /bearer/i;
 
 function hasTwoDots(value: string): boolean {
@@ -177,7 +181,9 @@ function redactSetAsideCommandText(command: string, redactedValue: string): stri
         .replace(COMMAND_SLACK_TOKEN_RE, redactedValue)
         .replace(COMMAND_AWS_KEY_ID_RE, redactedValue)
         .replace(COMMAND_GOOGLE_API_KEY_RE, redactedValue)
-        .replace(COMMAND_GITLAB_PAT_RE, redactedValue);
+        .replace(COMMAND_GITLAB_PAT_RE, redactedValue)
+        .replace(COMMAND_TELEGRAM_BOT_URL_RE, `$1${redactedValue}`)
+        .replace(COMMAND_TELEGRAM_BOT_TOKEN_RE, redactedValue);
     }
   }
   if (hasTwoDots(result)) {
@@ -272,7 +278,7 @@ function isOrdinaryDiagnosticEnvSetting(key: string, value: string): boolean {
     /^\d+$/.test(value)) return true;
   return (name === "BASE_URL" && value === "/") ||
     (/(?:^|_)MODE$/.test(name) && /^(?:test|development|production|safe)$/.test(value)) ||
-    (name === "PAPERCLIP_SENTRY_RUN_FAILURES" && /^(?:off|unexpected|all)$/.test(value));
+    ((name === "PAPERCLIP_RUN_FAILURE_REPORTING" || name === "PAPERCLIP_SENTRY_RUN_FAILURES") && /^(?:off|unexpected|all)$/.test(value));
 }
 
 /** In the host process environment, an undeclared value under an

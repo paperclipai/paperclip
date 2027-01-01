@@ -1,4 +1,5 @@
-import { LOW_TRUST_REVIEW_PRESET, type PermissionKey } from "@paperclipai/shared";
+import { DEFAULT_TRUST_PRESET, type PermissionKey } from "@paperclipai/shared";
+import { forbidden } from "../errors.js";
 
 /** Direct grants for newly activated standard agents. Existing agents are not backfilled. */
 export const NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS = [
@@ -31,6 +32,7 @@ export function newStandardAgentGrantScope(
 export type NormalizedAgentPermissions = Record<string, unknown> & {
   canCreateAgents: boolean;
   canCreateSkills: boolean;
+  canManageRecordDatabases: boolean;
 };
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -39,21 +41,27 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+function presetImpliesNonStandardTrust(value: unknown): boolean {
+  return value !== undefined && value !== null && value !== DEFAULT_TRUST_PRESET;
+}
+
 /**
  * Mirrors the agent-source low-trust markers consumed by
- * resolveCoreTrustPreset: the low-trust review preset (top-level or inside
- * authorizationPolicy) or a low-trust boundary. Defaults must never grant
- * agent-creation authority to a low-trust agent.
+ * resolveCoreTrustPreset: the low-trust review preset (or any unrecognized
+ * non-standard preset, failing closed like resolveCoreTrustPreset) top-level
+ * or inside authorizationPolicy, or a low-trust boundary. Defaults must never
+ * grant agent-creation authority or company-wide tool access to a low-trust
+ * agent.
  */
 export function permissionsImplyLowTrust(permissions: unknown): boolean {
   const record = asRecord(permissions);
   if (!record) return false;
   const authorizationPolicy = asRecord(record.authorizationPolicy);
   return (
-    record.trustPreset === LOW_TRUST_REVIEW_PRESET ||
-    authorizationPolicy?.trustPreset === LOW_TRUST_REVIEW_PRESET ||
-    asRecord(record.reviewPreset)?.id === LOW_TRUST_REVIEW_PRESET ||
-    asRecord(authorizationPolicy?.reviewPreset)?.id === LOW_TRUST_REVIEW_PRESET ||
+    presetImpliesNonStandardTrust(record.trustPreset) ||
+    presetImpliesNonStandardTrust(authorizationPolicy?.trustPreset) ||
+    presetImpliesNonStandardTrust(asRecord(record.reviewPreset)?.id) ||
+    presetImpliesNonStandardTrust(asRecord(authorizationPolicy?.reviewPreset)?.id) ||
     asRecord(authorizationPolicy?.trustBoundary) !== null
   );
 }
@@ -75,6 +83,7 @@ export function defaultAgentPermissions(
     // authority, so reads report what enforcement allows.
     canCreateAgents: (options?.context === "create" || options?.role === "ceo") && options?.lowTrust !== true,
     canCreateSkills: true,
+    canManageRecordDatabases: false,
   };
 }
 
@@ -140,5 +149,48 @@ export function normalizeAgentPermissions(
       typeof record.canCreateSkills === "boolean"
         ? record.canCreateSkills
         : defaults.canCreateSkills,
+    canManageRecordDatabases:
+      typeof record.canManageRecordDatabases === "boolean"
+        ? record.canManageRecordDatabases
+        : defaults.canManageRecordDatabases,
   };
+}
+
+/**
+ * Enforces the human-only invariant for `canManageRecordDatabases` across all
+ * agent creation, hiring, import, and permission-update entry points.
+ *
+ * - On new-agent writes (`savedPermissions === undefined`), agent actors may
+ *   never grant `canManageRecordDatabases: true`.
+ * - On existing-agent updates, agent actors may never change
+ *   `canManageRecordDatabases` from its saved normalized value.
+ */
+export function assertHumanOnlyRecordDatabasePermissionGrant(input: {
+  actorType: "agent" | "board" | "user" | "system" | "plugin" | "none";
+  requestedPermissions: unknown;
+  savedPermissions?: unknown;
+  role?: string | null;
+}): void {
+  if (input.actorType !== "agent") return;
+  const requested = asRecord(input.requestedPermissions);
+  if (!requested) return;
+  if (input.savedPermissions === undefined) {
+    if (requested.canManageRecordDatabases === true) {
+      throw forbidden(
+        "Only human board users can grant record database schema and creation permissions",
+      );
+    }
+    return;
+  }
+  const saved = normalizeAgentPermissions(input.savedPermissions, {
+    role: input.role,
+  }).canManageRecordDatabases;
+  if (
+    typeof requested.canManageRecordDatabases === "boolean" &&
+    requested.canManageRecordDatabases !== saved
+  ) {
+    throw forbidden(
+      "Only human board users can change record database schema and creation permissions",
+    );
+  }
 }

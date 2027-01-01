@@ -1,3 +1,8 @@
+import {
+  BUILT_IN_PROVIDER_FAMILIES,
+  type BuiltInProviderFamily,
+} from "./acpx-engine/startup-timing.js";
+
 /**
  * The fixed observability surface for the sandbox duplex transport.
  *
@@ -7,9 +12,9 @@
  * never drifts and a test asserts the exact set.
  *
  * The module also owns the provider allowlist. The `provider` dimension carries
- * one approved public value, `daytona`. Any other plugin key maps to the constant
- * `other`. The map runs inside this module before every sink, so a raw plugin key
- * never reaches a span attribute, a counter label, or an event field.
+ * only built-in sandbox provider family values. Any other plugin key maps to the
+ * constant `other`. The map runs inside this module before every sink, so a raw
+ * plugin key never reaches a span attribute, a counter label, or an event field.
  *
  * The module stays free of `@opentelemetry/api` and of the database. The host
  * injects a {@link DuplexObservabilityRecorder}; the default is a no-op recorder, so
@@ -178,24 +183,20 @@ export function mapHttp2EventToDuplexLossReason(
     : "other";
 }
 
-/** The one approved public provider value. */
-export const DUPLEX_APPROVED_PROVIDER = "daytona";
-/** The constant for any provider key outside the allowlist. */
+/** The constant for any provider key outside the built-in allowlist. */
 export const DUPLEX_PROVIDER_OTHER = "other";
 
 /** The `provider` dimension value after the allowlist map. */
-export type DuplexProviderValue = typeof DUPLEX_APPROVED_PROVIDER | typeof DUPLEX_PROVIDER_OTHER;
-
-/** The host-owned closed provider allowlist. It holds one approved public value. */
-const APPROVED_PROVIDERS: ReadonlySet<string> = new Set<string>([DUPLEX_APPROVED_PROVIDER]);
+export type DuplexProviderValue = BuiltInProviderFamily | typeof DUPLEX_PROVIDER_OTHER;
 
 /**
  * Map a raw provider key to the closed `provider` dimension value. Return the key
- * when the allowlist holds it. Return `other` for any other value, so a raw
- * plugin key never reaches a sink. A missing key also maps to `other`.
+ * when the built-in provider family allowlist holds it. Return `other` for any
+ * other value, so a raw plugin key never reaches a sink. A missing key also maps
+ * to `other`.
  */
 export function normalizeDuplexProvider(key: string | null | undefined): DuplexProviderValue {
-  return typeof key === "string" && APPROVED_PROVIDERS.has(key)
+  return typeof key === "string" && BUILT_IN_PROVIDER_FAMILIES.has(key)
     ? (key as DuplexProviderValue)
     : DUPLEX_PROVIDER_OTHER;
 }

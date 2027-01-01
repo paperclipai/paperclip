@@ -292,6 +292,11 @@ function interactionPayload(
           };
         }),
       };
+    case "decision_view":
+      return {
+        kind: "decision_view",
+        submitLabel: readString(payload.submitLabel, "Submit"),
+      };
   }
 }
 

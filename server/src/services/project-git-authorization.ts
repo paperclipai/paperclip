@@ -8,7 +8,6 @@ import {
   projects,
   projectWorkspaces,
   toolConnections,
-  toolConnectionInstalls,
   type Db,
 } from "@paperclipai/db";
 import type { ProjectGitAuthorization } from "@paperclipai/shared";
@@ -28,6 +27,7 @@ import { persistActivity, publishActivity } from "./activity-log.js";
 import { secretService } from "./secrets.js";
 import { assertTaskWorkspaceExecutionAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
+import { areAgentsPositivelyLowTrust } from "./low-trust-privacy.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { isCurrentCloudOwnerInstanceAdmin, loadCurrentCloudOwnerAuthority, type CurrentCloudOwnerAuthority } from "./cloud-tenant-authority.js";
 
@@ -77,15 +77,6 @@ export function projectGitAuthorizationService(db: Db) {
         toolConnections,
         and(eq(toolConnections.id, connectionGrants.connectionId), eq(toolConnections.companyId, companyId)),
       )
-      .innerJoin(
-        toolConnectionInstalls,
-        and(
-          eq(toolConnectionInstalls.connectionId, toolConnections.id),
-          eq(toolConnectionInstalls.companyId, companyId),
-          eq(toolConnectionInstalls.targetType, "company"),
-          eq(toolConnectionInstalls.targetId, companyId),
-        ),
-      )
       .where(
         and(
           eq(connectionGrants.companyId, companyId),
@@ -96,13 +87,22 @@ export function projectGitAuthorizationService(db: Db) {
           eq(toolConnections.status, "active"),
         ),
       );
-    return rows.filter(
-      ({ grant, connection }) =>
-        (connection.config?.sourceTemplateKey === "github" ||
-          connection.transportConfig?.sourceTemplateKey === "github") &&
-        grant.providerTenant?.github?.repositoryCount &&
-        grant.providerTenant.github.installationCount > 0,
-    );
+    const healthRank = (health: string | null | undefined) =>
+      health === "ok" || health === "healthy" ? 2 : health === "unknown" ? 1 : 0;
+    return rows
+      .filter(
+        ({ grant, connection }) =>
+          (connection.config?.sourceTemplateKey === "github" ||
+            connection.transportConfig?.sourceTemplateKey === "github") &&
+          grant.providerTenant?.github?.repositoryCount &&
+          grant.providerTenant.github.installationCount > 0,
+      )
+      .sort(
+        (a, b) =>
+          healthRank(b.connection.healthStatus) - healthRank(a.connection.healthStatus) ||
+          b.grant.createdAt.getTime() - a.grant.createdAt.getTime() ||
+          a.grant.id.localeCompare(b.grant.id),
+      );
   }
   function consentActor(userId: string, originalActor?: AuthorizationActor): AuthorizationActor {
     const actor: AuthorizationActor = originalActor ?? { type: "board", userId,
@@ -177,7 +177,7 @@ export function projectGitAuthorizationService(db: Db) {
       .where(and(eq(projects.companyId, companyId), eq(projects.id, projectId))).for("update");
     if (!row || (row.archivedAt && grantId)) throw notFound("Active project not found");
     const selected = grantId ? (await eligible(companyId, userId)).find(({ grant }) => grant.id === grantId) : null;
-    if (grantId && !selected) throw forbidden("Select your own active company-installed GitHub authorization");
+    if (grantId && !selected) throw forbidden("Select your own active GitHub authorization");
     if (selected) {
       const sources = await db.select().from(projectWorkspaces)
         .where(and(eq(projectWorkspaces.companyId, companyId), eq(projectWorkspaces.projectId, projectId)));
@@ -366,8 +366,21 @@ export function projectGitAuthorizationService(db: Db) {
               runId: scope.runId,
               agentId: scope.agentId,
             });
-        if (result.status !== "available") throw forbidden(result.reason ?? "Run GitHub authorization unavailable");
-        return transientGitToken(result.env.PAPERCLIP_GIT_TOKEN);
+        if (result.status === "available") {
+          return transientGitToken(result.env.PAPERCLIP_GIT_TOKEN);
+        }
+        const isLowTrustAgent =
+          (await areAgentsPositivelyLowTrust(db, input.companyId, [scope.agentId])).get(scope.agentId) === true;
+        const canFallbackToProjectGrant =
+          scope.operation === "prepare" &&
+          !isLowTrustAgent &&
+          Boolean(row.gitAuthorizationGrantId) &&
+          Boolean(row.gitAuthorizedByUserId) &&
+          run.responsibleUserId === row.gitAuthorizedByUserId &&
+          !result.reason?.toLowerCase().includes("low-trust");
+        if (!canFallbackToProjectGrant) {
+          throw forbidden(result.reason ?? "Run GitHub authorization unavailable");
+        }
       }
       if (!isPrivate) return null;
       if (!row.gitAuthorizationGrantId)
@@ -399,6 +412,7 @@ export function projectGitAuthorizationService(db: Db) {
         responsibleUserId: row.gitAuthorizedByUserId,
         explicitGrantId: row.gitAuthorizationGrantId,
         allowStandingDelegation: false,
+        viewerPersonalLookup: true,
       });
       // A failed lookup leaves the authorization valid, so the caller may retry; only
       // a missing or unusable credential needs a person to reconnect.

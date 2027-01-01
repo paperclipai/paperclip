@@ -440,14 +440,17 @@ export function bindAntigravityCredentialTurn(
   };
   const retryRetirement = async () => {
     if (owner.retired) return;
-    if (!owner.proveRetirement) throw new Error("Google Antigravity runtime retirement remains unconfirmed.");
-    await owner.proveRetirement();
+    if (owner.proveRetirement) {
+      await owner.proveRetirement();
+    } else {
+      await close({ reason: "Google Antigravity subscription credential handoff" });
+    }
     owner.retired = true;
   };
   const retain = () => {
     const options = {
       cleanup: owner.handoff,
-      ...(owner.retired ? {} : { retired: owner.retirement, ...(owner.proveRetirement ? { retryRetirement } : {}) }),
+      ...(owner.retired ? {} : { retired: owner.retirement, retryRetirement }),
     };
     return owner.retryHandoff ??= (owner.input.cleanupScope
       ? retainGoogleCredentialCleanup({ scope: owner.input.cleanupScope, home: owner.input.managedHome, ...options })

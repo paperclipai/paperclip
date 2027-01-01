@@ -7,6 +7,7 @@ import {
   runnerdStateIsOpenedSessionBeforeTurn,
   runnerdStateIsUnconnectedAuthority,
   runnerdStateIsUnconnectedBootstrap,
+  runnerJournalProvesNoProviderTurn,
   unconnectedAuthorityRefusals,
 } from "./native-bootstrap-proof.js";
 
@@ -266,6 +267,73 @@ describe("pre-turn startup notifications and credentials in bootstrap proofs", (
         },
         { localProcesses: true, processGone: () => true },
       ),
+    ).toBe(false);
+  });
+});
+
+describe("runnerJournalProvesNoProviderTurn", () => {
+  const baseJournal = (overrides: Record<string, unknown> = {}) => ({
+    schema: "paperclip.runner.durable.state.v1",
+    runnerInstanceId: "runner-1",
+    environmentLeaseId: "lease-1",
+    runId: "run-1",
+    normalizedSessionId: "session-1",
+    compactedCommandCount: 0,
+    warmTransition: null,
+    completedWarmTransition: null,
+    pendingTerminalDelivery: null,
+    pendingProviderCleanup: null,
+    outbox: [
+      { sourceSeq: 1, eventType: "session.started" },
+      { sourceSeq: 2, eventType: "session.capabilities.updated" },
+      { sourceSeq: 3, eventType: "provider.notice.recorded", payload: { category: "codex_rate_limits", scope: "account" } },
+    ],
+    processedCommands: {
+      c1: { commandType: "run.prepare", status: "completed" },
+      c2: { commandType: "session.open", status: "completed" },
+      c3: { commandType: "session.goal.get", status: "completed" },
+      c4: { commandType: "runner.suspend", status: "completed" },
+      c5: { commandType: "session.snapshot", status: "completed" },
+    },
+    ...overrides,
+  });
+
+  it("accepts pre-turn bootstrap and maintenance state with safe outbox events", () => {
+    expect(
+      runnerJournalProvesNoProviderTurn(baseJournal(), { runId: "run-1", normalizedSessionId: "session-1" }),
+    ).toBe(true);
+  });
+
+  it.each([
+    ["wrong schema", { schema: "other" }],
+    ["mismatched runId", { runId: "run-other" }],
+    ["mismatched normalizedSessionId", { normalizedSessionId: "session-other" }],
+    ["missing runnerInstanceId", { runnerInstanceId: "" }],
+    ["missing environmentLeaseId", { environmentLeaseId: "" }],
+    ["compactedCommandCount > 0", { compactedCommandCount: 1 }],
+    ["warmTransition set", { warmTransition: { phase: "draining" } }],
+    ["completedWarmTransition set", { completedWarmTransition: { phase: "done" } }],
+    ["pendingTerminalDelivery set", { pendingTerminalDelivery: { eventId: "evt-1" } }],
+    ["pendingProviderCleanup set", { pendingProviderCleanup: { reason: "interrupted" } }],
+    ["turn.start command", { processedCommands: { c1: { commandType: "turn.start" } } }],
+    ["turn.steer command", { processedCommands: { c1: { commandType: "turn.steer" } } }],
+    ["session.checkpoint.restore command", { processedCommands: { c1: { commandType: "session.checkpoint.restore" } } }],
+    ["turn.started outbox event", { outbox: [{ sourceSeq: 1, eventType: "turn.started" }] }],
+    ["item.started outbox event", { outbox: [{ sourceSeq: 1, eventType: "item.started" }] }],
+    ["semantic_tool.input outbox event", { outbox: [{ sourceSeq: 1, eventType: "semantic_tool.input" }] }],
+    ["usage.reported outbox event", { outbox: [{ sourceSeq: 1, eventType: "usage.reported" }] }],
+    ["turn-scoped provider notice in outbox", {
+      outbox: [{ sourceSeq: 1, eventType: "provider.notice.recorded", payload: { scope: "turn" } }],
+    }],
+    ["providerTurnId provider notice in outbox", {
+      outbox: [{ sourceSeq: 1, eventType: "provider.notice.recorded", payload: { providerTurnId: "t1" } }],
+    }],
+    ["provenance.turnId provider notice in outbox", {
+      outbox: [{ sourceSeq: 1, eventType: "provider.notice.recorded", payload: { provenance: { turnId: "t1" } } }],
+    }],
+  ])("fails closed on %s", (_label, overrides) => {
+    expect(
+      runnerJournalProvesNoProviderTurn(baseJournal(overrides), { runId: "run-1", normalizedSessionId: "session-1" }),
     ).toBe(false);
   });
 });

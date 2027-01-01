@@ -82,4 +82,25 @@ describe("workspace restore settlement", () => {
     });
     expect(result.resultJson?.workspaceRestorePath).toBeUndefined();
   });
+
+  it("extracts safe member from generic provider refusal and structured workspaceRestorePath", async () => {
+    const generic = await withWorkspaceRestore(async () => completed, async () => {
+      throw new Error("Sandbox syncOut refusing tarball link whose target escapes the extraction dir: .claude/skills/paperclip -> /secret");
+    });
+    expect(generic.resultJson).toMatchObject({
+      workspaceRestoreFailure: "restore_unsafe_archive",
+      workspaceRestorePath: ".claude/skills/paperclip",
+    });
+
+    const structured = await withWorkspaceRestore(async () => completed, async () => {
+      throw Object.assign(new Error("unsafe link"), {
+        code: "WORKSPACE_RESTORE_UNSAFE_ARCHIVE",
+        workspaceRestorePath: "skills/demo",
+      });
+    });
+    expect(structured.resultJson).toMatchObject({
+      workspaceRestoreFailure: "restore_unsafe_archive",
+      workspaceRestorePath: "skills/demo",
+    });
+  });
 });

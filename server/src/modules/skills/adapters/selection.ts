@@ -63,6 +63,13 @@ export async function readInstalledSkills(db: Db, access: ReturnType<typeof skil
       keys ? or(pinsOnly ? undefined : inArray(skills.key, [...keys]), pinned) : undefined));
   // Only project-scoped installations require resolving project membership.
   if (!rows.some(row => row.skill.accessSourceId !== null)) return rows;
-  const visible = await access.visibleSourceIds(companyId);
-  return visible === null ? rows : rows.filter(({ skill }) => !skill.accessSourceId || visible.includes(skill.accessSourceId));
+  const [visible, authorizedIds] = await Promise.all([
+    access.visibleSourceIds(companyId),
+    access.runAuthorizedSkillIds(companyId),
+  ]);
+  const authorizedSet = new Set(authorizedIds);
+  return visible === null
+    ? rows
+    : rows.filter(({ skill }) =>
+        !skill.accessSourceId || visible.includes(skill.accessSourceId) || authorizedSet.has(skill.id));
 }

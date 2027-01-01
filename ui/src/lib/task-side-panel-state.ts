@@ -4,6 +4,18 @@ import type { SidePanelTabRecord, SidePanelTabsState } from "@/components/side-p
 const STORAGE_VERSION = 1;
 const MAX_TASK_STATES = 50;
 
+/**
+ * Allocates strictly decreasing negative hash keys for nested/subview task opens
+ * so they can never collide with positive root `initialHashKey` values (1, 2, ...)
+ * or repeat across remounts.
+ */
+let nextNestedRightTaskHashKey = 0;
+
+export function allocateRightTaskHashKey(): number {
+  nextNestedRightTaskHashKey -= 1;
+  return nextNestedRightTaskHashKey;
+}
+
 export function shouldSuppressTaskPanelUntilPlan(input: {
   deferredPlanAvailable: boolean;
   panelBeforePlanOverride: boolean;
@@ -35,12 +47,12 @@ export type TaskSidePanelTabPayload =
   | { kind: "properties" }
   | { kind: "subtasks" }
   | { kind: "artifacts" }
-  | { kind: "agent-tasks" }
+  | { kind: "agent-tasks"; taskRef?: string; taskTitle?: string | null; taskHash?: string | null }
   | { kind: "attachment"; attachmentId: string }
   | { kind: "skill"; skillId: string }
   | { kind: "record"; recordId: string }
-  | { kind: "task"; taskRef: string }
-  | { kind: "issue-document"; documentKey: string; revisionId?: string; documentIssueId?: string }
+  | { kind: "task"; taskRef: string; hash?: string | null }
+  | { kind: "issue-document"; documentKey: string; revisionId?: string; revisionNumber?: number; documentIssueId?: string }
   | {
       kind: "files-browser";
       query: string | null;
@@ -100,7 +112,14 @@ function parsePayload(value: unknown): TaskSidePanelTabPayload | null {
   if (kind === "properties") return { kind };
   if (kind === "subtasks") return { kind };
   if (kind === "artifacts") return { kind };
-  if (kind === "agent-tasks") return { kind };
+  if (kind === "agent-tasks") {
+    const taskHash = typeof input.taskHash === "string" && input.taskHash.startsWith("#") && input.taskHash.length > 1
+      ? input.taskHash
+      : undefined;
+    return typeof input.taskRef === "string" && input.taskRef.length > 0
+      ? { kind, taskRef: input.taskRef, taskTitle: nullableString(input.taskTitle) ?? null, ...(taskHash ? { taskHash } : {}) }
+      : { kind };
+  }
   if (kind === "attachment") {
     return typeof input.attachmentId === "string" && input.attachmentId.length > 0 ? { kind, attachmentId: input.attachmentId } : null;
   }
@@ -111,11 +130,23 @@ function parsePayload(value: unknown): TaskSidePanelTabPayload | null {
     return typeof input.recordId === "string" && input.recordId.length > 0 ? { kind, recordId: input.recordId } : null;
   }
   if (kind === "task") {
-    return typeof input.taskRef === "string" && input.taskRef.length > 0 ? { kind, taskRef: input.taskRef } : null;
+    const hash = typeof input.hash === "string" && input.hash.startsWith("#") && input.hash.length > 1
+      ? input.hash
+      : undefined;
+    return typeof input.taskRef === "string" && input.taskRef.length > 0
+      ? { kind, taskRef: input.taskRef, ...(hash ? { hash } : {}) }
+      : null;
   }
   if (kind === "issue-document") {
+    const revNum = positiveInteger(input.revisionNumber);
     return typeof input.documentKey === "string" && input.documentKey.length > 0
-      ? { kind, documentKey: input.documentKey, ...(typeof input.revisionId === "string" ? { revisionId: input.revisionId } : {}), ...(typeof input.documentIssueId === "string" && input.documentIssueId ? { documentIssueId: input.documentIssueId } : {}) }
+      ? {
+          kind,
+          documentKey: input.documentKey,
+          ...(typeof input.revisionId === "string" ? { revisionId: input.revisionId } : {}),
+          ...(typeof revNum === "number" ? { revisionNumber: revNum } : {}),
+          ...(typeof input.documentIssueId === "string" && input.documentIssueId ? { documentIssueId: input.documentIssueId } : {}),
+        }
       : null;
   }
   if (kind === "files-browser") {
@@ -266,7 +297,7 @@ export function taskPanelRecordTab(recordId: string, title?: string | null): Sid
 
 const TASK_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-export function taskPanelTaskTab(taskRef: string, title?: string | null): SidePanelTabRecord<TaskSidePanelTabPayload> {
+export function taskPanelTaskTab(taskRef: string, title?: string | null, hash?: string | null): SidePanelTabRecord<TaskSidePanelTabPayload> {
   const label = TASK_UUID_PATTERN.test(taskRef) ? title?.trim() || "Task" : taskRef;
   return {
     id: `task:${taskRef}`,
@@ -275,18 +306,31 @@ export function taskPanelTaskTab(taskRef: string, title?: string | null): SidePa
     ariaLabel: title?.trim() && label !== title.trim() ? `${label}: ${title.trim()}` : undefined,
     closable: true,
     contentMode: "padded",
-    payload: { kind: "task", taskRef },
+    payload: { kind: "task", taskRef, ...(hash ? { hash } : {}) },
   };
 }
 
-export function taskPanelDocumentTab(documentKey: string, label: string, revisionId?: string, documentIssueId?: string): SidePanelTabRecord<TaskSidePanelTabPayload> {
+export function taskPanelDocumentTab(
+  documentKey: string,
+  label: string,
+  revisionId?: string,
+  documentIssueId?: string,
+  revisionNumber?: number,
+): SidePanelTabRecord<TaskSidePanelTabPayload> {
+  const revisionSuffix = revisionId ? `:${revisionId}` : revisionNumber != null ? `:rev-${revisionNumber}` : "";
   return {
-    id: `document:${documentIssueId ? `${documentIssueId}:` : ""}${documentKey}${revisionId ? `:${revisionId}` : ""}`,
+    id: `document:${documentIssueId ? `${documentIssueId}:` : ""}${documentKey}${revisionSuffix}`,
     type: "issue-document",
     label,
     closable: true,
     contentMode: "prose",
-    payload: { kind: "issue-document", documentKey, ...(revisionId ? { revisionId } : {}), ...(documentIssueId ? { documentIssueId } : {}) },
+    payload: {
+      kind: "issue-document",
+      documentKey,
+      ...(revisionId ? { revisionId } : {}),
+      ...(revisionNumber != null ? { revisionNumber } : {}),
+      ...(documentIssueId ? { documentIssueId } : {}),
+    },
   };
 }
 
@@ -358,7 +402,13 @@ export function carryableTaskPanelState(
       return [tab];
     }
     if (payload.kind === "issue-document") {
-      const pinned = taskPanelDocumentTab(payload.documentKey, tab.label, payload.revisionId, payload.documentIssueId ?? source.id);
+      const pinned = taskPanelDocumentTab(
+        payload.documentKey,
+        tab.label,
+        payload.revisionId,
+        payload.documentIssueId ?? source.id,
+        payload.revisionNumber,
+      );
       idMap.set(tab.id, pinned.id);
       return [pinned];
     }

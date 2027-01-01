@@ -331,6 +331,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 )?;
                 next_sequence += 1;
             }
+            // Without an armed wait this models an update that crossed a disarm.
+            if tokens.iter().any(|token| token == "workflow-report") {
+                write_json(
+                    &mut stdout,
+                    &json!({"protocolVersion":GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,"sequence":next_sequence,
+                        "eventType":"runtime.rich_event","runId":source_run,"turnId":null,
+                        "payload":{"eventType":"delegation.updated","itemId":"workflow-1","payload":{
+                            "schema":"paperclip.delegation.v1","delegationId":"workflow-1","action":"spawn",
+                            "status":"running","children":[{"childId":"agent-1","role":null,"model":null,
+                                "status":"running","summary":"build-a","activitySummary":null,
+                                "workflowAgent":{"phase":1,"startedAtMs":1,"durationMs":null,"totalTokens":5,"toolCalls":1}}],"workflow":{"name":"review","description":null,
+                                "startedAtMs":1,"phases":[],"agents":{"total":0,"running":0,"completed":0,"failed":0},
+                                "totalTokens":5,"toolCalls":1}}}}),
+                )?;
+                next_sequence += 1;
+            }
             if armed
                 && tokens.iter().any(|token| {
                     token == "provider-turn-hold" || token == "provider-turn-after-snapshot"
@@ -414,6 +430,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if command == "session.goal.get" {
                 source_goal_revision += 1;
                 response["result"]["providerRevision"] = json!(source_goal_revision);
+                if let Some(delay_secs) = fault
+                    .strip_prefix("slow-goal=")
+                    .and_then(|value| value.parse::<u64>().ok())
+                {
+                    std::thread::sleep(std::time::Duration::from_secs(delay_secs));
+                }
             }
             if command == "session.goal.get"
                 && matches!(fault.as_str(), "read-diagnostic" | "read-burst")
@@ -440,8 +462,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 )?;
                 next_sequence += 1;
             }
-            if command == "session.snapshot" && fault == "slow-snapshot" {
-                std::thread::sleep(std::time::Duration::from_secs(1));
+            if command == "session.snapshot"
+                && (fault == "slow-snapshot" || fault.starts_with("slow-snapshot="))
+            {
+                let delay_secs = fault
+                    .strip_prefix("slow-snapshot=")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(1);
+                std::thread::sleep(std::time::Duration::from_secs(delay_secs));
                 write_json(
                     &mut stdout,
                     &json!({"protocolVersion":GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,
@@ -519,7 +547,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if command == "session.open" && fault == "slow-open" {
                 std::thread::sleep(std::time::Duration::from_secs(10));
             }
-            if command == "session.open" && fault == "reject-open" {
+            if (command == "session.open" && fault == "reject-open")
+                || (command == "session.close" && fault == "reject-close")
+            {
                 response = json!({"protocolVersion":GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,"id":id,"ok":false,
                     "error":{"code":"session_open_failed","message":"The replacement provider could not open.","retryable":false}});
             }
@@ -2005,7 +2035,8 @@ fn write_padded_event(output: &mut impl Write, sequence: u64, padding: usize) ->
 }
 
 fn write_json(output: &mut impl Write, value: &Value) -> io::Result<()> {
-    serde_json::to_writer(&mut *output, value)?;
-    output.write_all(b"\n")?;
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    output.write_all(&line)?;
     output.flush()
 }

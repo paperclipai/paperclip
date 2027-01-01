@@ -1,7 +1,7 @@
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { redactSensitiveText } from "../redaction.js";
 import { SECRET_LIKE_CONFIG_KEY_PATTERN } from "./managed-config.js";
-import { PaperclipCloudConnectorError } from "./paperclip-cloud-connector.js";
+import { PaperclipCloudConnectorError } from "./oauth-broker-types.js";
 import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 
 const REDACTED_MARKER = "[REDACTED]";
