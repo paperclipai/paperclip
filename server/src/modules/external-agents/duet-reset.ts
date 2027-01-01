@@ -120,7 +120,7 @@ export async function lockDuetReset(tx: Db, run: typeof runs.$inferSelect, comme
           ${wakes.reason} = 'issue_execution_promoted'
           and ${wait} @> ${JSON.stringify(executionRecoveryWait())}::jsonb
           and ${wait}->>'recoveryActionId' is null
-          and (not (${wait} ? 'issueId') or ${wait}->>'issueId' = ${issues.id}::text)))
+          and (not (${wait} ? 'issueId') or ${wait}->>'issueId' = ${issueId})))
         and ${wakes.payload} - '_paperclipWakeContext' - 'grokChatFollowUpRunId' - 'executionWait' = jsonb_build_object(
           'issueId', ${issues.id}, 'commentId', ${comments.id},
           'interactionOrigin', jsonb_build_object('actorType', 'user', 'actorId', ${issues.conversationUserId}))
