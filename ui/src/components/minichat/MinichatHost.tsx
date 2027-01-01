@@ -20,6 +20,7 @@ import {
   useRecentAgentChats,
 } from "@/lib/recent-agent-chats";
 import { agentRouteRef } from "@/lib/utils";
+import { MinichatExternalRunStatus, minichatExternalProvider } from "./MinichatExternalRunStatus";
 import { MinichatWindow } from "./MinichatWindow";
 import {
   toMinichatPageContextPayload,
@@ -160,6 +161,8 @@ export function MinichatHost() {
     [orderedAgents, activeAgentId],
   );
 
+  const externalProvider = minichatExternalProvider(activeAgent);
+
   const unreadByAgentId = useMemo(() => {
     const map = new Map<string, number>();
     for (const chat of chatsListQuery.data ?? []) {
@@ -273,6 +276,7 @@ export function MinichatHost() {
         setOptimisticMessages((prev) => prev.filter((m) => m.id !== ctx.tempId));
       }
       void queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueId) });
+      if (externalProvider) void queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(issueId), exact: true });
       if (selectedCompanyId) {
         void queryClient.invalidateQueries({
           queryKey: queryKeys.agentChats.list(selectedCompanyId, userId),
@@ -316,7 +320,12 @@ export function MinichatHost() {
       : `/chats/${agentRouteRef(activeAgent)}`
     : undefined;
 
-  const isAgentWorking = activeAgent?.status === "running";
+  const chatStatus = externalProvider && activeAgent && fullChatHref && selectedCompanyId && userId
+    && chatIssue?.companyId === selectedCompanyId && chatIssue.conversationAgentId === activeAgent.id
+    && chatIssue.conversationUserId === userId
+    ? <MinichatExternalRunStatus key={chatIssue.id} companyId={selectedCompanyId} issueId={chatIssue.id}
+        agent={activeAgent} comments={raw} href={fullChatHref} onOpen={minichat.closeMinichat} />
+    : null;
 
   return (
     <MinichatWindow
@@ -356,7 +365,8 @@ export function MinichatHost() {
       onMinimizeChange={minichat.setMinimized}
       onClose={minichat.closeMinichat}
       fullChatHref={fullChatHref}
-      isAgentWorking={Boolean(isAgentWorking)}
+      isAgentWorking={!externalProvider && activeAgent?.status === "running"}
+      chatStatus={chatStatus}
       loading={agentsQuery.isLoading || ensureChatQuery.isLoading || commentsQuery.isLoading}
       sending={sendMutation.isPending}
       error={displayedError}
