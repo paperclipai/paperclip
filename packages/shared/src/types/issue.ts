@@ -1739,6 +1739,7 @@ export interface RequestConfirmationSecretProposalPayload {
   sourceSecretLabel: string;
   proposedKey?: string | null;
   proposedDescription?: string | null;
+  selfEnvVarName?: string | null;
   configPath?: string | null;
   targetAgentId?: string | null;
   targetAgentName?: string | null;

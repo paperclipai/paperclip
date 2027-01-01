@@ -4271,6 +4271,13 @@
       "when": 1798826045318,
       "tag": "0611_external_work_receipt_keys",
       "breakpoints": true
+    },
+    {
+      "idx": 612,
+      "version": "7",
+      "when": 1798831385933,
+      "tag": "0612_cute_otto_octavius",
+      "breakpoints": true
     }
   ]
 }
