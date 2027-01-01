@@ -92,6 +92,8 @@ export const runPaperclipScriptSchema = z
 
 export type RunPaperclipScriptInput = z.infer<typeof runPaperclipScriptSchema>;
 
+export const ASSIGNED_SEARCH_HINT = "If available, call paperclip_search_assigned_tools outside the script.";
+
 export const RUN_PAPERCLIP_SCRIPT_DEFINITION = {
   name: RUN_PAPERCLIP_SCRIPT,
   description:
@@ -100,7 +102,8 @@ export const RUN_PAPERCLIP_SCRIPT_DEFINITION = {
     + "If unsure, first run `return paperclip.tools()` to check current names and read-only flags. Use `await paperclip.<toolName>(input)` / `await paperclip.call(toolName, input)` to invoke them. "
     + "Set `readOnly: true` for read-only aggregation (automatically enforced outside standard mode); pass `idempotencyKey` for write scripts so retries replay safely. "
     + "Approval-gated (`ask_first`) inner tools post a human approval card and reject with `approval_required`; use `Promise.allSettled(...)` when queuing multiple independent approval-gated calls in one script so every card is posted. "
-    + "Inner calls return tool values directly. Use search.tools from paperclip_search_assigned_tools. App results can have structured data or string content. Check tool errors first. "
+    + `Read-only scripts cannot call search_assigned_tools. ${ASSIGNED_SEARCH_HINT} Use search.tools for the results. `
+    + "Inner calls return tool values directly. App results can have structured data or string content. Check tool errors first. "
     + "For read_tool_result join all data chunks in order through responseText.nextOffsetBytes === null before decoding. "
     + 'For expected JSON only, use `function decodeJson(value, field) { if (value == null || (typeof value === "string" && !value.trim())) throw Error("Missing " + field); if (typeof value !== "string") return value; try { return JSON.parse(value); } catch { throw Error("Invalid JSON in " + field); } }` as in `decodeJson(files?.content, "files.content")`. '
     + "Return a compact JSON-serializable summary.",

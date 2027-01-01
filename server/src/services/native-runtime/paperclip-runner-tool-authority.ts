@@ -33,6 +33,7 @@ import {
 } from "./propose-pull-request-tool.js";
 import { resolveGitHubPullRequestProposalCredentials } from "../github-operation-credentials.js";
 import {
+  ASSIGNED_SEARCH_HINT,
   RUN_PAPERCLIP_SCRIPT,
   executePaperclipScript,
   isScriptDeniedTool,
@@ -5655,7 +5656,8 @@ export class PaperclipRunnerToolAuthority {
           const currentReadOnly = effectiveReadOnly || current.workMode !== "standard";
           if (currentReadOnly && !await this.#isScriptToolCallReadOnly(innerTool, innerArgs)) {
             throw unprocessable(
-              `paperclip_runner_script_readonly_denied: Tool "${innerTool}" is not permitted in read-only mode.`,
+              `paperclip_runner_script_readonly_denied: Tool "${innerTool}" is not permitted in read-only mode.`
+                + (innerTool === "search_assigned_tools" ? ` ${ASSIGNED_SEARCH_HINT}` : ""),
               { code: "paperclip_runner_script_readonly_denied" },
             );
           }
