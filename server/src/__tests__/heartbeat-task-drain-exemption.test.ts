@@ -179,29 +179,57 @@ describeEmbeddedPostgres("task drain with exempt agents", () => {
     expect(await runsFor(held.agentId)).toEqual([]);
   }, 30_000);
 
-  it("keeps a reviewer's quota monitor due when only the reviewer is exempt", async () => {
+  it("keeps a reviewer's quota monitor due, and wakes the reviewer, when only the reviewer is exempt", async () => {
     const companyId = await seedCompany();
     const worker = await seedAgentWithIssue(companyId, "Worker");
     const reviewer = await seedAgentWithIssue(companyId, "Reviewer");
     const nextCheckAt = new Date(Date.now() + 60 * 60_000);
+    const sourceRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: sourceRunId, companyId, agentId: reviewer.agentId, status: "failed", errorCode: "provider_quota",
+      finishedAt: new Date(), contextSnapshot: { issueId: worker.issueId },
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    });
+    const monitorFor = (serviceName: string) => ({ monitor: {
+      nextCheckAt: nextCheckAt.toISOString(), scheduledBy: "assignee", serviceName, externalRef: sourceRunId } });
     await db.update(issues).set({
       status: "in_review",
       monitorNextCheckAt: nextCheckAt,
-      executionPolicy: { monitor: { nextCheckAt: nextCheckAt.toISOString(), serviceName: PROVIDER_QUOTA_MONITOR_SERVICE_NAME } },
-      executionState: { status: "pending", currentParticipant: { type: "agent", agentId: reviewer.agentId } },
+      executionPolicy: monitorFor(PROVIDER_QUOTA_MONITOR_SERVICE_NAME),
+      executionState: {
+        status: "pending",
+        currentStageId: randomUUID(),
+        currentStageIndex: 0,
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: reviewer.agentId, userId: null },
+        returnAssignee: { type: "agent", agentId: worker.agentId, userId: null },
+        reviewRequest: null,
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+      },
     }).where(eq(issues.id, worker.issueId));
     const heartbeat = heartbeatService(db);
+    const dueAt = new Date(nextCheckAt.getTime() + 1_000);
+    const retries = () => db.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns)
+      .where(eq(heartbeatRuns.retryOfRunId, sourceRunId));
+
+    startTaskDrain({ exemptAgentIds: [worker.agentId] });
+    expect(await heartbeat.nextIssueMonitorAt()).toBeNull();
+    await heartbeat.tickTimers(dueAt);
+    expect(await retries()).toEqual([]);
+
+    // A monitor of any other service wakes the assignee.
+    await db.update(issues).set({ executionPolicy: monitorFor("github") }).where(eq(issues.id, worker.issueId));
+    expect(await heartbeat.nextIssueMonitorAt()).toBe(nextCheckAt.getTime());
+    await db.update(issues).set({ executionPolicy: monitorFor(PROVIDER_QUOTA_MONITOR_SERVICE_NAME) })
+      .where(eq(issues.id, worker.issueId));
+    stopTaskDrain();
 
     startTaskDrain({ exemptAgentIds: [reviewer.agentId] });
     expect(await heartbeat.nextIssueMonitorAt()).toBe(nextCheckAt.getTime());
-    stopTaskDrain();
-    startTaskDrain({ exemptAgentIds: [worker.agentId] });
-    expect(await heartbeat.nextIssueMonitorAt()).toBeNull();
-
-    // A monitor of any other service wakes the assignee.
-    await db.update(issues).set({ executionPolicy: { monitor: { nextCheckAt: nextCheckAt.toISOString(), serviceName: "github" } } })
-      .where(eq(issues.id, worker.issueId));
-    expect(await heartbeat.nextIssueMonitorAt()).toBe(nextCheckAt.getTime());
+    await heartbeat.tickTimers(dueAt);
+    expect(await retries()).toEqual([{ agentId: reviewer.agentId }]);
   }, 30_000);
 
   it("reports the exempt agents and leaves their live runs out of the drain's run count", async () => {
