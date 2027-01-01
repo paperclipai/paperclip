@@ -100,7 +100,8 @@ export function defersAntigravityAdmission(result: AdapterEnvironmentTestResult,
   return input.ssh && input.googleSubscription
     && input.adapterType === "paperclip_runner" && result.adapterType === input.adapterType
     && input.config.provider === "acpx" && input.config.acpxAgent === "antigravity"
-    && input.config.homeMode !== "preconfigured" && input.config.lifecycleMode === "per_turn"
+    && input.config.homeMode !== "preconfigured"
+    && (input.config.lifecycleMode === undefined || input.config.lifecycleMode === "per_turn")
     && result.status === "warn" && result.checks.length === 1
     && result.checks[0]?.level === "warn" && result.checks[0].code === "antigravity_remote_runtime_ready";
 }

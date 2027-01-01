@@ -8,6 +8,7 @@ import { agents, aiProviderDefaults, companies, companyMemberships, connectionGr
 import type { AdapterEnvironmentTestResult } from "@paperclipai/adapter-utils";
 import { agentHarnessVerificationService } from "../services/agent-harness-verification.js";
 import * as serverAdapters from "../adapters/index.js";
+import * as aiRuntime from "../services/ai-connection-runtime.js";
 import * as environmentTests from "../services/agent-environment-test.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { secretService } from "../services/secrets.js";
@@ -106,6 +107,51 @@ describePostgres("saved harness account preflight", () => {
     await expect(verify()).rejects.toThrow("Select an AI connection compatible with this harness and model");
     expect(allocate).not.toHaveBeenCalled();
   });
+
+  it.each(["match", "connectionId", "grantId"] as const)(
+    "checks SSH Antigravity readiness with the default lifecycle and account %s",
+    async mismatch => {
+      const google = { provider: "google", method: "subscription", mode: "responsible_user" } as const;
+      const service = aiConnectionService(db);
+      const saved = await service.save(agent.companyId, userId, {
+        provider: google.provider, method: google.method, ownership: "personal", name: "Google fixture",
+        agentIds: [agent.id], allAgents: false,
+      }, "fixture-google-sign-in");
+      await service.setDefault(agent.companyId, userId, saved.grantId);
+      const adapterConfig = { provider: "acpx", acpxAgent: "antigravity", model: "gemini-3.8-flash-high" };
+      const prior = { harnessVerifiedDigest: "previous", harnessVerifiedAt: new Date(1000) };
+      await db.update(agents).set({
+        adapterType: "paperclip_runner", adapterConfig, runtimeConfig: { aiConnection: google }, ...prior,
+      }).where(eq(agents.id, agent.id));
+      const attribution = { ...google, ...saved, responsibleUserId: userId };
+      if (mismatch !== "match") attribution[mismatch] = randomUUID();
+      vi.spyOn(aiRuntime, "withManagedAiProbe").mockImplementation(async (_db, _input, run) =>
+        run({ attribution, config: adapterConfig, home } as Awaited<ReturnType<typeof aiRuntime.prepareManagedAiRuntime>>));
+      allocate.mockResolvedValueOnce({
+        executionTarget: {
+          kind: "remote", transport: "ssh", remoteCwd: "/workspace",
+          spec: { host: "fixture.invalid", port: 22, username: "fixture", remoteCwd: "/workspace",
+            remoteWorkspacePath: "/workspace", privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+        },
+        environmentName: "SSH fixture", fallbackChecks: [], release,
+      });
+      probe.mockResolvedValueOnce({
+        adapterType: "paperclip_runner", status: "warn", testedAt: new Date().toISOString(),
+        checks: [{ code: "antigravity_remote_runtime_ready", level: "warn", message: "Runtime ready" }],
+      });
+
+      if (mismatch === "match") {
+        await expect(verify()).resolves.toBe("complete");
+        expect(release).toHaveBeenCalledExactlyOnceWith("released");
+      } else {
+        await expect(verify()).rejects.toMatchObject({ code: "harness_test_failed" });
+        expect(release).toHaveBeenCalledExactlyOnceWith("failed");
+      }
+      expect(probe).toHaveBeenCalledTimes(1);
+      const [stored] = await db.select().from(agents).where(eq(agents.id, agent.id));
+      expect(stored).toMatchObject(prior);
+    },
+  );
 
   it("runs a valid managed probe and releases its target", async () => {
     await expect(verify()).resolves.toBe("complete");

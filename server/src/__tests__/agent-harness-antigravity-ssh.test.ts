@@ -13,6 +13,9 @@ const input = {
 describe("SSH Antigravity deferred admission", () => {
   it("distinguishes runtime readiness from a successful account test", () => {
     expect(defersAntigravityAdmission(probe, input)).toBe(true);
+    expect(defersAntigravityAdmission(probe, {
+      ...input, config: { provider: "acpx", acpxAgent: "antigravity" },
+    })).toBe(true);
     expect(() => assertHarnessTestPassed(probe)).toThrow();
   });
 
@@ -23,6 +26,7 @@ describe("SSH Antigravity deferred admission", () => {
       { config: { ...input.config, provider: "codex" } },
       { config: { ...input.config, lifecycleMode: "warm" } },
       { config: { ...input.config, homeMode: "preconfigured" } },
+      { config: { ...input.config, lifecycleMode: "unknown" } },
     ]) expect(defersAntigravityAdmission(probe, { ...input, ...change })).toBe(false);
   });
 
