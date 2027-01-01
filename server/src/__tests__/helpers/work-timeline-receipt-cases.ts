@@ -147,6 +147,20 @@ export function registerTimelineReceiptBoundaryCases(f: Fixture) {
     }
   });
 
+  it("keeps a plan child blocked on a reused cancelled child", async () => {
+    const db = f.getDb(); const ctx = await acceptedPlanContext(); const svc = issueService(db);
+    const keyed = { id: randomUUID(), title: "Cancelled keyed child", status: "todo" as const, assigneeAgentId: ctx.agentBId, idempotencyKey: randomUUID() };
+    const existing = await svc.createChild(ctx.sourceId, { ...keyed, id: undefined, createdByUserId: ctx.userId });
+    await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, existing.issue.id));
+    const result = await svc.decomposeAcceptedPlan(ctx.sourceId, { acceptedPlanRevisionId: ctx.revisionId, actorUserId: ctx.userId, children: [keyed,
+      { id: randomUUID(), title: "Dependent child", status: "blocked", assigneeAgentId: ctx.agentBId, blockedByIssueIds: [keyed.id] }] });
+    const [reusedId, dependentId] = result.childIssueIds;
+    expect(reusedId).toBe(existing.issue.id);
+    expect((await svc.getById(dependentId!))!.status).toBe("blocked");
+    expect((await svc.getRelationSummaries(dependentId!)).blockedBy).toEqual([expect.objectContaining({ id: existing.issue.id })]);
+    expect(await svc.getDependencyReadiness(dependentId!)).toMatchObject({ isDependencyReady: false });
+  });
+
   it("keeps a plan child blocked on a remapped blocker that is still in backlog", async () => {
     const db = f.getDb(); const ctx = await acceptedPlanContext(); const svc = issueService(db);
     const keyed = { id: randomUUID(), title: "Backlog keyed child", status: "backlog" as const, assigneeAgentId: ctx.agentBId, idempotencyKey: randomUUID() };

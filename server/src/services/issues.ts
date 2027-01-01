@@ -12831,8 +12831,8 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
                 for update`,
           );
 
-          // Read the children that can still block with the claim so remapping
-          // blockers below needs no extra query per child.
+          // Read the claim's children with the claim so remapping blockers below
+          // needs no extra query per child.
           const blockingChildren = tx
             .select({ rows: sql`coalesce(jsonb_agg(jsonb_build_object(
               'id', ${issues.id},
@@ -12840,13 +12840,10 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
               'executionWorkspaceId', ${issues.executionWorkspaceId}
             )), '[]'::jsonb)` })
             .from(issues)
-            .where(and(
-              sql`${issues.id} = any(array(
-                select value::uuid
-                from jsonb_array_elements_text(${issuePlanDecompositions.childIssueIds})
-              ))`,
-              ne(issues.status, "cancelled"),
-            ));
+            .where(sql`${issues.id} = any(array(
+              select value::uuid
+              from jsonb_array_elements_text(${issuePlanDecompositions.childIssueIds})
+            ))`);
           const claimRow = await tx
             .select({
               claim: issuePlanDecompositions,
