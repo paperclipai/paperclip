@@ -9,6 +9,8 @@ import type {
   DocumentLiveServerMessage,
   DocumentLiveStamp,
   DocumentLiveStep,
+  DocumentLiveTypedStamp,
+  DocumentLiveTypedText,
 } from "@paperclipai/shared/document-live";
 import { DOCUMENT_LIVE_MAX_LINEAGE, DOCUMENT_LIVE_MAX_SEED_STEPS, DOCUMENT_LIVE_MAX_STEPS } from "@paperclipai/shared/document-live";
 import { withLocalOperatorSocketToken } from "@/lib/local-operator";
@@ -52,9 +54,14 @@ export interface LiveContentHost {
   useSource: (markdown: string) => void;
 }
 
+export interface TypedDraft {
+  body: string;
+  stamp: DocumentLiveTypedStamp;
+}
+
 export interface LiveDocumentOwner {
   onState: (snapshot: DocumentLiveSnapshot) => void;
-  getBase: () => { body: string; revisionId: string | null } | null;
+  getBase: () => { body: string; revisionId: string | null; typed?: TypedDraft | null } | null;
   onIncluded: (revision: DocumentLiveRevision) => void;
   onChanged: (revisionNumber: number) => void;
   onConflict: () => void;
@@ -82,6 +89,22 @@ export function documentLiveSocket(companyId: string, documentId: string): LiveS
   )));
 }
 
+function countLeading(ids: readonly string[], id: string): number {
+  const end = ids.findIndex((candidate) => candidate !== id);
+  return end < 0 ? ids.length : end;
+}
+
+function docWithTyped(
+  start: ProseMirrorNode,
+  steps: ReturnType<typeof readSteps>,
+  { epoch, version, clientIds }: { epoch: string; version: number; clientIds: readonly string[] },
+  typed: DocumentLiveTypedStamp,
+): ProseMirrorNode | null {
+  const count = typed.version - (version - steps.length);
+  if (typed.epoch !== epoch || count < 0 || count > steps.length) return null;
+  return applySteps(start, steps.slice(0, count + countLeading(clientIds.slice(count), typed.windowId)));
+}
+
 export class LiveDocumentSession {
   private readonly clientId = crypto.randomUUID();
   private peerId: string = this.clientId;
@@ -106,6 +129,7 @@ export class LiveDocumentSession {
   private lastSelection = "";
   private included: DocumentLiveRevision | null = null;
   private changedRevisionNumber = 0;
+  private typedText: DocumentLiveTypedText | null = null;
   private pendingInclude: PendingInclude | null = null;
   private isJoinMerge = false;
   private savedVersion: number | null = null;
@@ -223,12 +247,12 @@ export class LiveDocumentSession {
     return stamp ? { body: host.textOf(confirmedTransform(host.editor.state).doc), stamp } : null;
   }
 
-  typed(): { body: string; includesLive: DocumentLiveStamp } | null {
+  typed(): { body: string; includesLive: DocumentLiveTypedStamp } | null {
     const { host } = this;
     if (!host || !this.isLive) return null;
     const { state } = host.editor;
     const { stamp } = collabState(state);
-    return stamp ? { body: host.textOf(state.doc), includesLive: stamp } : null;
+    return stamp ? { body: host.textOf(state.doc), includesLive: { ...stamp, windowId: this.peerId } } : null;
   }
 
   get hasPendingSteps(): boolean {
@@ -250,10 +274,21 @@ export class LiveDocumentSession {
     const { host, included } = this;
     if (!host || !included || revision.number <= included.number || this.pendingInclude) return true;
     const text = host.getText();
-    const merged = mergeRemoteMarkdown(included.body, text, revision.body);
+    const shared = this.docWithTypedText(revision);
+    const merged = mergeRemoteMarkdown(shared ? host.textOf(shared) : included.body, text, revision.body);
     if (merged === null) return false;
     this.includeAs(revision, merged);
     return true;
+  }
+
+  private docWithTypedText(revision: DocumentLiveRevision): ProseMirrorNode | null {
+    const { typedText } = this;
+    const { stamp } = collabState(this.host!.editor.state);
+    if (!typedText || !stamp || typedText.revisionNumber > revision.number) return null;
+    const later = this.confirmedSteps.filter(({ version }) => version > typedText.version);
+    if (later.length !== stamp.version - typedText.version) return null;
+    const own = countLeading(later.map(({ clientId }) => clientId), typedText.windowId);
+    return this.undoSteps(later.slice(own));
   }
 
   replaceWith(revision: DocumentLiveRevision) {
@@ -395,6 +430,7 @@ export class LiveDocumentSession {
   private forget() {
     this.included = null;
     this.changedRevisionNumber = 0;
+    this.typedText = null;
     this.isJoinMerge = false;
     this.savedVersion = null;
     this.confirmedSteps = [];
@@ -509,6 +545,7 @@ export class LiveDocumentSession {
         return;
       case "changed":
         this.changedRevisionNumber = Math.max(this.changedRevisionNumber, message.revisionNumber);
+        this.typedText = message.typed;
         this.owner?.onChanged(message.revisionNumber);
         return;
       case "snapshot": {
@@ -550,12 +587,15 @@ export class LiveDocumentSession {
     this.attempts = 0;
     if (message.doc) {
       const doc = applySteps(editor.schema.nodeFromJSON(message.doc), steps);
-      const mine = host.getText();
+      const typed = stamp ? null : owner.getBase()?.typed ?? null;
+      const typedOn = typed && docWithTyped(editor.schema.nodeFromJSON(message.doc), steps, message, typed.stamp);
+      const mine = typedOn ? typed.body : host.getText();
+      const myDoc = typedOn ? new DocumentSource(editor.schema, mine).doc : editor.state.doc;
       const theirs = host.textOf(doc);
-      const shared = this.sharedDoc(message);
+      const shared = typedOn ?? this.sharedDoc(message);
       const base = shared ? host.textOf(shared) : owner.getBase()?.body ?? mine;
       const merged = mergeRemoteMarkdown(base, mine, theirs)
-        ?? (shared && host.textOf(mergeDocuments(shared, editor.state.doc, doc)));
+        ?? (shared && host.textOf(mergeDocuments(shared, myDoc, doc)));
       if (merged === null) {
         this.closeSocket();
         this.detach();
@@ -568,7 +608,7 @@ export class LiveDocumentSession {
       this.confirmedSteps = [];
       this.remember(withInverses(editor.schema.nodeFromJSON(message.doc), steps), message.version, message.clientIds, message.merges);
       const kept = this.canWrite && theirs === base
-        ? mergeDocuments(shared ?? new DocumentSource(editor.schema, base).doc, before.doc, doc)
+        ? mergeDocuments(shared ?? new DocumentSource(editor.schema, base).doc, myDoc, doc)
         : null;
       const keepsMine = kept !== null && diffDocuments(doc, kept).length > 0;
       this.isJoinMerge = !keepsMine && merged !== theirs;
@@ -586,6 +626,7 @@ export class LiveDocumentSession {
     this.graceTimer = null;
     this.isJoined = true;
     this.changedRevisionNumber = 0;
+    this.typedText = null;
     this.included = null;
     this.update({ status: "live", isSaver: message.saverId === this.peerId });
     this.receiveIncluded(message.included);

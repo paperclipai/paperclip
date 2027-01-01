@@ -798,17 +798,24 @@ describeEmbeddedPostgres("Restricted record databases explicit permissions enfor
     }).expect(200);
     const [revision] = await db.select().from(documentRevisions).where(eq(documentRevisions.id, typed.document.latestRevisionId));
     expect(revision!.contributorUserIds).toEqual([ownerInTeamId, instanceAdminOutsideId]);
+    const windowId = first.peer.id;
     const typedBeforeSaving = { body: "Typed together. Last words.", baseRevisionId: saved.document.latestRevisionId };
-    await owner(request(app).put(notesPath)).send({ ...typedBeforeSaving, includesLive: { epoch, version: 1 } }).expect(409);
-    await owner(request(app).put(notesPath)).send({ ...typedBeforeSaving, includesLive: { epoch: randomUUID(), version: 2 } }).expect(409);
+    await owner(request(app).put(notesPath)).send({ ...typedBeforeSaving, includesLive: { epoch, version: 1, windowId } }).expect(409);
+    await owner(request(app).put(notesPath)).send({ ...typedBeforeSaving, includesLive: { epoch: randomUUID(), version: 2, windowId } }).expect(409);
     const recordPath = `/api/companies/${companyId}/records/${record.id}`;
     const { body: renamed } = await owner(request(app).patch(recordPath))
       .send({ title: "Town hall", expectedGeneration: saved.record.generation }).expect(200);
     await owner(request(app).patch(recordPath)).send({ title: "Hall", expectedGeneration: saved.record.generation }).expect(409);
     await owner(request(app).put(notesPath)).send({ body: "Over it", expectedGeneration: renamed.generation - 1 }).expect(409);
     expect(second.sent.map((text) => JSON.parse(text)).at(-1)).toMatchObject({ type: "included", savedVersion: 2, revision: { number: 3, body: "Typed together." } });
-    const { body: last } = await owner(request(app).put(notesPath)).send({ ...typedBeforeSaving, includesLive: { epoch, version: 2 } }).expect(200);
+    const { body: last } = await owner(request(app).put(notesPath)).send({ ...typedBeforeSaving, includesLive: { epoch, version: 2, windowId } }).expect(200);
     expect(last.document.body).toBe("Typed together. Last words.");
+    lease.room.noteDocument({ revisionNumber: 4, revisionId: last.document.latestRevisionId, isLocked: false });
+    expect(second.sent.map((text) => JSON.parse(text)).slice(-3)).toMatchObject([
+      { type: "left", id: windowId },
+      { type: "saver", id: second.peer.id },
+      { type: "changed", typed: { revisionNumber: 4, version: 2, windowId } },
+    ]);
     lease.release();
   });
 });

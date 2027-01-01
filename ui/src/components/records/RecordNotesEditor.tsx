@@ -84,7 +84,8 @@ export function RecordNotesEditor({
     userProfileMap,
     defaultAgentId: null,
     linkPathname: pathname,
-    acceptSuggestions: editor.acceptSuggestions,
+    canSuggest: editor.canEdit || editor.readersCanSuggest,
+    acceptSuggestions: editor.canEdit ? editor.acceptSuggestions : undefined,
   });
   const focusTarget = useMemo(() => {
     const parsed = location.pathname === pathname ? parseDocumentAnnotationHash(location.hash) : null;
@@ -113,7 +114,7 @@ export function RecordNotesEditor({
         value={editor.draftBody}
         onChange={editor.updateDraftBody}
         mode={editor.mode}
-        readOnly={!editor.canEdit}
+        readOnly={!editor.canEdit && !(editor.readersCanSuggest && editor.mode === "suggesting")}
         ariaLabel="Record notes"
         placeholder="Write notes, type / for commands, or drop files…"
         autoFocus={autoFocus}
@@ -125,8 +126,8 @@ export function RecordNotesEditor({
         headingHref={linkTo}
         resolveMediaSource={resolveMediaSource}
         openImage={(image) => onOpenImage(image.getAttribute("src")!)}
-        imageUploadHandler={onUploadImage}
-        onDropFile={onDropFile}
+        imageUploadHandler={editor.canEdit ? onUploadImage : undefined}
+        onDropFile={editor.canEdit ? onDropFile : undefined}
         review={review}
         onFlush={flush}
         focusTarget={focusTarget}
@@ -137,6 +138,7 @@ export function RecordNotesEditor({
           onModeChange: (mode) => void editor.changeMode(mode),
           canEdit: editor.canEdit,
           canSuggest: true,
+          readersCanSuggest: editor.readersCanSuggest,
           status: (
             <>
               <DocumentSaveStatus editor={editor} />

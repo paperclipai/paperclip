@@ -12,7 +12,7 @@ import { isUniqueViolation } from "../db-errors.js";
 import { insertRowsInChunks } from "./batch-insert.js";
 import type { ImportIssueDocumentRow } from "./import-write-types.js";
 import { emitPlanCreatedAfterCommit } from "./product-telemetry.js";
-import type { DocumentLiveStamp } from "@paperclipai/shared/document-live";
+import type { DocumentLiveStamp, DocumentLiveTypedStamp } from "@paperclipai/shared/document-live";
 import { documentLiveRooms } from "./document-live-rooms.js";
 import { mergeIntoOpenDocument } from "./document-merge.js";
 import { reconstructDocumentRevisionBodiesInTx } from "./document-revision-delta.js";
@@ -404,7 +404,7 @@ export function documentService(db: Db) {
       lockedDocumentStrategy?: "conflict" | "create_new_document";
       mergesIntoOpenDocument?: boolean;
       live?: DocumentLiveStamp;
-      includesLive?: DocumentLiveStamp;
+      includesLive?: DocumentLiveTypedStamp;
       beforeLockedWrite?: (tx: Db) => Promise<void>;
       beforeRevisionWrite?: (tx: Db, documentId: string) => Promise<void>;
     }, options: { initialTaskCreation?: boolean } = {}) => {
@@ -627,6 +627,12 @@ export function documentService(db: Db) {
               })
               .returning();
             if (input.live) documentLiveRooms.noteSave({ companyId: issue.companyId, documentId: existing.id, stamp: input.live }, revision.id);
+            else if (input.includesLive && input.createdByUserId) {
+              documentLiveRooms.noteTypedSave(
+                { companyId: issue.companyId, documentId: existing.id, stamp: input.includesLive, userId: input.createdByUserId },
+                revision.id,
+              );
+            }
 
             await tx
               .update(documents)

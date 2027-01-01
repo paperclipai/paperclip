@@ -83,5 +83,5 @@ export function useRecordNotes({
     };
   }, [companyId, draftOwner, queryClient, recordId]);
   const currentDoc = useMemo(() => toNotes(companyId, document, body ?? ""), [body, companyId, document]);
-  return useEditableDocument({ store, currentDoc, isReadOnly });
+  return useEditableDocument({ store, currentDoc, isReadOnly, readersSuggest: true });
 }

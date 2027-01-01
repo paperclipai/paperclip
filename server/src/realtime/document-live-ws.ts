@@ -235,8 +235,11 @@ export function setupDocumentLiveWebSocketServer(
             socket.close(4001, "unknown revision");
             return;
           }
-          if (message.type === "seed") room.seed(member, message, revision);
-          else room.include(member, message.version, revision);
+          if (message.type === "seed") {
+            const head = await accessService.readHead(companyId, documentId);
+            if (head) room.noteDocument(head);
+            room.seed(member, message, revision);
+          } else room.include(member, message.version, revision);
         }
       }
     }

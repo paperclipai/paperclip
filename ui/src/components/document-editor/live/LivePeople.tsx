@@ -1,4 +1,5 @@
 import type { Editor } from "@tiptap/core";
+import { withAssetThumbnailSize } from "@paperclipai/shared";
 import type { DocumentLivePeer } from "@paperclipai/shared/document-live";
 import { deriveInitials } from "@/components/Identity";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
@@ -8,6 +9,7 @@ import type { DocumentLiveSnapshot } from "./live-document-session";
 import { LIVE_COLORS, peerLabel, remoteCursors } from "./remote-cursors";
 
 const MAX_SHOWN = 4;
+const AVATAR_THUMBNAIL_PX = 48;
 
 function activity({ mode }: DocumentLivePeer): string {
   if (mode === "suggesting") return "suggesting";
@@ -37,7 +39,7 @@ export function LivePeople({ editor, live }: { editor: Editor; live: DocumentLiv
                   }}
                 >
                   <Avatar size="xs">
-                    {peer.imageUrl ? <AvatarImage src={peer.imageUrl} alt="" /> : null}
+                    {peer.imageUrl ? <AvatarImage src={withAssetThumbnailSize(peer.imageUrl, AVATAR_THUMBNAIL_PX)} alt="" /> : null}
                     <AvatarFallback>{deriveInitials(peer.name)}</AvatarFallback>
                   </Avatar>
                 </button>

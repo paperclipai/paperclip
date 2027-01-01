@@ -8,6 +8,8 @@ import type {
   DocumentLiveServerMessage,
   DocumentLiveStamp,
   DocumentLiveStep,
+  DocumentLiveTypedStamp,
+  DocumentLiveTypedText,
 } from "@paperclipai/shared/document-live";
 import { DocumentLiveTurns } from "./document-live-turns.js";
 
@@ -32,6 +34,8 @@ export interface DocumentLiveMember {
   send: (message: string) => void;
   close: (reason: string) => void;
 }
+
+export type DocumentLiveTypedSave = DocumentLiveTypedStamp & { userId: string };
 
 interface LoggedStep {
   step: DocumentLiveStep;
@@ -58,6 +62,7 @@ export class DocumentLiveRoom {
   private included: DocumentLiveRevision | null = null;
   private savedVersion = 0;
   private knownRevisionNumber = 0;
+  private typed: DocumentLiveTypedText | null = null;
   private changedAt = 0;
   private contributions = new Map<string, { first: number; last: number }>();
   private unsavedBefore = new Map<string, { first: number; last: number }>();
@@ -73,6 +78,7 @@ export class DocumentLiveRoom {
   constructor(
     private readonly now: () => number = Date.now,
     private readonly findSavedStamp: (revisionId: string) => DocumentLiveStamp | null = () => null,
+    private readonly findTypedSave: (revisionId: string) => DocumentLiveTypedSave | null = () => null,
   ) {}
 
   get size(): number {
@@ -132,7 +138,7 @@ export class DocumentLiveRoom {
     { at, lineage, doc, steps, clientIds, merges, savedVersion }: Omit<SeedMessage, "type" | "revisionId">,
     revision: DocumentLiveRevision,
   ): void {
-    if (this.seederId !== member.peer.id || !member.canWrite || this.isSeeded) return;
+    if (this.seederId !== member.peer.id || !member.canWrite || this.isLocked || this.isSeeded) return;
     if (steps.length !== clientIds.length || steps.length !== merges.length || steps.length > (at?.version ?? 0)) return;
     this.stopSeeding();
     const saved = at ? null : this.findSavedStamp(revision.id);
@@ -236,6 +242,7 @@ export class DocumentLiveRoom {
     if (revision.number <= this.included!.number) return;
     this.included = revision;
     this.knownRevisionNumber = Math.max(this.knownRevisionNumber, revision.number);
+    if (this.typed && this.typed.revisionNumber <= revision.number) this.typed = null;
     if (!member) this.savedVersion = Math.max(this.savedVersion, version);
     for (const contributions of member ? [] : [this.contributions, this.unsavedBefore]) {
       for (const [id, contribution] of contributions) {
@@ -266,12 +273,25 @@ export class DocumentLiveRoom {
     return this.epoch === epoch;
   }
 
-  noteDocument({ revisionNumber, isLocked }: { revisionNumber: number; isLocked: boolean }): void {
+  noteDocument({ revisionNumber, revisionId, isLocked }: { revisionNumber: number; revisionId?: string | null; isLocked: boolean }): void {
     this.isLocked = isLocked;
+    if (isLocked && !this.isSeeded) this.stopSeeding();
+    else this.askForSeed();
     if (revisionNumber <= this.knownRevisionNumber) return;
     this.knownRevisionNumber = revisionNumber;
     this.changedAt = this.now();
-    this.broadcast({ type: "changed", revisionNumber }, undefined, true);
+    this.noteTypedText(revisionNumber, revisionId ? this.findTypedSave(revisionId) : null);
+    this.broadcast({ type: "changed", revisionNumber, typed: this.typed }, undefined, true);
+  }
+
+  private noteTypedText(revisionNumber: number, save: DocumentLiveTypedSave | null): void {
+    if (!save || save.epoch !== this.epoch || save.version > this.version) return;
+    const { version, windowId } = save;
+    this.typed = { revisionNumber, version, windowId };
+    const member = this.members.get(windowId);
+    if (member?.peer.userId !== save.userId) return;
+    this.leave(member);
+    member.close("saved its last text");
   }
 
   setCanWrite(member: DocumentLiveMember, canWrite: boolean): void {
@@ -322,7 +342,7 @@ export class DocumentLiveRoom {
       saverId: this.saverId,
     });
     if (this.knownRevisionNumber > this.included!.number) {
-      this.send(member, { type: "changed", revisionNumber: this.knownRevisionNumber });
+      this.send(member, { type: "changed", revisionNumber: this.knownRevisionNumber, typed: this.typed });
     }
     for (const other of this.members.values()) {
       if (other === member || !other.selection || !this.isAdmitted(other)) continue;
@@ -346,7 +366,7 @@ export class DocumentLiveRoom {
   }
 
   private askForSeed(hasWaited = false): void {
-    if (this.isSeeded || this.seederId) return;
+    if (this.isSeeded || this.isLocked || this.seederId) return;
     const candidates = [...this.members.values()].filter(({ canWrite, isWaiting }) => canWrite && isWaiting);
     if (!hasWaited && candidates.some(({ at }) => at !== null)) {
       this.gatherTimer ??= setTimeout(() => {
@@ -408,6 +428,7 @@ export class DocumentLiveRoom {
     this.logBytes = 0;
     this.schema = null;
     this.included = null;
+    this.typed = null;
     this.savedVersion = 0;
     this.contributions.clear();
     this.unsavedBefore.clear();

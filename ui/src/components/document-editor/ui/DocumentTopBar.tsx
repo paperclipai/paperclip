@@ -51,6 +51,7 @@ export interface DocumentEditorChrome {
   onModeChange: (mode: DocumentEditorMode) => void;
   canEdit: boolean;
   canSuggest: boolean;
+  readersCanSuggest?: boolean;
   editDisabledReason?: string | null;
   status?: ReactNode;
   people?: ReactNode;
@@ -197,7 +198,7 @@ function ModeMenu({ mode, chrome }: { mode: DocumentEditorMode; chrome: Document
       <DropdownMenuContent align="end" className="w-64" data-document-floating="">
         <DropdownMenuRadioGroup value={mode} onValueChange={(value) => chrome.onModeChange(value as DocumentEditorMode)}>
           {MODES.filter((option) => option.mode !== "suggesting" || chrome.canSuggest).map((option) => {
-            const isDisabled = option.mode !== "viewing" && !chrome.canEdit;
+            const isDisabled = option.mode !== "viewing" && !chrome.canEdit && !(option.mode === "suggesting" && chrome.readersCanSuggest);
             return (
               <DropdownMenuRadioItem
                 key={option.mode}

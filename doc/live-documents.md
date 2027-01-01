@@ -12,6 +12,8 @@ server checks access to the company and to the task or record that owns the
 document. It checks again after a change of members or permissions, and at least
 every 10 seconds while messages arrive. Messages wait until the check is done.
 A person without write access receives the text but cannot send steps.
+For a locked document the room does not ask for a first text, so people see the
+saved document until it is unlocked.
 
 Each open document has one room in the server process. The room does not read
 the document. It puts ProseMirror steps in one order and keeps a log for windows
@@ -55,6 +57,12 @@ the live text again.
 The server makes the id of each window from the signed-in person and the id that
 the window sends. So a window can return to its place, and nobody can take the
 place of another person.
+
+When a window closes, its last save can hold letters that the room did not get.
+That save names the window and the live version under the text. The room ends that
+window and tells the others this version, so they merge only the letters that are
+missing. The draft in the browser keeps the same information for a page that
+opens again before the save is done.
 
 A window that loses its connection keeps its text and its unsent steps. After it
 connects again, it takes the steps that it missed.

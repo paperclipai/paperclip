@@ -505,6 +505,9 @@ export function recordsService(db: Db) {
           actor,
         });
         if (liveSave && revisionId) documentLiveRooms.noteSave(liveSave, revisionId);
+        else if (input.includesLive && documentId && revisionId && actor?.userId) {
+          documentLiveRooms.noteTypedSave({ companyId, documentId, stamp: input.includesLive, userId: actor.userId }, revisionId);
+        }
 
         const now = new Date();
         const [updatedRow] = await tx

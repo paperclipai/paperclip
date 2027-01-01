@@ -34,6 +34,61 @@ describe("live documents", () => {
     expect(ben.text).toBe("Hello big world!");
   });
 
+  describe.each([
+    ["before its letters arrive", 0],
+    ["while its letters are on the way", 45],
+    ["after a part of them arrived", 75],
+  ])("when a window closes %s", (_moment, wait) => {
+    async function closeWhileTyping(others: string[]) {
+      const server = new TestServer("One\n\nTwo");
+      const windows = [...others, "Ann"].map((user) => open(server, user));
+      await run();
+      const ann = windows.at(-1)!;
+      server.delay = () => 20;
+      ann.typeAt(" first", "One");
+      await run(30);
+      ann.typeAt(" second", "first");
+      await run(wait);
+      ann.typeAt(" third", "second");
+      const closed = ann.closePage();
+      expect(closed.typed.body).toBe("One first second third\n\nTwo");
+      return { server, closed, windows };
+    }
+
+    it("show its last words once in another open window", async () => {
+      const { server, closed, windows: [ben] } = await closeWhileTyping(["Ben"]);
+      ben!.typeAt(" ben", "Two");
+      await run(100);
+      server.saveTyped(closed);
+      await run();
+      expect(ben!.text).toBe("One first second third\n\nTwo ben");
+      expect(ben!.conflicts).toBe(0);
+    });
+
+    it("show its last words once when the document is opened again", async () => {
+      const { server, closed } = await closeWhileTyping([]);
+      await run(100);
+      server.saveTyped(closed);
+      const again = open(server, "Ann");
+      await run();
+      expect(again.text).toBe("One first second third\n\nTwo");
+      again.typeAt(" more", "third");
+      await run();
+      expect(server.save(again)).toBe(true);
+      expect(server.latest.body).toBe("One first second third more\n\nTwo");
+    });
+
+    it("show its last words once when the document is opened before they are saved", async () => {
+      const { server, closed } = await closeWhileTyping([]);
+      const again = open(server, "Ann", { typed: closed.typed });
+      await run();
+      expect(again.text).toBe("One first second third\n\nTwo");
+      server.saveTyped(closed);
+      await run();
+      expect(again.text).toBe("One first second third\n\nTwo");
+    });
+  });
+
   it("undo only the person's own change", async () => {
     const server = new TestServer("One\n\nTwo");
     const [ann, ben] = [open(server, "Ann"), open(server, "Ben")];

@@ -11,6 +11,7 @@ export type DocumentLiveMode = (typeof DOCUMENT_LIVE_MODES)[number];
 
 const versionSchema = z.number().int().nonnegative();
 export const documentLiveStampSchema = z.object({ epoch: z.string().guid(), version: versionSchema }).strict();
+export const documentLiveTypedStampSchema = documentLiveStampSchema.extend({ windowId: z.string().guid() }).strict();
 const jsonObjectSchema = z.record(z.string(), z.unknown());
 const selectionSchema = z.object({
   anchor: z.number().int().nonnegative(),
@@ -73,6 +74,13 @@ export interface DocumentLiveRevision {
 }
 
 export type DocumentLiveStamp = z.infer<typeof documentLiveStampSchema>;
+export type DocumentLiveTypedStamp = z.infer<typeof documentLiveTypedStampSchema>;
+
+export interface DocumentLiveTypedText {
+  revisionNumber: number;
+  version: number;
+  windowId: string;
+}
 
 export type DocumentLiveServerMessage =
   | { type: "welcome"; self: DocumentLivePeer; peers: DocumentLivePeer[]; canWrite: boolean }
@@ -106,6 +114,6 @@ export type DocumentLiveServerMessage =
   | { type: "left"; id: string }
   | { type: "saver"; id: string | null }
   | { type: "included"; savedVersion: number; revision: DocumentLiveRevision }
-  | { type: "changed"; revisionNumber: number }
+  | { type: "changed"; revisionNumber: number; typed: DocumentLiveTypedText | null }
   | { type: "snapshot" }
   | { type: "reset" };

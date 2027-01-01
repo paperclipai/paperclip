@@ -50,6 +50,7 @@ export function useDocumentReview({
   defaultAgentId,
   linkPathname,
   acceptSuggestions,
+  canSuggest = Boolean(acceptSuggestions),
 }: {
   companyId: string;
   target: DocumentAnnotationTarget;
@@ -62,6 +63,7 @@ export function useDocumentReview({
   userProfileMap?: ReadonlyMap<string, CompanyUserProfile>;
   defaultAgentId: string | null;
   linkPathname?: string;
+  canSuggest?: boolean;
   acceptSuggestions?: (suggestions: AcceptedDocumentSuggestion[], markdown: string) => Promise<boolean>;
 }): DocumentReviewController {
   const queryClient = useQueryClient();
@@ -138,12 +140,16 @@ export function useDocumentReview({
       },
       toggleReaction: (threadId, commentId, reaction, present) =>
         toggleReaction.mutate({ threadId, commentId, reaction, present }),
-      ...(canAccept
+      ...(canSuggest
         ? {
           createSuggestion: (suggestion: DocumentSuggestionPatch) => createThread({ kind: "suggestion", suggestion }),
           updateSuggestion: (threadId: string, suggestion: DocumentSuggestionPatch) => updateThread(threadId, { suggestion }),
           decideSuggestion: (threadId: string, suggestionOutcome: "rejected" | "withdrawn") =>
             updateThread(threadId, { suggestionOutcome }),
+        }
+        : {}),
+      ...(canAccept
+        ? {
           acceptSuggestions: (suggestions: AcceptedDocumentSuggestion[], markdown: string) =>
             latest.current.acceptSuggestions!(suggestions, markdown),
         }
@@ -220,6 +226,7 @@ export function useDocumentReview({
     agents,
     askableAgents,
     canAccept,
+    canSuggest,
     copyLink,
     currentUser,
     defaultAgentId,

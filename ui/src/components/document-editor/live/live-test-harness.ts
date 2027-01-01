@@ -1,15 +1,16 @@
 import { Editor } from "@tiptap/core";
 import type { DocumentLiveClientMessage, DocumentLiveMode, DocumentLiveRevision, DocumentLiveStamp } from "@paperclipai/shared/document-live";
-import { DocumentLiveRoom, type DocumentLiveMember } from "../../../../../server/src/realtime/document-live-room";
+import { DocumentLiveRoom, type DocumentLiveMember, type DocumentLiveTypedSave } from "../../../../../server/src/realtime/document-live-room";
 import { DocumentSource } from "../markdown/document-source";
 import { changeMarkdown, replaceDocument, REMOTE_UPDATE } from "../replace-document";
 import { documentSchemaExtensions } from "../schema/document-schema";
 import { DocumentCollab, withCollab } from "./collab";
-import { LiveDocumentSession } from "./live-document-session";
+import { LiveDocumentSession, type TypedDraft } from "./live-document-session";
 import { DocumentRemoteCursors } from "./remote-cursors";
 
 export class TestServer {
   stamps = new Map<string, DocumentLiveStamp>();
+  typedSaves = new Map<string, DocumentLiveTypedSave>();
   room = this.openRoom();
   revisions = new Map<string, DocumentLiveRevision>();
   latest: DocumentLiveRevision;
@@ -21,7 +22,11 @@ export class TestServer {
   }
 
   private openRoom(): DocumentLiveRoom {
-    return new DocumentLiveRoom(Date.now, (revisionId) => this.stamps.get(revisionId) ?? null);
+    return new DocumentLiveRoom(
+      Date.now,
+      (revisionId) => this.stamps.get(revisionId) ?? null,
+      (revisionId) => this.typedSaves.get(revisionId) ?? null,
+    );
   }
 
   private write(body: string): DocumentLiveRevision {
@@ -46,6 +51,12 @@ export class TestServer {
     this.stamps.set(revision.id, confirmed.stamp);
     this.room.include(null, confirmed.stamp.version, revision);
     return true;
+  }
+
+  saveTyped({ user, typed }: { user: string; typed: TypedDraft }) {
+    const { id, number } = this.write(typed.body);
+    this.typedSaves.set(id, { ...typed.stamp, userId: user });
+    this.room.noteDocument({ revisionNumber: number, revisionId: id, isLocked: false });
   }
 
   restart() {
@@ -151,7 +162,7 @@ export class TestClient {
   socket: TestSocket | null = null;
   private source: DocumentSource;
 
-  constructor(readonly server: TestServer, readonly user: string, options: { canWrite?: boolean; mode?: DocumentLiveMode; draft?: string; autoMerge?: boolean } = {}) {
+  constructor(readonly server: TestServer, readonly user: string, options: { canWrite?: boolean; mode?: DocumentLiveMode; draft?: string; typed?: TypedDraft; autoMerge?: boolean } = {}) {
     const element = document.createElement("div");
     document.body.append(element);
     this.editor = new Editor({
@@ -160,7 +171,7 @@ export class TestClient {
     });
     const { latest } = server;
     this.base = { body: latest.body, revisionId: latest.id };
-    this.text = options.draft ?? latest.body;
+    this.text = options.typed?.body ?? options.draft ?? latest.body;
     this.source = new DocumentSource(this.editor.schema, this.text);
     replaceDocument(this.editor, this.source.doc);
     const publish = () => {
@@ -175,7 +186,7 @@ export class TestClient {
       return this.socket as unknown as WebSocket;
     });
     this.session.setOwner({
-      getBase: () => this.base,
+      getBase: () => ({ ...this.base, typed: options.typed }),
       onState: () => undefined,
       onIncluded: ({ body, id }) => {
         this.base = { body, revisionId: id };
@@ -228,7 +239,15 @@ export class TestClient {
     this.editor.view.dispatch(this.editor.state.tr.insertText(text, position));
   }
 
+  closePage(): { user: string; typed: TypedDraft } {
+    const { body, includesLive } = this.session.typed()!;
+    this.socket!.drop();
+    this.leave();
+    return { user: this.user, typed: { body, stamp: includesLive } };
+  }
+
   leave() {
+    if (this.editor.isDestroyed) return;
     this.session.unbind();
     this.editor.destroy();
   }

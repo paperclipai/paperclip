@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { AcceptedDocumentSuggestion } from "@paperclipai/shared";
-import type { DocumentLiveRevision, DocumentLiveStamp } from "@paperclipai/shared/document-live";
+import type { DocumentLiveRevision, DocumentLiveStamp, DocumentLiveTypedStamp } from "@paperclipai/shared/document-live";
 import { ApiError } from "@/api/client";
 import { describeError, isConnectivityError } from "@/api/errors";
-import type { DocumentLiveStatus, LiveDocumentBinding, LiveDocumentOwner, LiveDocumentSession } from "@/components/document-editor/live/live-document-session";
+import type { DocumentLiveStatus, LiveDocumentBinding, LiveDocumentOwner, LiveDocumentSession, TypedDraft } from "@/components/document-editor/live/live-document-session";
 import { mergeRemoteMarkdown } from "@/components/document-editor/review/suggestion-patches";
 import type { DocumentEditorMode } from "@/components/document-editor/review/types";
 import { clearStoredTabDraftIfMatches, isStoredDraftOwnedBy, loadStoredTabDraft, saveStoredTabDraft } from "@/lib/document-drafts";
@@ -33,7 +33,7 @@ export interface DocumentSaveInput<T extends EditableDocument> {
   baseRevisionId: string | null;
   acceptedSuggestions?: AcceptedDocumentSuggestion[];
   live?: DocumentLiveStamp;
-  includesLive?: DocumentLiveStamp;
+  includesLive?: DocumentLiveTypedStamp;
   isLeavingPage?: boolean;
 }
 
@@ -88,12 +88,14 @@ export function useEditableDocument<T extends EditableDocument>({
   currentDoc,
   isHistoricalPreview = false,
   isReadOnly = false,
+  readersSuggest = false,
   defaultMode = "editing",
 }: {
   store: DocumentStore<T>;
   currentDoc: T | null;
   isHistoricalPreview?: boolean;
   isReadOnly?: boolean;
+  readersSuggest?: boolean;
   defaultMode?: DocumentEditorMode;
 }) {
   const { draftKey } = store;
@@ -116,6 +118,7 @@ export function useEditableDocument<T extends EditableDocument>({
   const [live, setLive] = useState<{ status: DocumentLiveStatus; isSaver: boolean }>({ status: "off", isSaver: false });
   const latestDocRef = useRef(currentDoc);
   const dirtySinceRef = useRef<number | null>(null);
+  const typedDraftRef = useRef<(TypedDraft & { shown: string }) | null>(null);
   const readDraftKeyRef = useRef<string | null>(null);
   const liveSession = () => (liveRef.current?.isLive ? liveRef.current : null);
 
@@ -134,7 +137,7 @@ export function useEditableDocument<T extends EditableDocument>({
     setConflictDocState(next);
   }, []);
 
-  const storeDraft = useCallback((next: DocumentDraft) => {
+  const storeDraft = useCallback((next: DocumentDraft & { typed?: DocumentLiveTypedStamp }) => {
     if (next.body === next.baseBody) {
       clearStoredTabDraftIfMatches(draftKey, { ownerId: instanceId });
       return;
@@ -191,14 +194,19 @@ export function useEditableDocument<T extends EditableDocument>({
       baseBody: isCurrentBase ? currentDoc.body : stored.baseBody ?? "",
       baseRevisionId: stored.baseRevisionId ?? currentDoc.latestRevisionId,
     };
-    saveStoredTabDraft(draftKey, { ...next, ownerId: instanceId });
+    saveStoredTabDraft(draftKey, { ...next, ownerId: instanceId, typed: stored.typed });
     setDraft(next);
+    const keepTyped = () => {
+      typedDraftRef.current = stored.typed ? { body: stored.body, stamp: stored.typed, shown: draftRef.current!.body } : null;
+    };
+    keepTyped();
     if (isCurrentBase) return;
     if (stored.baseBody === undefined) {
       setConflictDoc(currentDoc);
       setSaveStatus("error");
     } else {
       adoptRemote(currentDoc);
+      keepTyped();
     }
   }, [adoptRemote, currentDoc, draftKey, instanceId, setConflictDoc, setDraft]);
 
@@ -288,7 +296,11 @@ export function useEditableDocument<T extends EditableDocument>({
     if (!session) return null;
     let wasLive = false;
     return {
-      getBase: () => draftRef.current && { body: draftRef.current.baseBody, revisionId: draftRef.current.baseRevisionId },
+      getBase: () => draftRef.current && {
+        body: draftRef.current.baseBody,
+        revisionId: draftRef.current.baseRevisionId,
+        typed: typedDraftRef.current?.shown === draftRef.current.body ? typedDraftRef.current : null,
+      },
       onState: ({ status, isSaver }) => {
         setLive((current) => (current.status === status && current.isSaver === isSaver ? current : { status, isSaver }));
         if (status === "live") wasLive = true;
@@ -534,7 +546,7 @@ export function useEditableDocument<T extends EditableDocument>({
       clearStoredTabDraftIfMatches(draftKey, { ownerId: instanceId });
       return;
     }
-    if (isLeavingPage || isStoredDraftOwnedBy(loadStoredTabDraft(draftKey), instanceId)) storeDraft({ ...local, body });
+    if (isLeavingPage || isStoredDraftOwnedBy(loadStoredTabDraft(draftKey), instanceId)) storeDraft({ ...local, body, typed: typed?.includesLive });
     if (conflictDocRef.current || saveErrorRef.current || document.lockedAt) return;
     if (savingRef.current && !isLeavingPage && (!typed || body === sentBodyRef.current)) return;
     const saving = store
@@ -657,7 +669,9 @@ export function useEditableDocument<T extends EditableDocument>({
   }, [flush]);
 
   const canEdit = !isLocked && !isHistoricalPreview && !isReadOnly;
-  const mode: DocumentEditorMode = canEdit || isDirty ? chosenMode ?? defaultMode : "viewing";
+  const readersCanSuggest = readersSuggest && isReadOnly && !isLocked && !isHistoricalPreview;
+  const isReaderSuggesting = readersCanSuggest && chosenMode === "suggesting";
+  const mode: DocumentEditorMode = canEdit || isDirty || isReaderSuggesting ? chosenMode ?? defaultMode : "viewing";
 
   const { companyId, id: documentId } = currentDoc ?? { companyId: null, id: null };
   const hasRevision = Boolean(currentDoc?.latestRevisionId);
@@ -673,6 +687,7 @@ export function useEditableDocument<T extends EditableDocument>({
     live: liveBinding,
     mode,
     canEdit,
+    readersCanSuggest,
     draftBody: draft?.body ?? currentDoc?.body ?? "",
     isDirty,
     saveStatus,

@@ -40,7 +40,7 @@ describe("an editable document", () => {
         editor.updateDraftBody(text);
       },
       confirmed: () => ({ body: shared.at(-1) ?? "Old text", stamp: { epoch: "epoch", version: shared.length } }),
-      typed: () => ({ body: shared.at(-1) ?? editor.draftBody, includesLive: { epoch: "epoch", version: shared.length } }),
+      typed: () => ({ body: shared.at(-1) ?? editor.draftBody, includesLive: { epoch: "epoch", version: shared.length, windowId: "window" } }),
       mergeRevision: vi.fn(() => true),
       closeAfter: vi.fn(),
     };
@@ -138,9 +138,9 @@ describe("an editable document", () => {
     await show(store);
     const { session } = goLive();
     act(() => editor.updateDraftBody("New tex"));
-    Object.assign(session, { typed: () => ({ body: "New text", includesLive: { epoch: "epoch", version: 1 } }) });
+    Object.assign(session, { typed: () => ({ body: "New text", includesLive: { epoch: "epoch", version: 1, windowId: "window" } }) });
     window.dispatchEvent(new Event("pagehide"));
-    expect(store.save).toHaveBeenLastCalledWith(expect.objectContaining({ body: "New text", includesLive: { epoch: "epoch", version: 1 } }));
+    expect(store.save).toHaveBeenLastCalledWith(expect.objectContaining({ body: "New text", includesLive: { epoch: "epoch", version: 1, windowId: "window" } }));
     expect(JSON.parse(window.localStorage.getItem("draft:ann")!)).toMatchObject({ body: "New text" });
   });
 });

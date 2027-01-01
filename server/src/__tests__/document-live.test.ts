@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import type { DocumentLiveServerMessage } from "@paperclipai/shared/document-live";
-import { DocumentLiveRoom, type DocumentLiveMember } from "../realtime/document-live-room.js";
+import { DocumentLiveRoom, type DocumentLiveMember, type DocumentLiveTypedSave } from "../realtime/document-live-room.js";
 import { setupDocumentLiveWebSocketServer } from "../realtime/document-live-ws.js";
 import { publishLiveEvent } from "../services/live-events.js";
 
@@ -97,6 +97,22 @@ describe("a live document room", () => {
     expect([ann, ben].map((who) => who.of("rejected")[0]?.reason)).toEqual(["read_only", "read_only"]);
   });
 
+  it("shares no text of a locked document until it is unlocked", () => {
+    const room = new DocumentLiveRoom(() => now);
+    const [ann, ben] = [member("Ann"), member("Ben")];
+    const seed = { at: null, lineage: [], doc: { type: "doc" }, steps: [], clientIds: [], merges: [], savedVersion: null };
+    room.join(ann);
+    room.noteDocument({ revisionNumber: 1, isLocked: true });
+    room.seed(ann, seed, revision(1));
+    room.join(ben);
+    expect([ann, ben].flatMap((who) => who.of("state"))).toEqual([]);
+    expect(ben.of("seed")).toEqual([]);
+    room.noteDocument({ revisionNumber: 1, isLocked: false });
+    expect(ann.of("seed")).toHaveLength(2);
+    room.seed(ann, seed, revision(1));
+    expect(ben.of("state")).toHaveLength(1);
+  });
+
   it("asks another writer for the text when the one it asked may no longer write", () => {
     const room = new DocumentLiveRoom(() => now);
     const [ann, ben] = [member("Ann"), member("Ben")];
@@ -125,6 +141,32 @@ describe("a live document room", () => {
     expect(ann.of("saver")).toEqual([{ type: "saver", id: "Ben" }]);
     room.leave(ben);
     expect(ann.of("saver").at(-1)).toEqual({ type: "saver", id: "Ann" });
+  });
+
+  it("ends a window that saved its last text and tells the others what the text has, until they include it", () => {
+    const saves = new Map<string, DocumentLiveTypedSave>();
+    const room = new DocumentLiveRoom(() => now, undefined, (id) => saves.get(id) ?? null);
+    const [ann, ben, cat] = ["Ann", "Ben", "Cat"].map((name) => member(name));
+    room.join(ann!);
+    room.seed(ann!, { at: null, lineage: [], doc: { type: "doc" }, steps: [], clientIds: [], merges: [], savedVersion: null }, revision(1));
+    room.join(ben!);
+    type(room, ann!, 0);
+    const { epoch } = ben!.of("state")[0]!;
+    saves.set("other epoch", { epoch: randomUUID(), version: 1, windowId: "Ann", userId: ann!.peer.userId });
+    saves.set("other person", { epoch, version: 1, windowId: "Ben", userId: ann!.peer.userId });
+    saves.set("own", { epoch, version: 1, windowId: "Ann", userId: ann!.peer.userId });
+    room.noteDocument({ revisionNumber: 2, revisionId: "other epoch", isLocked: false });
+    room.noteDocument({ revisionNumber: 3, revisionId: "other person", isLocked: false });
+    expect([ann, ben].map((who) => who!.close.mock.calls.length)).toEqual([0, 0]);
+    room.noteDocument({ revisionNumber: 4, revisionId: "own", isLocked: false });
+    expect(ann!.close).toHaveBeenCalled();
+    room.noteDocument({ revisionNumber: 5, revisionId: "an agent's", isLocked: false });
+    const typed = { revisionNumber: 4, version: 1, windowId: "Ann" };
+    expect(ben!.of("changed").map((message) => message.typed)).toEqual([null, { ...typed, revisionNumber: 3, windowId: "Ben" }, typed, typed]);
+    room.include(ben!, 1, revision(5));
+    room.noteDocument({ revisionNumber: 6, isLocked: false });
+    room.join(cat!);
+    expect(cat!.of("changed")).toEqual([{ type: "changed", revisionNumber: 6, typed: null }]);
   });
 
   it("credits people for what they typed since the last save, not for merges", () => {

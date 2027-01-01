@@ -335,9 +335,10 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
       { id: typed.latestRevisionId!, number: typed.latestRevisionNumber, body: typed.body },
     );
     const live = { epoch: states.at(-1)!.epoch, version: 0 };
+    const windowId = randomUUID();
     const latest = (await svc.getIssueDocumentByKey(issueId, "plan"))!;
     const autosaved = (await write("# Plan\n\nTyped", latest.latestRevisionId, { ...people, live })).document;
-    const lastWords = (includesLive: object) => write("# Plan\n\nTyped to the end", latest.latestRevisionId, { ...people, includesLive });
+    const lastWords = (includesLive: object) => write("# Plan\n\nTyped to the end", latest.latestRevisionId, { ...people, includesLive: { ...includesLive, windowId } });
     await expect(lastWords({ ...live, epoch: randomUUID() })).rejects.toMatchObject(refusal);
     expect((await lastWords(live)).document).toMatchObject({ body: "# Plan\n\nTyped to the end", latestRevisionNumber: autosaved.latestRevisionNumber + 1 });
     await expect(lastWords(live)).rejects.toMatchObject(refusal);

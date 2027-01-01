@@ -1,4 +1,4 @@
-import { documentLiveStampSchema } from "../document-live.js";
+import { documentLiveStampSchema, documentLiveTypedStampSchema } from "../document-live.js";
 import { acceptedDocumentSuggestionsSchema } from "./document-annotation.js";
 import { z } from "zod";
 import {
@@ -605,7 +605,7 @@ export const putRecordDocumentBodySchema = z
     expectedGeneration: z.number().int().min(1).optional(),
     baseRevisionId: z.string().guid().nullable().optional(),
     live: documentLiveStampSchema.optional(),
-    includesLive: documentLiveStampSchema.optional(),
+    includesLive: documentLiveTypedStampSchema.optional(),
     acceptedSuggestions: acceptedDocumentSuggestionsSchema.optional(),
   })
   .strict();

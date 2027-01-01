@@ -172,3 +172,42 @@ test("record notes are live, with comments and suggestions", async ({ browser, r
     await company.archive();
   }
 });
+
+test("people who can only read a record suggest changes to its notes", async ({ browser, request }) => {
+  const company = await createCompany(request);
+  const database = await json(await request.post(`/api/companies/${company.id}/record-databases`, { data: { path: "venues", name: "Venues" } }));
+  const record = await json(await request.post(`/api/companies/${company.id}/record-databases/${database.id}/records`, { data: { title: "City hall" } }));
+  const recordUrl = `/api/companies/${company.id}/records/${record.id}`;
+  await json(await request.put(`${recordUrl}/document`, { data: { body: "The hall has 200 seats.", baseRevisionId: null } }));
+  const context = await browser.newContext({ viewport: { width: 1500, height: 950 } });
+  const page = await context.newPage();
+  try {
+    for (const url of [recordUrl, `/api/companies/${company.id}/record-databases/${database.path}`]) {
+      await page.route(`**${url}`, async (route) => {
+        const response = await route.fetch();
+        const body = await response.json();
+        await route.fulfill({ response, json: { ...body, effectivePermissions: { ...body.effectivePermissions, update: false } } });
+      });
+    }
+    await page.goto(`/${company.issuePrefix}/databases/item/${record.id}`);
+    const text = page.getByRole("textbox", { name: "Record notes", exact: true });
+    await expect(text).toHaveAttribute("contenteditable", "false");
+    await page.getByTestId("document-mode-trigger").click();
+    await expect(page.getByTestId("document-mode-option-editing")).toHaveAttribute("aria-disabled", "true");
+    await page.getByTestId("document-mode-option-suggesting").click();
+    await expect(text).toHaveAttribute("contenteditable", "true");
+    await typeAfter({ page, text }, "200 seats.", " Entry is free.");
+    await expect.poll(async () => (await json(await request.get(`${recordUrl}/document/annotations`))).length).toBe(1);
+    await page.getByTestId("document-mode-trigger").click();
+    await page.getByTestId("document-mode-option-viewing").click();
+    await expect(text).toHaveAttribute("contenteditable", "false");
+    await text.getByText("Entry is free.").click();
+    const suggestion = page.getByTestId("document-thread-card").filter({ hasText: "Entry is free." });
+    await expect(suggestion).toBeVisible();
+    await expect(suggestion.getByRole("button", { name: "Accept suggestion" })).toHaveCount(0);
+    expect((await json(await request.get(recordUrl))).document.body).toBe("The hall has 200 seats.");
+  } finally {
+    await context.close();
+    await company.archive();
+  }
+});

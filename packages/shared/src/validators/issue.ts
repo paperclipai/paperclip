@@ -1,4 +1,4 @@
-import { documentLiveStampSchema } from "../document-live.js";
+import { documentLiveStampSchema, documentLiveTypedStampSchema } from "../document-live.js";
 import { acceptedDocumentSuggestionsSchema } from "./document-annotation.js";
 import { CHAT_PROVIDERS } from "../types/chat-channels.js";
 import { taskWorkspaceSelectionSchema } from "./task-workspace.js";
@@ -2807,7 +2807,7 @@ export const upsertIssueDocumentSchema = z.object({
   changeSummary: z.string().trim().max(500).nullable().optional(),
   baseRevisionId: z.string().guid().nullable().optional(),
   live: documentLiveStampSchema.optional(),
-  includesLive: documentLiveStampSchema.optional(),
+  includesLive: documentLiveTypedStampSchema.optional(),
   acceptedSuggestions: acceptedDocumentSuggestionsSchema.optional(),
 });
 

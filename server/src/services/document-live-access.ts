@@ -142,13 +142,13 @@ export function documentLiveAccessService(db: Db) {
     return body === undefined ? null : { id: row.id, number: row.revisionNumber, body };
   }
 
-  async function readHead(companyId: string, documentId: string): Promise<{ revisionNumber: number; isLocked: boolean } | null> {
+  async function readHead(companyId: string, documentId: string): Promise<{ revisionNumber: number; revisionId: string | null; isLocked: boolean } | null> {
     const [row] = await db
-      .select({ revisionNumber: documents.latestRevisionNumber, lockedAt: documents.lockedAt })
+      .select({ revisionNumber: documents.latestRevisionNumber, revisionId: documents.latestRevisionId, lockedAt: documents.lockedAt })
       .from(documents)
       .where(and(eq(documents.companyId, companyId), eq(documents.id, documentId)))
       .limit(1);
-    return row ? { revisionNumber: row.revisionNumber, isLocked: row.lockedAt !== null } : null;
+    return row ? { revisionNumber: row.revisionNumber, revisionId: row.revisionId, isLocked: row.lockedAt !== null } : null;
   }
 
   async function readPerson(userId: string): Promise<{ name: string; imageUrl: string | null }> {

@@ -1,8 +1,11 @@
+import { documentLiveTypedStampSchema, type DocumentLiveTypedStamp } from "@paperclipai/shared/document-live";
+
 export type StoredDocumentTabDraft = {
   body: string;
   baseRevisionId: string | null;
   baseBody?: string;
   ownerId?: string;
+  typed?: DocumentLiveTypedStamp;
 };
 
 export function loadStoredTabDraft(draftKey: string | null): StoredDocumentTabDraft | null {
@@ -17,6 +20,7 @@ export function loadStoredTabDraft(draftKey: string | null): StoredDocumentTabDr
       baseRevisionId: typeof parsed.baseRevisionId === "string" ? parsed.baseRevisionId : null,
       baseBody: typeof parsed.baseBody === "string" ? parsed.baseBody : undefined,
       ownerId: typeof parsed.ownerId === "string" ? parsed.ownerId : undefined,
+      typed: documentLiveTypedStampSchema.safeParse(parsed.typed).data,
     };
   } catch {
     return null;
