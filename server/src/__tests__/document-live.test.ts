@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import type { DocumentLiveServerMessage } from "@paperclipai/shared/document-live";
-import { DocumentLiveRoom, type DocumentLiveMember, type DocumentLiveTypedSave } from "../realtime/document-live-room.js";
+import { DOCUMENT_LIVE_KEPT_CLOSED_WINDOWS, DocumentLiveRoom, type DocumentLiveMember, type DocumentLiveTypedSave } from "../realtime/document-live-room.js";
 import { setupDocumentLiveWebSocketServer } from "../realtime/document-live-ws.js";
 import { publishLiveEvent } from "../services/live-events.js";
 
@@ -183,6 +183,27 @@ describe("a live document room", () => {
     room.noteDocument({ revisionNumber: 6, isLocked: false });
     room.join(cat!);
     expect(cat!.of("changed")).toEqual([{ type: "changed", revisionNumber: 6, typed: null }]);
+  });
+
+  it("remembers only the windows that closed last", () => {
+    const saves = new Map<string, DocumentLiveTypedSave>();
+    const room = new DocumentLiveRoom(() => now, undefined, (id) => saves.get(id) ?? null);
+    const [ann, ben, cat] = ["Ann", "Ben", "Cat"].map((name) => member(name));
+    for (const who of [cat!, ann!]) room.join(who);
+    room.seed(cat!, { at: null, lineage: [], doc: { type: "doc" }, steps: [], clientIds: [], merges: [], savedVersion: null }, revision(1));
+    room.join(ben!);
+    room.leave(ben!);
+    for (let index = 0; index < DOCUMENT_LIVE_KEPT_CLOSED_WINDOWS; index += 1) {
+      const visitor = member(`Visitor ${index}`);
+      room.join(visitor);
+      room.leave(visitor);
+    }
+    room.leave(ann!);
+    const { epoch } = cat!.of("state")[0]!;
+    for (const windowId of ["Ben", "Ann"]) saves.set(windowId, { epoch, version: 0, windowId, userId: windowId });
+    room.noteDocument({ revisionNumber: 2, revisionId: "Ben", isLocked: false });
+    room.noteDocument({ revisionNumber: 3, revisionId: "Ann", isLocked: false });
+    expect(cat!.of("changed").map(({ typed }) => typed?.windowId ?? null)).toEqual([null, "Ann"]);
   });
 
   it("credits people for what they typed since the last save, not for merges", () => {

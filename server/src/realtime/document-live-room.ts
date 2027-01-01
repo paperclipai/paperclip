@@ -19,6 +19,7 @@ const RESTART_WAIT_MS = 1_500;
 const SEED_TIMEOUT_MS = 10_000;
 const SNAPSHOT_AFTER_STEPS = 400;
 const SNAPSHOT_AFTER_BYTES = 1024 * 1024;
+export const DOCUMENT_LIVE_KEPT_CLOSED_WINDOWS = 200;
 const KEPT_STEPS = 200;
 const MAX_LOG_STEPS = 20_000;
 const MAX_LOG_BYTES = 32 * 1024 * 1024;
@@ -107,7 +108,7 @@ export class DocumentLiveRoom {
     member.isWaiting = isBound(peer.mode);
     const peers = [...this.members.values()].map((other) => other.peer);
     this.members.set(peer.id, member);
-    this.windowOwners.set(peer.id, peer.userId);
+    this.noteWindowOwner(peer);
     this.creditUnsaved(member);
     this.send(member, { type: "welcome", self: peer, peers, canWrite: member.canWrite });
     this.broadcast({ type: "peer", peer }, peer.id);
@@ -120,6 +121,7 @@ export class DocumentLiveRoom {
     const { id } = member.peer;
     if (this.members.get(id) !== member) return;
     this.members.delete(id);
+    this.noteWindowOwner(member.peer);
     this.turns.leave(id);
     this.broadcast({ type: "left", id });
     if (this.seederId === id) this.stopSeeding();
@@ -285,6 +287,18 @@ export class DocumentLiveRoom {
     this.changedAt = this.now();
     this.noteTypedText(revisionNumber, revisionId ? this.findTypedSave(revisionId) : null);
     this.broadcast({ type: "changed", revisionNumber, typed: this.typed }, undefined, true);
+  }
+
+  private noteWindowOwner({ id: windowId, userId }: DocumentLiveMember["peer"]): void {
+    this.windowOwners.delete(windowId);
+    this.windowOwners.set(windowId, userId);
+    let extra = this.windowOwners.size - this.members.size - DOCUMENT_LIVE_KEPT_CLOSED_WINDOWS;
+    for (const id of this.windowOwners.keys()) {
+      if (extra <= 0) return;
+      if (this.members.has(id)) continue;
+      this.windowOwners.delete(id);
+      extra -= 1;
+    }
   }
 
   private noteTypedText(revisionNumber: number, save: DocumentLiveTypedSave | null): void {
