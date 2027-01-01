@@ -22,13 +22,16 @@ function VerificationPrompt({ target }: { target: DotVerificationTarget }) {
         return matches;
       }}
     />
-    {blocked && <p role="status">Couldn’t verify this connection. Refresh the connection before copying.</p>}
+    {blocked && <p role="status">Refresh the connection. Only the person who paired this Dot can copy the verification prompt.</p>}
   </div>;
 }
 
 export function DotManualPairingGuide({ resourceUrl, connected, verification }: {
   resourceUrl: string; connected: boolean; verification?: DotVerificationTarget;
 }) {
+  if (connected && !verification) {
+    return <p className="text-sm text-muted-foreground">Ask the person who paired this Dot to finish verification in their ChatGPT conversation.</p>;
+  }
   return (
     <details className="text-sm">
       <summary className="cursor-pointer font-medium">{connected ? "Finish setup in Dot" : "Set up the plugin manually"}</summary>

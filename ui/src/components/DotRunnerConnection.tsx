@@ -29,7 +29,7 @@ export function DotRunnerConnection({ companyId, agentId }: {
   const [copyBlockedFor, setCopyBlockedFor] = useState<string>();
   const [pairing, setPairing] = useState<DotPairing | null>(null);
   const path = `/companies/${companyId}/agents/${agentId}/dot-binding`;
-  const options = dotConnectionQuery(companyId, agentId, "runtime");
+  const options = dotConnectionQuery(companyId, agentId, "runtime", identity.userId);
   const key = options.queryKey;
   const state = useQuery(options);
   // Read the connection state through the shared view: cached data stays

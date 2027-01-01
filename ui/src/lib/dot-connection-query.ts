@@ -5,9 +5,10 @@ export function dotConnectionQuery(
   companyId: string | undefined,
   agentId: string | undefined,
   surface: "runtime" | "invitation",
+  userId: string | null,
 ) {
   return queryOptions({
-    queryKey: ["dot-binding", companyId, agentId] as const,
+    queryKey: ["dot-binding", companyId, agentId, ...(userId ? [userId] : [])] as const,
     enabled: !!companyId && !!agentId,
     ...(surface === "invitation" ? { staleTime: 0 } : {}),
     refetchOnWindowFocus: "always",

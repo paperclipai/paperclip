@@ -346,32 +346,22 @@ it("keeps a replacement Dot binding when a stale Runtime page disconnects", asyn
   expect((await api.get(path).expect(200)).body.binding).toBeNull();
 });
 
-it("exposes the live Dot chat pickup offer only to its authenticated pairing operator", async () => {
+it("limits Dot verification and subsequent chat pickup to the authenticated pairing operator", async () => {
   const { companyId, userId } = await fixture();
   const { userId: otherUserId } = await fixture();
+  await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: otherUserId, membershipRole: "owner", status: "active" });
   const bindingId = randomUUID();
   const clientId = randomUUID();
   const now = new Date();
   const deadline = new Date(now.getTime() + 60_000);
   const [agent] = await db.insert(agents).values({ companyId, name: "Dot", adapterType: "paperclip_runner",
-    status: "running", lifecycleState: "ready", adapterConfig: { provider: "openai_dot", dotBindingId: bindingId } }).returning();
+    status: "paused", lifecycleState: "verifying", adapterConfig: { provider: "openai_dot", dotBindingId: bindingId } }).returning();
   const resource = "https://paperclip.example/mcp/runner";
   await db.insert(mcpOauthClients).values({ id: clientId, name: "Dot QA", redirectUris: ["https://example.test/callback"] });
   const [grant] = await db.insert(mcpOauthGrants).values({ companyId, userId, clientId, resource,
     purpose: "agent", agentId: agent.id, scopes: ["paperclip:agent"] }).returning();
   const [binding] = await db.insert(dotAgentBindings).values({ id: bindingId, companyId, agentId: agent.id, operatorId: userId,
-    providerKind: "openai_dot", status: "ready", grantId: grant.id, readyAt: now }).returning();
-  await db.insert(mcpEventSubscriptions).values({ id: randomUUID(), companyId, grantId: grant.id, bindingId,
-    name: "paperclip.dot.mailbox_updated", arguments: {}, deliveryMaterial: {}, verifiedAt: now, expiresAt: deadline });
-  const [issue] = await db.insert(issues).values({ companyId, title: "Dot chat", conversationUserId: userId,
-    conversationAgentId: agent.id, conversationState: "active", assigneeAgentId: agent.id, status: "in_progress" }).returning();
-  const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, issueId: issue.id, nativeIssueId: issue.id,
-    status: "running", runtimeMode: "native", driverKind: "openai_dot_mcp" }).returning();
-  const [assignment] = await db.insert(dotRunnerAssignments).values({ companyId, agentId: agent.id, bindingId,
-    bindingGeneration: binding.generation, runId: run.id, normalizedSessionId: randomUUID(), turnId: randomUUID(),
-    controllerGeneration: 1, catalogDigest: "synthetic", status: "offered", projection: {},
-    acceptBy: deadline, expiresAt: deadline }).returning();
-
+    providerKind: "openai_dot", status: "connected", grantId: grant.id }).returning();
   const app = express();
   app.use((req, _res, next) => {
     const actor = req.headers["x-test-actor"];
@@ -384,7 +374,32 @@ it("exposes the live Dot chat pickup offer only to its authenticated pairing ope
   app.use(dotRunnerRoutes(db, resource));
   const read = async (actor = "operator") => (await request(app)
     .get(`/companies/${companyId}/agents/${agent.id}/dot-binding`).set("x-test-actor", actor).expect(200)).body.binding;
+  const verifying = await read();
+  expect(verifying).toMatchObject({ canVerifySetup: true, subscriptionVerified: false });
+  expect(verifying.chatOperatorId).toBeUndefined();
+  for (const actor of ["other", "viewer", "local", "support"]) {
+    const teammate = await read(actor);
+    expect(teammate).toMatchObject({ status: "connected", connected: true, canVerifySetup: false });
+    expect(JSON.stringify(teammate)).not.toContain(userId);
+  }
+  await db.update(mcpOauthGrants).set({ revokedAt: now }).where(eq(mcpOauthGrants.id, grant.id));
+  expect((await read()).canVerifySetup).toBe(false);
+  await db.update(mcpOauthGrants).set({ revokedAt: null }).where(eq(mcpOauthGrants.id, grant.id));
+  await db.insert(mcpEventSubscriptions).values({ id: randomUUID(), companyId, grantId: grant.id, bindingId,
+    name: "paperclip.dot.mailbox_updated", arguments: {}, deliveryMaterial: {}, verifiedAt: now, expiresAt: deadline });
+  expect(await read()).toMatchObject({ canVerifySetup: true, subscriptionVerified: true });
+  await db.update(dotAgentBindings).set({ status: "ready", readyAt: now }).where(eq(dotAgentBindings.id, bindingId));
+  await db.update(agents).set({ status: "running", lifecycleState: "ready" }).where(eq(agents.id, agent.id));
+  const [issue] = await db.insert(issues).values({ companyId, title: "Dot chat", conversationUserId: userId,
+    conversationAgentId: agent.id, conversationState: "active", assigneeAgentId: agent.id, status: "in_progress" }).returning();
+  const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, issueId: issue.id, nativeIssueId: issue.id,
+    status: "running", runtimeMode: "native", driverKind: "openai_dot_mcp" }).returning();
+  const [assignment] = await db.insert(dotRunnerAssignments).values({ companyId, agentId: agent.id, bindingId,
+    bindingGeneration: binding.generation, runId: run.id, normalizedSessionId: randomUUID(), turnId: randomUUID(),
+    controllerGeneration: 1, catalogDigest: "synthetic", status: "offered", projection: {},
+    acceptBy: deadline, expiresAt: deadline }).returning();
   const live = await read();
+  expect(live.canVerifySetup).toBeUndefined();
   expect(live.chatOperatorId).toBeUndefined();
   expect(live.pickupOffer).toMatchObject({ assignmentId: assignment.id, runId: run.id, operatorId: userId });
   expect(live.pickupOffer.expiresInMs).toBeGreaterThan(0);

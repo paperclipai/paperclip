@@ -184,6 +184,14 @@ DELETE /api/agents/{agentId}/access-members/{memberId}
 
 Removes an access member. Returns `422` when attempting to remove the privacy owner, or when `visibility` is `"private"` and attempting to remove the target agent itself, the calling user or agent, or any responsible user of the calling agent.
 
+## Check Dot setup
+
+```
+GET /api/companies/{companyId}/agents/{agentId}/dot-binding
+```
+
+While a connected Dot awaits verification, `binding.canVerifySetup` is true only for the signed-in pairing operator with a current grant and no active assignment. Check it again on the same binding ID and generation before copying verification instructions. A false or absent value means the prompt is unavailable. The field grants no task access.
+
 ## Disconnect a Dot Agent
 
 ```

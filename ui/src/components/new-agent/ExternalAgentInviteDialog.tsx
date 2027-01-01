@@ -110,7 +110,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
   const museDisabledReason = museHidden
     ? "Muse is managed by your hosting operator. Contact support to request access."
     : "Enable Muse in experimental settings to connect your personal Muse.";
-  const options = dotConnectionQuery(companyId, preset === "dot" ? invitation?.agent.id : undefined, "invitation");
+  const options = dotConnectionQuery(companyId, preset === "dot" ? invitation?.agent.id : undefined, "invitation", dotUserId);
   const key = options.queryKey;
   const state = useQuery(options);
   const generate = useMutation({

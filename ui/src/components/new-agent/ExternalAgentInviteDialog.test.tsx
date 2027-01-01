@@ -330,7 +330,7 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
 
     guide!.open = true;
     mocks.getDotConnection.mockResolvedValue({ enabled: true, resourceUrl, canConfigureConnection: true,
-      binding: { id: "pending-1", generation: 2, status: "connected", connected: true, subscriptionVerified: false } });
+      binding: { id: "pending-1", generation: 2, status: "connected", connected: true, subscriptionVerified: false, canVerifySetup: true } });
     await client.invalidateQueries({ queryKey: ["dot-binding", "company-1", "agent-1"] });
     await flushReact();
 
@@ -352,6 +352,11 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     expect(prompt).toContain("Skip avatar import");
     expect(prompt).toContain("last cursor for this exact binding and generation (after=0 if none)");
     expect(mocks.pairDot).toHaveBeenCalledOnce();
+    mocks.getDotConnection.mockResolvedValue({ enabled: true, resourceUrl, canConfigureConnection: true,
+      binding: { id: "pending-1", generation: 2, status: "connected", connected: true, subscriptionVerified: false, canVerifySetup: false } });
+    await client.invalidateQueries({ queryKey: ["dot-binding", "company-1", "agent-1"] });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("person who paired"));
+    expect(document.querySelector('button[aria-label="Copy verification prompt"]')).toBeNull();
   });
 
   const duetSettings = { enableClaudeDuet: true, enableNativeRunner: true };

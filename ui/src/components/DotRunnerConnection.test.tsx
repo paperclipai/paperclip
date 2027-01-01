@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { DotRunnerConnection } from "./DotRunnerConnection";
 import { ApiError } from "../api/api-error";
 import { createConnectivityStore } from "../lib/connectivity";
+import { dotConnectionQuery } from "../lib/dot-connection-query";
 import { isVisibilityReconciledQuery } from "../lib/live-reconcile";
 import { createAppQueryClient } from "../lib/query-client";
 import { buildDotSetupPrompt } from "../lib/dot-setup-prompt";
@@ -280,7 +281,7 @@ describe("DotRunnerConnection", () => {
     await vi.waitFor(() => expect(el.querySelector('button[aria-label="Set up with Dot"]')).not.toBeNull());
     expect(el.querySelector("details")?.open).toBe(true);
 
-    const connected = { ...state.binding, id: nextId, generation: 1, status: "connected", connected: true };
+    const connected = { ...state.binding, id: nextId, generation: 1, status: "connected", connected: true, canVerifySetup: true };
     apiMock.get.mockResolvedValue({ ...state, binding: connected });
     const refresh = Array.from(el.querySelectorAll("button")).find(button => button.textContent === "Refresh connection")!;
     await act(async () => refresh.click());
@@ -303,17 +304,34 @@ describe("DotRunnerConnection", () => {
     expect(el.querySelector('button[aria-label="Copy verification prompt"]')).toBeNull();
   });
 
-  it("does not copy verification for a binding replaced while the guide is open", async () => {
-    const connected = { enabled: true, resourceUrl: "https://paperclip.example/mcp/runner", canConfigureConnection: true,
-      binding: { id: "original", generation: 1, connected: true, status: "connected", subscriptionVerified: false } };
-    apiMock.get.mockResolvedValueOnce(connected)
-      .mockResolvedValue({ ...connected, binding: { ...connected.binding, generation: 2 } });
+  const verifying = { enabled: true, resourceUrl: "https://paperclip.example/mcp/runner", canConfigureConnection: true,
+    agentStatus: "paused", agentLifecycleState: "verifying" as const,
+    binding: { id: "original", generation: 1, connected: true, status: "connected", subscriptionVerified: false, canVerifySetup: true,
+      hasPendingChallenge: false, pairingExpiresAt: null, challengeExpiresAt: null } };
+
+  it("directs a teammate to the pairing operator instead of offering verification", async () => {
+    const client = runtimeQueryClient();
+    const prior = dotConnectionQuery("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "runtime", "original-operator");
+    client.setQueryData(prior.queryKey, { ...verifying, recheckAt: null });
+    apiMock.get.mockResolvedValue({ ...verifying, binding: { ...verifying.binding, canVerifySetup: false } });
+    const el = await renderConnection(client);
+    expect(el.textContent).toContain("person who paired");
+    expect(el.querySelector('button[aria-label="Copy verification prompt"]')).toBeNull();
+    expect(el.textContent).toContain("Revoke connection");
+  });
+
+  it.each([{ generation: 2 }, { canVerifySetup: false }, { canVerifySetup: undefined }])("blocks verification after a change to %j", async change => {
+    apiMock.get.mockResolvedValueOnce(verifying)
+      .mockResolvedValue({ ...verifying, binding: { ...verifying.binding, ...change } });
     const el = await renderConnection();
     el.querySelector("details")!.open = true;
     const finish = el.querySelector<HTMLButtonElement>('button[aria-label="Copy verification prompt"]');
     expect(finish).not.toBeNull();
     await act(async () => finish!.click());
     await vi.waitFor(() => expect(el.querySelector('details p[role="status"]')?.textContent).toContain("Refresh"));
+    expect(apiMock.get).toHaveBeenLastCalledWith(expect.stringContaining("/dot-binding"), expect.objectContaining({
+      fresh: true, cache: "no-store",
+    }));
     expect(copy).not.toHaveBeenCalled();
   });
 

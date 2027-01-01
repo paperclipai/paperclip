@@ -5,7 +5,7 @@ export const dotSubscriptionRenewal = "Ask the Dot to subscribe again to papercl
 export function dotVerificationTarget(connection: DotConnection | undefined, companyId?: string, agentId?: string, userId?: string) {
   const binding = connection?.binding;
   if (!companyId || !agentId || !userId || !connection?.enabled || !connection.canConfigureConnection ||
-      !binding?.connected || binding.status !== "connected" || binding.subscriptionExpired || binding.assignment ||
+      !binding?.connected || binding.canVerifySetup !== true || binding.status !== "connected" || binding.subscriptionExpired || binding.assignment ||
       binding.generation == null) return;
   return { companyId, agentId, userId, bindingId: binding.id, generation: binding.generation };
 }

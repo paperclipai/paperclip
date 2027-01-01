@@ -40,7 +40,9 @@ for request routing and qualification across providers.
    manually before sending the setup prompt, expand **Finish setup in Dot** and
    choose **Copy verification prompt**. Send it with the connected plugin
    attached. It verifies event delivery without another pairing code, avatar
-   import or standing permission to reply in chat.
+   import or standing permission to reply in chat. Only the signed-in person
+   who paired this Dot can copy that prompt. Other operators can see the
+   connection status and ask that person to finish verification.
 4. The OAuth code approval pairs Dot atomically. Attach the connected plugin
    to the Dot conversation if ChatGPT has not exposed its action tools. Dot calls
    `paperclip_dot_inbox` to verify access, then subscribes to
