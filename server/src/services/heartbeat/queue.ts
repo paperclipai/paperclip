@@ -47,7 +47,7 @@ import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifi
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { assertTaskRetryConversationAllowed, readTaskRetryIntent, readTaskRetryBoardMessageOrigin, retireSupersededTaskRetry, taskRetryMutationAllowed } from "../task-retry.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
-import { authorizeSelectedClaim, selectedRunMatchesAgent, withExternalAdmissionGuard, type SelectedQueuedRun } from "../../modules/external-agents/index.js";
+import { authorizeSelectedClaim, EXTERNAL_CHAT_RETRY_CHANGED, externalChatRetryIsCurrent, selectedRunMatchesAgent, withExternalAdmissionGuard, type SelectedQueuedRun } from "../../modules/external-agents/index.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { normalizeAgentNameKey } from "./retries.js";
 import { EXTERNAL_CHAT_FOLLOW_UP_RUN_KEY, publishActiveDotComment } from "../dot-assignment-follow-up.js";
@@ -2557,7 +2557,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 ...chatControlProfilePatch,
                 adapterDispatch: { adapterType: agent.adapterType },
               });
-              if (authoritativeIds.length === 0) {
+              const staleChatRetry = lockedRun.runnerProfileJson?.externalChatRetry !== undefined &&
+                !await withExternalAdmissionGuard(tx, run.companyId, run.agentId, () =>
+                  externalChatRetryIsCurrent(db, tx as unknown as Db, lockedRun));
+              if (!staleChatRetry && authoritativeIds.length === 0) {
                 await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
                   await assertNoExternalOverlapAndRunSlotFree(tx, run);
                 });
@@ -2590,8 +2593,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 const comment = commentRows.find((row) => row.id === commentId);
                 return Boolean(comment && !comment.deletedAt);
               });
-              if (liveIds.length === 0) {
-                const reason = "Queued messages were discarded before dispatch";
+              if (staleChatRetry || liveIds.length === 0) {
+                const reason = staleChatRetry ? EXTERNAL_CHAT_RETRY_CHANGED : "Queued messages were discarded before dispatch";
                 await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
                 await notifyInstructionCollection(tx, { companyId: run.companyId, runId: run.id });
                 await notifyExternalAgentSettlement(tx, { companyId: run.companyId, runId: run.id });
@@ -2604,7 +2607,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     status: "cancelled",
                     finishedAt: claimedAt,
                     error: reason,
-                    errorCode: "queued_comment_discarded",
+                    errorCode: staleChatRetry ? INTERACTION_DELIVERY_DENIED : "queued_comment_discarded",
                     updatedAt: claimedAt,
                   })
                   .where(
@@ -4668,17 +4671,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (durableRequest) await notifyChatInboundWakeNotices(tx, {
             companyId: durableRequest.companyId, issueId: durableRequest.issueId,
           });
-          return recordExecutionWait(tx as unknown as Db, {
+          const saved = await recordExecutionWait(tx as unknown as Db, {
             issueId: waitIssueId, request, condition: waitCondition, coalesce: coalesceExecutionWait,
           });
+          if (dotRequest) await dotRequest.authorize(tx);
+          return saved;
         });
       }
-      if (durableRequest) {
+      if (durableRequest || dotRequest) {
         await db.transaction(async tx => {
-          await notifyChatInboundWakeNotices(tx, {
+          if (durableRequest) await notifyChatInboundWakeNotices(tx, {
             companyId: durableRequest.companyId, issueId: durableRequest.issueId,
           });
           await tx.insert(agentWakeupRequests).values(request);
+          if (dotRequest) await dotRequest.authorize(tx);
         });
       } else {
         await db.insert(agentWakeupRequests).values(request);
@@ -5127,7 +5133,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // rolls back both the run and its receipt before any dispatch.
       type Evaluate = Parameters<typeof wakeQueue.admitIssueWake>[1];
       const checkOriginator = (evaluate: Evaluate): Evaluate => {
-        const request = issueWake ?? museRequest;
+        const request = issueWake ?? museRequest ?? dotRequest;
         if (!request) return evaluate;
         return async (tx, admission) => {
           const outcome = await evaluate(tx, admission);
@@ -6602,10 +6608,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
 
             if (executionWaitRequestId && isHumanAnnotationQuestionWake()) {
-              await tx.update(agentWakeupRequests).set({
-                payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) - 'executionWait'`,
-                updatedAt: new Date(),
-              }).where(and(
+              await tx.update(agentWakeupRequests).set(
+                attentionNeutralWakeupUpdate({
+                  payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) - 'executionWait'`,
+                  updatedAt: new Date(),
+                }),
+              ).where(and(
                 eq(agentWakeupRequests.id, executionWaitRequestId),
                 eq(agentWakeupRequests.companyId, agent.companyId),
                 eq(agentWakeupRequests.status, "deferred_issue_execution"),

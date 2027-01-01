@@ -123,7 +123,7 @@ describe("record tools", () => {
         /\/record-databases\/folders\/permissions$/.test(op.path) ||
         (op.method === "POST" && /\/records\/batch-hydrate$/.test(op.path)) ||
         (op.method === "POST" && /\/records\/\{[^}]+\}\/promote$/.test(op.path)) ||
-        /\/records\/\{[^}]+\}\/(?:history|document\/revisions(?:\/\{[^}]+\}(?:\/restore)?)?)$/.test(
+        /\/records\/\{[^}]+\}\/(?:history|document\/revisions(?:\/\{[^}]+\}(?:\/restore)?)?|document\/annotations(?:\/.+)?)$/.test(
           op.path,
         );
       if (isApiOnlyRecordOp) {

@@ -1104,6 +1104,17 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     });
   });
 
+  it("refreshes the comments of record notes when a suggestion changes", () => {
+    const invalidateQueries = vi.fn();
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      { invalidateQueries, getQueryData: () => undefined } as never,
+      "company-1",
+      { entityType: "record", entityId: "record-1", action: "record.document_suggestion_updated", actorType: "user", actorId: "user-2" },
+      { userId: "user-1", agentId: null },
+    );
+    expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: queryKeys.records.documentAnnotations("record-1", "notes") });
+  });
+
   it("refreshes routine description annotation caches when routine annotation activity arrives", () => {
     const invalidations: unknown[] = [];
     const queryClient = {

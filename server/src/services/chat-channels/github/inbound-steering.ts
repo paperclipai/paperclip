@@ -6,6 +6,7 @@ import {
 } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { logActivity } from "../../activity-log.js";
+import { attentionNeutralWakeupUpdate } from "../../attention-live-invalidation.js";
 import { notifyChatRunMilestones } from "../../chat-run-milestone-notifications.js";
 import { assertDurableChatWakeupReceipt, createDurableChatWakeupRequest, type DurableChatWakeupRequest } from "../../durable-chat-wakeup.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext } from "../../issue-queued-comment-queue.js";
@@ -215,7 +216,7 @@ export async function steerGitHubInboundWake(
           run?.status !== "running" || run.responsibleUserId !== candidate.comment.authorUserId) return null;
       const marker: SteeringReceipt = { runId: candidate.run.id, identityId: identity.id,
         commentUpdatedAt: candidate.comment.updatedAt.toISOString(), commentDigest: commentDigest(candidate.comment.body) };
-      await tx.update(agentWakeupRequests).set({ payload: { ...wake.payload, githubSteering: marker }, updatedAt: new Date() })
+      await tx.update(agentWakeupRequests).set(attentionNeutralWakeupUpdate({ payload: { ...wake.payload, githubSteering: marker }, updatedAt: new Date() }))
         .where(eq(agentWakeupRequests.id, wake.id));
       return marker;
     });

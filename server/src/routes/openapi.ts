@@ -10966,7 +10966,7 @@ registry.registerPath({
 registry.registerPath({
   method: "post", path: "/api/agent-setup-progress/{id}/oauth-client", tags: ["agent-setup-progress"],
   summary: "Submit OAuth client credentials from the setup agent",
-  description: "Called by the person's own agent with Authorization: Bearer <token> for google_oauth_connection setups. Encrypts and stores the OAuth Client ID and optional Client secret without exposing them in progress responses.",
+  description: "Called by the person's own agent with Authorization: Bearer <token> for google_oauth_connection or oauth_connection setups. Encrypts and stores the OAuth Client ID and optional Client secret without exposing them in progress responses.",
   request: { params: agentSetupProgressId, body: { content: { "application/json": { schema: submitAgentSetupOAuthClientSchema } } } },
   responses: { 200: r.ok(agentSetupProgressDoc), ...agentSetupAgentErrors },
 });
@@ -10974,7 +10974,7 @@ registry.registerPath({
 registry.registerPath({
   method: "get", path: "/api/agent-setup-progress/{id}/oauth-client", tags: ["agent-setup-progress"],
   summary: "Read submitted OAuth client credentials for a setup checklist",
-  description: "Users only, for the person who started the google_oauth_connection setup; anyone else gets 404. Returns the decrypted OAuth Client ID and optional Client secret with Cache-Control: no-store.",
+  description: "Users only, for the person who started the google_oauth_connection or oauth_connection setup; anyone else gets 404. Returns the decrypted OAuth Client ID and optional Client secret with Cache-Control: no-store.",
   request: { params: agentSetupProgressId },
   responses: {
     200: r.ok(z.object({ clientId: z.string(), clientSecret: z.string().nullable() }).strict()),
@@ -15384,6 +15384,7 @@ const dotInvitationResponseSchema = z.object({
   binding: z.object({
     id: z.string().uuid(), generation: z.number().int().positive().optional(), status: z.string(), connected: z.boolean(),
     subscriptionVerified: z.boolean(), subscriptionExpired: z.boolean().optional(), hasPendingChallenge: z.boolean(),
+    setupVerification: z.enum(["available", "operator_required", "reconnect"]).optional(),
     subscriptionExpiresInMs: z.number().int().positive().nullable().optional(),
     assignment: z.object({ status: z.string(), attentionRequired: z.boolean() }).nullable().optional(),
     chatOperatorId: z.string().optional(),
@@ -15699,7 +15700,11 @@ registerCurrentRoute({
   tags: ["tool-gateway"],
   summary: "Approve a deferred tool gateway action request",
   query: toolGatewayCompanyQuerySchema,
-  body: z.object({ companyId: z.string().optional() }),
+  body: z.object({
+    companyId: z.string().optional(),
+    rememberAction: z.boolean().optional(),
+    deferExecution: z.boolean().optional(),
+  }),
 });
 
 registerCurrentRoute({
@@ -15708,7 +15713,11 @@ registerCurrentRoute({
   tags: ["tool-gateway"],
   summary: "Decline a deferred tool gateway action request",
   query: toolGatewayCompanyQuerySchema,
-  body: z.object({ companyId: z.string().optional() }),
+  body: z.object({
+    companyId: z.string().optional(),
+    reason: z.string().max(4000).optional(),
+    deferExecution: z.boolean().optional(),
+  }),
 });
 
 registerCurrentRoute({

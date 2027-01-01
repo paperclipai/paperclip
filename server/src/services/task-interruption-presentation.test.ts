@@ -328,6 +328,18 @@ it("keeps Retry for a Retry declined for its requester's access, since a new cli
     .toMatchObject({ state: "failed", canRetry: true, retryWait: { reason: "retry_authority_denied" } });
 });
 
+it("preserves the Duet expiry warning when a Retry waits for new authority", () => {
+  const failed = { ...run, errorCode: "native_provider_terminal_failed", resultJson: null, expiredAcceptedAssignment: "claude_duet" as const };
+  const state = { run: failed, agent, paused: false, approval: false };
+  for (const [executionWaitReason, canRetry] of [["retry_authority_denied", true], ["previous_execution_unverified", false]] as const) {
+    const retryWait = { id: "retry", requestedAt: new Date(), sourceRunId: failed.id, executionWaitReason };
+    expect(projectTaskInterruption(issue, { ...state, retryWait })).toMatchObject({
+      state: "failed", canRetry, expiredAcceptedAssignment: "claude_duet", retryWait: { reason: executionWaitReason },
+    });
+  }
+  expect(projectTaskInterruption({ ...issue, status: "done" }, state)).not.toHaveProperty("expiredAcceptedAssignment");
+});
+
 it("preserves the actual workspace preparation error without changing retry authority", () => {
   const failedRun = { ...run, errorCode: "workspace_validation_failed",
     error: "The selected project has no repository source for a remote workspace.", resultJson: null };
@@ -451,6 +463,35 @@ describe("intentional native Stop presentation", () => {
 });
 
 describe("intentional legacy Stop presentation", () => {
+  it("shows the acknowledged Stop of an unstarted retry before and after its old deadline", () => {
+    const now = Date.now();
+    const stopped = { ...run, runtimeMode: "legacy", status: "cancelled", errorCode: "cancelled",
+      startedAt: null, finishedAt: new Date(now), scheduledRetryReason: "transient_failure", scheduledRetryAt: new Date(now + 30_000),
+      resultJson: {
+        cancellation: { source: "operator", expected: true, initiator: { type: "user" }, reason: "Stop", recordedAt: new Date(now).toISOString() },
+        executionCancellation: { state: "acknowledged", proof: "cancelled_before_start" },
+      } };
+    const input = { run: stopped, agent, paused: false, approval: false };
+    for (const at of [now, now + 40_000]) {
+      expect(projectTaskInterruption(issue, input, at)).toMatchObject({
+        state: "resolved", retryStoppedBeforeStart: true, nextRetryAt: null, canRetry: false,
+      });
+    }
+    expect(projectTaskInterruption(issue, { ...input, approval: true }, now)).toMatchObject({ userAction: "approval" });
+    expect(projectTaskInterruption(issue, { ...input, run: { ...stopped, status: "queued" } }, now)).toMatchObject({ state: "working" });
+    expect(projectTaskInterruption(issue, { ...input, retryWait: {
+      id: "retry", requestedAt: new Date(now), sourceRunId: stopped.id, preparationStatus: "failed",
+    } }, now)).toMatchObject({ state: "failed", nextRetryAt: null });
+    for (const change of [
+      { startedAt: new Date(now) },
+      { resultJson: { ...stopped.resultJson, executionCancellation: { state: "requested" } } },
+      { resultJson: { ...stopped.resultJson, cancellation: { ...stopped.resultJson.cancellation, source: "provider" } } },
+    ]) {
+      expect(projectTaskInterruption(issue, { ...input, run: { ...stopped, ...change } }, now))
+        .toMatchObject({ state: "failed", nextRetryAt: null });
+    }
+  });
+
   it("clears the failed-attempt notice only after the requested Stop is acknowledged", () => {
     const stopped = { ...run, runtimeMode: "legacy" as const, status: "cancelled", finishedAt: new Date(), resultJson: {
       cancellation: { source: "operator", expected: true, initiator: { type: "user" }, reason: "Stop", recordedAt: new Date().toISOString() },
@@ -771,8 +812,10 @@ describe("saved-work recovery step", () => {
   });
 
   it("does not name a step for an ordinary scheduled retry", () => {
-    expect(projectTaskInterruption(issue, { run: { ...failed, scheduledRetryAt: new Date(now + 30_000) }, agent,
-      paused: false, approval: false }, now)).not.toHaveProperty("recoveryStep");
+    const scheduled = projectTaskInterruption(issue, { run: { ...failed, status: "scheduled_retry", scheduledRetryAt: new Date(now + 30_000) }, agent,
+      paused: false, approval: false }, now);
+    expect(scheduled).toMatchObject({ state: "retry_scheduled", canRetry: false });
+    expect(scheduled).not.toHaveProperty("recoveryStep");
   });
 });
 

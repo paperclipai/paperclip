@@ -56,17 +56,18 @@ export function dotRunnerRoutes(db: Db, resourceUrl?: LiveOrigin<string | undefi
     const { agent, ...input } = await scope(req);
     const resolvedResourceUrl = resolveLiveOrigin(resourceUrl);
     const config = resolvedResourceUrl ? null : publicMcpConfig(process.env);
-    const pickupBindingId = agent.adapterConfig.dotBindingId;
-    const pickupViewer = typeof pickupBindingId === "string" && agent.lifecycleState === "ready" && agent.status !== "paused"
+    const bindingId = agent.adapterConfig.dotBindingId;
+    const canConfigureConnection = canConfigureAgentConnection(agent);
+    const viewer = typeof bindingId === "string" && canConfigureConnection
       && req.actor.userId && ["session", "cloud_tenant"].includes(req.actor.source ?? "")
       && !isCloudSupportSession(req.actor)
       && req.actor.memberships?.find(m => m.companyId === input.companyId)?.membershipRole !== "viewer"
-      ? { operatorId: req.actor.userId, bindingId: pickupBindingId, idle: agent.status === "idle" } : undefined;
-    const binding = await broker.bindingForAgent(input.companyId, input.agentId, pickupViewer);
+      ? { operatorId: req.actor.userId, bindingId, agentReady: agent.lifecycleState === "ready", idle: agent.status === "idle" } : undefined;
+    const binding = await broker.bindingForAgent(input.companyId, input.agentId, viewer);
     res.set("Cache-Control", "no-store").json({
       agentStatus: agent.status,
       agentLifecycleState: agent.lifecycleState,
-      canConfigureConnection: canConfigureAgentConnection(agent),
+      canConfigureConnection,
       enabled: await broker.enabled(),
       resourceUrl: resolvedResourceUrl ?? (config ? config.origin + "/mcp/runner" : null),
       binding: binding?.providerKind === "openai_dot" ? binding : null,

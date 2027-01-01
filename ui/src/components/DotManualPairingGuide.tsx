@@ -1,6 +1,13 @@
+import type { DotVerification } from "../lib/dot-setup-prompt";
 import { CopyText } from "./CopyText";
+import { DotVerificationPrompt } from "./DotVerificationPrompt";
 
-export function DotManualPairingGuide({ resourceUrl, connected }: { resourceUrl: string; connected: boolean }) {
+export function DotManualPairingGuide({ resourceUrl, connected, verification }: {
+  resourceUrl: string; connected: boolean; verification?: DotVerification;
+}) {
+  if (verification === "operator_required") {
+    return <p className="text-sm text-muted-foreground">Ask the person who paired this Dot to finish verification in their ChatGPT conversation.</p>;
+  }
   return (
     <details className="text-sm">
       <summary className="cursor-pointer font-medium">{connected ? "Finish setup in Dot" : "Set up the plugin manually"}</summary>
@@ -20,8 +27,11 @@ export function DotManualPairingGuide({ resourceUrl, connected }: { resourceUrl:
         </li>
       </ol>}
       <p className="mt-3 text-muted-foreground">
-        Open your Dot conversation, attach the plugin if needed, and ask Dot to finish the setup prompt.
+        {connected ? "Open your Dot conversation and attach the plugin if needed. If you sent the setup prompt, ask Dot to finish it."
+          : "After you allow access, return here for the verification prompt."}
+        {verification && " Otherwise, send this prompt to verify task updates."}
       </p>
+      {connected && verification && <DotVerificationPrompt key={`${verification.bindingId}:${verification.generation}`} target={verification} className="mt-3" />}
     </details>
   );
 }

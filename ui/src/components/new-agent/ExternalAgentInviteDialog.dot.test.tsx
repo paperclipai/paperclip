@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   resumeDotInvite: vi.fn(),
   getDotConnection: vi.fn(),
   pairDot: vi.fn(),
+  retryDot: vi.fn(),
 }));
 
 vi.mock("@/context/CompanyContext", () => ({
@@ -30,7 +31,7 @@ vi.mock("@/api/dotInvitations", () => ({
     resume: mocks.resumeDotInvite,
     connection: mocks.getDotConnection,
     pair: mocks.pairDot,
-    retry: vi.fn(),
+    retry: mocks.retryDot,
   },
 }));
 
@@ -116,6 +117,81 @@ describe("Dot invitation", () => {
     return { first, next, active: () => activePrompt, setActive: (prompt: typeof first | null) => { activePrompt = prompt; } };
   }
 
+  it.each(["on open", "on copy", "without a grant ID"])("links to Runtime to reconnect a revoked Dot %s", async when => {
+    mocks.createDotInvite.mockResolvedValue({ agent: { id: "agent-1" } });
+    const state = { enabled: true, resourceUrl: "https://paperclip.example/mcp/runner", canConfigureConnection: true,
+      agentLifecycleState: "verifying", binding: { id: "connected-1", generation: 1, status: "connected", connected: true, setupVerification: "available" } };
+    const revoked = { ...state, binding: { ...state.binding, setupVerification: "reconnect", connected: when !== "without a grant ID",
+      subscriptionVerified: true, challengeExpiresAt: when === "on copy" ? null : new Date(0).toISOString() } };
+    mocks.getDotConnection.mockResolvedValue(when === "on copy" ? state : revoked);
+    await renderDialog();
+    dotButton()!.click();
+    const verify = () => document.querySelector<HTMLButtonElement>('button[aria-label="Copy verification prompt"]');
+    if (when === "on copy") {
+      await vi.waitFor(() => expect(verify()).not.toBeNull());
+      mocks.getDotConnection.mockResolvedValue(revoked);
+      verify()!.click();
+    }
+    await vi.waitFor(() => expect(document.querySelector('a[href="/agents/agent-1/runtime"]')?.textContent).toContain("Runtime settings"));
+    expect(document.body.textContent).toContain("Revoke connection, then Pair Dot");
+    expect(document.body.textContent).not.toMatch(/Retry test event|test event expired|person who paired|Connected to Paperclip: complete/);
+    expect(verify()).toBeNull();
+    expect(copyTextToClipboard).not.toHaveBeenCalled();
+    expect(mocks.pairDot).not.toHaveBeenCalled();
+    expect(mocks.retryDot).not.toHaveBeenCalled();
+  });
+
+  it.each(["on open", "on copy"])("retries an expired Dot test event %s before copying verification", async when => {
+    mocks.createDotInvite.mockResolvedValue({ agent: { id: "agent-1" } });
+    const connection = (pending: boolean) => ({
+      enabled: true, resourceUrl: "https://paperclip.example/mcp/runner", canConfigureConnection: true,
+      agentLifecycleState: "verifying", agentStatus: "paused",
+      binding: { id: "connected-1", generation: 1, status: "connected", connected: true, setupVerification: "available",
+        subscriptionVerified: true, hasPendingChallenge: pending, challengeExpiresAt: new Date(pending ? Date.now() + 600_000 : 0).toISOString() },
+    });
+    mocks.getDotConnection.mockResolvedValue(connection(when === "on copy"));
+    mocks.retryDot.mockImplementationOnce(async () => { mocks.getDotConnection.mockResolvedValue(connection(true)); });
+    await renderDialog();
+    dotButton()!.click();
+    const verify = () => document.querySelector<HTMLButtonElement>('button[aria-label="Copy verification prompt"]');
+    if (when === "on copy") {
+      await vi.waitFor(() => expect(verify()).not.toBeNull());
+      mocks.getDotConnection.mockResolvedValue(connection(false));
+      verify()!.click();
+    }
+    const retry = () => [...document.querySelectorAll("button")].find(button => button.textContent === "Retry test event");
+    await vi.waitFor(() => expect(retry()?.disabled).toBe(false));
+    expect(verify()).toBeNull();
+    expect(document.body.textContent).not.toContain("Ask the person who paired");
+    expect(copyTextToClipboard).not.toHaveBeenCalled();
+    retry()!.click();
+    await vi.waitFor(() => expect(verify()).not.toBeNull());
+    expect(mocks.retryDot).toHaveBeenCalledExactlyOnceWith("company-1", "agent-1", "connected-1");
+    verify()!.click();
+    await vi.waitFor(() => expect(copyTextToClipboard).toHaveBeenCalledOnce());
+    const [prompt] = vi.mocked(copyTextToClipboard).mock.calls[0]!;
+    expect(prompt).toContain("newest readiness_challenge");
+    expect(prompt).toContain("Retry test event");
+    expect(prompt).toContain("Test event delivery");
+  });
+
+  it("keeps manual setup guidance while the pairing account is being checked", async () => {
+    mocks.createDotInvite.mockResolvedValue({ agent: { id: "agent-1" } });
+    const state = { enabled: true, resourceUrl: "https://paperclip.example/mcp/runner", canConfigureConnection: true,
+      agentLifecycleState: "verifying", binding: { id: "connected-1", generation: 1, status: "connected", connected: true, setupVerification: "available" } };
+    mocks.getDotConnection.mockResolvedValue(state);
+    const client = await renderDialog();
+    dotButton()!.click();
+    const verify = () => document.querySelector('button[aria-label="Copy verification prompt"]');
+    await vi.waitFor(() => expect(verify()).not.toBeNull());
+    mocks.accountIdentity.mockReturnValue({ userId: "user-1", current: false, settled: false, failed: false });
+    mocks.getDotConnection.mockResolvedValue({ ...state, binding: { ...state.binding, subscriptionVerified: true } });
+    await client.invalidateQueries({ queryKey: ["dot-binding", "company-1", "agent-1"] });
+    await vi.waitFor(() => expect(verify()).toBeNull());
+    expect(document.body.textContent).not.toContain("person who paired");
+    expect(document.querySelector("[role=dialog] details")?.textContent).toContain("attach the plugin if needed");
+  });
+
   it("copies the full Dot setup prompt only while its connection and code are current", async () => {
     const pairing = mockDotPairing();
     await renderDialog();
@@ -132,6 +208,7 @@ describe("Dot invitation", () => {
     expect(copied).toContain("Use a separate private OAuth plugin with CIMD for this agent.");
     expect(copied).toContain("Check the company, agent, and permissions before connecting.");
     expect(copied.indexOf("paperclip_dot_inbox")).toBeLessThan(copied.indexOf("paperclip_dot_confirm_event"));
+    expect(copied).toContain("Reuse scheduled tasks for this exact binding");
     expect(copied).toContain("I also authorize checking task status, assignees, or comment counts in that chat when I ask.");
     expect(copied).toContain("includeAssignment:true if advertised by paperclip_dot_inbox");
     expect(copied).toContain("Use pendingOffer.assignment. Call paperclip_dot_read for reference-only offers.");

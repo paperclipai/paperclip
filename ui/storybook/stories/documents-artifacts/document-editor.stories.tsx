@@ -1,11 +1,13 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { useState } from "react";
-import { expect, screen, userEvent, within } from "storybook/test";
+import { useEffect, useMemo, useState } from "react";
+import { expect, screen, userEvent, waitFor, within } from "storybook/test";
 import type { DocumentAnnotationThreadWithComments } from "@paperclipai/shared";
 import { DocumentEditor, type DocumentEditorProps } from "@/components/document-editor/DocumentEditor";
+import { TestServer } from "@/components/document-editor/live/live-test-harness";
 import type { DocumentEditorMode } from "@/components/document-editor/review/types";
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
 import { askedThreads, MENTIONS, SAMPLE_DOCUMENT, sampleThreads, suggestionFor, useStoryDocument } from "../../fixtures/documentEditor";
+import { startStoryWriters, storyLiveBinding } from "../../fixtures/liveDocument";
 
 const meta = {
   id: "components-document-editor",
@@ -17,7 +19,7 @@ const meta = {
       status: "current",
       implementation: "production",
       boundary: "fixtures",
-      notes: "Mounts the production DocumentEditor on a local document and local comments. Type, press / for blocks, select text to format or comment, and switch between Editing, Suggesting and Viewing. A comment sent to an agent stays on the page and gets a fixed answer after four seconds. Uploads become local object URLs. No API requests.",
+      notes: "Mounts the production DocumentEditor on a local document and local comments. Type, press / for blocks, select text to format or comment, and switch between Editing, Suggesting and Viewing. A comment sent to an agent stays on the page and gets a fixed answer after four seconds. Uploads become local object URLs. The stories with several people run the production live session and the production server room in the page. No API requests.",
     },
   },
 } satisfies Meta;
@@ -112,6 +114,89 @@ export const Suggesting: Story = {
 
 export const Viewing: Story = {
   render: () => <Stage markdown={SAMPLE_DOCUMENT} threads={sampleThreads} mode="viewing" />,
+};
+
+const SHARED_DOCUMENT = `# Opening night
+
+Doors open at nine. The hall has room for 200 people.
+
+## Who does what
+
+- Sound check at five
+- Tickets at the door
+
+## Still open
+
+Who brings the projector?
+`;
+
+function SharedEditor({ server, user }: { server: TestServer; user: string }) {
+  const story = useStoryDocument(SHARED_DOCUMENT);
+  const live = useMemo(() => storyLiveBinding(server, user), [server, user]);
+  return (
+    <section aria-label={`${user}'s window`} className="min-w-0 rounded-md border border-border px-4">
+      <DocumentEditor
+        layout="page"
+        ariaLabel={`Document in ${user}'s window`}
+        value={story.value}
+        onChange={story.setValue}
+        mode={story.mode}
+        live={live}
+        chrome={{ title: `${user}'s window`, onModeChange: story.setMode, canEdit: true, canSuggest: false }}
+      />
+    </section>
+  );
+}
+
+function useStoryServer() {
+  const [server] = useState(() => {
+    const created = new TestServer(SHARED_DOCUMENT);
+    created.delay = () => 30;
+    return created;
+  });
+  return server;
+}
+
+function TwoWindows() {
+  const server = useStoryServer();
+  return (
+    <div className="grid min-h-screen gap-4 bg-background p-4 text-foreground lg:grid-cols-2">
+      <SharedEditor server={server} user="Ann" />
+      <SharedEditor server={server} user="Ben" />
+    </div>
+  );
+}
+
+function BusyDocument() {
+  const server = useStoryServer();
+  useEffect(() => startStoryWriters(server), [server]);
+  return (
+    <div className="min-h-screen bg-background p-4 text-foreground">
+      <SharedEditor server={server} user="Ann" />
+    </div>
+  );
+}
+
+export const TypingTogether: Story = {
+  name: "Two people typing together",
+  render: () => <TwoWindows />,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const ann = await canvas.findByRole("textbox", { name: "Document in Ann's window" });
+    const ben = await canvas.findByRole("textbox", { name: "Document in Ben's window" });
+    await waitFor(() => expect(canvas.getAllByTestId("document-live-people")).toHaveLength(2));
+    await userEvent.click(within(ann).getByText("Who brings the projector?"));
+    document.getSelection()!.selectAllChildren(within(ann).getByText("Who brings the projector?"));
+    document.getSelection()!.collapseToEnd();
+    document.execCommand("insertText", false, " Ann does.");
+    await waitFor(() => expect(ben).toHaveTextContent("Ann does."));
+    await expect(within(ben).getByTestId("document-live-caret")).toHaveTextContent("Ann");
+  },
+};
+
+export const OthersTyping: Story = {
+  name: "Other people at work in the document",
+  render: () => <BusyDocument />,
 };
 
 export const Locked: Story = {

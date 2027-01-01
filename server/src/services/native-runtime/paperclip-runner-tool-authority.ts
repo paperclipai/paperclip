@@ -40,6 +40,7 @@ import {
   runPaperclipScriptSchema,
   scriptDefinitionWithTools,
   scriptInputDigest,
+  scriptReadOnlyDenial,
   type ScriptExecutionEnvelope,
 } from "./run-paperclip-script.js";
 import { aiConnectionService } from "../ai-connections.js";
@@ -162,6 +163,7 @@ import {
 import { CAPABILITY_CANONICAL_OPERATIONS, CAPABILITY_SEMANTIC_TOOL_CATALOG, parseNativeExecutionInput, runnerCodexDynamicToolsFit, SemanticToolOutcomeUnknownError, toolInputVariantError, withInteractiveDecisionViewRequestHumanInput } from "../../vendor/paperclip-runner/index.js";
 import { agentService } from "../agents.js";
 import { approvalService } from "../approvals.js";
+import { MERGED_EDITS_NOTICE } from "../document-merge.js";
 import { documentService } from "../documents.js";
 import { issueService } from "../issues.js";
 import { searchWords } from "../search-words.js";
@@ -1750,11 +1752,15 @@ export class PaperclipRunnerToolAuthority {
         const channelPaths = new Map<string, string>();
         const deniedChannelIds = new Set<string>();
         let afterId = cursor;
+        const idleExternalChatIssueIds = await service.resolveNativeSearchIdleExternalChatIssueIds(
+          this.binding.companyId,
+          { includeChannelScope: resolvedSearch.includeChannelScope, statuses },
+        );
         // Count only readable rows. Advance the internal cursor across rejected
         // candidates, but return the last visible row as the public cursor.
         while (page.length <= limit) {
           const rows: NativeSearchTask[] = await service.listNativeSearchBatch(this.binding.companyId, {
-            ...resolvedSearch, statuses, afterId, query, limit: batchLimit,
+            ...resolvedSearch, statuses, afterId, query, limit: batchLimit, idleExternalChatIssueIds,
           });
           const matching = rows.filter(task => {
             const text = `${task.identifier} ${task.title} ${task.description ?? ""}`.toLowerCase();
@@ -3539,6 +3545,7 @@ export class PaperclipRunnerToolAuthority {
           : requiredString(input.changeSummary),
         createdByAgentId: this.binding.agentId,
         createdByRunId: this.binding.runId,
+        mergesIntoOpenDocument: true,
       });
       const activity = await persistActivity(tx, {
         companyId: this.binding.companyId,
@@ -3569,6 +3576,7 @@ export class PaperclipRunnerToolAuthority {
         disposition: "applied",
         created: write.created,
         document: write.document,
+        ...("hasMergedEdits" in write && write.hasMergedEdits ? { notice: MERGED_EDITS_NOTICE } : {}),
         documentHref: `/${encodeURIComponent(target.issuePrefix)}/issues/${encodeURIComponent(target.identifier ?? this.binding.issueId)}#document-${encodeURIComponent(write.document.key)}`,
       };
     });
@@ -5655,7 +5663,7 @@ export class PaperclipRunnerToolAuthority {
           const currentReadOnly = effectiveReadOnly || current.workMode !== "standard";
           if (currentReadOnly && !await this.#isScriptToolCallReadOnly(innerTool, innerArgs)) {
             throw unprocessable(
-              `paperclip_runner_script_readonly_denied: Tool "${innerTool}" is not permitted in read-only mode.`,
+              scriptReadOnlyDenial(innerTool),
               { code: "paperclip_runner_script_readonly_denied" },
             );
           }

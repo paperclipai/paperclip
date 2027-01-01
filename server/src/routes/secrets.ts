@@ -274,7 +274,12 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     assertBoard(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const status = typeof req.query.status === "string" ? req.query.status : null;
+    const rawStatus = typeof req.query.status === "string" ? req.query.status : null;
+    const status = rawStatus === "all" ? null : rawStatus;
+    const rawOriginIssueId = typeof req.query.originIssueId === "string" ? req.query.originIssueId.trim() : null;
+    if (rawOriginIssueId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawOriginIssueId)) {
+      throw unprocessable("originIssueId must be a valid UUID");
+    }
     const page = proposalListPage(req.query);
     if (req.query.order !== undefined && req.query.order !== "created" && req.query.order !== "resolved") {
       throw unprocessable("order must be created or resolved");
@@ -283,6 +288,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       limit: page.limit + 1,
       offset: page.offset,
       order: req.query.order === "resolved" ? "resolved" : "created",
+      originIssueId: rawOriginIssueId,
     });
     const hasMore = rows.length > page.limit;
     setProposalPaginationHeaders(res, page, hasMore);

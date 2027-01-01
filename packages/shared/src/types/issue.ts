@@ -258,6 +258,7 @@ export interface DocumentRevision {
   changeSummary: string | null;
   createdByAgentId: string | null;
   createdByUserId: string | null;
+  contributorUserIds?: string[] | null;
   /** Writer provenance; reading a revision does not grant access to the run. */
   createdByRunId?: string | null;
   createdAt: Date;
@@ -1733,10 +1734,16 @@ export interface RequestConfirmationToolActionPayload {
 export interface RequestConfirmationSecretProposalPayload {
   version: 1;
   proposalId: string;
+  /** "secret" for a newly suggested company secret, "binding" (default for legacy rows) for binding an existing secret. */
+  proposalKind?: "secret" | "binding";
   sourceSecretLabel: string;
-  configPath: string;
-  targetAgentId: string;
-  targetAgentName: string;
+  proposedKey?: string | null;
+  proposedDescription?: string | null;
+  configPath?: string | null;
+  targetAgentId?: string | null;
+  targetAgentName?: string | null;
+  proposedByAgentId?: string | null;
+  proposedByAgentName?: string | null;
   justification: string;
   expiresAt: string;
 }

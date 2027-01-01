@@ -8,7 +8,7 @@ export type OpenDocumentImage = (image: HTMLImageElement, returnFocusTo?: HTMLEl
 export interface DocumentEditorEnvironment {
   isEditable: boolean;
   uploadFile: UploadDocumentFile | null;
-  resolveMediaSource: (source: string) => string;
+  resolveMediaSource: (source: string) => string | null;
   openImage: OpenDocumentImage | null;
   mentions: readonly MentionOption[];
   openHref: (href: string) => void;

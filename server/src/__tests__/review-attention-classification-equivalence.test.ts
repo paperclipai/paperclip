@@ -36,6 +36,7 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { seedReviewAttentionFixture, type ReviewAttentionFixture } from "./helpers/review-attention-fixture.js";
+import { invalidateAttentionSummaryCache } from "../services/attention.js";
 
 // Every classification the routes run is also run by the pre-fix
 // implementation on the same input. A difference fails the test.
@@ -660,12 +661,23 @@ describeEmbeddedPostgres("review attention through the routes: indexed classific
 
       resetPeak();
       meter.startLog();
+      const beforeWarmTasks = meter.read();
+      const warmTasksRes = await request(meteredApp).get(`/api/companies/${companyId}/attention/tasks`).expect(200);
+      const afterWarmTasks = meter.read();
+      const warmTasksLog = meter.stopLog();
+      expect(afterWarmTasks.statements - beforeWarmTasks.statements, "warm taskIndex hits shared SWR cache").toBe(0);
+      expect(warmTasksLog, "warm taskIndex executes zero SQL statements").toEqual([]);
+
+      invalidateAttentionSummaryCache(meteredDb, companyId);
+      resetPeak();
+      meter.startLog();
       const beforeTasks = meter.read();
       const tasksRes = await request(meteredApp).get(`/api/companies/${companyId}/attention/tasks`).expect(200);
       const afterTasks = meter.read();
       const tasksLog = meter.stopLog();
       expect(peakStatements, "taskIndex peak concurrent DB statements").toBeLessThanOrEqual(ATTENTION_READ_CONCURRENCY);
       expect(activeStatements).toBe(0);
+      expect({ ...warmTasksRes.body, generatedAt: tasksRes.body.generatedAt }).toEqual(tasksRes.body);
 
       const assertReadOnly = (label: string, deltaTx: number, deltaWaits: number, log: typeof summaryLog) => {
         expect(deltaTx, `${label} transactions`).toBe(0);
@@ -691,6 +703,7 @@ describeEmbeddedPostgres("review attention through the routes: indexed classific
       assertServerTiming("summary", summaryRes.headers["server-timing"], [
         "bootstrap", "sources", "lane_idle_chat", "lane_reviews", "audience", "enrichment",
       ]);
+      assertServerTiming("warmTaskIndex", warmTasksRes.headers["server-timing"], []);
       assertServerTiming("taskIndex", tasksRes.headers["server-timing"], [
         "bootstrap", "sources", "audience", "enrichment",
       ]);

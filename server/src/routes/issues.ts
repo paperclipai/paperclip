@@ -1,3 +1,6 @@
+import { documentLiveRooms } from "../services/document-live-rooms.js";
+import { MERGED_EDITS_NOTICE } from "../services/document-merge.js";
+import { describeAcceptedSuggestions } from "../services/document-suggestions.js";
 import { changeCommentReactionSchema, updateChatSettingsSchema } from "@paperclipai/shared";
 import { changeCommentReaction, withCommentReactions } from "../services/comment-reactions.js";
 import { filterActorReadableAssetIds } from "../services/asset-content-access.js";
@@ -524,6 +527,7 @@ import {
   issueReadSqlCondition,
   resolveBoardIssueReadShape,
   projectReadSqlCondition,
+  type AuthorizationActor,
 } from "../services/authorization.js";
 import { stalledReviewDecisionService } from "../services/stalled-review-decisions.js";
 import { environmentService } from "../services/environments.js";
@@ -2604,22 +2608,27 @@ function readSecretProposalContinuationContext(interaction: {
   const payload = readObject(interaction.payload);
   const proposal = readObject(payload.secretProposal);
   const proposalId = readNonEmptyString(proposal.proposalId);
+  const proposalKind = proposal.proposalKind === "secret" ? "secret" : "binding";
   const configPath = readNonEmptyString(proposal.configPath);
-  if (!proposalId || !configPath) return null;
+  const sourceSecretLabel = readNonEmptyString(proposal.sourceSecretLabel);
+  if (!proposalId || (proposalKind === "binding" && !configPath)) return null;
   const result = readObject(interaction.result);
   const execution = readObject(result.secretProposal);
   const executionStatus = readNonEmptyString(execution.status);
   const errorCode = readNonEmptyString(execution.errorCode);
-  const sourceSecretLabel = readNonEmptyString(proposal.sourceSecretLabel);
 
   if (interaction.status === "rejected") {
     return {
       proposalId,
-      configPath,
+      proposalKind,
+      ...(configPath ? { configPath } : {}),
+      ...(sourceSecretLabel ? { sourceSecretLabel } : {}),
       decision: "rejected",
       executionStatus: "rejected",
       instructions:
-        "the secret binding proposal was rejected; do not assume the alias exists.",
+        proposalKind === "secret"
+          ? "the company secret proposal was rejected; do not assume the secret was saved."
+          : "the secret binding proposal was rejected; do not assume the alias exists.",
     };
   }
   if (
@@ -2631,21 +2640,28 @@ function readSecretProposalContinuationContext(interaction: {
   if (executionStatus === "executed") {
     return {
       proposalId,
-      configPath,
+      proposalKind,
+      ...(configPath ? { configPath } : {}),
       decision: "accepted",
       executionStatus,
       ...(sourceSecretLabel ? { sourceSecretLabel } : {}),
-      instructions: `the binding was created at ${configPath}; verify it with GET /api/agents/me/secrets before using it.`,
+      instructions:
+        proposalKind === "secret"
+          ? `the company secret ${sourceSecretLabel ?? "proposal"} was approved and saved.`
+          : `the binding was created at ${configPath}; verify it with GET /api/agents/me/secrets before using it.`,
     };
   }
   return {
     proposalId,
-    configPath,
+    proposalKind,
+    ...(configPath ? { configPath } : {}),
     decision: "accepted",
     executionStatus,
     ...(errorCode ? { errorCode } : {}),
     instructions:
-      "the binding was not created; inspect the failure comment and submit a fresh proposal after fixing the cause.",
+      proposalKind === "secret"
+        ? "the company secret was not saved; inspect the failure comment and submit a fresh proposal after fixing the cause."
+        : "the binding was not created; inspect the failure comment and submit a fresh proposal after fixing the cause.",
   };
 }
 
@@ -2668,6 +2684,7 @@ export async function withdrawIssueThreadInteractionAndNotify(input: {
   interactionId: string;
   body: WithdrawIssueThreadInteraction;
   actor: ReturnType<typeof getActorInfo>;
+  authorizationActor?: AuthorizationActor;
   /** A person may withdraw a card that outlived its closed task. */
   allowClosedIssueForHuman?: boolean;
   /**
@@ -2691,6 +2708,7 @@ export async function withdrawIssueThreadInteractionAndNotify(input: {
     input.interactionId,
     input.body,
     {
+      authorizationActor: input.authorizationActor,
       agentId: actor.agentId,
       runId: actor.runId,
       source: actor.actorSource,
@@ -13341,6 +13359,14 @@ export function issueRoutes(
       let acceptedSuggestions: Awaited<
         ReturnType<typeof documentAnnotationsSvc.acceptSuggestions>
       > = [];
+      const { live } = req.body;
+      const liveDocument = live && req.actor.type === "board"
+        ? await documentsSvc.getIssueDocumentByKey(issue.id, keyParsed.data)
+        : null;
+      const liveSave = liveDocument
+        ? { companyId: issue.companyId, documentId: liveDocument.id, stamp: live }
+        : null;
+      const contributorUserIds = liveSave ? documentLiveRooms.contributorsOf(liveSave) : [];
       const result = await documentsSvc.upsertIssueDocument({
         issueId: issue.id,
         key: keyParsed.data,
@@ -13349,15 +13375,17 @@ export function issueRoutes(
         body: req.body.body,
         changeSummary:
           req.body.changeSummary ??
-          (req.body.acceptedSuggestions?.length
-            ? `Accepted ${req.body.acceptedSuggestions.length === 1 ? "a suggestion" : `${req.body.acceptedSuggestions.length} suggestions`}`
-            : null),
+          describeAcceptedSuggestions(req.body.acceptedSuggestions),
         baseRevisionId: req.body.baseRevisionId ?? null,
         createdByAgentId: actor.agentId ?? null,
         createdByUserId: actor.actorType === "user" ? actor.actorId : null,
+        contributorUserIds,
         createdByRunId: actor.runId ?? null,
         lockedDocumentStrategy:
           req.actor.type === "agent" ? "create_new_document" : "conflict",
+        mergesIntoOpenDocument: req.actor.type === "agent",
+        live: liveSave?.stamp,
+        includesLive: req.actor.type === "board" ? req.body.includesLive : undefined,
         beforeRevisionWrite: req.body.acceptedSuggestions?.length
           ? async (tx, documentId) => {
               acceptedSuggestions =
@@ -13371,6 +13399,9 @@ export function issueRoutes(
           : undefined,
       });
       const doc = result.document;
+      if (liveSave && doc.latestRevisionId) {
+        documentLiveRooms.recordSave(liveSave, { id: doc.latestRevisionId, number: doc.latestRevisionNumber, body: doc.body });
+      }
       const redirectedFromLockedDocument =
         "redirectedFromLockedDocument" in result
           ? result.redirectedFromLockedDocument
@@ -13414,6 +13445,7 @@ export function issueRoutes(
           revisionId: doc.latestRevisionId,
           revisionNumber: doc.latestRevisionNumber,
           redirectedFromLockedDocument,
+          ...(contributorUserIds.length > 0 ? { contributorUserIds } : {}),
           ...(acceptedSuggestions.length > 0
             ? { acceptedSuggestionCount: acceptedSuggestions.length }
             : {}),
@@ -13517,7 +13549,9 @@ export function issueRoutes(
         documentChanged: true,
       });
 
-      res.status(result.created ? 201 : 200).json(doc);
+      res.status(result.created ? 201 : 200).json(
+        "hasMergedEdits" in result && result.hasMergedEdits ? { ...doc, notice: MERGED_EDITS_NOTICE } : doc,
+      );
     },
   );
 
@@ -19783,6 +19817,7 @@ export function issueRoutes(
           ).expirePendingInteractionsForTerminalIssue(issue, {
             agentId: actor.agentId,
             userId: actor.actorType === "user" ? actor.actorId : null,
+            authorizationActor: req.actor,
           });
           await logExpiredRequestConfirmations({
             issue,
@@ -21093,7 +21128,12 @@ export function issueRoutes(
         interaction.payload && typeof interaction.payload === "object"
           ? (
               interaction.payload as {
-                secretProposal?: { proposalId?: unknown; configPath?: unknown };
+                secretProposal?: {
+                  proposalId?: unknown;
+                  proposalKind?: unknown;
+                  sourceSecretLabel?: unknown;
+                  configPath?: unknown;
+                };
               }
             ).secretProposal
           : null;
@@ -21167,7 +21207,7 @@ export function issueRoutes(
             );
             if (
               !proposal ||
-              proposal.kind !== "binding" ||
+              (proposal.kind !== "binding" && proposal.kind !== "secret") ||
               proposal.originIssueId !== issue.id ||
               proposal.interactionId !== interaction.id
             ) {
@@ -21205,14 +21245,17 @@ export function issueRoutes(
             recordedResult.secretProposal,
           );
           if (recordedSecretProposal.status !== "executed") {
-            const configPath =
-              typeof secretProposal.configPath === "string"
-                ? secretProposal.configPath
-                : "unknown";
+            const isSecretProposalKind = secretProposal.proposalKind === "secret";
+            const subjectLine = isSecretProposalKind
+              ? `- Secret: \`${typeof secretProposal.sourceSecretLabel === "string" ? secretProposal.sourceSecretLabel : "unknown"}\``
+              : `- Config path: \`${typeof secretProposal.configPath === "string" ? secretProposal.configPath : "unknown"}\``;
+            const failureBody = isSecretProposalKind
+              ? `Secret proposal execution failed\n\n${subjectLine}\n- Error code: \`${errorCode}\`\n- Secret saved: **no**`
+              : `Secret binding execution failed\n\n${subjectLine}\n- Error code: \`${errorCode}\`\n- Binding created: **no**`;
             try {
               await svc.addComment(
                 issue.id,
-                `Secret binding execution failed\n\n- Config path: \`${configPath}\`\n- Error code: \`${errorCode}\`\n- Binding created: **no**`,
+                failureBody,
                 { userId: resolvedByUserId },
               );
             } catch (commentError) {
@@ -21425,6 +21468,7 @@ export function issueRoutes(
         interactionId,
         req.body,
         {
+          authorizationActor: req.actor,
           agentId: actor.agentId,
           runId: actor.runId,
           source: actor.actorSource,
@@ -21805,6 +21849,7 @@ export function issueRoutes(
         interactionId,
         body: req.body,
         actor: getActorInfo(req),
+        authorizationActor: req.actor,
       });
       res.json(interaction);
     },
@@ -21868,11 +21913,17 @@ export function issueRoutes(
       );
       const interaction = await issueThreadInteractionService(
         db,
-      ).skipInteraction(issue, interactionId, req.body, {
-        agentId: actor.agentId,
-        runId: actor.runId,
-        userId: actor.actorType === "user" ? actor.actorId : null,
-      });
+      ).skipInteraction(
+        issue,
+        interactionId,
+        req.body,
+        {
+          authorizationActor: req.actor,
+          agentId: actor.agentId,
+          runId: actor.runId,
+          userId: actor.actorType === "user" ? actor.actorId : null,
+        },
+      );
 
       await logActivity(db, {
         companyId: issue.companyId,
@@ -22393,7 +22444,10 @@ export function issueRoutes(
       },
       withdrawInteractions: async (tx, interactionIds) => {
         const expired = await issueThreadInteractionService(tx as unknown as Db)
-          .expirePendingInteractionsForUndoneMessage(issue, interactionIds, { userId: actor.actorId });
+          .expirePendingInteractionsForUndoneMessage(issue, interactionIds, {
+            userId: actor.actorId,
+            authorizationActor: req.actor,
+          });
         return expired.map((interaction) => interaction.id);
       },
       recordUndo: async (tx, result) => {
@@ -24966,6 +25020,7 @@ export function issueRoutes(
           ).expirePendingInteractionsForTerminalIssue(currentIssue, {
             agentId: actor.agentId,
             userId: actor.actorType === "user" ? actor.actorId : null,
+            authorizationActor: req.actor,
           });
           await logExpiredRequestConfirmations({
             issue: currentIssue,

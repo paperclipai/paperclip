@@ -402,6 +402,15 @@
   --status-task-icon-blocked: var(--status-task-blocked);         /* #dc2626 both modes */
   --status-task-icon-cancelled: #52585d;
   --status-task-icon-in_queue: var(--status-task-icon-in_progress); /* blocked shape, same mode-aware blue */
+  --presence-1: #2563eb;
+  --presence-2: #be185d;
+  --presence-3: #15803d;
+  --presence-4: #7c3aed;
+  --presence-5: #b45309;
+  --presence-6: #0f766e;
+  --presence-7: #b91c1c;
+  --presence-8: #4d7c0f;
+  --presence-foreground: #ffffff;
   /* Inline edit diffs (task chat edit rows and the turn changes card). Line
      tints derive from the status icon hues so both modes stay in step. */
   --diff-add-fg: var(--status-task-icon-done);
@@ -9441,6 +9450,11 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
   --doc-inset-code: 0.35em;
   --doc-line: 1.6em;
   --doc-radius-round: 9999px;
+  --doc-caret-width: 2px;
+  --doc-caret-reach: 0.35em;
+  --doc-caret-label-duration: var(--motion-duration-fast);
+  --doc-person-ring: 2px;
+  --doc-person-gap: 1px;
   --doc-text-lightness: 0.52;
   --doc-text-chroma: 0.15;
   --doc-highlight-lightness: 0.92;

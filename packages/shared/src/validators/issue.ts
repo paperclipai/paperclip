@@ -1,3 +1,5 @@
+import { documentLiveStampSchema, documentLiveTypedStampSchema } from "../document-live.js";
+import { acceptedDocumentSuggestionsSchema } from "./document-annotation.js";
 import { CHAT_PROVIDERS } from "../types/chat-channels.js";
 import { taskWorkspaceSelectionSchema } from "./task-workspace.js";
 import { z } from "zod";
@@ -1931,16 +1933,46 @@ export const requestConfirmationToolActionPayloadSchema = z.object({
   expiresAt: z.string().datetime({ offset: true }).nullable(),
 });
 
-export const requestConfirmationSecretProposalPayloadSchema = z.object({
-  version: z.literal(1),
-  proposalId: z.string().guid(),
-  sourceSecretLabel: z.string().trim().min(1).max(500),
-  configPath: z.string().trim().min(1).max(500),
-  targetAgentId: z.string().guid(),
-  targetAgentName: z.string().trim().min(1).max(500),
-  justification: z.string().trim().min(1).max(20000),
-  expiresAt: z.string().datetime({ offset: true }),
-});
+export const requestConfirmationSecretProposalPayloadSchema = z
+  .object({
+    version: z.literal(1),
+    proposalId: z.string().guid(),
+    proposalKind: z.enum(["secret", "binding"]).optional(),
+    sourceSecretLabel: z.string().trim().min(1).max(500),
+    proposedKey: z.string().trim().min(1).max(200).nullable().optional(),
+    proposedDescription: z.string().trim().max(2000).nullable().optional(),
+    configPath: z.string().trim().min(1).max(500).nullable().optional(),
+    targetAgentId: z.string().guid().nullable().optional(),
+    targetAgentName: z.string().trim().min(1).max(500).nullable().optional(),
+    proposedByAgentId: z.string().guid().nullable().optional(),
+    proposedByAgentName: z.string().trim().min(1).max(500).nullable().optional(),
+    justification: z.string().trim().min(1).max(20000),
+    expiresAt: z.string().datetime({ offset: true }),
+  })
+  .superRefine((value, ctx) => {
+    if (value.proposalKind === "secret") return;
+    if (!value.configPath) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["configPath"],
+        message: "configPath is required for binding proposals",
+      });
+    }
+    if (!value.targetAgentId) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["targetAgentId"],
+        message: "targetAgentId is required for binding proposals",
+      });
+    }
+    if (!value.targetAgentName) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["targetAgentName"],
+        message: "targetAgentName is required for binding proposals",
+      });
+    }
+  });
 
 const qualityReviewBindingSchema = z.object({
   key: z.string().regex(/^[a-z][a-z0-9_-]{0,79}$/),
@@ -2804,12 +2836,9 @@ export const upsertIssueDocumentSchema = z.object({
   body: multilineTextSchema.pipe(z.string().max(524288)),
   changeSummary: z.string().trim().max(500).nullable().optional(),
   baseRevisionId: z.string().guid().nullable().optional(),
-  acceptedSuggestions: z.array(z.object({
-    id: z.string().guid(),
-    original: z.string().max(200_000),
-    replacement: z.string().max(200_000),
-    start: z.number().int().nonnegative(),
-  }).strict()).max(200).optional(),
+  live: documentLiveStampSchema.optional(),
+  includesLive: documentLiveTypedStampSchema.optional(),
+  acceptedSuggestions: acceptedDocumentSuggestionsSchema.optional(),
 });
 
 export const restoreIssueDocumentRevisionSchema = z.object({}).default({});

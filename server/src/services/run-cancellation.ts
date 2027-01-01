@@ -147,12 +147,13 @@ export function recordedUserStop(run: Pick<Run, "status" | "resultJson">) {
 }
 
 /** Presentation of a settled operator Stop; this does not grant replay authority. */
-export function isAcknowledgedLegacyUserStop(run: Pick<Run, "status" | "resultJson"> & Partial<Pick<Run, "runtimeMode" | "finishedAt">>): boolean {
+export function isAcknowledgedLegacyUserStop(run: Pick<Run, "status" | "resultJson"> & Partial<Pick<Run, "runtimeMode" | "startedAt" | "finishedAt">>): boolean {
   const cancellation = recordedUserStop(run);
   const receipt = run.resultJson?.executionCancellation as Record<string, unknown> | undefined;
   return run.status === "cancelled" && run.runtimeMode === "legacy" && Boolean(run.finishedAt)
     && cancellation?.source === "operator" && cancellation.expected
-    && receipt?.state === "acknowledged" && receipt.proof === "preparation_settled";
+    && receipt?.state === "acknowledged" && (receipt.proof === "preparation_settled"
+      || (receipt.proof === "cancelled_before_start" && run.startedAt === null));
 }
 
 /** The same bounded Stop evidence from already-extracted `cancellation` and `executionCancellation` fields. */

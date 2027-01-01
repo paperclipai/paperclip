@@ -2200,7 +2200,7 @@ describe("TaskChatThread runtime transcript selection", () => {
     }
   });
 
-  it("keeps the Working clock through a queued Runner claim and reload without advancing connection guidance", () => {
+  it("keeps Grok guidance on the current turn through claim, reload, correction and retry", () => {
     vi.useFakeTimers();
     try {
       const run = nativeRunningRun();
@@ -2222,27 +2222,30 @@ describe("TaskChatThread runtime transcript selection", () => {
       vi.setSystemTime(Date.now() + 1_000);
       renderThread({ ...props, activeRun });
       expect(status()).toBe("Working for 22s");
+      expect(container.querySelector('a[href="/agents/my-grok/runtime"]')).toBeNull();
 
       vi.setSystemTime(Date.now() + 39_000);
       render(<TaskChatThread key="reopened" {...props} activeRun={activeRun} />);
       expect(status()).toBe("Working for 1m 1s");
-      expect(container.querySelector('a[href="/agents/my-grok/runtime"]')).toBeNull();
+      expect(container.querySelector('a[href="/agents/my-grok/runtime"]')?.textContent).toBe("View Grok Bot connection");
 
       const correction = { ...createLongThreadComments()[0]!, body: "Use the second number.",
         consumedByRunId: run.id, steeredIntoRunId: run.id, conversationAnchorAt: new Date(Date.now() - 3_000) };
       render(<TaskChatThread key="reopened" {...props} comments={[correction]} activeRun={activeRun} />);
       expect(status()).toBe("Working for 3s");
+      expect(container.querySelector('a[href="/agents/my-grok/runtime"]')).toBeNull();
 
-      const retry = { ...run, id: "retry", createdAt: new Date(Date.now() - 5_000).toISOString(),
+      const retry = { ...run, execution, id: "retry", createdAt: new Date(Date.now() - 5_000).toISOString(),
         startedAt: new Date(Date.now() - 1_000).toISOString() };
       render(<TaskChatThread key="reopened" {...props} comments={[correction]} activeRun={retry} />);
       expect(status()).toBe("Working for 5s");
+      expect(container.querySelector('a[href="/agents/my-grok/runtime"]')).toBeNull();
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it("offers to check the Grok Bot connection after a personal chat waits to start", async () => {
+  it("offers to check the Grok Bot connection after a queued turn waits to start", async () => {
     const run = { ...nativeRunningRun(), status: "queued" as const, startedAt: null };
     const grok = grokRunnerAgent(run.agentId);
     const props = {
@@ -2279,7 +2282,7 @@ describe("TaskChatThread runtime transcript selection", () => {
     renderThread({ ...props, activeRun: { ...waitingRun, status: "running" } });
     expect(connectionLink()).toBeNull();
     renderThread({ ...props, conversationMode: false, activeRun: waitingRun });
-    expect(connectionLink()).toBeNull();
+    expect(connectionLink()?.textContent).toBe("Check Grok Bot connection");
     renderThread({
       ...props, activeRun: waitingRun,
       agentMap: new Map([[grok.id, { ...grok, adapterConfig: { provider: "codex" } }]]),
@@ -2312,13 +2315,14 @@ describe("TaskChatThread runtime transcript selection", () => {
     const waitingLabel = `Waiting for ${name}`;
     vi.useFakeTimers();
     try {
+      const offeredAt = new Date(Date.now() - QUEUED_START_GRACE_MS + 1_000).toISOString();
       const execution: ExecutionProjection = {
         phase: "waiting_for_provider", label: waitingLabel, cause: null, canStop: true,
-        lastConfirmedActivityAt: new Date(Date.now() - QUEUED_START_GRACE_MS + 1_000).toISOString(),
+        lastConfirmedActivityAt: offeredAt,
         retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null,
         nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
       };
-      const activeRun = { ...run, execution };
+      const activeRun = { ...run, execution, createdAt: offeredAt, startedAt: offeredAt };
       renderThread({ ...props, activeRun });
       expect.soft(status()).toBe(`${waitingLabel} · 29s`);
       expect.soft(container.textContent?.split(waitingLabel)).toHaveLength(2);
@@ -2338,7 +2342,8 @@ describe("TaskChatThread runtime transcript selection", () => {
       renderThread({ ...props, activeRun: { ...run, startedAt: new Date(Date.now() - 35_000).toISOString(),
         execution: { ...execution, phase: "working", label: "Working" } } });
       expect(status()).toMatch(/^Working for /);
-      expect(connectionLink()).toBeNull();
+      if (provider === "grok_bot") expect(connectionLink()?.textContent).toBe("View Grok Bot connection");
+      else expect(connectionLink()).toBeNull();
 
       renderThread({ ...props, activeRun: { ...run, status: "queued", startedAt: null, execution: {
         ...execution, phase: "queued", label: waitingLabel, cause: "agent_at_capacity",
@@ -2556,6 +2561,27 @@ describe("TaskChatThread runtime transcript selection", () => {
     } finally {
       vi.useRealTimers();
     }
+
+    renderThread({ ...props, activeRun, stoppingRunId: "another-run", stopPending: true });
+    expect(copy()).not.toBeNull();
+    write.mockClear();
+    let releaseCheck: ((value: DotConnection) => void) | undefined;
+    readConnection.mockImplementationOnce(() => new Promise(resolve => { releaseCheck = resolve; }));
+    await act(async () => { copy()!.click(); });
+    expect(releaseCheck).toBeDefined();
+    renderThread({ ...props, activeRun, stoppingRunId: run.id });
+    expect(copy()).toBeNull();
+    await act(async () => { releaseCheck!(connection); });
+    expect(write).not.toHaveBeenCalled();
+
+    renderThread({ ...props, activeRun });
+    await vi.waitFor(() => expect(copy()).not.toBeNull());
+    nativeTranscriptState.transcriptByRun.set(run.id, [assistantEntry(new Date().toISOString(), "Answer arrived.", "final")]);
+    renderThread({ ...props, activeRun });
+    expect(container.textContent).toContain("Answer arrived.");
+    expect(copy()).toBeNull();
+    expect(approvalLink()).toBeNull();
+    nativeTranscriptState.transcriptByRun.delete(run.id);
   });
 
   it("copies only the current Duet run for queued and offered work and removes the link on acceptance", async () => {
@@ -2597,6 +2623,10 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(await copyPickup()).toBe(prompt);
     expect(write).toHaveBeenCalledTimes(2);
     expect(container.querySelector('a[href="/agents/leo/runtime"]')?.textContent).toBe("View Claude Duet connection");
+    renderThread({ ...props, activeRun: { ...run, execution }, stopPending: true, stoppingRunId: "other" });
+    expect(link()).not.toBeNull();
+    renderThread({ ...props, activeRun: { ...run, execution }, stopPending: true });
+    expect(link()).toBeNull();
     renderThread({ ...props, activeRun: { ...run, execution: { ...execution, phase: "working", label: "Working" } } });
     expect(link()).toBeNull();
     renderThread({ ...props, activeRun: { ...run, status: "queued", startedAt: null,
@@ -2673,6 +2703,107 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(buttons()).toHaveLength(0);
   });
 
+  it.each([
+    { conversationMode: true, fastOpening: false },
+    { conversationMode: true, fastOpening: true },
+    { conversationMode: false, fastOpening: false },
+  ])("retires delayed Grok advice on stop or reply (chat=$conversationMode, fast opening=$fastOpening)", ({ conversationMode, fastOpening }) => {
+    const run = nativeRunningRun();
+    const grok = grokRunnerAgent(run.agentId);
+    const question = { ...createLongThreadComments()[0], consumedByRunId: run.id, body: "Add one and two." };
+    const opening = { ...question, id: "grok-receipt", authorType: "agent" as const, authorUserId: null, authorAgentId: grok.id,
+      origin: "fast_response" as const, fastResponseSourceCommentId: question.id, body: "I’ll check." };
+    const startedAt = new Date(Date.now() - 65_000).toISOString();
+    const execution: ExecutionProjection = {
+      phase: "working", label: "Working", cause: null, canStop: true, lastConfirmedActivityAt: startedAt,
+      retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null, nextAction: null, permittedActions: [],
+      predecessorRunId: null, successorRunId: null,
+    };
+    const props = { comments: fastOpening ? [question, opening] : [question], onAdd: async () => {}, onCancelRun: vi.fn(),
+      conversationMode, issueStatus: "in_progress", agentMap: new Map([[grok.id, grok]]),
+      activeRun: { ...run, startedAt, createdAt: startedAt, execution } };
+    const advice = "You don’t need to resend your message.";
+    const link = () => container.querySelector('a[href="/agents/my-grok/runtime"]');
+    renderThread({ ...props, stoppingRunId: "other", stopPending: true });
+    if (fastOpening) expect(container.querySelector("#comment-grok-receipt")?.textContent).toContain(opening.body);
+    expect(link()).not.toBeNull();
+    expect(container.textContent?.includes(advice)).toBe(conversationMode);
+    renderThread({ ...props, stoppingRunId: run.id });
+    expect(container.textContent).not.toContain(advice);
+    expect(link()).toBeNull();
+    renderThread({ ...props, stopPending: true });
+    expect(link()).toBeNull();
+    renderThread(props);
+    expect(link()).not.toBeNull();
+    nativeTranscriptState.transcriptByRun.set(run.id, [assistantEntry(new Date().toISOString(), "Sum is three.", "final")]);
+    renderThread(props);
+    expect(container.textContent).toContain("Sum is three.");
+    expect(container.textContent).not.toContain(advice);
+    expect(link()).toBeNull();
+    expect(container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]')?.disabled).toBe(false);
+    nativeTranscriptState.transcriptByRun.delete(run.id);
+  });
+
+  it.each([false, true])("links to the current Grok run during slow preparation and to Runtime for setup (personal chat=%s)", async conversationMode => {
+    vi.useFakeTimers();
+    try {
+      const run = nativeRunningRun();
+      const agent = grokRunnerAgent(run.agentId);
+      const props = { comments: [], onAdd: vi.fn(async () => {}), onCancelRun: vi.fn(async () => {}), conversationMode,
+        issueStatus: "in_progress", agentMap: new Map([[agent.id, agent]]) };
+      const execution: ExecutionProjection = {
+        phase: "working", label: "Working", cause: null, canStop: true,
+        lastConfirmedActivityAt: null, retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null,
+        nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
+      };
+      const activeRun = { ...run, execution, startupStage: "preparing_workspace" as const,
+        createdAt: new Date(Date.now() - 29_000).toISOString(), startedAt: new Date(Date.now() - 19_000).toISOString() };
+      const details = () => container.querySelector('a[href="/agents/my-grok/runs/native-run"]');
+      const settings = () => container.querySelector('a[href="/agents/my-grok/runtime"]');
+      renderThread({ ...props, activeRun });
+      expect(details()).toBeNull();
+      expect(settings()).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_100); });
+      expect(details()?.textContent).toBe("View run details");
+      expect(settings()).toBeNull();
+      expect(container.textContent).toContain("Preparing workspace");
+      render(<TaskChatThread key="reopened" {...props} activeRun={activeRun} />);
+      expect(details()?.textContent).toBe("View run details");
+      renderThread({ ...props, activeRun: { ...activeRun, startupStage: null } });
+      expect(settings()?.textContent).toBe("View Grok Bot connection");
+      expect(details()).toBeNull();
+      renderThread({ ...props, activeRun: { ...activeRun, runtimeMode: "legacy", execution: undefined } });
+      expect(details()?.textContent).toBe("View run details");
+      renderThread({ ...props, activeRun: { ...activeRun, startupStage: null,
+        execution: { ...execution, phase: "reconnecting", label: "Confirming execution" } } });
+      expect(details()?.textContent).toBe("View run details");
+      renderThread({ ...props, activeRun: { ...activeRun, startupStage: null, execution: {
+        ...execution, phase: "waiting_for_provider", label: "Waiting for Grok Bot",
+        lastConfirmedActivityAt: new Date(Date.now() - 1_000).toISOString(),
+      } } });
+      expect(container.textContent).toContain("Waiting for Grok Bot · 1s");
+      expect(settings()?.textContent).toBe("View Grok Bot connection");
+      expect(details()).toBeNull();
+      renderThread({ ...props, activeRun });
+      const stop = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]')!;
+      await act(async () => { stop.click(); });
+      expect(props.onCancelRun).toHaveBeenCalledOnce();
+      renderThread({ ...props, activeRun, stoppingRunId: run.id });
+      expect(details()).toBeNull();
+      const queued = { ...run, status: "queued" as const, createdAt: new Date().toISOString(), startedAt: null };
+      for (const cause of ["agent_setup_pending", "agent_setup_failed"] as const) {
+        renderThread({ ...props, activeRun: { ...queued, execution: { ...execution, phase: "queued", cause, label: "Agent setup" } } });
+        expect(settings()?.textContent).toBe("Check Grok Bot setup");
+        expect(details()).toBeNull();
+      }
+      renderThread({ ...props, activeRun: { ...queued, execution: { ...execution, phase: "queued", cause: "task_drain", label: "Waiting for maintenance" } } });
+      expect(settings()).toBeNull();
+      expect(props.onAdd).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([false, true])("keeps the Grok connection and Stop available on a long working turn after reload (personal chat=%s)", async (conversationMode) => {
     vi.useFakeTimers();
     try {
@@ -2687,7 +2818,8 @@ describe("TaskChatThread runtime transcript selection", () => {
         lastConfirmedActivityAt: new Date().toISOString(), retryAt: null, attempt: 1, maxAttempts: 3,
         recoveryOwner: null, nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
       };
-      const activeRun = { ...run, execution, startedAt: new Date(Date.now() - 59_000).toISOString() };
+      const activeRun = { ...run, execution, createdAt: new Date(Date.now() - 29_000).toISOString(),
+        startedAt: new Date(Date.now() - 19_000).toISOString() };
       const link = () => container.querySelector('a[href="/agents/my-grok/runtime"]');
       renderThread({ ...props, activeRun });
       expect(link()).toBeNull();
@@ -2807,6 +2939,8 @@ describe("TaskChatThread runtime transcript selection", () => {
         renderThread({ ...props, activeRun: { ...offered, execution: { ...offered.execution, cause } } });
         expect(container.textContent).not.toContain("pickup --brief");
       }
+      renderThread({ ...props, activeRun: offered, stoppingRunId: "other", stopPending: true });
+      expect(container.textContent).toContain("pickup --brief");
       renderThread({ ...props, activeRun: offered, stopPending: true });
       expect(container.textContent).not.toContain("pickup --brief");
       expect(props.onAdd).not.toHaveBeenCalled();

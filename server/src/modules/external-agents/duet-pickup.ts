@@ -156,14 +156,15 @@ export async function pendingDuetPickup(db: Db | ExternalAdmissionTransaction, b
 }
 
 /** The queued run itself is the replay key. A mailbox reference carries no execution authority. */
-export async function pickUpDuetRun(db: Db, principal: McpPrincipal, runId: string) {
+export async function pickUpDuetRun(db: Db, principal: McpPrincipal, requestedRunId: string) {
   const binding = await authorizeExternalBotBinding(db, principal, { provider: "claude_duet" });
   const { companyId, agentId, id, generation } = binding;
   return db.transaction(async tx => {
     const [run] = await tx.select({ ...duetRunFields, status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt })
-      .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId),
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, requestedRunId), eq(heartbeatRuns.companyId, companyId),
         eq(heartbeatRuns.agentId, agentId), currentIntake(binding), not(duetResetCommandSql()))).for("update");
     if (!run) throw unavailable();
+    const runId = run.id;
     return withExternalAdmissionGuard(tx, companyId, agentId, async () => {
       const [current] = await tx.select({ id: bindings.id }).from(bindings).where(and(
         eq(bindings.id, id), eq(bindings.companyId, companyId), eq(bindings.agentId, agentId),

@@ -5718,6 +5718,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     episode.deadline ??= Date.now() + RUNNER_BOOTSTRAP_TICKET_TTL_MS;
     if (episode.claimed) return;
     const expired = new Error("native_runner_resume_reconciliation_expired");
+    let lastError: unknown;
+    let attempts = 0;
     const assertPending = () => {
       this.#assertStartupOpen();
       if (Date.now() >= episode.deadline!) throw expired;
@@ -5734,6 +5736,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     try {
       while (!episode.claimed) {
         assertPending();
+        attempts += 1;
         let outcome: "resumed" | "unavailable" | undefined;
         let relaunched: { version: string; digest: string } | undefined;
         try {
@@ -5751,6 +5754,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           relaunched = typeof result === "string" ? undefined : result.runner;
         } catch (error) {
           // A generic RPC error cannot prove refusal. Keep this exact pending claim quiet.
+          if (error !== expired && !this.#closed) lastError = error;
           assertPending();
           if (error === expired) throw error;
           await waitPollDelay(retryPoll.nextDelayMs(episode.deadline! - Date.now()), [deadline, closed]);
@@ -5767,6 +5771,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             if (error instanceof Error && error.message === "native_runner_relaunched_build_unaccepted") {
               throw new Error("native_runner_reuse_unavailable");
             }
+            if (error !== expired && !this.#closed) lastError = error;
             assertPending();
             if (error === expired) throw error;
             await waitPollDelay(retryPoll.nextDelayMs(episode.deadline! - Date.now()), [deadline, closed]);
@@ -5775,6 +5780,17 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         }
         episode.claimed = true;
       }
+    } catch (error) {
+      if (error === expired && lastError !== undefined) {
+        const detail = redactProviderDiagnostic(
+          lastError instanceof Error ? lastError.message : String(lastError),
+        ).replace(/\s+/g, " ").trim();
+        this.#diagnostic(
+          `released runner claim expired after ${attempts} attempt(s): ${detail}`,
+        );
+        throw new Error("native_runner_resume_reconciliation_expired", { cause: lastError });
+      }
+      throw error;
     } finally {
       clearTimeout(deadlineTimer!);
     }
