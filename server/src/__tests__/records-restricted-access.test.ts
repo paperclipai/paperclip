@@ -770,7 +770,7 @@ describeEmbeddedPostgres("Restricted record databases explicit permissions enfor
     });
     const [first, second] = [member(ownerInTeamId), member(instanceAdminOutsideId)];
     lease.room.join(first);
-    lease.room.seed(first, { at: null, lineage: [], doc: {}, steps: [], clientIds: [], savedVersion: null }, { id: saved.document.latestRevisionId, number: 2, body: accepted.body });
+    lease.room.seed(first, { at: null, lineage: [], doc: {}, steps: [], clientIds: [], merges: [], savedVersion: null }, { id: saved.document.latestRevisionId, number: 2, body: accepted.body });
     lease.room.join(second);
     const { epoch } = first.sent.map((text) => JSON.parse(text)).find(({ type }) => type === "state");
     lease.room.receiveSteps(first, { type: "steps", version: 0, steps: [{ stepType: "replace" }], selection: null, isMerge: false });

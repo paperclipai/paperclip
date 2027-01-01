@@ -175,7 +175,7 @@ export function setupDocumentLiveWebSocketServer(
       }
       if (ensureAccess()) {
         held.push(text);
-        heldLength += text.length;
+        heldLength += Buffer.byteLength(text);
         return;
       }
       transmit(text);

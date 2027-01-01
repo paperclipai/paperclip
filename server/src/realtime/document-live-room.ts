@@ -36,6 +36,7 @@ export interface DocumentLiveMember {
 interface LoggedStep {
   step: DocumentLiveStep;
   clientId: string;
+  isMerge: boolean;
   bytes: number;
 }
 
@@ -128,11 +129,11 @@ export class DocumentLiveRoom {
 
   seed(
     member: DocumentLiveMember,
-    { at, lineage, doc, steps, clientIds, savedVersion }: Omit<SeedMessage, "type" | "revisionId">,
+    { at, lineage, doc, steps, clientIds, merges, savedVersion }: Omit<SeedMessage, "type" | "revisionId">,
     revision: DocumentLiveRevision,
   ): void {
     if (this.seederId !== member.peer.id || this.isSeeded) return;
-    if (steps.length !== clientIds.length || steps.length > (at?.version ?? 0)) return;
+    if (steps.length !== clientIds.length || steps.length !== merges.length || steps.length > (at?.version ?? 0)) return;
     this.stopSeeding();
     const saved = at ? null : this.findSavedStamp(revision.id);
     this.epoch = crypto.randomUUID();
@@ -143,8 +144,8 @@ export class DocumentLiveRoom {
     this.logStart = this.docVersion;
     steps.forEach((step, index) => {
       const version = this.docVersion + index + 1;
-      this.addToLog(step, clientIds[index]!);
-      if (savedVersion === null || version <= savedVersion) return;
+      this.addToLog(step, clientIds[index]!, merges[index]!);
+      if (savedVersion === null || version <= savedVersion || merges[index]) return;
       const known = this.unsavedBefore.get(clientIds[index]!);
       this.unsavedBefore.set(clientIds[index]!, { first: known?.first ?? version, last: version });
     });
@@ -173,7 +174,7 @@ export class DocumentLiveRoom {
       return;
     }
     for (const step of message.steps) {
-      this.addToLog(step, id);
+      this.addToLog(step, id, message.isMerge);
     }
     const first = this.version + 1;
     this.version += message.steps.length;
@@ -183,7 +184,7 @@ export class DocumentLiveRoom {
     member.selection = { version: this.version, selection: message.selection };
     this.send(member, { type: "ack", version: this.version });
     this.broadcast(
-      { type: "steps", version: this.version, from: id, steps: message.steps, selection: message.selection },
+      { type: "steps", version: this.version, from: id, steps: message.steps, selection: message.selection, isMerge: message.isMerge },
       id,
       true,
     );
@@ -207,9 +208,9 @@ export class DocumentLiveRoom {
     if (unsaved) this.credit(peer.userId, unsaved.first, unsaved.last);
   }
 
-  private addToLog(step: DocumentLiveStep, clientId: string): void {
+  private addToLog(step: DocumentLiveStep, clientId: string, isMerge: boolean): void {
     const bytes = new TextEncoder().encode(JSON.stringify(step)).length;
-    this.log.push({ step, clientId, bytes });
+    this.log.push({ step, clientId, isMerge, bytes });
     this.logBytes += bytes;
   }
 
@@ -315,6 +316,7 @@ export class DocumentLiveRoom {
       doc: canResume ? null : this.doc,
       steps: missed.map(({ step }) => step),
       clientIds: missed.map(({ clientId }) => clientId),
+      merges: missed.map(({ isMerge }) => isMerge),
       savedVersion: this.savedVersion,
       included: this.included!,
       saverId: this.saverId,

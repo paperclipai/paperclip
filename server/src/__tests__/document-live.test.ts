@@ -48,7 +48,7 @@ describe("a live document room", () => {
     const ann = member("Ann");
     room.join(ann);
     expect(ann.of("seed")).toHaveLength(1);
-    room.seed(ann, { at: null, lineage: [], doc: { type: "doc" }, steps: [], clientIds: [], savedVersion: null }, revision(1));
+    room.seed(ann, { at: null, lineage: [], doc: { type: "doc" }, steps: [], clientIds: [], merges: [], savedVersion: null }, revision(1));
     const ben = member("Ben");
     room.join(ben);
     return { room, ann, ben };
@@ -132,7 +132,7 @@ describe("a live document room", () => {
     room.join(ann);
     vi.advanceTimersByTime(2_000);
     const steps = [step, step, step];
-    room.seed(ann, { at: ann.at, lineage: [], doc: { type: "doc" }, steps, clientIds: ["Cat", "Ben", "Ann"], savedVersion: 2 }, revision(1));
+    room.seed(ann, { at: ann.at, lineage: [], doc: { type: "doc" }, steps, clientIds: ["Cat", "Ben", "Ann"], merges: [false, false, false], savedVersion: 2 }, revision(1));
     room.join(ben);
     room.join(member("Cat"));
     const stamp = { epoch: ann.of("state")[0]!.epoch, version: 4 };
@@ -181,7 +181,7 @@ describe("a live document room", () => {
     for (const who of [ann, ben, reader]) room.join(who);
     vi.advanceTimersByTime(2_000);
     expect([ann, ben, reader].map((who) => who.of("seed").length)).toEqual([0, 1, 0]);
-    room.seed(ben, { at: ben.at, lineage: [], doc: { type: "doc" }, steps: [], clientIds: [], savedVersion: null }, revision(1));
+    room.seed(ben, { at: ben.at, lineage: [], doc: { type: "doc" }, steps: [], clientIds: [], merges: [], savedVersion: null }, revision(1));
     expect(ben.of("state")[0]).toMatchObject({ version: 7, doc: null, lineage: [{ epoch, version: 7 }] });
     expect(ann.of("state")[0]).toMatchObject({ version: 7, doc: { type: "doc" } });
   });
@@ -193,7 +193,7 @@ describe("a live document room", () => {
     for (const who of [ann, ben]) room.join(who);
     vi.advanceTimersByTime(2_000);
     const steps = [5, 6, 7].map((at) => ({ ...step, at }));
-    room.seed(ben, { at: ben.at, lineage: [], doc: { type: "doc" }, steps, clientIds: ["Ann", "Ben", "Ben"], savedVersion: null }, revision(1));
+    room.seed(ben, { at: ben.at, lineage: [], doc: { type: "doc" }, steps, clientIds: ["Ann", "Ben", "Ben"], merges: [false, false, false], savedVersion: null }, revision(1));
     expect(ann.of("state")[0]).toMatchObject({ version: 7, doc: null, steps, clientIds: ["Ann", "Ben", "Ben"], savedVersion: 7 });
   });
 
@@ -268,7 +268,7 @@ describe("the live document socket", () => {
     const [ann, ben] = [connect(id), connect(id)];
     await ann.join();
     await ann.waitFor("seed");
-    ann.send({ type: "seed", at: null, lineage: [], doc: { type: "doc" }, steps: [], clientIds: [], savedVersion: null, revisionId: randomUUID() });
+    ann.send({ type: "seed", at: null, lineage: [], doc: { type: "doc" }, steps: [], clientIds: [], merges: [], savedVersion: null, revisionId: randomUUID() });
     await ann.waitFor("state");
     await ben.join();
     await ben.waitFor("state");
@@ -302,7 +302,7 @@ describe("the live document socket", () => {
     const [ann, ben] = [connect(id), connect(id)];
     await ann.join();
     await ann.waitFor("seed");
-    ann.send({ type: "seed", at: null, lineage: [], doc: { type: "doc" }, steps: [], clientIds: [], savedVersion: null, revisionId: randomUUID() });
+    ann.send({ type: "seed", at: null, lineage: [], doc: { type: "doc" }, steps: [], clientIds: [], merges: [], savedVersion: null, revisionId: randomUUID() });
     await ann.waitFor("state");
     await ben.join();
     await ben.waitFor("state");

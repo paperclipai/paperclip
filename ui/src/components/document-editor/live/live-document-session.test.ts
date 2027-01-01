@@ -222,6 +222,18 @@ describe("live documents", () => {
     expect(contributors()).toEqual(["Ann"]);
   });
 
+  it("do not credit the window that merged an agent's text before a restart", async () => {
+    const server = new TestServer("One\n\nTwo");
+    const [ann] = [open(server, "Ann"), open(server, "Ben")];
+    await run();
+    server.saveOutside("One from the agent\n\nTwo");
+    await run();
+    expect(ann.text).toBe("One from the agent\n\nTwo");
+    server.restart();
+    await run(5_000);
+    expect(server.room.contributorsOf(ann.session.confirmed()!.stamp)).toEqual([]);
+  });
+
   it("let one person save for everyone and credit all writers", async () => {
     const server = new TestServer("One\n\nTwo");
     const [ann, ben] = [open(server, "Ann"), open(server, "Ben")];

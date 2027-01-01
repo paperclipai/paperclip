@@ -526,7 +526,7 @@ export class LiveDocumentSession {
     const recent = isResumed ? this.confirmedSteps.slice(-DOCUMENT_LIVE_MAX_SEED_STEPS) : [];
     const doc = isResumed ? this.undoSteps(recent) : state.doc;
     if (!isResumed) setCollab(host.editor, { stamp: { epoch: PROVISIONAL_EPOCH, version: 0 }, pending: [] });
-    this.send({ type: "seed", at: isResumed ? stamp : null, lineage: isResumed ? this.lineage : [], doc: doc.toJSON(), steps: recent.map(({ step }) => step.toJSON() as DocumentLiveStep), clientIds: recent.map(({ clientId }) => clientId), savedVersion: isResumed ? this.savedVersion : null, revisionId: this.included?.id ?? base.revisionId });
+    this.send({ type: "seed", at: isResumed ? stamp : null, lineage: isResumed ? this.lineage : [], doc: doc.toJSON(), steps: recent.map(({ step }) => step.toJSON() as DocumentLiveStep), clientIds: recent.map(({ clientId }) => clientId), merges: recent.map(({ isMerge }) => isMerge === true), savedVersion: isResumed ? this.savedVersion : null, revisionId: this.included?.id ?? base.revisionId });
   }
 
   private receiveState(message: Extract<DocumentLiveServerMessage, { type: "state" }>) {
@@ -555,7 +555,7 @@ export class LiveDocumentSession {
       const before = editor.state;
       host.adopt(doc, { epoch: message.epoch, version: message.version });
       this.confirmedSteps = [];
-      this.remember(withInverses(editor.schema.nodeFromJSON(message.doc), steps), message.version, message.clientIds);
+      this.remember(withInverses(editor.schema.nodeFromJSON(message.doc), steps), message.version, message.clientIds, message.merges);
       const keepsMine = this.canWrite && theirs === base && diffDocuments(doc, before.doc).length > 0;
       this.isJoinMerge = !keepsMine && merged !== theirs;
       if (keepsMine) host.replaceDoc(before.doc);
@@ -564,7 +564,7 @@ export class LiveDocumentSession {
     } else if (stamp?.epoch === PROVISIONAL_EPOCH) {
       setCollab(editor, { stamp: { epoch: message.epoch, version: message.version }, pending });
     } else if (stamp) {
-      this.applyConfirmed(steps, message.clientIds, { epoch: message.epoch, version: message.version });
+      this.applyConfirmed(steps, message.clientIds, message.merges, { epoch: message.epoch, version: message.version });
     }
     this.savedVersion = message.savedVersion;
     this.lineage = message.lineage.slice(0, DOCUMENT_LIVE_MAX_LINEAGE - 1);
@@ -621,7 +621,7 @@ export class LiveDocumentSession {
       const merged = mergeRemoteMarkdown(host.textOf(before), host.getText(), host.textOf(after));
       if (merged !== null) {
         host.adopt(after, { epoch: collabState(editor.state).stamp!.epoch, version: message.version });
-        this.remember(withInverses(before, steps), message.version, steps.map(() => message.from));
+        this.remember(withInverses(before, steps), message.version, steps.map(() => message.from), steps.map(() => message.isMerge));
         if (merged !== host.getText()) host.replaceText(merged);
         restoreSelection(editor, shown);
         this.placeCursor(message.from, message.selection, message.version);
@@ -630,18 +630,18 @@ export class LiveDocumentSession {
         return;
       }
     }
-    this.applyConfirmed(steps, steps.map(() => message.from), { epoch: collabState(editor.state).stamp!.epoch, version: message.version });
+    this.applyConfirmed(steps, steps.map(() => message.from), steps.map(() => message.isMerge), { epoch: collabState(editor.state).stamp!.epoch, version: message.version });
     this.placeCursor(message.from, message.selection, message.version);
   }
 
-  private applyConfirmed(steps: ReturnType<typeof readSteps>, clientIds: readonly string[], next: DocumentLiveStamp) {
+  private applyConfirmed(steps: ReturnType<typeof readSteps>, clientIds: readonly string[], merges: readonly boolean[], next: DocumentLiveStamp) {
     const { editor } = this.host!;
     const { stamp, pending } = collabState(editor.state);
     if (next.version !== stamp!.version + steps.length) throw new Error("Live document steps are missing");
     let own = 0;
     while (own < steps.length && own < pending.length && clientIds[own] === this.clientId) own += 1;
     const { transaction, confirmed } = receiveSteps(editor.state, steps, own, next);
-    this.remember(confirmed, next.version, clientIds);
+    this.remember(confirmed, next.version, clientIds, merges);
     editor.view.dispatch(transaction);
     if (!this.hasPendingSteps) this.settled();
   }
@@ -651,8 +651,8 @@ export class LiveDocumentSession {
     this.finishSettling();
   }
 
-  private remember(steps: readonly PendingStep[], version: number, clientIds: readonly string[]) {
-    steps.forEach((step, index) => this.confirmedSteps.push({ ...step, version: version - steps.length + index + 1, clientId: clientIds[index]! }));
+  private remember(steps: readonly PendingStep[], version: number, clientIds: readonly string[], merges?: readonly boolean[]) {
+    steps.forEach((step, index) => this.confirmedSteps.push({ ...step, isMerge: merges ? merges[index] : step.isMerge, version: version - steps.length + index + 1, clientId: clientIds[index]! }));
     if (this.confirmedSteps.length > KEPT_STEPS * 2) this.confirmedSteps = this.confirmedSteps.slice(-KEPT_STEPS);
   }
 
