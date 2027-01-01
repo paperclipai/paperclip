@@ -488,9 +488,6 @@ describe("DecisionViewCard trusted host commit boundary", () => {
               headerSlot: null,
               controlsSlot,
               setHeaderClaimed: vi.fn(),
-              fieldSlot: null,
-              setField: vi.fn(),
-              focusMessage: vi.fn(),
             }}
           >
             <DecisionViewCard

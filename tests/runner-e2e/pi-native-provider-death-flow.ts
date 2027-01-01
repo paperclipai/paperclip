@@ -95,7 +95,7 @@ export async function runPiPendingProviderDeath(input: {
       && run.runnerProfileJson?.nativeExecutionInput?.binding?.executionWorkspaceId === workspaceId
       && run.contextSnapshot?.paperclipEnvironment?.leaseId === input.fixture.binding.leaseId
       && input.fixture.baseline.scope.observedPrpEnvironmentLeaseId === workspaceId, "native run/lease/workspace binding unavailable");
-    await expect(input.page.getByTestId("question-text-answer-open").filter({ visible: true })).toHaveCount(1);
+    await expect(input.page.getByTestId("question-text-answer-composer").filter({ visible: true })).toHaveCount(1);
     await input.capture("pi-provider-death-pending", "Unanswered native Pi input before provider loss", "pi-provider-death-pending.png");
     // Refresh immediately before the one-shot irreversible fault.
     const fresh = await snapshot("pi-provider-death-admission.json");

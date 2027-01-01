@@ -1,5 +1,4 @@
-import { expect, test, type APIRequestContext, type APIResponse, type Page } from "@playwright/test";
-import { answerForm } from "../runner-e2e/answer-field.js";
+import { expect, test, type APIRequestContext, type APIResponse, type Locator, type Page } from "@playwright/test";
 
 test.use({ viewport: { width: 390, height: 664 }, isMobile: true, hasTouch: true });
 
@@ -29,10 +28,20 @@ async function openCard(page: Page, request: APIRequestContext, interaction: Rec
     .find((row: { id: string }) => row.id === saved.id);
 }
 
-/** Takes away the height that a phone's keyboard covers. */
-const openKeyboard = (page: Page) => page.setViewportSize({ width: 390, height: 340 });
+/** A phone's keyboard shrinks only the visual viewport. */
+const setVisibleHeight = (page: Page, height: number) => page.evaluate(value => {
+  Object.defineProperty(window.visualViewport!, "height", { configurable: true, get: () => value });
+  window.visualViewport!.dispatchEvent(new Event("resize"));
+}, height);
+const openKeyboard = (page: Page) => setVisibleHeight(page, 340);
+async function expectAboveKeyboard(...parts: Locator[]) {
+  for (const part of parts) {
+    await expect(part).toBeInViewport({ ratio: 1 });
+    await expect.poll(async () => { const box = await part.boundingBox(); return box ? box.y + box.height : Infinity; }).toBeLessThanOrEqual(340);
+  }
+}
 
-test("a rejection note stays reachable above the phone keyboard", async ({ page, request }) => {
+test("a rejection note takes the message box's place and stays above the phone keyboard", async ({ page, request }) => {
   const saved = await openCard(page, request, {
     kind: "request_confirmation", title: "Review the plan",
     payload: {
@@ -41,94 +50,79 @@ test("a rejection note stays reachable above the phone keyboard", async ({ page,
     },
   });
   const card = page.getByTestId("task-chat-composer-takeover");
-  const field = page.getByTestId("task-chat-composer-takeover-field");
   const message = page.getByTestId("task-chat-composer-input");
+  const note = card.getByRole("textbox");
+  const send = card.getByRole("button", { name: "Request changes", exact: true });
+  const back = page.getByRole("button", { name: "Back to message" });
+  await expect(back).toBeHidden();
 
-  await card.getByRole("button", { name: "Request changes", exact: true }).tap();
-  const note = field.getByRole("textbox");
+  await send.tap();
   await expect(note).toBeFocused();
   await expect(message).toBeHidden();
   await openKeyboard(page);
-  await expect(card.getByTestId("task-chat-composer-takeover-body")).toBeHidden();
   await note.fill("Shorter, please");
-  const send = field.getByRole("button", { name: "Request changes", exact: true });
-  const back = field.getByRole("button", { name: "Back to message" });
-  for (const part of [card, note, send, back]) await expect(part).toBeInViewport({ ratio: 1 });
+  await expectAboveKeyboard(note, send, back);
 
   await back.tap();
   await expect(message).toBeVisible();
-  await expect(field).toHaveCount(0);
-  await page.setViewportSize({ width: 390, height: 664 });
+  await expect(message.locator("[contenteditable='true'], textarea").first()).toBeFocused();
+  await expect(note).toBeHidden();
+  await setVisibleHeight(page, 664);
   await card.getByRole("button", { name: "See more" }).tap();
-  await expect(card.getByText("Unsent note: Shorter, please")).toBeVisible();
-  await card.getByRole("button", { name: "Request changes", exact: true }).tap();
   await expect(note).toHaveValue("Shorter, please");
   await send.tap();
   await expect.poll(async () => (await saved()).status).toBe("rejected");
   expect((await saved()).result.reason).toBe("Shorter, please");
 });
 
-test("a question set moves between its written answers and the message box", async ({ page, request }) => {
-  const saved = await openCard(page, request, {
-    kind: "ask_user_questions", title: "Three questions",
+test("Back to message clears a write-in option and keeps its text", async ({ page, request }) => {
+  await openCard(page, request, {
+    kind: "ask_user_questions", title: "Scope",
     payload: { version: 1, submitLabel: "Send answers", questions: [
-      { id: "scope", prompt: "What should it cover?", required: true, selectionMode: "single",
-        options: [{ id: "all", label: "Everything" }, { id: "else", label: "Something else", freeText: true }] },
-      // A lone free-text option is a written answer.
-      { id: "why", prompt: "Why now?", required: true, selectionMode: "single",
-        options: [{ id: "answer", label: "Answer", freeText: true }] },
-      { id: "when", prompt: "When do you need it?", required: true, selectionMode: "single",
-        options: [{ id: "week", label: "This week" }, { id: "later", label: "Later" }] },
+      { id: "scope", prompt: "What should it cover?", required: true, selectionMode: "single", options: [
+        { id: "all", label: "Everything" }, { id: "inbox", label: "The inbox" }, { id: "tasks", label: "Tasks" },
+        { id: "else", label: "Something else", freeText: true },
+      ] },
     ] },
   });
   const card = page.getByTestId("task-chat-composer-takeover");
-  const field = page.getByTestId("task-chat-composer-takeover-field");
-  const input = field.locator("[contenteditable='true'], textarea").first();
+  const message = page.getByTestId("task-chat-composer-input");
   const writeIn = card.getByRole("radio", { name: "Something else" });
+  const input = card.locator("[contenteditable='true'], textarea").first();
 
   await writeIn.tap();
   await openKeyboard(page);
-  await input.fill("Only the inbox");
-  await expect(card.getByText("1 of 3")).toBeVisible();
-  await field.getByRole("button", { name: "Next", exact: true }).tap();
-  await expect(card.getByText("2 of 3")).toBeVisible();
-  await expect(input).toBeFocused();
-  await input.fill("People asked");
-  await expect(field.getByRole("button", { name: "Next", exact: true })).toBeInViewport({ ratio: 1 });
-  await field.getByRole("button", { name: "Next", exact: true }).tap();
-  await expect(field).toHaveCount(0);
-  await page.setViewportSize({ width: 390, height: 664 });
-  await expect(page.getByTestId("task-chat-composer-input")).toBeVisible();
-  await card.getByRole("radio", { name: "This week" }).tap();
-  await card.getByRole("button", { name: "Send answers", exact: true }).tap();
-  await expect.poll(async () => (await saved()).status).toBe("answered");
-  await expect(page.getByTestId("task-chat-composer-takeover")).toHaveCount(0);
+  await input.fill("Only the search page");
+  await expectAboveKeyboard(input, card.getByRole("button", { name: "Send answers" }));
+  await page.getByRole("button", { name: "Back to message" }).tap();
+  await expect(message).toBeVisible();
+  await setVisibleHeight(page, 664);
+  await card.getByRole("button", { name: "See more" }).tap();
+  await expect(writeIn).not.toBeChecked();
+  await expect(message).toBeVisible();
+  await writeIn.tap();
+  await expect(input).toHaveText("Only the search page");
 });
 
-test("an optional written answer can be skipped above the phone keyboard", async ({ page, request }) => {
+test("a written question leaves the message box until it is used", async ({ page, request }) => {
   const saved = await openCard(page, request, {
     kind: "ask_user_questions", title: "Two questions",
     payload: { version: 1, questionSet: { schema: "paperclip.question_set.v1", submitLabel: "Send answers", questions: [
       { id: "why", prompt: "Why now?", required: true, answerMode: "text" },
-      { id: "who", prompt: "Who is it for?", required: false, answerMode: "text" },
+      { id: "when", prompt: "When?", required: true, answerMode: "single_select", options: [{ id: "week", label: "This week" }, { id: "later", label: "Later" }] },
     ] } },
   });
-  const field = page.getByTestId("task-chat-composer-takeover-field");
-  await page.getByTestId("question-text-answer-open").tap();
-  await openKeyboard(page);
-  // The Runner journeys look for the card and its open field in this one element.
-  await expect(answerForm(page)).toBeVisible();
-  await expect(answerForm(page).getByTestId("task-chat-composer-takeover-field")).toBeVisible();
-  await field.getByRole("textbox").fill("People asked");
-  await field.getByRole("button", { name: "Next", exact: true }).tap();
-  const actions = ["Back to message", "Skip", "Send answers"].map(name => field.getByRole("button", { name, exact: true }));
-  for (const width of [390, 320]) {
-    await page.setViewportSize({ width, height: 340 });
-    for (const action of actions) await expect(action).toBeInViewport({ ratio: 1 });
-    expect(await field.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
-    // A second row would cover the question on a common phone.
-    if (width === 390) expect((await actions[0]!.boundingBox())!.y).toBe((await actions[2]!.boundingBox())!.y);
-  }
-  await actions[1]!.tap();
+  const card = page.getByTestId("task-chat-composer-takeover");
+  const message = page.getByTestId("task-chat-composer-input");
+  const answer = card.locator("[contenteditable='true'], textarea").first();
+  await expect(answer).toBeVisible();
+  await expect(message).toBeVisible();
+  await answer.tap();
+  await expect(message).toBeHidden();
+  await answer.fill("People asked");
+  await card.getByRole("button", { name: "Next", exact: true }).tap();
+  await expect(message).toBeVisible();
+  await card.getByRole("radio", { name: "This week" }).tap();
+  await card.getByRole("button", { name: "Send answers", exact: true }).tap();
   await expect.poll(async () => (await saved()).status).toBe("answered");
 });

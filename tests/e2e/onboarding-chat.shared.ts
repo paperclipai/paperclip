@@ -185,8 +185,7 @@ export async function expectWelcomeCardAboveComposer(page: Page) {
   await expect(page.getByText("Respond to the pending question to continue.", { exact: true })).toHaveCount(0);
   const greeting = page.getByTestId("task-chat-agent-bubble").first();
   const card = page.getByTestId("task-chat-composer-takeover");
-  // An open answer field has the message box's place; the box stays mounted, hidden.
-  const composer = page.locator(".paperclip-task-chat-composer").filter({ visible: true });
+  const composer = page.locator(".paperclip-task-chat-composer");
   await expect(page.getByTestId("task-chat-composer-dock").getByTestId("task-chat-composer-takeover")).toHaveCount(1);
   const options = card.getByTestId("task-chat-composer-takeover-body").getByRole("radio").and(card.locator(".tc-question-option"));
   await expect(options).toHaveCount(4);

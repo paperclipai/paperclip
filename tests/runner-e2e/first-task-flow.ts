@@ -1,5 +1,4 @@
 import { runsCompletionUpdateProbe } from "./completion-quality.js";
-import { openTextAnswer } from "./answer-field.js";
 import { gradeConfirmationReply, assertConfirmationReceipt } from "./confirmation-replies.js";
 import { firstTaskUserRequest } from "./first-task-transcript.js";
 import { isBlockedUnstartedWake, isTerminalUnstartedWake } from "./non-execution-wake.js";
@@ -764,8 +763,11 @@ export async function runFirstTaskFlow(input: {
           const set = chatQuestionPresentation(pending.payload);
           const before = new Set((await allRuns()).map((r) => r.id));
           for (const [index, question] of set.questions.entries()) {
-            if (question.answerMode === "text")
-              await (await openTextAnswer(page))
+            const text = page
+              .getByTestId("question-text-answer-composer")
+              .last();
+            if (await text.isVisible())
+              await text
                 .locator('[contenteditable="true"],textarea')
                 .first()
                 .fill(facts);

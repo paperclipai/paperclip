@@ -1,5 +1,4 @@
 import { parseRestartRunnerIdentity, type RestartRunnerIdentity } from "./process-tree-owner.js";
-import { openTextAnswer } from "./answer-field.js";
 import { createHash, randomBytes } from "node:crypto";
 import { expect, type Page } from "@playwright/test";
 import { canonicalJson } from "../../packages/shared/src/portability-hash.js";
@@ -149,8 +148,8 @@ export async function runPiPendingControllerRestart(input: {
       reject: state => state.runs.length > 1 || state.runs.some(run => ["failed", "cancelled", "timed_out", "succeeded"].includes(run.status)) ? "Pi ended or created another run before the pending restart boundary" : undefined });
     const before = await snapshot("pi-native-restart-before.json"), pending = observePiRestartPending(before.state, before.events, input.companyId);
     check("restart-pending-native-identity", true, "One unanswered native Pi callback belongs to the original running turn and session");
-    const pendingAnswer = () => input.page.getByTestId("question-text-answer-open").filter({ visible: true });
-    await expect(pendingAnswer()).toHaveCount(1);
+    const composer = () => input.page.getByTestId("question-text-answer-composer").filter({ visible: true });
+    await expect(composer()).toHaveCount(1);
     await input.capture("pi-restart-pending", "Pi native question before controller restart", "pi-restart-pending.png");
     const runnerIdentity = input.preserveLocalRunner === false ? undefined : parseRestartRunnerIdentity(before.state.runs[0]);
     await input.restart(runnerIdentity);
@@ -159,9 +158,9 @@ export async function runPiPendingControllerRestart(input: {
     check("restart-same-pending-native-request", digest(resumed) === digest(pending), "Controller restart retained the same unanswered request, run, turn, native session and producer");
     if (runnerIdentity) check("restart-same-live-runner-identity", digest(parseRestartRunnerIdentity(after.state.runs[0])) === digest(runnerIdentity),
       "The original durable runner PID, process group and start identity survived the controller restart");
-    await expect(pendingAnswer()).toHaveCount(1);
+    await expect(composer()).toHaveCount(1);
     await input.capture("pi-restart-reconnected", "Same Pi question after controller restart", "pi-restart-reconnected.png");
-    await (await openTextAnswer(input.page)).locator('[contenteditable="true"],textarea').first().fill(answer);
+    await composer().locator('[contenteditable="true"],textarea').first().fill(answer);
     const issueRefs = [pending.issueId, after.state.issue.identifier].filter(id);
     const routes = new Set(issueRefs.map(issueRef => `/api/issues/${encodeURIComponent(issueRef)}/interactions/${pending.interactionId}/respond`));
     const submitted = input.page.waitForRequest(request => routes.has(new URL(request.url()).pathname) && request.method() === "POST",

@@ -1,5 +1,4 @@
 import { answerInput } from "../chat-task-navigation.js";
-import { answerForm, openTextAnswer } from "../answer-field.js";
 import { chatCatalogNativePhaseDeadline, chatCatalogNativePhaseIsTimely, chatCatalogOriginalPhaseDeadline } from "../chat-catalog-contract.js";
 import { expect, type Locator } from "@playwright/test";
 import { createIssueThreadInteractionSchema } from "../../../packages/shared/src/validators/issue.js";
@@ -59,13 +58,13 @@ type FormQuestion = { answerMode?: string; customAnswer?: { label?: string } };
 export async function openAnswerEditor(form: Pick<Locator, "getByTestId" | "getByRole">, question: FormQuestion | undefined, timeout?: number): Promise<Locator> {
   const text = question?.answerMode === "text";
   if (!text) await form.getByRole("radio", { name: question?.customAnswer?.label ?? "Other", exact: true }).click({ timeout });
-  const editor = answerInput(text ? await openTextAnswer(form, timeout) : form.getByTestId("question-other-answer-composer"));
+  const editor = answerInput(form.getByTestId(text ? "question-text-answer-composer" : "question-other-answer-composer"));
   await editor.waitFor({ state: "visible", timeout });
   return editor;
 }
 /** Fill the form's last page and submit it. */
 async function answerText(ctx: ChatCatalogContext, answer: string) {
-  const form = answerForm(ctx.input.page);
+  const form = ctx.input.page.getByTestId("task-chat-composer-takeover");
   await expect(form).toBeVisible();
   const pending = (await cards(ctx)).find(row => row.kind === "ask_user_questions" && row.status === "pending");
   if (!pending) throw new Error("The question form is open without a pending question");
@@ -83,7 +82,7 @@ export function soleRequiredQuestion(card: Pick<Interaction, "payload"> | undefi
 /** Answer the card as a person would: page through it, answer its one required question and Skip
  * each optional one. A card with several questions shows Next until its last page. */
 async function answerRequiredQuestion(ctx: ChatCatalogContext, answer: string) {
-  const form = answerForm(ctx.input.page);
+  const form = ctx.input.page.getByTestId("task-chat-composer-takeover");
   await expect(form).toBeVisible();
   const card = (await cards(ctx)).find(row => row.kind === "ask_user_questions" && row.status === "pending");
   const questions = card?.payload.questionSet?.questions ?? [];
@@ -428,7 +427,7 @@ export const questionIdentityCases = [
         throw new Error("Multipart initial response does not match the saved question and canonical source run");
       const row = ctx.input.page.locator(`[id=${JSON.stringify(`interaction-${original.id}`)}]`);
       await row.click();
-      const form = answerForm(ctx.input.page);
+      const form = ctx.input.page.getByTestId("task-chat-composer-takeover");
       const firstQuestion = original.payload.questionSet?.questions[0];
       if (!firstQuestion?.required) throw new Error("Multipart first question must retain its saved required contract");
       const before = (await cards(ctx)).find(card => card.id === original.id);
@@ -474,10 +473,10 @@ export const questionIdentityCases = [
     runPolicy: { kind: "source-settled-with-active-work", maximumActiveWorkerRuns: 1, leadOwnedTasks: true },
     async act(ctx, state) {
       await waitForReply(ctx); const page = ctx.input.page;
-      const form = answerForm(page);
+      const form = page.getByTestId("task-chat-composer-takeover");
       const historical = page.locator(`[id=${JSON.stringify(`interaction-${entity(state, "original").id}`)}]`);
       await historical.click();
-      await answerInput(await openTextAnswer(form)).fill(String(state.answer));
+      await answerInput(form.getByTestId("question-text-answer-composer")).fill(String(state.answer));
       await form.getByRole("button", { name: /^Dismiss / }).click();
       await page.reload({ waitUntil: "domcontentloaded" });
       const current = (await cards(ctx)).find(card => card.id === entity(state, "original").id);
@@ -485,7 +484,7 @@ export const questionIdentityCases = [
       state.afterDismissRuns = (await ctx.allRuns()).length;
       await historical.click(); await expect(form).toBeVisible();
       state.reopenedSame = await form.getByText("What is the product name?", { exact: true }).isVisible();
-      state.reopenedDraft = await answerInput(await openTextAnswer(form))
+      state.reopenedDraft = await answerInput(form.getByTestId("question-text-answer-composer"))
         .evaluate(element => element instanceof HTMLTextAreaElement ? element.value : element.textContent ?? "");
       state.gateBeforeAnswerPending = (await cards(ctx)).some(card => card.id === entity(state, "protectedGate").id && card.status === "pending" && !card.result);
       await beforeAnswer(ctx, state);

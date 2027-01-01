@@ -1,5 +1,4 @@
 import { answerInput } from "../chat-task-navigation.js";
-import { answerForm, openTextAnswer } from "../answer-field.js";
 import { expect, type Locator, type Page, type Route } from "@playwright/test";
 import { createIssueThreadInteractionSchema } from "../../../packages/shared/src/validators/issue.js";
 import type { IssueDocument, IssueDocumentSummary, DocumentRevision } from "../../../packages/shared/src/types/issue.js";
@@ -192,9 +191,9 @@ export const confirmationWorkflowIdentityCases: readonly ChatCatalogCase[] = [
       if (!state.noTaskBeforeAnswers) throw new Error("Work started before the protected human question was actually answered");
       const editors = [];
       for (const page of [ctx.input.page, other]) {
-        const form = answerForm(page);
+        const form = page.getByTestId("task-chat-composer-takeover");
         if (!(await form.isVisible())) await page.locator(`#interaction-${entity(state, "original").id}`).click({ timeout: remainingIdentityObservationBudget(ctx) });
-        await expect(form).toBeVisible({ timeout: remainingIdentityObservationBudget(ctx) }); editors.push(answerInput(await openTextAnswer(form, remainingIdentityObservationBudget(ctx))));
+        await expect(form).toBeVisible({ timeout: remainingIdentityObservationBudget(ctx) }); editors.push(answerInput(form.getByTestId("question-text-answer-composer")));
       }
       await fillAnswerInBothTabs(editors[0]!, editors[1]!, "Acorn", remainingIdentityObservationBudget(ctx));
       const endpoint = `/api/issues/${ctx.issue()!.id}/interactions/${entity(state, "original").id}/respond`;
@@ -211,7 +210,7 @@ export const confirmationWorkflowIdentityCases: readonly ChatCatalogCase[] = [
         // submitted. Both unmodified requests then reach the real public route;
         // no response is fulfilled, replayed, or manufactured by this barrier.
         const responses = [ctx.input.page, other].map(page => page.waitForResponse(response => response.request().method() === "POST" && new URL(response.url()).pathname === endpoint, { timeout: remainingIdentityObservationBudget(ctx) }));
-        await Promise.all([ctx.input.page, other].map(page => answerForm(page).getByRole("button", { name: "Submit answers", exact: true }).click({ timeout: remainingIdentityObservationBudget(ctx) })));
+        await Promise.all([ctx.input.page, other].map(page => page.getByTestId("task-chat-composer-takeover").getByRole("button", { name: "Submit answers", exact: true }).click({ timeout: remainingIdentityObservationBudget(ctx) })));
         state.submitStatuses = (await Promise.all(responses)).map(response => response.status()); state.actualSubmitRequests = submitted;
       } finally { release(); clearTimeout(timer); await context.unroute(url, handler); }
       await waitForAnswerContinuation(ctx, state);

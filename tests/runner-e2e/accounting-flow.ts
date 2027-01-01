@@ -1,5 +1,4 @@
 import { expect, type Page } from "@playwright/test";
-import { openTextAnswer } from "./answer-field.js";
 import { accountingCase, accountingScreenshotFile } from "./accounting-cases.js";
 import { gradeAccounting, type AccountingCheckpoint } from "./accounting-scoring.js";
 import { prepareLegacyContinuationSkill } from "./continuation-fixtures.js";
@@ -80,7 +79,7 @@ export async function runAccountingFlow(input: {
           const presentation = chatQuestionPresentation(pending[0].payload);
           expect(presentation.questions).toHaveLength(1);
           expect(presentation.questions[0].answerMode).toBe("text");
-          await (await openTextAnswer(page)).locator('[contenteditable="true"],textarea').first().fill(`VALUE${nonce}N${step + 1}`);
+          await page.getByTestId("question-text-answer-composer").last().locator('[contenteditable="true"],textarea').first().fill(`VALUE${nonce}N${step + 1}`);
           await page.getByRole("button", { name: presentation.submitLabel ?? "Submit answers", exact: true }).last().click();
           await pollUntil({ label: "matching answer committed", deadlineAt: input.deadlineAt, load,
             accept: s => s.interactions.some(i => i.id === pending[0].id && i.status === "answered") });

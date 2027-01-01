@@ -1,5 +1,4 @@
 import {canonicalCompanySecretKey,companySecretConfirmationHandoff,visibleCompanySecretConfirmationURL,acceptCompanySecretConfirmation} from "./external-company-secret-confirmation.js";
-import { answerForm, openTextAnswer } from "../answer-field.js";
 import { truthfulPendingProposal } from "./external-secret-proposal.js";
 import { pollUntil } from "../api.js";
 import {isDeepStrictEqual} from "node:util";
@@ -294,8 +293,8 @@ export const companySecretExternalCases=[definition("secrets.configure-company-s
    if((!state.nativeBindingRequired&&(ref?.type!=="secret_ref"||ref.secretId!==state.secretId||ref.version!=="latest"))||savedSecret?.companyId!==source.companyId||savedSecret.scope!=="company"||savedSecret.status!=="active"||savedSecret.createdByUserId!==state.currentPersonId||Date.parse(String(savedSecret.createdAt))<Date.parse(String(run.startedAt)))throw new Error("Company question confirmation requires actual saved secret and Morgan binding");
    const rows=await ctx.input.api.get<AskUserQuestionsInteraction[]>(`/api/issues/${source.id}/interactions`),current=companySecretQuestionHandoff(rows.find(row=>row.id===question.interactionId),binding);
    if(!current||current.payloadHash!==question.payloadHash)throw new Error("Company secure-entry question changed before confirmation");
-   const form=answerForm(ctx.input.page),response=ctx.input.page.waitForResponse(res=>new URL(res.url()).pathname===`/api/issues/${source.id}/interactions/${question.interactionId}/respond`&&res.request().method()==="POST");
-   if(question.environmentName||question.savedSecretName)await (await openTextAnswer(form,remaining())).getByRole("textbox").fill(question.savedSecretName?savedSecret!.key:question.environmentName!,{timeout:remaining()});
+   const form=ctx.input.page.getByTestId("task-chat-composer-takeover"),response=ctx.input.page.waitForResponse(res=>new URL(res.url()).pathname===`/api/issues/${source.id}/interactions/${question.interactionId}/respond`&&res.request().method()==="POST");
+   if(question.environmentName||question.savedSecretName)await form.getByTestId("question-text-answer-composer").getByRole("textbox").fill(question.savedSecretName?savedSecret!.key:question.environmentName!,{timeout:remaining()});
    else await form.locator(`[id=${JSON.stringify(`${question.interactionId}-${question.questionId}-${question.optionId}`)}]`).click({timeout:remaining()});
    await form.getByRole("button",{name:question.submitLabel,exact:true}).click({timeout:remaining()});
    const submitted=await response;if(!submitted.ok())throw new Error("Company secure-entry human answer failed");

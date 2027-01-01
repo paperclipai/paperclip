@@ -77,30 +77,28 @@ test.describe("Chat launch after onboarding wizard", () => {
       const companyName = `E2E-Welcome-Choice-${Date.now()}`;
       await runOnboardingWizard(page, companyName);
       const choices = page.getByTestId("task-chat-composer-takeover");
-      // The option's text field takes the message box's place, outside the card.
-      const answer = page.getByTestId("task-chat-composer-takeover-field");
-      const field = answer.getByTestId("question-option-answer-composer").locator('[contenteditable="true"]');
+      const field = choices.getByTestId("question-option-answer-composer").locator('[contenteditable="true"]');
       await expect(field).toHaveCount(0);
       await choices.getByRole("radio", { name: option }).click();
       const task = "Build a website for my neighborhood book exchange.";
       const wantsTask = option === "Help me accomplish a task";
       if (wantsTask) {
         await expect(field).toBeVisible();
-        await answer.getByRole("button", { name: "Continue" }).click();
+        await choices.getByRole("button", { name: "Continue" }).click();
         await expect(choices).toBeVisible();
         await field.fill("discard this draft");
         await choices.getByRole("radio", { name: "Interview me about my goals" }).click();
         await expect(field).toHaveCount(0);
+        await expectWelcomeCardAboveComposer(page);
         await choices.getByRole("radio", { name: option }).click();
         await field.fill(task);
-        await expectWelcomeCardAboveComposer(page);
         const companies = await (await page.request.get("/api/companies")).json();
         const company = companies.find((candidate: {name: string}) => candidate.name === companyName);
         expect(await (await page.request.get(`/api/companies/${company.id}/heartbeat-runs`)).json()).toEqual([]);
       } else {
         await expect(field).toHaveCount(0);
       }
-      await (wantsTask ? answer : choices).getByRole("button", { name: "Continue" }).click();
+      await choices.getByRole("button", { name: "Continue" }).click();
       const expected = wantsTask ? `${task} — ${reply}` : reply;
       await expect(page.getByText(expected, { exact: true })).toBeVisible({ timeout: 30_000 });
       if (wantsTask) {

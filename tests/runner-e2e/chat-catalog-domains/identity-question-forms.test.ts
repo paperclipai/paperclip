@@ -7,13 +7,7 @@ function lateForm(editorId: string, options: string[] = []) {
   const events: string[] = []; let mounted = false; setTimeout(() => { mounted = true; }, 30);
   const editor = { isVisible: async () => mounted, waitFor: async () => { while (!mounted) await new Promise(resolve => setTimeout(resolve, 5)); events.push("editor"); } };
   const missing = { waitFor: async () => { throw new Error("No such editor"); } };
-  // The form shows its answer field at once, so there is no closed field to open.
-  const byTestId = (id: string) => {
-    const shown = id === editorId ? editor : missing;
-    const field = { isVisible: async () => id === editorId && mounted, waitFor: async () => { if (shown === missing) await missing.waitFor(); }, locator: () => ({ first: () => shown }), last: () => field, or: (other: unknown) => other };
-    return field;
-  };
-  const form = { getByTestId: byTestId,
+  const form = { getByTestId: (id: string) => ({ isVisible: async () => id === editorId && mounted, locator: () => ({ first: () => id === editorId ? editor : missing }) }),
     getByRole: (_role: string, { name }: { name: string }) => ({ click: async () => { if (!options.includes(name)) throw new Error(`No option named ${name}`); events.push(`choose ${name}`); } }) };
   return { form: form as never, events };
 }

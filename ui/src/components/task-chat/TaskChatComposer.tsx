@@ -16,6 +16,7 @@ import {
   type ClipboardEvent as ReactClipboardEvent,
   type ReactNode,
 } from "react";
+import { flushSync } from "react-dom";
 import { useVisibleWelcomeEntry } from "@/lib/onboarding-chat";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { ProjectChatRecipientPicker } from "@/components/project-chat/ProjectChatRecipientPicker";
@@ -96,8 +97,7 @@ import { antigravitySwarmAvailable, SWARM_REQUEST_MAX_CHARS } from "@paperclipai
 import { useAntigravitySwarmSetting } from "@/hooks/useAntigravitySwarmSetting";
 import { parseRunnerGoalCommand, parseSwarmCommand, planSubmission, startsComposerCommand, swarmRunSettingsRefusal, type RunnerGoalComposerCommand } from "./composer-commands";
 import type { ActionCommandOption } from "@/context/EditorAutocompleteContext";
-import { TaskChatComposerTakeoverActionsContext, type TaskChatComposerTakeoverFieldState } from "./TaskChatComposerTakeoverContext";
-import { useGlideHeight } from "./useGlideHeight";
+import { TaskChatComposerTakeoverActionsContext } from "./TaskChatComposerTakeoverContext";
 import { useTakeoverScrollScrub } from "./useTakeoverScrollScrub";
 import { useCompactComposerFlip } from "./useCompactComposerFlip";
 
@@ -509,9 +509,6 @@ export function TaskChatComposer({
   const [takeoverHeaderClaimed, setTakeoverHeaderClaimed] = useState(false);
   const takeoverBodyId = useId();
   const [takeoverCollapsed, setTakeoverCollapsed] = useState(false);
-  // The card's open text field. It has the message box's place until it closes.
-  const [takeoverFieldSlot, setTakeoverFieldSlot] = useState<HTMLDivElement | null>(null);
-  const [takeoverField, setTakeoverField] = useState<TaskChatComposerTakeoverFieldState | null>(null);
   const [takeoverHeaderSlot, setTakeoverHeaderSlot] =
     useState<HTMLElement | null>(null);
   const [takeoverControlsSlot, setTakeoverControlsSlot] =
@@ -1188,16 +1185,15 @@ export function TaskChatComposer({
   const reducedMotion = usePrefersReducedMotion();
   const takeoverHeaderRef = useRef<HTMLDivElement | null>(null);
   const takeoverBodyRef = useRef<HTMLDivElement | null>(null);
+  const [takeoverHasField, setTakeoverHasField] = useState(false);
+  const [takeoverUsed, setTakeoverUsed] = useState(false);
+  const closeTakeoverFieldRef = useRef<(() => boolean) | null>(null);
   const docked = useProjectChatLaneSlot()?.docked ?? true;
-  // While a phone's keyboard is open for the card's field, the card keeps only
-  // its question, so the field and its actions always fit.
-  const takeoverFieldOpen = takeoverVisible && takeoverField !== null;
-  const takeoverFolded = mobile && takeoverFieldOpen && takeoverField.focused;
   const { scrubbedCompact, expandFromScrub } = useTakeoverScrollScrub({
     active: takeoverVisible && docked,
     mobile,
     reducedMotion,
-    manualCollapsed: takeoverCollapsed || takeoverFolded,
+    manualCollapsed: takeoverCollapsed,
     takeoverKey: takeover?.id ?? null,
     takeoverRef: takeoverElement,
     headerRef: takeoverHeaderRef,
@@ -1780,15 +1776,35 @@ export function TaskChatComposer({
     setUncertainSubmission(null);
   }
 
-  const messageSpotRef = useRef<HTMLDivElement | null>(null);
-  // On a phone, Back to message also collapses the card as the message box gets focus.
-  useGlideHeight({ state: `${takeoverFieldOpen}:${takeoverFolded}:${takeoverCollapsed}`, ref: takeoverElement, clipRefs: [takeoverBodyRef], enabled: takeoverVisible && !reducedMotion });
-  useGlideHeight({ state: String(takeoverFieldOpen), ref: messageSpotRef, fade: true, enabled: takeoverVisible && !reducedMotion });
-  // Focus the element itself: iOS keeps its keyboard only for a focus inside the tap.
-  function focusMessageBox() {
-    surfaceRef.current
-      ?.querySelector<HTMLElement>("[contenteditable='true'], textarea")
-      ?.focus({ preventScroll: true });
+  useLayoutEffect(() => {
+    const body = takeoverBodyRef.current;
+    if (!body) return;
+    const detectField = () => setTakeoverHasField(body.querySelector("textarea, [contenteditable]") !== null);
+    detectField();
+    const fields = new MutationObserver(detectField);
+    fields.observe(body, { childList: true, subtree: true });
+    // The field and its actions end the card. Keep them in view when a phone's keyboard shrinks it.
+    const size = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => {
+      if (mobile && document.activeElement?.matches("textarea, [contenteditable='true']") && body.contains(document.activeElement)) {
+        body.scrollTop = body.scrollHeight;
+      }
+    });
+    size?.observe(body);
+    return () => {
+      fields.disconnect();
+      size?.disconnect();
+      setTakeoverHasField(false);
+      setTakeoverUsed(false);
+    };
+  }, [mobile, takeover?.id, takeoverVisible]);
+
+  function backToMessage() {
+    // Commit first: iOS keeps its keyboard only for a focus inside the tap.
+    flushSync(() => {
+      if (closeTakeoverFieldRef.current?.()) setTakeoverHasField(false);
+      else setTakeoverCollapsed(true);
+    });
+    surfaceRef.current?.querySelector<HTMLElement>("[contenteditable='true'], textarea")?.focus({ preventScroll: true });
   }
 
   function skipTakeover() {
@@ -1820,8 +1836,11 @@ export function TaskChatComposer({
     </Button>
   ) : null;
 
-  const takeoverCompact = takeoverCollapsed || scrubbedCompact || takeoverFolded;
+  const takeoverCompact = takeoverCollapsed || scrubbedCompact;
   const mobileSummary = mobile && takeoverCompact;
+  // Once the person uses a card, its text field takes the message box's place.
+  // The box stays mounted, so its draft survives.
+  const takeoverFieldOpen = takeoverVisible && !takeoverCompact && takeoverHasField && takeoverUsed;
   const toggleTakeoverExpanded = () => {
     if (scrubbedCompact && !takeoverCollapsed) {
       expandFromScrub();
@@ -1860,6 +1879,7 @@ export function TaskChatComposer({
             scrubbedCompact && "cursor-pointer hover:border-foreground/25",
             onWelcomeChoicesRevealed && (revealChoices ? "tc-onboarding-choices" : "invisible"),
             mobile || takeover.selfScrolling ? "flex flex-col overflow-hidden" : "overflow-y-auto scrollbar-auto-hide",
+            mobile && takeoverFieldOpen && "in-data-[keyboard-open=true]:px-3 in-data-[keyboard-open=true]:py-2 [--tc-mobile-interaction-card-max-h:calc(var(--mobile-chat-viewport-height)*0.8)]",
             mobile ? "max-h-(--tc-mobile-interaction-card-max-h) overscroll-y-contain" : "max-h-(--tc-interaction-card-max-h) overscroll-y-contain",
           )}
           ref={takeoverElement}
@@ -1882,15 +1902,14 @@ export function TaskChatComposer({
                 : !mobile && takeover.hideLabel && takeover.pendingCount === 1
                   ? "absolute right-0 top-0 z-10"
                   : "mb-3",
+              takeoverFieldOpen && "in-data-[keyboard-open=true]:hidden",
             )}
             data-testid="task-chat-composer-takeover-header"
           >
             {(mobileSummary || scrubbedCompact) && <CircleHelp aria-hidden className={cn("tc-question-icon shrink-0 text-muted-foreground", mobileSummary ? "size-5" : "size-4")} />}
             <div className="min-w-0 flex-1">
-              {mobileSummary && !takeoverFolded && <div className="text-xs text-muted-foreground">Pending decision</div>}
-              {takeoverFolded ? (
-                <div className="line-clamp-2 text-sm font-medium" data-testid="task-chat-composer-takeover-folded">{takeoverField.summary ?? takeover.label}</div>
-              ) : mobileSummary ? (
+              {mobileSummary && <div className="text-xs text-muted-foreground">Pending decision</div>}
+              {mobileSummary ? (
                 <div className="truncate text-sm font-medium">{takeover.label}</div>
               ) : !takeoverHeaderClaimed || scrubbedCompact ? (
                 takeoverCompact || !takeover.hideLabel ? (
@@ -1952,8 +1971,8 @@ export function TaskChatComposer({
                   ) : null}
                 </div>
               ) : null}
-              <div ref={setTakeoverControlsSlot} className={cn("flex shrink-0 items-center", takeoverCompact && !takeoverFolded && "hidden")} data-testid="task-chat-composer-takeover-controls-slot" />
-              {takeoverFolded ? null : mobile ? (
+              <div ref={setTakeoverControlsSlot} className={cn("flex shrink-0 items-center", takeoverCompact && "hidden")} data-testid="task-chat-composer-takeover-controls-slot" />
+              {mobile ? (
                 <Button type="button" size="sm" variant="outline" className="h-11 w-fit"
                   aria-controls={takeoverBodyId}
                   aria-expanded={!takeoverCompact}
@@ -2013,12 +2032,12 @@ export function TaskChatComposer({
               ))}
             </div>
           ) : null}
-          <div ref={takeoverBodyRef} id={takeoverBodyId} className={cn(
+          <div ref={takeoverBodyRef} id={takeoverBodyId} onClickCapture={() => setTakeoverUsed(true)} onInputCapture={() => setTakeoverUsed(true)} className={cn(
             takeover.selfScrolling
               ? "flex min-h-0 flex-initial flex-col"
               : !mobile && takeover.hideLabel && takeover.pendingCount === 1 ? "pr-8" : "pr-1",
             mobile && !takeover.selfScrolling && "min-h-0 overflow-y-auto overscroll-y-contain pb-1",
-            (takeoverCollapsed || takeoverFolded) && "hidden",
+            takeoverCollapsed && "hidden",
           )}
             data-testid="task-chat-composer-takeover-body">
             <TaskChatComposerTakeoverActionsContext.Provider
@@ -2029,9 +2048,7 @@ export function TaskChatComposer({
                 headerSlot: takeoverHeaderSlot,
                 controlsSlot: takeoverControlsSlot,
                 setHeaderClaimed: setTakeoverHeaderClaimed,
-                fieldSlot: takeoverFieldSlot,
-                setField: setTakeoverField,
-                focusMessage: focusMessageBox,
+                closeFieldRef: closeTakeoverFieldRef,
               }}
             >
               {takeover.content}
@@ -2068,14 +2085,26 @@ export function TaskChatComposer({
           ) : null}
         </ul>
       ) : null}
-      <div ref={messageSpotRef} className="min-w-0" data-testid="task-chat-composer-message-spot">
-      <div ref={setTakeoverFieldSlot} className="empty:hidden" />
+      {takeoverFieldOpen ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          className={cn("self-start text-muted-foreground", mobile && "h-11")}
+          onClick={backToMessage}
+        >
+          <ChevronLeft aria-hidden />
+          Back to message
+        </Button>
+      ) : null}
       <div
         ref={surfaceRef}
         data-editor-autocomplete-anchor=""
         data-composer-compact={isCompact ? "true" : undefined}
-        // The message box stays mounted behind a card's field, so its draft survives.
-        className={cn(taskChatComposerSurfaceClasses(mobile, streamlined, isCompact), takeoverFieldOpen && "hidden")}
+        className={cn(
+          taskChatComposerSurfaceClasses(mobile, streamlined, isCompact),
+          takeoverFieldOpen && "hidden",
+        )}
         onPointerDownCapture={markPointerInsideSurface}
         onMouseDownCapture={markPointerInsideSurface}
         onFocusCapture={(e) => {
@@ -2576,7 +2605,6 @@ export function TaskChatComposer({
               {stopControl.error}
             </p>
           ) : null}
-      </div>
       </div>
     </div>
   );

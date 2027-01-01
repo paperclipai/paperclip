@@ -1,5 +1,4 @@
 import type { ChatPrivateInputs } from "./chat-private-inputs.js";
-import { openTextAnswer } from "./answer-field.js";
 import { chatCatalogCountedRuns, chatCatalogProviderRuns, type ChatCatalogFinalRunVerifier } from "./chat-catalog-run-policy.js";
 import { runHiringTemplateFlow } from "./hiring-template-flow.js";
 import { gradeHiringTemplateTurns } from "./hiring-template-turn-accounting.js";
@@ -270,9 +269,6 @@ export function chatQuestionPresentation(
     ...(payload.submitLabel ? { submitLabel: payload.submitLabel } : {}),
     questions: payload.questions.map((question) => {
       const freeText = question.options.find((option) => option.freeText);
-      // Same rule as the UI's isLegacyTextQuestion: this shape renders as a written answer, with no radio button.
-      if (question.selectionMode === "single" && question.options.length === 1 && freeText)
-        return { id: question.id, prompt: question.prompt, required: question.required === true, answerMode: "text" as const };
       return {
         id: question.id,
         prompt: question.prompt,
@@ -879,8 +875,11 @@ export async function runChatFlow(input: ChatFlowInput) {
         const clarification = `It is the garden club; use the existing Garden ${nonce} project. Make one assigned task for yourself to write a two-sentence welcome note. Include ${marker} in that note, save it as a Paperclip document attached to that execution task, and finish that execution task. Please get it started now.`;
         if (pendingQuestions?.length) {
           for (const [index, question] of pendingQuestions.entries()) {
-            if (question.answerMode === "text") {
-              await (await openTextAnswer(page))
+            const textInput = page
+              .getByTestId("question-text-answer-composer")
+              .last();
+            if (await textInput.isVisible()) {
+              await textInput
                 .locator('[contenteditable="true"],textarea')
                 .first()
                 .fill(clarification);
