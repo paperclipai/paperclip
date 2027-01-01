@@ -5255,13 +5255,29 @@ export async function runChildProcess(
         for (const [key, value] of Object.entries(childEnv)) {
           if (value === undefined) delete childEnv[key];
         }
-        const child = spawn(target.command, target.args, {
-          cwd: target.cwd ?? opts.cwd,
-          env: childEnv,
-          detached: process.platform !== "win32",
-          shell: false,
-          stdio: [processStdin != null ? "pipe" : "ignore", "pipe", "pipe"],
-        }) as ChildProcessWithEvents;
+        let child: ChildProcessWithEvents;
+        try {
+          child = spawn(target.command, target.args, {
+            cwd: target.cwd ?? opts.cwd,
+            env: childEnv,
+            detached: process.platform !== "win32",
+            shell: false,
+            stdio: [processStdin != null ? "pipe" : "ignore", "pipe", "pipe"],
+          }) as ChildProcessWithEvents;
+        } catch (syncErr) {
+          void target.cleanup?.();
+          const err = syncErr instanceof Error ? syncErr : new Error(String(syncErr));
+          const errno = (err as NodeJS.ErrnoException).code;
+          const launchError = new Error(
+            `Failed to start command "${command}" in "${opts.cwd}": ${err.message}`,
+            { cause: err },
+          );
+          if (typeof errno === "string") {
+            Object.assign(launchError, { code: errno });
+          }
+          reject(launchError);
+          return;
+        }
         const startedAt = new Date().toISOString();
         const processGroupId = resolveProcessGroupId(child);
 
@@ -5453,7 +5469,11 @@ export async function runChildProcess(
             errno === "ENOENT"
               ? `Failed to start command "${command}" in "${opts.cwd}". Verify adapter command, working directory, and PATH (${pathValue}).`
               : `Failed to start command "${command}" in "${opts.cwd}": ${err.message}`;
-          reject(new Error(msg));
+          const launchError = new Error(msg, { cause: err });
+          if (typeof errno === "string") {
+            Object.assign(launchError, { code: errno });
+          }
+          reject(launchError);
         });
 
         child.on("exit", () => {

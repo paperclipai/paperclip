@@ -39,6 +39,7 @@ import {
   PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
   PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
 } from "./native-runtime/native-staged-attachment-diagnostics.js";
+import { NATIVE_RUN_PAYLOAD_TOO_LARGE } from "./native-runtime/native-run-payload-too-large.js";
 import { isProviderAccessActionRequired, providerAccessFailureSql } from "./ai-auth-failure.js";
 import {
   REVIEWED_CHAT_BINDING_DENIAL_REASONS,
@@ -129,6 +130,7 @@ export const PERMANENT_FAILURE_CODES = [
   PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE,
   PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
   PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
+  NATIVE_RUN_PAYLOAD_TOO_LARGE,
   ...TRUST_PRESET_DENY_REASONS,
 ] as const;
 

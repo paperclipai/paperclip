@@ -29,6 +29,7 @@ import {
   NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED,
 } from "../continuation-cause.js";
 import { isSandboxProviderDiskFullError, NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
+import { isNativeRunPayloadTooLarge, NATIVE_RUN_PAYLOAD_TOO_LARGE } from "../native-runtime/native-run-payload-too-large.js";
 import {
   classifyNativeAttachmentStagingRefusal,
   hasDeterministicStagedAttachmentRefusal,
@@ -1872,6 +1873,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         : null;
     const stagedAttachmentRefusal = nativeTerminalFailureCode === null && hasDeterministicStagedAttachmentRefusal(err);
     const attachmentStagingRefusal = nativeTerminalFailureCode === null ? classifyNativeAttachmentStagingRefusal(err) : null;
+    const launchPayloadTooLarge = nativeTerminalFailureCode === null && isNativeRunPayloadTooLarge(err);
     // A same-run exact-checkpoint retry can fail closed before the executor
     // claims a provider attempt, for example when the interrupted attempt left
     // its checkpoint unresumable. The refusal alone hides why the run retried,
@@ -1921,6 +1923,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       (portableTaskOwnershipUnverified ? PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX : null) ??
       (stagedAttachmentRefusal ? "runner_harness_state_mismatch" : null) ??
       attachmentStagingRefusal ??
+      (launchPayloadTooLarge ? NATIVE_RUN_PAYLOAD_TOO_LARGE : null) ??
       preExecutionNativePlatformCode ??
       "adapter_failed";
     // Only a `storage_unavailable` run gets a storage wait. Under any other code
@@ -2299,7 +2302,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           // exhaustion. Once its durable coordinator has classified a
           // terminal failure, generic issue recovery must not create a
           // replacement retryOfRunId chain for the same provider work.
-          suppressImmediateRecovery: nativeTerminalFailureCode !== null || settledStagedAttachmentCoordinator || attachmentStagingRefusal !== null || storageWait?.outcome === "scheduled"
+          suppressImmediateRecovery: nativeTerminalFailureCode !== null || settledStagedAttachmentCoordinator || attachmentStagingRefusal !== null || launchPayloadTooLarge || storageWait?.outcome === "scheduled"
             || storageWait?.outcome === "retry_exhausted" || runnerRevisionWait?.outcome === "scheduled"
             || runnerRevisionWait?.outcome === "retry_exhausted"
             || workspaceStorageWait?.outcome === "scheduled" || workspaceStorageWait?.outcome === "retry_exhausted"
@@ -2560,6 +2563,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ? findPendingTaskWorkspaceRecoveryHoldError(outerErr)
       : null;
     const attachmentStagingRefusal = !providerDispatchStarted ? classifyNativeAttachmentStagingRefusal(outerErr) : null;
+    const launchPayloadTooLarge = !providerDispatchStarted && isNativeRunPayloadTooLarge(outerErr);
     const sandboxDiskFull = !storageUnavailable
       && (isSandboxProviderDiskFullError(outerErr) || isRemoteWorkspaceSandboxDiskFullError(outerErr));
     // A lease lost while AI selection rejected the account does not make the
@@ -2597,6 +2601,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         : null) ??
       recordedResponsibleUserDenialCode ??
       (sandboxDiskFull ? NATIVE_SANDBOX_DISK_FULL : null) ??
+      (launchPayloadTooLarge ? NATIVE_RUN_PAYLOAD_TOO_LARGE : null) ??
       (remoteWorkspaceGitNetworkFailure ? "provider_transport_failed" : null) ??
       (pluginWorkspaceLifecycleChanged ? PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE : null) ??
       (remoteWorkspaceAuthorityChanged ? REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE : null) ??
@@ -2886,7 +2891,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         broadcastSetupRun = (await getRun(livenessRun.id).catch(() => null)) ?? livenessRun;
       }
       await releaseIssueExecutionAndPromote(livenessRun, {
-        suppressImmediateRecovery: storageWaitScheduled || nativePreDispatchRetryScheduled ||
+        suppressImmediateRecovery: launchPayloadTooLarge || storageWaitScheduled || nativePreDispatchRetryScheduled ||
           chatCompletionOutboxRetryPending ||
           readNonEmptyString(
             parseObject(livenessRun.contextSnapshot).goalControlRequestId,

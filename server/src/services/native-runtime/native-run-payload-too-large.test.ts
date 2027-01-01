@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { NativeProviderTerminalFailure } from "../../vendor/paperclip-runner/index.js";
+import { continuesAutomatically } from "../continuation-cause.js";
 import { nativeSessionFailureDisposition, nativeSessionFailureSourceCode } from "./native-session-executor.js";
-import { describeNativeRunConfigurationLimit, NATIVE_RUN_PAYLOAD_TOO_LARGE } from "./native-run-payload-too-large.js";
+import {
+  describeNativeRunConfigurationLimit,
+  isNativeRunPayloadTooLarge,
+  NATIVE_RUN_PAYLOAD_TOO_LARGE,
+} from "./native-run-payload-too-large.js";
 
 describe("a native run whose setup is too large for the runner", () => {
   it("distinguishes catalog overflow from an oversized schema without advising disconnection", () => {
@@ -80,5 +85,32 @@ describe("a native run whose setup is too large for the runner", () => {
 
   it("keeps naming the oversized setup when the sandbox disk is also full", () => {
     expect(nativeSessionFailureSourceCode(new Error("durable_prp_canonical_json_too_large"), true)).toBe(NATIVE_RUN_PAYLOAD_TOO_LARGE);
+  });
+
+  it("classifies structured errno E2BIG errors as non-retryable payload limit while ignoring unverified model text", () => {
+    const errnoError = Object.assign(new Error("spawn codex"), { code: "E2BIG" });
+    const wrappedLaunchError = new Error('Failed to start command "claude" in "/work": spawn claude E2BIG', {
+      cause: errnoError,
+    });
+    expect(isNativeRunPayloadTooLarge(errnoError)).toBe(true);
+    expect(isNativeRunPayloadTooLarge(wrappedLaunchError)).toBe(true);
+    expect(nativeSessionFailureSourceCode(errnoError)).toBe(NATIVE_RUN_PAYLOAD_TOO_LARGE);
+    expect(describeNativeRunConfigurationLimit(errnoError)).toMatchObject({
+      manageSkills: true,
+      message: expect.stringContaining("E2BIG"),
+    });
+
+    expect(isNativeRunPayloadTooLarge("Claude exited with code 1: spawn claude E2BIG")).toBe(false);
+    expect(isNativeRunPayloadTooLarge(new Error("Claude exited with code 1: spawn claude E2BIG"))).toBe(false);
+
+    expect(
+      continuesAutomatically({
+        status: "failed",
+        errorCode: NATIVE_RUN_PAYLOAD_TOO_LARGE,
+        retryOfRunId: "prev-run",
+        scheduledRetryReason: null,
+        contextSnapshot: { wakeReason: "issue_continuation_needed" },
+      }),
+    ).toBe(false);
   });
 });

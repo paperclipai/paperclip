@@ -2821,4 +2821,65 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       }
     },
   );
+
+  it.each(["run", "setup"] as const)(
+    "saves structured OS E2BIG launch errors as non-retryable native_run_payload_too_large (%s)",
+    async (phase) => {
+      const f = await fixture({}, `EB${randomUUID().slice(0, 4)}`);
+      const spawnCause = Object.assign(new Error("spawn claude E2BIG"), { code: "E2BIG" });
+      const launchError = Object.assign(
+        new Error('Failed to start command "claude" in "/workspace": spawn claude E2BIG', { cause: spawnCause }),
+        { code: "E2BIG" },
+      );
+
+      if (phase === "setup") {
+        await f.completion.failRunSetup(f.setup(launchError));
+      } else {
+        await f.completion.failRun(f.failure(launchError));
+      }
+
+      const failed = await read(f.run.id);
+      expect(failed).toMatchObject({
+        status: "failed",
+        errorCode: "native_run_payload_too_large",
+      });
+      expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+      expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(
+        expect.objectContaining({ id: f.run.id, errorCode: "native_run_payload_too_large" }),
+        expect.objectContaining({ suppressImmediateRecovery: true }),
+      );
+      expect(
+        continuesAutomatically({
+          ...failed,
+          retryOfRunId: randomUUID(),
+          contextSnapshot: { wakeReason: "issue_continuation_needed" },
+        }),
+      ).toBe(false);
+    },
+  );
+
+  it("does not let model-visible adapter failure text spoof permanent native_run_payload_too_large", async () => {
+    const f = await fixture(
+      {
+        contextSnapshot: { wakeReason: "issue_continuation_needed" },
+      },
+      `MS${randomUUID().slice(0, 4)}`,
+    );
+
+    await f.completion.completeRun({
+      ...f.input,
+      adapterResult: {
+        ...f.input.adapterResult,
+        exitCode: 1,
+        errorMessage: 'Claude exited with code 1: Failed to start command "claude": spawn claude E2BIG',
+      },
+    });
+
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "adapter_failed",
+    });
+    expect(continuesAutomatically(failed)).toBe(true);
+  });
 });
