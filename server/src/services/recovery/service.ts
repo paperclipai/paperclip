@@ -326,6 +326,7 @@ const latestIssueRunForAgentStatement = preparedStatement((db: Db) =>
       resultJson: recoveryRunResultColumn,
       startedAt: heartbeatRuns.startedAt,
       createdAt: heartbeatRuns.createdAt,
+      finishedAt: heartbeatRuns.finishedAt,
     })
     .from(heartbeatRuns)
     .where(
@@ -354,6 +355,7 @@ const latestIssueRunSinceStatement = preparedStatement((db: Db) =>
       resultJson: recoveryRunResultColumn,
       startedAt: heartbeatRuns.startedAt,
       createdAt: heartbeatRuns.createdAt,
+      finishedAt: heartbeatRuns.finishedAt,
     })
     .from(heartbeatRuns)
     .where(
@@ -1002,14 +1004,14 @@ const CONFIGURATION_INCOMPLETE_ERROR_RE =
   /(?:model_not_found|model [^\n]{0,120} not found|missing (?:api )?(?:key|credentials?)|credentials? (?:are |is )?missing|no (?:api )?(?:key|credentials?) (?:was |were )?(?:found|configured|provided)|api key (?:is )?(?:not set|unavailable)|dot must be paired with a verified event subscription|dot(?:'|’)s event subscription expired)/i;
 
 export type AdapterFailureRecoveryClassification =
-  | { kind: "provider_quota"; retryAt: Date; parsedResetTime: boolean }
+  | { kind: "provider_quota"; retryAt: Date; resetAt?: Date; parsedResetTime: boolean }
   | { kind: "configuration_incomplete" }
   | null;
 
 export function classifyAdapterFailureForRecovery(
   latestRun: Pick<
     NonNullable<LatestIssueRun>,
-    "error" | "errorCode" | "resultJson"
+    "error" | "errorCode" | "resultJson" | "finishedAt"
   >,
   now = new Date(),
 ): AdapterFailureRecoveryClassification {
@@ -1056,24 +1058,15 @@ export function classifyAdapterFailureForRecovery(
   const parsedPersistedRetryAt = persistedRetryAt
     ? new Date(persistedRetryAt)
     : null;
-  if (
-    parsedPersistedRetryAt &&
-    !Number.isNaN(parsedPersistedRetryAt.getTime()) &&
-    parsedPersistedRetryAt > now
-  ) {
+  const resetAt =
+    parsedPersistedRetryAt && !Number.isNaN(parsedPersistedRetryAt.getTime())
+      ? parsedPersistedRetryAt
+      : parseProviderQuotaClockReset(error, latestRun.finishedAt ?? now);
+  if (resetAt) {
     return {
       kind: "provider_quota",
-      retryAt: parsedPersistedRetryAt,
-      parsedResetTime: true,
-    };
-  }
-
-  const parsedClockReset = parseProviderQuotaClockReset(error, now);
-  if (parsedClockReset) {
-    return {
-      kind: "provider_quota",
-      // A calendar reset read after it passed has released the wait.
-      retryAt: parsedClockReset > now ? parsedClockReset : now,
+      retryAt: resetAt > now ? resetAt : now,
+      resetAt,
       parsedResetTime: true,
     };
   }
@@ -1509,6 +1502,7 @@ export function recoveryService(
         resultJson: recoveryRunResultColumn,
         startedAt: heartbeatRuns.startedAt,
         createdAt: heartbeatRuns.createdAt,
+        finishedAt: heartbeatRuns.finishedAt,
       })
       .from(heartbeatRuns)
       .where(
@@ -2553,6 +2547,7 @@ export function recoveryService(
         resultJson: recoveryRunResultColumn,
         startedAt: heartbeatRuns.startedAt,
         createdAt: heartbeatRuns.createdAt,
+        finishedAt: heartbeatRuns.finishedAt,
       })
       .from(heartbeatRuns)
       .where(
@@ -5151,15 +5146,18 @@ export function recoveryService(
     classification: NonNullable<AdapterFailureRecoveryClassification>,
   ): NonNullable<LatestIssueRun> {
     const resultJson = parseObject(latestRun.resultJson);
-    const providerQuotaMetadata =
+    const resetAt =
       classification.kind === "provider_quota"
-        ? {
-            errorFamily: "provider_quota",
-            retryNotBefore: classification.retryAt.toISOString(),
-            transientRetryNotBefore: classification.retryAt.toISOString(),
-            providerQuotaRetryNotBefore: classification.retryAt.toISOString(),
-          }
-        : { errorFamily: "configuration_incomplete" };
+        ? (classification.resetAt ?? classification.retryAt).toISOString()
+        : null;
+    const providerQuotaMetadata = resetAt
+      ? {
+          errorFamily: "provider_quota",
+          retryNotBefore: resetAt,
+          transientRetryNotBefore: resetAt,
+          providerQuotaRetryNotBefore: resetAt,
+        }
+      : { errorFamily: "configuration_incomplete" };
     const errorCode = isClaudeCodeVersionFailure(latestRun) ? latestRun.errorCode : classification.kind;
 
     return {
