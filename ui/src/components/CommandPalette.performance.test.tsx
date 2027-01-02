@@ -258,6 +258,11 @@ describe("CommandPalette query bounds and search debouncing", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(200);
     });
+    expect(api.listCompactIssues).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
     });
@@ -432,7 +437,7 @@ describe("CommandPalette query bounds and search debouncing", () => {
 
     await setPaletteQuery("slack");
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(200);
+      await vi.advanceTimersByTimeAsync(250);
     });
     expect(signalsByQuery.get("slack")?.aborted).toBe(false);
 
@@ -440,7 +445,7 @@ describe("CommandPalette query bounds and search debouncing", () => {
     expect(signalsByQuery.get("slack")?.aborted).toBe(true);
 
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(200);
+      await vi.advanceTimersByTimeAsync(250);
     });
     expect(signalsByQuery.get("deadlock")?.aborted).toBe(false);
 
