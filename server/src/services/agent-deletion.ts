@@ -74,6 +74,8 @@ export async function deleteAgentDependencies(tx: Db, companyId: string, id: str
     eq(caseHandoffs.companyId, companyId),
     or(eq(caseHandoffs.fromAgentId, id), eq(caseHandoffs.toAgentId, id)),
   ));
+  const { routineService } = await import("./routines.js");
+  await routineService(tx).releaseDeletedAgentRoutines(tx, companyId, id);
   await tx.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.agentId, id));
   await tx.delete(agentTaskSessions).where(eq(agentTaskSessions.agentId, id));
   await tx.delete(activityLog).where(

@@ -28,6 +28,7 @@ import {
   issueExecutionDecisions,
   issueReadStates,
   issues,
+  routineRevisions,
   routines,
 } from "@paperclipai/db";
 import {
@@ -37,6 +38,9 @@ import {
 import { agentService } from "../services/agents.ts";
 import { companyService } from "../services/companies.ts";
 import { logActivity } from "../services/activity-log.js";
+import { routineService } from "../services/routines.ts";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
+import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.ts";
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_CLEANUP_TEST_DATABASE_URL");
 const embeddedPostgresSupport = external ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
@@ -183,6 +187,112 @@ describeEmbeddedPostgres("cleanup removal services", () => {
     await expect(db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))).resolves.toHaveLength(0);
     await expect(db.select().from(issueComments).where(eq(issueComments.issueId, issueId))).resolves.toHaveLength(0);
     await expect(db.select().from(activityLog).where(eq(activityLog.companyId, companyId))).resolves.toHaveLength(0);
+  });
+
+  it("keeps the agent's routines unassigned, pauses active ones, and records a revision when deleting the agent", async () => {
+    const { agentId, companyId } = await seedFixture();
+    const activeRoutineId = randomUUID();
+    const archivedRoutineId = randomUUID();
+    const firstRevisionId = randomUUID();
+
+    await db.insert(routines).values([
+      { id: activeRoutineId, companyId, title: "Daily brief", assigneeAgentId: agentId, status: "active" },
+      { id: archivedRoutineId, companyId, title: "Old report", assigneeAgentId: agentId, status: "archived" },
+    ]);
+    await db.insert(routineRevisions).values({
+      id: firstRevisionId,
+      companyId,
+      routineId: activeRoutineId,
+      revisionNumber: 1,
+      title: "Daily brief",
+      snapshot: {
+        version: 1,
+        routine: {
+          id: activeRoutineId,
+          companyId,
+          projectId: null,
+          goalId: null,
+          parentIssueId: null,
+          title: "Daily brief",
+          description: null,
+          assigneeAgentId: agentId,
+          priority: "medium",
+          status: "active",
+          concurrencyPolicy: "coalesce_if_active",
+          catchUpPolicy: "skip_missed",
+          activityGatePolicy: "always",
+          activityGateScope: "company",
+          variables: [],
+          env: null,
+          responsibleUserId: null,
+        },
+        triggers: [],
+      },
+    });
+    await db.update(routines).set({ latestRevisionId: firstRevisionId, latestRevisionNumber: 1 }).where(eq(routines.id, activeRoutineId));
+
+    const wakes: string[] = [];
+    const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.routineSchedules, () => wakes.push("routine-schedules"));
+    try {
+      await db.update(agents).set({ status: "terminated", lifecycleState: "terminated" }).where(eq(agents.id, agentId));
+      const removed = await agentService(db).remove(agentId);
+      expect(removed?.id).toBe(agentId);
+    } finally {
+      unsubscribe();
+    }
+
+    await expect(db.select().from(agents).where(eq(agents.id, agentId))).resolves.toHaveLength(0);
+    const [activeRoutine] = await db.select().from(routines).where(eq(routines.id, activeRoutineId));
+    const [archivedRoutine] = await db.select().from(routines).where(eq(routines.id, archivedRoutineId));
+    expect(activeRoutine).toMatchObject({ assigneeAgentId: null, status: "paused", latestRevisionNumber: 2 });
+    expect(archivedRoutine).toMatchObject({ assigneeAgentId: null, status: "archived" });
+    const [latestRevision] = await db.select().from(routineRevisions).where(eq(routineRevisions.id, activeRoutine!.latestRevisionId!));
+    expect(latestRevision).toMatchObject({ revisionNumber: 2, changeSummary: "Default agent deleted" });
+    expect(latestRevision!.snapshot).toMatchObject({ routine: { assigneeAgentId: null, status: "paused" } });
+    expect(wakes.length).toBeGreaterThan(0);
+  });
+
+  it("releases a deleted agent's routines with the same number of statements for one routine or many", async () => {
+    const one = await seedFixture();
+    const many = await seedFixture();
+    const routineRows = (companyId: string, agentId: string, count: number) =>
+      Array.from({ length: count }, (_, index) => ({
+        id: randomUUID(), companyId, title: `Routine ${index + 1}`, assigneeAgentId: agentId, status: "active" as const,
+      }));
+    await db.insert(routines).values([
+      ...routineRows(one.companyId, one.agentId, 1),
+      ...routineRows(many.companyId, many.agentId, 5),
+    ]);
+
+    const meter = meterDatabaseStatements(db, external ?? tempDb!.connectionString);
+    try {
+      const release = async (companyId: string, agentId: string) => {
+        const before = meter.read().statements;
+        await db.transaction(async (tx) => {
+          await routineService(tx as unknown as typeof db).releaseDeletedAgentRoutines(tx as unknown as typeof db, companyId, agentId);
+        });
+        return meter.read().statements - before;
+      };
+      const forOne = await release(one.companyId, one.agentId);
+      const forMany = await release(many.companyId, many.agentId);
+      expect(forMany).toBe(forOne);
+    } finally {
+      meter.uninstall();
+    }
+
+    const [released, revisions] = await Promise.all([
+      db.select().from(routines).where(eq(routines.companyId, many.companyId)),
+      db.select().from(routineRevisions).where(eq(routineRevisions.companyId, many.companyId)),
+    ]);
+    expect(released).toHaveLength(5);
+    expect(revisions).toHaveLength(5);
+    const revisionById = new Map(revisions.map((revision) => [revision.id, revision]));
+    for (const routine of released) {
+      expect(routine).toMatchObject({ assigneeAgentId: null, status: "paused", latestRevisionNumber: 1 });
+      expect(revisionById.get(routine.latestRevisionId!)).toMatchObject({
+        routineId: routine.id, revisionNumber: 1, changeSummary: "Default agent deleted",
+      });
+    }
   });
 
   it("removes issue read states and activity rows before deleting the company", async () => {
