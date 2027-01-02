@@ -1,7 +1,7 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { currentControllerProcessStamp, type ControllerProcess } from "./controller-process-identity.js";
 import { workspaceAllocationFiles } from "./remote-workspace-allocation.js";
-import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-migration.js";
+import { migratedRemoteRoot, readNativeWorkspaceMigration } from "./native-runtime/native-workspace-migration.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, statfs } from "node:fs/promises";
@@ -494,8 +494,9 @@ export async function prepareRemoteWorkspace(input: {
   }
   const migration = input.workspace.metadata?.nativeWorkspaceMigration
     ? await readNativeWorkspaceMigration(input.db, input.workspace) : null;
-  if (migration && migration.remoteCwd !== target.remoteCwd) throw new Error("native_workspace_migration_target_changed");
-  const remoteRoot = sameAllocation ? initial.location!.remoteCwd : migration?.remoteCwd ?? path.posix.join(target.remoteCwd, ".paperclip-workspaces",
+  const restoredMigrationRoot = migratedRemoteRoot(migration);
+  if (restoredMigrationRoot && restoredMigrationRoot !== target.remoteCwd) throw new Error("native_workspace_migration_target_changed");
+  const remoteRoot = sameAllocation ? initial.location!.remoteCwd : restoredMigrationRoot ?? path.posix.join(target.remoteCwd, ".paperclip-workspaces",
     publishedWorkspaceDirectory(input.workspace, initial) ?? `${input.workspace.id}-${initial.epoch}-${input.lease.id}`);
   const preparationIdentity = createHash("sha256").update(JSON.stringify([input.workspace.companyId, input.workspace.id,
     input.runId, initial.epoch, input.lease.id, input.lease.providerLeaseId, remoteRoot, initial.source])).digest("hex");
@@ -523,7 +524,7 @@ export async function prepareRemoteWorkspace(input: {
     if (initial.snapshotId) {
       let step: RemoteWorkspaceRestoreStep = "snapshot_lookup";
       try {
-        const retiredCheckPromise = migration === null && !initial.dirty
+        const retiredCheckPromise = !restoredMigrationRoot && !initial.dirty
           ? measureRunPhase("workspace.remote.retired_check", () => isRetiredOwnAllocation(input.db, input.workspace, input.lease, remoteRoot, initial.epoch))
           : Promise.resolve(false);
         retiredCheckPromise.catch(() => undefined);
@@ -547,8 +548,8 @@ export async function prepareRemoteWorkspace(input: {
           const replaceRetiredRoot = retiredResult.value;
           step = "sandbox_restore";
           restoredExport = await measureRunPhase("workspace.snapshot.sandbox_restore", () => restoreRemoteWorkspaceDirectory({ target, remoteCwd: remoteRoot, archivePath, manifestDigest: snapshot.manifestDigest,
-            restorationIdentity: preparationIdentity, restorationEpoch: initial.epoch, allowEmptyRoot: migration !== null,
-            allocationFiles: migration ? workspaceAllocationFiles(input.lease, remoteRoot) : [],
+            restorationIdentity: preparationIdentity, restorationEpoch: initial.epoch, allowEmptyRoot: Boolean(restoredMigrationRoot),
+            allocationFiles: restoredMigrationRoot ? workspaceAllocationFiles(input.lease, remoteRoot) : [],
             replaceRetiredRoot }));
         } finally { await rm(scratch, { recursive: true, force: true }).catch(() => undefined); }
       } catch (error) {
