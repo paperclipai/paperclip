@@ -142,6 +142,7 @@ ${options.brokerFile ? String.raw`
     authorReady = true;
   } catch { diagnostic('configuration_directory_unavailable'); }
   {
+    const ignoredTokens = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'].filter(key => env[key]);
     for (const key of Object.keys(env)) {
       if (/^(GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_ENTERPRISE_TOKEN|PAPERCLIP_GIT_TOKEN|GIT_AUTHOR_.*|GIT_COMMITTER_.*|GIT_CONFIG_.*|GIT_ASKPASS|SSH_ASKPASS|SSH_AUTH_SOCK|GIT_SSH.*)$/.test(key)) delete env[key];
     }
@@ -159,6 +160,9 @@ ${options.brokerFile ? String.raw`
     const brokerAllowed = !anonymousLauncher && !brokerAnonymous;
     localOperation = !askpassPrompt && isLocalCommand(process.argv.slice(2));
     const askBroker = brokerAllowed && !localOperation;
+    if (askBroker && ignoredTokens.length) {
+      process.stderr.write('Paperclip: GitHub ignored caller-set ' + ignoredTokens.join(', ') + "; managed git and gh use only the GitHub connection's credential.\n");
+    }
     // A local command asks no broker. It can still need GitHub when it reads an
     // object that a partial clone did not download, so Git can ask the broker
     // through this launcher then. Git runs GIT_ASKPASS directly, without a shell.
