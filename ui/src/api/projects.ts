@@ -17,6 +17,7 @@ import type {
 import { api, type RequestOptions } from "./client";
 import { sanitizeWorkspaceRuntimeControlTarget } from "./workspace-runtime-control";
 
+export type FileCleanupStatus = "not_requested" | "succeeded" | "failed";
 export interface ProjectContextPage {
   items: ProjectContextItem[];
   hasMore: boolean;
@@ -203,5 +204,11 @@ export const projectsApi = {
       `/projects/${encodeURIComponent(projectId)}/context/folders?${search.toString()}`,
     );
   },
-  remove: (id: string, companyId?: string) => api.delete<Project>(projectPath(id, companyId)),
+  remove: (id: string, options: { companyId?: string; deleteFiles?: boolean } = {}) =>
+    api.delete<Project & { fileCleanup: FileCleanupStatus }>(
+      withCompanyScope(
+        `/projects/${encodeURIComponent(id)}${options.deleteFiles ? "?deleteFiles=true" : ""}`,
+        options.companyId,
+      ),
+    ),
 };

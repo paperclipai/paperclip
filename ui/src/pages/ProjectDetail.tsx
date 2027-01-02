@@ -32,6 +32,9 @@ import { StarToggle } from "../components/StarToggle";
 import { persistCoordinatorProjectVisit } from "@/lib/coordinator-recents";
 import { projectRouteRef } from "../lib/utils";
 import { createProjectResponseOrder, syncProjectRouteAfterRename } from "./project-detail/project-route";
+import { useDeleteProject } from "./project-detail/useDeleteProject";
+import { PROJECT_ICONS } from "../lib/project-icons";
+import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import {
   isProjectPluginTab,
   isProjectSettingsView,
@@ -257,6 +260,8 @@ export function ProjectDetail() {
       });
     },
   });
+
+  const deleteProject = useDeleteProject(projectLookupRef, resolvedCompanyId, lookupCompanyId);
 
   const uploadImage = useMutation({
     mutationFn: async (file: File) => {
@@ -704,6 +709,8 @@ export function ProjectDetail() {
             getFieldSaveState={(field) => fieldSaveStates[field] ?? "idle"}
             onArchive={(archived) => archiveProject.mutate(archived)}
             archivePending={archiveProject.isPending}
+            onDelete={(deleteFiles) => deleteProject.mutate(deleteFiles)}
+            deletePending={deleteProject.isPending}
           />
         </div>
       )}

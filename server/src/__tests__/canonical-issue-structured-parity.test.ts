@@ -63,7 +63,11 @@ describeEmbeddedPostgres(
     }, 60_000);
 
     afterAll(async () => {
-      await tempDb?.cleanup();
+      try {
+        await db?.$client.end({ timeout: 5 });
+      } finally {
+        await tempDb?.cleanup();
+      }
     });
 
     afterEach(async () => {

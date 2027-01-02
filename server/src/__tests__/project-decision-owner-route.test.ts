@@ -35,6 +35,7 @@ vi.mock("../telemetry.js", () => ({
 vi.mock("../services/index.js", () => ({
   accessService: () => mockAccessService,
   environmentService: () => mockEnvironmentService,
+  heartbeatService: () => ({ cancelRun: vi.fn(), waitForRunExecutionDrain: vi.fn() }),
   logActivity: mockLogActivity,
   projectService: () => mockProjectService,
   secretService: () => mockSecretService,
@@ -67,6 +68,7 @@ function registerModuleMocks() {
   vi.doMock("../services/index.js", () => ({
     accessService: () => mockAccessService,
     environmentService: () => mockEnvironmentService,
+    heartbeatService: () => ({ cancelRun: vi.fn(), waitForRunExecutionDrain: vi.fn() }),
     logActivity: mockLogActivity,
     projectService: () => mockProjectService,
     secretService: () => mockSecretService,

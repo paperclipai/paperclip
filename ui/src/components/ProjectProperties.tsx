@@ -50,6 +50,8 @@ import {
   AlertDialogTitle,
 } from "./ui/alert-dialog";
 
+import { Checkbox } from "@/components/ui/checkbox";
+
 export type ProjectPropertiesSection = "all" | "general" | "repositories";
 
 interface ProjectPropertiesProps {
@@ -62,6 +64,8 @@ interface ProjectPropertiesProps {
   getFieldSaveState?: (field: ProjectConfigFieldKey) => ProjectFieldSaveState;
   onArchive?: (archived: boolean) => void;
   archivePending?: boolean;
+  onDelete?: (deleteFiles: boolean) => void;
+  deletePending?: boolean;
 }
 
 export type ProjectFieldSaveState = "idle" | "saving" | "saved" | "error";
@@ -265,6 +269,69 @@ function ArchiveDangerZone({
   );
 }
 
+function DeleteDangerZone({
+  project,
+  onDelete,
+  deletePending,
+}: {
+  project: Project;
+  onDelete: (deleteFiles: boolean) => void;
+  deletePending?: boolean;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  const [deleteFiles, setDeleteFiles] = useState(false);
+
+  return (
+    <div className="flex flex-col gap-(--sz-12px) rounded-md border border-destructive/40 bg-destructive/5 p-(--sz-16px)">
+      <p className="text-sm text-muted-foreground">
+        Permanently delete this project and its database records. This cannot be undone.
+      </p>
+      {confirming ? (
+        <div className="flex flex-col gap-(--sz-12px)">
+          <label className="flex items-center gap-(--sz-8px) text-sm text-muted-foreground">
+            <Checkbox
+              checked={deleteFiles}
+              onCheckedChange={(checked) => setDeleteFiles(checked === true)}
+              disabled={deletePending}
+            />
+            Also delete Paperclip-managed project workspace files
+          </label>
+          <div className="flex items-center gap-(--sz-8px)">
+            <span className="text-sm text-destructive font-medium">
+              Delete &ldquo;{project.name}&rdquo; permanently?
+            </span>
+            <Button
+              size="sm"
+              variant="destructive"
+              onClick={() => onDelete(deleteFiles)}
+              disabled={deletePending}
+            >
+              {deletePending ? (
+                <><Loader2 className="size-(--sz-12px) animate-spin mr-(--sz-4px)" />Deleting...</>
+              ) : "Confirm delete"}
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                setConfirming(false);
+                setDeleteFiles(false);
+              }}
+              disabled={deletePending}
+            >
+              Cancel
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <Button size="sm" variant="destructive" onClick={() => setConfirming(true)}>
+          <Trash2 className="size-(--sz-12px) mr-(--sz-4px)" />Delete project
+        </Button>
+      )}
+    </div>
+  );
+}
+
 export function ProjectProperties({
   project,
   section = "all",
@@ -275,6 +342,8 @@ export function ProjectProperties({
   getFieldSaveState,
   onArchive,
   archivePending,
+  onDelete,
+  deletePending,
 }: ProjectPropertiesProps) {
   const showGeneral = section === "all" || section === "general";
   const showRepositories = section === "all" || section === "repositories";
@@ -702,13 +771,14 @@ export function ProjectProperties({
             <ProjectAccessMembers project={project} canManage={canManagePrivacy} />
           </SettingsSection>
 
-          {onArchive ? (
+          {onArchive || onDelete ? (
             <SettingsSection title="Danger zone" tone="danger">
-              <ArchiveDangerZone
-                project={project}
-                onArchive={onArchive}
-                archivePending={archivePending}
-              />
+              {onArchive && (
+                <ArchiveDangerZone project={project} onArchive={onArchive} archivePending={archivePending} />
+              )}
+              {onDelete && (
+                <DeleteDangerZone key={project.id} project={project} onDelete={onDelete} deletePending={deletePending} />
+              )}
             </SettingsSection>
           ) : null}
 
