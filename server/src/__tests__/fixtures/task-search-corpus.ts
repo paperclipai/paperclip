@@ -26,6 +26,8 @@ export const taskSearchCorpus = [
   { key: "path", title: "Fix foo_bar lookup" },
   { key: "path-decoy", title: "Fix fooXbar lookup" },
   { key: "unicode", title: "Réparer navigation mobile" },
+  { key: "cyrillic", title: "Баг: сброс состояния" },
+  { key: "cyrillic-short", title: "Баг в работе" },
   { key: "identifier-code", title: "Document heartbeat_run_events retention" },
   { key: "word", title: "Fix API authentication" },
   { key: "word-decoy", title: "Capistrano migration", description: "API details appear here.", comments: ["API is an incidental mention."] },
@@ -64,6 +66,9 @@ export const taskSearchCases: TaskSearchCase[] = [
   { name: "literal underscore", q: "foo_bar", relevant: { path: 3 }, first: "path", absent: ["path-decoy"] },
   { name: "code identifier", q: "heartbeat_run_events", relevant: { "identifier-code": 3 }, first: "identifier-code" },
   { name: "unicode", q: "réparer mobile", relevant: { unicode: 3 }, first: "unicode" },
+  { name: "cyrillic title", q: "Баг:", relevant: { cyrillic: 3 }, first: "cyrillic" },
+  { name: "cyrillic repeated spellings", q: "Баг: баг:", relevant: { cyrillic: 3 }, first: "cyrillic" },
+  { name: "cyrillic short term", q: "баг", relevant: { "cyrillic-short": 3 }, first: "cyrillic-short" },
   { name: "whole word title", q: "api", relevant: { word: 3, "mobile-api": 3, "word-decoy": 1 } },
   { name: "no result", q: "quasarxylophone", relevant: {} },
 ];
