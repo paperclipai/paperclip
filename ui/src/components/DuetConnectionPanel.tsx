@@ -4,6 +4,7 @@ import type { DotPairing, DuetConnection } from "@paperclipai/shared";
 import { useAccountIdentity } from "@/api/companies-query";
 import { duetInvitationsApi } from "@/api/duetInvitations";
 import { describeError } from "@/api/errors";
+import { agentConnectionLifecycleGuidance } from "@/lib/agent-connection-lifecycle";
 import { ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
 import { CLAUDE_CONNECTORS_URL, DUET_PICKUP_DESCRIPTION, DUET_PROMPT_AGENT, DUET_URL, duetPickupPrompt, duetVerificationPrompt } from "@/lib/duet-setup-prompt";
 import { queryKeys } from "@/lib/queryKeys";
@@ -154,9 +155,10 @@ export function DuetConnectionPanel({ companyId, agentId, userId, invite }: {
     {!data ? !state.error && <p role="status">Checking connection…</p>
       : !data.enabled ? <p role="status">Claude Duet is disabled. Ask an administrator to enable Claude Duet in experimental settings.</p>
       : pendingApproval ? <p role="status">Waiting for an administrator to approve this hire. Setup will continue after approval.</p>
-      : !data.canConfigureConnection ? <p role="status">{["terminated", "rejected"].includes(data.agentLifecycleState)
-        ? "This agent is unavailable. Invite another Duet to connect."
-        : "Resume this agent in Paperclip to continue setup."}</p>
+      : !data.canConfigureConnection ? <>
+        <p role="status">{agentConnectionLifecycleGuidance(data.agentLifecycleState)}</p>
+        {!invite && checkStatus}
+      </>
       : !data.resourceUrl ? <p role="alert">Ask your administrator to configure a public HTTPS address on port 443, then refresh this page.</p>
       : ready ? <>
         <p role="status" className="font-medium">Connector verified</p>
@@ -195,7 +197,7 @@ export function DuetConnectionPanel({ companyId, agentId, userId, invite }: {
     {!invite && <>
       <p className="text-xs text-muted-foreground">Claude hosts Duet and doesn’t report usage or costs. Stopping a run or revoking access in Paperclip cannot confirm that work stopped in Claude. Check {openDuet} for active work and approvals.</p>
       {data?.canManageBinding && binding && (confirmRevoke === binding.id ? <div className="space-y-2">
-        <p>{pending ? "Revoke this agent’s access and invalidate the pending code?" : "Revoke this agent’s access across your Claude account?"} To reconnect, sign in again through {connectors}.</p>
+        <p>{pending ? "Revoke this agent’s access and invalidate the pending code?" : "Revoke this agent’s access across your Claude account?"} {data.canConfigureConnection && <>To reconnect, sign in again through {connectors}.</>}</p>
         <div className="flex items-center justify-between gap-2">
           <Button type="button" variant="ghost" disabled={busy} onClick={() => setConfirmRevoke(null)}>Cancel</Button>
           <Button type="button" variant="destructive" disabled={busy} onClick={() => revoke.mutate(binding.id)}>Confirm revoke</Button>

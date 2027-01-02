@@ -81,6 +81,25 @@ describe("Muse connection settings", () => {
     return Array.from(document.querySelectorAll("button")).find(button => button.textContent === text)!;
   }
 
+  it.each([false, true])("explains termination and keeps Muse connection evidence with live=%s", async live => {
+    const terminal = { ...snapshot, agentStatus: "terminated", agentLifecycleState: "cleaning_up",
+      canConfigureConnection: false,
+      binding: live ? { ...snapshot.binding!, status: "ready", credentialState: "active",
+        cleanup: { ...snapshot.binding!.cleanup, pending: false, attestationEligible: false } } : snapshot.binding,
+    } satisfies MuseConnection;
+    connection.mockResolvedValue(terminal);
+    await act(async () => queryClient.invalidateQueries({ queryKey: ["muse-binding"] }));
+    await vi.waitFor(() => expect(host.textContent).toContain("Paperclip is cleaning up this agent"));
+    expect(host.textContent).toContain("Background reply verified");
+    expect(host.textContent).not.toContain("Resolve this agent’s setup or approval blocker");
+    expect(button("Connect Muse")).toBeUndefined();
+    expect(button("Repair connection")).toBeUndefined();
+    if (live) expect(button("Disconnect").disabled).toBe(false);
+    else expect(button("Record detector removal observation").disabled).toBe(false);
+    expect(button("Refresh").disabled).toBe(false);
+    expect(pair).not.toHaveBeenCalled();
+  });
+
   function input(label: string) {
     return host.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
   }
@@ -451,9 +470,10 @@ describe("Muse connection settings", () => {
 
     await act(async () => button("Refresh").click());
     await vi.waitFor(() => expect(button("Copy setup prompt")).toBeDefined());
-    connection.mockResolvedValue({ ...pending, canConfigureConnection: false });
+    connection.mockResolvedValue({ ...pending, agentStatus: "paused", agentLifecycleState: "paused", canConfigureConnection: false });
     await act(async () => button("Refresh").click());
-    await vi.waitFor(() => expect(button("Repair connection").disabled).toBe(true));
+    await vi.waitFor(() => expect(host.textContent).toContain("Resume this agent in Paperclip"));
+    expect(button("Repair connection")).toBeUndefined();
     expect(button("Copy setup prompt")).toBeUndefined();
     expect(pair).toHaveBeenCalledTimes(1);
   });
