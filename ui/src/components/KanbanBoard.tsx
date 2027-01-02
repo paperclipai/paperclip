@@ -26,13 +26,14 @@ import { Identity } from "./Identity";
 import type { Issue, IssueDisplayStatus, IssueStatus, Project } from "@paperclipai/shared";
 import { AlertTriangle } from "lucide-react";
 import { isSuccessfulRunHandoffRequired } from "../lib/successful-run-handoff";
-import { collectSubtreeLiveCounts } from "../lib/liveIssueIds";
+import { collectSubtreeLiveCounts, issueWaitingOf, type IssueWaiting } from "../lib/liveIssueIds";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "../lib/utils";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { brandChipBadge, issueStatusColor, issueStatusText } from "@/lib/status-colors";
 import { HorizontalScrollViewport } from "./HorizontalScrollViewport";
+import { AgentQueueWaitChip } from "./AgentQueueWait";
 
 export const KANBAN_BOARD_HIGH_VOLUME_THRESHOLD = 100;
 export const KANBAN_COLUMN_PAGE_SIZE_OPTIONS = [10, 25, 50] as const;
@@ -255,6 +256,7 @@ function KanbanColumn({
               agents={agents}
               project={issue.projectId ? projectById?.get(issue.projectId) : undefined}
               isLive={liveIssueIds?.has(issue.id)}
+              waiting={issueWaitingOf(liveIssueIds, issue.id)}
               subtreeLiveCount={subtreeLiveCounts?.get(issue.id) ?? 0}
               compact={compactCards}
               className={tone.card}
@@ -287,6 +289,7 @@ function KanbanCard({
   agents,
   project,
   isLive,
+  waiting,
   subtreeLiveCount = 0,
   isOverlay,
   compact = false,
@@ -296,6 +299,7 @@ function KanbanCard({
   agents?: Agent[];
   project?: Pick<Project, "name" | "color">;
   isLive?: boolean;
+  waiting?: IssueWaiting | null;
   subtreeLiveCount?: number;
   isOverlay?: boolean;
   compact?: boolean;
@@ -358,7 +362,7 @@ function KanbanCard({
               Next step
             </Badge>
           ) : null}
-          {isLive && (
+          {isLive && waiting ? <AgentQueueWaitChip queue={waiting.queue} /> : isLive && (
             <span className={`inline-flex shrink-0 items-center gap-1 text-(length:--text-nano) font-medium ${uiStyle("text-blue-600 dark:text-blue-400", "text-info")}`}>
               <span className="relative flex h-2 w-2">
                 <span className={`animate-pulse absolute inline-flex h-full w-full rounded-full ${uiStyle("bg-blue-400", "bg-interactive")} opacity-75`} />
@@ -455,7 +459,7 @@ export function KanbanBoard({
   );
 
   const subtreeLiveCounts = useMemo(
-    () => collectSubtreeLiveCounts(issues, liveIssueIds ?? new Set<string>()),
+    () => collectSubtreeLiveCounts(issues, liveIssueIds ?? new Set<string>(), { startedOnly: true }),
     [issues, liveIssueIds],
   );
 
@@ -524,6 +528,9 @@ export function KanbanBoard({
             issue={activeIssue}
             agents={agents}
             project={showProjects && activeIssue.projectId ? projectById?.get(activeIssue.projectId) : undefined}
+            isLive={liveIssueIds?.has(activeIssue.id)}
+            waiting={issueWaitingOf(liveIssueIds, activeIssue.id)}
+            subtreeLiveCount={subtreeLiveCounts.get(activeIssue.id)}
             isOverlay
             compact={compactCards}
           />
