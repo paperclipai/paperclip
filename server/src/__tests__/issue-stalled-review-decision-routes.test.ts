@@ -14,6 +14,7 @@ import {
   heartbeatRuns,
   issueApprovals,
   issueComments,
+  issueExecutionDecisions,
   issueInboxArchives,
   issueRecoveryActions,
   issueThreadInteractions,
@@ -51,6 +52,7 @@ describeEmbeddedPostgres("stalled review decision routes", () => {
     await db.delete(issueApprovals);
     await db.delete(approvals);
     await db.delete(issueComments);
+    await db.delete(issueExecutionDecisions);
     await db.delete(issueRecoveryActions);
     await db.delete(activityLog);
     await db.delete(heartbeatRuns);
@@ -585,6 +587,131 @@ describeEmbeddedPostgres("stalled review decision routes", () => {
         commentId: response.body.comment.id,
       },
     });
+  });
+
+  it("records an approved execution decision when a board approval closes a stalled pending stage", async () => {
+    const seeded = await seedCompany("SAP");
+    const issueId = await seedReview({
+      companyId: seeded.companyId,
+      assigneeAgentId: seeded.assigneeAgentId,
+      identifier: "SAP-1",
+    });
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, seeded.assigneeAgentId));
+    const stageId = randomUUID();
+    await db.update(issues).set({
+      executionPolicy: {
+        mode: "normal",
+        commentRequired: true,
+        stages: [{
+          id: stageId,
+          type: "review",
+          approvalsNeeded: 1,
+          participants: [{ id: randomUUID(), type: "agent", agentId: seeded.assigneeAgentId }],
+        }],
+      },
+      executionState: {
+        status: "pending",
+        currentStageId: stageId,
+        currentStageIndex: 0,
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: seeded.assigneeAgentId },
+        returnAssignee: { type: "agent", agentId: seeded.peerAgentId },
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+      },
+    }).where(eq(issues.id, issueId));
+
+    const response = await request(app(boardActor(seeded.companyId, seeded.memberUserId)))
+      .post(`/api/issues/${issueId}/stalled-review-decision`)
+      .send({ action: "approve", note: "Approved by the board." })
+      .expect(200);
+
+    expect(response.body).toMatchObject({ issue: { id: issueId, status: "done" } });
+    const decisions = await db
+      .select()
+      .from(issueExecutionDecisions)
+      .where(eq(issueExecutionDecisions.issueId, issueId));
+    expect(decisions).toHaveLength(1);
+    expect(decisions[0]).toMatchObject({
+      stageId,
+      stageType: "review",
+      actorAgentId: null,
+      actorUserId: seeded.memberUserId,
+      outcome: "approved",
+      body: "Approved by the board.",
+    });
+    const [persisted] = await db
+      .select({ executionState: issues.executionState })
+      .from(issues)
+      .where(eq(issues.id, issueId));
+    expect(persisted?.executionState).toMatchObject({
+      status: "completed",
+      currentStageId: null,
+      completedStageIds: [stageId],
+      lastDecisionId: decisions[0]?.id,
+      lastDecisionOutcome: "approved",
+    });
+  });
+
+  it("leaves the execution state alone when an approval closes an earlier stage of a two-stage policy", async () => {
+    const seeded = await seedCompany("SAQ");
+    const issueId = await seedReview({
+      companyId: seeded.companyId,
+      assigneeAgentId: seeded.assigneeAgentId,
+      identifier: "SAQ-1",
+    });
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, seeded.assigneeAgentId));
+    const firstStageId = randomUUID();
+    const secondStageId = randomUUID();
+    const executionState = {
+      status: "pending",
+      currentStageId: firstStageId,
+      currentStageIndex: 0,
+      currentStageType: "review",
+      currentParticipant: { type: "agent", agentId: seeded.assigneeAgentId },
+      returnAssignee: { type: "agent", agentId: seeded.peerAgentId },
+      completedStageIds: [],
+      lastDecisionId: null,
+      lastDecisionOutcome: null,
+    };
+    await db.update(issues).set({
+      executionPolicy: {
+        mode: "normal",
+        commentRequired: true,
+        stages: [
+          {
+            id: firstStageId,
+            type: "review",
+            approvalsNeeded: 1,
+            participants: [{ id: randomUUID(), type: "agent", agentId: seeded.assigneeAgentId }],
+          },
+          {
+            id: secondStageId,
+            type: "approval",
+            approvalsNeeded: 1,
+            participants: [{ id: randomUUID(), type: "user", userId: seeded.memberUserId }],
+          },
+        ],
+      },
+      executionState,
+    }).where(eq(issues.id, issueId));
+
+    await request(app(boardActor(seeded.companyId, seeded.memberUserId)))
+      .post(`/api/issues/${issueId}/stalled-review-decision`)
+      .send({ action: "approve", note: "Approved by the board." })
+      .expect(200);
+
+    const decisions = await db
+      .select()
+      .from(issueExecutionDecisions)
+      .where(eq(issueExecutionDecisions.issueId, issueId));
+    expect(decisions).toHaveLength(0);
+    const [persisted] = await db
+      .select({ executionState: issues.executionState })
+      .from(issues)
+      .where(eq(issues.id, issueId));
+    expect(persisted?.executionState).toMatchObject(executionState);
   });
 
   it("rejects stale or covered reviews and serializes concurrent decisions", async () => {

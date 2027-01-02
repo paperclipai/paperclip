@@ -1307,6 +1307,29 @@ export function applyIssueExecutionPolicyTransition(input: TransitionInput): Tra
   return stageResult;
 }
 
+export function buildStalledApprovalExecution(input: {
+  issue: IssueLike;
+  body: string;
+}): {
+  decisionId: string;
+  executionState: Record<string, unknown>;
+  decision: Pick<IssueExecutionDecision, "stageId" | "stageType" | "outcome" | "body">;
+} | null {
+  const policy = normalizeIssueExecutionPolicy(input.issue.executionPolicy);
+  const previous = parseIssueExecutionState(input.issue.executionState);
+  if (!policy || previous?.status !== PENDING_STATUS) return null;
+  const stage = findStageById(policy, previous.currentStageId);
+  if (!stage) return null;
+  const completedState = buildCompletedState(previous, stage);
+  if (nextPendingStageAfter(policy, stage, completedState)) return null;
+  const decisionId = randomUUID();
+  return {
+    decisionId,
+    executionState: { ...completedState, lastDecisionId: decisionId },
+    decision: { stageId: stage.id, stageType: stage.type, outcome: "approved", body: input.body },
+  };
+}
+
 /** Status decision reason when verified native work enters a configured review stage. */
 export const COMPLETION_REVIEW_STAGE_REASON = "execution_stage_review_required";
 /** Status decision reason when the configured review policy refuses the completion, as the route would. */
