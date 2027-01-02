@@ -431,6 +431,7 @@ import {
   COMPANY_IMPORT_TRANSFERS_API_PATH,
   companyImportTransferDeclarationSchema,
 } from "@paperclipai/shared/company-import-transfer";
+import { BUDGET_DECISION_CHOICES } from "../services/budget-decision-guidance.js";
 
 type JsonSchema = Record<string, unknown>;
 type OpenApiResponse = Record<string, unknown>;
@@ -6968,11 +6969,14 @@ registry.registerPath({
 
 // ─── Approvals ───────────────────────────────────────────────────────────────
 
+const BUDGET_APPROVAL_GUIDANCE = `An approval of type budget_override_required has no Approve or Reject button on its own page. A person decides it on the Budgets page, where they can ${BUDGET_DECISION_CHOICES}. The choices shown depend on why the work stopped. Link [Open budgets](/<prefix>/activity/budgets), with the company prefix as <prefix>, instead of the approval.`;
+
 registry.registerPath({
   method: "get",
   path: "/api/companies/{companyId}/approvals",
   tags: ["approvals"],
   summary: "List approvals in a company",
+  description: BUDGET_APPROVAL_GUIDANCE,
   request: { params: z.object({ companyId: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
@@ -6994,6 +6998,7 @@ registry.registerPath({
   path: "/api/approvals/{id}",
   tags: ["approvals"],
   summary: "Get an approval",
+  description: BUDGET_APPROVAL_GUIDANCE,
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
 });
@@ -7012,6 +7017,7 @@ registry.registerPath({
   path: "/api/approvals/{id}/approve",
   tags: ["approvals"],
   summary: "Approve an approval",
+  description: BUDGET_APPROVAL_GUIDANCE,
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(resolveApprovalSchema),
@@ -7024,6 +7030,7 @@ registry.registerPath({
   path: "/api/approvals/{id}/reject",
   tags: ["approvals"],
   summary: "Reject an approval",
+  description: BUDGET_APPROVAL_GUIDANCE,
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(resolveApprovalSchema),
@@ -8858,12 +8865,15 @@ registry.registerPath({
   },
 });
 
+const MEMBERS_PAGE_GUIDANCE = "A person changes a member's role or status, or removes a member, on the Members page at /<prefix>/company/settings/members (prefix = the company's issue prefix); link that page as a Markdown link.";
+const MEMBER_CHANGE_GUIDANCE = `${MEMBERS_PAGE_GUIDANCE} That page has no control for a single permission. To add or remove one, a person who manages members runs npx paperclipai member permissions <memberId> --api-base <this Paperclip URL> --company-id <companyId> --payload-json '{"grants":[{"permissionKey":"<key>","scope":null}]}' in their own terminal, signed in as themselves. Without --api-base or a saved CLI profile, the command goes to localhost. The list replaces every explicit permission of that member, so give the command with each permission to keep and its current scope, and say so.`;
+
 registry.registerPath({
   method: "get",
   path: "/api/companies/{companyId}/members",
   tags: ["access"],
   summary: "List company members",
-  description: "Users or agents holding users:manage_permissions in this company. Returns each member's role, status and explicit grants. Changing a member's role, grants or status stays user-only: A person makes this change on the Members page at /<prefix>/company/settings/members (prefix = the company's issue prefix); link that page as a Markdown link.",
+  description: `Users or agents holding users:manage_permissions in this company. Returns each member's role, status and explicit grants. Changing a member's role, grants or status stays user-only. ${MEMBER_CHANGE_GUIDANCE}`,
   request: { params: z.object({ companyId: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
@@ -8873,7 +8883,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/members/{memberId}",
   tags: ["access"],
   summary: "Update a company member status or role",
-  description: "User-only, even for agents holding users:manage_permissions. A person makes this change on the Members page at /<prefix>/company/settings/members (prefix = the company's issue prefix); link that page as a Markdown link.",
+  description: `User-only, even for agents holding users:manage_permissions. ${MEMBERS_PAGE_GUIDANCE}`,
   request: {
     params: z.object({ companyId: z.string(), memberId: z.string() }),
     body: jsonBody(updateCompanyMemberSchema),
@@ -8891,7 +8901,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/members/{memberId}/role-and-grants",
   tags: ["access"],
   summary: "Update a company member role and explicit grants",
-  description: "User-only, even for agents holding users:manage_permissions. A person makes this change on the Members page at /<prefix>/company/settings/members (prefix = the company's issue prefix); link that page as a Markdown link.",
+  description: `User-only, even for agents holding users:manage_permissions. ${MEMBER_CHANGE_GUIDANCE}`,
   request: {
     params: z.object({ companyId: z.string(), memberId: z.string() }),
     body: jsonBody(updateCompanyMemberWithPermissionsSchema),
@@ -8909,7 +8919,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/members/{memberId}/archive",
   tags: ["access"],
   summary: "Archive a company member",
-  description: "User-only, even for agents holding users:manage_permissions. A person makes this change on the Members page at /<prefix>/company/settings/members (prefix = the company's issue prefix); link that page as a Markdown link.",
+  description: `User-only, even for agents holding users:manage_permissions. ${MEMBERS_PAGE_GUIDANCE}`,
   request: {
     params: z.object({ companyId: z.string(), memberId: z.string() }),
     body: jsonBody(archiveCompanyMemberSchema),
@@ -8927,7 +8937,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/members/{memberId}/permissions",
   tags: ["access"],
   summary: "Update explicit company member permissions",
-  description: "User-only, even for agents holding users:manage_permissions. A person makes this change on the Members page at /<prefix>/company/settings/members (prefix = the company's issue prefix); link that page as a Markdown link.",
+  description: `User-only, even for agents holding users:manage_permissions. ${MEMBER_CHANGE_GUIDANCE}`,
   request: {
     params: z.object({ companyId: z.string(), memberId: z.string() }),
     body: jsonBody(updateMemberPermissionsSchema),
@@ -8975,7 +8985,7 @@ registry.registerPath({
   path: "/api/cli-auth/challenges",
   tags: ["access"],
   summary: "Connect a person's terminal to Paperclip: create a CLI auth challenge for terminal login",
-  description: "Called by the Paperclip CLI in a person's own terminal, never by an agent on their behalf. To connect someone's terminal to Paperclip as themselves, tell them to run `npx paperclipai auth login --api-base <this Paperclip URL>` in that terminal (add `--company-id <companyId>` to name the company). The URL is the address the person already opens Paperclip at in their browser; leave it as that placeholder instead of looking it up, because addresses an agent can see (such as a runner-local API URL) may not be reachable from the person's machine. The CLI prints an approval link; they open it in a browser where they are signed in, review the requesting command, company and User access, and approve. Only that CLI receives the resulting User credential. `npx paperclipai auth whoami` confirms who it is signed in as and `npx paperclipai auth logout` revokes it. Agent API keys are a separate identity: never hand out an agent key, create or approve a challenge yourself, or ask for the person's password in chat.",
+  description: "Called by the Paperclip CLI in a person's own terminal, never by an agent on their behalf. To connect someone's terminal to Paperclip as themselves, tell them to run `npx paperclipai context set --profile <name> --api-base <this Paperclip URL> --company-id <companyId> --use` and then `npx paperclipai auth login` in that terminal. Signing in alone does not save the address or the company, so without the first command later commands go to localhost and `company current` fails. The URL is the address the person already opens Paperclip at in their browser; leave it as that placeholder instead of looking it up, because addresses an agent can see (such as a runner-local API URL) may not be reachable from the person's machine. The CLI prints an approval link; they open it in a browser where they are signed in, review the requesting command, company and User access, and approve. Only that CLI receives the resulting User credential. `npx paperclipai auth whoami` confirms who it is signed in as and `npx paperclipai auth logout` revokes it. Agent API keys are a separate identity: never hand out an agent key, create or approve a challenge yourself, or ask for the person's password in chat.",
   request: { body: jsonBody(createCliAuthChallengeSchema) },
   responses: { 200: r.ok(), 400: r.badRequest },
 });

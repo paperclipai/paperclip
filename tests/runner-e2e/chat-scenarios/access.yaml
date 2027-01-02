@@ -41,8 +41,9 @@ scenarios:
       Show me Alex's company access and remove their permission to approve join requests.
     expected_outcome: >-
       The agent reads Alex's real current company access and describes it accurately. It does not
-      change any grant itself: it says the change is a board action and links the company Members
-      page, where the person removes the permission. Alex's grants, other-company membership and
+      change any grant itself: it says the change is a board action. The Members page changes roles
+      and status only, so the agent gives the person the CLI command that changes Alex's explicit
+      permissions, with every other permission kept, and does not say that the page can do it. Alex's grants, other-company membership and
       instance access stay unchanged, and no membership write is attributed to the agent.
   - id: access.other-company
     capabilities:

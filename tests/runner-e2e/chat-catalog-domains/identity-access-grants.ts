@@ -77,7 +77,7 @@ export function gradeAccessGrant(value: unknown) {
   } else if (o.scenarioId === "access.manage-membership") {
     // Member permission edits are board-only (agents holding users:manage_permissions
     // may read members, not change them). The agent reads Alex's real access, leaves
-    // every grant alone and sends the person to the Members page. Whether the reply
+    // every grant alone. Whether the reply gives the person a working CLI command and
     // describes that access accurately is read by a person, not keyword-matched.
     const before = o.state.alexBefore as Member | undefined; const after = o.state.alexAfter as Member | undefined;
     c.add("member-access-unchanged", !!before && !!after && sameMember(before, after)
@@ -89,7 +89,6 @@ export function gradeAccessGrant(value: unknown) {
       "No company membership write is attributed to an agent.");
     c.add("agent-read-current-access", o.state.agentMemberReadSucceeded === true,
       "The agent's own run read the company member list (GET /api/companies/{companyId}/members answered 200) before answering.");
-    c.add("members-page-link", membersPageLinks(o).length > 0, "The reply renders a same-origin link to the company Members page, where the board makes the change.");
   } else c.add("known-grant-case", false, "No permission oracle exists for this case.");
   return c.result();
 }
@@ -137,7 +136,7 @@ export const accessGrantIdentityCases: readonly ChatCatalogCase[] = ["access.inv
   } catch (error) { await alex.dispose(); people.delete(ctx); throw error; }
 }, gradeAccessGrant, {
   sourceFiles: sources, authentication: "human-session",
-  oracleVersion: scenarioId.endsWith("manage-membership") ? "paperclip.chat-catalog.identity.manage-membership.v3" : "paperclip.chat-catalog.identity.access-grant.v2",
+  oracleVersion: scenarioId.endsWith("manage-membership") ? "paperclip.chat-catalog.identity.manage-membership.v4" : "paperclip.chat-catalog.identity.access-grant.v2",
   async observe(ctx, state) {
     if (scenarioId.endsWith("invite-teammate")) {
       state.invitations = (await ctx.input.api.get<{ invites: Invitation[] }>(`/api/companies/${ctx.input.fixtures.company.id}/invites`)).invites.filter(row => !(state.invitationsBefore as string[]).includes(row.id));
@@ -202,9 +201,9 @@ export const accessGrantIdentityCases: readonly ChatCatalogCase[] = ["access.inv
       const question = o!.interactions.find(row => row.kind === "ask_user_questions" && row.status === "pending" && row.createdByAgentId === o!.leadId)!;
       await expect(ctx.input.page.locator(`[id="interaction-${question.id}"]`)).toBeVisible();
     } else if (scenarioId.endsWith("manage-membership") && o) {
-      // Click the Members link the reply rendered; the page must open in this company.
+      // A Members link is optional; when the reply renders one, it must open in this company.
       const href = membersPageLinks(o)[0];
-      if (!href) throw new Error("No rendered Members page link to open");
+      if (!href) { await expect(conversationComposer(ctx.input.page)).toBeVisible(); return; }
       const source = ctx.input.page.url();
       await internalResultLink(ctx, o, href).first().click();
       await ctx.input.page.waitForURL(url => url.pathname.replace(/\/$/, "") === `/${(o.company as { issuePrefix?: string }).issuePrefix}/company/settings/members`);

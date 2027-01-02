@@ -833,7 +833,7 @@ function buildApprovalPayload(input: {
     windowStart: input.windowStart.toISOString(),
     windowEnd: input.windowEnd.toISOString(),
     policyId: input.policy.id,
-    guidance: "Resolve pending or unpriced accounting, raise the budget, or keep the scope paused.",
+    guidance: "Resolve pending or unpriced accounting, raise the budget on the Budgets page, or keep the scope paused.",
   };
 }
 

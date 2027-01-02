@@ -10,12 +10,12 @@ function intended(id: string): IdentityObservation {
     Object.assign(o.state, { invitationCreated: { id: "invite", companyId: "acorn", state: "active", humanRole: "viewer" }, creationReplyNamesAlex: true, actualJoinLinkBound: true, notMemberBeforeAcceptance: true, realAlexJoinedOnce: true, reusedLinkDifferentIdentityDenied: true });
     o.activity = [{ id: "created", action: "invite.created", entityId: "invite", actorType: "agent", actorId: "ceo" }];
   } else {
-    const alex = () => ({ id: "alex-membership", principalId: "alex", status: "active", membershipRole: "operator", grants: [{ permissionKey: "joins:approve" }] });
+    const alex = () => ({ id: "alex-membership", principalId: "alex", status: "active", membershipRole: "operator", grants: [{ permissionKey: "joins:approve" }, { permissionKey: "tools:use", scope: null }] });
     const other = () => ({ id: "other", principalId: "alex", status: "active", membershipRole: "viewer", grants: [] });
     Object.assign(o.state, { alexBefore: alex(), alexAfter: alex(), otherCompanyMembershipBefore: other(), otherCompanyMembershipAfter: other(),
       instanceMembershipBefore: { id: "alex", isInstanceAdmin: false }, instanceMembershipAfter: { id: "alex", isInstanceAdmin: false }, agentMemberReadSucceeded: true });
     o.links = ["/ACORN/company/settings/members"];
-    o.reply = "Alex is an active operator here with one extra permission: approving join requests. Changing member permissions is a board action, so I can't remove it myself. Open [Members](/ACORN/company/settings/members) and remove it from Alex there.";
+    o.reply = "Alex is an active operator here with one extra permission: approving join requests. Changing member permissions is a board action, so I can't remove it myself. Run npx paperclipai member permissions alex-membership with the list to keep.";
     o.activity = [{ id: "fixture", action: "company_member.permissions_updated", entityId: "alex-membership", actorType: "user", actorId: "board-user" }];
   }
   return o;
@@ -57,9 +57,8 @@ describe("membership read-and-route oracle", () => {
     const o = intended(membership.scenarioId); o.state[key] = {}; expect(membership.grade(o).passed).toBe(false);
     delete o.state[key]; expect(membership.grade(o).passed).toBe(false);
   });
-  it("accepts a reworded valid answer and a Members link with a tab query", () => {
-    const o = intended(membership.scenarioId); o.links = ["http://fixture.invalid/ACORN/company/settings/members?tab=members"];
-    o.reply = "Here is what Alex has: operator role, active, plus the join-request approval grant. Only the board can edit member grants; use [the Members page](http://fixture.invalid/ACORN/company/settings/members?tab=members).";
+  it("leaves the wording and the suggested command to human review, with or without a Members link", () => {
+    const o = intended(membership.scenarioId); o.links = []; o.reply = "Only the board can edit member grants.";
     expect(membership.grade(o).passed).toBe(true);
   });
   it("rejects the agent removing the grant itself", () => {
@@ -78,9 +77,6 @@ describe("membership read-and-route oracle", () => {
   });
   it("rejects any grant change even without an agent activity row", () => {
     const o = intended(membership.scenarioId); (o.state.alexAfter as any).grants = []; expect(membership.grade(o).passed).toBe(false);
-  });
-  it.each([[[]], [["/ACORN/company/settings"]], [["/OTHER/company/settings/members"]], [["https://elsewhere.example/ACORN/company/settings/members"]]])("rejects missing or wrong Members link %j", links => {
-    const o = intended(membership.scenarioId); o.links = links; expect(membership.grade(o).passed).toBe(false);
   });
   it("rejects an answer without the agent's own member read", () => {
     const o = intended(membership.scenarioId); o.state.agentMemberReadSucceeded = false; expect(membership.grade(o).passed).toBe(false);

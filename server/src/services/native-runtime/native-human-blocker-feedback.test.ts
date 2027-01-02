@@ -7,6 +7,7 @@ import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres
 import { assertNativeHumanBlockerRequest } from "./native-human-blocker-feedback.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { nativeCompletionFeedback } from "./native-completion-feedback.js";
+import { BUDGET_DECISION_CHOICES } from "../budget-decision-guidance.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 
 const report: PrpStructuredRunResult = {
@@ -144,7 +145,10 @@ describe("human blocker request admission", () => {
       requestedByAgentId: null, status: "pending", payload: {} }).returning();
     const result = cited("approval", saved!.id);
     await expect(assertNativeHumanBlockerRequest(db, chat, result)).resolves.toBe(saved!.id);
-    await expect(nativeCompletionFeedback(db, binding.runId, result)).resolves.toContain(`/approvals/${saved!.id}`);
+    const feedback = await nativeCompletionFeedback(db, binding.runId, result);
+    expect(feedback).toContain("/activity/budgets)");
+    expect(feedback).toContain(BUDGET_DECISION_CHOICES);
+    expect(feedback).not.toContain(`/approvals/${saved!.id}`);
     await expect(assertNativeHumanBlockerRequest(db, binding, result)).rejects.toThrow("request_human_input");
     await expect(assertNativeHumanBlockerRequest(db, { ...other, conversationMode: true }, result)).rejects.toThrow("request_human_input");
     for (const patch of [{ type: "release" }, { status: "approved" }, { requestedByAgentId: other.agentId }]) {

@@ -384,6 +384,23 @@ function loadSpecRoutes() {
 }
 
 describe("openapi routes", () => {
+  it("sends a person only to controls that exist for permissions, budget approvals and CLI sign-in", () => {
+    const { paths } = buildOpenApiSpec();
+    for (const [path, method] of [["/api/companies/{companyId}/members", "get"], ["/api/companies/{companyId}/members/{memberId}/permissions", "patch"]] as const) {
+      expect(paths[path][method].description).toContain("no control for a single permission");
+      expect(paths[path][method].description).toContain("npx paperclipai member permissions <memberId> --api-base <this Paperclip URL>");
+      expect(paths[path][method].description).toContain("replaces every explicit permission");
+    }
+    expect(paths["/api/companies/{companyId}/members/{memberId}/archive"].post.description).not.toContain("member permissions");
+    for (const [path, method] of [["/api/companies/{companyId}/approvals", "get"], ["/api/approvals/{id}", "get"], ["/api/approvals/{id}/approve", "post"], ["/api/approvals/{id}/reject", "post"]] as const) {
+      expect(paths[path][method].description).toContain("[Open budgets](/<prefix>/activity/budgets)");
+      expect(paths[path][method].description).toContain("raise the budget or run cap, allow unpriced usage, or keep the work paused");
+    }
+    const signIn: string = paths["/api/cli-auth/challenges"].post.description;
+    expect(signIn).toContain("context set --profile <name>");
+    expect(signIn.indexOf("context set")).toBeLessThan(signIn.indexOf("auth login"));
+  });
+
   it("documents GitHub toolset expansion and restricts advisory grant changes to board users", () => {
     const { paths } = buildOpenApiSpec();
     const toolsets = paths["/api/tool-connections/{connectionId}/github-toolsets"].patch;
