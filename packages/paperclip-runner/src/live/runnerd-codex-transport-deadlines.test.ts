@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import * as durableControlPlane from "../control-plane/durable-prp-control-plane.js";
 import {
   createCapabilityRunnerdCodexTransport,
@@ -113,6 +113,7 @@ async function withUnprovableLiveness<T>(run: (unprove: () => void) => Promise<T
       }) as typeof core.queueCommand;
       return core;
     } as unknown as typeof OriginalCore);
+  onTestFinished(() => coreSpy.mockRestore());
   try {
     return await run(() => { unproven = true; });
   } finally {

@@ -4,7 +4,7 @@
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { NativeSessionCloseUnrecoverableError } from "../contracts/native-session-backend.js";
 import { DurablePrpControlPlane } from "../control-plane/durable-prp-control-plane.js";
 import * as durableControlPlane from "../control-plane/durable-prp-control-plane.js";
@@ -33,6 +33,7 @@ it.each([false, true])("refuses a terminal call decided before earlier results w
     callbacks = options;
     return core = new OriginalCore(options);
   });
+  onTestFinished(() => coreSpy.mockRestore());
   const bundle = createCapabilityRunnerdCodexTransport({
     runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodex,
     codexArgs: fakeCodexArgs(stateDirectory), stateDirectory,
@@ -89,6 +90,7 @@ it("refuses a terminal call that arrives before a held call's result (restart ch
     callbacks = options;
     return core = new OriginalCore(options);
   });
+  onTestFinished(() => coreSpy.mockRestore());
   const bundle = createCapabilityRunnerdCodexTransport({
     runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodex,
     codexArgs: fakeCodexArgs(stateDirectory), stateDirectory,
@@ -131,6 +133,7 @@ it("refuses a finish once for a returned call that never reaches the agent, then
     callbacks = options;
     return core = new OriginalCore(options);
   });
+  onTestFinished(() => coreSpy.mockRestore());
   const bundle = createCapabilityRunnerdCodexTransport({
     runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodex,
     codexArgs: fakeCodexArgs(stateDirectory), stateDirectory,
@@ -174,6 +177,7 @@ it("answers a held call before starting the next turn (restart chaos t101)", asy
   const coreSpy = vi.spyOn(durableControlPlane, "DurablePrpControlPlane").mockImplementation(function (options) {
     return core = new OriginalCore(options);
   });
+  onTestFinished(() => coreSpy.mockRestore());
   const order: string[] = [];
   const recovered = vi.fn(async (call: { callId: string }) => {
     order.push(`recover:${call.callId}`);

@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import * as durableControlPlane from "../control-plane/durable-prp-control-plane.js";
 import type { DurablePrpControlPlane } from "../control-plane/durable-prp-control-plane.js";
 import { recoverToolCallback, TOOL_CALLBACK_INTERRUPTED_CODE } from "../control-plane/orphaned-tool-callback.js";
@@ -73,6 +73,7 @@ it.each(["dispatched to its handler", "still before dispatch"] as const)("settle
     }
     return new OriginalCore(coreOptions);
   });
+  onTestFinished(() => coreSpy.mockRestore());
   const first = createCapabilityRunnerdCodexTransport(options);
   first.transport.setServerRequestHandler(() => {
     reached();
@@ -164,6 +165,7 @@ it("still settles a call stopped before dispatch as not dispatched when the cont
     }
     return new OriginalCore(coreOptions);
   });
+  onTestFinished(() => coreSpy.mockRestore());
   const bundle = createCapabilityRunnerdCodexTransport({
     runnerBinary: defaultCapabilityRunnerdBinary(),
     codexCommand: fakeCodex,
