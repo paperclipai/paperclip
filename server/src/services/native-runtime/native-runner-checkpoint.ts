@@ -728,7 +728,7 @@ export async function registerNativeRunnerCheckpoint(input: {
     }
   }
   if (input.authority.store.state.identity.runId === input.binding.runId) {
-    await input.authority.flushCheckpoint();
+    await input.authority.flushCheckpointOnRegistration();
   }
 }
 
