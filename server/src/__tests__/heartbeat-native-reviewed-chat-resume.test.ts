@@ -302,6 +302,10 @@ describeEmbeddedPostgres("heartbeat native reviewed chat resume wait", () => {
       run: { id: f.runId, companyId }, error: retryableErr, schedule, record,
     })).toBe("not_applicable");
 
+    const expectedBackoffMs = [30_000, 30_000, 45_000, 60_000, 60_000, 60_000];
+    expect(PLUGIN_TASK_CLEANUP_RESUME_MAX_DEFERRALS).toBe(expectedBackoffMs.length);
+    expect(PLUGIN_TASK_CLEANUP_RESUME_RETRY_MS).toBe(expectedBackoffMs[0]);
+
     let claimNow = new Date();
     for (let cycle = 1; cycle <= PLUGIN_TASK_CLEANUP_RESUME_MAX_DEFERRALS; cycle++) {
       const [claim] = await claimNativeSessionResumptions({ db, runnerInstanceId: "fixture-runner", runIds: [f.runId], now: claimNow });
@@ -321,7 +325,10 @@ describeEmbeddedPostgres("heartbeat native reviewed chat resume wait", () => {
       expect(coordinator).toMatchObject({ phase: "retryable_failure", leaseOwner: null, resultId: null,
         failureCode: NATIVE_PLUGIN_TASK_CLEANUP_WAIT,
         failureDetail: expect.objectContaining({ recoveryMode: "bootstrap_retry", providerSessionEstablished: false }) });
-      expect(coordinator!.nextAttemptAt!.getTime() - started).toBeGreaterThanOrEqual(PLUGIN_TASK_CLEANUP_RESUME_RETRY_MS - 100);
+      const expectedDelayMs = expectedBackoffMs[cycle - 1]!;
+      const observedDelayMs = coordinator!.nextAttemptAt!.getTime() - started;
+      expect(observedDelayMs).toBeGreaterThanOrEqual(expectedDelayMs - 100);
+      expect(observedDelayMs).toBeLessThan(expectedDelayMs + 5_000);
       claimNow = coordinator!.nextAttemptAt!;
     }
 

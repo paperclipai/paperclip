@@ -31,6 +31,7 @@ import {
   type PluginFreshWorkspace,
 } from "@paperclipai/plugin-sdk";
 import { callWorkspaceProvider } from "./plugin-workspace-preparation.js";
+import { SUPERSEDED_REUSABLE_SANDBOX_KEY } from "./environment-lease-handoff.js";
 import { findWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { withPluginWorkspaceReplay } from "./plugin-workspace-replay-context.js";
 import { pluginRegistryService } from "./plugin-registry.js";
@@ -866,21 +867,73 @@ export async function resolvePluginWorkspaceFinalization(db: Db, workspace: Work
     driver.sessionHandoffVersion === 1).map(driver => driver.driverKey));
   let taskLease: TaskPlacement | undefined;
   if (context.taskLease === undefined && portableDrivers.size > 0) {
-    const leases = await db.select().from(environmentLeases).where(and(
-      eq(environmentLeases.companyId, workspace.companyId),
-      eq(environmentLeases.executionWorkspaceId, workspace.id),
-      eq(environmentLeases.heartbeatRunId, context.runId),
-      eq(environmentLeases.status, "active"),
-    ));
-    const placements = leases.flatMap(lease => {
+    const leases = await db
+      .select()
+      .from(environmentLeases)
+      .where(
+        and(
+          eq(environmentLeases.companyId, workspace.companyId),
+          eq(environmentLeases.executionWorkspaceId, workspace.id),
+          eq(environmentLeases.heartbeatRunId, context.runId),
+        ),
+      )
+      .orderBy(desc(environmentLeases.createdAt), desc(environmentLeases.updatedAt));
+    const candidates = leases.flatMap((lease) => {
       const driverKey = lease.metadata?.driverKey;
-      return lease.metadata?.pluginId === binding.pluginId && lease.metadata?.agentId === context.agentId &&
-        lease.metadata?.runnerTaskLease === true && lease.environmentId && lease.providerLeaseId &&
-        typeof driverKey === "string" && portableDrivers.has(driverKey)
-        ? [{ driverKey, environmentId: lease.environmentId, providerLeaseId: lease.providerLeaseId }] : [];
+      const superseded =
+        lease.metadata?.portableTaskSuccessor !== undefined ||
+        lease.metadata?.reusableLeaseSuccessor !== undefined ||
+        lease.metadata?.[SUPERSEDED_REUSABLE_SANDBOX_KEY] !== undefined;
+      return lease.metadata?.pluginId === binding.pluginId &&
+        lease.metadata?.agentId === context.agentId &&
+        lease.metadata?.runnerTaskLease === true &&
+        lease.environmentId &&
+        lease.providerLeaseId &&
+        typeof driverKey === "string" &&
+        portableDrivers.has(driverKey)
+        ? [{
+            status: lease.status,
+            superseded,
+            dispatched: lease.metadata?.runnerTaskDispatched === true,
+            placement: {
+              driverKey,
+              environmentId: lease.environmentId,
+              providerLeaseId: lease.providerLeaseId,
+            },
+          }]
+        : [];
     });
-    if (placements.length > 1) throw conflict("Workspace Launcher placement is ambiguous");
-    taskLease = placements[0];
+    const uniquePlacements = (items: Array<{ placement: TaskPlacement }>): TaskPlacement[] => {
+      const seen = new Set<string>();
+      const unique: TaskPlacement[] = [];
+      for (const { placement } of items) {
+        const key = `${placement.environmentId}\0${placement.driverKey}\0${placement.providerLeaseId}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        unique.push(placement);
+      }
+      return unique;
+    };
+    const activeRows = candidates.filter((candidate) => candidate.status === "active");
+    if (activeRows.length > 1) throw conflict("Workspace Launcher placement is ambiguous");
+    if (activeRows.length === 1) {
+      taskLease = activeRows[0]!.placement;
+    } else {
+      const fallbackCandidates = candidates.filter(
+        (candidate) => candidate.status !== "failed" && !candidate.superseded,
+      );
+      const dispatchedPlacements = uniquePlacements(
+        fallbackCandidates.filter((candidate) => candidate.dispatched),
+      );
+      const selectedPlacements =
+        dispatchedPlacements.length > 0
+          ? dispatchedPlacements
+          : uniquePlacements(fallbackCandidates);
+      if (selectedPlacements.length > 1) {
+        throw conflict("Workspace Launcher placement is ambiguous");
+      }
+      taskLease = selectedPlacements[0];
+    }
   }
   const environment = selected.manifestJson.workspaceProvider?.workspaceEnvironmentVersion === 1
     ? await resolvePluginWorkspaceFinalizationEnvironment(db, workspace, context.runId, context.environment)

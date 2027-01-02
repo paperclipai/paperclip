@@ -45,6 +45,31 @@ function readString(value: unknown) {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
+function isFailedBeforeSaveCommitCause(cause: string | null): boolean {
+  return Boolean(
+    cause &&
+      /^plugin_workspace_inspection_failed: kind=(?:provider(?:\s+reason=[a-z_]+)?|worker_unavailable)$/.test(
+        cause,
+      ),
+  );
+}
+
+function canSafelyResolveMissingFinalizationTaskLease(input: {
+  priorOperations: Array<{ status: string; metadata?: Record<string, unknown> | null }>;
+  coordinatorFailureDetail: unknown;
+}): boolean {
+  if (input.priorOperations.length === 0) return true;
+  return input.priorOperations.every((operation, index) => {
+    if (operation.status !== "failed") return false;
+    const operationCause = readString(record(record(operation.metadata).workspaceSync).cause);
+    const coordinatorCause =
+      index === 0 && input.priorOperations.length === 1
+        ? readString(record(input.coordinatorFailureDetail).failureCause)
+        : null;
+    return isFailedBeforeSaveCommitCause(operationCause ?? coordinatorCause);
+  });
+}
+
 function workspaceSyncFailure(
   code: "workspace_sync_out_failed" | "workspace_sync_out_unrecoverable",
   cause?: string,
@@ -171,6 +196,7 @@ export async function attemptNativeWorkspaceFinalization(input: {
     phase: nativeRunFinalizations.phase,
     nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
     resultId: nativeRunFinalizations.resultId,
+    failureDetail: nativeRunFinalizations.failureDetail,
   }).from(nativeRunFinalizations).where(and(
     eq(nativeRunFinalizations.runId, input.runId),
     eq(nativeRunFinalizations.companyId, bound.companyId),
@@ -195,12 +221,13 @@ export async function attemptNativeWorkspaceFinalization(input: {
     await settleSuperseded(ownership, successful);
     return { kind: "completed", operation: successful } as const;
   }
-  const previous = await input.db.select().from(workspaceOperations).where(and(
+  const priorOperations = await input.db.select().from(workspaceOperations).where(and(
     eq(workspaceOperations.companyId, bound.companyId),
     eq(workspaceOperations.heartbeatRunId, input.runId),
     eq(workspaceOperations.issueId, bound.issueId),
     eq(workspaceOperations.phase, "workspace_finalize"),
-  )).orderBy(desc(workspaceOperations.createdAt)).limit(1).then((rows) => rows[0] ?? null);
+  )).orderBy(desc(workspaceOperations.createdAt));
+  const previous = priorOperations[0] ?? null;
 
   const persistedInput = record(
     record(bound.runnerProfileJson).nativeExecutionInput,
@@ -228,9 +255,22 @@ export async function attemptNativeWorkspaceFinalization(input: {
   let pluginFinalizationPlan: Awaited<ReturnType<typeof resolvePluginWorkspaceFinalization>>;
   if (workspace && !nativeWorkspaceSync && !readRemoteWorkspaceAuthority(workspace.metadata)) {
     try {
-      const taskLease = previous
-        ? pluginWorkspaceParamsSchema.shape.taskLease.parse(previous.metadata?.pluginWorkspaceTaskLease) ?? null
+      const previousTaskLease = previous
+        ? pluginWorkspaceParamsSchema.shape.taskLease.parse(previous.metadata?.pluginWorkspaceTaskLease)
         : undefined;
+      // Preserve the original lease-less route (`null`) whenever an earlier save
+      // has an unknown outcome (such as an interrupted `running` operation or a
+      // `timeout` / `transport` / `worker_exited` failure whose reply was lost).
+      // Only re-resolve from the database when the recorded failure proves either
+      // no request was ever sent or the provider explicitly rejected the request.
+      const taskLease =
+        previousTaskLease ??
+        (canSafelyResolveMissingFinalizationTaskLease({
+          priorOperations,
+          coordinatorFailureDetail: admission.failureDetail,
+        })
+          ? undefined
+          : null);
       pluginFinalizationPlan = await resolvePluginWorkspaceFinalization(input.db, workspace, {
         runId: input.runId, agentId: bound.agentId, taskLease,
       });

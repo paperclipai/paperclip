@@ -869,6 +869,285 @@ describe("native workspace finalization recovery", () => {
     }
   });
 
+  it("resolves portable task placement from an expired run-bound lease while preferring active leases and ignoring failed or superseded predecessors", async () => {
+    const pluginId = randomUUID(), environmentId = randomUUID(), workspaceId = randomUUID();
+    const binding = { pluginId, projectId, executionWorkspaceId: workspaceId, projectWorkspaceId: randomUUID(),
+      sourceRevision: "fixture-revision", workspaceRef: "provider:mid-run-expired-lease" };
+    await db.insert(plugins).values({
+      id: pluginId, pluginKey: pluginId, packageName: "test-storage-expired", version: "1.0.0", status: "ready",
+      manifestJson: { capabilities: ["workspaces.manage"], resourceLifecycle: ["project"],
+        workspaceProvider: { finalizationVersion: 1 },
+        environmentDrivers: [{ driverKey: "portable", sessionHandoffVersion: 1 }] } as never,
+    });
+    await db.insert(environments).values({ id: environmentId, name: `Portable tasks ${environmentId}`, driver: "plugin" });
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      id: workspaceId, companyId, projectId, name: "Mid-run deploy worktree", providerType: "plugin", providerRef: binding.workspaceRef,
+      mode: "isolated_workspace", strategyType: "git_worktree", branchName: "task-branch", metadata: { workspaceProvider: binding },
+    }).returning();
+    const { runId, issueId } = await seedRun({ executionWorkspaceId: workspaceId, title: "Mid-run deploy expired lease" });
+
+    // Failed pre-turn startup leases and portable-superseded leases must never be chosen.
+    await db.insert(environmentLeases).values([
+      {
+        companyId, environmentId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
+        status: "failed", provider: "plugin:fixture:portable", providerLeaseId: "failed-startup-task",
+        createdAt: new Date(Date.now() - 30_000),
+        metadata: { pluginId, agentId, driverKey: "portable", runnerTaskLease: true },
+      },
+      {
+        companyId, environmentId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
+        status: "expired", provider: "plugin:fixture:portable", providerLeaseId: "superseded-portable-task",
+        createdAt: new Date(Date.now() - 20_000),
+        metadata: {
+          pluginId, agentId, driverKey: "portable", runnerTaskLease: true, runnerTaskDispatched: true,
+          portableTaskSuccessor: { targetLeaseId: randomUUID(), sourceLeaseId: "superseded-portable-task" },
+        },
+      },
+    ]);
+    await expect(pluginWorkspaces.resolvePluginWorkspaceFinalization(db, workspace, { runId, agentId }))
+      .resolves.toEqual({ kind: "finalize", taskLease: undefined });
+
+    // An older undispatched expired lease + the newer dispatched expired lease that actually executed the run.
+    await db.insert(environmentLeases).values([
+      {
+        companyId, environmentId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
+        status: "expired", provider: "plugin:fixture:portable", providerLeaseId: "undispatched-expired-task",
+        createdAt: new Date(Date.now() - 10_000),
+        metadata: { pluginId, agentId, driverKey: "portable", runnerTaskLease: true },
+      },
+      {
+        companyId, environmentId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
+        status: "expired", provider: "plugin:fixture:portable", providerLeaseId: "executed-expired-task",
+        createdAt: new Date(Date.now() - 5_000),
+        metadata: { pluginId, agentId, driverKey: "portable", runnerTaskLease: true, runnerTaskDispatched: true },
+      },
+    ]);
+    await expect(pluginWorkspaces.resolvePluginWorkspaceFinalization(db, workspace, { runId, agentId }))
+      .resolves.toEqual({
+        kind: "finalize",
+        taskLease: { environmentId, driverKey: "portable", providerLeaseId: "executed-expired-task" },
+      });
+
+    // Two unsuperseded dispatched expired leases for the same run fail closed rather than guessing.
+    const [conflictingDispatched] = await db.insert(environmentLeases).values({
+      companyId, environmentId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
+      status: "expired", provider: "plugin:fixture:portable", providerLeaseId: "second-dispatched-expired-task",
+      createdAt: new Date(Date.now() - 1_000),
+      metadata: { pluginId, agentId, driverKey: "portable", runnerTaskLease: true, runnerTaskDispatched: true },
+    }).returning();
+    await expect(pluginWorkspaces.resolvePluginWorkspaceFinalization(db, workspace, { runId, agentId }))
+      .rejects.toThrow("Workspace Launcher placement is ambiguous");
+    await db.delete(environmentLeases).where(eq(environmentLeases.id, conflictingDispatched.id));
+
+    // An active lease still takes precedence over expired history, and >1 active leases still fail closed.
+    const [activeOne] = await db.insert(environmentLeases).values({
+      companyId, environmentId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
+      status: "active", provider: "plugin:fixture:portable", providerLeaseId: "live-active-task",
+      metadata: { pluginId, agentId, driverKey: "portable", runnerTaskLease: true },
+    }).returning();
+    await expect(pluginWorkspaces.resolvePluginWorkspaceFinalization(db, workspace, { runId, agentId }))
+      .resolves.toEqual({
+        kind: "finalize",
+        taskLease: { environmentId, driverKey: "portable", providerLeaseId: "live-active-task" },
+      });
+    const [activeTwo] = await db.insert(environmentLeases).values({
+      companyId, environmentId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
+      status: "active", provider: "plugin:fixture:portable", providerLeaseId: "duplicate-active-task",
+      metadata: { pluginId, agentId, driverKey: "portable", runnerTaskLease: true },
+    }).returning();
+    await expect(pluginWorkspaces.resolvePluginWorkspaceFinalization(db, workspace, { runId, agentId }))
+      .rejects.toThrow("Workspace Launcher placement is ambiguous");
+    await db.delete(environmentLeases).where(eq(environmentLeases.id, activeTwo.id));
+    await db.delete(environmentLeases).where(eq(environmentLeases.id, activeOne.id));
+  });
+
+  it.each(["operation_metadata", "coordinator_failure_detail"] as const)(
+    "re-resolves an expired run-bound taskLease on finalization retries when the failed first attempt recorded no pluginWorkspaceTaskLease (%s)",
+    async (causeSource) => {
+      const pluginId = randomUUID(), environmentId = randomUUID(), workspaceId = randomUUID();
+      const binding = { pluginId, projectId, executionWorkspaceId: workspaceId, projectWorkspaceId: randomUUID(),
+        sourceRevision: "fixture-revision", workspaceRef: `provider:retry-expired-lease-${causeSource}` };
+      await db.insert(plugins).values({
+        id: pluginId, pluginKey: pluginId, packageName: "test-storage-retry-expired", version: "1.0.0", status: "ready",
+        manifestJson: { capabilities: ["workspaces.manage"], resourceLifecycle: ["project"],
+          workspaceProvider: { finalizationVersion: 1 },
+          environmentDrivers: [{ driverKey: "portable", sessionHandoffVersion: 1 }] } as never,
+      });
+      await db.insert(environments).values({ id: environmentId, name: `Portable retry ${environmentId}`, driver: "plugin" });
+      await db.insert(executionWorkspaces).values({
+        id: workspaceId, companyId, projectId, name: "Retry expired lease worktree", providerType: "plugin",
+        providerRef: binding.workspaceRef, mode: "isolated_workspace", strategyType: "git_worktree",
+        branchName: "task-branch", metadata: { workspaceProvider: binding },
+      });
+      const { runId, issueId } = await seedRun({
+        executionWorkspaceId: workspaceId,
+        title: `Finalization retry after mid-run server deploy expired lease (${causeSource})`,
+      });
+      const expectedTaskLease = { environmentId, driverKey: "portable", providerLeaseId: "expired-sandbox-task" };
+      await db.insert(environmentLeases).values({
+        companyId, environmentId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
+        status: "expired", releasedAt: new Date(), provider: "plugin:fixture:portable",
+        providerLeaseId: expectedTaskLease.providerLeaseId,
+        metadata: { pluginId, agentId, driverKey: "portable", runnerTaskLease: true, runnerTaskDispatched: true },
+      });
+      const providerCause = "plugin_workspace_inspection_failed: kind=provider reason=remote_incomplete";
+      if (causeSource === "coordinator_failure_detail") {
+        await db.update(nativeRunFinalizations).set({
+          phase: "retryable_failure",
+          failureCode: "native_workspace_sync_out_failed",
+          failureDetail: {
+            failureCause: providerCause,
+            workspaceFinalizeAttempt: 1,
+          },
+        }).where(eq(nativeRunFinalizations.runId, runId));
+      }
+      // Simulate a failed first workspace_finalize attempt that omitted pluginWorkspaceTaskLease.
+      await db.insert(workspaceOperations).values({
+        companyId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
+        phase: "workspace_finalize", status: "failed",
+        stderrExcerpt: "plugin_workspace_inspection_failed\n",
+        metadata: causeSource === "operation_metadata"
+          ? {
+              owningService: "native_workspace_finalizer",
+              workspaceSync: {
+                code: "workspace_sync_out_failed",
+                cause: providerCause,
+              },
+            }
+          : { adapterType: "paperclip_runner", executionTargetKind: "remote" },
+      });
+      const worker = vi.fn(async (_id: string, _method: string, request: { taskLease?: unknown }) => {
+        if (!request.taskLease) {
+          throw new WorkspaceProviderFailureError({
+            kind: "provider",
+            reason: "remote_incomplete",
+            retryable: true,
+            message: "Workspace storage operation is incomplete; retry the same workspace",
+          });
+        }
+        return { kind: "finalized", branchName: "task-branch", headSha: "d".repeat(40) };
+      });
+      const workers = { getWorker: () => ({ supportedMethods: ["workspaceOperation"] }), call: worker } as unknown as pluginWorkspaces.WorkspaceWorkers;
+
+      const resumed = await resumeNativeWorkspaceFinalization({ db, runId, pluginWorkerManager: workers });
+      expect(resumed).toMatchObject({
+        status: "succeeded",
+        metadata: { pluginWorkspaceTaskLease: expectedTaskLease },
+      });
+      expect(worker).toHaveBeenCalledExactlyOnceWith(
+        pluginId,
+        "workspaceOperation",
+        expect.objectContaining({
+          runId,
+          agentId,
+          taskLease: expectedTaskLease,
+          operation: { kind: "finalize", binding },
+        }),
+        40_000,
+      );
+    },
+  );
+
+  it.each([
+    "timeout",
+    "transport",
+    "worker_exited",
+    "legacy_running_then_timeout",
+    "legacy_running_then_provider_error",
+    "branch_mismatch_after_completed_save",
+  ] as const)(
+    "preserves the original lease-less operationId on retry when a prior save completed or had an uncertain outcome (%s)",
+    async (uncertainMode) => {
+      const pluginId = randomUUID(), environmentId = randomUUID(), workspaceId = randomUUID();
+      const binding = {
+        pluginId, projectId, executionWorkspaceId: workspaceId, projectWorkspaceId: randomUUID(),
+        sourceRevision: "fixture-revision", workspaceRef: `provider:uncertain-${uncertainMode}`,
+      };
+      await db.insert(plugins).values({
+        id: pluginId, pluginKey: pluginId, packageName: "test-storage-uncertain", version: "1.0.0", status: "ready",
+        manifestJson: {
+          capabilities: ["workspaces.manage"], resourceLifecycle: ["project"],
+          workspaceProvider: { finalizationVersion: 1 },
+          environmentDrivers: [{ driverKey: "portable", sessionHandoffVersion: 1 }],
+        } as never,
+      });
+      await db.insert(environments).values({ id: environmentId, name: `Portable uncertain ${environmentId}`, driver: "plugin" });
+      const [workspace] = await db.insert(executionWorkspaces).values({
+        id: workspaceId, companyId, projectId, name: "Uncertain save worktree", providerType: "plugin",
+        providerRef: binding.workspaceRef, mode: "isolated_workspace", strategyType: "git_worktree",
+        branchName: "task-branch", metadata: { workspaceProvider: binding },
+      }).returning();
+      const { runId, issueId } = await seedRun({
+        executionWorkspaceId: workspaceId,
+        title: `Uncertain finalize replay (${uncertainMode})`,
+      });
+      await db.insert(environmentLeases).values({
+        companyId, environmentId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
+        status: "expired", releasedAt: new Date(), provider: "plugin:fixture:portable",
+        providerLeaseId: "expired-sandbox-task",
+        metadata: { pluginId, agentId, driverKey: "portable", runnerTaskLease: true, runnerTaskDispatched: true },
+      });
+
+      const worker = vi.fn();
+      const workers = {
+        getWorker: () => ({ supportedMethods: ["workspaceOperation"] }),
+        call: worker,
+      } as unknown as pluginWorkspaces.WorkspaceWorkers;
+
+      // Dispatch an initial lease-less request whose reply was lost so we know its exact operationId.
+      worker.mockRejectedValueOnce(new Error("fixture reply lost"));
+      await expect(
+        pluginWorkspaces.callWorkspaceProvider(db, workers, {
+          workspace, runId, agentId, operation: { kind: "finalize", binding },
+        }),
+      ).rejects.toThrow();
+
+      if (
+        uncertainMode === "legacy_running_then_timeout" ||
+        uncertainMode === "legacy_running_then_provider_error"
+      ) {
+        await db.insert(workspaceOperations).values({
+          companyId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
+          phase: "workspace_finalize", status: "running",
+          createdAt: new Date(Date.now() - 10_000),
+          metadata: {},
+        });
+      }
+      const recordedCause =
+        uncertainMode === "branch_mismatch_after_completed_save"
+          ? "plugin_workspace_branch_mismatch"
+          : uncertainMode === "legacy_running_then_provider_error"
+            ? "plugin_workspace_inspection_failed: kind=provider reason=remote_incomplete"
+            : `plugin_workspace_inspection_failed: kind=${
+                uncertainMode === "legacy_running_then_timeout" ? "timeout" : uncertainMode
+              }`;
+      await db.insert(workspaceOperations).values({
+        companyId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
+        phase: "workspace_finalize", status: "failed",
+        stderrExcerpt:
+          uncertainMode === "branch_mismatch_after_completed_save"
+            ? "plugin_workspace_branch_mismatch\n"
+            : "plugin_workspace_inspection_failed\n",
+        metadata: {
+          owningService: "native_workspace_finalizer",
+          workspaceSync: {
+            code: "workspace_sync_out_failed",
+            cause: recordedCause,
+          },
+        },
+      });
+
+      worker.mockResolvedValueOnce({ kind: "finalized", branchName: "task-branch", headSha: "e".repeat(40) });
+      await expect(resumeNativeWorkspaceFinalization({ db, runId, pluginWorkerManager: workers })).resolves.toMatchObject({
+        status: "succeeded",
+      });
+      const requests = worker.mock.calls.map(([, , request]) => request);
+      expect(requests).toHaveLength(2);
+      expect(requests[1]?.operationId).toBe(requests[0]?.operationId);
+      expect(requests[1]?.taskLease).toBeUndefined();
+    },
+  );
+
   it.each(["active lease", "retry after failed finalize and released lease", "archived leased environment"] as const)(
     "forwards the plugin environment during finalization when workspaceEnvironmentVersion is 1 (%s)",
     async scenario => {
