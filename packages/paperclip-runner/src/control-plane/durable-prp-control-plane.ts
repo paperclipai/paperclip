@@ -4065,8 +4065,8 @@ export class DurablePrpControlPlane {
     };
   }
 
-  /** A relaunched Runner must finish registration before it can authenticate.
-   * Its hold flushes on release, or discards the provisional run on refusal. */
+  /** Writer registration and the challenge must finish before a relaunched
+   * Runner can authenticate. Its welcome still waits for the held write. */
   flushCheckpointOnRegistration(): Promise<void> {
     const hold = this.#checkpointHolds.get(checkpointRunId(this.#store.state));
     if (hold?.releaseOnAuthentication && !hold.settled) return this.#persistenceTail;
@@ -4131,13 +4131,14 @@ export class DurablePrpControlPlane {
     return pending;
   }
 
-  async #flushCheckpointStatus(): Promise<boolean> {
+  async #flushCheckpointStatus(phase: "auth_challenge" | "normal" = "normal"): Promise<boolean> {
     const targetRunId = checkpointRunId(this.#store.state);
     if (this.#suppressedCheckpointRuns.has(targetRunId)) {
       await this.#persistenceTail.catch(() => undefined);
       return false;
     }
-    await this.flushCheckpoint();
+    if (phase === "auth_challenge") await this.flushCheckpointOnRegistration();
+    else await this.flushCheckpoint();
     return !this.#suppressedCheckpointRuns.has(targetRunId);
   }
 
@@ -4203,12 +4204,16 @@ export class DurablePrpControlPlane {
       });
       return;
     }
-    const checkpoint = this.#flushCheckpointStatus();
+    const kind = isRecord(frame) ? frame.kind : undefined;
+    const challenge = connection.secureChannel === null && kind === "auth_challenge";
+    const checkpoint = this.#flushCheckpointStatus(challenge ? "auth_challenge" : "normal");
     let checkpointFailure: unknown = null;
     const sending = (this.#sendQueues.get(connection) ?? Promise.resolve())
       .then(() => checkpoint.catch(error => { checkpointFailure = error ?? new Error("checkpoint_failed"); throw error; }))
       .then((persisted) => {
-        if (persisted || this.#allowsSendWhenCheckpointSuppressed(frame)) {
+        if (!persisted && (challenge || kind === "welcome")) {
+          connection.close();
+        } else if (persisted || this.#allowsSendWhenCheckpointSuppressed(frame)) {
           connection.sendJson(frame);
         }
       })
@@ -6095,6 +6100,8 @@ export class DurablePrpControlPlane {
     now: number,
   ): LiveAuthorization | null {
     if (pending.deadlineUnixMs <= now) return null;
+    // A relaunch can be aborted while the peer answers or while admission waits.
+    if (this.#suppressedCheckpointRuns.has(checkpointRunId(this.#store.state))) return null;
     const expected = pending.authorization;
     if (expected.kind === "bootstrap") {
       const ticket = this.#store.state.tickets[expected.credentialId];
