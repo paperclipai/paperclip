@@ -566,6 +566,85 @@ describe("inbox helpers", () => {
     ).toEqual([parentIssue.id, childIssue.id]);
   });
 
+  it("keeps nested issues under their parent's section when grouping values differ", () => {
+    const parentIssue = makeIssue("parent", false);
+    parentIssue.lastActivityAt = new Date("2026-03-11T01:00:00.000Z");
+    parentIssue.assigneeAgentId = "agent-a";
+    parentIssue.projectId = "project-a";
+    parentIssue.projectWorkspaceId = "project-workspace-a";
+
+    const childIssue = makeIssue("child", false);
+    childIssue.parentId = parentIssue.id;
+    childIssue.lastActivityAt = new Date("2026-03-11T02:00:00.000Z");
+    childIssue.assigneeAgentId = "agent-b";
+    childIssue.projectId = "project-b";
+    childIssue.projectWorkspaceId = "project-workspace-b";
+
+    const grandchildIssue = makeIssue("grandchild", false);
+    grandchildIssue.parentId = childIssue.id;
+    grandchildIssue.lastActivityAt = new Date("2026-03-11T05:00:00.000Z");
+    grandchildIssue.assigneeAgentId = "agent-c";
+    grandchildIssue.projectId = "project-c";
+    grandchildIssue.projectWorkspaceId = "project-workspace-c";
+
+    const items = getInboxWorkItems({
+      issues: [parentIssue, childIssue, grandchildIssue],
+      approvals: [],
+    });
+
+    const assigneeSections = buildGroupedInboxSections(items, "assignee", {
+      agentById: new Map([
+        ["agent-a", "Agent A"],
+        ["agent-b", "Agent B"],
+        ["agent-c", "Agent C"],
+      ]),
+    }, { nestingEnabled: true });
+    expect(assigneeSections.map((section) => section.key)).toEqual(["assignee:agent:agent-a"]);
+    expect(assigneeSections[0]?.displayItems.map((item) => item.kind === "issue" ? item.issue.id : null)).toEqual(["parent"]);
+    expect(assigneeSections[0]?.displayItems[0]?.timestamp).toBe(new Date("2026-03-11T05:00:00.000Z").getTime());
+    expect(assigneeSections[0]?.childrenByIssueId.get(parentIssue.id)?.map((issue) => issue.id)).toEqual([childIssue.id]);
+    expect(assigneeSections[0]?.childrenByIssueId.get(childIssue.id)?.map((issue) => issue.id)).toEqual([grandchildIssue.id]);
+
+    const projectSections = buildGroupedInboxSections(items, "project", {
+      projectById: new Map([
+        ["project-a", { name: "Project A" }],
+        ["project-b", { name: "Project B" }],
+        ["project-c", { name: "Project C" }],
+      ]),
+    }, { nestingEnabled: true });
+    expect(projectSections.map((section) => section.key)).toEqual(["project:project-a"]);
+    expect(projectSections[0]?.displayItems.map((item) => item.kind === "issue" ? item.issue.id : null)).toEqual(["parent"]);
+    expect(projectSections[0]?.childrenByIssueId.get(childIssue.id)?.map((issue) => issue.id)).toEqual([grandchildIssue.id]);
+
+    const workspaceSections = buildGroupedInboxSections(items, "workspace", {
+      projectWorkspaceById: new Map([
+        ["project-workspace-a", { name: "Workspace A" }],
+        ["project-workspace-b", { name: "Workspace B" }],
+        ["project-workspace-c", { name: "Workspace C" }],
+      ]),
+    }, { nestingEnabled: true });
+    expect(workspaceSections.map((section) => section.key)).toEqual(["workspace:project:project-workspace-a"]);
+    expect(workspaceSections[0]?.displayItems.map((item) => item.kind === "issue" ? item.issue.id : null)).toEqual(["parent"]);
+    expect(workspaceSections[0]?.childrenByIssueId.get(parentIssue.id)?.map((issue) => issue.id)).toEqual([childIssue.id]);
+  });
+
+  it("keeps the fixed type section order when nesting is enabled", () => {
+    const issue = makeIssue("older-issue", true);
+    issue.lastActivityAt = new Date("2026-03-11T01:00:00.000Z");
+    const approval = makeApprovalWithTimestamps(
+      "newer-approval",
+      "pending",
+      "2026-03-11T05:00:00.000Z",
+    );
+    const items = getInboxWorkItems({ issues: [issue], approvals: [approval] });
+
+    const flatSections = buildGroupedInboxSections(items, "type", {});
+    expect(flatSections.map((section) => section.key)).toEqual(["issue", "approval"]);
+
+    const nestedSections = buildGroupedInboxSections(items, "type", {}, { nestingEnabled: true });
+    expect(nestedSections.map((section) => section.key)).toEqual(["issue", "approval"]);
+  });
+
   it("stops cyclic child issue traversal when building keyboard navigation", () => {
     const parentIssue = makeIssue("parent", true);
     const childIssue = makeIssue("child", true);
