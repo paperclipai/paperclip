@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
-import { activityLog, agents, companies, createDb, heartbeatRuns, type Db } from "@paperclipai/db";
+import { activityLog, agents, companies, createDb, executionWorkspaces, goals, heartbeatRuns, projects, type Db } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -116,6 +116,51 @@ describeEmbeddedPostgres("company deletion with a concurrent activity writer", (
     await writer;
     return deleted;
   }
+
+  it("preserves another company's linked project and goal when deleting a company", async () => {
+    const deleted = await seedCompany();
+    const retained = await seedCompany();
+    for (const company of [deleted, retained]) {
+      const [goal] = await db.insert(goals).values({ companyId: company.companyId, title: "Goal" }).returning();
+      await db.insert(projects).values({ companyId: company.companyId, name: "Project", goalId: goal!.id });
+    }
+
+    try {
+      expect(await deleteCompany(db, deleted.companyId)).toMatchObject({ id: deleted.companyId });
+      await expectGone(deleted);
+      expect(await db.select().from(projects).where(eq(projects.companyId, deleted.companyId))).toEqual([]);
+      expect(await db.select().from(goals).where(eq(goals.companyId, deleted.companyId))).toEqual([]);
+      expect(await db.select().from(companies).where(eq(companies.id, retained.companyId))).toHaveLength(1);
+      expect(await db.select().from(projects).where(eq(projects.companyId, retained.companyId))).toHaveLength(1);
+      expect(await db.select().from(goals).where(eq(goals.companyId, retained.companyId))).toHaveLength(1);
+    } finally {
+      for (const company of [deleted, retained]) {
+        await db.delete(projects).where(eq(projects.companyId, company.companyId));
+        await db.delete(goals).where(eq(goals.companyId, company.companyId));
+      }
+    }
+  });
+
+  it("deletes a company with a project linked to a goal and an execution workspace", async () => {
+    const seeded = await seedCompany();
+    const [goal] = await db.insert(goals).values({ companyId: seeded.companyId, title: "Company goal" }).returning();
+    const [project] = await db.insert(projects).values({ companyId: seeded.companyId, name: "Linked project", goalId: goal!.id }).returning();
+    await db.insert(executionWorkspaces).values({
+      companyId: seeded.companyId, projectId: project!.id, name: "Project workspace", mode: "shared", strategyType: "project_primary",
+    });
+
+    try {
+      expect(await deleteCompany(db, seeded.companyId)).toMatchObject({ id: seeded.companyId });
+      await expectGone(seeded);
+      expect(await db.select().from(projects).where(eq(projects.companyId, seeded.companyId))).toEqual([]);
+      expect(await db.select().from(goals).where(eq(goals.companyId, seeded.companyId))).toEqual([]);
+      expect(await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.companyId, seeded.companyId))).toEqual([]);
+    } finally {
+      await db.delete(executionWorkspaces).where(eq(executionWorkspaces.companyId, seeded.companyId));
+      await db.delete(projects).where(eq(projects.companyId, seeded.companyId));
+      await db.delete(goals).where(eq(goals.companyId, seeded.companyId));
+    }
+  });
 
   it("deletes the company when a background writer commits an activity entry after the activity sweep", async () => {
     const seeded = await seedCompany();
