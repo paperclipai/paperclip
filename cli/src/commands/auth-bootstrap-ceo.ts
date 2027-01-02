@@ -6,6 +6,7 @@ import { createDb, instanceUserRoles, invites } from "@paperclipai/db";
 import { inferBindModeFromHost } from "@paperclipai/shared";
 import { loadPaperclipEnvFile } from "../config/env.js";
 import { readConfig, resolveConfigPath } from "../config/store.js";
+import { buildLocalAppUrl } from "../utils/health-url.js";
 
 function hashToken(token: string) {
   return createHash("sha256").update(token).digest("hex");
@@ -29,7 +30,7 @@ function resolveDbUrl(configPath?: string, explicitDbUrl?: string) {
   return null;
 }
 
-function resolveBaseUrl(configPath?: string, explicitBaseUrl?: string) {
+export function resolveBaseUrl(configPath?: string, explicitBaseUrl?: string) {
   if (explicitBaseUrl) return explicitBaseUrl.replace(/\/+$/, "");
   const fromEnv =
     process.env.PAPERCLIP_PUBLIC_URL ??
@@ -48,7 +49,7 @@ function resolveBaseUrl(configPath?: string, explicitBaseUrl?: string) {
       : config?.server.host ?? "localhost";
   const port = config?.server.port ?? 3100;
   const publicHost = host === "0.0.0.0" || bind === "lan" ? "localhost" : host;
-  return `http://${publicHost}:${port}`;
+  return buildLocalAppUrl(publicHost, port);
 }
 
 export async function bootstrapCeoInvite(opts: {
