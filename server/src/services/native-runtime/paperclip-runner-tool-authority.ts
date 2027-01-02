@@ -1736,7 +1736,6 @@ export class PaperclipRunnerToolAuthority {
             { labelFilter: input.labelFilter, channel: input.channel, query },
           );
         } catch (error) {
-          // An admitted search needs a tool result even when the filter is invalid.
           if (!(error instanceof HttpError) || error.status !== 400) throw error;
           const code = record(error.details).code;
           if (code === "invalid_channel_path") {
