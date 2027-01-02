@@ -22,6 +22,10 @@ const integration = [
   "server/src/__tests__/grok-direct-mcp.test.ts",
   "server/src/__tests__/grok-bot-routine.test.ts",
   "server/src/__tests__/dot-runner.test.ts",
+  "server/src/__tests__/dot-runner-part-2.test.ts",
+  "server/src/__tests__/dot-runner-part-3.test.ts",
+  "server/src/__tests__/dot-runner-part-4.test.ts",
+  "server/src/__tests__/dot-runner-part-5.test.ts",
 ];
 const suites = [
   ...integration,

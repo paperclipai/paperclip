@@ -291,7 +291,7 @@ The October 9 integration used `server/src/__tests__/dot-runner.test.ts` for
 actual Rust/PostgreSQL tests and an opt-in private Daytona case:
 
 ```sh
-pnpm exec vitest run server/src/__tests__/dot-runner.test.ts -t 'private Daytona Rust'
+pnpm exec vitest run server/src/__tests__/dot-runner-part-5.test.ts -t 'private Daytona Rust'
 ```
 
 That candidate read `PAPERCLIP_DOT_DAYTONA_LIVE=1`, `DAYTONA_API_KEY`, an immutable

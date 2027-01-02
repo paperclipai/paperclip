@@ -711,12 +711,12 @@ An active managed Dot bridge allows a five-minute controller reconnect gap. Reco
 
 ### Managed qualification
 
-`server/src/__tests__/dot-runner.test.ts` includes an opt-in private Daytona test using the actual Rust Runner and authenticated preview ingress. It covers signed readiness, no workspace catalog, assigned app tools, task-document writes, duplicate receipts, normal completion, and sandbox deletion. The ordinary suite also covers OAuth revocation, membership loss, budget and ownership fences, admission, and local Rust recovery.
+`server/src/__tests__/dot-runner-part-5.test.ts` includes an opt-in private Daytona test using the actual Rust Runner and authenticated preview ingress. It covers signed readiness, no workspace catalog, assigned app tools, task-document writes, duplicate receipts, normal completion, and sandbox deletion. The ordinary suite (`dot-runner.test.ts` and `dot-runner-part-2.test.ts` through `dot-runner-part-5.test.ts`) also covers OAuth revocation, membership loss, budget and ownership fences, admission, and local Rust recovery.
 
 To run the live test, install/build the bundled Daytona plugin dependencies, supply `DAYTONA_API_KEY`, set `PAPERCLIP_DOT_DAYTONA_LIVE=1`, and set `PAPERCLIP_DOT_DAYTONA_IMAGE` to an immutable image digest. Optionally set `PAPERCLIP_DOT_DAYTONA_RUNNER_BINARY` to a current Linux Runner artifact and `PAPERCLIP_DOT_DAYTONA_EVIDENCE` to a local evidence output path. Then run:
 
 ```sh
-pnpm exec vitest run server/src/__tests__/dot-runner.test.ts -t 'private Daytona Rust'
+pnpm exec vitest run server/src/__tests__/dot-runner-part-5.test.ts -t 'private Daytona Rust'
 ```
 
 The fixture creates a private, bounded sandbox and deletes it in `finally`. Default tests do not contact Daytona. This test uses a scripted MCP client; a separate real OpenAI Dot walkthrough is required to qualify provider behavior.
