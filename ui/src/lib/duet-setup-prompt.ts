@@ -1,3 +1,5 @@
+import { DUET_OPERATION_RECOVERY } from "@paperclipai/shared";
+
 export const DUET_ADDRESS = "claude.ai/duet";
 export const DUET_URL = `https://${DUET_ADDRESS}`;
 export const CLAUDE_CONNECTORS_URL = "https://claude.ai/customize/connectors";
@@ -23,5 +25,5 @@ If the receipt is queued or running without an assignment, retry paperclip_duet_
 
 Read the assignment with paperclip_duet_read. If reconnecting, wait five seconds and repeat only that read. Use paperclip_duet_accept only if still offered. Never repeat accepted work. If already accepted without a step to resume in this conversation, stop and report its status.
 
-Use your own tools with existing permissions. Respect corrections, approvals and Stop. Follow the assignment’s completion instructions. Use distinct stable requestIds for the report and finish. If a write response is missing or its status is pending, reserved or admitted, wait briefly and repeat only paperclip_duet_operation_status with the same assignmentId and requestId. If unsure of the IDs, stop. Only a completed finish confirms the turn ended. Do not start another turn, create another task or schedule a routine.`;
+Use your own tools with existing permissions. Respect corrections, approvals and Stop. Follow the assignment’s completion instructions. ${DUET_OPERATION_RECOVERY} Do not start another turn, create another task or schedule a routine.`;
 }

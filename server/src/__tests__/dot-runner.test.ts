@@ -4738,6 +4738,7 @@ describe("durable Dot Runner integration", () => {
       ))).toMatchObject([{ action: "duet.intake_created", details: { provider: "claude_duet", bindingId: f.snapshot.bindingId } }]);
       expect(work.accounting).toEqual({ usage: null, cost: null });
       expect(f.received).toEqual([]);
+      expect(work.completionInstructions).toMatch(/pending, reserved or admitted.*paperclip_duet_operation_status.*result\.completionReport.*paperclip_duet_finish/);
       expect(work.tools.map((tool: { operationId: string }) => tool.operationId)).not.toContain("call_api");
       const invoke = async (requestId: string, name: string, input: Record<string, unknown>) => {
         const receipt = await call("paperclip_duet_tool", { assignmentId, requestId, name, arguments: input });
