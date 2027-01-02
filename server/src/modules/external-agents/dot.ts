@@ -3,7 +3,7 @@ import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
 import { externalAdmissionLockSql, withExternalAdmissionGuard, withExternalExecutionAdmission } from "./admission.js";
 import { connectionActivity } from "./connection-activity.js";
-import { assignmentStopRequested, fenceTerminalDotAssignments } from "./dot-assignment-fencing.js";
+import { assignmentStopRequested, fenceTerminalDotAssignments, isTerminalOrStoppingNativePhase } from "./dot-assignment-fencing.js";
 import { createNativeExternalBroker, CONNECTED_RECEIPT_WAIT_MS, type NativeOperationOptions } from "./native-broker.js";
 import { GROK_RUNNER_RECONNECTING, type ApiDispatch } from "../../services/public-mcp/contracts.js";
 import { directTaskTools } from "./direct-task-tools.js";
@@ -525,7 +525,7 @@ function createBroker(db: Db) {
     if (run.status !== "running" || run.runtimeMode !== "native" || run.nativeSessionId !== a.normalizedSessionId
         || !ownsTask || assignmentStopRequested(run.resultJson) || (!ownsController && !reconnecting)
         || (binding.providerKind === "claude_duet" && !await duetCanReadRun(queryDb, binding, run))
-        || ["terminal_failure", "turn_stopping", "turn_stopped"].includes(run.nativePhase ?? "")
+        || isTerminalOrStoppingNativePhase(run.nativePhase)
         || companyStatus !== "active" || ["paused", "terminated", "pending_approval"].includes(agentStatus)
         || await budgetServiceInTransaction(queryDb).getInvocationBlock(a.companyId, a.agentId, { issueId: run.nativeIssueId })) {
       throw fail("The run no longer owns this task or its execution authority.");
@@ -655,10 +655,10 @@ function createBroker(db: Db) {
     try {
       const { assignment } = await authorizeAssignment(principal, assignmentId, false, db, false);
       assertAssignmentReadDeadline(assignment);
-      return assignment.runId === runId ? assignment : null;
+      return assignment.runId === runId ? { state: "current" as const, assignment } : null;
     } catch (error) {
       if (!(error instanceof McpOAuthError) || error.code !== "access_denied") throw error;
-      return error.reason === RUNNER_RECONNECTING ? "reconnecting" : null;
+      return error.reason === RUNNER_RECONNECTING ? { state: "reconnecting" as const } : null;
     }
   }
 
@@ -1050,7 +1050,7 @@ function createBroker(db: Db) {
       if (!candidateId) return { ...receipt, assignment: null };
       const current = await currentDuetAssignment(principal, candidateId, receipt.runId);
       if (!current) throw fail(`Stop. This assignment is unavailable. ${duetPickupRecovery}`);
-      return { ...receipt, assignment: current === "reconnecting" ? null : { id: current.id, status: current.status } };
+      return { ...receipt, assignment: current.state === "reconnecting" ? null : { id: candidateId, status: current.assignment.status } };
     },
     async mailbox(principal: McpPrincipal, after = 0, includeAssignment = false) {
       const binding = await principalBinding(principal, false, true);
@@ -1564,7 +1564,7 @@ function createBroker(db: Db) {
           provider: b.providerKind, companyId: b.companyId, agentId: b.agentId, agentName: agent!.name,
           responsibleUser: access.user ? { id: access.user.id, name: access.user.name } : null,
           ready: agent!.lifecycleState === "ready" && canAdmit(state) && (!active || !!current), wakeVerified: false,
-          assignment: current === "reconnecting" ? active : current ? { ...active, status: current.status } : null,
+          assignment: active && current ? { ...active, status: current.state === "current" ? current.assignment.status : active.status } : null,
           permissions: agent!.permissions, toolUsageInstructions: duetInstructions,
           idle: { read: ["paperclip_duet_capabilities", "paperclip_duet_tasks", "paperclip_duet_inbox"], start: "paperclip_duet_request_turn", instruction: duetInstructions },
           runtime: { workspace: "disabled", taskAttachments: "disabled", mcp: "first_party", leaseRenewal: "paperclip_duet_renew" },

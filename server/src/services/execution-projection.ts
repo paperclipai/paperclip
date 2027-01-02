@@ -29,6 +29,7 @@ import { activeNativeReviewRunIds, readNativeReviewAssignmentContext } from "./n
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
 import {
   assignmentStopFieldsSql, assignmentStopRequested, duetPickupStatesForRuns, expiredPickupProvider, type DuetPickupState,
+  isTerminalOrStoppingNativePhase,
   museDetectorCheckOverdue, museOfferGuidance, museOfferStateSql, type MuseOfferState,
   museQueueWaitsByAgent, unacceptedExpirySql, type MuseQueueWait,
 } from "../modules/external-agents/index.js";
@@ -355,7 +356,6 @@ export async function executionProjectionsForRuns(
             eq(heartbeatRuns.nativeIssueId, nativeRunFinalizations.issueId),
             eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.runtimeMode, "native"),
             eq(heartbeatRuns.nativeSessionId, textAsUuid(dotRunnerAssignments.normalizedSessionId)),
-            sql`coalesce(${heartbeatRuns.nativePhase}, '') not in ('terminal_failure', 'turn_stopping', 'turn_stopped')`,
             isNull(heartbeatRuns.errorCode),
           )})`,
           nativePhase: heartbeatRuns.nativePhase,
@@ -533,7 +533,8 @@ export async function executionProjectionsForRuns(
     .map(row => row.runId));
   const activeReviews = reviews.size ? await read(() => activeNativeReviewRunIds(db, companyId, [...reviews])) : new Set<string>();
   for (const assignment of dotJournalAssignments) {
-    const { runId, provider, offeredAt, offered, matchingSession, controllerGeneration, assignmentControllerGeneration, phase } = assignment;
+    const { runId, provider, offeredAt, offered, controllerGeneration, assignmentControllerGeneration, phase } = assignment;
+    const matchingSession = assignment.matchingSession && !isTerminalOrStoppingNativePhase(assignment.nativePhase);
     const driver = dotJournalProviderByRun.get(runId);
     if (driver === "claude_duet" && (assignmentStopRequested(assignment.stopFields) ||
         assignment.nativePhase === "turn_stopping" || assignment.nativePhase === "turn_stopped")) {

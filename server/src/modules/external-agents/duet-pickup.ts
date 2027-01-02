@@ -10,7 +10,7 @@ import { McpOAuthError, type McpPrincipal } from "../../services/public-mcp/oaut
 import { notifyQueuedRunDispatch } from "../../services/run-dispatch-notifications.js";
 import { withExternalAdmissionGuard, type ExternalAdmissionTransaction } from "./admission.js";
 import { duetDirectReadySql, duetPickupRecovery } from "./duet.js";
-import { assignmentStopFieldsSql, assignmentStopRequested } from "./dot-assignment-fencing.js";
+import { assignmentStopFieldsSql, assignmentStopRequested, isTerminalOrStoppingNativePhase } from "./dot-assignment-fencing.js";
 import { duetResetCommandSql } from "./duet-reset.js";
 import { duetCanReadRun, duetRunFields, duetTaskCondition, firstReadableDuetPickup } from "./duet-authority.js";
 
@@ -164,9 +164,7 @@ export async function pickUpDuetRun(db: Db, principal: McpPrincipal, requestedRu
       nativePhase: heartbeatRuns.nativePhase })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, requestedRunId), eq(heartbeatRuns.companyId, companyId),
         eq(heartbeatRuns.agentId, agentId), currentIntake(binding), not(duetResetCommandSql()))).for("update");
-    if (!run || (run.status === "running" && ["terminal_failure", "turn_stopping", "turn_stopped"].includes(run.nativePhase ?? ""))) {
-      throw unavailable();
-    }
+    if (!run || (run.status === "running" && isTerminalOrStoppingNativePhase(run.nativePhase))) throw unavailable();
     const runId = run.id;
     return withExternalAdmissionGuard(tx, companyId, agentId, async () => {
       const [current] = await tx.select({ id: bindings.id }).from(bindings).where(and(

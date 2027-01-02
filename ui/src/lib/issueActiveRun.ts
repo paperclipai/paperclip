@@ -1,6 +1,7 @@
 import type { Issue } from "@paperclipai/shared";
 import type { ActiveRunForIssue, LiveRunForIssue } from "../api/heartbeats";
 import { isTerminalRunStatus } from "./heartbeat-run-cache";
+import { preferDuetExecution } from "./duet-run";
 import { preferMuseExecution } from "./muse-offer";
 
 export function issueRunQueueOrder(run: Pick<ActiveRunForIssue, "status" | "execution">) {
@@ -8,22 +9,22 @@ export function issueRunQueueOrder(run: Pick<ActiveRunForIssue, "status" | "exec
   return run.execution?.agentQueue?.position ?? Number.MAX_SAFE_INTEGER;
 }
 
-function preferActiveExecution(run: ActiveRunForIssue, live: LiveRunForIssue) {
+type FresherRunRead = "active" | "live";
+
+function preferActiveExecution(run: ActiveRunForIssue, live: LiveRunForIssue, fresher?: FresherRunRead) {
   if (run.id !== live.id || isTerminalRunStatus(live.status)) return false;
-  if (run.execution?.cause === "duet_assignment_unavailable" && live.execution?.manualPickup === "claude_duet") {
-    return live.status === "queued" || run.execution.lastConfirmedActivityAt === live.execution.lastConfirmedActivityAt;
-  }
-  return run.execution?.cause === "duet_stopping" || preferMuseExecution(run.execution, live.execution);
+  return preferDuetExecution(run, live, fresher) || preferMuseExecution(run.execution, live.execution);
 }
 
 export function excludeSettledIssueRuns(
   activeRun: ActiveRunForIssue | null,
   liveRuns: LiveRunForIssue[] | undefined,
   history: readonly { runId: string; status: string }[],
+  fresher?: FresherRunRead,
 ) {
   let runs = liveRuns ?? [];
-  if (activeRun?.execution?.cause) {
-    const index = runs.findIndex(run => preferActiveExecution(activeRun, run));
+  if (activeRun?.execution?.cause || activeRun?.execution?.manualPickup) {
+    const index = runs.findIndex(run => preferActiveExecution(activeRun, run, fresher));
     if (index >= 0) {
       runs = runs.slice();
       runs[index] = { ...runs[index], execution: activeRun.execution };
@@ -50,6 +51,7 @@ export function resolveIssueActiveRun(
   issue: Pick<Issue, "status" | "executionRunId"> | null | undefined,
   activeRun: ActiveRunForIssue | null | undefined,
   liveRuns?: readonly LiveRunForIssue[],
+  fresher?: FresherRunRead,
 ): ActiveRunForIssue | null {
   if (!shouldTrackIssueActiveRun(issue)) return null;
   // The active-run query stops polling while the live-run list is populated.
@@ -57,6 +59,6 @@ export function resolveIssueActiveRun(
   const runId = issue?.executionRunId ?? activeRun?.id;
   if (!runId) return null;
   const live = liveRuns?.find((run) => run.id === runId);
-  if (activeRun?.id === runId && (!live || preferActiveExecution(activeRun, live))) return activeRun;
+  if (activeRun?.id === runId && (!live || preferActiveExecution(activeRun, live, fresher))) return activeRun;
   return live ?? null;
 }
