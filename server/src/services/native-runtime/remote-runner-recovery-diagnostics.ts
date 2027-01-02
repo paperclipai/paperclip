@@ -40,6 +40,25 @@ const RUNNER_DIAGNOSTIC_MAX_CHARS = 500;
 const RUNNER_DIAGNOSTIC_COUNT = 4;
 const RECOVERABLE_FAILURE_PATTERN = /^[A-Za-z0-9_.:-]{1,120}$/;
 const RELAUNCH_REFUSALS: ReadonlySet<string> = new Set(UNCONNECTED_AUTHORITY_RELAUNCH_REFUSALS);
+const DIAGNOSTIC_ANSI_CSI_PATTERN = /(?:\u001b|\\u\{1b\})\[[0-9;?]*[A-Za-z]/gi;
+const DIAGNOSTIC_MIDDLE_ELLIPSIS = " ... ";
+const MIN_OLDER_DIAGNOSTIC_ENTRY_BUDGET_CHARS = 48;
+
+function stripDiagnosticAnsi(text: string): string {
+  return text.replace(DIAGNOSTIC_ANSI_CSI_PATTERN, "");
+}
+
+function boundDiagnosticEntryHeadAndTail(text: string, maxChars: number): string {
+  if (maxChars <= 0) return "";
+  if (text.length <= maxChars) return text;
+  if (maxChars <= DIAGNOSTIC_MIDDLE_ELLIPSIS.length + 2) {
+    return text.slice(0, maxChars);
+  }
+  const available = maxChars - DIAGNOSTIC_MIDDLE_ELLIPSIS.length;
+  const headChars = Math.ceil(available / 2);
+  const tailChars = available - headChars;
+  return `${text.slice(0, headChars)}${DIAGNOSTIC_MIDDLE_ELLIPSIS}${text.slice(text.length - tailChars)}`;
+}
 
 /**
  * Prints a bounded tail of the exited Runner's sandbox-local exit evidence: the
@@ -61,8 +80,15 @@ export function describeExitedRemoteRunnerReason(state: Record<string, unknown> 
   const failure = typeof state.recoverableFailure === "string" ? state.recoverableFailure
     : typeof state.recoverable_failure === "string" ? state.recoverable_failure : null;
   const diagnostics = Array.isArray(state.diagnostics)
-    ? state.diagnostics.filter((value): value is string => typeof value === "string").slice(-RUNNER_DIAGNOSTIC_COUNT)
-      .map(value => redact(value).slice(-RUNNER_DIAGNOSTIC_MAX_CHARS))
+    ? state.diagnostics
+        .filter((value): value is string => typeof value === "string")
+        .slice(-RUNNER_DIAGNOSTIC_COUNT)
+        .map((value) =>
+          boundDiagnosticEntryHeadAndTail(
+            stripDiagnosticAnsi(redact(value)),
+            RUNNER_DIAGNOSTIC_MAX_CHARS,
+          ),
+        )
     : [];
   return {
     ...(failure && RECOVERABLE_FAILURE_PATTERN.test(failure) ? { runnerRecoverableFailure: failure } : {}),
@@ -146,8 +172,15 @@ export function readRemoteRunnerRecoveryDiagnostic(value: unknown): RemoteRunner
       runnerExitEvidence, freshRelaunchRefusedBy } = value as Record<string, unknown>;
     if (!stages.some(candidate => candidate === stage) || !reasons.some(candidate => candidate === reason)) return null;
     const diagnostics = Array.isArray(runnerDiagnostics)
-      ? runnerDiagnostics.filter((entry): entry is string => typeof entry === "string").slice(-RUNNER_DIAGNOSTIC_COUNT)
-        .map(entry => entry.slice(-RUNNER_DIAGNOSTIC_MAX_CHARS))
+      ? runnerDiagnostics
+          .filter((entry): entry is string => typeof entry === "string")
+          .slice(-RUNNER_DIAGNOSTIC_COUNT)
+          .map((entry) =>
+            boundDiagnosticEntryHeadAndTail(
+              stripDiagnosticAnsi(entry),
+              RUNNER_DIAGNOSTIC_MAX_CHARS,
+            ),
+          )
       : [];
     return {
       stage, reason,
@@ -531,17 +564,39 @@ export function formatStoppedPluginTaskCompletionDiagnostic(input: {
   }
   if (input.exitedDiagnostics.runnerLifecycle) parts.push(`lifecycle=${input.exitedDiagnostics.runnerLifecycle}`);
   if (input.exitedDiagnostics.runnerRecoverableFailure) parts.push(`recoverableFailure=${input.exitedDiagnostics.runnerRecoverableFailure}`);
-  // Keep the status fields and provider error code intact; only the saved
-  // Runner messages give way (keeping their newest end) when the bound is hit.
   const head = input.redact(parts.join(" "));
-  const savedMessages = input.exitedDiagnostics.runnerDiagnostics?.length
-    ? input.redact(input.exitedDiagnostics.runnerDiagnostics.join(" | "))
-    : "";
-  if (!savedMessages) return head.slice(-STOPPED_PLUGIN_TASK_COMPLETION_DIAGNOSTIC_MAX_CHARS);
+  const cleanedEntries = (input.exitedDiagnostics.runnerDiagnostics ?? [])
+    .map((entry) => stripDiagnosticAnsi(input.redact(entry)))
+    .filter((entry) => entry.length > 0);
+  if (cleanedEntries.length === 0) {
+    return head.slice(-STOPPED_PLUGIN_TASK_COMPLETION_DIAGNOSTIC_MAX_CHARS);
+  }
   const prefix = `${head} diagnostics=`;
   const room = STOPPED_PLUGIN_TASK_COMPLETION_DIAGNOSTIC_MAX_CHARS - prefix.length;
   if (room <= 0) return head.slice(-STOPPED_PLUGIN_TASK_COMPLETION_DIAGNOSTIC_MAX_CHARS);
-  return prefix + savedMessages.slice(-room);
+  const separator = " | ";
+  const selectedReversed: string[] = [];
+  let remaining = room;
+  for (let index = cleanedEntries.length - 1; index >= 0 && remaining > 0; index -= 1) {
+    const entry = cleanedEntries[index]!;
+    const separatorLength = selectedReversed.length > 0 ? separator.length : 0;
+    const budgetForEntry = remaining - separatorLength;
+    if (
+      budgetForEntry <= 0 ||
+      (selectedReversed.length > 0 && budgetForEntry < MIN_OLDER_DIAGNOSTIC_ENTRY_BUDGET_CHARS)
+    ) {
+      break;
+    }
+    if (entry.length <= budgetForEntry) {
+      selectedReversed.push(entry);
+      remaining -= separatorLength + entry.length;
+    } else {
+      selectedReversed.push(boundDiagnosticEntryHeadAndTail(entry, budgetForEntry));
+      remaining = 0;
+      break;
+    }
+  }
+  return prefix + selectedReversed.reverse().join(separator);
 }
 
 export async function readStoppedPluginTaskCompletionDiagnostic(
