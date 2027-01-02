@@ -91,10 +91,10 @@ export async function explainOnlineWorkspaceSource(db: ReadDb, workspace: Worksp
   const ordinaryUnproven = explained && "unproven" in explained ? explained.unproven : null;
   let nestedGit: WorkspaceGitSourceRoots[] = [];
   if (ordinary) {
-    const marker = await fs.lstat(path.join(ordinary.root, ".git")).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error; return null;
-    });
-    if (!marker) {
+    let rootRepository = false;
+    try { rootRepository = (await readWorkspaceGitSourceRoots(ordinary.root)) !== null; }
+    catch { rootRepository = true; }
+    if (!rootRepository) {
       try { nestedGit = await readNestedWorkspaceGitSourceRoots(ordinary.root); } catch { return unproven("nested_git_unreadable"); }
       if (!nestedGit.length) return { ...ordinary, kind: "ordinary", projectIds: ordinary.projectId ? [ordinary.projectId] : [], companions: [] };
     }
