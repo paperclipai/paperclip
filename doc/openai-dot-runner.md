@@ -410,12 +410,26 @@ previously completed pairing remains visible. Completing pairing also saves the 
 ## Checking pickup in traces
 
 With tracing enabled, a completed, authenticated `paperclip_dot_inbox` call
-records two fields on its existing `mcp.agent.call` span.
+records pickup details on its existing `mcp.agent.call` span.
 `paperclip.mcp.include_assignment` is true only when the client requested
 `includeAssignment: true`. False includes clients with an older tool schema
 that omit the option. `paperclip.mcp.inbox_offer` describes the returned
 `pendingOffer` even on an empty page. It is `none` for no offer, `reference`
 for a reference alone, or `inline` for a reference with an assignment.
+
+For an authorized offer, `paperclip.mcp.inbox_assignment_view` can report the
+view the client requested and what Paperclip returned.
+
+- `ordinary` when the client requested inline without the compact view.
+- `compact` when the client requested both inline and the compact view, and
+  Paperclip returned the compact view.
+- `compact_fallback` when the client requested both options and Paperclip
+  returned the ordinary inline assignment.
+- `compact_reference` when the client requested both options and Paperclip
+  returned only an assignment reference.
+
+The view field is absent when there is no offer or the client did not request
+the compact view and received only a reference.
 
 An inline response shows what Paperclip returned. It cannot confirm the
 client used it. On a successful `paperclip_dot_read`, check

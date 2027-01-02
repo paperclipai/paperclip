@@ -109,6 +109,7 @@ describe("durable Dot Runner integration", () => {
       expect(await heartbeat.getRun(assignment.runId)).toMatchObject({ status: "succeeded" });
       const runHash = createHash("sha256").update(assignment.runId).digest("hex").slice(0, 12);
       const observed = calls().map(span => span.attributes);
+      expect(observed.every(entry => entry["paperclip.mcp.inbox_assignment_view"] === undefined)).toBe(true);
       const expected = {
         "paperclip.task.run.run_id": runHash,
         "paperclip.mcp.request_to_call_ms": expect.any(Number),
@@ -131,6 +132,7 @@ describe("durable Dot Runner integration", () => {
       "openai_dot", prompt, "paperclip", undefined, false, false,
     );
     try {
+      const calls = captureAgentCalls();
       const named = (await createDotRunnerMcpTools(db).listTools(f.principal)).find(tool => tool.name === "paperclip_dot_inbox");
       expect(named?.inputSchema.properties).toHaveProperty("assignmentView.const", "compact_direct_chat");
       const read = await call("paperclip_dot_read", { assignmentId });
@@ -182,8 +184,30 @@ describe("durable Dot Runner integration", () => {
           const expected = await call("paperclip_dot_read", { assignmentId });
           expect((await inbox(options)).body.result.structuredContent.result.pendingOffer.assignment).toEqual(expected);
         }
+        await setProjection(JSON.stringify({ ...fullModel, task: { ...fullModel.task, prompt: "[REDACTED]" } }));
+        const restricted = await inbox(options);
+        expect(restricted.body.result.structuredContent.result.pendingOffer).toMatchObject({ assignmentId });
+        expect(restricted.body.result.structuredContent.result.pendingOffer).not.toHaveProperty("assignment");
       } finally {
         await setProjection(assignment.projection.text as string);
+      }
+      const entries = calls().filter(span => span.attributes["paperclip.mcp.tool"] === "paperclip_dot_inbox");
+      const runHash = createHash("sha256").update(assignment.runId).digest("hex").slice(0, 12);
+      expect(entries.map(({ attributes }) => [
+        attributes["paperclip.task.run.run_id"], attributes["paperclip.mcp.include_assignment"],
+        attributes["paperclip.mcp.inbox_offer"], attributes["paperclip.mcp.inbox_assignment_view"],
+      ])).toEqual([
+        [runHash, true, "inline", "ordinary"],
+        [runHash, true, "inline", "compact"],
+        [runHash, false, "reference", undefined],
+        [runHash, true, "inline", "compact_fallback"],
+        [runHash, true, "inline", "compact_fallback"],
+        [runHash, true, "inline", "compact_fallback"],
+        [runHash, true, "reference", "compact_reference"],
+      ]);
+      const attributes = JSON.stringify(entries.map(span => span.attributes));
+      for (const value of [assignmentId, assignment.runId, prompt, "A changed guide."]) {
+        expect(attributes).not.toContain(value);
       }
       expect(await f.db.select().from(dotRunnerOperations).where(eq(dotRunnerOperations.assignmentId, assignmentId))).toEqual([]);
     } finally {
@@ -285,7 +309,8 @@ describe("durable Dot Runner integration", () => {
       };
       expect(entries("inbox").map(span => span.attributes)).toEqual([
         { ...inbox, "paperclip.task.run.run_id": runHash, "paperclip.mcp.include_assignment": false, "paperclip.mcp.inbox_offer": "reference" },
-        { ...inbox, "paperclip.task.run.run_id": runHash, "paperclip.mcp.include_assignment": true, "paperclip.mcp.inbox_offer": "inline" },
+        { ...inbox, "paperclip.task.run.run_id": runHash, "paperclip.mcp.include_assignment": true,
+          "paperclip.mcp.inbox_offer": "inline", "paperclip.mcp.inbox_assignment_view": "ordinary" },
         { ...inbox, "paperclip.mcp.include_assignment": false, "paperclip.mcp.inbox_offer": "none" },
       ]);
       expect(spans.every(span => !span.parentSpanContext && !span.events.length)).toBe(true);

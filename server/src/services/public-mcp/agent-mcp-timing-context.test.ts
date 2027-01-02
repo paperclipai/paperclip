@@ -256,19 +256,25 @@ it.each([TraceFlags.NONE, TraceFlags.SAMPLED])("records only successful Dot inbo
   const exporter = setupTracing();
   const reference = { assignmentId: "private-id" };
   const inline = { ...reference, assignment: { text: "private message" } };
+  const runId = "private-inbox-run";
   const cases = [
     { optIn: false, result: { pendingOffer: reference }, outcome: "completed", shape: "reference" },
     { optIn: true, result: { pendingOffer: reference }, outcome: "completed", shape: "reference" },
-    { optIn: true, result: { items: [], pendingOffer: inline }, outcome: "completed", shape: "inline" },
+    { optIn: true, result: { pendingOffer: reference }, outcome: "completed", shape: "reference", view: "compact_reference",
+      runId, expectedView: "compact_reference" },
+    { optIn: true, result: { items: [], pendingOffer: inline }, outcome: "completed", shape: "inline", view: "ordinary" },
+    { optIn: true, result: { pendingOffer: inline }, outcome: "completed", shape: "inline", view: "compact",
+      runId, expectedView: "compact" },
     { optIn: true, result: { items: [reference] }, outcome: "completed", shape: "none" },
-    { optIn: true, result: { status: "pending", pendingOffer: inline }, outcome: "pending" },
-    { optIn: true, result: { isError: true, pendingOffer: inline }, outcome: "failed" },
+    { optIn: true, result: { status: "pending", pendingOffer: inline }, outcome: "pending", view: "compact", runId },
+    { optIn: true, result: { isError: true, pendingOffer: inline }, outcome: "failed", view: "compact", runId },
   ] as const;
   await context.with(trace.setSpanContext(ROOT_CONTEXT, requestParent(flags)), async () => {
-    for (const { optIn, result } of cases) {
-      const value = { outcome: "completed", result };
+    for (const test of cases) {
+      const value = { outcome: "completed", result: test.result };
       expect(await withAgentMcpSpan("call", async () => {
-        recordDotInboxOptIn(optIn);
+        if ("runId" in test) recordAuthorizedAgentMcpRun(test.runId);
+        recordDotInboxOptIn(test.optIn, "view" in test ? test.view : undefined);
         return value;
       }, "private-agent", "paperclip_dot_inbox")).toBe(value);
     }
@@ -279,6 +285,8 @@ it.each([TraceFlags.NONE, TraceFlags.SAMPLED])("records only successful Dot inbo
     "paperclip.mcp.agent_hash": agentHash,
     "paperclip.mcp.outcome": test.outcome,
     ...("shape" in test ? { "paperclip.mcp.include_assignment": test.optIn, "paperclip.mcp.inbox_offer": test.shape } : {}),
+    ...("runId" in test ? { "paperclip.task.run.run_id": hash(test.runId) } : {}),
+    ...("expectedView" in test ? { "paperclip.mcp.inbox_assignment_view": test.expectedView } : {}),
   })));
   expect(spans.every(span => !span.events.length)).toBe(true);
 });

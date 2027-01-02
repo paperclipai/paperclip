@@ -2272,8 +2272,17 @@ export function createDotRunnerMcpTools(
       else if (name === "paperclip_dot_inbox") {
         const includeAssignment = provider === "openai_dot" && input.includeAssignment === true;
         const view = includeAssignment && input.assignmentView === DOT_COMPACT_CHAT_VIEW ? DOT_COMPACT_CHAT_VIEW : includeAssignment;
-        result = await broker.mailbox(principal, Number(input.after), view);
-        if (provider === "openai_dot") recordDotInboxOptIn(includeAssignment);
+        const page = await broker.mailbox(principal, Number(input.after), view);
+        if (provider === "openai_dot") {
+          const assignment = page.pendingOffer?.assignment;
+          if (view === DOT_COMPACT_CHAT_VIEW && page.pendingOffer) {
+            recordDotInboxOptIn(includeAssignment, !assignment ? "compact_reference"
+              : assignment.offerView === DOT_COMPACT_CHAT_VIEW ? "compact" : "compact_fallback");
+          } else {
+            recordDotInboxOptIn(includeAssignment, assignment ? "ordinary" : undefined);
+          }
+        }
+        result = page;
       }
       else if (name === "paperclip_dot_confirm_event") result = await broker.confirmChallenge(principal, String(input.challenge));
       else if (name === "paperclip_dot_control_ack") result = await broker.controlAck(principal, String(input.assignmentId), String(input.requestId));
