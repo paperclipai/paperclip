@@ -41,6 +41,38 @@ function baseTools() {
 }
 
 describe("run_paperclip_script sandbox runtime", () => {
+  it("reads text and base64 resources without host globals", async () => {
+    const source = "first\ncafé 🦊";
+    const blob = Buffer.from(source).toString("base64").replace(/.{4}/g, "$&\n");
+    const dispatchToolCall = vi.fn().mockResolvedValue({
+      data: { content: [{ resource: { text: source } }, { resource: { blob } }] },
+    });
+    const envelope = await executePaperclipScript({
+      tools: [{ name: "get_file_contents", description: "Read file", readOnly: true }],
+      input: {
+        readOnly: true, args: {}, timeoutMs: 10000,
+        code: `
+          const file = await paperclip.get_file_contents({});
+          const lines = file.data.content.map(({ resource }) =>
+            (resource.text ?? paperclip.decodeBase64Utf8(resource.blob)).split("\\n")[1]);
+          const invalid = [null, "!!!!", "/w==", "YQ=", "A".repeat(2097153)].map(value => {
+            try { paperclip.decodeBase64Utf8(value); }
+            catch (error) { return error instanceof TypeError; }
+            return false;
+          });
+          return { lines, invalid, empty: paperclip.decodeBase64Utf8(""),
+            globals: [typeof Buffer, typeof atob, typeof TextDecoder] };
+        `,
+      },
+      dispatchToolCall,
+    });
+    expect(envelope.result).toEqual({
+      lines: ["café 🦊", "café 🦊"], invalid: Array(5).fill(true), empty: "",
+      globals: ["undefined", "undefined", "undefined"],
+    });
+    expect(dispatchToolCall).toHaveBeenCalledTimes(1);
+  }, SANDBOX_TEST_TIMEOUT_MS);
+
   it("keeps list pagination from the source across asset windows", async () => {
     const pagination = { hasMore: true, nextOffset: 1 };
     const dispatchToolCall = vi.fn()
