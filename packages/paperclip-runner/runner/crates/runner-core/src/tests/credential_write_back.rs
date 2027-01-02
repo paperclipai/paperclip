@@ -73,6 +73,55 @@ fn replacement_follows_the_adapter_freshness_rules() {
         ("grok unreadable expiry", "grok", grok(IDENTITY, json!("tomorrow")), &grok_host, false),
         ("grok implausible", "grok", grok(IDENTITY, json!(1_800_000_000 + 401 * 86_400)), &grok_host, false),
         ("grok host expiry missing", "grok", grok(IDENTITY, json!(1_800_003_660)), &grok(IDENTITY, Value::Null), false),
+        (
+            "grok cursor session same refresh newer",
+            "grok",
+            grok("cursor::session", json!(1_800_003_660)),
+            &grok("cursor::session", json!(1_800_003_600)),
+            true,
+        ),
+        (
+            "grok cursor session different refresh newer",
+            "grok",
+            json!({ "cursor::session": {"key":"access-b", "refresh_token":"refresh-b", "expires_at": 1_800_003_660}}),
+            &grok("cursor::session", json!(1_800_003_600)),
+            false,
+        ),
+        (
+            "grok cursor session same refresh older",
+            "grok",
+            grok("cursor::session", json!(1_800_003_540)),
+            &grok("cursor::session", json!(1_800_003_600)),
+            false,
+        ),
+        (
+            "grok cursor named id same refresh newer",
+            "grok",
+            grok("cursor::user_42", json!(1_800_003_660)),
+            &grok("cursor::user_42", json!(1_800_003_600)),
+            true,
+        ),
+        (
+            "grok cursor empty suffix",
+            "grok",
+            grok("cursor::", json!(1_800_003_660)),
+            &grok("cursor::", json!(1_800_003_600)),
+            false,
+        ),
+        (
+            "grok cursor invalid suffix",
+            "grok",
+            grok("cursor::bad/id", json!(1_800_003_660)),
+            &grok("cursor::bad/id", json!(1_800_003_600)),
+            false,
+        ),
+        (
+            "grok non-cursor non-uuid",
+            "grok",
+            grok("issuer::not-a-uuid", json!(1_800_003_660)),
+            &grok("issuer::not-a-uuid", json!(1_800_003_600)),
+            false,
+        ),
     ];
     for (name, provider, source, destination, expected) in cases {
         let decision = prefer_source(

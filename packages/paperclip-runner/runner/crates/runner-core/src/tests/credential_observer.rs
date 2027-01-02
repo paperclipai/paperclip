@@ -221,6 +221,55 @@ fn grok_seed_catches_pre_start_refresh_and_close_handoff() {
 }
 
 #[test]
+fn grok_cursor_session_tracks_refreshes_and_refresh_token_identity_without_leaking_tokens() {
+    let cursor = |key: &str, refresh: &str| {
+        json!({"cursor::session": {
+            "key": key,
+            "refresh_token": refresh,
+            "auth_mode": "oidc",
+            "oidc_issuer": "https://cursor.com",
+            "api_origin": "https://api2.cursor.sh",
+        }})
+    };
+    let seed = cursor("cursor-access-seed", "cursor-refresh-a");
+    let refreshed = cursor("cursor-access-next", "cursor-refresh-a");
+    let other_account = cursor("cursor-access-other", "cursor-refresh-b");
+
+    let seed_snap = parse_snapshot("grok", &serde_json::to_vec(&seed).unwrap()).unwrap();
+    let refreshed_snap = parse_snapshot("grok", &serde_json::to_vec(&refreshed).unwrap()).unwrap();
+    let other_snap = parse_snapshot("grok", &serde_json::to_vec(&other_account).unwrap()).unwrap();
+    assert_eq!(seed_snap.identity, refreshed_snap.identity);
+    assert_ne!(seed_snap.fingerprint, refreshed_snap.fingerprint);
+    assert_ne!(seed_snap.identity, other_snap.identity);
+    assert!(parse_snapshot(
+        "grok",
+        &serde_json::to_vec(&json!({"cursor::": {"key":"k","refresh_token":"r"}})).unwrap()
+    )
+    .is_none());
+    assert!(parse_snapshot(
+        "grok",
+        &serde_json::to_vec(&json!({"issuer::not-a-uuid": {"key":"k","refresh_token":"r"}}))
+            .unwrap()
+    )
+    .is_none());
+
+    let mut f = Fixture::new("grok", &seed);
+    f.observer.poll(true).unwrap();
+    assert!(f.observer.pending().is_none());
+    f.write("auth.json", &refreshed);
+    f.observer.activate().unwrap();
+    assert_eq!(f.observer.pending(), Some(update_event("grok", 1)));
+    let persisted = fs::read_to_string(f.root.join(STATE_FILE)).unwrap();
+    assert!(!persisted.contains("cursor-access-next"));
+    assert!(!persisted.contains("cursor-refresh-a"));
+    f.observer.acknowledge(1).unwrap();
+    f.write("auth-refresh.json", &other_account);
+    fs::remove_file(f.root.join("auth.json")).unwrap();
+    f.observer.poll(true).unwrap();
+    assert_eq!(f.observer.pending(), Some(update_event("grok", 2)));
+}
+
+#[test]
 fn codex_close_handoff_preserves_shutdown_refresh() {
     let mut f = Fixture::new("codex", &codex("seed"));
     f.write("auth.json", &codex("seed"));

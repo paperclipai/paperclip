@@ -28,6 +28,7 @@ enum Freshness {
     },
     Grok {
         identity: String,
+        refresh_token: String,
         expires: Expiry,
     },
 }
@@ -119,13 +120,13 @@ fn freshness(provider: &str, bytes: &[u8]) -> Freshness {
                 return Freshness::Unusable;
             }
             let (identity, auth) = object.iter().next().expect("one entry");
-            if !is_grok_identity(identity)
-                || !auth.is_object()
-                || nonempty(&auth["key"]).is_none()
-                || nonempty(&auth["refresh_token"]).is_none()
+            if !is_grok_identity(identity) || !auth.is_object() || nonempty(&auth["key"]).is_none()
             {
                 return Freshness::Unusable;
             }
+            let Some(refresh_token) = nonempty(&auth["refresh_token"]) else {
+                return Freshness::Unusable;
+            };
             let expires = match &auth["expires_at"] {
                 Value::Null => Expiry::Absent,
                 Value::String(raw) => parse_rfc3339_ms(raw).map_or(Expiry::Unreadable, Expiry::At),
@@ -141,6 +142,7 @@ fn freshness(provider: &str, bytes: &[u8]) -> Freshness {
             };
             Freshness::Grok {
                 identity: identity.clone(),
+                refresh_token: refresh_token.to_owned(),
                 expires,
             }
         }
@@ -148,7 +150,7 @@ fn freshness(provider: &str, bytes: &[u8]) -> Freshness {
     }
 }
 
-fn is_grok_identity(key: &str) -> bool {
+pub(crate) fn is_grok_uuid_identity(key: &str) -> bool {
     let bytes = key.as_bytes();
     if bytes.len() < 39 {
         return false;
@@ -166,6 +168,23 @@ fn is_grok_identity(key: &str) -> bool {
         return false;
     };
     &suffix[..2] == b"::" && uuid_valid && !prefix.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
+}
+
+fn is_grok_cursor_identity(key: &str) -> bool {
+    let Some(suffix) = key.strip_prefix("cursor::") else {
+        return false;
+    };
+    let bytes = suffix.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 128
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+pub(crate) fn is_grok_identity(key: &str) -> bool {
+    is_grok_uuid_identity(key) || is_grok_cursor_identity(key)
 }
 
 fn prefer_source(source: &Freshness, destination: &Freshness, now_ms: f64) -> bool {
@@ -188,18 +207,25 @@ fn prefer_source(source: &Freshness, destination: &Freshness, now_ms: f64) -> bo
         (
             Freshness::Grok {
                 identity: source_identity,
+                refresh_token: source_refresh,
                 expires: source_expiry,
             },
             Freshness::Grok {
                 identity: destination_identity,
+                refresh_token: destination_refresh,
                 expires: destination_expiry,
             },
-        ) if source_identity == destination_identity => match (source_expiry, destination_expiry) {
-            (Expiry::At(source), Expiry::At(destination)) => {
-                source - now_ms <= MAX_PLAUSIBLE_EXPIRY_MS && source > destination
+        ) if source_identity == destination_identity
+            && (is_grok_uuid_identity(source_identity)
+                || source_refresh == destination_refresh) =>
+        {
+            match (source_expiry, destination_expiry) {
+                (Expiry::At(source), Expiry::At(destination)) => {
+                    source - now_ms <= MAX_PLAUSIBLE_EXPIRY_MS && source > destination
+                }
+                _ => false,
             }
-            _ => false,
-        },
+        }
         _ => false,
     }
 }

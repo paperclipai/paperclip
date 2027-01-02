@@ -158,6 +158,35 @@ describe("connection usage probes", () => {
       headers: expect.objectContaining({ Authorization: "Bearer grok-selected-secret", "x-xai-token-auth": "xai-grok-cli" }),
     }));
   });
+  it("reports Cursor OIDC Grok subscriptions as unsupported without sending tokens to xAI billing", async () => {
+    const cursorAuth = JSON.stringify({
+      "cursor::session": {
+        key: "cursor-secret-token",
+        refresh_token: "cursor-refresh-token",
+        auth_mode: "oidc",
+        oidc_issuer: "https://cursor.com",
+        api_origin: "https://api2.cursor.sh",
+      },
+    });
+    const request = fixture({});
+    const result = await probeAiConnectionUsage({ provider: "xai", method: "subscription" }, cursorAuth, { request });
+    expect(result).toMatchObject({ status: "unsupported", errorCode: "unsupported", limits: [], overage: null });
+    expect(request).not.toHaveBeenCalled();
+  });
+  it("rejects untrusted Grok origins during usage probing without issuing a request", async () => {
+    const untrustedAuth = JSON.stringify({
+      "cursor::session": {
+        key: "cursor-secret-token",
+        refresh_token: "cursor-refresh-token",
+        oidc_issuer: "https://cursor.com",
+        api_origin: "https://evil.example",
+      },
+    });
+    const request = fixture({});
+    const result = await probeAiConnectionUsage({ provider: "xai", method: "subscription" }, untrustedAuth, { request });
+    expect(result).toMatchObject({ status: "unavailable", errorCode: "authentication_required", limits: [], overage: null });
+    expect(request).not.toHaveBeenCalled();
+  });
   it("preserves the live Grok shape's omitted included usage instead of assuming zero", async () => {
     const result = await probeAiConnectionUsage({ provider: "xai", method: "subscription" }, grokAuth, {
       request: fixture({ config: {
