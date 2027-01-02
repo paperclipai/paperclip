@@ -243,6 +243,78 @@ describe("provider routing", () => {
       "openrouter/anthropic/claude-sonnet-4.6",
     );
   });
+  it("forwards optional per-model attachment and modalities capabilities to OpenCode", () => {
+    const route = aiProviderRoutingSchema.parse({
+      kind: "gateway",
+      protocol: "chat",
+      baseUrl: "https://gateway.example/v1",
+      models: [{
+        id: "deepseek-flash",
+        label: "DeepSeek Flash",
+        attachment: true,
+        modalities: { input: ["text", "image"], output: ["text"] },
+      }],
+    });
+    const projected = managedProviderRouting(
+      route,
+      "opencode_local",
+      "fixture-key",
+      "paperclip/deepseek-flash",
+    );
+    expect(projected.env.PAPERCLIP_AI_PROVIDER_MODEL_CAPABILITIES).toBe(JSON.stringify({
+      attachment: true,
+      modalities: { input: ["text", "image"], output: ["text"] },
+    }));
+    expect(JSON.parse(projected.env.OPENCODE_CONFIG_CONTENT!)).toMatchObject({
+      provider: {
+        paperclip: {
+          models: {
+            "deepseek-flash": {
+              name: "deepseek-flash",
+              attachment: true,
+              modalities: { input: ["text", "image"], output: ["text"] },
+            },
+          },
+        },
+      },
+    });
+
+    const defaults = managedProviderRouting(
+      aiProviderRoutingSchema.parse({
+        kind: "gateway",
+        protocol: "chat",
+        baseUrl: "https://gateway.example/v1",
+        models: [{ id: "deepseek-flash" }],
+      }),
+      "opencode_local",
+      "fixture-key",
+      "paperclip/deepseek-flash",
+    );
+    expect(defaults.env.PAPERCLIP_AI_PROVIDER_MODEL_CAPABILITIES).toBeUndefined();
+    expect(JSON.parse(defaults.env.OPENCODE_CONFIG_CONTENT!)).toMatchObject({
+      provider: {
+        paperclip: {
+          models: {
+            "deepseek-flash": { name: "deepseek-flash" },
+          },
+        },
+      },
+    });
+
+    for (const models of [
+      [{ id: "m", attachment: "yes" }],
+      [{ id: "m", modalities: { input: ["text", "hologram"] } }],
+      [{ id: "m", modalities: { input: ["text"], unknown: ["image"] } }],
+    ]) {
+      expect(aiProviderRoutingSchema.safeParse({
+        kind: "gateway",
+        protocol: "chat",
+        baseUrl: "https://gateway.example/v1",
+        models,
+      }).success).toBe(false);
+    }
+  });
+
   it("projects only a Bedrock API key and rejects general AWS access keys", () => {
     const routing = aiProviderRoutingSchema.parse({
       kind: "bedrock",

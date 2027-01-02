@@ -142,6 +142,41 @@ export const QUALIFIED_OPENCODE_VERSION = "1.18.34" as const;
 export const QUALIFIED_OPENCODE_MODEL =
   "openrouter/deepseek/deepseek-v4-flash-0731" as const;
 
+const OPENCODE_MODEL_MODALITIES = new Set(["text", "audio", "image", "video", "pdf"]);
+
+export interface OpenCodeModelCapabilities {
+  attachment?: boolean;
+  modalities?: {
+    input?: string[];
+    output?: string[];
+  };
+}
+
+export function resolveOpenCodeModelCapabilities(raw: unknown): OpenCodeModelCapabilities {
+  if (typeof raw !== "string" || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const source = parsed as Record<string, unknown>;
+    const capabilities: OpenCodeModelCapabilities = {};
+    if (typeof source.attachment === "boolean") capabilities.attachment = source.attachment;
+    if (source.modalities && typeof source.modalities === "object" && !Array.isArray(source.modalities)) {
+      const sourceModalities = source.modalities as Record<string, unknown>;
+      const modalities: NonNullable<OpenCodeModelCapabilities["modalities"]> = {};
+      for (const key of ["input", "output"] as const) {
+        const values = sourceModalities[key];
+        if (Array.isArray(values) && values.every((value) => typeof value === "string" && OPENCODE_MODEL_MODALITIES.has(value))) {
+          modalities[key] = [...values] as string[];
+        }
+      }
+      if (modalities.input !== undefined || modalities.output !== undefined) capabilities.modalities = modalities;
+    }
+    return capabilities;
+  } catch {
+    return {};
+  }
+}
+
 /** Resolve a declared, pinned native dependency without PATH or install fallback. */
 export function resolvePinnedOpenCodeCommand(
   issuer: string | URL = import.meta.url,
@@ -3737,6 +3772,9 @@ async function startRuntime(input: {
         : modelProvider === "paperclip"
           ? { context: 128_000, output: 0 }
           : undefined;
+    const modelCapabilities = resolveOpenCodeModelCapabilities(
+      input.options.environment?.PAPERCLIP_AI_PROVIDER_MODEL_CAPABILITIES,
+    );
 
     const config = {
       $schema: "https://opencode.ai/config.json",
@@ -3767,6 +3805,7 @@ async function startRuntime(input: {
           models: {
             [providerModelId]: {
               name: providerModelId,
+              ...modelCapabilities,
               ...(modelLimit ? { limit: modelLimit } : {}),
               ...(modelProvider === "openrouter"
                 ? { variants: {

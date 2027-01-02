@@ -10,6 +10,7 @@ describe("pluginTaskConfiguredEnvironment", () => {
         PAPERCLIP_AI_PROVIDER_KEY: "secret-boundless-key",
         PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW: "1048576",
         PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT: "65536",
+        PAPERCLIP_AI_PROVIDER_MODEL_CAPABILITIES: '{"attachment":true,"modalities":{"input":["text","image"],"output":["text"]}}',
       },
       "opencode",
     );
@@ -17,6 +18,7 @@ describe("pluginTaskConfiguredEnvironment", () => {
     expect(resolved).toEqual({
       PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW: "1048576",
       PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT: "65536",
+      PAPERCLIP_AI_PROVIDER_MODEL_CAPABILITIES: '{"attachment":true,"modalities":{"input":["text","image"],"output":["text"]}}',
     });
   });
 
@@ -97,5 +99,12 @@ describe("nativeProcessReuseKey for OpenCode model limits", () => {
     });
     expect(removedOutput).not.toBe(with1M);
     expect(removedOutput).not.toBe(absentA);
+
+    const withCapabilities = reuseKey({
+      PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW: "1048576",
+      PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT: "65536",
+      PAPERCLIP_AI_PROVIDER_MODEL_CAPABILITIES: '{"attachment":true,"modalities":{"input":["text","image"],"output":["text"]}}',
+    });
+    expect(withCapabilities).not.toBe(with1M);
   });
 });
