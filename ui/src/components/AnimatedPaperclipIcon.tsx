@@ -23,10 +23,14 @@ export function AnimatedPaperclipIcon({ className, ...props }: SVGProps<SVGSVGEl
   );
 }
 
-/** Full-page loading state: a large, centered, gray animated paperclip. */
-export function PaperclipLoading({ className }: { className?: string }) {
+/**
+ * Full-page loading state: a large, centered, gray animated paperclip.
+ * `blocksPage: false` for a spinner inside a dialog or panel, which does not
+ * mean the page itself is still loading.
+ */
+export function PaperclipLoading({ className, blocksPage = true }: { className?: string; blocksPage?: boolean }) {
   // While a full-page loading state is on screen the page has not loaded.
-  useBlockingPageGate();
+  useBlockingPageGate({ enabled: blocksPage });
   return (
     <div
       role="status"

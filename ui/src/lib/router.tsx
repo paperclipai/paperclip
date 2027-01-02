@@ -10,6 +10,7 @@ import {
   normalizeCompanyPrefix,
 } from "@/lib/company-routes";
 import { parseIssuePathIdFromPath } from "@/lib/issue-reference";
+import { pathnameMatchesNavTarget, useRouteTransition } from "./route-transition";
 
 function resolveTo(to: To, companyPrefix: string | null): To {
   if (typeof to === "string") {
@@ -42,6 +43,7 @@ export function useActiveCompanyPrefix(): string | null {
 }
 
 export * from "react-router-dom";
+export { BrowserRouter, useRouteTransition } from "./route-transition";
 
 type CompanyLinkProps = React.ComponentProps<typeof RouterDom.Link> & {
   disableIssueQuicklook?: boolean;
@@ -82,10 +84,33 @@ export const Link = React.forwardRef<HTMLAnchorElement, CompanyLinkProps>(
   },
 );
 
-export const NavLink = React.forwardRef<HTMLAnchorElement, React.ComponentProps<typeof RouterDom.NavLink>>(
-  function CompanyNavLink({ to, ...props }, ref) {
+type NavLinkProps = React.ComponentProps<typeof RouterDom.NavLink>;
+type NavLinkRenderProps = Parameters<Extract<NavLinkProps["className"], (...args: never[]) => unknown>>[0];
+
+export const NavLink = React.forwardRef<HTMLAnchorElement, NavLinkProps>(
+  function CompanyNavLink({ to, className, style, children, end, caseSensitive, ...props }, ref) {
     const companyPrefix = useActiveCompanyPrefix();
-    return <RouterDom.NavLink ref={ref} to={resolveTo(to, companyPrefix)} {...props} />;
+    const resolvedTo = resolveTo(to, companyPrefix);
+    const targetPathname = RouterDom.useResolvedPath(resolvedTo).pathname;
+    const { pendingLocation } = useRouteTransition();
+    const pendingActive = pendingLocation
+      ? pathnameMatchesNavTarget(pendingLocation.pathname, targetPathname, { end, caseSensitive })
+      : null;
+    const withPending = (args: NavLinkRenderProps): NavLinkRenderProps =>
+      pendingActive === null ? args : { ...args, isActive: pendingActive, isPending: args.isPending || pendingActive };
+    return (
+      <RouterDom.NavLink
+        ref={ref}
+        to={resolvedTo}
+        end={end}
+        caseSensitive={caseSensitive}
+        className={typeof className === "function" ? (args) => className(withPending(args)) : className}
+        style={typeof style === "function" ? (args) => style(withPending(args)) : style}
+        {...props}
+      >
+        {typeof children === "function" ? (args) => children(withPending(args)) : children}
+      </RouterDom.NavLink>
+    );
   },
 );
 

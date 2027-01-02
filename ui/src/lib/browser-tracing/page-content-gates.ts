@@ -21,10 +21,16 @@ interface GateState {
 
 const gates = new Map<number, GateState>();
 let nextGateId = 1;
+const listeners = new Set<() => void>();
+
+function notifyGateChange(): void {
+  for (const listener of [...listeners]) listener();
+}
 
 export function registerPageContentGate(kind: PageContentGateKind): number {
   const id = nextGateId++;
   gates.set(id, { kind, readyAt: null });
+  notifyGateChange();
   return id;
 }
 
@@ -34,7 +40,17 @@ export function setPageContentGateReady(id: number, readyAt: number | null): voi
 }
 
 export function unregisterPageContentGate(id: number): void {
-  gates.delete(id);
+  if (gates.delete(id)) notifyGateChange();
+}
+
+/**
+ * Calls `listener` whenever a gate is mounted or unmounted. Several changes
+ * can happen inside one React commit, so read the snapshot after the commit
+ * (for example in a microtask), not inside the listener.
+ */
+export function subscribePageContentGates(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
 }
 
 export interface PageContentGateSnapshot {
