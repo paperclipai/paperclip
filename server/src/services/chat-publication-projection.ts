@@ -61,9 +61,16 @@ const HTML_ATTR_RE =
 const CONNECTION_STRING_RE =
   /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqps?|ftp|sftp):\/\/[^\s<>()]+/gi;
 
-const MARKDOWN_LINK_RE = /\[([^\]\r\n]{1,500})\]\(([^)\r\n]+)\)/g;
+const MARKDOWN_LINK_RE =
+  /\[([^\]\r\n]{1,500})\]\(((?:[^()\r\n]|\([^()\r\n]*\))+)\)/g;
 const AUTOLINK_RE = /<(https?:\/\/[^\s<>]+)>/gi;
+const LINK_SLOT_OPEN = "\uE000";
+const LINK_SLOT_CLOSE = "\uE001";
+const LINK_SLOT_CHARS_RE = /[\uE000\uE001]/g;
+const LINK_SLOT_RE = /\uE000(\d+)\uE001/g;
+const LINK_SLOT_TAIL_RE = /\uE000(\d+)\uE001([^\s\uE000\uE001]*)/g;
 const PLAIN_HTTP_URL_RE = /https?:\/\/[^\s<>"'`]+/gi;
+const CHAT_PLAIN_HTTP_URL_RE = /https?:\/\/[^\s<>"'`\uE000\uE001]+/gi;
 const UNSAFE_SCHEME_RE =
   /\b(?:javascript|data|file|vbscript|ssh):[^\s<>"'`)\]]+/gi;
 const HTML_UNSAFE_SCHEME_RE =
@@ -216,22 +223,41 @@ export function sanitizeExternalChatUrl(input: string): string | null {
 }
 
 function sanitizeUrls(input: string): string {
-  let output = input.replace(
+  const projectedLinks: { text: string; markdown: boolean }[] = [];
+  const setAside = (text: string, markdown: boolean) =>
+    `${LINK_SLOT_OPEN}${projectedLinks.push({ text, markdown }) - 1}${LINK_SLOT_CLOSE}`;
+  let output = input.replace(LINK_SLOT_CHARS_RE, "");
+  output = output.replace(
     MARKDOWN_LINK_RE,
     (_match, label: string, href: string) => {
       const safeUrl = sanitizeExternalChatUrl(href);
-      return safeUrl ? `[${label}](${safeUrl})` : label;
+      return safeUrl
+        ? `${setAside("[", false)}${label}${setAside(`](${safeUrl})`, true)}`
+        : label;
     },
   );
   output = output.replace(AUTOLINK_RE, (_match, href: string) => {
     const safeUrl = sanitizeExternalChatUrl(href);
-    return safeUrl ? `<${safeUrl}>` : "[link removed]";
+    return safeUrl ? setAside(`<${safeUrl}>`, false) : "[link removed]";
   });
-  output = output.replace(PLAIN_HTTP_URL_RE, (href) => {
+  output = output.replace(
+    LINK_SLOT_TAIL_RE,
+    (match, index: string, tail: string) => {
+      if (!projectedLinks[Number(index)]?.markdown) return match;
+      const cut = tail.search(/[?#]/);
+      if (cut < 0 || /^[.,;:!?]+$/.test(tail.slice(cut))) return match;
+      return match.slice(0, match.length - tail.length + cut);
+    },
+  );
+  output = output.replace(CHAT_PLAIN_HTTP_URL_RE, (href) => {
     const trailing = href.match(/[.,;:!?]+$/)?.[0] ?? "";
     const candidate = trailing ? href.slice(0, -trailing.length) : href;
     return `${sanitizeExternalChatUrl(candidate) ?? "[link removed]"}${trailing}`;
   });
+  output = output.replace(
+    LINK_SLOT_RE,
+    (_match, index: string) => projectedLinks[Number(index)]?.text ?? "",
+  );
   return output.replace(UNSAFE_SCHEME_RE, "[link removed]");
 }
 

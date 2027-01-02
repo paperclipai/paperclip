@@ -3,6 +3,7 @@ import {
   UnsafeChatPublicationError,
   projectSafeChatPublication,
   projectSafeChatPublicationText,
+  projectSafeHtmlArtifactPublication,
   sanitizeExternalChatUrl,
 } from "./chat-publication-projection.js";
 
@@ -61,6 +62,47 @@ describe("chat publication projection", () => {
     expect(projected).not.toContain("signature");
     expect(projected).not.toContain("fragment");
     expect(projected).not.toContain("javascript:");
+  });
+
+  it("keeps text between adjacent Markdown links and autolinks intact", () => {
+    expect(
+      projectSafeChatPublicationText(
+        "[A](https://example.com/a?token=secret)・[B](https://example.com/b)、<https://example.com/c?sig=1>/[D](https://example.com/d)",
+      ),
+    ).toBe(
+      "[A](https://example.com/a)・[B](https://example.com/b)、<https://example.com/c>/[D](https://example.com/d)",
+    );
+    expect(
+      projectSafeChatPublicationText(
+        "See https://example.com/x?token=secret[next](https://example.com/y#private)",
+      ),
+    ).toBe("See https://example.com/x[next](https://example.com/y)");
+    expect(
+      projectSafeChatPublicationText("A\uE0000\uE001B [C](https://example.com/c)"),
+    ).toBe("A0B [C](https://example.com/c)");
+  });
+
+  it("still sanitizes URLs in link labels and after an early link close", () => {
+    expect(
+      projectSafeChatPublicationText(
+        "[https://example.com/a?token=secret](https://example.com/a)",
+      ),
+    ).toBe("[https://example.com/a](https://example.com/a)");
+    expect(
+      projectSafeChatPublicationText(
+        "[A](https://example.com/p_(x)?sig=secret) and [B](https://example.com/p_(y)/z#frag)",
+      ),
+    ).toBe(
+      "[A](https://example.com/p_(x)) and [B](https://example.com/p_(y)/z)",
+    );
+    expect(
+      projectSafeChatPublicationText(
+        "[A](https://example.com/a)'?sig=secret and [B](https://example.com/p_((x)))?sig=secret",
+      ),
+    ).toBe("[A](https://example.com/a)' and [B](https://example.com/p_((x)))");
+    expect(
+      projectSafeChatPublicationText("Did you read [it](https://example.com/a)?"),
+    ).toBe("Did you read [it](https://example.com/a)?");
   });
 
   it("accepts only public HTTPS display links", () => {
@@ -218,5 +260,13 @@ describe("chat publication projection", () => {
     expect(() => projectSafeChatPublicationText("a".repeat(1_000_001))).toThrow(
       UnsafeChatPublicationError,
     );
+  });
+
+  it("strips query and fragment from HTML URLs that contain private-use characters", () => {
+    const output = projectSafeHtmlArtifactPublication(
+      '<a href="https://example.com/a\uE000?sig=canary">one</a> <a href="https://example.com/b\uE001#sig=canary">two</a> https://example.com/c\uE000?sig=canary',
+    );
+
+    expect(output).not.toContain("canary");
   });
 });
