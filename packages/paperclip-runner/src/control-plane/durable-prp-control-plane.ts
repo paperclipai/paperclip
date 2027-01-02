@@ -490,7 +490,7 @@ const maintenanceCommandTypes = new Set([
 ]);
 
 function isStreamingEvent(event: Pick<DurableRecoveryCommittedEvent, "eventType" | "priority">): boolean {
-  return event.priority !== 0 && (event.eventType === "item.delta" || event.eventType === "usage.reported");
+  return event.priority !== 0 && event.eventType === "item.delta";
 }
 
 export interface EvictionCandidateContext {
@@ -631,7 +631,6 @@ interface IncrementalCheckpointSnapshot {
   readonly commands: VersionedRecordMap;
   readonly commandEntries: readonly { readonly key: string; readonly json: string }[];
   readonly events: VersionedRecordMap;
-  readonly latestUsage: DurableRecoveryCommittedEvent | undefined;
   readonly maxEventSourceSeq: number;
   readonly headerJson: string;
   readonly cursorJson: string;
@@ -867,14 +866,6 @@ function captureCheckpoint(state: StoredCoreState, runnerVersion: string, runner
   const { headerJson, stagedTemplateJson, runAttachTemplateJson } = serializeCheckpointHeader(state, runnerVersion, runnerDigest);
   if (stagedTemplateJson !== undefined) records.set("staged-attachment-template", stagedTemplateJson);
   if (runAttachTemplateJson !== undefined) records.set("run-attach-template", runAttachTemplateJson);
-  let latestUsage: DurableRecoveryCommittedEvent | undefined;
-  for (let i = committedEvents.length - 1; i >= 0; i -= 1) {
-    const candidate = committedEvents[i]!;
-    if (candidate.eventType === "usage.reported") {
-      latestUsage = candidate;
-      break;
-    }
-  }
   const workCommandIds: string[] = [];
   for (let i = 0; i < commands.length; i += 1) {
     const command = commands[i]!;
@@ -887,7 +878,7 @@ function captureCheckpoint(state: StoredCoreState, runnerVersion: string, runner
   for (let i = 0; i < committedEvents.length; i += 1) {
     const event = committedEvents[i]!;
     if (event.sourceSeq > highestRecordedSourceSeq) highestRecordedSourceSeq = event.sourceSeq;
-    if (!isStreamingEvent(event) || event === latestUsage) {
+    if (!isStreamingEvent(event)) {
       const { key, json } = cache ? cache.record("event:", event.sourceSeq, event) : uncachedRecord("event:", event.sourceSeq, event);
       records.set(key, json);
       recoveryEventCount += 1;
@@ -3536,28 +3527,19 @@ export class DurablePrpControlPlane {
 
   #buildEventSection(committedEvents: readonly DurableRecoveryCommittedEvent[]): {
     events: VersionedRecordMap;
-    latestUsage: DurableRecoveryCommittedEvent | undefined;
     maxEventSourceSeq: number;
   } {
-    let latestUsage: DurableRecoveryCommittedEvent | undefined;
-    for (let i = committedEvents.length - 1; i >= 0; i -= 1) {
-      const candidate = committedEvents[i]!;
-      if (candidate.eventType === "usage.reported") {
-        latestUsage = candidate;
-        break;
-      }
-    }
     const eventMap = new Map<string, string>();
     let maxEventSourceSeq = 0;
     for (let i = 0; i < committedEvents.length; i += 1) {
       const event = committedEvents[i]!;
       if (event.sourceSeq > maxEventSourceSeq) maxEventSourceSeq = event.sourceSeq;
-      if (!isStreamingEvent(event) || event === latestUsage) {
+      if (!isStreamingEvent(event)) {
         const { key, json } = this.#checkpointRecords.record("event:", event.sourceSeq, event);
         eventMap.set(key, json);
       }
     }
-    return { events: VersionedRecordMap.fromMap(eventMap), latestUsage, maxEventSourceSeq };
+    return { events: VersionedRecordMap.fromMap(eventMap), maxEventSourceSeq };
   }
 
   #buildCommandSection(
@@ -3636,7 +3618,6 @@ export class DurablePrpControlPlane {
         commands: cmdSection.commands,
         commandEntries: cmdSection.commandEntries,
         events: evtSection.events,
-        latestUsage: evtSection.latestUsage,
         maxEventSourceSeq: evtSection.maxEventSourceSeq,
         headerJson,
         cursorJson,
@@ -3685,15 +3666,12 @@ export class DurablePrpControlPlane {
     const runId = (headerDirty || dirty.commands) ? checkpointRunId(state) : prev.runId;
 
     let events = prev.events;
-    let latestUsage = prev.latestUsage;
     let maxEventSourceSeq = prev.maxEventSourceSeq;
     if (dirty.eventsFullRebuild) {
       const evtSection = this.#buildEventSection(state.committedEvents);
       events = evtSection.events;
-      latestUsage = evtSection.latestUsage;
       maxEventSourceSeq = evtSection.maxEventSourceSeq;
     } else if (dirty.eventDeltas.length > 0) {
-      let nextLatestUsage = prev.latestUsage;
       let nextMaxSeq = prev.maxEventSourceSeq;
       let nextEventCount = prev.events.size;
       const batchSet = new Map<string, string>();
@@ -3705,7 +3683,7 @@ export class DurablePrpControlPlane {
         const delta = dirty.eventDeltas[i]!;
         if (delta.kind === "append") {
           if (delta.evicted !== undefined) {
-            if (delta.evicted === nextLatestUsage || delta.evicted.sourceSeq >= nextMaxSeq) {
+            if (delta.evicted.sourceSeq >= nextMaxSeq) {
               needFullRebuild = true;
               break;
             }
@@ -3719,21 +3697,7 @@ export class DurablePrpControlPlane {
           }
           const added = delta.added;
           if (added.sourceSeq > nextMaxSeq) nextMaxSeq = added.sourceSeq;
-          if (added.eventType === "usage.reported") {
-            if (nextLatestUsage !== undefined && isStreamingEvent(nextLatestUsage)) {
-              const oldKey = `event:${nextLatestUsage.sourceSeq}`;
-              batchSet.delete(oldKey);
-              if (newInBatch.has(oldKey)) newInBatch.delete(oldKey);
-              else batchRemoved.add(oldKey);
-              nextEventCount -= 1;
-            }
-            nextLatestUsage = added;
-            const rec = this.#checkpointRecords.record("event:", added.sourceSeq, added);
-            batchRemoved.delete(rec.key);
-            batchSet.set(rec.key, rec.json);
-            newInBatch.add(rec.key);
-            nextEventCount += 1;
-          } else if (!isStreamingEvent(added)) {
+          if (!isStreamingEvent(added)) {
             const rec = this.#checkpointRecords.record("event:", added.sourceSeq, added);
             batchRemoved.delete(rec.key);
             batchSet.set(rec.key, rec.json);
@@ -3741,9 +3705,7 @@ export class DurablePrpControlPlane {
             nextEventCount += 1;
           }
         } else {
-          const isLatest = delta.previous === nextLatestUsage;
-          if (isLatest) nextLatestUsage = delta.updated;
-          if (!isStreamingEvent(delta.updated) || isLatest) {
+          if (!isStreamingEvent(delta.updated)) {
             const rec = this.#checkpointRecords.record("event:", delta.updated.sourceSeq, delta.updated);
             batchRemoved.delete(rec.key);
             batchSet.set(rec.key, rec.json);
@@ -3754,13 +3716,11 @@ export class DurablePrpControlPlane {
       if (needFullRebuild) {
         const evtSection = this.#buildEventSection(state.committedEvents);
         events = evtSection.events;
-        latestUsage = evtSection.latestUsage;
         maxEventSourceSeq = evtSection.maxEventSourceSeq;
       } else {
         const setPairs = batchSet.size > 0 ? [...batchSet.entries()] : [];
         const removedKeys = batchRemoved.size > 0 ? [...batchRemoved] : [];
         events = prev.events.apply(setPairs, removedKeys, nextEventCount);
-        latestUsage = nextLatestUsage;
         maxEventSourceSeq = nextMaxSeq;
       }
     }
@@ -3787,7 +3747,6 @@ export class DurablePrpControlPlane {
       commands,
       commandEntries,
       events,
-      latestUsage,
       maxEventSourceSeq,
       headerJson,
       cursorJson,
