@@ -842,7 +842,7 @@ function createBroker(db: Db) {
           limitations: [b.providerKind === "grok_bot" ? "Model and persistent context managed by Grok Bot" : "Model managed by Dot", "External interruption unconfirmed", "Provider spend unmetered"] };
       }));
     },
-    async bindingForAgent(companyId: string, agentId: string, viewer?: { operatorId: string; bindingId: string; agentReady: boolean; idle: boolean }) {
+    async bindingForAgent(companyId: string, agentId: string, viewer?: { operatorId: string; bindingId?: string; agentReady: boolean; idle: boolean }) {
       const [row] = await dotActiveBindingStatement(db).execute({ companyId, agentId });
       if (!row) return null;
       const { binding: b } = row;
@@ -905,6 +905,8 @@ function createBroker(db: Db) {
         ? Math.min(offered.acceptBy.getTime(), offered.expiresAt.getTime(), expiresAt) - Date.now() : 0;
       return { id: b.id, companyId: b.companyId, agentId: b.agentId, generation: b.generation, status: b.status, providerKind: b.providerKind, dotUrl: b.dotUrl,
         readyAt: b.readyAt, pairingExpiresAt: b.pairingExpiresAt, challengeExpiresAt: b.challengeExpiresAt, connected, subscriptionVerified,
+        ...(b.providerKind === "openai_dot" && b.status === "pairing" && viewer?.operatorId === b.operatorId
+          ? { pairingOperatorId: b.operatorId } : {}),
         ...(setupVerification && { setupVerification }),
         ...(readyOperator && operatorGrant && subscriptionVerified && !active ? { chatOperatorId: b.operatorId } : {}),
         ...(readyOperator && viewer.idle && operatorGrant && subscriptionExpired && !active ? { subscriptionRenewalOperatorId: b.operatorId } : {}),

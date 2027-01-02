@@ -190,11 +190,12 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
   });
   const binding = state.data?.binding;
   const pendingBinding = binding?.status === "pairing" ? binding : null;
-  const hasCurrentPrompt = !!pairing && pairing.bindingId === pendingBinding?.id
+  const otherPairing = !!pendingBinding && dotIdentityReady && pendingBinding.pairingOperatorId !== dotUserId;
+  const hasCurrentPrompt = !otherPairing && !!pairing && pairing.bindingId === pendingBinding?.id
     && Date.parse(pendingBinding.pairingExpiresAt ?? "") === Date.parse(pairing.expiresAt);
   const canPreparePairing = preset === "dot" && dotIdentityReady && state.data?.enabled && !!state.data.resourceUrl
     && state.data.canConfigureConnection
-    && (binding === null || !!pendingBinding);
+    && (binding === null || (!!pendingBinding && !otherPairing));
   const pairError = canPreparePairing && pair.variables === binding?.id ? pair.error : null;
   const preparePairing = canPreparePairing && !pairing && !invalidExpiryBindingId && !state.error && !pair.error
     && !attemptedAutomaticPairing.current
@@ -263,6 +264,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
     const current = currentDotIdentityReady.current && currentDotScope.current === dotScope && dotAttempt.current === attempt && isSuccess && data?.enabled === true
       && data.canConfigureConnection && data.resourceUrl === state.data?.resourceUrl
       && data.binding?.status === "pairing" && data.binding.id === pairing.bindingId
+      && data.binding.pairingOperatorId === dotUserId
       && Date.parse(data.binding.pairingExpiresAt ?? "") === expiresAt && expiresAt > Date.now();
     if (current) {
       const manualId = manual ? pairing.bindingId : null;
@@ -313,6 +315,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
         duetEnabled={duetEnabled}
         connection={connection} museEnabled={experimental.data?.enableMuse === true} dotDisabledReason={dotDisabledReason} dotResourceUrl={state.data?.resourceUrl} grokDisabledReason={grokDisabledReason} busy={busy}
         error={preset === "claude_duet" ? experimental.isPending ? undefined : "Claude Duet is unavailable. Ask your administrator to check Claude Duet access."
+          : preset === "dot" && otherPairing && !unavailable ? "Ask the person who started pairing to finish setup."
           : preset === "muse" ? experimental.isPending ? undefined : museDisabledReason : (error ? describeError(error).body : undefined) ?? (unavailable ? state.data?.agentLifecycleState === "terminated" ? "This agent was terminated. Invite another agent to connect Dot." : "Resume this agent before connecting Dot." : undefined)}
         approvalHref={pendingApproval && invitation?.approvalId ? `/approvals/${invitation.approvalId}` : undefined}
         dotApprovalPending={preset === "dot" && pendingApproval && !invitation?.approvalId}

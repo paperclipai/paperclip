@@ -43,6 +43,12 @@ for request routing and qualification across providers.
    for future chat requests. If the clipboard is unavailable, select the
    visible code or prompt and copy it yourself. The code belongs on Paperclip’s
    authorization page.
+   In **Harness / Runtime**, choose **Pair Dot** and expand **Set up the
+   plugin manually** for the same **Copy pairing code** action. Paperclip
+   checks the current operator, server, pairing and expiry before copying
+   either the code or the full setup prompt. Reloading clears the code from
+   the page. If you no longer have a valid code, choose **Create a new
+   prompt** to replace it and reuse the same plugin.
    If you originally sent the full setup prompt or are finishing from Runtime,
    use **Copy verification prompt** if Dot still needs to confirm task updates.
    This action verifies event delivery and preserves the existing chat

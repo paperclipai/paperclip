@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { hashKey, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
 import { describeError } from "../api/errors";
@@ -21,6 +21,17 @@ function idleChatBinding(connection: DotConnection | undefined, userId: string) 
     && binding.generation != null ? { bindingId: binding.id, generation: binding.generation } : null;
 }
 
+type RuntimePairing = DotPairing & { scope: string; resourceUrl: string; operatorId: string };
+
+function matchesPairing(pairing: RuntimePairing, connection: DotConnection | undefined) {
+  const binding = connection?.binding;
+  const expires = Date.parse(pairing.expiresAt);
+  return connection?.enabled && connection.canConfigureConnection && connection.resourceUrl === pairing.resourceUrl
+    && binding?.status === "pairing" && !binding.connected && binding.id === pairing.bindingId
+    && binding.pairingOperatorId === pairing.operatorId
+    && Date.parse(binding.pairingExpiresAt ?? "") === expires && expires > Date.now();
+}
+
 /** Pairing codes stay in component memory and expire; never save them in config. */
 export function DotRunnerConnection({ companyId, agentId }: {
   companyId?: string; agentId?: string;
@@ -28,19 +39,23 @@ export function DotRunnerConnection({ companyId, agentId }: {
   const client = useQueryClient();
   const identity = useAccountIdentity();
   const [copyBlockedFor, setCopyBlockedFor] = useState<string>();
-  const [pairing, setPairing] = useState<DotPairing | null>(null);
+  const [pairing, setPairing] = useState<RuntimePairing | null>(null);
+  const [failedCheck, setFailedCheck] = useState<string>();
   const path = `/companies/${companyId}/agents/${agentId}/dot-binding`;
   const options = dotConnectionQuery(companyId, agentId, "runtime", identity.userId);
   const key = options.queryKey;
   const state = useQuery(options);
+  const scope = hashKey(key);
+  const resourceUrl = state.data?.resourceUrl;
   // Read the connection state through the shared view: cached data stays
   // visible while a transient refetch fails,and a no-data failure shows
   // readable copy with Retry.
   const stateView = useQueryView(state);
   const pair = useMutation({
     mutationFn: async (replaceBindingId?: string) => {
+      if (!resourceUrl || !identity.current || !identity.userId) return;
       const result = await dotInvitationsApi.pair(companyId!, agentId!, replaceBindingId);
-      setPairing(result);
+      setPairing({ ...result, resourceUrl, scope, operatorId: identity.userId });
     },
     onSettled: () => client.invalidateQueries({ queryKey: key }),
     gcTime: 0,
@@ -63,18 +78,30 @@ export function DotRunnerConnection({ companyId, agentId }: {
     const timer = window.setTimeout(() => setPairing(null), Math.max(0, Date.parse(pairing.expiresAt) - Date.now()));
     return () => window.clearTimeout(timer);
   }, [pairing]);
-  if (!agentId) return <p className="text-sm text-muted-foreground">Save the agent, then return here to pair your Dot.</p>;
   const mutationError = pair.error ?? test.error ?? revoke.error;
   const b = state.data?.binding;
   const revoked = b === null && identity.current && revoke.isSuccess && hashKey(revoke.variables.queryKey) === hashKey(key);
   const updatesPaused = stateView.kind === "stale" || stateView.kind === "error";
-  const resourceUrl = state.data?.resourceUrl;
   const pending = b?.status === "pairing";
-  const setupPrompt = pending && pairing?.bindingId === b.id && resourceUrl && companyId
-    ? buildDotSetupPrompt({ companyId, agentId, resourceUrl, ...pairing })
-    : "";
-  const cannotPair = !state.data?.enabled || !resourceUrl || pair.isPending || revoke.isPending;
   const userId = identity.current && identity.userId;
+  const pendingOwner = pending && userId && b.pairingOperatorId === userId;
+  const cannotPair = !userId || !state.data?.enabled || !state.data.canConfigureConnection || !resourceUrl
+    || updatesPaused || pair.isPending || revoke.isPending;
+  const currentPairing = !cannotPair && pairing?.scope === scope && matchesPairing(pairing, state.data) ? pairing : null;
+  const latestPairing = useRef(currentPairing);
+  latestPairing.current = currentPairing;
+  if (!agentId) return <p className="text-sm text-muted-foreground">Save the agent, then return here to pair your Dot.</p>;
+  const validatePairing = async () => {
+    if (!currentPairing || !companyId) return false;
+    const fresh = await dotInvitationsApi.connection(companyId, agentId, undefined, true).catch(() => undefined);
+    if (latestPairing.current !== currentPairing) return false;
+    setFailedCheck(fresh ? undefined : currentPairing.bindingId);
+    if (!fresh) return false;
+    if (matchesPairing(currentPairing, fresh)) return true;
+    setPairing(null);
+    void client.invalidateQueries({ queryKey: key });
+    return false;
+  };
   const verification = userId && state.isFetchedAfterMount && !updatesPaused && !revoke.isPending && !pair.isPending
     ? dotVerificationTarget(state.data, companyId, agentId, userId) : undefined;
   const renewal = userId && state.isFetchedAfterMount && state.isSuccess && !updatesPaused && !revoke.isPending && !pair.isPending
@@ -94,23 +121,32 @@ export function DotRunnerConnection({ companyId, agentId }: {
     {renewal && <DotConnectionPrompt purpose="renew" key={JSON.stringify(renewal)} target={renewal} />}
     {b?.assignment && <p className="text-sm">Assignment: {b.assignment.status === "offered" ? "waiting for Dot to accept" : "accepted by Dot"}.</p>}
     {b?.assignment?.attentionRequired && <p className="text-sm text-destructive" role="alert">Dot has not reported useful activity for 15 minutes. Inspect the Dot before assigning replacement work; Paperclip cannot confirm its external stop.</p>}
-    {pairing && resourceUrl && setupPrompt && <div className="space-y-2">
+    {currentPairing && companyId && <div className="space-y-2">
       <AgentSetupPrompt
-        prompt={setupPrompt}
+        prompt={buildDotSetupPrompt({ companyId, agentId, ...currentPairing })}
+        validatePrompt={validatePairing}
         label="Set up with Dot"
         agent={{ name: "Dot", src: "/brands/adapters/openai-dot.svg" }}
         title="Connect your Dot"
         description="Paste into your Dot to connect this agent."
         side="bottom"
       />
-      <p className="text-xs text-muted-foreground">Setup prompt expires {new Date(pairing.expiresAt).toLocaleTimeString()}.</p>
+      <p className="text-xs text-muted-foreground">Setup prompt expires {new Date(currentPairing.expiresAt).toLocaleTimeString()}.</p>
+      {failedCheck === currentPairing.bindingId && <p role="status" className="text-sm text-muted-foreground">
+        Couldn’t verify the pairing code. Refresh the connection and try again.
+      </p>}
     </div>}
-    {pending && !setupPrompt && <p className="text-sm text-muted-foreground">Get a fresh code to continue setup. If you already added a plugin for this agent in ChatGPT, keep using it.</p>}
+    {pending && !currentPairing && !cannotPair && <p className="text-sm text-muted-foreground">
+      {!pendingOwner ? "Ask the person who started pairing to finish setup."
+        : <>{Date.parse(b.pairingExpiresAt ?? "") > Date.now() ? "Use your saved code or choose " : "Choose "}
+          <strong>Create a new prompt</strong> to replace the previous code. Keep the same ChatGPT plugin for this agent.</>}
+    </p>}
     {dotTestExpired(b) && !updatesPaused && !reconnect && <p role="status" className="text-sm text-muted-foreground">
       {b?.subscriptionVerified ? "The test event expired. Choose Test event delivery before copying the verification prompt." : dotSubscriptionRenewal}
     </p>}
     {resourceUrl && b && b.status !== "ready" && !dotTestExpired(b) && !reconnect && (pending || b.connected) && <DotManualPairingGuide
       resourceUrl={resourceUrl} connected={b.connected} verification={verification}
+      pairingCode={currentPairing ? { code: currentPairing.pairingCode, validate: validatePairing } : undefined}
     />}
     {chat && userId && companyId && <details key={chat.bindingId} className="text-sm">
       <summary className="cursor-pointer font-medium">Task lookups in chat</summary>
@@ -142,7 +178,7 @@ export function DotRunnerConnection({ companyId, agentId }: {
     </p>}
     <div className="flex flex-wrap items-center gap-2">
       {!b && <Button type="button" variant="outline" disabled={cannotPair} onClick={() => pair.mutate()}>Pair Dot</Button>}
-      {pending && !setupPrompt && <Button type="button" variant="outline" disabled={cannotPair} onClick={() => pair.mutate(b.id)}>Create a new prompt</Button>}
+      {pendingOwner && !currentPairing && <Button type="button" variant="outline" disabled={cannotPair} onClick={() => pair.mutate(b.id)}>Create a new prompt</Button>}
       {b?.subscriptionVerified && !updatesPaused && !reconnect && <Button type="button" variant="outline" disabled={test.isPending || b.hasPendingChallenge} onClick={() => test.mutate()}>Test event delivery</Button>}
       <Button type="button" variant="outline" onClick={() => { setCopyBlockedFor(undefined); void state.refetch(); }}>Refresh connection</Button>
       {b && <Button type="button" variant="outline" disabled={revoke.isPending || pair.isPending} onClick={() => revoke.mutate({ path, expectedBindingId: b.id, queryKey: key })}>Revoke connection</Button>}
