@@ -5,7 +5,7 @@ import {
   issueRelations, issues, mcpOauthGrants, museAgentBindings as bindings, principalPermissionGrants, projects, type Db,
 } from "@paperclipai/db";
 import { MUSE_RESOURCE_PATH, MUSE_TASK_ACCESS_CLIENT_VERSION } from "@paperclipai/shared";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { describe, expect, it } from "vitest";
@@ -163,11 +163,16 @@ export function registerMusePickupCases(oauth: () => Promise<ReadyOAuth>, origin
 
     it.each(["client", "missing grant", "other resource", "unverified", "contact recovered", "budget", "Stop requested",
       "prior Stop", "prior effects", "extra wake", "claimed wake", "finished wake", "run owner", "context owner",
-      "retry", "daily cap", "blocker"] as const)(
+      "retry", "daily cap", "blocker", "assigned after creation"] as const)(
       "does not offer a stale or ineligible selection (%s)", async change => {
         const f = await fixture();
         const { companyId, agentId, db, binding, runId, issueId, wakeId } = f;
         if (change === "client") await db.update(bindings).set({ clientVersion: "10" }).where(eq(bindings.id, binding.id));
+        if (change === "assigned after creation") {
+          await db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || '{"source":"issue.update"}'::jsonb` })
+            .where(eq(heartbeatRuns.id, runId));
+          await db.update(wakes).set({ payload: sql`${wakes.payload} || '{"mutation":"update"}'::jsonb` }).where(eq(wakes.id, wakeId));
+        }
         if (change === "missing grant") await db.update(bindings).set({ grantId: null }).where(eq(bindings.id, binding.id));
         if (change === "other resource") {
           await db.update(mcpOauthGrants).set({ resource: origin + "/api/mcp" }).where(eq(mcpOauthGrants.id, binding.grantId!));
