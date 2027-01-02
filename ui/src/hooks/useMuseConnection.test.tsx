@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import type { MuseConnection } from "@paperclipai/shared";
+import { MUSE_ASLEEP_LIMIT_MS, type MuseConnection } from "@paperclipai/shared";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -56,13 +56,17 @@ describe("Muse receiver freshness", () => {
 
   const status = () => host.querySelector('[role="status"]')?.textContent;
 
-  it("warns after a minute plus persistence lag without a new response, then clears with fresh contact", () => {
+  it("shows Muse asleep after missed checks, warns after the wake window, then clears with fresh contact", () => {
     flushSync(() => root.render(<ConnectionChecks connection={connectionAt()} />));
     flushSync(() => vi.advanceTimersByTime(reproAge));
     expect(status()).toContain("Muse is connected");
 
     flushSync(() => vi.advanceTimersByTime(1));
+    expect(status()).toContain("Muse is probably asleep");
+    expect(status()).not.toContain("detector hasn’t checked in");
+    flushSync(() => vi.advanceTimersByTime(MUSE_ASLEEP_LIMIT_MS - reproAge));
     expect(status()).toContain("Muse’s background detector hasn’t checked in recently");
+    expect(status()).not.toContain("probably asleep");
     expect(status()).toContain("check that the Paperclip detector is enabled");
     expect(host.textContent).toContain("Paired with Paperclip: complete");
     expect(host.textContent).toContain("Background reply verified: complete");
@@ -70,9 +74,9 @@ describe("Muse receiver freshness", () => {
 
     flushSync(() => root.render(<ConnectionChecks connection={connectionAt(new Date().toISOString())} />));
     expect(status()).toContain("Muse is connected");
-    expect(host.textContent).not.toContain("Muse’s background detector hasn’t checked in recently");
+    expect(host.textContent).not.toMatch(/detector hasn’t checked in|probably asleep/);
     flushSync(() => vi.advanceTimersByTime(reproAge + 1));
-    expect(status()).toContain("Muse’s background detector hasn’t checked in recently");
+    expect(status()).toContain("Muse is probably asleep");
   });
 
   it("uses the newest contact deadline when the persisted timestamp changes before the warning", () => {
@@ -83,14 +87,14 @@ describe("Muse receiver freshness", () => {
     flushSync(() => vi.advanceTimersByTime(reproAge - persistenceLag + 1));
     expect(status()).toContain("Muse is connected");
     flushSync(() => vi.advanceTimersByTime(persistenceLag));
-    expect(status()).toContain("Muse’s background detector hasn’t checked in recently");
+    expect(status()).toContain("Muse is probably asleep");
   });
 
   it("retains the refresh guidance when connection updates are paused", () => {
     vi.setSystemTime(new Date(contactAt.getTime() + reproAge + 1));
     flushSync(() => root.render(<ConnectionChecks connection={connectionAt()} offline />));
     expect(status()).toContain("Connection updates paused");
-    expect(host.textContent).not.toContain("Muse’s background detector hasn’t checked in recently");
+    expect(host.textContent).not.toMatch(/detector hasn’t checked in|probably asleep/);
   });
 
   it("still expires a background test while tracking receiver freshness", () => {
@@ -103,6 +107,6 @@ describe("Muse receiver freshness", () => {
     expect(status()).toContain("No recent response");
     flushSync(() => vi.advanceTimersByTime(reproAge - 20_000 + 1));
     expect(status()).toContain("No recent response");
-    expect(status()).toContain("Muse’s background detector hasn’t checked in recently");
+    expect(status()).toContain("Muse is probably asleep");
   });
 });

@@ -1,5 +1,5 @@
 import { useId } from "react";
-import { AGENT_ROLES, AGENT_ROLE_LABELS, type AgentLifecycleState } from "@paperclipai/shared";
+import { AGENT_ROLES, AGENT_ROLE_LABELS, MUSE_ASLEEP_GUIDANCE, type AgentLifecycleState } from "@paperclipai/shared";
 import { agentConnectionLifecycleGuidance } from "@/lib/agent-connection-lifecycle";
 import type { MuseInvitationDraft } from "@/lib/muse-invitation-draft";
 import { Input } from "../ui/input";
@@ -103,6 +103,8 @@ export type MuseConnectionState = {
   backgroundReplyVerified: boolean;
   ready: boolean;
   receiverContactStale?: boolean;
+  /** Overdue, but still within the time Muse normally sleeps between wake runs. */
+  receiverAsleep?: boolean;
   finishing?: boolean;
   testing?: boolean;
   problem?: "no_recent_response" | "prompt_unavailable" | "offline" | "agent_unavailable" | "disconnected" | "disabled" | "connection_expired"
@@ -164,7 +166,10 @@ export function MuseConnectionChecks({ state, setupBlocked = false }: { state: M
       </li>)}
     </ol>
     <div role="status" aria-live="polite" className="space-y-2 text-sm leading-relaxed">
-      {state.receiverContactStale && <p className="text-warning">
+      {state.receiverContactStale && state.receiverAsleep && <p className="text-muted-foreground">
+        {MUSE_ASLEEP_GUIDANCE}
+      </p>}
+      {state.receiverContactStale && !state.receiverAsleep && <p className="text-warning">
         Muse’s background detector hasn’t checked in recently.
         {!reviewRequired && !setupBlocked && " In Muse, check that the Paperclip detector is enabled and review its last run for errors. Queued requests stay in Paperclip while automatic pickup is paused."}
       </p>}
@@ -246,7 +251,7 @@ export function ExternalAgentInviteContent({
         {provider && <AdapterMark type={provider.adapter} className="size-10" />}
         <div className="space-y-2">
           <DialogTitle className="text-xl font-semibold tracking-tight">
-            {!provider ? "Invite an external agent" : showLifecycle ? "Agent setup unavailable" : muse ? ready ? "Muse is connected" : museDetails || museAwaitingInvitation ? "Invite your Muse" : museStopPending ? "Review previous Muse work" : museReceiverStale ? "Check your Muse connection" : "Connect your Muse" : dot ? expired ? "Task updates expired" : ready ? "Your Dot is connected" : "Connect your Dot" : preset === "hermes" ? "Invite your Hermes agent" : "Invite your agent"}
+            {!provider ? "Invite an external agent" : showLifecycle ? "Agent setup unavailable" : muse ? ready ? "Muse is connected" : museDetails || museAwaitingInvitation ? "Invite your Muse" : museStopPending ? "Review previous Muse work" : museReceiverStale && !museConnection?.receiverAsleep ? "Check your Muse connection" : museReceiverStale && museConnection?.backgroundReplyVerified ? "Muse is paired and probably asleep" : "Connect your Muse" : dot ? expired ? "Task updates expired" : ready ? "Your Dot is connected" : "Connect your Dot" : preset === "hermes" ? "Invite your Hermes agent" : "Invite your agent"}
           </DialogTitle>
           <DialogDescription className="text-sm leading-relaxed" role={showLifecycle ? "status" : undefined}>
             {showLifecycle ? lifecycleOffline ? "Connection updates paused. Use Check status to refresh." : agentConnectionLifecycleGuidance(blockedLifecycle) : !provider ? `Bring an agent you already use into ${companyName}.`
@@ -254,7 +259,7 @@ export function ExternalAgentInviteContent({
               : museAwaitingInvitation ? "Muse requires an authenticated Paperclip instance with a public HTTPS URL and a company operator account."
               : ready ? `Muse can receive assignments and work with ${companyName}.`
               : museStopPending ? `Reconnecting ${museAgentName ?? "this agent"} in ${companyName} won’t clear the earlier Stop. Check the original run first.`
-              : museReceiverStale ? `Muse is paired with ${companyName}. Paperclip is waiting for the background detector to check in again.`
+              : museReceiverStale ? museConnection?.receiverAsleep ? `Muse is paired with ${companyName} and will check in when it wakes.` : `Muse is paired with ${companyName}. Paperclip is waiting for the background detector to check in again.`
               : museConnection?.problem === "prompt_unavailable" ? `Setup for ${museAgentName ?? "your Muse"} in ${companyName} is already in progress.`
               : museConnection?.paired ? `Check the connection between Muse and ${companyName}.`
               : !prompt ? "We’re checking whether this instance can prepare Muse setup."

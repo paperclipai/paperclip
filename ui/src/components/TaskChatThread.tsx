@@ -29,7 +29,7 @@ import {
   useScheduleIssueDetailContentPaint,
 } from "@/lib/issue-detail-performance";
 import { markAgentChatPainted } from "@/hooks/useChatInitialLoadSettled";
-import { aiConnectionRouterBindingSchema, hasWorkspaceRestoreFailure } from "@paperclipai/shared";
+import { aiConnectionRouterBindingSchema, hasWorkspaceRestoreFailure, MUSE_ASLEEP_GUIDANCE } from "@paperclipai/shared";
 import { workspaceRestoreMarkerDetail } from "@/lib/workspace-restore-marker";
 import { credentialAccessNotice } from "@/lib/credential-access-notice";
 import type { ActivityEvent, Issue, IssueQueuedCommentQueue, IssueTimer, TaskBrowser } from "@paperclipai/shared";
@@ -3260,7 +3260,9 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
         )}
         {queuedMuseConnection && liveRun?.execution?.cause === "muse_receiver_wait" && (
           <span className="text-xs text-muted-foreground">
-            Paperclip hasn’t offered this request to Muse yet. Check the connection for details.
+            {liveRun.execution.museAsleep
+              ? `${MUSE_ASLEEP_GUIDANCE} No need to resend.`
+              : "Paperclip hasn’t offered this request to Muse yet. Check the connection for details."}
           </span>
         )}
         {queuedMuseConnection && liveRun?.execution?.cause === "muse_receiver_wait" && liveRun.execution.museDetectorOverdue
@@ -3274,7 +3276,10 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
             agentStatus={tailAgent.status} agentUpdatedAtMs={toMs(tailAgent.updatedAt)}
             issueUpdatedAtMs={toMs(props.issueUpdatedAt)} conversationMode={conversationMode} />
         )}
-        {externalProvider === "muse" && delayedExternalPickup && !stoppingTail && (
+        {externalProvider === "muse" && delayedExternalPickup && !stoppingTail && liveRun?.execution?.museAsleep && (
+          <span className="text-xs text-muted-foreground">{MUSE_ASLEEP_GUIDANCE} No need to resend.</span>
+        )}
+        {externalProvider === "muse" && delayedExternalPickup && !stoppingTail && !liveRun?.execution?.museAsleep && (
           <span className="text-xs text-muted-foreground">
             {musePause === "held" ? "Check the notice in " : musePause === "presented"
               ? "Paperclip can’t confirm delivery. Don’t repeat pickup. Check "

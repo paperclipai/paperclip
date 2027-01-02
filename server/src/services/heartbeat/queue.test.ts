@@ -2491,7 +2491,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       expect(await queue.startNextQueuedRunForAgent(agent.id)).toEqual([]);
       expect(deps.executeRun).not.toHaveBeenCalled();
       expect(await executionProjectionForRun(db, companyId, run.id)).toMatchObject({
-        phase: "queued", cause: "muse_receiver_wait", label: "No recent Muse detector check", canStop: true,
+        phase: "queued", cause: "muse_receiver_wait", label: "Waiting for Muse to wake", canStop: true,
       });
       expect(await listUndispatchedQueuedRuns(db, { companyId })).toEqual([]);
       expect((await readUndispatchedQueuedRuns(db, { companyId })).runs.map(row => row.runId)).toEqual([run.id]);

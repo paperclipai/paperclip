@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
+import { MUSE_ASLEEP_GUIDANCE, MUSE_ASLEEP_LIMIT_MS } from "@paperclipai/shared";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, createDb, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
@@ -55,6 +56,13 @@ describe("execution truth projection", () => {
     };
     expect(view(now, initialContact)).toMatchObject(waiting);
     expect(view(silence, initialContact)).toMatchObject({
+      ...waiting, label: "Waiting for Muse to wake", cause: "muse_receiver_wait", museAsleep: true,
+      nextAction: MUSE_ASLEEP_GUIDANCE,
+    });
+    expect(view(now, new Date(now.getTime() - MUSE_ASLEEP_LIMIT_MS)).museAsleep).toBe(true);
+    const missedWakes = view(now, new Date(now.getTime() - MUSE_ASLEEP_LIMIT_MS - 1));
+    expect(missedWakes).not.toHaveProperty("museAsleep");
+    expect(missedWakes).toMatchObject({
       ...waiting, label: "No recent Muse detector check", cause: "muse_receiver_wait",
       nextAction: expect.stringContaining("Runtime"),
     });

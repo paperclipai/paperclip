@@ -3117,6 +3117,25 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(onAdd).not.toHaveBeenCalled();
   });
 
+  it.each(["queued", "waiting_for_provider"] as const)("explains a %s request while Muse is asleep without asking for a manual check", phase => {
+    const run = nativeRunningRun();
+    const muse = museRunnerAgent(run.agentId);
+    const queued = phase === "queued";
+    const startedAt = new Date(Date.now() - 120_000).toISOString();
+    const execution: ExecutionProjection = {
+      phase, label: "Waiting for Muse to wake", cause: "muse_receiver_wait", canStop: true,
+      museAsleep: true,
+      lastConfirmedActivityAt: queued ? null : startedAt, retryAt: null, attempt: 0, maxAttempts: 3, recoveryOwner: null,
+      nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
+    };
+    renderThread({ comments: [], onAdd: vi.fn(async () => {}), onCancelRun: vi.fn(async () => {}), issueStatus: "todo",
+      agentMap: new Map([[muse.id, muse]]), activeRun: { ...run, status: queued ? "queued" : "running",
+        startedAt: queued ? null : startedAt, createdAt: startedAt, execution } });
+    expect(container.textContent).toContain("Waiting for Muse to wake");
+    expect(container.textContent).toContain("If its paperclip-wake schedule is on");
+    expect(container.textContent).not.toMatch(/Check the connection for details|pickup --brief|main chat|Offer task in Muse/);
+  });
+
   it.each([
     { runtimeMode: "legacy" as const, adapterType: "" },
     { runtimeMode: "native" as const, adapterType: "paperclip_runner" },

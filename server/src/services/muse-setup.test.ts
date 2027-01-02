@@ -31,6 +31,20 @@ it("pairs the ordinary Muse consent with exactly the offline fresh v11 installer
   expect(fresh).not.toMatch(/\/assets\/10\/|\/v10\//);
 });
 
+it("asks before scheduling one shared wake task and never replaces the user's own tasks", async () => {
+  const prompt = await buildMuseSetupInstruction(origin, ticket, binding, scope);
+  const step = prompt.slice(prompt.indexOf("Muse's computer shuts down when idle"), prompt.indexOf("End the installation turn"));
+  expect(step).toContain("Keep it unchanged only if the instruction matches and");
+  expect(step).toContain("enable the disabled task instead of creating a second one");
+  expect(step).toContain("Otherwise, tell the user what differs and change it only if they agree");
+  expect(step).toContain("runs about 180 times a day");
+  expect(step.indexOf("Ask them to agree")).toBeLessThan(step.indexOf("Only if none exists, create one scheduled task"));
+  expect(step).toContain("every 8 minutes");
+  expect(step).toContain("Never remove or change their other scheduled tasks");
+  expect(step).toContain("If the user declines or this fails, continue setup");
+  expect(step).not.toContain(ticket);
+});
+
 it("refuses to create a fresh setup instruction for a changed release asset", async () => {
   const read = vi.spyOn(fs, "readFile").mockResolvedValueOnce(Buffer.from("changed file"));
   try {

@@ -143,7 +143,7 @@ export function registerMusePickupCases(oauth: () => Promise<ReadyOAuth>, origin
   }
 
   async function chatFixture({ rawTrace = false, body = "What was the last decision?" } = {}) {
-    const context = await setup(686_000);
+    const context = await setup(25 * 60_000);
     const { db, operatorId, companyId, agentId, scope, resume } = context;
     if (rawTrace) {
       await db.update(agents).set({ runtimeConfig: { debug: { providerTrace: "raw" } } }).where(eq(agents.id, agentId));

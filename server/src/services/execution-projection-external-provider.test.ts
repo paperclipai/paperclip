@@ -322,8 +322,8 @@ const now = new Date("2026-10-13T18:36:00Z");
     expect(await read(now)).toMatchObject(waiting);
     const next = new Date(now.getTime() + 15_000);
     expect(await read(next)).toMatchObject({
-      ...waiting, cause: "muse_receiver_wait", label: "No recent Muse detector check",
-      nextAction: expect.stringContaining("detector in Muse"),
+      ...waiting, cause: "muse_receiver_wait", label: "Waiting for Muse to wake", museAsleep: true,
+      nextAction: expect.stringContaining("probably asleep"),
     });
     await persist(next);
     expect(await read(new Date(next.getTime() + 15_000))).toMatchObject(waiting);
@@ -346,13 +346,13 @@ const now = new Date("2026-10-13T18:36:00Z");
     await db.update(museAgentBindings).set({ receiverContactAt: now }).where(eq(museAgentBindings.companyId, companyId));
     const waiting = { phase: "waiting_for_provider", canStop: true, lastConfirmedActivityAt: now.toISOString() };
     const open = { ...waiting, cause: null, label: "Waiting for Muse" };
-    const silent = { ...waiting, cause: "muse_receiver_wait", label: "No recent Muse detector check" };
+    const asleep = { ...waiting, cause: "muse_receiver_wait", label: "Waiting for Muse to wake" };
     const closing = { ...waiting, cause: "muse_offer_expiring", label: "Waiting for Runner to confirm Muse offer expiry",
       nextAction: "Muse can no longer accept this offer. Wait for Runner to record the expiry or use Stop." };
     for (const ms of [341_000, 599_999, 600_000, 686_000]) {
       await db.update(museAgentBindings).set({ receiverContactAt: at(ms) }).where(eq(museAgentBindings.id, fresh.bindingId));
       const views = await executionProjectionsForRuns(db, companyId, [stale.runId, fresh.runId], at(ms));
-      expect(views.get(stale.runId)).toMatchObject(ms < 600_000 ? silent : closing);
+      expect(views.get(stale.runId)).toMatchObject(ms < 600_000 ? asleep : closing);
       expect(views.get(fresh.runId)).toMatchObject(ms < 600_000 ? open : closing);
     }
     await db.update(museAgentBindings).set({ receiverContactAt: at(686_000) }).where(eq(museAgentBindings.id, stale.bindingId));
@@ -395,7 +395,7 @@ const now = new Date("2026-10-13T18:36:00Z");
       id, name: "Muse wait projection", issuePrefix: `W${id.slice(0, 8)}`,
     })));
     const stale = randomUUID(), fresh = randomUUID(), router = randomUUID(), foreign = randomUUID(), expired = randomUUID();
-    const staleContact = new Date(now.getTime() - 120_000);
+    const staleContact = new Date(now.getTime() - 25 * 60_000);
     const queued = async (input: {
       companyId?: string; bindingId?: string; receiverContactAt?: Date; router?: boolean; expired?: boolean; resume?: boolean;
     } = {}) => {
@@ -416,6 +416,7 @@ const now = new Date("2026-10-13T18:36:00Z");
       return runId;
     };
     const staleRun = await queued({ bindingId: stale, receiverContactAt: staleContact });
+    const asleepRun = await queued({ bindingId: randomUUID(), receiverContactAt: new Date(now.getTime() - 120_000) });
     const freshRun = await queued({ bindingId: fresh, receiverContactAt: now });
     const routerRun = await queued({ bindingId: router, receiverContactAt: staleContact, router: true });
     const foreignRun = await queued({ companyId: foreignCompanyId, bindingId: foreign, receiverContactAt: staleContact });
@@ -434,11 +435,15 @@ const now = new Date("2026-10-13T18:36:00Z");
 
       meter.startLog();
       const unchanged = [freshRun, routerRun, wrongAgent, wrongCompany, expiredRun, resumedRun, grokRun];
-      const projections = await executionProjectionsForRuns(reader, companyId, [staleRun, foreignRun, ...unchanged], now);
+      const projections = await executionProjectionsForRuns(reader, companyId, [staleRun, asleepRun, foreignRun, ...unchanged], now);
       expect(museReceiverReads()).toHaveLength(1);
       expect(projections.get(staleRun)).toMatchObject({
         phase: "queued", cause: "muse_receiver_wait", label: "No recent Muse detector check", canStop: true, museDetectorOverdue: true,
       });
+      expect(projections.get(staleRun)).not.toHaveProperty("museAsleep");
+      expect(projections.get(asleepRun)).toMatchObject({ phase: "queued", cause: "muse_receiver_wait",
+        label: "Waiting for Muse to wake", canStop: true, museAsleep: true });
+      expect(projections.get(asleepRun)).not.toHaveProperty("museDetectorOverdue");
       expect(projections.has(foreignRun)).toBe(false);
       for (const id of unchanged) expect(projections.get(id)).toMatchObject({ phase: "queued", cause: null, canStop: true });
 

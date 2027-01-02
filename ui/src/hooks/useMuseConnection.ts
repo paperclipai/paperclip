@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { isMuseDetectorHookScript } from "@paperclipai/shared";
+import { isMuseDetectorHookScript, MUSE_ASLEEP_LIMIT_MS } from "@paperclipai/shared";
 import type { MuseConnection, MuseBinding, MusePairing, MuseAttestStopInput, MuseDetectorCleanupAttestationInput, MuseReconcileReadsInput } from "@paperclipai/shared";
 import { museInvitationsApi } from "@/api/museInvitations";
 import { useAccountIdentity } from "@/api/companies-query";
@@ -19,6 +19,10 @@ function receiverStaleAt(connection: MuseConnection | undefined) {
   if (!connection?.enabled || !binding?.lastReceiverContactAt || !binding.paired
     || binding.credentialState !== "active" || binding.status === "revoked") return NaN;
   return Date.parse(binding.lastReceiverContactAt) + binding.contactPersistenceLagMs + RECEIVER_SILENCE_MS + 1;
+}
+
+function receiverAsleepUntil(connection: MuseConnection | undefined) {
+  return Date.parse(connection?.binding?.lastReceiverContactAt ?? "") + MUSE_ASLEEP_LIMIT_MS;
 }
 
 export function museConnectionState(connection: MuseConnection | undefined,
@@ -41,6 +45,7 @@ export function museConnectionState(connection: MuseConnection | undefined,
       : b.credentialState === "pending" ? "authorization"
       : b.credentialState === "active" && !b.clientVersion ? "client" : undefined,
     receiverContactStale: !offline && now >= receiverStaleAt(connection),
+    receiverAsleep: !offline && now >= receiverStaleAt(connection) && now <= receiverAsleepUntil(connection),
     previousChecksReason: !offline && stopProblem ? credentialProblem : undefined,
     problem: offline ? "offline" : stopProblem ?? credentialProblem
       ?? (connection && !connection.enabled ? "disabled" : promptUnavailable && !b?.paired ? "prompt_unavailable"
@@ -55,7 +60,8 @@ export function useMuseConnectionState(connection: MuseConnection | undefined,
   const expiresAt = Date.parse(connection?.binding?.challengeExpiresAt ?? "");
   const staleAt = options.offline ? NaN : receiverStaleAt(connection);
   const pendingTest = expiresAt > now ? expiresAt : NaN;
-  const pendingContact = staleAt > now ? staleAt : NaN;
+  const asleepUntil = options.offline || !Number.isFinite(staleAt) ? NaN : receiverAsleepUntil(connection) + 1;
+  const pendingContact = staleAt > now ? staleAt : asleepUntil > now ? asleepUntil : NaN;
   useEffect(() => {
     const now = Date.now();
     const timers = [pendingTest, pendingContact].filter(Number.isFinite)
