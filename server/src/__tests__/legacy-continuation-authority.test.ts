@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, companies, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, companies, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues } from "@paperclipai/db";
 import { heartbeatService } from "../services/heartbeat.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -297,6 +297,112 @@ describe("legacy continuation persisted authority", () => {
     await db.update(issues).set({ status }).where(eq(issues.id, f.issueId));
     expect(await f.createRecovery().reconcileLegacyContinuation(f.runId)).toBe("skipped");
     expect(await f.runs()).toHaveLength(1);
+  });
+  it("keeps a completed run settled after a status-only reopen", async () => {
+    const f = await fixture();
+    await db.insert(activityLog).values({
+      companyId: f.companyId, actorType: "agent", actorId: f.agentId,
+      runId: f.runId, action: "issue.updated", entityType: "issue", entityId: f.issueId,
+      details: { changes: { status: { from: "in_progress", to: "done" } } },
+    });
+    await db.update(issues).set({ status: "todo", completedAt: null }).where(eq(issues.id, f.issueId));
+    expect(await f.createRecovery().reconcileLegacyContinuation(f.runId)).toBe("skipped");
+    expect(await f.runs()).toHaveLength(1);
+  });
+  it.each(["issue_reopened_via_comment", "issue_assigned"] as const)("keeps %s after a recorded completion out of legacy repair", async reason => {
+    const f = await fixture();
+    const finishedAt = new Date(Date.now() - 60_000);
+    await db.update(heartbeatRuns).set({ finishedAt }).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(issues).set({ status: "done", completedAt: finishedAt }).where(eq(issues.id, f.issueId));
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "agent", actorId: f.agentId,
+      agentId: f.agentId, runId: f.runId, action: "issue.updated", entityType: "issue", entityId: f.issueId,
+      createdAt: finishedAt, details: reason === "issue_reopened_via_comment"
+        ? { status: "done", _previous: { status: "in_progress" } }
+        : { changes: { status: { from: "in_progress", to: "done" } } } });
+    expect(await f.createRecovery().reconcileLegacyContinuation(f.runId)).toBe("skipped");
+    await db.update(issues).set({ status: "todo", completedAt: null }).where(eq(issues.id, f.issueId));
+    const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
+      authorUserId: "fixture-owner", body: "New work after completion." }).returning();
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "user", actorId: "fixture-owner",
+      action: "issue.updated", entityType: "issue", entityId: f.issueId, createdAt: finishedAt,
+      details: { status: "todo", _previous: { status: "done" } } });
+    for (let pass = 0; pass < 2; pass += 1) {
+      expect(await f.createRecovery().reconcileLegacyContinuation(f.runId)).toBe("skipped");
+      const swept = await f.createRecovery().reconcileStrandedAssignedIssues({ companyId: f.companyId });
+      expect(swept.dispositionRepairRequeued).toBe(0);
+      expect(await f.runs()).toHaveLength(1);
+      expect(await f.actions()).toHaveLength(0);
+    }
+    await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId,
+      source: "automation", reason: "issue_commented", status: "deferred_issue_execution",
+      requestedByActorType: "user", requestedByActorId: "fixture-owner",
+      payload: { issueId: f.issueId, commentId: comment.id,
+        _paperclipWakeContext: { issueId: f.issueId, wakeReason: "issue_commented", wakeCommentIds: [comment.id] } } });
+    const heartbeat = heartbeatService(db, { runtimeEnv: {},
+      runStartHandover: { isYielding: () => true, refreshIfStale: () => null } });
+    const next = await heartbeat.wakeup(f.agentId, { source: reason === "issue_assigned" ? "assignment" : "automation",
+      reason, triggerDetail: "system", payload: { issueId: f.issueId, commentId: comment.id },
+      contextSnapshot: { issueId: f.issueId, wakeReason: reason, wakeCommentIds: [comment.id] },
+      requestedByActorType: "user", requestedByActorId: "fixture-owner" });
+    expect(next).toMatchObject({ status: "queued", retryOfRunId: null,
+      contextSnapshot: { wakeReason: reason, wakeCommentIds: [comment.id] } });
+    expect(next?.contextSnapshot?.legacyDispositionEpisode).toBeUndefined();
+    expect(next?.contextSnapshot?.dispositionRepairSourceRunId).toBeUndefined();
+    expect(await f.runs()).toHaveLength(2);
+    expect(await f.actions()).toHaveLength(0);
+  });
+  it.each(["company", "issue", "run", "action"])("does not accept completion evidence for another %s", async mismatch => {
+    const f = await fixture(), other = await fixture();
+    await db.insert(activityLog).values({ companyId: mismatch === "company" ? other.companyId : f.companyId,
+      actorType: "agent", actorId: f.agentId, agentId: f.agentId,
+      runId: mismatch === "run" ? other.runId : f.runId,
+      action: mismatch === "action" ? "issue.commented" : "issue.updated", entityType: "issue",
+      entityId: mismatch === "issue" ? other.issueId : f.issueId, details: { status: "done" } });
+    await f.createRecovery().reconcileStrandedAssignedIssues({ companyId: f.companyId });
+    expect(await f.runs()).toHaveLength(2);
+    expect(await f.actions()).toHaveLength(1);
+  });
+  it("repairs a run that reopened its own completed issue and left it unfinished", async () => {
+    const f = await fixture();
+    const completedAt = new Date(Date.now() - 1_000);
+    await db.insert(activityLog).values([
+      { companyId: f.companyId, actorType: "agent", actorId: f.agentId, agentId: f.agentId,
+        runId: f.runId, action: "issue.updated", entityType: "issue", entityId: f.issueId,
+        createdAt: completedAt, details: { status: "done" } },
+      { companyId: f.companyId, actorType: "agent", actorId: f.agentId, agentId: f.agentId,
+        runId: f.runId, action: "issue.updated", entityType: "issue", entityId: f.issueId,
+        createdAt: new Date(completedAt.getTime() + 1), details: { changes: { status: { from: "done", to: "in_progress" } } } },
+    ]);
+    const swept = await f.createRecovery().reconcileStrandedAssignedIssues({ companyId: f.companyId });
+    expect(swept.dispositionRepairRequeued).toBe(1);
+    expect(await f.runs()).toHaveLength(2);
+    expect(await f.actions()).toHaveLength(1);
+  });
+  it("repairs a new unfinished run even when an older run completed the same issue", async () => {
+    const f = await fixture();
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "agent", actorId: f.agentId,
+      agentId: f.agentId, runId: f.runId, action: "issue.updated", entityType: "issue", entityId: f.issueId,
+      details: { status: "done" } });
+    const [unfinished] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+      invocationSource: "assignment", status: "succeeded", runtimeMode: "legacy",
+      contextSnapshot: { issueId: f.issueId }, createdAt: new Date(Date.now() + 1) }).returning();
+    await f.createRecovery().reconcileStrandedAssignedIssues({ companyId: f.companyId });
+    const repair = (await f.runs()).find(r => r.id !== f.runId && r.id !== unfinished.id)!;
+    expect(repair.contextSnapshot).toMatchObject({ legacyDispositionEpisode: { id: unfinished.id, attempt: 1 } });
+    await f.createRecovery().reconcileStrandedAssignedIssues({ companyId: f.companyId });
+    expect(await f.runs()).toHaveLength(3);
+    expect((await f.actions())[0].attemptCount).toBe(1);
+  });
+  it("rechecks recorded completion when dispatching an already queued repair", async () => {
+    const f = await fixture();
+    await f.createRecovery().reconcileLegacyContinuation(f.runId);
+    const repair = (await f.runs()).find(r => r.id !== f.runId)!;
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "agent", actorId: f.agentId,
+      agentId: f.agentId, runId: f.runId, action: "issue.updated", entityType: "issue", entityId: f.issueId,
+      details: { status: "done", _previous: { status: "in_progress" } } });
+    await db.update(issues).set({ status: "todo", completedAt: null }).where(eq(issues.id, f.issueId));
+    expect(await f.createRecovery().legacyRepairDispatchBlock(repair.id)).toBe("recorded_disposition");
+    expect((await f.actions())[0].attemptCount).toBe(1);
   });
   it("respects a pending approval while the issue still says in progress", async () => {
     const f = await fixture();
