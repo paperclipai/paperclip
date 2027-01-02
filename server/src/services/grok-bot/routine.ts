@@ -1,3 +1,4 @@
+import { inUuidArray } from "../../database-id-filter.js";
 import { hasGrokChatOfferMarkdown } from "../../lib/task-markdown-context.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
@@ -47,11 +48,14 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
   // uncertain delivery of it leaves nothing to inspect.
   const offeredWork = or(ne(dispatches.kind, "mailbox_updated"), isNotNull(dispatches.assignmentId));
 
-  async function earlyRunIsCurrent(database: Db, companyId: string, agentId: string, runId: string) {
-    const [run] = await database.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
-      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "running")));
+  async function anyRunIsCurrent(database: Db, companyId: string, agentId: string, runIds: string[]) {
+    if (!runIds.length) return false;
+    const [run] = await database.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "running"), inUuidArray(heartbeatRuns.id, runIds))).limit(1);
     return !!run;
   }
+  const earlyRunIsCurrent = (database: Db, companyId: string, agentId: string, runId: string) =>
+    anyRunIsCurrent(database, companyId, agentId, [runId]);
 
   async function current(database: Db, companyId: string, agentId: string, bindingId: string, lock = false, allowPaused = false) {
     const query = database.select().from(bindings).where(and(eq(bindings.id, bindingId), eq(bindings.companyId, companyId),
@@ -148,12 +152,9 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
       const [active] = await tx.select({ id: assignments.id }).from(assignments).where(and(eq(assignments.bindingId, binding.id), inArray(assignments.status, ["offered", "accepted"])));
       const [old] = await tx.select().from(routines).where(eq(routines.bindingId, binding.id)).for("update");
       const unsettled = old ? await tx.select().from(dispatches).where(and(eq(dispatches.routineId, old.id), eq(dispatches.routineRevision, old.revision), inArray(dispatches.status, ["prepared", "sending", "accepted", "unknown"]))) : [];
-      let pending = false;
-      for (const row of unsettled) {
-        // An early wake whose run ended never offered work, so there is nothing to recover.
-        const earlyRunId = unfilledEarlyWakeRunId(row);
-        pending ||= !earlyRunId || await earlyRunIsCurrent(database, input.companyId, input.agentId, earlyRunId);
-      }
+      // An early wake whose run ended never offered work, so there is nothing to recover.
+      const earlyRunIds = unsettled.flatMap(row => unfilledEarlyWakeRunId(row) ?? []);
+      const pending = earlyRunIds.length < unsettled.length || await anyRunIsCurrent(database, input.companyId, input.agentId, earlyRunIds);
       if (active || pending || old?.recoveryRequiredAt) throw fail("Inspect and recover existing Paperclip work before replacing routine credentials.");
       if ((old?.revision ?? 0) !== input.expectedRevision) throw fail("Routine configuration changed. Reload before replacing it.");
       const revision = (old?.revision ?? 0) + 1;
