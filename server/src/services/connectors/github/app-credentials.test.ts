@@ -4,7 +4,9 @@ import {
   createGitHubAppCredentialMinter,
   fetchGitHubAppMetadata,
   gitHubAppSettings,
+  hasFreshGitHubAppMetadata,
   isGitHubAppConnection,
+  mergeGitHubAppMetadata,
   normalizeGitHubAppPrivateKey,
   resolveGitHubAppAuthorization,
 } from "./app-credentials.js";
@@ -290,6 +292,7 @@ describe("GitHub App bot credential minter", () => {
     });
 
     expect(metadata).toEqual({
+      appId: "6343789",
       appSlug: "paperclip-support-bot",
       appOwnerLogin: "paperclipai",
       appOwnerType: "organization",
@@ -329,6 +332,7 @@ describe("GitHub App bot credential minter", () => {
     });
 
     expect(metadata).toEqual({
+      appId: "12345",
       appSlug: "solo-bot",
       appOwnerLogin: "alice",
       appOwnerType: "personal",
@@ -340,13 +344,97 @@ describe("GitHub App bot credential minter", () => {
     });
   });
 
-  it("returns null gracefully when GitHub metadata endpoints fail", async () => {
+  it("returns null gracefully when GitHub metadata endpoints fail for both unpinned and pinned connections", async () => {
     const fetchMock = vi.fn(async () => jsonResponse(503, { message: "unavailable" }));
-    const metadata = await fetchGitHubAppMetadata({
+    const unpinned = await fetchGitHubAppMetadata({
       appId: "12345",
       privateKey: TEST_PEM,
       fetchImpl: fetchMock as unknown as typeof fetch,
     });
-    expect(metadata).toBeNull();
+    expect(unpinned).toBeNull();
+
+    const pinned = await fetchGitHubAppMetadata({
+      appId: "6343789",
+      privateKey: TEST_PEM,
+      installationId: "196060544",
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    expect(pinned).toBeNull();
+  });
+
+  it("preserves existing cached fields across partial metadata endpoint failures", async () => {
+    const existing = {
+      appId: "6343789",
+      appSlug: "paperclip-support-bot",
+      appOwnerLogin: "paperclipai",
+      appOwnerType: "organization" as const,
+      appSettingsUrl: "https://github.com/organizations/paperclipai/settings/apps/paperclip-support-bot",
+      installationId: "196060544",
+      installationAccountLogin: "paperclipai",
+      installationAccountType: "organization" as const,
+      installationSettingsUrl: "https://github.com/organizations/paperclipai/settings/installations/196060544",
+    };
+
+    // Installation endpoint fails, /app succeeds
+    const installFailFetch = vi.fn(async (url: string | URL) => {
+      if (String(url) === "https://api.github.com/app") {
+        return jsonResponse(200, {
+          slug: "paperclip-support-bot-v2",
+          owner: { login: "paperclipai", type: "Organization" },
+        });
+      }
+      return jsonResponse(503, { message: "unavailable" });
+    });
+
+    const partialFromApp = await fetchGitHubAppMetadata({
+      appId: "6343789",
+      privateKey: TEST_PEM,
+      installationId: "196060544",
+      fetchImpl: installFailFetch as unknown as typeof fetch,
+    });
+    expect(partialFromApp).toEqual({
+      appId: "6343789",
+      appSlug: "paperclip-support-bot-v2",
+      appOwnerLogin: "paperclipai",
+      appOwnerType: "organization",
+      appSettingsUrl: "https://github.com/organizations/paperclipai/settings/apps/paperclip-support-bot-v2",
+    });
+
+    const merged = mergeGitHubAppMetadata(existing, partialFromApp!, {
+      appId: "6343789",
+      installationId: "196060544",
+    });
+    expect(merged).toEqual({
+      ...existing,
+      appSlug: "paperclip-support-bot-v2",
+      appSettingsUrl: "https://github.com/organizations/paperclipai/settings/apps/paperclip-support-bot-v2",
+    });
+
+    // Existing cache for a different appId is replaced, not merged
+    const replaced = mergeGitHubAppMetadata(
+      { ...existing, appId: "111111" },
+      partialFromApp!,
+      { appId: "6343789", installationId: "196060544" },
+    );
+    expect(replaced).toEqual(partialFromApp);
+
+    expect(
+      hasFreshGitHubAppMetadata(
+        { githubApp: existing },
+        { appId: "6343789", installationId: "196060544" },
+      ),
+    ).toBe(true);
+    expect(
+      hasFreshGitHubAppMetadata(
+        { githubApp: existing },
+        { appId: "9999999", installationId: "196060544" },
+      ),
+    ).toBe(false);
+    expect(
+      hasFreshGitHubAppMetadata(
+        { githubApp: existing },
+        { appId: "6343789", installationId: "888888" },
+      ),
+    ).toBe(false);
   });
 });

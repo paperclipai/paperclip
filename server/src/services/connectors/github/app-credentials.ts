@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import {
+  GITHUB_APP_CREDENTIAL_MINTER,
   buildGitHubAppSettingsUrl,
   buildGitHubInstallationSettingsUrl,
-  getConnectableAppDefinition,
+  isGitHubAppConnection,
   safeGitHubInstallationManagementUrl,
   type GitHubAppConnectionMetadata,
   type ToolCredentialSecretRef,
@@ -10,7 +11,7 @@ import {
 import { githubAppJwt } from "../../chat-github-client.js";
 
 /** The `credentialMinter` value GitHub App bot methods declare in their app definition. */
-export const GITHUB_APP_CREDENTIAL_MINTER = "github_app" as const;
+export { GITHUB_APP_CREDENTIAL_MINTER, isGitHubAppConnection };
 export const GITHUB_APP_METHOD_KEY = "github-app" as const;
 
 const NUMERIC_ID_PATTERN = /^[1-9][0-9]{0,19}$/;
@@ -64,20 +65,66 @@ function asRecord(value: unknown): Record<string, unknown> {
     : {};
 }
 
-function readConnectionCredentialMinter(connection: GitHubAppConnectionLike): string | null {
-  if (connection.transport !== "mcp_remote") return null;
-  const slug = connection.config.sourceTemplateKey;
-  const methodKey = connection.config.connectionMethodKey;
-  if (typeof slug !== "string" || typeof methodKey !== "string") return null;
-  const method = getConnectableAppDefinition(slug)?.methods.find(
-    (candidate) => candidate.key === methodKey,
-  );
-  return method?.credentialMinter ?? null;
+export interface GitHubAppConfigTarget {
+  appId: string;
+  installationId: string | null;
 }
 
-/** True when a tool connection uses the GitHub App bot credential minter. */
-export function isGitHubAppConnection(connection: GitHubAppConnectionLike): boolean {
-  return readConnectionCredentialMinter(connection) === GITHUB_APP_CREDENTIAL_MINTER;
+export function gitHubAppConfigTarget(
+  config: Record<string, unknown>,
+): GitHubAppConfigTarget | null {
+  const values = asRecord(config.methodConfig);
+  const rawAppId = trimmedNonEmpty(values.appId);
+  if (!rawAppId || !NUMERIC_ID_PATTERN.test(rawAppId)) return null;
+  const rawInstallationId = trimmedNonEmpty(values.installationId);
+  if (rawInstallationId && !NUMERIC_ID_PATTERN.test(rawInstallationId)) return null;
+  return {
+    appId: rawAppId,
+    installationId: rawInstallationId,
+  };
+}
+
+export function hasFreshGitHubAppMetadata(
+  config: Record<string, unknown>,
+  target: GitHubAppConfigTarget,
+): boolean {
+  const cached = asRecord(config.githubApp);
+  if (trimmedNonEmpty(cached.appId) !== target.appId) return false;
+  if (!trimmedNonEmpty(cached.appSlug)) return false;
+  if (target.installationId) {
+    return (
+      trimmedNonEmpty(cached.installationId) === target.installationId &&
+      Boolean(trimmedNonEmpty(cached.installationSettingsUrl))
+    );
+  }
+  return Boolean(
+    trimmedNonEmpty(cached.installationSettingsUrl) ||
+      trimmedNonEmpty(cached.appSettingsUrl),
+  );
+}
+
+export function mergeGitHubAppMetadata(
+  existing: Record<string, unknown> | null | undefined,
+  incoming: GitHubAppConnectionMetadata,
+  target: GitHubAppConfigTarget,
+): GitHubAppConnectionMetadata {
+  const prev = asRecord(existing);
+  const prevAppId = trimmedNonEmpty(prev.appId);
+  const prevInstallationId = trimmedNonEmpty(prev.installationId);
+  const prevCompatible =
+    (!prevAppId || prevAppId === target.appId) &&
+    (!target.installationId ||
+      !prevInstallationId ||
+      prevInstallationId === target.installationId);
+
+  const base: Record<string, unknown> = prevCompatible ? { ...prev } : {};
+  for (const [key, value] of Object.entries(incoming)) {
+    if (value !== undefined) {
+      base[key] = value;
+    }
+  }
+  base.appId = target.appId;
+  return base as GitHubAppConnectionMetadata;
 }
 
 export function gitHubAppSettings(connection: GitHubAppConnectionLike): GitHubAppSettings {
@@ -528,52 +575,54 @@ export async function fetchGitHubAppMetadata(input: {
     }
   }
 
-  const appSlug =
-    trimmedNonEmpty(appData?.slug) ?? trimmedNonEmpty(installationData?.app_slug);
-  const appOwnerLogin = trimmedNonEmpty(appData?.owner?.login);
-  const appOwnerType = normalizeGitHubAccountType(appData?.owner?.type);
-  const appSettingsUrl =
-    buildGitHubAppSettingsUrl({ appSlug, appOwnerType, appOwnerLogin }) ?? null;
-
-  const resolvedInstallationId =
-    typeof installationData?.id === "number" && Number.isInteger(installationData.id) && installationData.id > 0
-      ? String(installationData.id)
-      : pinnedInstallationId;
-  const installationAccountLogin = trimmedNonEmpty(installationData?.account?.login);
-  const installationAccountType = normalizeGitHubAccountType(
-    installationData?.account?.type ?? installationData?.target_type,
-  );
-  const installationSettingsUrl =
-    safeGitHubInstallationManagementUrl(installationData?.html_url) ??
-    (installationData && resolvedInstallationId
-      ? buildGitHubInstallationSettingsUrl({
-          installationId: resolvedInstallationId,
-          accountType: installationAccountType,
-          accountLogin: installationAccountLogin,
-        }) ?? null
-      : null);
-
-  if (
-    !appSlug &&
-    !appOwnerLogin &&
-    !appSettingsUrl &&
-    !installationAccountLogin &&
-    !installationSettingsUrl &&
-    !resolvedInstallationId
-  ) {
+  if (!appData && !installationData) {
     return null;
   }
 
-  return {
-    appSlug,
-    appOwnerLogin,
-    appOwnerType,
-    appSettingsUrl,
-    installationId: resolvedInstallationId,
-    installationAccountLogin,
-    installationAccountType,
-    installationSettingsUrl,
+  const metadata: GitHubAppConnectionMetadata = {
+    appId: input.appId.trim(),
   };
+
+  if (appData) {
+    const appSlug =
+      trimmedNonEmpty(appData.slug) ?? trimmedNonEmpty(installationData?.app_slug);
+    const appOwnerLogin = trimmedNonEmpty(appData.owner?.login);
+    const appOwnerType = normalizeGitHubAccountType(appData.owner?.type);
+    metadata.appSlug = appSlug;
+    metadata.appOwnerLogin = appOwnerLogin;
+    metadata.appOwnerType = appOwnerType;
+    metadata.appSettingsUrl =
+      buildGitHubAppSettingsUrl({ appSlug, appOwnerType, appOwnerLogin }) ?? null;
+  } else if (trimmedNonEmpty(installationData?.app_slug)) {
+    metadata.appSlug = trimmedNonEmpty(installationData?.app_slug);
+  }
+
+  if (installationData) {
+    const resolvedInstallationId =
+      typeof installationData.id === "number" &&
+      Number.isInteger(installationData.id) &&
+      installationData.id > 0
+        ? String(installationData.id)
+        : pinnedInstallationId;
+    const installationAccountLogin = trimmedNonEmpty(installationData.account?.login);
+    const installationAccountType = normalizeGitHubAccountType(
+      installationData.account?.type ?? installationData.target_type,
+    );
+    metadata.installationId = resolvedInstallationId;
+    metadata.installationAccountLogin = installationAccountLogin;
+    metadata.installationAccountType = installationAccountType;
+    metadata.installationSettingsUrl =
+      safeGitHubInstallationManagementUrl(installationData.html_url) ??
+      (resolvedInstallationId
+        ? buildGitHubInstallationSettingsUrl({
+            installationId: resolvedInstallationId,
+            accountType: installationAccountType,
+            accountLogin: installationAccountLogin,
+          }) ?? null
+        : null);
+  }
+
+  return metadata;
 }
 
 export async function resolveGitHubAppMetadata(input: {

@@ -1,3 +1,5 @@
+import { getConnectableAppDefinition } from "../app-definitions.js";
+
 export type GitHubAppOwner = {
   ownerType: "personal" | "organization";
   ownerLogin?: string;
@@ -72,7 +74,10 @@ const GITHUB_APP_SETTINGS_PATH =
 const GITHUB_APP_INSTALL_PATH = /^\/apps\/[a-z0-9-]+\/installations\/new$/;
 const GITHUB_NUMERIC_ID = /^[1-9][0-9]{0,19}$/;
 
+export const GITHUB_APP_CREDENTIAL_MINTER = "github_app" as const;
+
 export interface GitHubAppConnectionMetadata {
+  appId?: string | null;
   appSlug?: string | null;
   appOwnerLogin?: string | null;
   appOwnerType?: "organization" | "personal" | null;
@@ -81,6 +86,27 @@ export interface GitHubAppConnectionMetadata {
   installationAccountLogin?: string | null;
   installationAccountType?: "organization" | "personal" | null;
   installationSettingsUrl?: string | null;
+}
+
+/** True when a tool connection uses the GitHub App bot credential minter. */
+export function isGitHubAppConnection(
+  connection:
+    | {
+        transport?: string | null;
+        config?: Record<string, unknown> | null;
+      }
+    | null
+    | undefined,
+): boolean {
+  if (!connection || connection.transport !== "mcp_remote") return false;
+  const config = asRecord(connection.config);
+  const slug = trimmedString(config.sourceTemplateKey);
+  const methodKey = trimmedString(config.connectionMethodKey);
+  if (!slug || !methodKey) return false;
+  const method = getConnectableAppDefinition(slug)?.methods.find(
+    (candidate) => candidate.key === methodKey,
+  );
+  return method?.credentialMinter === GITHUB_APP_CREDENTIAL_MINTER;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -191,34 +217,30 @@ export function gitHubAppConfigureUrl(
     | {
         transport?: string | null;
         config?: Record<string, unknown> | null;
-        transportConfig?: Record<string, unknown> | null;
       }
     | null
     | undefined,
 ): string | null {
-  if (!connection || connection.transport !== "mcp_remote") return null;
-  const config = asRecord(connection.config);
-  const transportConfig = asRecord(connection.transportConfig);
-  const sourceTemplateKey =
-    trimmedString(config.sourceTemplateKey) ??
-    trimmedString(transportConfig.sourceTemplateKey);
-  const connectionMethodKey =
-    trimmedString(config.connectionMethodKey) ??
-    trimmedString(transportConfig.connectionMethodKey);
-  if (sourceTemplateKey !== "github" || connectionMethodKey !== "github-app") {
-    return null;
-  }
-
+  if (!isGitHubAppConnection(connection)) return null;
+  const config = asRecord(connection?.config);
   const methodConfig = asRecord(config.methodConfig);
   const githubApp = asRecord(config.githubApp);
+  const configuredAppId = numericId(methodConfig.appId);
+  const metadataAppId = numericId(githubApp.appId);
+  const appMetadataMatches =
+    !configuredAppId || !metadataAppId || metadataAppId === configuredAppId;
+
   const pinnedInstallationId = numericId(methodConfig.installationId);
-  const metadataInstallationId = numericId(githubApp.installationId);
+  const metadataInstallationId = appMetadataMatches
+    ? numericId(githubApp.installationId)
+    : null;
   const installationId = pinnedInstallationId ?? metadataInstallationId;
 
   const installationMetadataMatches =
-    !pinnedInstallationId ||
-    !metadataInstallationId ||
-    metadataInstallationId === pinnedInstallationId;
+    appMetadataMatches &&
+    (!pinnedInstallationId ||
+      !metadataInstallationId ||
+      metadataInstallationId === pinnedInstallationId);
 
   if (installationMetadataMatches) {
     const explicitInstallationUrl = safeGitHubInstallationManagementUrl(
@@ -255,19 +277,21 @@ export function gitHubAppConfigureUrl(
     }
   }
 
-  const explicitAppSettingsUrl = safeGitHubAppSettingsUrl(githubApp.appSettingsUrl);
-  if (explicitAppSettingsUrl) return explicitAppSettingsUrl;
+  if (appMetadataMatches) {
+    const explicitAppSettingsUrl = safeGitHubAppSettingsUrl(githubApp.appSettingsUrl);
+    if (explicitAppSettingsUrl) return explicitAppSettingsUrl;
 
-  const appOwnerType =
-    githubApp.appOwnerType === "organization" || githubApp.appOwnerType === "personal"
-      ? githubApp.appOwnerType
-      : null;
-  const derivedAppSettingsUrl = buildGitHubAppSettingsUrl({
-    appSlug: trimmedString(githubApp.appSlug),
-    appOwnerType,
-    appOwnerLogin: trimmedString(githubApp.appOwnerLogin),
-  });
-  if (derivedAppSettingsUrl) return derivedAppSettingsUrl;
+    const appOwnerType =
+      githubApp.appOwnerType === "organization" || githubApp.appOwnerType === "personal"
+        ? githubApp.appOwnerType
+        : null;
+    const derivedAppSettingsUrl = buildGitHubAppSettingsUrl({
+      appSlug: trimmedString(githubApp.appSlug),
+      appOwnerType,
+      appOwnerLogin: trimmedString(githubApp.appOwnerLogin),
+    });
+    if (derivedAppSettingsUrl) return derivedAppSettingsUrl;
+  }
 
   if (installationId) {
     return buildGitHubInstallationSettingsUrl({ installationId }) ?? null;

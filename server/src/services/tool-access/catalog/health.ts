@@ -13,7 +13,13 @@ import { nativeProviderCatalogFor } from "../../native-provider-catalogs.js";
 import { restConnectorFor } from "../../connectors/rest-registry.js";
 import { retainMcpConnectionFailure } from "../../mcp-connection-failure.js";
 import { isBrowserUseConnection } from "../../browser-use-client.js";
-import { isGitHubAppConnection } from "../../connectors/github/app-credentials.js";
+import {
+  gitHubAppConfigTarget,
+  hasFreshGitHubAppMetadata,
+  isGitHubAppConnection,
+  mergeGitHubAppMetadata,
+  type GitHubAppConfigTarget,
+} from "../../connectors/github/app-credentials.js";
 import { and, asc, eq, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { chatEndpoints, connectionGrants, toolApplications, toolConnections, toolRuntimeSlots } from "@paperclipai/db";
@@ -157,7 +163,10 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
     connection: typeof toolConnections.$inferSelect,
     status: ToolConnectionHealthStatus,
     message: string | null,
-    options: { githubAppMetadata?: GitHubAppConnectionMetadata | null } = {},
+    options: {
+      githubAppMetadata?: GitHubAppConnectionMetadata | null;
+      githubAppTarget?: GitHubAppConfigTarget | null;
+    } = {},
   ) {
     const now = new Date();
     const [updated] = await writeToolConnectionHealthChange(db, connection, async tx => {
@@ -172,9 +181,25 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
         .for("update")
         .limit(1);
       const healthStatusChanged = !current || current.healthStatus !== status;
-      const nextConfig = options.githubAppMetadata
-        ? { ...asRecord(current?.config), githubApp: options.githubAppMetadata }
-        : undefined;
+      let nextConfig: Record<string, unknown> | undefined;
+      if (options.githubAppMetadata && options.githubAppTarget) {
+        const currentConfig = asRecord(current?.config);
+        const currentTarget = gitHubAppConfigTarget(currentConfig);
+        if (
+          currentTarget &&
+          currentTarget.appId === options.githubAppTarget.appId &&
+          currentTarget.installationId === options.githubAppTarget.installationId
+        ) {
+          nextConfig = {
+            ...currentConfig,
+            githubApp: mergeGitHubAppMetadata(
+              asRecord(currentConfig.githubApp),
+              options.githubAppMetadata,
+              currentTarget,
+            ),
+          };
+        }
+      }
       return tx.update(toolConnections)
       .set({
         ...(healthStatusChanged ? { healthStatus: status } : {}),
@@ -221,6 +246,7 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
     await assertConnectorConnectionSetupEnabled(connection);
     const unavailableServices: string[] = [];
     let githubAppMetadata: GitHubAppConnectionMetadata | null = null;
+    let githubAppTarget: GitHubAppConfigTarget | null = null;
     try {
       assertSupportedConnection(connection);
       const config = asRecord(connection.config);
@@ -302,7 +328,15 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
         // A health check must reach the server, never a cached tool list.
         await remoteTools(connection, credentialHeaders, actor, undefined, unavailableServices, { live: true });
         if (isGitHubAppConnection(connection) && resolveGitHubAppMetadata) {
-          githubAppMetadata = await resolveGitHubAppMetadata(connection, actor).catch(() => null);
+          githubAppTarget = gitHubAppConfigTarget(config);
+          const isScheduledSweep =
+            actor?.actorType === "system" && actor?.actorId === "tool_health_sweep";
+          if (
+            githubAppTarget &&
+            (!isScheduledSweep || !hasFreshGitHubAppMetadata(config, githubAppTarget))
+          ) {
+            githubAppMetadata = await resolveGitHubAppMetadata(connection, actor).catch(() => null);
+          }
         }
       } else if (connection.transport === "local_stdio") {
         await resolveCredentialHeaders(connection);
@@ -330,7 +364,7 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
             : connection.transport === "local_stdio"
               ? "Approved stdio template is ready."
               : "Remote MCP server responded to tools/list.",
-        { githubAppMetadata },
+        { githubAppMetadata, githubAppTarget },
       );
       const runtimeSlot = await ensureRuntimeSlot(updated);
       await audit({

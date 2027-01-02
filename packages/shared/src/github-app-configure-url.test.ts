@@ -156,6 +156,46 @@ describe("gitHubAppConfigureUrl", () => {
     expect(url).toBe("https://github.com/settings/installations/999999");
   });
 
+  it("ignores stale cached metadata when methodConfig.appId changed", () => {
+    const pinnedUrl = gitHubAppConfigureUrl(
+      githubAppConnection({
+        config: {
+          methodConfig: { appId: "9999999", installationId: "196060544" },
+          githubApp: {
+            appId: "6343789",
+            appSlug: "old-app",
+            appOwnerType: "organization",
+            appOwnerLogin: "old-org",
+            appSettingsUrl: "https://github.com/organizations/old-org/settings/apps/old-app",
+            installationId: "196060544",
+            installationAccountLogin: "old-org",
+            installationAccountType: "organization",
+            installationSettingsUrl:
+              "https://github.com/organizations/old-org/settings/installations/196060544",
+          },
+        },
+      }),
+    );
+    expect(pinnedUrl).toBe("https://github.com/settings/installations/196060544");
+
+    const unpinnedUrl = gitHubAppConfigureUrl(
+      githubAppConnection({
+        config: {
+          methodConfig: { appId: "9999999" },
+          githubApp: {
+            appId: "6343789",
+            appSlug: "old-app",
+            appSettingsUrl: "https://github.com/organizations/old-org/settings/apps/old-app",
+            installationId: "196060544",
+            installationSettingsUrl:
+              "https://github.com/organizations/old-org/settings/installations/196060544",
+          },
+        },
+      }),
+    );
+    expect(unpinnedUrl).toBeNull();
+  });
+
   it("returns null for non-GitHub-App connections or when no installation/app metadata exists", () => {
     expect(
       gitHubAppConfigureUrl(
