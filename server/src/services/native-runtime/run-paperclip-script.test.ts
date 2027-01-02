@@ -1828,4 +1828,39 @@ describe("run_paperclip_script run-scoped warm worker pool", () => {
     },
     SANDBOX_TEST_TIMEOUT_MS,
   );
+
+  it(
+    "sanitizes unpaired UTF-16 surrogates and NUL bytes from script return values and logs",
+    async () => {
+      const res = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            const emoji = "🚀";
+            const loneLow = emoji.slice(1);
+            const loneHigh = emoji.slice(0, 1);
+            console.log("log:" + loneLow + ":" + emoji + ":\\u0000end");
+            return {
+              slicedLow: loneLow + "tail",
+              slicedHigh: "head" + loneHigh,
+              validEmoji: emoji,
+              literalEscape: "\\\\udee1",
+              withNul: "a\\u0000b",
+            };
+          `,
+          timeoutMs: 3_000,
+        },
+        dispatchToolCall: async () => ({}),
+      });
+      expect(res.result).toEqual({
+        slicedLow: "\ufffdtail",
+        slicedHigh: "head\ufffd",
+        validEmoji: "🚀",
+        literalEscape: "\\udee1",
+        withNul: "ab",
+      });
+      expect(res.logs).toEqual(["log:\ufffd:🚀:end"]);
+    },
+    SANDBOX_TEST_TIMEOUT_MS,
+  );
 });

@@ -1088,4 +1088,69 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     expect(receipt.row.seq).toBe(1);
     expect(receipt.row.payload).toBeNull();
   });
+
+  it("persists and replays native events whose payload contains unpaired UTF-16 surrogates in real Postgres jsonb", async () => {
+    const runId = await makeRun();
+    const loneLow = "\udee1";
+    const loneHigh = "\ud83d";
+    const prpEvent = {
+      schema: "paperclip.prp.event.v1",
+      sourceEventId: `surrogate-test:${runId}:1`,
+      sourceSeq: 1,
+      sourceInstanceId: "surrogate-runner",
+      sourceKind: "runner",
+      runId,
+      normalizedSessionId: "session-surrogate",
+      eventType: "item.completed",
+      schemaVersion: 1,
+      priority: 1,
+      emittedAt: "2027-01-02T07:07:00.000Z",
+      payload: {
+        kind: "dynamicToolCall",
+        item: {
+          type: "tool_result",
+          id: "exec-surrogate",
+          result: { result: [`${loneLow}tail`, `head${loneHigh}`, "🧪"] },
+        },
+      },
+    };
+    const first = await appendHeartbeatRunEvent(db, {
+      companyId,
+      agentId,
+      runId,
+      eventType: "item.completed",
+      stream: "system",
+      level: "info",
+      payload: { prpEvent },
+      nativeSource: {
+        sourceInstanceId: "surrogate-runner",
+        sourceEventId: prpEvent.sourceEventId,
+        sourceSeq: 1,
+        protocolSchemaVersion: 1,
+        canonicalPayload: prpEvent,
+      },
+    });
+    expect(first.disposition).toBe("committed");
+    expect(first.row.payload).toEqual({ prpEvent });
+
+    const replay = await appendHeartbeatRunEvent(db, {
+      companyId,
+      agentId,
+      runId,
+      eventType: "item.completed",
+      stream: "system",
+      level: "info",
+      payload: { prpEvent },
+      nativeSource: {
+        sourceInstanceId: "surrogate-runner",
+        sourceEventId: prpEvent.sourceEventId,
+        sourceSeq: 1,
+        protocolSchemaVersion: 1,
+        canonicalPayload: prpEvent,
+      },
+    });
+    expect(replay.disposition).toBe("duplicate");
+    expect(replay.row.seq).toBe(first.row.seq);
+    expect(replay.row.payload).toEqual({ prpEvent });
+  });
 });

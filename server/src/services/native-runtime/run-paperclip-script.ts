@@ -6,6 +6,7 @@ import os from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { HttpError, forbidden, unprocessable } from "../../errors.js";
+import { sanitizePostgresJsonbValue } from "../../utils/jsonb-unicode.js";
 import { RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 import {
   CHILD_BOOTSTRAP_SOURCE,
@@ -866,7 +867,7 @@ export async function executePaperclipScript(
       }
       if (frame.type === "return") {
         const { logs, logsTruncated } = capLogs(frame.logs, frame.logsTruncated);
-        const envelope: ScriptExecutionEnvelope = {
+        const rawEnvelope: ScriptExecutionEnvelope = {
           result: frame.result === undefined ? null : frame.result,
           logs,
           logsTruncated,
@@ -875,6 +876,7 @@ export async function executePaperclipScript(
             durationMs: Math.max(0, Date.now() - startedAt),
           },
         };
+        const envelope = sanitizePostgresJsonbValue(rawEnvelope);
         const serializedBytes = Buffer.byteLength(JSON.stringify(envelope) ?? "", "utf8");
         if (serializedBytes > RUNNER_TOOL_RESULT_MAX_BYTES) {
           fail(
