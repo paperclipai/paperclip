@@ -49,6 +49,8 @@ describe("remote HTTP endpoint guard", () => {
     "169.254.169.254",
     "::ffff:169.254.169.254",
     "::ffff:a9fe:a9fe",
+    "0:0:0:0:0:ffff:a9fe:a9fe",
+    "0000:0000:0000:0000:0000:ffff:169.254.169.254",
     "fe80::1",
     "febf::1",
   ])("always rejects link-local literal %s when private networking is allowed", async (address) => {
@@ -88,6 +90,8 @@ describe("remote HTTP endpoint guard", () => {
     "http://[2001:20::1]/mcp",
     "http://[2001:2f::1]/mcp",
     "http://[64:ff9b:1::1]/mcp",
+    "http://[0:0:0:0:0:ffff:7f00:1]/mcp",
+    "http://[0000:0000:0000:0000:0000:ffff:0a00:0001]/mcp",
   ])("rejects reserved IPv6 endpoint %s", async (url) => {
     await expect(assertPublicRemoteHttpEndpoint(
       new URL(url),
