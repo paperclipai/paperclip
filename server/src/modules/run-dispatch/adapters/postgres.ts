@@ -878,6 +878,28 @@ export function createPostgresRunDispatchAdapter(
           })
         : Promise.resolve(null),
     ]);
+    const [
+      isDependencyBlockedInteractionResponse,
+      isAgentBlockingQuestionAnswer,
+      isUnstartedTaskQuestionAnswerFact,
+      isRejectedReviewContinuation,
+    ] = await Promise.all([
+      isResolvedInteractionContinuation && issue?.status === "blocked"
+        && context.dependencyBlockedInteraction === true
+        ? isVerifiedDependencyInteractionResponse(dbOrTx, { companyId: input.companyId, issueId,
+            agentId: input.agentId, context })
+        : Promise.resolve(false),
+      isResolvedInteractionContinuation && issue?.status === "blocked"
+        ? agentBlockingQuestionState(dbOrTx, { companyId: input.companyId, issueId,
+            agentId: input.agentId, context }).then(Boolean)
+        : Promise.resolve(false),
+      isResolvedInteractionContinuation && issue?.status === "todo"
+        ? isUnstartedTaskQuestionAnswer(dbOrTx, { companyId: input.companyId, issueId, interactionId: context.interactionId })
+        : Promise.resolve(false),
+      isResolvedInteractionContinuation && issue?.status === "todo"
+        ? rejectedReviewContinuationState(dbOrTx, { companyId: input.companyId, issueId, agentId: input.agentId, context }).then(Boolean)
+        : Promise.resolve(false),
+    ]);
     return {
       runId: input.runId,
       runAgentId: input.agentId,
@@ -897,17 +919,10 @@ export function createPostgresRunDispatchAdapter(
       issueExecutionRunId: issue?.executionRunId ?? null,
       issueCheckoutRunId: issue?.checkoutRunId ?? null,
       isResolvedInteractionContinuation,
-      isDependencyBlockedInteractionResponse: Boolean(isResolvedInteractionContinuation && issue?.status === "blocked"
-        && context.dependencyBlockedInteraction === true
-        && await isVerifiedDependencyInteractionResponse(dbOrTx, { companyId: input.companyId, issueId,
-          agentId: input.agentId, context })),
-      isAgentBlockingQuestionAnswer: Boolean(isResolvedInteractionContinuation && issue?.status === "blocked"
-        && await agentBlockingQuestionState(dbOrTx, { companyId: input.companyId, issueId,
-          agentId: input.agentId, context })),
-      isUnstartedTaskQuestionAnswer: Boolean(isResolvedInteractionContinuation && issue?.status === "todo" &&
-        await isUnstartedTaskQuestionAnswer(dbOrTx, { companyId: input.companyId, issueId, interactionId: context.interactionId })),
-      isRejectedReviewContinuation: Boolean(isResolvedInteractionContinuation && issue?.status === "todo" &&
-        await rejectedReviewContinuationState(dbOrTx, { companyId: input.companyId, issueId, agentId: input.agentId, context })),
+      isDependencyBlockedInteractionResponse,
+      isAgentBlockingQuestionAnswer,
+      isUnstartedTaskQuestionAnswer: isUnstartedTaskQuestionAnswerFact,
+      isRejectedReviewContinuation,
       isConnectionContinuation: (isResolvedInteractionContinuation && context.interactionKind === "connection_intent")
         || context.source === "connection_tools.refreshed",
       isInteractionWake,

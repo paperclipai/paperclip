@@ -940,6 +940,11 @@ export interface HeartbeatServiceOptions {
     runId: string;
     reason: string;
   }) => Promise<{ closed: number; busy: number; failed: number }>;
+  /** Test seam for racing an issue mutation between continuation verification and checkout. */
+  beforeResolvedInteractionContinuationCheckout?: (input: {
+    runId: string;
+    issueId: string;
+  }) => Promise<void>;
   /** Test seam for changing a continuation issue at the final pre-dispatch boundary. */
   beforeResolvedInteractionContinuationDispatchCheck?: (input: {
     runId: string;
@@ -2829,14 +2834,18 @@ export function heartbeatService(
           // that has never started has nothing parked, so it may start here.
           const issueStatus = issueContext.status;
           checkedOutIssue = await timePreparation("issue_checkout", async () => {
-            const startsUnstartedTask = issueStatus === "todo" &&
-              await isUnstartedTaskQuestionAnswer(db, { companyId: agent.companyId, issueId, interactionId: context.interactionId });
-            const blockedState = issueStatus === "blocked"
-              ? await agentBlockingQuestionState(db, { companyId: agent.companyId, issueId, agentId: agent.id, context })
-              : null;
-            const rejectedReviewState = issueStatus === "todo"
-              ? await rejectedReviewContinuationState(db, { companyId: agent.companyId, issueId, agentId: agent.id, context })
-              : null;
+            const [startsUnstartedTask, blockedState, rejectedReviewState] = await Promise.all([
+              issueStatus === "todo"
+                ? isUnstartedTaskQuestionAnswer(db, { companyId: agent.companyId, issueId, interactionId: context.interactionId })
+                : Promise.resolve(false),
+              issueStatus === "blocked"
+                ? agentBlockingQuestionState(db, { companyId: agent.companyId, issueId, agentId: agent.id, context })
+                : Promise.resolve(null),
+              issueStatus === "todo"
+                ? rejectedReviewContinuationState(db, { companyId: agent.companyId, issueId, agentId: agent.id, context })
+                : Promise.resolve(null),
+            ]);
+            await options.beforeResolvedInteractionContinuationCheckout?.({ runId: run.id, issueId });
             return issuesSvc.checkout(
               issueId,
               agent.id,

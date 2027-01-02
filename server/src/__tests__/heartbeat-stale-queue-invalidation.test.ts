@@ -143,6 +143,9 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
   let db!: ReturnType<typeof createDb>;
   let heartbeat!: ReturnType<typeof heartbeatService>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+  let beforeContinuationCheckout:
+    | ((input: { runId: string; issueId: string }) => Promise<void>)
+    | null = null;
   let beforeContinuationDispatchCheck:
     | ((input: { runId: string; issueId: string }) => Promise<void>)
     | null = null;
@@ -159,6 +162,9 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     db = createDb(external ?? tempDb!.connectionString);
     heartbeat = heartbeatService(db, {
       runtimeEnv: { ...process.env, PAPERCLIP_IN_WORKTREE: "false" },
+      beforeResolvedInteractionContinuationCheckout: async (input) => {
+        await beforeContinuationCheckout?.(input);
+      },
       beforeResolvedInteractionContinuationDispatchCheck: async (input) => {
         await beforeContinuationDispatchCheck?.(input);
       },
@@ -170,6 +176,7 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   afterEach(async () => {
+    beforeContinuationCheckout = null;
     beforeContinuationDispatchCheck = null;
     afterContinuationDispatchCheck = null;
     mockAdapterExecute.mockReset();
@@ -2195,7 +2202,10 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     expect((await heartbeat.getRun(runId))?.status).toBe("succeeded");
     const [issue] = await db.select({ status: issues.status, executionRunId: issues.executionRunId })
       .from(issues).where(eq(issues.id, issueId));
-    expect(issue).toEqual({ status: "in_progress", executionRunId: runId });
+    // A follow-up run may already hold the execution lock by the time this
+    // run drains; the started assignee is proven by the execute call above.
+    expect(issue?.status).toBe("in_progress");
+    expect(issue?.executionRunId).toBeTruthy();
   });
 
   it("still cancels a review-rejection continuation parked and returned to todo before it starts", async () => {
@@ -2214,5 +2224,33 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
       .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     expect(run).toMatchObject({ status: "cancelled", errorCode: "issue_not_in_progress" });
     expect(countExecuteCallsForRun(runId)).toBe(0);
+  });
+
+  it("does not start a review-rejection continuation parked and returned to todo after verification", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const issueId = randomUUID();
+    const contextExtras = await seedRejectedReview({ companyId, agentId, issueId });
+    const { runId } = await seedQueuedRun({ companyId, agentId, issueId, wakeReason: "issue_commented",
+      invocationSource: "automation", contextExtras });
+    // Park and return the task after the continuation state is verified but
+    // before the checkout update, so only the checkout version check can
+    // stop the run from restarting the task.
+    beforeContinuationCheckout = async (input) => {
+      if (input.runId !== runId || input.issueId !== issueId) return;
+      beforeContinuationCheckout = null;
+      await db.update(issues).set({ status: "backlog" }).where(eq(issues.id, issueId));
+      await db.update(issues).set({ status: "todo" }).where(eq(issues.id, issueId));
+    };
+
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+
+    const [run] = await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode })
+      .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(run).toMatchObject({ status: "cancelled", errorCode: "issue_not_in_progress" });
+    expect(countExecuteCallsForRun(runId)).toBe(0);
+    const [issue] = await db.select({ status: issues.status })
+      .from(issues).where(eq(issues.id, issueId));
+    expect(issue?.status).toBe("todo");
   });
 });

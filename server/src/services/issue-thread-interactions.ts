@@ -90,6 +90,7 @@ import type {
   IssueThreadInteractionResolverPolicyProvenance,
   RequestCheckboxConfirmationInteraction,
   RequestConfirmationInteraction,
+  RequestConfirmationResult,
   RequestConfirmationTarget,
   RequestDecisionViewInteraction,
   RequestDecisionViewResult,
@@ -3609,24 +3610,25 @@ export function issueThreadInteractionService(
       });
 
       if (lockedCurrent.kind === "request_confirmation") await notifyToolProjectionForInteractions(tx, lockedCurrent.companyId, [lockedCurrent.id]);
+      const rejectedResult: RequestConfirmationResult = {
+        version: 1,
+        outcome: "rejected",
+        reason: reason || null,
+        ...(linkedSecretProposalId(lockedCurrent)
+          ? {
+              secretProposal: {
+                version: 1,
+                status: "rejected",
+                updatedAt: now.toISOString(),
+              },
+            }
+          : {}),
+      };
       const [resolved] = await tx
         .update(issueThreadInteractions)
         .set({
           status: "rejected",
-          result: {
-            version: 1,
-            outcome: "rejected",
-            reason: reason || null,
-            ...(linkedSecretProposalId(lockedCurrent)
-              ? {
-                  secretProposal: {
-                    version: 1,
-                    status: "rejected",
-                    updatedAt: now.toISOString(),
-                  },
-                }
-              : {}),
-          },
+          result: rejectedResult,
           resolvedByAgentId: args.actor.agentId ?? null,
           resolvedByRunId: args.actor.runId ?? null,
           resolvedByUserId: args.actor.userId ?? null,
@@ -3708,7 +3710,7 @@ export function issueThreadInteractionService(
             .update(issueThreadInteractions)
             .set({
               result: {
-                ...(resolved.result as Record<string, unknown>),
+                ...rejectedResult,
                 rejectedReviewStatusVersion: Number(updatedIssue.statusVersion),
               },
             })
