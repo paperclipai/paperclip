@@ -2,7 +2,7 @@ import { parentPort } from "node:worker_threads";
 import sharp from "sharp";
 import { renderAgentSvg } from "@paperclipai/shared/cliplab/static";
 import { CAP_V1_COLORS } from "@paperclipai/shared/cliplab/palette-tokens";
-import { PAPERCLIP_DARK_AVATAR_BACKGROUND, type CharacterPaletteId } from "@paperclipai/shared";
+import { PAPERCLIP_DARK_AVATAR_BACKGROUND, type CharacterPaletteId } from "@paperclipai/shared/agent-appearance";
 import type { AgentAvatarRequest } from "./agent-avatars.js";
 
 const MAX_SVG_TEMPLATE_CACHE_ENTRIES = 32;
