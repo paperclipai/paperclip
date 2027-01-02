@@ -88,6 +88,29 @@ export async function readOwnedFile(path, maximum) {
   } finally { await file.close(); }
 }
 
+/** Read a pin declaration that ships inside this package, next to this script.
+ * Its ancestors are the package install prefix, which the operator's package
+ * manager owns: Homebrew's /opt/homebrew/lib is group-writable by design, and
+ * pnpm stores hard-link package files. Requiring private ancestors here adds no
+ * protection, because whoever can replace this file can replace the script that
+ * reads it, so only the file itself is checked. The runtime cache and any
+ * operator-supplied archive keep the private-ancestor checks above. */
+export async function readBundledDeclaration(path, maximum) {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = await file.stat();
+    if (!before.isFile()) throw new Error("Antigravity distribution declaration must be a regular file");
+    assertTrustedOwner(before);
+    if (before.size > maximum) throw new Error("Antigravity asset exceeds its file size limit");
+    const bytes = await file.readFile();
+    const after = await file.stat();
+    if (bytes.length > maximum || before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) {
+      throw new Error("Antigravity asset changed while reading");
+    }
+    return bytes;
+  } finally { await file.close(); }
+}
+
 /** Reject an unsafe existing ancestor before creating even a staging directory. */
 export async function ownedDestination(destination) {
   const missing = [];
@@ -119,7 +142,7 @@ function octal(field) {
 
 /** Only the checked-in declaration selects downloads and runtime contents. */
 export async function antigravityDistribution(platform = process.platform, architecture = process.arch) {
-  const manifest = JSON.parse((await readOwnedFile(MANIFEST_PATH, 64 * 1024)).toString("utf8"));
+  const manifest = JSON.parse((await readBundledDeclaration(MANIFEST_PATH, 64 * 1024)).toString("utf8"));
   const item = manifest.platforms?.[`${platform}-${architecture}`];
   if (manifest.schema !== "paperclip.antigravity_distribution.v1" || !/^\d+\.\d+\.\d+$/.test(manifest.version)
     || typeof manifest.build !== "string" || !manifest.build.startsWith(`${manifest.version}-`) || !/^\d+\.\d+\.\d+-\d+$/.test(manifest.build)) {
