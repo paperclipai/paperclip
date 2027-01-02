@@ -4,6 +4,7 @@ import path from "node:path";
 import type { AdapterExecutionContext } from "@paperclipai/adapter-utils";
 import type { SandboxManagedRuntimeAssetProvision } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { shellQuote } from "@paperclipai/adapter-utils/ssh";
+import { createExpectedSymlink, isExpectedHardLink, isExpectedSymlink } from "./codex-home-links.js";
 import { buildCodexAuthInboundProvision, CODEX_AUTH_MERGE_EXTRACT_SCRIPT_NAME } from "./codex-auth-merge-scripts.js";
 import { resolvePaperclipInstanceRootForAdapter } from "@paperclipai/adapter-utils/server-utils";
 import { isCodexAuthCachePath, readSubscriptionAccountId } from "./codex-auth-cache.js";
@@ -237,26 +238,6 @@ async function ensureParentDir(target: string): Promise<void> {
   await fs.mkdir(path.dirname(target), { recursive: true });
 }
 
-async function isExpectedSymlink(target: string, source: string): Promise<boolean> {
-  const existing = await fs.lstat(target).catch(() => null);
-  if (!existing?.isSymbolicLink()) return false;
-
-  const linkedPath = await fs.readlink(target).catch(() => null);
-  if (!linkedPath) return false;
-
-  return path.resolve(path.dirname(target), linkedPath) === path.resolve(source);
-}
-
-async function createExpectedSymlink(target: string, source: string): Promise<void> {
-  try {
-    await fs.symlink(source, target);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "EEXIST" && await isExpectedSymlink(target, source)) return;
-    throw error;
-  }
-}
-
 export async function ensureSymlink(target: string, source: string): Promise<void> {
   const existing = await fs.lstat(target).catch(() => null);
   if (!existing) {
@@ -276,7 +257,7 @@ export async function ensureSymlink(target: string, source: string): Promise<voi
     // (and behave inconsistently on Windows). A directory at this path is not
     // a Paperclip-written stale copy and warrants operator inspection rather
     // than silent removal.
-    if (existing.isDirectory()) return;
+    if (existing.isDirectory() || await isExpectedHardLink(target, source)) return;
     await fs.unlink(target);
     await createExpectedSymlink(target, source);
     return;
@@ -711,7 +692,8 @@ export async function seedManagedCodexHome(
   if (!apiKey && seedFromShared && !credentialStoreEntry) {
     const authPath = path.join(targetHome, "auth.json");
     const existing = await fs.lstat(authPath).catch(() => null);
-    if (existing && !existing.isSymbolicLink()) {
+    const linkedToShared = await isExpectedHardLink(authPath, path.join(sourceHome, "auth.json"));
+    if (existing && !existing.isSymbolicLink() && !linkedToShared) {
       const targetBytes = await fs.readFile(authPath).catch(() => null);
       const targetIdentity = targetBytes ? readSubscriptionAccountId(targetBytes) : null;
       if (targetIdentity) {
