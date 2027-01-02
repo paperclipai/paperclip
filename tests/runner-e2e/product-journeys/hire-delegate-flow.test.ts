@@ -278,6 +278,8 @@ it.each(["stale", "foreign", "truncated", "late-reply", "wrong-author", "activit
     run(`lead-${sent}`, "chat", "lead", { source: "issue.comment", wakeCommentId: `user-${sent}` });
     if (sent === 1) audit("agent.hire_created", "hired");
     else {
+      expect(text).toContain(`titled "${sent === 2 ? names.checklist : names.review}"`);
+      expect(text).toContain(`Reference: ${sent === 2 ? "" : "REVIEW"}HIRE-${campaignId}`);
       const task = { id: `task-${sent}`, identifier: `QA-${sent - 1}`, companyId: "company", title: sent === 2 ? names.checklist : names.review,
         assigneeAgentId: "hired", projectId: "project", parentId: null, status: "done" };
       tasks.push(task); audit("issue.created", task.id);
@@ -287,7 +289,7 @@ it.each(["stale", "foreign", "truncated", "late-reply", "wrong-author", "activit
       if (snapshot === "extra-run" && sent === 3) run("extra-native", "chat", "lead", { source: "issue.comment", wakeCommentId: `user-${sent}` });
     }
   });
-  const marker = `HIRE${campaignId.replace(/[^a-z0-9]/gi, "")}`;
+  const marker = `HIRE-${campaignId}`;
   const document = (taskId: string) => ({ id: `doc-${taskId}`, issueId: taskId, companyId: "company", key: "result", updatedAt: "2020-01-01T00:00:00Z", latestRevisionId: `revision-${taskId}`,
     body: `Reference: ${taskId === "task-2" ? marker : `REVIEW${marker}`}` });
   vi.mocked(readChatOutputDocument).mockImplementation(async (_api, taskId) => {
