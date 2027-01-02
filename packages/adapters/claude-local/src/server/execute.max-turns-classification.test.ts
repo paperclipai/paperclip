@@ -148,7 +148,8 @@ describe("claude_local failure classification precedence", () => {
     { exitCode: 143, signal: null, forceKilled: false },
     { exitCode: null, signal: "SIGTERM", forceKilled: false },
     { exitCode: null, signal: "SIGKILL", forceKilled: true },
-  ] as const)("does not turn transcript auth prose into an auth error during cleanup: %j", async (stop) => {
+    { exitCode: 255, signal: null, forceKilled: false },
+  ] as const)("reports a successful result stopped by cleanup as a clean exit, without an auth error: %j", async (stop) => {
     const terminalResultCleanup = { ...cleanup, signal: stop.signal ?? "SIGTERM", forceKilled: stop.forceKilled };
     mockExecutionResult({
       ...buildProcResult({ subtype: "success", is_error: false, result: "Snapshot refresh is still running." },
@@ -161,10 +162,11 @@ describe("claude_local failure classification precedence", () => {
     const result = await execute(buildContext() as never);
 
     expect(result).toMatchObject({
-      exitCode: stop.exitCode,
-      signal: stop.signal,
+      exitCode: 0,
+      signal: null,
       errorCode: null,
-      resultJson: { unmanagedBackgroundTask: terminalResultCleanup },
+      errorMessage: null,
+      resultJson: { unmanagedBackgroundTask: { ...terminalResultCleanup, exitCode: stop.exitCode, exitSignal: stop.signal } },
     });
     expect(result.resultJson).not.toHaveProperty("stopReason", cleanup.stopReason);
   });
@@ -292,5 +294,65 @@ describe("claude_local failure classification precedence", () => {
     expect(call).toBe(1);
     expect(result.errorCode).toBe("context_window_exhausted");
     expect(result.clearSession).toBe(true);
+  });
+});
+
+
+describe("claude_local exit after Paperclip's terminal-result cleanup", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const cleanupEvidence: NonNullable<RunProcessResult["terminalResultCleanup"]> = {
+    kind: "terminal_result_cleanup",
+    stopped: true,
+    stopReason: "unmanaged_background_task_stopped",
+    reason: "unmanaged background task stopped; no durable live path",
+    terminalResultSeen: true,
+    signal: "SIGTERM",
+    forceKilled: false,
+  };
+
+  it("keeps the raw exit and signal when cleanup stopped a failed result", async () => {
+    mockExecutionResult({
+      ...buildProcResult({ subtype: "error_during_execution", is_error: true, result: "boom" }),
+      exitCode: 255,
+      signal: "SIGTERM",
+      terminalResultCleanup: cleanupEvidence,
+    });
+
+    const result = await execute(buildContext() as never);
+
+    expect(result.exitCode).toBe(255);
+    expect(result.signal).toBe("SIGTERM");
+  });
+
+  it("keeps the raw exit and signal when cleanup stopped a refused result", async () => {
+    mockExecutionResult({
+      ...buildProcResult({ subtype: "success", is_error: false, stop_reason: "refusal", result: "I can't help with that." }),
+      exitCode: 255,
+      signal: "SIGTERM",
+      terminalResultCleanup: cleanupEvidence,
+    });
+
+    const result = await execute(buildContext() as never);
+
+    expect(result.exitCode).toBe(255);
+    expect(result.signal).toBe("SIGTERM");
+    expect(result.errorCode).toBe("claude_refusal");
+  });
+
+  it("keeps the raw exit and signal when cleanup ran without seeing a terminal result", async () => {
+    mockExecutionResult({
+      ...buildProcResult({ subtype: "success", is_error: false, result: "done" }),
+      exitCode: 255,
+      signal: "SIGTERM",
+      terminalResultCleanup: { ...cleanupEvidence, terminalResultSeen: false },
+    });
+
+    const result = await execute(buildContext() as never);
+
+    expect(result.exitCode).toBe(255);
+    expect(result.signal).toBe("SIGTERM");
   });
 });
