@@ -113,6 +113,7 @@ import { isGovernancePauseStop } from "../governance-pause-stop.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, LegacyControllerLeaseLostError } from "../legacy-controller-lease.js";
 import { isOwnedAiConnectionSelectionRejection } from "../ai-connection-configuration-failure.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY, ReviewedChatBindingDeniedError, ReviewedChatBindingNotReadyError, reviewedChatBindingDenialResultJson } from "../reviewed-chat-binding-diagnostics.js";
+import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import { reportRunFailure } from "../run-failure-report.js";
 import { accountRunCost } from "../run-cost-accounting.js";
 import { forgetSessionsOfDeletedRun } from "../tool-access/connections/run-session-reset.js";
@@ -2144,9 +2145,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     let predecessorRetirementReportRun = deferPredecessorRetirementReport && failedRunWrite.updated ? failedRun : null;
     const reportPredecessorRetirementDecision = (decision: "scheduled" | "not_scheduled") => {
       if (!predecessorRetirementReportRun) return;
-      void reportRunFailure(db, predecessorRetirementReportRun, { error: err, phase: "execute",
-        secretValues: readFailureReportSecrets(), predecessorRetirementRetry: decision });
+      const targetRun = predecessorRetirementReportRun;
       predecessorRetirementReportRun = null;
+      if (decision !== "scheduled") {
+        void emitAgentTaskRun(db, targetRun);
+      }
+      void reportRunFailure(db, targetRun, { error: err, phase: "execute",
+        secretValues: readFailureReportSecrets(), predecessorRetirementRetry: decision });
     };
     const settleAgent = () => finalizeAgentStatus(agent.id, "failed", message, {
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
@@ -2175,6 +2180,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         });
         const livenessRun =
           (await measureRunPhase("completion.liveness", () => classifyAndPersistRunLiveness(failedRun))) ?? failedRun;
+        if (predecessorRetirementReportRun) predecessorRetirementReportRun = livenessRun;
         try {
           await completeSkillTestRunForHeartbeatOutcome({
             run: livenessRun,
@@ -2273,12 +2279,29 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             ? "scheduled"
             : "not_scheduled",
         );
-        reportPredecessorRetirementDecision(
+        const predecessorRetirementDecision =
           nativePreDispatchRetry?.outcome === "scheduled" ||
             (isChatCompletionOutboxOwnedRetry(nativePreDispatchRetry) && chatCompletionOutboxRetryPending)
             ? "scheduled"
-            : "not_scheduled",
-        );
+            : "not_scheduled";
+        if (deferPredecessorRetirementReport && predecessorRetirementDecision === "scheduled") {
+          await db
+            .update(heartbeatRuns)
+            .set({
+              resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"predecessorRetirementRetry":"scheduled"}'::jsonb`,
+            })
+            .where(
+              and(
+                eq(heartbeatRuns.companyId, livenessRun.companyId),
+                eq(heartbeatRuns.id, livenessRun.id),
+                eq(heartbeatRuns.status, "failed"),
+              ),
+            )
+            .catch((error) =>
+              logger.warn({ err: error, runId: livenessRun.id }, "could not record scheduled predecessor retirement retry"),
+            );
+        }
+        reportPredecessorRetirementDecision(predecessorRetirementDecision);
         // The workspace may hold this run's setup files: the caller preserves it as today.
         preserveFailedWorkspace = nativePreDispatchRetry?.outcome === "workspace_preservation_required";
         let fallbackRetry: { outcome: string } | null | undefined = nativePreDispatchRetry;

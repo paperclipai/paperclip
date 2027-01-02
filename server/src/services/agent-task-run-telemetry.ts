@@ -24,6 +24,7 @@ import {
 import { NATIVE_RUN_PAYLOAD_TOO_LARGE } from "./native-runtime/native-run-payload-too-large.js";
 import { NATIVE_SANDBOX_DISK_FULL } from "./native-runtime/native-sandbox-disk-full.js";
 import { PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED } from "./native-runtime/native-staged-attachment-diagnostics.js";
+import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./native-runtime/predecessor-retirement.js";
 import { PROVIDER_INPUT_LIMIT_ERROR_CODE } from "./provider-input-limit.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY } from "./reviewed-chat-binding-diagnostics.js";
 import { TRUST_PRESET_DENY_REASONS } from "./trust-preset-resolver.js";
@@ -55,6 +56,22 @@ export function isRunFailureStatus(status: string): status is RunFailureStatus {
  */
 export function isPendingNativeRetry(run: RunFailureTransitionState): boolean {
   return run.status === "failed" && run.runtimeMode === "native" && run.nativePhase === "retryable_failure";
+}
+
+/**
+ * A failed pre-turn probe run whose predecessor on a reused sandbox could not
+ * be retired and whose fresh-sandbox replacement retry has been scheduled.
+ * Zero provider work ran under this run, and the replacement run emits the
+ * task's actual terminal `agent.task_run` telemetry.
+ */
+export function isScheduledPredecessorRetirementRetry(
+  run: Pick<TelemetryRun, "status" | "errorCode" | "resultJson">,
+): boolean {
+  return (
+    run.status === "failed" &&
+    run.errorCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE &&
+    parseObject(run.resultJson).predecessorRetirementRetry === "scheduled"
+  );
 }
 
 /**
@@ -336,6 +353,7 @@ const PROVIDER_CATEGORY_CODES = new Set([
   "adapter_failed",
   "provider_failed",
   "provider_session_open_rejected",
+  "provider_session_open_timeout",
   "native_provider_startup_rejected",
   "paperclip_runner_provider_failed",
   "remote_workspace_restore_failed",
@@ -438,7 +456,8 @@ export async function emitAgentTaskRun(db: Db, run: TelemetryRun, before?: RunFa
       status: run.status,
       runtimeMode: run.runtimeMode ?? "legacy",
       nativePhase: run.nativePhase ?? null,
-    })
+    }) ||
+    isScheduledPredecessorRetirementRetry(run)
   ) {
     return;
   }
@@ -561,7 +580,8 @@ export async function emitAgentTaskRunById(
           'connectionFailure', jsonb_build_object(
             'provider', ${heartbeatRuns.resultJson}->'connectionFailure'->'provider',
             'reason', ${heartbeatRuns.resultJson}->'connectionFailure'->'reason'
-          )
+          ),
+          'predecessorRetirementRetry', ${heartbeatRuns.resultJson}->'predecessorRetirementRetry'
         )`,
       })
       .from(heartbeatRuns)
