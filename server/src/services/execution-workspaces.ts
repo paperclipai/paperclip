@@ -4987,14 +4987,18 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           "Git workspace cache expiration inspected");
           // Fall through to the reaper only when expiration affirmatively
           // proved the workspace reproducible and changed no row: a clean
-          // dry run (candidate, no skip reason). Every decline stays away
-          // from the reaper, because decline reasons can mean hidden local
-          // data the reaper's tracked/untracked checks cannot see (ignored
-          // files, skip-worktree modifications, nested checkouts, restore
-          // points that could not be stored). Listing individual reasons
-          // here would let any unlisted one reach deletion.
+          // dry run (candidate, no skip reason, no restore point). Every
+          // decline stays away from the reaper, because decline reasons
+          // can mean hidden local data the reaper's tracked/untracked
+          // checks cannot see (ignored files, skip-worktree modifications,
+          // nested checkouts). A restore-point result is not proof either:
+          // it only succeeded by relaxing those declines, and a dry run
+          // returns before any restore point is stored, so falling through
+          // would delete that hidden data with nothing saved. Listing
+          // individual reasons here would let any unlisted one reach
+          // deletion.
           if (expiration.claimed || expiration.expired || isClosedExecutionWorkspaceStatus(workspace.status)
-            || !expiration.candidate || expiration.skipReason !== null) {
+            || !expiration.candidate || expiration.skipReason !== null || expiration.restorePoint) {
             if (expiration.candidate) result.eligible += 1;
             continue;
           }

@@ -116,6 +116,26 @@ describeEmbeddedPostgres("reconstructable Git expiration", () => {
     expect(await exists(path.join(f.cwd, "private-notes/state.json"))).toBe(true);
   }, 30_000);
 
+  it("keeps ignored local data when a dry run only succeeds through a restore point", async () => {
+    const f = await fixture();
+    await fs.mkdir(path.join(f.cwd, "private-notes"), { recursive: true });
+    await fs.writeFile(path.join(f.cwd, "private-notes/state.json"), "{}\n");
+    // With restore points configured, the ignored-data decline is relaxed
+    // and the dry run reports a candidate with no skip reason, but it
+    // stores no restore point. That must not fall through to the reaper,
+    // whose tracked/untracked checks cannot see the ignored file.
+    const service = executionWorkspaceService(db, {
+      workspaceReaperCooldownDays: 0,
+      workspaceCompactionDelayMs: null,
+      gitCacheExpirationEnabled: true,
+      gitCacheExpirationDryRun: true,
+      gitRestorePoints: { storage: getStorageService(), terminalDelayMs: 0, keyDurable: true },
+    });
+    expect(await service.sweepTerminalWorkspaces()).toMatchObject({ archived: 0 });
+    expect((await f.row()).status).toBe("active");
+    expect(await exists(path.join(f.cwd, "private-notes/state.json"))).toBe(true);
+  }, 30_000);
+
   it("keeps a worktree whose tracked changes are hidden by skip-worktree", async () => {
     const f = await fixture();
     git(f.cwd, "update-index", "--skip-worktree", "marker.txt");
