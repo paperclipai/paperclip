@@ -317,7 +317,7 @@ import { TaskChatThread } from "../components/TaskChatThread";
 import { hasVisibleRunAnswer } from "@/lib/run-answer-visibility";
 import type { TaskChatIssueBrief } from "../components/task-chat/TaskChatDescriptionBubble";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
-import { workModeMetaFor } from "../lib/work-mode-meta";
+import { isIssueWorkMode, workModeMetaFor, workModeMetaList } from "../lib/work-mode-meta";
 import { buildIssueMediaGalleryItems } from "../lib/issue-attachments";
 import { getPromotedOutputAttachmentIds } from "../lib/issue-output";
 import type { MarkdownExternalReferenceMap } from "../components/MarkdownBody";
@@ -442,6 +442,7 @@ import {
   Archive,
   ArrowLeft,
   Check,
+  ChevronDown,
   ChevronRight,
   Copy,
   EyeOff,
@@ -3145,6 +3146,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   const { pushToast } = useToastActions();
   const { isMobile } = useSidebar();
   const [moreOpen, setMoreOpen] = useState(false);
+  const [headerWorkModeOpen, setHeaderWorkModeOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [mobilePropsOpen, setMobilePropsOpen] = useState(false);
   const [mobileSidePanelElement, setMobileSidePanelElement] = useState<HTMLDivElement | null>(null);
@@ -5170,9 +5172,21 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         focusExecutionStageDecision();
         return;
       }
+      const keys = Object.keys(data);
+      if (
+        keys.length === 1 &&
+        keys[0] === "workMode" &&
+        isIssueWorkMode(data.workMode) &&
+        conversation &&
+        (!conversation.issue || pendingDraftWorkMode.current !== null)
+      ) {
+        pendingDraftWorkMode.current = data.workMode;
+        setDraftWorkMode(data.workMode);
+        return;
+      }
       updateIssue.mutate(data);
     },
-    [pendingExecutionStage, focusExecutionStageDecision, updateIssue.mutate],
+    [conversation, pendingExecutionStage, focusExecutionStageDecision, updateIssue.mutate],
   );
 
   const updateChildIssue = useUpdateIssueMutation({
@@ -8380,6 +8394,69 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
           </Badge>
         ) : null}
 
+        {issue.workMode && issue.workMode !== "standard"
+          ? (() => {
+              const currentWorkMode = issue.workMode;
+              const workModeMeta = workModeMetaFor(currentWorkMode);
+              const WorkModeIcon = workModeMeta.icon;
+              return (
+                <Popover open={headerWorkModeOpen} onOpenChange={setHeaderWorkModeOpen}>
+                  <PopoverTrigger asChild>
+                    <button
+                      type="button"
+                      data-testid="issue-header-work-mode"
+                      aria-label={`Work mode: ${workModeMeta.label}`}
+                      title={`This task is in ${workModeMeta.label.toLowerCase()}. Click to change.`}
+                      className={cn(
+                        "inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border px-2 py-0.5 text-(length:--text-nano) font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                        workModeMeta.classes.badge,
+                      )}
+                    >
+                      <WorkModeIcon className="h-3 w-3" aria-hidden />
+                      <span>{workModeMeta.label}</span>
+                      <ChevronDown className="h-3 w-3 opacity-70" aria-hidden />
+                    </button>
+                  </PopoverTrigger>
+                  <PopoverContent className="w-56 p-1" align="start">
+                    {workModeMetaList().map((option) => {
+                      const OptionIcon = option.icon;
+                      const selected = currentWorkMode === option.value;
+                      return (
+                        <button
+                          key={option.value}
+                          type="button"
+                          data-testid={`issue-header-work-mode-option-${option.value}`}
+                          className={cn(
+                            "flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors",
+                            selected ? "bg-selected text-foreground" : "text-foreground hover:bg-muted",
+                          )}
+                          onClick={() => {
+                            if (option.value !== currentWorkMode) {
+                              if (conversation && (!conversation.issue || pendingDraftWorkMode.current !== null)) {
+                                pendingDraftWorkMode.current = option.value;
+                                setDraftWorkMode(option.value);
+                              } else {
+                                updateIssue.mutate({ workMode: option.value });
+                              }
+                            }
+                            setHeaderWorkModeOpen(false);
+                          }}
+                        >
+                          <OptionIcon className={cn("h-3.5 w-3.5 shrink-0", option.value !== "standard" ? option.classes.menuItem : "text-muted-foreground")} aria-hidden />
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate font-medium text-foreground">{option.label}</span>
+                            <span className="block truncate text-muted-foreground">{option.description}</span>
+                          </span>
+                          {selected ? <Check className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden /> : null}
+                        </button>
+                      );
+                    })}
+                  </PopoverContent>
+                </Popover>
+              );
+            })()
+          : null}
+
         {hasAssignedBacklogBlocker(issue.blockedBy) ? (
           <Badge
             variant="outline"
@@ -8638,6 +8715,43 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                   </>
                 ) : null}
                 {privacyMenuItems}
+                <div className="my-1 border-t border-border pt-1">
+                  <div className="flex items-center justify-between px-2 py-1 text-(length:--text-nano) font-medium text-muted-foreground">
+                    <span>Work mode</span>
+                    {issue.workMode === "skill_test" ? <span>Skill test</span> : null}
+                  </div>
+                  {workModeMetaList().map((option) => {
+                    const OptionIcon = option.icon;
+                    const currentWorkMode = issue.workMode ?? "standard";
+                    const selected = currentWorkMode === option.value;
+                    return (
+                      <button
+                        key={option.value}
+                        type="button"
+                        data-testid={`issue-more-work-mode-${option.value}`}
+                        className={cn(
+                          "flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs transition-colors",
+                          selected ? "bg-selected text-foreground" : "text-foreground hover:bg-muted",
+                        )}
+                        onClick={() => {
+                          if (option.value !== currentWorkMode) {
+                            if (conversation && (!conversation.issue || pendingDraftWorkMode.current !== null)) {
+                              pendingDraftWorkMode.current = option.value;
+                              setDraftWorkMode(option.value);
+                            } else {
+                              updateIssue.mutate({ workMode: option.value });
+                            }
+                          }
+                          setMoreOpen(false);
+                        }}
+                      >
+                        <OptionIcon className={cn("h-3 w-3 shrink-0", option.value !== "standard" ? option.classes.menuItem : "text-muted-foreground")} aria-hidden />
+                        <span className="flex-1 text-left">{option.label}</span>
+                        {selected ? <Check className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden /> : null}
+                      </button>
+                    );
+                  })}
+                </div>
                 <TaskTreeControlMenuItems
                   scope={treeControlScope}
                   canPause={

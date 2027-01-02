@@ -13,6 +13,7 @@ export function PropertyPicker({
   onOpenChange,
   triggerContent,
   triggerClassName,
+  triggerTestId,
   popoverClassName,
   popoverAlign = "end",
   extra,
@@ -26,12 +27,11 @@ export function PropertyPicker({
   onOpenChange: (open: boolean) => void;
   triggerContent: ReactNode;
   triggerClassName?: string;
+  triggerTestId?: string;
   popoverClassName?: string;
   popoverAlign?: "start" | "center" | "end";
   extra?: ReactNode;
-  /** Top-aligns the row and vertically stacks chip collections in the trigger. */
   stacked?: boolean;
-  /** Keep navigable relationship badges outside the picker button. */
   separateTrigger?: boolean;
   children: ReactNode;
 }) {
@@ -47,6 +47,7 @@ export function PropertyPicker({
       <button
         type="button"
         className={cn(btnCn, "shrink-0")}
+        data-testid={triggerTestId}
         aria-label={`Edit ${label.toLowerCase()}`}
         aria-expanded={open}
         onClick={inline ? () => onOpenChange(!open) : undefined}
@@ -83,7 +84,7 @@ export function PropertyPicker({
     return (
       <div>
         <PropertyRow label={label} wrap={stacked}>
-          <button className={cn(btnCn, stacked && "items-start")} onClick={() => onOpenChange(!open)} aria-expanded={streamlinedUiEnabled ? open : undefined}>
+          <button type="button" data-testid={triggerTestId} className={cn(btnCn, stacked && "items-start")} onClick={() => onOpenChange(!open)} aria-expanded={streamlinedUiEnabled ? open : undefined}>
             {triggerContent}
             {streamlinedUiEnabled ? (
               <ChevronDown className={cn("ml-auto h-3 w-3 shrink-0 text-muted-foreground transition-transform", open && "rotate-180")} aria-hidden />
@@ -104,7 +105,7 @@ export function PropertyPicker({
     <PropertyRow label={label} wrap={stacked}>
       <Popover open={open} onOpenChange={onOpenChange}>
         <PopoverTrigger asChild>
-          <button className={cn(btnCn, stacked && "items-start")} aria-expanded={streamlinedUiEnabled ? open : undefined}>
+          <button type="button" data-testid={triggerTestId} className={cn(btnCn, stacked && "items-start")} aria-expanded={streamlinedUiEnabled ? open : undefined}>
             {triggerContent}
             {streamlinedUiEnabled ? (
               <ChevronDown className={cn("ml-auto h-3 w-3 shrink-0 text-muted-foreground transition-transform", open && "rotate-180")} aria-hidden />

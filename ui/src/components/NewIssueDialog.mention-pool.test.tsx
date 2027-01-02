@@ -10,6 +10,8 @@ const state = vi.hoisted(() => ({
   newIssueOpen: true,
   listIssues: vi.fn(),
   listCompactIssues: vi.fn(),
+  queueStatus: "idle" as "idle" | "sending" | "waiting" | "stalled",
+  queuePending: null as { idempotencyKey: string; payload: { draft?: boolean; data: Record<string, unknown> } } | null,
 }));
 
 vi.mock("../lib/router", async () => {
@@ -105,8 +107,12 @@ vi.mock("../hooks/useDraftOwner", () => ({
 
 vi.mock("../hooks/useBackgroundSubmitQueue", () => ({
   useBackgroundSubmitQueue: () => ({
-    status: "idle",
-    pending: null,
+    status: state.queueStatus,
+    pending: state.queuePending,
+    persisted: true,
+    resending: false,
+    resendNow: vi.fn(),
+    discard: vi.fn(),
     rejected: [],
     enqueue: vi.fn(),
     dismissRejected: vi.fn(),
@@ -131,9 +137,9 @@ vi.mock("@/components/ui/dialog", () => ({
 }));
 
 vi.mock("./task-chat/TaskChatComposer", () => ({
-  TaskChatComposer: () => (
-    <div data-testid="composer">
-      <button>Project</button>
+  TaskChatComposer: ({ workMode, creation }: { workMode: string; creation?: { contextBar?: React.ReactNode } }) => (
+    <div data-testid="composer" data-work-mode={workMode}>
+      {creation?.contextBar}
       <div contentEditable />
     </div>
   ),
@@ -161,6 +167,8 @@ describe("NewIssueDialog", () => {
       defaultOptions: { queries: { retry: false } },
     });
     state.newIssueOpen = true;
+    state.queueStatus = "idle";
+    state.queuePending = null;
     state.listIssues.mockReset();
     state.listCompactIssues.mockReset();
   });
@@ -240,5 +248,61 @@ describe("NewIssueDialog", () => {
     });
 
     expect(state.listCompactIssues).toHaveBeenCalledTimes(1);
+  });
+
+  it("exposes a workMode selector in the New task composer context bar", async () => {
+    state.listCompactIssues.mockResolvedValue([]);
+    await act(async () => {
+      root.render(renderDialog());
+    });
+
+    const modeTrigger = container.querySelector<HTMLButtonElement>('[data-testid="new-issue-work-mode"]');
+    expect(modeTrigger).not.toBeNull();
+    expect(modeTrigger?.textContent).toContain("Auto mode");
+
+    await act(async () => {
+      modeTrigger!.click();
+    });
+
+    const standardOption = document.body.querySelector<HTMLElement>('[data-testid="new-issue-work-mode-option-standard"]');
+    expect(standardOption?.className.split(" ")).toContain("bg-selected");
+    expect(standardOption?.className.split(" ")).toContain("text-foreground");
+    expect(standardOption?.className.split(" ")).not.toContain("bg-accent");
+
+    const askOption = document.body.querySelector<HTMLElement>('[data-testid="new-issue-work-mode-option-ask"]');
+    expect(askOption).not.toBeNull();
+    await act(async () => {
+      askOption!.click();
+    });
+
+    expect(container.querySelector<HTMLButtonElement>('[data-testid="new-issue-work-mode"]')?.textContent).toContain("Ask mode");
+    expect(container.querySelector('[data-testid="composer"]')?.getAttribute("data-work-mode")).toBe("ask");
+  });
+
+  it("disables the workMode selector and shortcut while a recovered create is waiting or stalled", async () => {
+    state.listCompactIssues.mockResolvedValue([]);
+    state.queueStatus = "stalled";
+    state.queuePending = {
+      idempotencyKey: "pending-1",
+      payload: {
+        draft: false,
+        data: { companyId: "company-1", title: "Queued task", workMode: "standard" },
+      },
+    };
+
+    await act(async () => {
+      root.render(renderDialog());
+    });
+
+    const modeTrigger = container.querySelector<HTMLButtonElement>('[data-testid="new-issue-work-mode"]');
+    expect(modeTrigger).not.toBeNull();
+    expect(modeTrigger?.disabled).toBe(true);
+
+    await act(async () => {
+      container.firstElementChild?.dispatchEvent(
+        new KeyboardEvent("keydown", { key: ".", metaKey: true, bubbles: true }),
+      );
+    });
+    expect(container.querySelector('[data-testid="composer"]')?.getAttribute("data-work-mode")).toBe("standard");
   });
 });
