@@ -2067,6 +2067,49 @@ describe("resolveClaudeAcpBillingIdentity", () => {
 });
 
 describe("createClaudeAcpCompactionLoopGuard", () => {
+  const chunk = (text: string) => ({ type: "text_delta" as const, text, stream: "output" as const, tag: "agent_message_chunk" });
+  const running = chunk("Compacting...");
+  const unexplained = chunk("\n\nCompacting failed: summarization produced empty response");
+  const progress = chunk("Reading the file.");
+  const toolCall = { type: "tool_call" as const, text: "Read" };
+
+  it("lets the turn retry after one unexplained failure and trips on the second in a row", () => {
+    const guard = createClaudeAcpCompactionLoopGuard();
+    expect(guard.observeEvent(running)).toBeNull();
+    expect(guard.observeEvent(unexplained)).toBeNull();
+    expect(guard.observeEvent(running)).toBeNull();
+    expect(guard.observeEvent(unexplained)).toMatchObject({ code: "context_window_exhausted" });
+  });
+
+  it("keeps the failure count across a transient failure", () => {
+    const guard = createClaudeAcpCompactionLoopGuard();
+    guard.observeEvent(running);
+    guard.observeEvent(unexplained);
+    guard.observeEvent(running);
+    guard.observeEvent(chunk("\n\nCompacting failed: API Error: 529 Overloaded"));
+    guard.observeEvent(running);
+    expect(guard.observeEvent(unexplained)).toMatchObject({ code: "context_window_exhausted" });
+  });
+
+  it.each([progress, toolCall])("restarts the failure count after %o", (between) => {
+    const guard = createClaudeAcpCompactionLoopGuard();
+    guard.observeEvent(running);
+    guard.observeEvent(unexplained);
+    guard.observeEvent(running);
+    guard.observeEvent(between);
+    guard.observeEvent(running);
+    expect(guard.observeEvent(unexplained)).toBeNull();
+  });
+
+  it.each([
+    "Conversation too long. Press esc twice to go up a few messages and try again.",
+    "Prompt is too long",
+  ])("trips at once when the failure names a full window: %s", (reason) => {
+    const guard = createClaudeAcpCompactionLoopGuard();
+    guard.observeEvent(running);
+    expect(guard.observeEvent(chunk(`\n\nCompacting failed: ${reason}`))).toMatchObject({ code: "context_window_exhausted" });
+  });
+
   it("trips on consecutive unproductive compactions and resets on progress or transient provider failures", () => {
     const guard = createClaudeAcpCompactionLoopGuard();
     expect(guard.observeEvent({ type: "text_delta", text: "Compacting...", stream: "output", tag: "agent_message_chunk" })).toBeNull();
