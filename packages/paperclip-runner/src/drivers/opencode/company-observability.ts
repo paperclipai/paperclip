@@ -29,7 +29,6 @@ function pairs(value: string | undefined): Record<string, string> {
   }));
 }
 
-// Only report a known leading word. Never interpret shell syntax or copy arbitrary tokens.
 const bashCommands = [
   "bash", "cat", "cd", "cp", "curl", "echo", "find", "git", "grep", "head", "ls", "mkdir",
   "mv", "node", "npm", "pnpm", "printf", "pwd", "python", "python3", "rg", "rm", "sed", "sh", "tail",
