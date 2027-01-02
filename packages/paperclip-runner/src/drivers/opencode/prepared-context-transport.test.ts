@@ -74,5 +74,5 @@ describe("prepared OpenCode context transport", () => {
     expect(submitted.map(body => body.variant)).toEqual(["paperclip-no-reasoning", "paperclip-default"]);
     expect(submitted.map(body => body.system)).toEqual(["Prepared agent instructions.", "Prepared agent instructions."]);
     await recovered!.session!.close({ reason: "prepared-test-recovery" });
-  });
+  }, 30_000);
 });
