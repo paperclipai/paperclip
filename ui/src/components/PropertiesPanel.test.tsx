@@ -125,6 +125,7 @@ describe("PropertiesPanel layout row fitting", () => {
     }
     vi.clearAllMocks();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     document.documentElement.style.removeProperty("--sz-420px");
   });
 
@@ -194,6 +195,38 @@ describe("PropertiesPanel layout row fitting", () => {
     });
     expect(aside.style.width).toBe("200px");
     expect(inner.style.width).toBe("200px");
+    const grip = aside.querySelector<HTMLElement>('[role="separator"]')!;
+    expect(grip.getAttribute("aria-valuemin")).toBe("200");
+    expect(grip.getAttribute("aria-valuemax")).toBe("200");
+    expect(grip.getAttribute("aria-valuenow")).toBe("200");
+    await act(async () => {
+      grip.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Home" }));
+    });
+    expect(aside.style.width).toBe("200px");
+    expect(grip.getAttribute("aria-valuenow")).toBe("200");
+  });
+
+  it("keeps the measured End width on a height-only resize with the sidebar collapsed", async () => {
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+      if (this.id === "main-content") return new DOMRect(60, 0, 0, window.innerHeight);
+      if (this.getAttribute("data-testid") === "layout-row") return new DOMRect(0, 0, 1280, window.innerHeight);
+      return new DOMRect();
+    });
+    await renderPanel();
+    const aside = container.querySelector("aside")!;
+    const grip = aside.querySelector<HTMLElement>('[role="separator"]')!;
+    await act(async () => {
+      grip.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "End" }));
+    });
+    expect(aside.style.width).toBe("800px");
+
+    vi.stubGlobal("innerHeight", window.innerHeight + 100);
+    await act(async () => {
+      window.dispatchEvent(new Event("resize"));
+    });
+    expect(aside.style.width).toBe("800px");
+    expect(grip.getAttribute("aria-valuenow")).toBe("800");
+    expect(grip.getAttribute("aria-valuemax")).toBe("800");
   });
 
   it("re-measures when #main-content shifts inside the row without the row resizing", async () => {
