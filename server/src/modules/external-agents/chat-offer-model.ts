@@ -58,11 +58,14 @@ function isMaskedLine(admitted: string, original: string) {
  * handoff before the prompt, and it masks credential examples, such as the sample
  * Authorization header in the chat connector guides. Every other line must match.
  * The result keeps the Runner's masked text and never restores the original.
+ * Pass maskNote when the note itself has a known credential example. The admitted
+ * note must then be unchanged or equal its masked form, and the replacement gets the same mask.
  */
 export function replaceAdmittedPromptNote(input: {
   admittedPrompt: string; prompt: string; noteStart: number; noteEnd: number; note: string;
+  maskNote?: (text: string) => string;
 }) {
-  const { admittedPrompt, prompt, noteStart, noteEnd, note } = input;
+  const { admittedPrompt, prompt, noteStart, noteEnd, note, maskNote } = input;
   if (admittedPrompt.endsWith(prompt)) {
     const handoff = admittedPrompt.slice(0, admittedPrompt.length - prompt.length);
     if (handoff && !handoff.endsWith("\n\n")) return undefined;
@@ -75,11 +78,15 @@ export function replaceAdmittedPromptNote(input: {
   if (handoffLines < 0 || (handoffLines > 0 && (handoffLines < 2 || admitted[handoffLines - 1] !== ""))) return undefined;
   const noteLine = prompt.slice(0, noteStart).split("\n").length - 1;
   const afterNote = noteLine + prompt.slice(noteStart, noteEnd).split("\n").length;
+  const originalNote = prompt.slice(noteStart, noteEnd);
+  const admittedNote = admitted.slice(handoffLines + noteLine, handoffLines + afterNote).join("\n");
+  const noteMasked = admittedNote !== originalNote;
+  // The replacement note has not been through the Runner, so an unknown mask keeps the full offer.
+  if (noteMasked && admittedNote !== maskNote?.(originalNote)) return undefined;
   for (const [index, line] of original.entries()) {
+    if (index >= noteLine && index < afterNote) continue;
     const actual = admitted[handoffLines + index]!;
-    if (actual === line) continue;
-    // The replacement note has not been through the Runner, so a masked note keeps the full offer.
-    if ((index >= noteLine && index < afterNote) || !isMaskedLine(actual, line)) return undefined;
+    if (actual !== line && !isMaskedLine(actual, line)) return undefined;
   }
-  return [...admitted.slice(0, handoffLines + noteLine), note, ...admitted.slice(handoffLines + afterNote)].join("\n");
+  return [...admitted.slice(0, handoffLines + noteLine), noteMasked ? maskNote!(note) : note, ...admitted.slice(handoffLines + afterNote)].join("\n");
 }

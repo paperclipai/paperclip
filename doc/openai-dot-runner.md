@@ -229,9 +229,10 @@ If the Dot inbox schema advertises `includeAssignment`, pass
 `assignmentView: "compact_direct_chat"`, pass that option too. An eligible offer
 returns `offerView: "compact_direct_chat"` and a shorter version of the standard
 chat guide. It retains the exact current message, history, agent and company
-instructions, tools, and completion contract. If Paperclip cannot verify the
-admitted model and match the exact guide block, it returns the usual assignment
-view. A request with only `includeAssignment: true` still receives the same
+instructions, tools, and completion contract. The Runner can mask a credential
+example in the prompt, such as the sample header in a connector guide. The
+shorter view keeps that masked text. If Paperclip cannot verify the admitted
+model and match the guide block, it returns the usual assignment view. A request with only `includeAssignment: true` still receives the same
 authorized projection as `paperclip_dot_read`. After processing the mailbox
 fences, check that its ID and revision match `pendingOffer` and its status is
 `offered`.
