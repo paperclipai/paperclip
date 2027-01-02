@@ -35,11 +35,12 @@ it("asks before scheduling one shared wake task and never replaces the user's ow
   const prompt = await buildMuseSetupInstruction(origin, ticket, binding, scope);
   const step = prompt.slice(prompt.indexOf("Muse's computer shuts down when idle"), prompt.indexOf("End the installation turn"));
   expect(step).toContain("If paperclip-wake already exists and is enabled, keep it unchanged");
+  expect(step).toContain("enable the disabled task instead of creating a second one");
   expect(step).toContain("runs about 180 times a day");
-  expect(step.indexOf("Ask them to agree")).toBeLessThan(step.indexOf("Then create one scheduled task"));
+  expect(step.indexOf("Ask them to agree")).toBeLessThan(step.indexOf("Only if none exists, create one scheduled task"));
   expect(step).toContain("every 8 minutes");
   expect(step).toContain("Never remove or change their other scheduled tasks");
-  expect(step).toContain("If the user declines or creation fails, continue setup");
+  expect(step).toContain("If the user declines or this fails, continue setup");
   expect(step).not.toContain(ticket);
 });
 
