@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { enrichPromotedWakeContext } from "./context.js";
+import { enrichPromotedWakeContext, hasExecutionStageFollowUpWakeContext } from "./context.js";
 
 describe("enrichPromotedWakeContext", () => {
   it("clears stale derived comment projections when the canonical id list is empty, but keeps an independent interaction continuation", () => {
@@ -142,6 +142,15 @@ describe("enrichPromotedWakeContext", () => {
       payload: { issueId: "issue-2" },
     });
     expect(queued.contextSnapshot).toMatchObject({ issueId: "issue-1", taskId: "task-1", taskKey: "TASK-1" });
+  });
+});
+
+describe("hasExecutionStageFollowUpWakeContext", () => {
+  it("matches only the agent named as the execution-stage follow-up target", () => {
+    expect(hasExecutionStageFollowUpWakeContext({ executionStageFollowUpAgentId: "agent-1" }, "agent-1")).toBe(true);
+    expect(hasExecutionStageFollowUpWakeContext({ executionStageFollowUpAgentId: "agent-1" }, "agent-2")).toBe(false);
+    expect(hasExecutionStageFollowUpWakeContext({}, "agent-1")).toBe(false);
+    expect(hasExecutionStageFollowUpWakeContext({ executionStageFollowUpAgentId: "" }, "agent-1")).toBe(false);
   });
 });
 

@@ -745,6 +745,82 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     expect((await release({ companyId, runId, now: new Date(), suppressImmediateRecovery: true, resumeStrandedQueue: true })).outcome.kind).toBe("promoted");
   });
 
+  it("promotes a deferred execution-stage follow-up question for a non-assignee while a human remains assigned", async () => {
+    const companyId = await seedCompany();
+    const ownerAgentId = await seedAgent({ companyId });
+    const questionAgentId = await seedAgent({ companyId, name: "Follow-up agent" });
+    const issueId = await seedIssue({ companyId, status: "in_review" });
+    await db.update(issues).set({ assigneeAgentId: null, assigneeUserId: "human-approver" })
+      .where(eq(issues.id, issueId));
+    const runId = await seedRun({ companyId, agentId: ownerAgentId, status: "succeeded", contextSnapshot: { issueId } });
+    await db.update(heartbeatRuns).set({ finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user",
+      authorUserId: "human-approver", body: "Question during approval" }).returning();
+    const wakeId = await seedDeferredWake({ companyId, agentId: questionAgentId, issueId,
+      requestedByActorId: "human-approver",
+      payload: {
+        commentId: comment.id,
+        mutation: "comment",
+        _paperclipWakeContext: {
+          issueId, taskId: issueId, commentId: comment.id, wakeCommentId: comment.id,
+          wakeReason: "issue_commented", source: "issue.comment", wakeCommentIds: [comment.id],
+          executionStageFollowUpAgentId: questionAgentId,
+        },
+      },
+    });
+    const release = createReleaseIssueExecution({ issueLock: createPostgresWakeQueueAdapter(db, stubDeps),
+      recovery: { escalateStrandedAssignedIssue: async () => undefined, escalateStrandedRecoveryIssueInPlace: async () => undefined },
+    });
+
+    const result = await release({ companyId, runId, now: new Date(), suppressImmediateRecovery: true, resumeStrandedQueue: true });
+
+    expect(result.outcome.kind).toBe("promoted");
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+    expect(wake).toMatchObject({ status: "queued", runId: expect.any(String) });
+    const [promotedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake.runId!));
+    expect(promotedRun).toMatchObject({ agentId: questionAgentId,
+      contextSnapshot: { executionStageFollowUpAgentId: questionAgentId, wakeCommentIds: [comment.id] } });
+  });
+
+  it("delivers a deferred execution-stage follow-up question without reopening an approved task", async () => {
+    const companyId = await seedCompany();
+    const ownerAgentId = await seedAgent({ companyId });
+    const questionAgentId = await seedAgent({ companyId, name: "Follow-up agent" });
+    const issueId = await seedIssue({ companyId, status: "done" });
+    const approvedState = { status: "completed", completedStageIds: [], lastDecisionOutcome: "approved" };
+    await db.update(issues).set({
+      assigneeAgentId: questionAgentId, assigneeUserId: null, executionState: approvedState,
+    }).where(eq(issues.id, issueId));
+    const runId = await seedRun({ companyId, agentId: ownerAgentId, status: "succeeded", contextSnapshot: { issueId } });
+    await db.update(heartbeatRuns).set({ finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user",
+      authorUserId: "human-approver", body: "Question before approval" }).returning();
+    const wakeId = await seedDeferredWake({ companyId, agentId: questionAgentId, issueId,
+      requestedByActorId: "human-approver",
+      payload: {
+        commentId: comment.id,
+        mutation: "comment",
+        _paperclipWakeContext: {
+          issueId, taskId: issueId, commentId: comment.id, wakeCommentId: comment.id,
+          wakeReason: "issue_commented", source: "issue.comment", wakeCommentIds: [comment.id],
+          executionStageFollowUpAgentId: questionAgentId,
+        },
+      },
+    });
+    const release = createReleaseIssueExecution({ issueLock: createPostgresWakeQueueAdapter(db, stubDeps),
+      recovery: { escalateStrandedAssignedIssue: async () => undefined, escalateStrandedRecoveryIssueInPlace: async () => undefined },
+    });
+
+    const result = await release({ companyId, runId, now: new Date(), suppressImmediateRecovery: true, resumeStrandedQueue: true });
+
+    expect(result.outcome.kind).toBe("promoted");
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue).toMatchObject({ status: "done", assigneeAgentId: questionAgentId, assigneeUserId: null,
+      executionState: approvedState });
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+    expect(wake).toMatchObject({ status: "queued", runId: expect.any(String) });
+  });
+
   it.each([true, false])("promotes saved input behind a restart-ended native run only once the fresh continuation replaced it (replaced: %s)", async replaced => {
     const companyId = await seedCompany(), agentId = await seedAgent({ companyId });
     const issueId = await seedIssue({ companyId, status: "in_progress", assigneeAgentId: agentId });

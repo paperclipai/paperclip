@@ -4,6 +4,7 @@ export const WAKE_COMMENT_IDS_KEY = "wakeCommentIds";
 /** The external chat conversation a wake answers. An issue can have several
  * conversations, but a batch must answer only one of them. */
 export const CHAT_CONVERSATION_ID_KEY = "chatConversationId";
+export const EXECUTION_STAGE_FOLLOW_UP_AGENT_ID_KEY = "executionStageFollowUpAgentId";
 
 function parseObject(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)

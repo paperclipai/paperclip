@@ -59,6 +59,7 @@ type TransitionResult = {
   patch: Record<string, unknown>;
   decision?: Pick<IssueExecutionDecision, "stageId" | "stageType" | "outcome" | "body">;
   workflowControlledAssignment?: boolean;
+  followUpAgentId?: string;
 };
 
 /**
@@ -906,6 +907,28 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           },
           workflowControlledAssignment: true,
         };
+      }
+
+      const followUpAgentId =
+        currentParticipant.type === "user" &&
+        requestedStatus === undefined &&
+        Boolean(input.commentBody?.trim()) &&
+        explicitAssignee?.type === "agent" &&
+        explicitAssignee.agentId
+          ? explicitAssignee.agentId
+          : null;
+      if (followUpAgentId) {
+        buildPendingStagePatch({
+          patch,
+          previous: existingState,
+          policy: input.policy,
+          stage: activeStage,
+          participant: currentParticipant,
+          returnAssignee: existingState?.returnAssignee ?? null,
+          reviewRequest: effectiveReviewRequest,
+          preserveAttemptId: true,
+        });
+        return { patch, followUpAgentId };
       }
 
       if (
