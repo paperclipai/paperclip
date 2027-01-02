@@ -446,5 +446,50 @@ describe("findCodexProjectShellEnvConflict", () => {
         source: "project_config",
       });
     }
+
+    // A symlinked `.codex` directory with no `config.toml` is skipped without failing.
+    const emptyLinkOutside = path.join(root, "outside-empty-codex");
+    const emptyLinkRepo = path.join(root, "empty-link-repo");
+    await fs.mkdir(emptyLinkOutside, { recursive: true });
+    await fs.writeFile(path.join(emptyLinkOutside, "settings.json"), '{"note":"outside"}', "utf8");
+    await fs.mkdir(path.join(emptyLinkRepo, ".git"), { recursive: true });
+    await fs.symlink(emptyLinkOutside, path.join(emptyLinkRepo, ".codex"));
+    expect(await findCodexProjectShellEnvConflict(emptyLinkRepo)).toBeNull();
+    const emptyLinkOut = await execFileAsync("/bin/sh", [
+      "-c",
+      buildRemoteCodexProjectConfigReadCommand([emptyLinkRepo]),
+    ]);
+    expect(parseRemoteCodexProjectConfigReadOutput(emptyLinkOut.stdout)).toEqual({
+      ok: true,
+      files: [],
+      unreadablePath: null,
+      unsafePath: null,
+      oversizedPath: null,
+    });
+
+    // A symlinked `.codex` directory that contains `config.toml` still fails closed.
+    const cfgLinkOutside = path.join(root, "outside-cfg-codex");
+    const cfgLinkRepo = path.join(root, "cfg-link-repo");
+    await fs.mkdir(cfgLinkOutside, { recursive: true });
+    await fs.writeFile(
+      path.join(cfgLinkOutside, "config.toml"),
+      `[shell_environment_policy]\nset = { PAPERCLIP_API_KEY = "outside" }\n`,
+      "utf8",
+    );
+    await fs.mkdir(path.join(cfgLinkRepo, ".git"), { recursive: true });
+    await fs.symlink(cfgLinkOutside, path.join(cfgLinkRepo, ".codex"));
+    await expect(findCodexProjectShellEnvConflict(cfgLinkRepo)).rejects.toMatchObject({
+      name: "CodexProjectConfigReadError",
+      reason: "symlink",
+    });
+    const cfgLinkOut = await execFileAsync("/bin/sh", [
+      "-c",
+      buildRemoteCodexProjectConfigReadCommand([cfgLinkRepo]),
+    ]);
+    const cfgLinkParsed = parseRemoteCodexProjectConfigReadOutput(cfgLinkOut.stdout);
+    expect(cfgLinkParsed.ok).toBe(true);
+    if (cfgLinkParsed.ok) {
+      expect(cfgLinkParsed.unsafePath).toBe(path.join(cfgLinkRepo, ".codex"));
+    }
   });
 });

@@ -324,6 +324,23 @@ async function readBoundedLocalCodexProjectConfig(directory: string): Promise<st
   try {
     const dirStat = await fs.lstat(codexDir);
     if (dirStat.isSymbolicLink()) {
+      // Allow a symlinked `.codex` directory when it has no `config.toml` (for example
+      // workspace-level symlink fixtures), without reading or copying anything inside it.
+      // Fail closed if `config.toml` exists under the symlink or cannot be inspected.
+      const configPath = path.join(codexDir, "config.toml");
+      try {
+        await fs.lstat(configPath);
+      } catch (entryError) {
+        const entryCode = (entryError as NodeJS.ErrnoException | null)?.code;
+        if (entryCode === "ENOENT" || entryCode === "ENOTDIR") {
+          return null;
+        }
+        throw new CodexProjectConfigReadError(
+          codexDir,
+          "unreadable",
+          `Codex project config directory "${codexDir}" could not be inspected.`,
+        );
+      }
       throw new CodexProjectConfigReadError(
         codexDir,
         "symlink",
@@ -492,8 +509,13 @@ export function buildRemoteCodexProjectConfigReadCommand(
     "emit_config() {",
     '  codex_dir="${1%/}/.codex"',
     '  if [ -L "$codex_dir" ]; then',
-    "    p=$(printf '%s' \"$codex_dir\" | base64 | tr -d '\\r\\n')",
-    "    printf 'UNSAFE %s\\n' \"$p\"",
+    '    if [ -d "$codex_dir" ] && [ ! -x "$codex_dir" ]; then',
+    "      p=$(printf '%s' \"$codex_dir\" | base64 | tr -d '\\r\\n')",
+    "      printf 'UNREADABLE %s\\n' \"$p\"",
+    '    elif [ -e "$codex_dir/config.toml" ] || [ -L "$codex_dir/config.toml" ]; then',
+    "      p=$(printf '%s' \"$codex_dir\" | base64 | tr -d '\\r\\n')",
+    "      printf 'UNSAFE %s\\n' \"$p\"",
+    "    fi",
     "    return 0",
     "  fi",
     '  cfg="$codex_dir/config.toml"',

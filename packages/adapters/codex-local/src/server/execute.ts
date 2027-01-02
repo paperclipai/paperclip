@@ -651,7 +651,7 @@ async function inspectRemoteCodexProjectDirectories(input: {
       input.runId,
       input.executionTarget,
       buildRemoteCodexProjectConfigReadCommand(input.directories),
-      { cwd: "/", env: {}, timeoutSec: 15 },
+      { cwd: "/", env: {}, timeoutSec: 15, maxBufferBytes: 2 * 1024 * 1024 },
     );
   } catch {
     return buildCodexProjectShellEnvProbeFailureResult(
