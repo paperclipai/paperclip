@@ -420,6 +420,9 @@ function pendingDotOfferId(db: Pick<Db, "select">, b: typeof bindings.$inferSele
 }
 
 type StartupBinding = Pick<typeof bindings.$inferSelect, "companyId" | "agentId" | "id" | "generation" | "providerKind">;
+type BindingViewer =
+  | { operatorId: string; bindingId?: never; agentReady?: never; idle?: never }
+  | { operatorId: string; bindingId?: string; agentReady: boolean; idle: boolean };
 
 function createBroker(db: Db) {
   async function reconcileTerminalAssignments(companyId: string, agentId: string, bindingId: string) {
@@ -848,7 +851,7 @@ function createBroker(db: Db) {
           limitations: [b.providerKind === "grok_bot" ? "Model and persistent context managed by Grok Bot" : "Model managed by Dot", "External interruption unconfirmed", "Provider spend unmetered"] };
       }));
     },
-    async bindingForAgent(companyId: string, agentId: string, viewer?: { operatorId: string; bindingId?: string; agentReady: boolean; idle: boolean }) {
+    async bindingForAgent(companyId: string, agentId: string, viewer?: BindingViewer) {
       const [row] = await dotActiveBindingStatement(db).execute({ companyId, agentId });
       if (!row) return null;
       const { binding: b } = row;

@@ -74,8 +74,7 @@ export function claudeDuetRoutes(db: Db, resource: LiveOrigin) {
   router.get(path, async (req, res) => {
     const { companyId, agentId, operatorId, agent, canManageBinding } = await scope(req);
     const canConfigureConnection = canConfigureAgentConnection(agent);
-    const viewer = canManageBinding && canConfigureConnection && !isCloudSupportSession(req.actor)
-      ? { operatorId, agentReady: agent.lifecycleState === "ready", idle: agent.status === "idle" } : undefined;
+    const viewer = canManageBinding && canConfigureConnection && !isCloudSupportSession(req.actor) ? { operatorId } : undefined;
     const [enabled, binding] = await Promise.all([broker.enabled(provider), broker.bindingForAgent(companyId, agentId, viewer)]);
     const resourceUrl = resolveLiveOrigin(resource);
     res.set("Cache-Control", "no-store").json({
