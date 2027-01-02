@@ -649,6 +649,42 @@ describe("company portability", () => {
     ]);
   });
 
+  it("excludes instruction backups without stripping legitimate companion files", async () => {
+    agentInstructionsSvc.exportFiles.mockResolvedValue({
+      entryFile: "AGENTS.md",
+      warnings: [],
+      files: {
+        "AGENTS.md": "Current",
+        "AGENTS.md.bak": "Old",
+        "AGENTS.md.bak-1234567890": "Obsolete",
+        "notes/guide.md.BAK.20261231": "Old",
+        "notes/guide.md~": "Old",
+        "notes/guide.md": "Current guide",
+        "backup-policy.md": "Keep me",
+        "notes.bak.md": "Keep too",
+      },
+    });
+    const { files, warnings } = await exportCompanyAndAgents(companyPortabilityService({} as any));
+    expect(files["agents/cmo/AGENTS.md.bak"]).toBeUndefined();
+    expect(files["agents/cmo/AGENTS.md.bak-1234567890"]).toBeUndefined();
+    expect(files["agents/cmo/notes/guide.md.BAK.20261231"]).toBeUndefined();
+    expect(files["agents/cmo/notes/guide.md~"]).toBeUndefined();
+    expect(files["agents/cmo/notes/guide.md"]).toBe("Current guide");
+    expect(files["agents/cmo/backup-policy.md"]).toBe("Keep me");
+    expect(files["agents/cmo/notes.bak.md"]).toBe("Keep too");
+    expect(warnings.filter((warning) => warning === "Skipped instruction backup for agent cmo.")).toHaveLength(1);
+  });
+
+  it("keeps an explicitly configured entry file even if its name looks like a backup", async () => {
+    agentInstructionsSvc.exportFiles.mockResolvedValue({
+      entryFile: "active.bak",
+      warnings: [],
+      files: { "active.bak": "Current instructions" },
+    });
+    const { files } = await exportCompanyAndAgents(companyPortabilityService({} as any));
+    expect(asTextFile(files["agents/cmo/active.bak"])).toContain("Current instructions");
+  });
+
   it("exports saved instructions for an agent whose managed files still need migration", async () => {
     // The instructions service owns the fallback; export must opt into it so
     // one unmigrated agent cannot fail the whole package with a 503.
