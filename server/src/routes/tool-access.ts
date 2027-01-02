@@ -91,7 +91,7 @@ import {
   resolveAuthorizedConnectionRef,
   type ConcurrencyScheduler,
 } from "./tool-access-read-helpers.js";
-import { assertAgentConnectionInstallAccess, connectionManagementService } from "../services/connection-management.js";
+import { assertAgentConnectionInstallAccess, connectionManagementService, hiddenPersonalConnectionIdsForAgent } from "../services/connection-management.js";
 import { validate } from "../middleware/validate.js";
 import { getActorInfo, assertBoard, assertBoardOrAgent, assertCompanyAccess, getAccessibleResource, hasCompanyAccess } from "./authz.js";
 import { badRequest, forbidden, HttpError, notFound, tooManyRequests, unprocessable } from "../errors.js";
@@ -100,9 +100,11 @@ import { buildStandaloneHtmlContentSecurityPolicy } from "../ui-content-security
 import { accessService, logActivity, toolAccessPolicyService, toolAccessService, vercelConnectIntegrationStatus } from "../services/index.js";
 import { filterPoliciesForAgent } from "../services/tool-access-policy.js";
 import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-gateway.js";
-import { authorizationService } from "../services/authorization.js";
+import { authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
+import { canActorReadPrivateAgent } from "../services/agent-privacy.js";
 import { mcpAppViewsService } from "../services/mcp-app-views.js";
 import { createConnectionContentDeletion } from "../services/tool-access/connections/content-deletion.js";
+import { projectEffectiveConnectionMetadata } from "../services/tool-access/profiles/projection.js";
 import { logger } from "../middleware/logger.js";
 import { getRunLogStore } from "../services/run-log-store.js";
 import { listCompanyProviderToolIcons } from "../services/tool-access/catalog/icons.js";
@@ -675,6 +677,42 @@ export function toolAccessRoutes(
   const access = accessService(db);
   const managementGuard = connectionManagementGuard(db, "tool");
   const contentDeletion = createConnectionContentDeletion(db, { runLogStore: getRunLogStore });
+
+  async function loadEffectiveProfileTarget(companyId: string, agentId: string) {
+    const [agent] = await db.select({
+      id: agents.id,
+      companyId: agents.companyId,
+      visibility: agents.visibility,
+      privacyOwnerUserId: agents.privacyOwnerUserId,
+      ownerTeamId: agents.ownerTeamId,
+      reportsTo: agents.reportsTo,
+    }).from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, companyId))).limit(1);
+    return agent;
+  }
+
+  async function assertCanReadAgentEffectiveProfile(req: Request, companyId: string, agentId: string) {
+    if (agentId !== agentId.trim() || !isUuidLike(agentId)) throw badRequest("Expected a resource identifier");
+    const agent = await loadEffectiveProfileTarget(companyId, agentId);
+    if (!agent) throw notFound("Agent not found");
+    if (agent.visibility === "private" && !(await canActorReadPrivateAgent(db, req.actor, agent))) {
+      throw notFound("Agent not found");
+    }
+    const decision = await authorizationService(db).decide({
+      actor: req.actor,
+      action: "agent_config:read",
+      resource: { type: "agent", companyId, agentId },
+      scope: { targetAgentId: agentId },
+    });
+    if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+  }
+
+  async function assertBoardCanReadEffectiveProfile(req: Request, companyId: string, agentId: string) {
+    if (agentId !== agentId.trim() || !isUuidLike(agentId)) throw badRequest("Expected a resource identifier");
+    const agent = await loadEffectiveProfileTarget(companyId, agentId);
+    if (agent?.visibility === "private" && !(await canActorReadPrivateAgent(db, req.actor, agent))) {
+      throw notFound("Agent not found");
+    }
+  }
 
   async function assertBoardToolPermission(req: Request, companyId: string, permissionKey: PermissionKey) {
     if (req.actor.type === "agent") {
@@ -3200,12 +3238,49 @@ export function toolAccessRoutes(
     }
   });
 
-  router.get("/companies/:companyId/tools/profiles/effective/agents/:agentId", managementGuard("connections:profiles", "GET /companies/:companyId/tools/profiles/effective/agents/:agentId", { personal: true }), async (req, res) => {
+  const effectiveProfilesGuard = managementGuard("connections:profiles", "GET /companies/:companyId/tools/profiles/effective/agents/:agentId", { personal: true });
+  router.get("/companies/:companyId/tools/profiles/effective/agents/:agentId", (req, res, next) => {
+    if (req.actor?.type === "agent") {
+      next();
+      return;
+    }
+    void effectiveProfilesGuard(req, res, next);
+  }, async (req, res) => {
     assertBoardOrAgent(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const view = req.query.view === "connections" ? "connections" : req.query.view === "summary" ? "summary" : "full";
-    const effective = await svc.getEffectiveProfilesForAgent(companyId, req.params.agentId as string, { view });
+    const agentId = req.params.agentId as string;
+    const rawView = req.query.view;
+    if (rawView !== undefined && rawView !== "full" && rawView !== "summary" && rawView !== "connections") {
+      throw badRequest("view must be full, summary, or connections");
+    }
+    const view = rawView === "connections" ? "connections" : rawView === "summary" ? "summary" : "full";
+    if (req.actor.type === "agent") {
+      await assertCanReadAgentEffectiveProfile(req, companyId, agentId);
+    } else {
+      await assertBoardCanReadEffectiveProfile(req, companyId, agentId);
+    }
+    const effective = await svc.getEffectiveProfilesForAgent(companyId, agentId, { view });
+    if (req.actor.type === "agent") {
+      const connectionIds = new Set<string>();
+      if ("profileIds" in effective) {
+        effective.allowedConnectionIds.forEach(connectionId => connectionIds.add(connectionId));
+        effective.installedConnections.forEach(connection => connectionIds.add(connection.id));
+      } else {
+        effective.allowedTools.forEach(tool => connectionIds.add(tool.connectionId));
+        effective.installedConnections.forEach(connection => connectionIds.add(connection.id));
+        effective.entries.forEach(entry => {
+          if (entry.connectionId) connectionIds.add(entry.connectionId);
+        });
+        effective.profiles.forEach(profile => profile.entries.forEach(entry => {
+          if (entry.connectionId) connectionIds.add(entry.connectionId);
+        }));
+      }
+      const hiddenConnections = await hiddenPersonalConnectionIdsForAgent(db, req.actor, companyId, [...connectionIds]);
+      if (hiddenConnections.size > 0) throw forbidden("Effective profile resources are unavailable to this delegated principal");
+      res.json({ ...effective, installedConnections: effective.installedConnections.map(projectEffectiveConnectionMetadata) });
+      return;
+    }
     const profileIds = "profileIds" in effective ? effective.profileIds : effective.profiles.map(profile => profile.id);
     const allowedConnectionIds = "allowedConnectionIds" in effective ? effective.allowedConnectionIds : effective.allowedTools.map(tool => tool.connectionId);
     const connectionIds = [...new Set([...allowedConnectionIds, ...effective.installedConnections.map(connection => connection.id)])];

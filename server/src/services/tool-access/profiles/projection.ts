@@ -215,6 +215,20 @@ export function projectEffectiveConnectionSummary(
   };
 }
 
+export function projectEffectiveConnectionMetadata(connection: ToolConnection) {
+  const config = connection.config ?? {};
+  const transportConfig = connection.transportConfig ?? {};
+  const text = (value: unknown) => (typeof value === "string" && value.length > 0 ? value : null);
+  return {
+    id: connection.id,
+    name: connection.name,
+    connector: text(config.sourceTemplateKey) ?? text(transportConfig.sourceTemplateKey),
+    method: text(config.connectionMethodKey) ?? text(transportConfig.connectionMethodKey),
+    status: connection.status ?? "draft",
+    enabled: connection.enabled,
+  };
+}
+
 export function projectEffectiveToolProfileConnections(input: {
   agentId: string;
   profileIds: string[];

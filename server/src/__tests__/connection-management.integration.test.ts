@@ -405,7 +405,7 @@ describe("connection management with production default agents", () => {
     } finally { meter.uninstall(); }
   });
 
-  it("checks effective-profile connection access once for hundreds of tools on the same account", async () => {
+  it("returns a metadata-only effective read for hundreds of tools without management capability probes", async () => {
     const f = await fixture();
     const connection = await f.request("POST", `/companies/${f.companyId}/tools/connections`, { name: "Large catalog", transport: "mcp_remote", authKind: "none", config: { url: "https://1.1.1.1/mcp" } });
     expect(connection).toMatchObject({ status: 201 });
@@ -425,11 +425,16 @@ describe("connection management with production default agents", () => {
       } };
     });
     try {
+      const positive = await f.request("GET", `/companies/${f.companyId}/tools/connections`);
+      expect(positive, JSON.stringify(positive)).toMatchObject({ status: 200 });
+      expect(connectionChecks).toBeGreaterThan(0);
+      connectionChecks = 0;
       const effective = await f.request("GET", `/companies/${f.companyId}/tools/profiles/effective/agents/${f.agentId}`);
       expect(effective, JSON.stringify(effective)).toMatchObject({ status: 200 });
       expect(effective.body.allowedTools).toHaveLength(200);
       expect(effective.body.installedConnections).toHaveLength(1);
-      expect(connectionChecks).toBe(1);
+      expect(Object.keys(effective.body.installedConnections[0]).sort()).toEqual(["connector", "enabled", "id", "method", "name", "status"]);
+      expect(connectionChecks).toBe(0);
     } finally { factory.mockRestore(); }
   });
 
@@ -625,6 +630,203 @@ describe("connection management with production default agents", () => {
     expect(await f.request("POST", path, { ...body, access: { agentIds: [otherId] } })).toMatchObject({ status: 403 });
     const bindings = await server.db.select().from(toolProfileBindings).where(eq(toolProfileBindings.companyId, f.companyId));
     expect(bindings.map(binding => binding.targetId)).toEqual([f.agentId]);
+  });
+
+  const effectiveConnectionName = "Effective metadata connector";
+  const effectiveMarkers = {
+    config: "effective-config-secret-must-not-leak",
+    transport: "effective-transport-secret-must-not-leak",
+    instructions: "effective-instructions-marker",
+    toolDescription: "effective-tool-description-marker",
+  };
+
+  async function createCompanyAgent(f: Awaited<ReturnType<typeof fixture>>, name: string) {
+    const cookie = await server.humanSession(f.userId);
+    const created = await fetch(`${server.apiUrl}/api/companies/${f.companyId}/agents`, {
+      method: "POST",
+      headers: { cookie, "Content-Type": "application/json", origin: server.apiUrl },
+      body: JSON.stringify({
+        name, role: "engineer", adapterType: "paperclip_runner", adapterConfig: { provider: "codex" },
+        runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } }, permissions: {},
+      }),
+    });
+    const agent = await created.json();
+    expect(created.status, JSON.stringify(agent)).toBe(201);
+    await lifecycle.process(agent.id);
+    await vi.waitFor(
+      async () => expect((await agentService(server.db).getById(agent.id))?.status).toBe("idle"),
+      { timeout: 10_000 },
+    );
+    const key = await agentService(server.db).createApiKey(
+      agent.id, "integration", { kind: "standard" }, { responsibleUserId: f.userId },
+    );
+    return { id: agent.id as string, token: key.token };
+  }
+
+  async function seedEffectiveProfile(f: Awaited<ReturnType<typeof fixture>>) {
+    const created = await f.request("POST", `/companies/${f.companyId}/tools/connections`, {
+      name: effectiveConnectionName, transport: "mcp_remote", authKind: "none",
+      config: { url: "https://1.1.1.1/mcp" },
+    });
+    expect(created, JSON.stringify(created.body)).toMatchObject({ status: 201 });
+    const connectionId = created.body.id as string;
+    const [catalog] = await server.db.insert(toolCatalogEntries).values({
+      companyId: f.companyId, applicationId: created.body.applicationId, connectionId,
+      name: "honcho_recall", toolName: "honcho_recall", description: effectiveMarkers.toolDescription,
+      versionHash: `effective-${randomUUID()}`, status: "active",
+    }).returning();
+    const profile = await f.request("POST", `/companies/${f.companyId}/tools/profiles`, {
+      profileKey: `effective-${randomUUID()}`, name: "Effective read profile",
+      entries: [{ selectorType: "connection", connectionId }],
+    });
+    expect(profile, JSON.stringify(profile.body)).toMatchObject({ status: 201 });
+    expect(await f.request("POST", `/companies/${f.companyId}/tools/profiles/${profile.body.id}/bind`, {
+      targetType: "agent", targetId: f.agentId,
+    })).toMatchObject({ status: 201 });
+    expect(await f.request("PUT", `/tool-connections/${connectionId}/installs`, {
+      installs: [{ targetType: "agent", targetId: f.agentId }],
+    })).toMatchObject({ status: 200 });
+    await server.db.update(toolConnections).set({
+      status: "active",
+      enabled: true,
+      config: {
+        sourceTemplateKey: "honcho", connectionMethodKey: "mcp-api-key",
+        methodConfig: { workspaceId: "ws-effective", apiKey: effectiveMarkers.config },
+        unrelatedBlob: "effective-unrelated-config-marker",
+      },
+      transportConfig: {
+        url: "https://mcp.honcho.invalid",
+        headers: { Authorization: `Bearer ${effectiveMarkers.transport}` },
+      },
+      agentInstructions: {
+        enabled: true, text: effectiveMarkers.instructions,
+        template: { id: "honcho.usage", version: 1 },
+      },
+      credentialRefs: [{
+        name: "HONCHO_API_KEY", secretId: randomUUID(), placement: "header", key: "Authorization",
+      }],
+      credentialSecretRefs: [{ secretId: randomUUID(), configPath: "methodConfig.apiKey" }],
+      healthMessage: "effective-health-message-marker",
+      lastError: "effective-last-error-marker",
+    }).where(eq(toolConnections.id, connectionId));
+    return { connectionId, profileId: profile.body.id as string, catalogId: catalog!.id };
+  }
+
+  async function deleteAgentGrants(f: Awaited<ReturnType<typeof fixture>>, agentId: string) {
+    await server.db.delete(principalPermissionGrants).where(and(
+      eq(principalPermissionGrants.companyId, f.companyId),
+      eq(principalPermissionGrants.principalType, "agent"),
+      eq(principalPermissionGrants.principalId, agentId),
+    ));
+  }
+
+  const expectedConnectionMetadata = (connectionId: string) => ({
+    id: connectionId,
+    name: effectiveConnectionName,
+    connector: "honcho",
+    method: "mcp-api-key",
+    status: "active",
+    enabled: true,
+  });
+
+  it("lets an agent read its own effective profile with agent_config:read without profile management grants", async () => {
+    const f = await fixture();
+    const seeded = await seedEffectiveProfile(f);
+    await deleteAgentGrants(f, f.agentId);
+    expect(await f.request("GET", `/agents/${f.agentId}/configuration`)).toMatchObject({ status: 200 });
+    for (const [view, query] of [["full", ""], ["summary", "?view=summary"], ["connections", "?view=connections"]] as const) {
+      const effective = await f.request("GET", `/companies/${f.companyId}/tools/profiles/effective/agents/${f.agentId}${query}`);
+      expect(effective.status, `${view}: ${JSON.stringify(effective.body)}`).toBe(200);
+      expect(effective.body.installedConnections).toEqual([expectedConnectionMetadata(seeded.connectionId)]);
+      const serialized = JSON.stringify(effective.body);
+      for (const marker of [
+        effectiveMarkers.config, effectiveMarkers.transport, effectiveMarkers.instructions,
+        "methodConfig", "credentialRefs", "credentialSecretRefs", "transportConfig",
+        "unrelatedBlob", "healthMessage", "lastError",
+      ]) expect(serialized).not.toContain(marker);
+      if (view !== "connections") {
+        expect(effective.body.allowedTools.some((tool: { id: string }) => tool.id === seeded.catalogId)).toBe(true);
+      }
+    }
+    expect(await f.request("GET", `/companies/${f.companyId}/tools/profiles/effective/agents/${f.agentId}?view=bogus`)).toMatchObject({ status: 400 });
+    expect(await f.request("PATCH", `/tool-profiles/${seeded.profileId}`, { name: "Not allowed" })).toMatchObject({ status: 403 });
+    expect(await f.request("GET", `/companies/${f.companyId}/tools/profiles`)).toMatchObject({ status: 403 });
+    expect(await f.request("POST", `/companies/${f.companyId}/tools/profiles/${seeded.profileId}/bind`, {
+      targetType: "agent", targetId: f.agentId,
+    })).toMatchObject({ status: 403 });
+    await server.db.update(toolConnections).set({ credentialPolicy: "per_user", createdByUserId: randomUUID() }).where(eq(toolConnections.id, seeded.connectionId));
+    expect(await f.request("GET", `/companies/${f.companyId}/tools/profiles/effective/agents/${f.agentId}`)).toMatchObject({ status: 403 });
+    await server.db.update(toolConnections).set({ createdByUserId: f.userId }).where(eq(toolConnections.id, seeded.connectionId));
+    expect(await f.request("GET", `/companies/${f.companyId}/tools/profiles/effective/agents/${f.agentId}`)).toMatchObject({ status: 200 });
+    const otherUserId = randomUUID();
+    await server.db.update(toolConnections).set({ createdByUserId: otherUserId }).where(eq(toolConnections.id, seeded.connectionId));
+    const [delegatedGrant] = await server.db.insert(connectionGrants).values({
+      companyId: f.companyId, connectionId: seeded.connectionId, kind: "user", subjectUserId: otherUserId, status: "active",
+    }).returning();
+    await server.db.insert(connectionGrantDelegations).values({
+      companyId: f.companyId, grantId: delegatedGrant!.id, agentId: f.agentId, createdByUserId: otherUserId,
+    });
+    expect(await f.request("GET", `/companies/${f.companyId}/tools/profiles/effective/agents/${f.agentId}`)).toMatchObject({ status: 200 });
+    const unattendedJwt = createLocalAgentJwt(f.agentId, f.companyId, "paperclip_runner", f.runId, null)!;
+    expect(await f.request("GET", `/companies/${f.companyId}/tools/profiles/effective/agents/${f.agentId}`, undefined, unattendedJwt)).toMatchObject({ status: 200 });
+  });
+
+  it("keeps agent effective-profile reads behind agent_config:read across peers, low trust, privacy, companies, and responsible users", async () => {
+    const f = await fixture();
+    const seeded = await seedEffectiveProfile(f);
+    const auditor = await createCompanyAgent(f, "Auditing peer");
+    const legacy = await createCompanyAgent(f, "Legacy peer");
+    const restricted = await createCompanyAgent(f, "Restricted peer");
+    await deleteAgentGrants(f, f.agentId);
+    await deleteAgentGrants(f, legacy.id);
+    await server.db.delete(principalPermissionGrants).where(and(
+      eq(principalPermissionGrants.companyId, f.companyId),
+      eq(principalPermissionGrants.principalType, "agent"),
+      eq(principalPermissionGrants.principalId, auditor.id),
+      eq(principalPermissionGrants.permissionKey, "tools:manage_profiles"),
+    ));
+    await server.db.delete(principalPermissionGrants).where(and(
+      eq(principalPermissionGrants.companyId, f.companyId),
+      eq(principalPermissionGrants.principalType, "agent"),
+      eq(principalPermissionGrants.principalId, auditor.id),
+      eq(principalPermissionGrants.permissionKey, "tools:manage_connections"),
+    ));
+    await server.db.update(agents).set({ permissions: { trustPreset: "low_trust_review" } }).where(eq(agents.id, restricted.id));
+    const effectivePath = `/companies/${f.companyId}/tools/profiles/effective/agents/${f.agentId}`;
+    expect(await f.request("GET", `/agents/${f.agentId}/configuration`, undefined, auditor.token)).toMatchObject({ status: 200 });
+    const peerRead = await f.request("GET", effectivePath, undefined, auditor.token);
+    expect(peerRead.status, JSON.stringify(peerRead.body)).toBe(200);
+    expect(peerRead.body.installedConnections).toEqual([expectedConnectionMetadata(seeded.connectionId)]);
+    expect(await f.request("GET", `/companies/${f.companyId}/tools/profiles/effective/agents/not-a-uuid`, undefined, auditor.token)).toMatchObject({ status: 400 });
+    expect(await f.request("GET", `/companies/${f.companyId}/tools/profiles/effective/agents/${encodeURIComponent(` ${f.agentId}`)}`, undefined, auditor.token)).toMatchObject({ status: 400 });
+    expect(await f.request("PATCH", `/tool-profiles/${seeded.profileId}`, { name: "Peer denied" }, auditor.token)).toMatchObject({ status: 403 });
+    expect(await f.request("GET", `/agents/${f.agentId}/configuration`, undefined, legacy.token)).toMatchObject({ status: 403 });
+    expect(await f.request("GET", effectivePath, undefined, legacy.token)).toMatchObject({ status: 403 });
+    expect(await f.request("GET", `/companies/${f.companyId}/tools/profiles/effective/agents/${legacy.id}`, undefined, legacy.token)).toMatchObject({ status: 200 });
+    expect(await f.request("GET", `/companies/${f.companyId}/tools/profiles/effective/agents/${restricted.id}`, undefined, restricted.token)).toMatchObject({ status: 403 });
+    expect(await f.request("GET", effectivePath, undefined, restricted.token)).toMatchObject({ status: 403 });
+    const [foreignAgent] = await server.db.insert(agents).values({
+      companyId: f.foreignCompanyId, name: "Foreign effective target", adapterType: "process",
+    }).returning();
+    expect(await f.request("GET", `/companies/${f.companyId}/tools/profiles/effective/agents/${foreignAgent!.id}`, undefined, auditor.token)).toMatchObject({ status: 404, body: { error: "Agent not found" } });
+    expect(await f.request("GET", `/companies/${f.foreignCompanyId}/tools/profiles/effective/agents/${f.agentId}`, undefined, auditor.token)).toMatchObject({ status: 403 });
+    await server.db.update(agents).set({ visibility: "private", privacyOwnerUserId: f.userId }).where(eq(agents.id, f.agentId));
+    const otherBoardUserId = randomUUID();
+    await server.db.insert(authUsers).values({ id: otherBoardUserId, name: "Other board operator", email: `other-${otherBoardUserId}@fixture.invalid`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await server.db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "user", principalId: otherBoardUserId, membershipRole: "operator", status: "active" });
+    const boardRead = async (cookie: string) => fetch(`${server.apiUrl}/api/companies/${f.companyId}/tools/profiles/effective/agents/${f.agentId}`, { headers: { cookie, origin: server.apiUrl } });
+    expect((await boardRead(await server.humanSession(otherBoardUserId))).status).toBe(404);
+    expect((await boardRead(await server.humanSession(f.userId))).status).toBe(200);
+    expect(await f.request("GET", effectivePath, undefined, auditor.token)).toMatchObject({ status: 404, body: { error: "Agent not found" } });
+    expect(await f.request("GET", `/agents/${f.agentId}/configuration`, undefined, auditor.token)).toMatchObject({ status: 404 });
+    const selfRead = await f.request("GET", effectivePath, undefined, f.key.token);
+    expect(selfRead.status, JSON.stringify(selfRead.body)).toBe(200);
+    expect(selfRead.body.installedConnections).toEqual([expectedConnectionMetadata(seeded.connectionId)]);
+    const noResponsibleUserJwt = createLocalAgentJwt(f.agentId, f.companyId, "paperclip_runner", f.runId, null)!;
+    expect(await f.request("GET", `/agents/${f.agentId}/configuration`, undefined, noResponsibleUserJwt)).toMatchObject({ status: 200 });
+    const noResponsibleUserRead = await f.request("GET", effectivePath, undefined, noResponsibleUserJwt);
+    expect(noResponsibleUserRead.status, JSON.stringify(noResponsibleUserRead.body)).toBe(200);
+    expect(noResponsibleUserRead.body.installedConnections).toEqual([expectedConnectionMetadata(seeded.connectionId)]);
   });
 
 });

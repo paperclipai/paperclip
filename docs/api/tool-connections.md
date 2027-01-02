@@ -204,13 +204,19 @@ GET /api/companies/{companyId}/tools/profiles/effective/agents/{agentId}?view=su
 GET /api/companies/{companyId}/tools/profiles/effective/agents/{agentId}?view=connections
 ```
 
-The caller needs company access and `connections:profiles`. Returns the effective active tool profiles, entries, bindings, `allowedTools`, `allowedToolNames`, and `installedConnections` for `agentId` (or the compact connection-only projection when `view=connections`).
+A board caller needs company access and `connections:profiles`. An agent caller needs `agent_config:read` on `agentId`, the same check as the agent configuration read, including its own profile. Agent callers do not need `tools:manage_profiles`, a responsible user, or write access to the target agent. Returns the effective active tool profiles, entries, bindings, `allowedTools`, `allowedToolNames`, and `installedConnections` for `agentId` (or the compact connection-only projection when `view=connections`).
+
+Agent responses replace each `installedConnections` entry with metadata only: `id`, `name`, `connector` (the connection's `sourceTemplateKey`), `method` (its `connectionMethodKey`), `status`, and `enabled`. Agent responses never contain connection `config`, `transportConfig`, credential or secret references, instructions, or health details. Board responses keep the full management projection. The metadata comes from the installed connections returned by the effective read, so `connector` and `method` are `null` when the connection records none or when the compact `view=connections` projection does not keep them.
+
+Agent errors: `403` when `agent_config:read` is denied, including low-trust agents; `404` when `agentId` is missing, belongs to another company, or is private and unreadable by the caller. Agent callers also receive `403` when the effective profile references a per-user connection that the caller's responsible user cannot access (the user is not the creator and has no active user grant). Shared connections and personal connections owned by or granted to the responsible user remain visible, and an active user grant delegated to the agent also remains visible. Board callers also receive `404` for a private target they cannot read. Profile and policy writes keep their existing `connections:profiles` rules.
 
 `view` is optional (`full`, `summary`, or `connections`, default `full`):
 
 - `full` (default, or when `view` is omitted): hydrates full `ToolCatalogEntry` records for `allowedTools`, including `description`, `inputSchema`, `outputSchema`, `annotations`, and `icons`.
 - `summary` (`?view=summary`): returns compact `ToolCatalogSummaryEntry` rows (`id`, `connectionId`, `toolName`, `title`, `riskLevel`, `isReadOnly`, `isWrite`, `isDestructive`) and stripped profile `entries`/`bindings` so Permissions UI callers avoid transferring large tool schemas.
 - `connections` (`?view=connections`): skips per-tool catalog hydration and returns only four fields — `agentId`, `profileIds` (effective active profile IDs), `allowedConnectionIds` (sorted distinct connection IDs with at least one allowed active tool under the effective profile rules and install boundaries), and `installedConnections` — for surfaces such as Agent Identity widgets that do not render individual tools.
+
+Other `view` values return `400`.
 
 
 ## Telegram Chat Endpoint Actions
