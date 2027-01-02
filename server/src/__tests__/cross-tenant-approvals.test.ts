@@ -120,6 +120,28 @@ describeEmbeddedPostgres("cross-tenant approval payload and requester isolation"
     expect(malformed.status).toBe(422);
   });
 
+  it("answers 404 for a malformed approval id and still accepts every uuid spelling Postgres accepts", async () => {
+    const app = makeApp();
+    for (const path of ["/api/approvals/probe-not-a-uuid", "/api/approvals/probe-not-a-uuid/issues", "/api/approvals/not%20a%20uuid/comments"]) {
+      const res = await request(app).get(path);
+      expect(res.status, path).toBe(404);
+      expect(res.body).toEqual({ error: "Approval not found" });
+    }
+
+    const [approval] = await db.insert(approvals).values({
+      companyId: companyAId,
+      type: "approve_ceo_strategy",
+      status: "pending",
+      payload: { summary: "readable" },
+    }).returning();
+    const compact = approval!.id.replaceAll("-", "");
+    for (const spelling of [approval!.id.toUpperCase(), compact, `{${approval!.id}}`, compact.replace(/(.{4})(?!$)/g, "$1-")]) {
+      const res = await request(app).get(`/api/approvals/${encodeURIComponent(spelling)}`);
+      expect(res.status, spelling).toBe(200);
+      expect(res.body.id).toBe(approval!.id);
+    }
+  });
+
   it("never activates or rejects another company's pending agent when deciding a legacy approval", async () => {
     const app = makeApp();
     const [legacyApprove] = await db.insert(approvals).values({
