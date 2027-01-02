@@ -54,6 +54,13 @@ export function agentDirectoryPreparationWaitPredicate() {
     and ${heartbeatRuns.resultJson}#>'{cancellation,expected}' = 'true'::jsonb)`;
 }
 
+export const UNCLAIMED_CONTROL_PLANE_CANCELLATION_ERROR_CODES = ["cancelled", "scheduled_retry_superseded"] as const;
+
+const unclaimedControlPlaneCancellationErrorCodesSql = sql.join(
+  UNCLAIMED_CONTROL_PLANE_CANCELLATION_ERROR_CODES.map((code) => sql.raw(`'${code.replaceAll("'", "''")}'`)),
+  sql`, `,
+);
+
 /** The control plane cancels a run that is still waiting, for example a
  * scheduled retry superseded by a task change. This row check only selects a
  * candidate cheaply; `unclaimedControlPlaneCancellationPredicate` (with the
@@ -61,7 +68,8 @@ export function agentDirectoryPreparationWaitPredicate() {
 export function isUnclaimedControlPlaneCancellationCandidate(run: Pick<typeof heartbeatRuns.$inferSelect,
   "runtimeMode" | "status" | "errorCode" | "resultJson">): boolean {
   const cancellation = readRunCancellation(run.resultJson);
-  return run.runtimeMode === "legacy" && run.status === "cancelled" && run.errorCode === "cancelled" &&
+  return run.runtimeMode === "legacy" && run.status === "cancelled" &&
+    (UNCLAIMED_CONTROL_PLANE_CANCELLATION_ERROR_CODES as readonly string[]).includes(run.errorCode ?? "") &&
     cancellation?.source === "control_plane" && cancellation.expected && cancellation.initiator.type === "system";
 }
 
@@ -110,7 +118,7 @@ export function effectiveReconciliationHoldPredicate() {
 /** SQL proof for `isUnclaimedControlPlaneCancellationCandidate`. Callers add
  * `noRetainedExecutionPredicate` for the run's own execution evidence. */
 export function unclaimedControlPlaneCancellationPredicate() {
-  return sql`(${heartbeatRuns.errorCode} = 'cancelled'
+  return sql`(${heartbeatRuns.errorCode} in (${unclaimedControlPlaneCancellationErrorCodesSql})
     and ${heartbeatRuns.resultJson}#>>'{cancellation,source}' = 'control_plane'
     and ${heartbeatRuns.resultJson}#>'{cancellation,expected}' = 'true'::jsonb
     and ${heartbeatRuns.resultJson}#>>'{cancellation,initiator,type}' = 'system'

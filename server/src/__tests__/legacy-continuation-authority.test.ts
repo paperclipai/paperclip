@@ -368,4 +368,39 @@ describe("legacy continuation persisted authority", () => {
     const repair = (await f.runs()).find(r => r.id !== f.runId)!;
     expect(repair.contextSnapshot).toMatchObject({ legacyDispositionEpisode: { id: f.runId, attempt: 1 } });
   });
+  it("does not hold or retain a historical hold for a scheduled_retry_superseded repair retry", async () => {
+    const f = await fixture();
+    await f.createRecovery().reconcileLegacyContinuation(f.runId);
+    const first = (await f.runs()).find(r => r.id !== f.runId)!;
+    await f.finish(first);
+    await f.createRecovery().reconcileLegacyContinuation(first.id);
+    const second = (await f.runs()).find(r => r.status === "scheduled_retry")!;
+    const cancelled = await heartbeatService(db).cancelRun(
+      second.id,
+      "Cancelled because a comment superseded the scheduled retry",
+      { expectedStatus: "scheduled_retry", errorCode: "scheduled_retry_superseded" },
+    );
+    expect(cancelled).toMatchObject({ status: "cancelled", errorCode: "scheduled_retry_superseded" });
+    const run = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, second.id)))[0]!;
+    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, run)).toBe(false);
+    await terminalizeLegacyExecution({ db, run, status: "cancelled", fromStatuses: ["cancelled"], reconcileIfNeeded: true });
+    expect((await f.actions()).filter(a => a.cause === "legacy_execution_requires_reconciliation")).toHaveLength(0);
+    const [hold] = await db.insert(issueRecoveryActions).values({
+      companyId: f.companyId,
+      sourceIssueId: f.issueId,
+      kind: "active_run_watchdog",
+      cause: "legacy_execution_requires_reconciliation",
+      ownerType: "board",
+      fingerprint: `legacy-execution:${run.id}`,
+      status: "resolved",
+      outcome: "blocked",
+      nextAction: "Reconcile",
+      evidence: { runId: run.id, automaticRecovery: { replay: "blocked" } },
+    }).returning();
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+    await db.update(issueRecoveryActions).set({
+      evidence: { runId: run.id, automaticRecovery: { replay: "blocked" }, workspaceRestoreFailure: "restore_unsafe_archive" },
+    }).where(eq(issueRecoveryActions.id, hold.id));
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).not.toBeNull();
+  });
 });
