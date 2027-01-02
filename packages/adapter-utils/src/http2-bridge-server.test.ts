@@ -2005,7 +2005,7 @@ describe("createHttp2BridgeServer + createSandboxHttp2BridgeGateway", () => {
       }
       const forwardedCount = seen.length;
       for (const requestPath of [
-        "/api/heartbeat-runs/run-1/cancel",
+        "/api/heartbeat-runs/run-1/retry",
         "/api/issues/issue-1/recovery-actions/resolve",
       ]) {
         const response = await gateway.forwardRequest({

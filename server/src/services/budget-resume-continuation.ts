@@ -118,7 +118,7 @@ export async function markBudgetCancelledWorkForResume(db: Db, input: {
     // the run while that Stop was being delivered.
     const stoppedByPerson = sql`(coalesce(${heartbeatRuns.resultJson}->'cancellation'->'initiator'->>'type', '') = 'user'
       or coalesce(${heartbeatRuns.resultJson}->'cancellation'->>'source', '') = 'operator'
-      or coalesce(${heartbeatRuns.resultJson}->>'cancelledByActorType', '') in ('user', 'board'))`;
+      or coalesce(${heartbeatRuns.resultJson}->>'cancelledByActorType', '') in ('user', 'board', 'agent'))`;
     const claimable = and(
       eq(heartbeatRuns.companyId, input.companyId),
       sql`not ${stoppedByPerson}`,
@@ -222,7 +222,7 @@ export async function deliverBudgetResumeContinuations(db: Db, delivery: BudgetR
       actorSource: budgetResumeClaims.actorSource, claimedAt: budgetResumeClaims.claimedAt,
       stoppedByPerson: sql<boolean>`(coalesce(${heartbeatRuns.resultJson}->'cancellation'->'initiator'->>'type', '') = 'user'
         or coalesce(${heartbeatRuns.resultJson}->'cancellation'->>'source', '') = 'operator'
-        or coalesce(${heartbeatRuns.resultJson}->>'cancelledByActorType', '') in ('user', 'board'))`,
+        or coalesce(${heartbeatRuns.resultJson}->>'cancelledByActorType', '') in ('user', 'board', 'agent'))`,
       // Claimed only for its admission stamp, but cancelled for another reason.
       otherCancellation: sql<boolean>`(${heartbeatRuns.resultJson} ? 'budgetAdmissionStop'
         and coalesce(${heartbeatRuns.resultJson}->'cancellation'->>'reason', '')

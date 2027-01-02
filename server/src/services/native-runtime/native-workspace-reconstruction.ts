@@ -95,6 +95,8 @@ export async function validateNativeWorkspaceReconstruction(db: Db, input: {
     resultJson: sql<Record<string, unknown>>`jsonb_build_object(
       'cancelledByActorType', ${heartbeatRuns.resultJson}->'cancelledByActorType',
       'cancelledByUserId', ${heartbeatRuns.resultJson}->'cancelledByUserId',
+      'cancelledByAgentId', ${heartbeatRuns.resultJson}->'cancelledByAgentId',
+      'agentStopRequested', ${heartbeatRuns.resultJson}->'agentStopRequested',
       'nativeCancellation', ${heartbeatRuns.resultJson}->'nativeCancellation',
       'workspaceRestoreFailure', ${heartbeatRuns.resultJson}->'workspaceRestoreFailure',
       'workspaceRestoreRecovery', ${heartbeatRuns.resultJson}->'workspaceRestoreRecovery')`,

@@ -28,15 +28,24 @@ export function hasAcknowledgedNativeRunStopReceipt(run: Parameters<typeof hasAc
     (run.resultJson?.nativeCancellation as Record<string, unknown>).dispatched === true;
 }
 
+/** A board user or an authorized agent stopped this run on purpose. A conditional
+ * native cancellation (for example Grok's decline) also cancels as an agent, but
+ * run control does not mark it `agentStopRequested`. */
+function hasDeliberateStopActor(result: Record<string, unknown> | null): boolean {
+  if (result?.cancelledByActorType === "user") {
+    return typeof result.cancelledByUserId === "string" && Boolean(result.cancelledByUserId);
+  }
+  return result?.cancelledByActorType === "agent" && result.agentStopRequested === true &&
+    typeof result.cancelledByAgentId === "string" && Boolean(result.cancelledByAgentId);
+}
+
 export function hasAcknowledgedNativeStopIntent(run: Parameters<typeof hasAcknowledgedNativeRunStopReceipt>[0]): boolean {
-  return run.resultJson?.cancelledByActorType === "user" &&
-    typeof run.resultJson.cancelledByUserId === "string" && Boolean(run.resultJson.cancelledByUserId) &&
-    hasAcknowledgedNativeRunStopReceipt(run);
+  return hasDeliberateStopActor(run.resultJson) && hasAcknowledgedNativeRunStopReceipt(run);
 }
 
 export function hasRecordedUserStopRequest(run: { resultJson: Record<string, unknown> | null }): boolean {
   const result = run.resultJson;
-  if (result?.cancelledByActorType !== "user" || typeof result.cancelledByUserId !== "string" || !result.cancelledByUserId) return false;
+  if (!result || !hasDeliberateStopActor(result)) return false;
   const state = parseObject(result.executionCancellation).state;
   const startup = result.startupCancellation;
   return state === "requested" || state === "acknowledged" ||
@@ -45,10 +54,13 @@ export function hasRecordedUserStopRequest(run: { resultJson: Record<string, unk
 
 export function recordedUserStopRequestSql() {
   const result = heartbeatRuns.resultJson;
-  return sql`(coalesce(${result}->>'cancelledByActorType', '') = 'user'
-    and coalesce(${result}->>'cancelledByUserId', '') <> ''
+  return sql`(((coalesce(${result}->>'cancelledByActorType', '') = 'user'
+        and coalesce(${result}->>'cancelledByUserId', '') <> '')
+      or (coalesce(${result}->>'cancelledByActorType', '') = 'agent'
+        and coalesce(${result}->'agentStopRequested' = 'true'::jsonb, false)
+        and coalesce(${result}->>'cancelledByAgentId', '') <> ''))
     and (coalesce(${result}->'executionCancellation'->>'state', '') in ('requested', 'acknowledged')
-      or jsonb_typeof(${result}->'startupCancellation') = 'object'))`;
+      or coalesce(jsonb_typeof(${result}->'startupCancellation'), '') = 'object'))`;
 }
 
 export function hasAcknowledgedNativeLifecycleStopIntent(run: Parameters<typeof hasAcknowledgedNativeRunStopReceipt>[0]): boolean {

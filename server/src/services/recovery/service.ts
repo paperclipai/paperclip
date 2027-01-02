@@ -1281,7 +1281,8 @@ function isOperatorCancelledRun(
   const result = parseObject(latestRun.resultJson);
   return (
     result.cancelledByActorType === "user" ||
-    result.cancelledByActorType === "board"
+    result.cancelledByActorType === "board" ||
+    result.cancelledByActorType === "agent"
   );
 }
 
