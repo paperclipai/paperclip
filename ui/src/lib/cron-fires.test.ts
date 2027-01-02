@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { nextCronFires, parseCronExpression, previewFirePolicies } from "./cron-fires";
 
 describe("parseCronExpression", () => {
@@ -54,6 +54,41 @@ describe("nextCronFires", () => {
     const after = new Date("2026-06-09T10:00:00Z");
     const fires = nextCronFires("0 14 * * *", 1, { after, timeZone: "America/New_York" });
     expect(fires[0]?.toISOString()).toBe("2026-06-09T18:00:00.000Z");
+  });
+
+  it("reuses a formatter for all minute steps in a preview", () => {
+    const RealDateTimeFormat = Intl.DateTimeFormat;
+    const formatter = vi.spyOn(Intl, "DateTimeFormat").mockImplementation(function (
+      ...args: ConstructorParameters<typeof Intl.DateTimeFormat>
+    ) {
+      return new RealDateTimeFormat(...args);
+    } as unknown as typeof Intl.DateTimeFormat);
+
+    try {
+      const after = new Date("2026-06-09T10:01:00Z");
+      const fires = nextCronFires("0 * * * *", 2, { after, timeZone: "UTC" });
+      expect(fires.map((fire) => fire.toISOString())).toEqual([
+        "2026-06-09T11:00:00.000Z",
+        "2026-06-09T12:00:00.000Z",
+      ]);
+      expect(formatter).toHaveBeenCalledTimes(1);
+    } finally {
+      formatter.mockRestore();
+    }
+  });
+
+  it("keeps both matching instants during a daylight saving rollback", () => {
+    const after = new Date("2026-11-01T05:00:00Z");
+    const fires = nextCronFires("30 1 * * *", 2, { after, timeZone: "America/New_York" });
+    expect(fires.map((fire) => fire.toISOString())).toEqual([
+      "2026-11-01T05:30:00.000Z",
+      "2026-11-01T06:30:00.000Z",
+    ]);
+  });
+
+  it("returns an empty list for an invalid timezone", () => {
+    const after = new Date("2026-06-09T10:01:00Z");
+    expect(nextCronFires("0 * * * *", 2, { after, timeZone: "Invalid/Zone" })).toEqual([]);
   });
 
   it("returns an empty list for an unparseable expression", () => {

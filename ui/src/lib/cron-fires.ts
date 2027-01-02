@@ -137,8 +137,8 @@ interface ZonedParts {
   weekday: number;
 }
 
-function getZonedMinuteParts(date: Date, timeZone: string): ZonedParts {
-  const formatter = new Intl.DateTimeFormat("en-US", {
+function createZonedMinuteFormatter(timeZone: string): Intl.DateTimeFormat {
+  return new Intl.DateTimeFormat("en-US", {
     timeZone,
     year: "numeric",
     month: "2-digit",
@@ -148,6 +148,9 @@ function getZonedMinuteParts(date: Date, timeZone: string): ZonedParts {
     weekday: "short",
     hourCycle: "h23",
   });
+}
+
+function getZonedMinuteParts(date: Date, formatter: Intl.DateTimeFormat, timeZone: string): ZonedParts {
   const map: Record<string, string> = {};
   for (const part of formatter.formatToParts(date)) {
     if (part.type !== "literal") map[part.type] = part.value;
@@ -192,6 +195,12 @@ export function nextCronFires(
   if (!cron || count <= 0) return [];
   const timeZone = options.timeZone ?? "UTC";
   const after = options.after ?? new Date();
+  let formatter: Intl.DateTimeFormat;
+  try {
+    formatter = createZonedMinuteFormatter(timeZone);
+  } catch {
+    return [];
+  }
 
   const cursor = new Date(after.getTime());
   cursor.setUTCSeconds(0, 0);
@@ -203,7 +212,7 @@ export function nextCronFires(
   for (let i = 0; i < maxIterations && fires.length < count; i++) {
     let parts: ZonedParts;
     try {
-      parts = getZonedMinuteParts(cursor, timeZone);
+      parts = getZonedMinuteParts(cursor, formatter, timeZone);
     } catch {
       return fires;
     }
