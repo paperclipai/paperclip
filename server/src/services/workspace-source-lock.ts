@@ -26,7 +26,9 @@ type SourceLockScope = {
   active: boolean;
 };
 const sourceLocks = new AsyncLocalStorage<SourceLockScope>();
-export class IsolatedRepositorySourceBusy extends Error {}
+export class IsolatedRepositorySourceBusy extends Error {
+  sqlstate?: string;
+}
 export type WorkspaceSourceLockWait = { waitMs: number; signal?: AbortSignal };
 
 async function acquireQueuedSourceLocksInTransaction(
@@ -55,18 +57,31 @@ async function acquireQueuedSourceLocksInTransaction(
     for (const key of keys) {
       wait.signal?.throwIfAborted();
       const remaining = Math.ceil(deadline - performance.now());
-      if (remaining <= 0) throw new IsolatedRepositorySourceBusy("workspace_source_busy");
+      if (remaining <= 0) {
+        const busy = new IsolatedRepositorySourceBusy("workspace_source_busy");
+        busy.sqlstate = "55P03";
+        throw busy;
+      }
       await transaction.execute(sql`select set_config('lock_timeout', ${`${remaining}ms`}, true)`);
       await transaction.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
     }
     wait.signal?.throwIfAborted();
-    if (performance.now() >= deadline) throw new IsolatedRepositorySourceBusy("workspace_source_busy");
+    if (performance.now() >= deadline) {
+      const busy = new IsolatedRepositorySourceBusy("workspace_source_busy");
+      busy.sqlstate = "55P03";
+      throw busy;
+    }
     await transaction.execute(sql`select set_config('lock_timeout', ${String(settings.lock_timeout)}, true)`);
     wait.signal?.throwIfAborted();
   } catch (error) {
     wait.signal?.throwIfAborted();
-    if ((error as { cause?: { code?: string }; code?: string }).cause?.code === "55P03"
-      || (error as { code?: string }).code === "55P03") throw new IsolatedRepositorySourceBusy("workspace_source_busy");
+    const sqlstate = (error as { cause?: { code?: string }; code?: string }).cause?.code
+      ?? (error as { code?: string }).code;
+    if (sqlstate === "55P03") {
+      const busy = new IsolatedRepositorySourceBusy("workspace_source_busy");
+      busy.sqlstate = sqlstate;
+      throw busy;
+    }
     throw error;
   } finally {
     wait.signal?.removeEventListener("abort", cancel);
@@ -103,7 +118,11 @@ async function acquireQueuedSourceLocksOnSession(
     for (const key of keys) {
       wait.signal?.throwIfAborted();
       const remaining = Math.ceil(deadline - performance.now());
-      if (remaining <= 0) throw new IsolatedRepositorySourceBusy("workspace_source_busy");
+      if (remaining <= 0) {
+        const busy = new IsolatedRepositorySourceBusy("workspace_source_busy");
+        busy.sqlstate = "55P03";
+        throw busy;
+      }
       await dedicated.execute(sql`select set_config('lock_timeout', ${`${remaining}ms`}, false)`);
       lockTimeoutModified = true;
       const rows = await dedicated.execute(sql`select pg_backend_pid() as pid,
@@ -116,7 +135,11 @@ async function acquireQueuedSourceLocksOnSession(
       scope.keys.add(key);
     }
     wait.signal?.throwIfAborted();
-    if (performance.now() >= deadline) throw new IsolatedRepositorySourceBusy("workspace_source_busy");
+    if (performance.now() >= deadline) {
+      const busy = new IsolatedRepositorySourceBusy("workspace_source_busy");
+      busy.sqlstate = "55P03";
+      throw busy;
+    }
     if (lockTimeoutModified) {
       await dedicated.execute(sql`select set_config('lock_timeout', ${settings.lock_timeout}, false)`);
       lockTimeoutModified = false;
@@ -125,8 +148,13 @@ async function acquireQueuedSourceLocksOnSession(
     return { lockTimeoutDirty };
   } catch (error) {
     wait.signal?.throwIfAborted();
-    if ((error as { cause?: { code?: string }; code?: string }).cause?.code === "55P03"
-      || (error as { code?: string }).code === "55P03") throw new IsolatedRepositorySourceBusy("workspace_source_busy");
+    const sqlstate = (error as { cause?: { code?: string }; code?: string }).cause?.code
+      ?? (error as { code?: string }).code;
+    if (sqlstate === "55P03") {
+      const busy = new IsolatedRepositorySourceBusy("workspace_source_busy");
+      busy.sqlstate = sqlstate;
+      throw busy;
+    }
     throw error;
   } finally {
     wait.signal?.removeEventListener("abort", cancel);
