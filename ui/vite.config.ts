@@ -2,7 +2,7 @@ import path from "path";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
-import { createUiDevWatchOptions } from "./src/lib/vite-watch";
+import { createUiDevWatchOptions, uiWatchErrorHintPlugin } from "./src/lib/vite-watch";
 import { createApiProxy } from "./src/lib/vite-api-proxy";
 import { serviceWorkerBuildIdPlugin } from "./src/lib/vite-sw-build-id";
 import { readBrowserBuildCommit } from "./src/lib/vite-build-commit";
@@ -16,7 +16,7 @@ export default defineConfig(({ mode }) => ({
       readBrowserBuildCommit(__dirname),
     ),
   },
-  plugins: [react(), tailwindcss(), serviceWorkerBuildIdPlugin(), preloadIssueDetail()],
+  plugins: [react(), tailwindcss(), serviceWorkerBuildIdPlugin(), preloadIssueDetail(), uiWatchErrorHintPlugin()],
   build: {
     minify: "esbuild",
     rolldownOptions: {
