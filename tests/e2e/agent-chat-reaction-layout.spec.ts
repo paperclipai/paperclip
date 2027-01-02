@@ -34,6 +34,7 @@ for (const viewport of VIEWPORTS) {
       data: {
         name: "Mayer",
         adapterType: "claude_local",
+        runner: "legacy",
         adapterConfig: { command: "/usr/bin/false" },
         runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
       },

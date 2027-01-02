@@ -153,6 +153,7 @@ import type {
 } from "./run-contracts.js";
 import { createRunResourceLedger } from "./run-resource-ledger.js";
 import { acpxAccountingModel } from "./accounting-model.js";
+import { createCodexGatewayCostCollector } from "./codex-gateway-cost.js";
 import { settleAcpRun, type SettlementSteps } from "./settlement-sequence.js";
 import {
   runAttempt,
@@ -4283,6 +4284,7 @@ function openTurnSpan(
 }
 
 export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
+  const codexGatewayCosts = new WeakMap<AcpRuntime, ReturnType<typeof createCodexGatewayCostCollector>>();
   const createRuntime = deps.createRuntime
     ?? ((options: PaperclipAcpRuntimeOptions) => {
       assertNoHostAcpxAuthEnvironment();
@@ -4806,7 +4808,10 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           runtime = cached.runtime;
         } else {
           const createRuntimeStart = now();
+          const codexGatewayCost = prepared.acpxAgent === "codex" ? createCodexGatewayCostCollector() : undefined;
+          if (codexGatewayCost) runtimeOptions.onAcpMessage = codexGatewayCost.observe;
           runtime = createRuntime(runtimeOptions);
+          if (codexGatewayCost) codexGatewayCosts.set(runtime, codexGatewayCost);
           createRuntimeMs = now() - createRuntimeStart;
           // The create_runtime phase runs only on a cold start.
           await emitRunPhaseTiming(ctx, "create_runtime", createRuntimeMs, "ok");
@@ -5347,6 +5352,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
             failure, prepared.env, ctx.authToken, parseObject(ctx.config.env),
           );
         };
+        if (sessionHandle.backendSessionId) codexGatewayCosts.get(runtime)?.begin(ctx.runId, sessionHandle.backendSessionId);
         const turn = runtime.startTurn({
           handle: sessionHandle,
           text: runPrompt,
@@ -5636,6 +5642,11 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           eventBreakdown,
           eventCostUsd,
         });
+        const gatewayReceipt = codexGatewayCosts.get(runtime)?.finish(ctx.runId);
+        if (turnSucceeded && gatewayReceipt) {
+          turnUsage.costUsd = gatewayReceipt.costUsd;
+          turnUsage.usage = gatewayReceipt.usage;
+        }
         // An interrupted stream is provisional unless the runtime supplies its
         // post-terminal receipt. An in-stream usage_update alone cannot close it.
         const usageComplete = !channelLost && (turnSucceeded || postTurnStatus?.usage != null);
