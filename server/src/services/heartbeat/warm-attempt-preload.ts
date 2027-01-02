@@ -807,7 +807,9 @@ export function computeRunIdentityMessageIds(
   wakeCommentId: string | null,
   isFailedChatRunRetry: boolean,
 ): string[] {
-  if ((run.retryOfRunId || context.retryOfRunId) && !isFailedChatRunRetry) return [];
+  if ((run.retryOfRunId || context.retryOfRunId) && !isFailedChatRunRetry &&
+      !readNonEmptyString(context.taskRetryRequestId) &&
+      readNonEmptyString(context.wakeReason) !== "task_retry") return [];
   const queued = queuedCommentIdsFromRunContext(context);
   if (queued.length) return queued;
   if (Array.isArray(context.wakeCommentIds)) {
