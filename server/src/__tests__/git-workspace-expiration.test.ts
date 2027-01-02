@@ -75,6 +75,58 @@ describeEmbeddedPostgres("reconstructable Git expiration", () => {
     expect(git(f.cwd, "rev-parse", "HEAD")).toBe(continued);
   });
 
+  // The sweep tests below use this harness fixture because it is
+  // expiration-eligible (repoUrl plus runtime branch ownership), so a
+  // clean dry run affirmatively proves reproducibility and each decline
+  // below is the named reason, not an ownership decline.
+  function sweepService(dryRun: boolean) {
+    return executionWorkspaceService(db, {
+      workspaceReaperCooldownDays: 0,
+      workspaceCompactionDelayMs: null,
+      gitCacheExpirationEnabled: true,
+      gitCacheExpirationDryRun: dryRun,
+    });
+  }
+
+  it("archives a clean terminal worktree through the reaper when Git expiration is a dry run", async () => {
+    const f = await fixture();
+    // A dry run changes no row, so the usual reaper rules still apply.
+    expect(await sweepService(true).sweepTerminalWorkspaces()).toMatchObject({ archived: 1 });
+    expect((await f.row()).status).toBe("archived");
+    expect(await exists(f.cwd)).toBe(false);
+  }, 30_000);
+
+  it("keeps a dirty terminal worktree when Git expiration declines it", async () => {
+    const f = await fixture();
+    await fs.writeFile(path.join(f.cwd, "notes.txt"), "untracked agent notes\n");
+    // Only a clean dry run falls through; a decline never reaches the reaper.
+    expect(await sweepService(false).sweepTerminalWorkspaces()).toMatchObject({ archived: 0 });
+    expect((await f.row()).status).toBe("active");
+    expect(await fs.readFile(path.join(f.cwd, "notes.txt"), "utf8")).toContain("untracked agent notes");
+  }, 30_000);
+
+  it("keeps a merged worktree holding only ignored local data when Git expiration declines it", async () => {
+    const f = await fixture();
+    await fs.mkdir(path.join(f.cwd, "private-notes"), { recursive: true });
+    await fs.writeFile(path.join(f.cwd, "private-notes/state.json"), "{}\n");
+    // Ignored files are invisible to the reaper's tracked/untracked checks,
+    // so the unique-data decline must not fall through to deletion.
+    expect(await sweepService(false).sweepTerminalWorkspaces()).toMatchObject({ archived: 0 });
+    expect((await f.row()).status).toBe("active");
+    expect(await exists(path.join(f.cwd, "private-notes/state.json"))).toBe(true);
+  }, 30_000);
+
+  it("keeps a worktree whose tracked changes are hidden by skip-worktree", async () => {
+    const f = await fixture();
+    git(f.cwd, "update-index", "--skip-worktree", "marker.txt");
+    await fs.writeFile(path.join(f.cwd, "marker.txt"), "local edit\n");
+    // git status cannot see the modification, so the expiration decline
+    // must not fall through to the reaper.
+    expect(await sweepService(false).sweepTerminalWorkspaces()).toMatchObject({ archived: 0 });
+    expect((await f.row()).status).toBe("active");
+    expect(await fs.readFile(path.join(f.cwd, "marker.txt"), "utf8")).toBe("local edit\n");
+  }, 30_000);
+
   it("expires a worktree after an ordinary fetch and restores its older recorded commit", async () => {
     const f = await fixture();
     await f.advance();
