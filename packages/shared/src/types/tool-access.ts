@@ -1909,6 +1909,7 @@ export interface ToolAccessDecisionInput {
     riskLevel?: ToolRiskLevel | string | null;
     toolName: string;
     arguments?: unknown;
+    argumentsUnknown?: boolean;
     idempotencyKey?: string | null;
     sideEffecting?: boolean;
   };

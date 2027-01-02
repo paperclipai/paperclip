@@ -405,6 +405,54 @@ describe("tool profile entry index", () => {
       .toEqual(unindexedPermittingProfiles(profiles, entries, ctx).map((p) => p.id));
   });
 
+  it("does not exclude a listing-visible tool through a compiled profile's argument-conditioned exclude", () => {
+    const unknownArgsCtx: ToolAccessContext = {
+      ...randomContext(seeded(23)),
+      toolName: "send_email",
+      arguments: {},
+      argumentsUnknown: true,
+    };
+    const deniedArgsCtx: ToolAccessContext = { ...unknownArgsCtx, argumentsUnknown: false };
+    const allowedArgsCtx: ToolAccessContext = {
+      ...unknownArgsCtx,
+      arguments: { labels: ["ops"] },
+      argumentsUnknown: false,
+    };
+
+    const compiledProfile = profileRow(20, { defaultAction: "allow" });
+    const profiles = [compiledProfile];
+    const entries: ProfileEntryRow[] = [
+      profileEntryRow(0, compiledProfile.id, {
+        selectorType: "tool_name",
+        toolName: "other_x",
+        effect: "exclude",
+      }),
+      profileEntryRow(1, compiledProfile.id, {
+        selectorType: "tool_name",
+        toolName: "send_email",
+        effect: "exclude",
+        conditions: { arguments: { fieldAbsent: ["labels"] } },
+      }),
+      profileEntryRow(2, compiledProfile.id, {
+        selectorType: "catalog_entry",
+        catalogEntryId: catalogIds[0]!,
+        effect: "include",
+      }),
+    ];
+
+    const indexed = indexProfileEntriesByProfile(entries);
+    const plainMap = new Map<string, ProfileEntryRow[]>([[compiledProfile.id, entries]]);
+
+    expect(selectPermittingProfiles(profiles, indexed, unknownArgsCtx).map((p) => p.id))
+      .toEqual([compiledProfile.id]);
+    expect(selectPermittingProfiles(profiles, plainMap, unknownArgsCtx).map((p) => p.id))
+      .toEqual([compiledProfile.id]);
+    expect(selectPermittingProfiles(profiles, indexed, deniedArgsCtx)).toEqual([]);
+    expect(selectPermittingProfiles(profiles, plainMap, deniedArgsCtx)).toEqual([]);
+    expect(selectPermittingProfiles(profiles, indexed, allowedArgsCtx).map((p) => p.id))
+      .toEqual([compiledProfile.id]);
+  });
+
   it("matches unindexed permitting profile selection across randomized profiles, entries, and contexts", () => {
     const selectorTypes = ["application", "connection", "catalog_entry", "tool_name", "risk_level"] as const;
     const conditionChoices: Array<Record<string, unknown> | null> = [

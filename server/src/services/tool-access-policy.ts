@@ -123,6 +123,7 @@ export type ToolAccessContext = {
   riskLevel: ToolRiskLevel | null;
   argumentsHash: string;
   arguments: unknown;
+  argumentsUnknown?: boolean;
 };
 
 type RedactionResult = {
@@ -135,6 +136,7 @@ type PolicyConditionEvaluation = {
   matchedGroups: string[];
   failedGroup?: string;
   reason?: string;
+  argumentUnknown?: boolean;
 };
 
 type TrustRuleConfig = {
@@ -953,9 +955,12 @@ export function evaluatePolicyConditions(
   if (!conditions || Object.keys(conditions).length === 0) return { matched: true, matchedGroups: [] };
   const matchedGroups: string[] = [];
 
+  let argumentUnknown = false;
   const argumentCondition = conditionRecord(conditions.arguments ?? conditions.args);
   if (argumentCondition) {
-    if (!argumentConditionMatches(argumentCondition, ctx)) {
+    if (ctx.argumentsUnknown) {
+      argumentUnknown = true;
+    } else if (!argumentConditionMatches(argumentCondition, ctx)) {
       return conditionGroupFail("arguments", "Tool arguments did not satisfy the policy condition.");
     }
     matchedGroups.push("arguments");
@@ -1048,7 +1053,7 @@ export function evaluatePolicyConditions(
     matchedGroups.push("timeWindow");
   }
 
-  return { matched: true, matchedGroups };
+  return { matched: true, matchedGroups, argumentUnknown };
 }
 
 type EnabledToolPolicy = {
@@ -1215,7 +1220,8 @@ function evalConditionalListForPermit(
   for (let i = 0; i < list.length; i += 1) {
     const item = list[i]!;
     if (item.effect === "exclude") {
-      if (evaluatePolicyConditions(item.conditions, ctx).matched) return -1;
+      const evaluation = evaluatePolicyConditions(item.conditions, ctx);
+      if (evaluation.matched && !evaluation.argumentUnknown) return -1;
     } else if (item.effect === "include" && !inc) {
       if (evaluatePolicyConditions(item.conditions, ctx).matched) inc = true;
     }
@@ -1229,7 +1235,10 @@ function evalConditionalListAnyMatch(
 ): boolean {
   if (!list) return false;
   for (let i = 0; i < list.length; i += 1) {
-    if (evaluatePolicyConditions(list[i]!.conditions, ctx).matched) return true;
+    const item = list[i]!;
+    const evaluation = evaluatePolicyConditions(item.conditions, ctx);
+    if (item.effect === "exclude" && evaluation.argumentUnknown) continue;
+    if (evaluation.matched) return true;
   }
   return false;
 }
@@ -1406,7 +1415,9 @@ function profileEntryMatches(entry: typeof toolProfileEntries.$inferSelect, ctx:
   if (!selected) return false;
   const conditions = isRecord(entry.conditions) ? entry.conditions as ToolPolicyConditions : null;
   if (!conditions) return true;
-  return evaluatePolicyConditions(conditions, ctx).matched;
+  const evaluation = evaluatePolicyConditions(conditions, ctx);
+  if (evaluation.argumentUnknown && entry.effect === "exclude") return false;
+  return evaluation.matched;
 }
 
 export function profilePermitsTool(
@@ -2371,6 +2382,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           ? toolRequestIdentityHash(input.request.arguments, options.toolActionSigningSecret)
           : redaction.summary.sha256 ?? sha256(input.request.arguments ?? {}),
         arguments: input.request.arguments ?? {},
+        argumentsUnknown: input.request.argumentsUnknown === true,
       },
     };
   }
@@ -3154,7 +3166,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     }
     const matchingPolicies = policyMatch.matching;
     if (matchingPolicies.length > 0) {
-      const explicitBlock = matchingPolicies.find(({ policy }) => policy.policyType === "block");
+      const explicitBlock = matchingPolicies.find(({ policy, conditionEvaluation }) => policy.policyType === "block" && !conditionEvaluation.argumentUnknown);
       for (const { policy, conditionEvaluation } of matchingPolicies) {
         const policyExplanation = {
           policyId: policy.id,
@@ -3173,10 +3185,12 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           );
         }
         if (policy.policyType === "block") {
+          if (conditionEvaluation.argumentUnknown) continue;
           return decision("deny", "deny_policy_block", policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
         if (options.connectionRulesOnly && (["rate_limit", "trust_rule", "allow"].includes(policy.policyType) || !permittedByProfile)) continue;
         if (policy.policyType === "rate_limit") {
+          if (conditionEvaluation.argumentUnknown) continue;
           if (!rateLimitRule(policy)) {
             return decision(
               "deny",
@@ -3207,8 +3221,13 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           if (blockedByConnectionInstall) continue;
           const rule = trustRuleConfig(policy);
           if (!rule || !trustRuleIsActive(policy)) continue;
-          if (!argumentFiltersMatch(rule.argumentFilters, ctx)) continue;
-          if (explicitBlock) return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
+          if (!ctx.argumentsUnknown && !argumentFiltersMatch(rule.argumentFilters, ctx)) continue;
+          const argumentMatchUnknown = ctx.argumentsUnknown === true
+            && !!rule.argumentFilters && rule.argumentFilters.allowAny !== true;
+          if (explicitBlock) {
+            if (argumentMatchUnknown) continue;
+            return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
+          }
 
           if (trustRuleNeedsReview(policy, ctx)) {
             return decision(
@@ -3703,6 +3722,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         riskLevel: invocation.riskLevel,
         argumentsHash: invocation.argumentsHash ?? "",
         arguments: {},
+        argumentsUnknown: false,
       })) return false;
       if (input.filters.allowAny === true) return true;
       return Boolean(invocation.argumentsHash && allowedHashes.has(invocation.argumentsHash));
