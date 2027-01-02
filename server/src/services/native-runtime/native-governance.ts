@@ -242,12 +242,16 @@ export async function boardResponseWaitPresentsAnswer(input: {
   if (
     input.finalizationReasonCode !== "board_response_waiting" &&
     input.finalizationReasonCode !== "board_response_wait_superseded" &&
-    input.finalizationReasonCode !== "governed_response_waiting"
+    input.finalizationReasonCode !== "governed_response_waiting" &&
+    input.finalizationReasonCode !== "durable_dependency_blocker_bound"
   ) {
     return false;
   }
   if (!(await conversationTurnAnswered(input))) return false;
-  if (input.finalizationReasonCode === "governed_response_waiting") {
+  if (
+    input.finalizationReasonCode === "governed_response_waiting" ||
+    input.finalizationReasonCode === "durable_dependency_blocker_bound"
+  ) {
     return Boolean(
       await readNativeBoardResponseWaitOrigin(input.db, {
         companyId: input.companyId,
