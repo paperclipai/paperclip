@@ -196,6 +196,18 @@ To inspect server restart time and running commit metadata from the UI, enable
 Experimental**. When enabled, the account drawer shows a Server section fed by
 `/api/health` and refreshes it whenever the drawer opens.
 
+## Install From a Git Ref
+
+Use the managed git installer to build and install a branch, tag, or commit:
+
+```sh
+npx paperclipai install --repo <owner>/<repo> --ref <ref> --yes
+```
+
+This requires the development prerequisites, including Corepack and the native
+build toolchain. `--yes` explicitly consents to executing the selected repository's
+dependency and build scripts. Use a full commit SHA to pin the installation.
+
 ## One-Command Local Run
 
 For a first-time local install, you can bootstrap and run in one command:
