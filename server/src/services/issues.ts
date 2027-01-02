@@ -14965,7 +14965,11 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           const actorRun = await assertAgentRunWriteAllowed(tx, receiptExisting.companyId, {
             agentId: actorAgentId, runId: actorRunId, stopId: actorRunStopId, source: actorAuthSource,
           });
-          assertHandedOffRunTaskOwnership(actorRun, receiptExisting);
+          if (nextLabelIds !== undefined || blockedByIssueIds !== undefined || kvLabelsPatch !== undefined ||
+              patch.kvLabels !== undefined || patch.schemaBlocks !== undefined ||
+              Object.values(issueData).some(value => value !== undefined)) {
+            assertHandedOffRunTaskOwnership(actorRun, receiptExisting);
+          }
         }
         if (blockedByIssueIds !== undefined) {
           await assertOnboardingFirstTaskDependenciesAllowed(tx as Db, {
