@@ -1563,9 +1563,13 @@ it.each(["unsupported", "invalid cursor", "invalid proof"])("does not advance re
   }
 });
 
-it("closes the connection without a challenge after a relaunch hold was aborted", async () => {
+it.each(["before challenge", "after challenge", "during admission"])("closes an aborted relaunch without granting a lease (%s)", async timing => {
   const root = mkdtempSync(resolve(tmpdir(), "runner-relaunch-aborted-"));
-  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  const admit = vi.fn(async () => { hold.abort(); });
+  const core = new DurablePrpControlPlane({
+    stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest,
+    beforeAuthenticatedConnection: admit,
+  });
   const hold = core.holdCheckpointPersistenceForRun(identity.runId, { releaseOnAuthentication: true });
   const persist = vi.fn(async () => {});
   core.setCheckpointPersistence(persist);
@@ -1573,10 +1577,22 @@ it("closes the connection without a challenge after a relaunch hold was aborted"
     await core.start();
     const material = credentialMaterial(core.issueBootstrapTicket());
     const { socket, reader } = await upgradeSocket(core.connectUrl);
-    hold.abort();
+    if (timing === "before challenge") hold.abort();
     sendMaskedJson(socket, authHello(material.credentialId));
-    expect(await reader.next()).toBeNull();
-    expect(core.activeRunnerConnectionCount()).toBe(0);
+    const challenge = await reader.next();
+    if (timing === "before challenge") {
+      expect(challenge).toBeNull();
+    } else {
+      expect(challenge?.kind).toBe("auth_challenge");
+      if (timing === "after challenge") hold.abort();
+      const client = await answerChallenge(socket, reader, material, challenge!);
+      expect(client).toBeNull();
+    }
+    expect(admit).toHaveBeenCalledTimes(timing === "during admission" ? 1 : 0);
+    const state = core.capturePreClaimState();
+    expect(state.tickets[material.credentialId]!.usedAt).toBeNull();
+    expect(state.leases).toEqual({});
+    expect(core.isUnauthenticatedPreActivationState()).toBe(true);
     expect(persist).not.toHaveBeenCalled();
   } finally {
     hold.abort();
@@ -1585,7 +1601,7 @@ it("closes the connection without a challenge after a relaunch hold was aborted"
   }
 });
 
-it.each(["saved", "failed"])("challenges a held relaunch but waits for the checkpoint before welcoming the Runner (%s)", async outcome => {
+it.each(["saved", "failed", "suppressed"])("challenges a held relaunch but waits for the checkpoint before welcoming the Runner (%s)", async outcome => {
   const root = mkdtempSync(resolve(tmpdir(), "runner-relaunch-welcome-"));
   const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
   const hold = core.holdCheckpointPersistenceForRun(identity.runId, { releaseOnAuthentication: true });
@@ -1611,9 +1627,11 @@ it.each(["saved", "failed"])("challenges a held relaunch but waits for the check
     expect(core.activeRunnerConnectionCount()).toBe(1);
     await new Promise<void>(done => setImmediate(done));
     expect(welcomed).toBe(false);
+    if (outcome === "suppressed") hold.abort();
     release();
     const client = await connecting;
-    if (outcome === "failed") {
+    if (outcome !== "saved") {
+      expect(welcomed).toBe(false);
       expect(client).toBeNull();
       return;
     }
@@ -4440,6 +4458,15 @@ async function authenticate(
   sendMaskedJson(socket, hello);
   const challenge = await reader.next();
   if (challenge === null) return null;
+  return answerChallenge(socket, reader, material, challenge);
+}
+
+async function answerChallenge(
+  socket: Socket,
+  reader: ServerFrameReader,
+  material: ReturnType<typeof credentialMaterial>,
+  challenge: Record<string, unknown>,
+): Promise<AuthenticatedClient | null> {
   const challengePayload = challenge.payload as Record<string, unknown>;
   const serverProof = challengePayload.serverProof;
   if (typeof serverProof !== "string") throw new Error("Missing server proof.");

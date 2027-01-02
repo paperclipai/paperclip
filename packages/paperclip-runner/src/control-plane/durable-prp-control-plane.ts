@@ -4204,13 +4204,14 @@ export class DurablePrpControlPlane {
       });
       return;
     }
-    const challenge = connection.secureChannel === null && isRecord(frame) && frame.kind === "auth_challenge";
+    const kind = isRecord(frame) ? frame.kind : undefined;
+    const challenge = connection.secureChannel === null && kind === "auth_challenge";
     const checkpoint = this.#flushCheckpointStatus(challenge ? "auth_challenge" : "normal");
     let checkpointFailure: unknown = null;
     const sending = (this.#sendQueues.get(connection) ?? Promise.resolve())
       .then(() => checkpoint.catch(error => { checkpointFailure = error ?? new Error("checkpoint_failed"); throw error; }))
       .then((persisted) => {
-        if (!persisted && challenge) {
+        if (!persisted && (challenge || kind === "welcome")) {
           connection.close();
         } else if (persisted || this.#allowsSendWhenCheckpointSuppressed(frame)) {
           connection.sendJson(frame);
@@ -6099,6 +6100,8 @@ export class DurablePrpControlPlane {
     now: number,
   ): LiveAuthorization | null {
     if (pending.deadlineUnixMs <= now) return null;
+    // A relaunch can be aborted while the peer answers or while admission waits.
+    if (this.#suppressedCheckpointRuns.has(checkpointRunId(this.#store.state))) return null;
     const expected = pending.authorization;
     if (expected.kind === "bootstrap") {
       const ticket = this.#store.state.tickets[expected.credentialId];
