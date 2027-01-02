@@ -262,7 +262,7 @@ describe("durable Dot Runner integration", () => {
       try {
         await heldRead.waitForForward();
         expect(await client("paperclip_dot_operation_status", { assignmentId, requestId: readId })).toEqual({
-          status: "reserved", requestId: readId,
+          status: "reserved", assignmentId, requestId: readId, message: expect.stringContaining("paperclip_dot_operation_status"),
         });
       } finally {
         heldRead.release();
@@ -3489,6 +3489,19 @@ describe("durable Dot Runner integration", () => {
       else expect(inbox).not.toHaveProperty("pendingOffer");
       await expect(f.broker.operation(f.principal, assignmentId, requestId, "accept", {}))
         .resolves.toMatchObject({ status: "pending", requestId });
+      const unresolved = (state: "reserved" | "admitted") => ({
+        outcome: "completed",
+        result: { status: state, requestId, ...(provider === "grok_bot" ? {} : {
+          assignmentId, message: expect.stringMatching(new RegExp(`only paperclip_${prefix}_operation_status.*same assignmentId and requestId`)),
+        }) },
+      });
+      await expect(status()).resolves.toEqual(unresolved("reserved"));
+      const disconnect = await port.attach(async () => {}, undefined, true);
+      try {
+        await vi.waitFor(async () => expect(await status()).toEqual(unresolved("admitted")), { timeout: 4_000 });
+      } finally {
+        await disconnect();
+      }
       await port.settle({ sourceEventId: randomUUID(), payload: { requestId, binding: { ...f.snapshot, runId: run.id,
         normalizedSessionId: assignment.normalizedSessionId, turnId: assignment.turnId, assignmentRevision: assignment.revision },
         outcome: { status: "accepted" } } } as Parameters<typeof port.settle>[0]);
@@ -3525,7 +3538,7 @@ describe("durable Dot Runner integration", () => {
       } finally {
         unsubscribe();
       }
-      await expect(status()).resolves.toMatchObject({ result: { status: "accepted" } });
+      await expect(status()).resolves.toEqual({ outcome: "completed", result: { status: "accepted" } });
       expect(await receipts()).toEqual([{ requestId, observedAt: provider === "grok_bot" ? expect.any(Date) : null }]);
       expect(send).not.toHaveBeenCalled();
       await db.update(heartbeatRuns).set({ resultJson: stop }).where(eq(heartbeatRuns.id, run.id));

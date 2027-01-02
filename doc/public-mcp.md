@@ -64,6 +64,12 @@ to finish and use the same prompt. Check the reply or document in Paperclip.
 Stop withdraws Paperclip access to that run. Check Claude for any activity
 that may still be running outside Paperclip.
 
+If Duet stops after sending a report, stay in the same Duet conversation.
+Ask it to check the original operation in Paperclip and finish the same
+assignment if the report was accepted. If it already sent the finish
+request, ask it to check that request instead. If Duet cannot identify
+the request, do not resubmit it. Check the original task or chat.
+
 If you see **Claude Duet needs task access**, check who can read the task.
 Duet, the person who connected it and the person responsible for the run
 must all have access. Check their company membership and any project,

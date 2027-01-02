@@ -39,6 +39,7 @@ describe("Claude Duet pickup guidance", () => {
     const accepted = await pickup("running", "accepted");
     expect(accepted).toMatch(/already accepted/i);
     expect(accepted).toMatch(/do not.*repeat/i);
+    expect(accepted).toMatch(/report or finish.*paperclip_duet_operation_status.*original assignmentId and requestId/i);
   });
 
   it.each(["failed", "timed_out", "cancelled", "interrupted", "succeeded", "scheduled_retry"])(
