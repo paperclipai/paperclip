@@ -50,8 +50,17 @@ export type IssueSummariesPhase =
   | "navigation"
   | "blocker_attention";
 
+export type IssueCountPhase =
+  | "access"
+  | "candidates"
+  | "liveness"
+  | "blocker_attention"
+  | "search"
+  | "filter";
+
 export type IssueListPhaseDurations = ReadonlyArray<readonly [IssueListRoutePhase, number]>;
 export type IssueSummariesPhaseDurations = ReadonlyArray<readonly [IssueSummariesPhase, number]>;
+export type IssueCountPhaseDurations = ReadonlyArray<readonly [IssueCountPhase, number]>;
 
 // Closed, content-free span-attribute allowlist for issue-list and summary OTel spans.
 export type ObservedPhaseAttributes = Readonly<{
@@ -60,6 +69,7 @@ export type ObservedPhaseAttributes = Readonly<{
   "paperclip.issue_list.issue_count"?: number;
   "paperclip.issue_summaries.navigation"?: boolean;
   "paperclip.issue_summaries.id_count"?: number;
+  "paperclip.issue_count.has_search"?: boolean;
 }>;
 
 export function isIssueListOtelEnabled(): boolean {
@@ -224,6 +234,44 @@ export function createIssueSummariesTiming(options?: {
       return [
         `paperclip_summaries;dur=${(performance.now() - start).toFixed(1)}`,
         ...[...durations].map(([phase, duration]) => `summaries_${phase};dur=${duration.toFixed(1)}`),
+      ].join(", ");
+    },
+  };
+}
+
+export function createIssueCountTiming(options?: { hasSearch?: boolean }) {
+  const start = performance.now();
+  const durations = new Map<IssueCountPhase, number>();
+  const baseAttributes: ObservedPhaseAttributes | undefined =
+    options?.hasSearch !== undefined
+      ? { "paperclip.issue_count.has_search": options.hasSearch }
+      : undefined;
+
+  const time = <T>(phase: IssueCountPhase, read: () => Promise<T>): Promise<T> =>
+    runObservedPhase(
+      `issue.count.${phase}`,
+      async () => {
+        const phaseStart = performance.now();
+        try {
+          return await read();
+        } finally {
+          durations.set(phase, (durations.get(phase) ?? 0) + performance.now() - phaseStart);
+        }
+      },
+      baseAttributes,
+    );
+
+  return {
+    time,
+    phases(): IssueCountPhaseDurations {
+      return [...durations];
+    },
+    header(shared: IssueCountPhaseDurations = []) {
+      const reported = new Map(shared);
+      for (const [phase, duration] of durations) reported.set(phase, duration);
+      return [
+        `paperclip_issues_count;dur=${(performance.now() - start).toFixed(1)}`,
+        ...[...reported].map(([phase, duration]) => `issues_count_${phase};dur=${duration.toFixed(1)}`),
       ].join(", ");
     },
   };

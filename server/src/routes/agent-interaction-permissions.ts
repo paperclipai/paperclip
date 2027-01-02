@@ -5,6 +5,7 @@ import { isUuidLike, updateAgentInteractionPermissionsSchema } from "@paperclipa
 import { badRequest, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { readAgentInteractionPermissions, updateAgentInteractionPermissions } from "../services/agent-interaction-permissions.js";
+import { canActorReadPrivateAgent } from "../services/agent-privacy.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, hasCompanyAccess } from "./authz.js";
 
 export function agentInteractionPermissionRoutes(db: Db) {
@@ -12,9 +13,21 @@ export function agentInteractionPermissionRoutes(db: Db) {
   async function target(req: Request) {
     const id = req.params.id as string;
     if (!isUuidLike(id)) throw badRequest("Agent ID must be a UUID");
-    const [agent] = await db.select({ id: agents.id, companyId: agents.companyId }).from(agents).where(eq(agents.id, id));
+    const [agent] = await db
+      .select({
+        id: agents.id,
+        companyId: agents.companyId,
+        visibility: agents.visibility,
+        privacyOwnerUserId: agents.privacyOwnerUserId,
+        ownerTeamId: agents.ownerTeamId,
+      })
+      .from(agents)
+      .where(eq(agents.id, id));
     if (!agent || !hasCompanyAccess(req, agent.companyId)) throw notFound("Agent not found");
     assertCompanyAccess(req, agent.companyId);
+    if (agent.visibility === "private" && !(await canActorReadPrivateAgent(db, req.actor, agent))) {
+      throw notFound("Agent not found");
+    }
     return agent;
   }
   router.get("/agents/:id/interaction-permissions", async (req, res) => {

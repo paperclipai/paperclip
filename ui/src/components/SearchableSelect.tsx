@@ -13,6 +13,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { fuzzyTextMatchesQuery, normalizeSearchText, scoreFuzzyTextFields } from "@/lib/searchable-select";
 import { cn } from "@/lib/utils";
 import { useMobileEntityPickerViewportStyle } from "@/hooks/useMobileEntityPickerViewportStyle";
+import { usePortalScrollUnlock } from "./ProjectIconColorPicker";
 
 export interface SearchableSelectOption<TValue extends string = string> {
   key: string;
@@ -124,6 +125,7 @@ export function SearchableSelect<
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const mobileViewportStyle = useMobileEntityPickerViewportStyle();
+  const listScrollUnlockRef = usePortalScrollUnlock<HTMLDivElement>();
   const pointerFocusRef = useRef(false);
   const suppressNextTriggerFocusRef = useRef(false);
 
@@ -285,6 +287,7 @@ export function SearchableSelect<
             placeholder={searchPlaceholder}
           />
           <CommandList
+            ref={listScrollUnlockRef}
             className="overscroll-contain touch-pan-y"
             onWheelCapture={(event) => {
               if (event.currentTarget.scrollHeight > event.currentTarget.clientHeight) {

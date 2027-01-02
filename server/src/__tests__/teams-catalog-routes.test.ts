@@ -9,6 +9,7 @@ const mockAgentService = vi.hoisted(() => ({
 const mockAccessService = vi.hoisted(() => ({
   canUser: vi.fn(),
   hasPermission: vi.fn(),
+  decide: vi.fn(),
 }));
 
 const mockTeamsCatalogService = vi.hoisted(() => ({
@@ -88,6 +89,12 @@ describe("teams catalog routes", () => {
     vi.clearAllMocks();
     mockAccessService.canUser.mockResolvedValue(true);
     mockAccessService.hasPermission.mockResolvedValue(false);
+    mockAccessService.decide.mockResolvedValue({
+      allowed: true,
+      action: "agents:create",
+      reason: "allow_test",
+      explanation: "Allowed by test mock.",
+    });
     mockAgentService.getById.mockResolvedValue({
       id: "agent-1",
       companyId,
@@ -307,12 +314,12 @@ describe("teams catalog routes", () => {
   });
 
   it("blocks same-company agents without management permission from installing catalog teams", async () => {
-    mockAgentService.getById.mockResolvedValue({
-      id: "agent-1",
-      companyId,
-      permissions: {},
+    mockAccessService.decide.mockResolvedValue({
+      allowed: false,
+      action: "agents:create",
+      reason: "deny_missing_grant",
+      explanation: "Missing permission: agents:create.",
     });
-    mockAccessService.hasPermission.mockResolvedValue(false);
     const app = await createApp({
       type: "agent",
       agentId: "agent-1",

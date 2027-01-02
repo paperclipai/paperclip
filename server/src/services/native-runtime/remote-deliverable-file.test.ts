@@ -5,7 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
-import { MAX_REMOTE_DELIVERABLE_BYTES, readVerifiedRemoteWorkspaceFile } from "./remote-deliverable-file.js";
+import {
+  defaultRemoteStreamChunkBytes,
+  MAX_REMOTE_DELIVERABLE_BYTES,
+  readRemoteWorkspaceApiFile,
+  readVerifiedRemoteWorkspaceFile,
+  streamRemoteWorkspaceFileToTemp,
+} from "./remote-deliverable-file.js";
 
 const digest = (body: Buffer) => createHash("sha256").update(body).digest("hex");
 const image = "node:24-bookworm-slim";
@@ -209,4 +215,119 @@ describe.skipIf(!hasLinuxNode)("remote deliverable real Linux descriptor reads",
     const result = await readVerifiedRemoteWorkspaceFile({ runner, workspaceRoot, contentRef: "maximum.bin", byteSize: maximum.length, sha256: digest(maximum) });
     expect(result.equals(maximum)).toBe(true);
   }, 20_000);
+});
+
+describe("streamRemoteWorkspaceFileToTemp and readRemoteWorkspaceApiFile", () => {
+  let root: string;
+  let workspaceRoot: string;
+  let localNodeRunner: Pick<CommandManagedRuntimeRunner, "execute">;
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), "paperclip-remote-stream-"));
+    workspaceRoot = join(root, "workspace");
+    await mkdir(join(workspaceRoot, "clips"), { recursive: true });
+    localNodeRunner = {
+      execute: vi.fn(async (input) => {
+        return await new Promise<Awaited<ReturnType<CommandManagedRuntimeRunner["execute"]>>>((resolve) => {
+          execFile(
+            process.execPath,
+            input.args ?? [],
+            {
+              encoding: "utf8",
+              timeout: input.timeoutMs,
+              maxBuffer: 16 * 1024 * 1024,
+              env: { ...process.env, NODE_OPTIONS: "", NODE_PATH: "" },
+            },
+            (error, stdout, stderr) =>
+              resolve({
+                pid: null,
+                startedAt: new Date().toISOString(),
+                exitCode: error ? 1 : 0,
+                signal: null,
+                timedOut: Boolean(error?.killed),
+                stdout,
+                stderr,
+              }),
+          );
+        });
+      }),
+    };
+  });
+
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it("sizes default remote chunks to fit inside the SSH output limit even when MAX_ATTACHMENT_BYTES is small", () => {
+    const oneMiB = 1024 * 1024;
+    const chunk = defaultRemoteStreamChunkBytes(1024 * 1024 * 1024, oneMiB);
+    const encodedWithHeader = 4 * Math.ceil(chunk / 3) + 512;
+    const sshLimit = 4 * Math.ceil(oneMiB / 3);
+    expect(encodedWithHeader).toBeLessThanOrEqual(sshLimit);
+    expect(chunk).toBeGreaterThan(oneMiB - 2048);
+  });
+
+  it("streams multi-chunk remote workspace files to a temp file and accepts workspace-internal absolute paths", async () => {
+    const payload = Buffer.alloc(3500, 0);
+    for (let i = 0; i < payload.length; i++) payload[i] = i % 251;
+    const absPath = join(workspaceRoot, "clips", "demo.mp4");
+    await writeFile(absPath, payload);
+
+    const streamed = await streamRemoteWorkspaceFileToTemp({
+      runner: localNodeRunner,
+      workspaceRoot,
+      filePath: absPath,
+      maxBytes: 10_000,
+      chunkBytes: 1024,
+    });
+    try {
+      expect(streamed.filename).toBe("demo.mp4");
+      expect(streamed.byteSize).toBe(payload.length);
+      expect(streamed.sha256).toBe(digest(payload));
+      expect((await readFile(streamed.filePath)).equals(payload)).toBe(true);
+      expect(localNodeRunner.execute).toHaveBeenCalledTimes(4);
+    } finally {
+      await streamed.cleanup();
+    }
+
+    const apiBytes = await readRemoteWorkspaceApiFile({
+      runner: localNodeRunner,
+      workspaceRoot,
+      filePath: "clips/demo.mp4",
+      maxBytes: 10_000,
+    });
+    expect(apiBytes.equals(payload)).toBe(true);
+  });
+
+  it("rejects escapes, symlinks, missing, empty, and oversized remote files with structured codes", async () => {
+    const outside = join(root, "secret.txt");
+    await writeFile(outside, "top-secret");
+    await symlink(outside, join(workspaceRoot, "escape-link.png"));
+    await writeFile(join(workspaceRoot, "empty.png"), Buffer.alloc(0));
+    await writeFile(join(workspaceRoot, "big.mp4"), Buffer.alloc(2048, 7));
+
+    await expect(
+      streamRemoteWorkspaceFileToTemp({ runner: localNodeRunner, workspaceRoot, filePath: "../secret.txt", maxBytes: 10_000 }),
+    ).rejects.toMatchObject({ status: 400, details: { code: "remote_workspace_file_path_denied" } });
+
+    await expect(
+      streamRemoteWorkspaceFileToTemp({ runner: localNodeRunner, workspaceRoot, filePath: outside, maxBytes: 10_000 }),
+    ).rejects.toMatchObject({ status: 400, details: { code: "remote_workspace_file_path_denied" } });
+
+    await expect(
+      streamRemoteWorkspaceFileToTemp({ runner: localNodeRunner, workspaceRoot, filePath: "escape-link.png", maxBytes: 10_000 }),
+    ).rejects.toMatchObject({ status: 400, details: { code: "remote_workspace_file_symlink_denied" } });
+
+    await expect(
+      streamRemoteWorkspaceFileToTemp({ runner: localNodeRunner, workspaceRoot, filePath: "does-not-exist.png", maxBytes: 10_000 }),
+    ).rejects.toMatchObject({ status: 400, details: { code: "remote_workspace_file_missing" } });
+
+    await expect(
+      streamRemoteWorkspaceFileToTemp({ runner: localNodeRunner, workspaceRoot, filePath: "empty.png", maxBytes: 10_000 }),
+    ).rejects.toMatchObject({ status: 422, details: { code: "remote_workspace_file_empty" } });
+
+    await expect(
+      streamRemoteWorkspaceFileToTemp({ runner: localNodeRunner, workspaceRoot, filePath: "big.mp4", maxBytes: 1024 }),
+    ).rejects.toMatchObject({ status: 422, details: { code: "remote_workspace_file_too_large" } });
+  });
 });

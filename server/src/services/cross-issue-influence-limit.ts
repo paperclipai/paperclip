@@ -1,9 +1,11 @@
-import { and, count, eq } from "drizzle-orm";
+import { and, count, eq, is } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { activityLog, heartbeatRuns } from "@paperclipai/db";
 import { isUuidLike, issueWriteDenialResponse } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { logger } from "../middleware/logger.js";
+import { retryDeadlockVictim } from "./transient-lock-contention.js";
 
 export const CROSS_ISSUE_INFLUENCE_LIMIT = 20;
 export const CROSS_ISSUE_INFLUENCE_ENFORCE_AT = new Date("2026-08-11T00:00:00.000Z");
@@ -89,7 +91,7 @@ export async function observeCrossIssueInfluence(
   // database can turn an untrusted identifier into a PostgreSQL cast error.
   if (!isUuidLike(input.runId)) throw crossIssueInfluenceRunContextError();
 
-  return db.transaction(async (tx) => {
+  const observe = () => db.transaction(async (tx) => {
     const run = await tx
       .select({
         id: heartbeatRuns.id,
@@ -186,6 +188,8 @@ export async function observeCrossIssueInfluence(
 
     return decision;
   });
+  if (is(db, PgTransaction)) return observe();
+  return retryDeadlockVictim(observe);
 }
 
 export function crossIssueInfluenceLimitError(

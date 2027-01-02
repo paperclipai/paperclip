@@ -195,4 +195,19 @@ describe.skipIf(!support.supported)("withDedicatedDbConnection connection reuse"
     for (let i = 0; i < 10; i++) reused.add((await withDedicatedDbConnection(db, session)).pid);
     expect([...reused].every(pid => pid === outer.pid || pid === inner.pid)).toBe(true);
   });
+
+  it("never retains idle dedicated connections past dedicatedConnectionMax even when below DEDICATED_CONNECTION_IDLE_MAX", async () => {
+    const db = createDb(temporary.connectionString, {
+      maxConnections: 2,
+      dedicatedConnectionMax: 1,
+    });
+    owners.push(db);
+    const [outer, inner] = await withDedicatedDbConnection(db, async dedicated => {
+      const mine = await session(dedicated);
+      const nested = await withDedicatedDbConnection(dedicated, session);
+      return [mine, nested];
+    });
+    expect(inner.pid).not.toBe(outer.pid);
+    expect(await eventually(openDedicatedSessions, rows => rows.length <= 1)).toHaveLength(1);
+  });
 });

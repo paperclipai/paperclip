@@ -1,5 +1,5 @@
 import { HttpError } from "../../errors.js";
-import { redactSensitiveText } from "../../redaction.js";
+import { redactConnectorResponseValue } from "../../redaction.js";
 
 export type GovernedRestRequest = (url: string, init: RequestInit) => Promise<Response>;
 
@@ -18,6 +18,26 @@ export interface GovernedRestErrors {
   };
   invalidResponse: { code: string; message: string };
   httpError: (status: number) => HttpError;
+}
+
+/**
+ * The provider refused the connection's credential (HTTP 401 or 403). The
+ * provider adapter still owns the code and message; this marker lets shared
+ * callers, such as the connection health check, treat the refusal as a
+ * customer setup problem rather than a Paperclip fault.
+ */
+export function isUpstreamCredentialRejection(error: unknown): boolean {
+  if (!(error instanceof HttpError)) return false;
+  const details = error.details;
+  return Boolean(details && typeof details === "object" && (details as Record<string, unknown>).upstreamCredentialRejected === true);
+}
+
+function markUpstreamCredentialRejection(error: HttpError): HttpError {
+  const details = error.details && typeof error.details === "object" && !Array.isArray(error.details)
+    ? error.details as Record<string, unknown>
+    : {};
+  error.details = { ...details, upstreamCredentialRejected: true };
+  return error;
 }
 
 export interface GovernedRestTransportOptions {
@@ -60,20 +80,12 @@ export function extractBearerAuthorization(
 }
 
 export function redactorFor(token: string) {
-  function sanitize(value: unknown): unknown {
-    if (typeof value === "string") return redactSensitiveText(value.split(token).join("[REDACTED]"));
-    if (Array.isArray(value)) return value.map(sanitize);
-    if (value && typeof value === "object") {
-      return Object.fromEntries(
-        Object.entries(value).map(([key, item]) => [
-          redactSensitiveText(key.split(token).join("[REDACTED]")),
-          sanitize(item),
-        ]),
-      );
-    }
-    return value;
-  }
-  return sanitize;
+  return function sanitize(value: unknown): unknown {
+    return redactConnectorResponseValue(value, token, {
+      stripSecretFromKeys: true,
+      redactKeys: true,
+    });
+  };
 }
 
 export function createGovernedRestTransport(options: GovernedRestTransportOptions) {
@@ -211,7 +223,10 @@ export function createGovernedRestTransport(options: GovernedRestTransportOption
           code: errors.outcomeUnknown.code,
         });
       }
-      throw errors.httpError(response.status);
+      const failure = errors.httpError(response.status);
+      throw response.status === 401 || response.status === 403
+        ? markUpstreamCredentialRejection(failure)
+        : failure;
     }
 
     if (response.status === 204 || !response.body) {

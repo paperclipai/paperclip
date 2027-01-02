@@ -45,12 +45,26 @@ struct State {
     revision: u64,
     armed: bool,
     pending: Option<PolledEvent>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    notify_after_ack: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     write_intent: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     silent: bool,
+}
+
+impl State {
+    fn queue_update(&mut self) -> Result<(), DurableRunnerError> {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .filter(|n| *n <= MAX_REVISION)
+            .ok_or_else(|| observer_error("revision exhausted"))?;
+        self.pending = Some(update_event(&self.provider, self.revision));
+        Ok(())
+    }
 }
 
 pub(crate) struct CredentialObserver {
@@ -125,9 +139,10 @@ impl CredentialObserver {
             || state.write_intent.as_ref().is_some_and(|digest| {
                 state.provider != "antigravity"
                     || state.host_file.is_none()
-                    || state.pending.is_some()
                     || !valid_digest(digest)
             })
+            || (state.notify_after_ack
+                && (state.provider != "antigravity" || state.pending.is_none()))
             || state.revision > MAX_REVISION
             || state
                 .snapshot
@@ -189,6 +204,15 @@ impl CredentialObserver {
         &mut self,
         payload: &Value,
         host_file: Option<PathBuf>,
+    ) -> Result<(), DurableRunnerError> {
+        self.configure_with_host_file_and_env(payload, host_file, |name| std::env::var(name).ok())
+    }
+
+    pub(crate) fn configure_with_host_file_and_env(
+        &mut self,
+        payload: &Value,
+        host_file: Option<PathBuf>,
+        env_var: impl Fn(&str) -> Option<String>,
     ) -> Result<(), DurableRunnerError> {
         let observe = payload.get("observeCredentials") == Some(&Value::Bool(true));
         if !observe && host_file.is_none() {
@@ -255,12 +279,12 @@ impl CredentialObserver {
                         .ok()
                         .map(|(bytes, _)| bytes)
                 } else if name == "grok" || name == "antigravity" {
-                    std::env::var(if name == "grok" {
+                    env_var(if name == "grok" {
                         "PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET"
                     } else {
                         "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET"
                     })
-                    .ok()
+                    .filter(|value| !value.trim().is_empty())
                     .map(String::into_bytes)
                 } else {
                     None
@@ -278,19 +302,27 @@ impl CredentialObserver {
             }
             return Ok(());
         }
-        let snapshot = seed
-            .as_ref()
-            .and_then(|bytes| parse_snapshot(name, bytes))
-            .or_else(|| {
-                if name == "antigravity" {
-                    None
-                } else {
-                    read_snapshot(name, &path)
-                }
-            });
+        let env_seeded = host_file.is_none() && seed.is_some();
+        let parsed_seed = seed.as_ref().and_then(|bytes| parse_snapshot(name, bytes));
         if let Some(bytes) = seed.as_mut() {
             bytes.fill(0);
         }
+        if env_seeded && parsed_seed.is_none() {
+            return Err(observer_error(if name == "antigravity" {
+                "invalid Google credential seed"
+            } else if name == "grok" {
+                "invalid Grok credential seed"
+            } else {
+                "invalid credential seed"
+            }));
+        }
+        let snapshot = parsed_seed.or_else(|| {
+            if name == "antigravity" {
+                None
+            } else {
+                read_snapshot(name, &path)
+            }
+        });
         if name == "antigravity" && snapshot.is_none() {
             return Err(observer_error("invalid Google credential seed"));
         }
@@ -303,6 +335,7 @@ impl CredentialObserver {
             revision: 0,
             armed: false,
             pending: None,
+            notify_after_ack: false,
             write_intent: None,
             host_file,
             silent: !observe,
@@ -393,12 +426,7 @@ impl CredentialObserver {
         }
         let mut next = state.clone();
         if next.snapshot.is_some() {
-            next.revision = next
-                .revision
-                .checked_add(1)
-                .filter(|n| *n <= MAX_REVISION)
-                .ok_or_else(|| observer_error("revision exhausted"))?;
-            next.pending = Some(update_event(&next.provider, next.revision));
+            next.queue_update()?;
         }
         next.snapshot = Some(snapshot);
         self.save(&next)?;
@@ -407,17 +435,15 @@ impl CredentialObserver {
     }
 
     fn poll_antigravity(&mut self) -> Result<(), DurableRunnerError> {
-        let state = self.state.clone().expect("configured observer");
-        if state.pending.is_some() {
-            return Ok(());
-        }
+        let mut state = self.state.clone().expect("configured observer");
         if let (Some(intent), Some(file)) = (&state.write_intent, &state.host_file) {
             let (mut bytes, _) = credential_write_back::read_host_credential(file)
                 .map_err(|_| observer_error("cannot recover the bound Google credential"))?;
             let host = parse_snapshot("antigravity", &bytes);
             bytes.fill(0);
             if let Some(host) = host.filter(|host| &host.fingerprint == intent) {
-                return self.finish_antigravity_rotation(state, host);
+                self.finish_antigravity_rotation(state, host)?;
+                state = self.state.clone().expect("recovered observer");
             }
         }
         let acp = state
@@ -493,13 +519,11 @@ impl CredentialObserver {
         mut next: State,
         snapshot: Snapshot,
     ) -> Result<(), DurableRunnerError> {
-        if !next.silent {
-            next.revision = next
-                .revision
-                .checked_add(1)
-                .filter(|n| *n <= MAX_REVISION)
-                .ok_or_else(|| observer_error("revision exhausted"))?;
-            next.pending = Some(update_event(&next.provider, next.revision));
+        if next.pending.is_some() {
+            // The published event stays immutable until acknowledged. The file can advance now.
+            next.notify_after_ack = true;
+        } else if !next.silent {
+            next.queue_update()?;
         }
         next.write_intent = None;
         next.snapshot = Some(snapshot);
@@ -572,6 +596,10 @@ impl CredentialObserver {
         }
         let mut next = self.state.clone().expect("pending observer");
         next.pending = None;
+        if next.notify_after_ack {
+            next.queue_update()?;
+            next.notify_after_ack = false;
+        }
         self.save(&next)?;
         self.state = Some(next);
         self.dirty.store(true, Ordering::Relaxed);
@@ -733,7 +761,7 @@ fn host_credential_file() -> Result<Option<PathBuf>, DurableRunnerError> {
 fn parse_host_credential_file(
     value: Option<std::ffi::OsString>,
 ) -> Result<Option<PathBuf>, DurableRunnerError> {
-    let Some(path) = value.filter(|value| !value.is_empty()) else {
+    let Some(path) = value.filter(|value| !value.to_string_lossy().trim().is_empty()) else {
         return Ok(None);
     };
     let path = PathBuf::from(path);

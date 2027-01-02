@@ -107,7 +107,6 @@ describe("PropertiesPanel layout row fitting", () => {
     mockSandbox.enabled = false;
     mockInstanceSettingsApi.getExperimental.mockResolvedValue({
       enableStreamlinedUi: true,
-      enableClassicTaskInterface: false,
     });
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   });
@@ -127,6 +126,27 @@ describe("PropertiesPanel layout row fitting", () => {
     vi.clearAllMocks();
     vi.restoreAllMocks();
     document.documentElement.style.removeProperty("--sz-420px");
+  });
+
+  it("waits to maximize until the hidden page is shown", async () => {
+    const resized: Array<() => void> = [];
+    globalThis.ResizeObserver = class {
+      constructor(callback: () => void) { resized.push(callback); }
+      observe() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    let isShown = false;
+    Element.prototype.checkVisibility = () => isShown;
+    try {
+      mockPanelState.panelMaximizeRequested = true;
+      await renderPanel();
+      expect(mockClearPanelMaximizeRequest).not.toHaveBeenCalled();
+      isShown = true;
+      await act(async () => resized.forEach((notify) => notify()));
+      expect(mockClearPanelMaximizeRequest).toHaveBeenCalled();
+    } finally {
+      delete (Element.prototype as Partial<Element>).checkVisibility;
+    }
   });
 
   it("fits the pane to its layout row so it is never clipped at the right edge", async () => {
@@ -275,5 +295,16 @@ describe("PropertiesPanel layout row fitting", () => {
     await renderPanel({ taskDetailLayout: true, inLayoutRow: false });
     const aside = container.querySelector("aside")!;
     expect(aside.style.width).toBe("344px");
+  });
+
+  it("renders a bottom separator line on the right-pane tab header matching the left header", async () => {
+    for (const taskDetailLayout of [true, false]) {
+      await renderPanel({ taskDetailLayout, inLayoutRow: true });
+      const header = container.querySelector("aside header");
+      expect(header).not.toBeNull();
+      expect(header?.className).toContain("h-(--side-panel-header-height)");
+      expect(header?.className).toContain("border-b");
+      expect(header?.className).toContain("border-border");
+    }
   });
 });

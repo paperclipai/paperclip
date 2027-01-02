@@ -72,7 +72,7 @@ async function withinLifecycleDeadline<T>(deadlineAt: number, code: string, oper
 }
 
 export function journeyFailure(error: unknown): { outcome: Exclude<JourneyOutcome, "passed">; code: string } {
-  if (error instanceof JourneyError) return error;
+  if (error instanceof JourneyError) return { outcome: error.outcome, code: error.code };
   const candidate = error as { outcome?: string; code?: string } | null;
   if (candidate && ["failed", "blocked", "unsupported"].includes(candidate.outcome ?? "") && /^[a-z][a-z0-9_-]{0,100}$/.test(candidate.code ?? "")) {
     return { outcome: candidate.outcome as Exclude<JourneyOutcome, "passed">, code: candidate.code! };
@@ -177,6 +177,8 @@ export async function launchProductJourneys(args: string[], repositoryRoot: stri
     "clarification-evidence.ts",
     "../question-resume-ui.ts",
     "../question-resume-scoring.ts",
+    "../../../server/src/services/question-interaction-answers.ts",
+    "../../../packages/shared/src/validators/issue.ts",
     "../runtime-question-readiness.ts",
     "../chat-flow.ts",
     "chat-continuity-flow.ts",
@@ -356,6 +358,9 @@ export async function launchProductJourneys(args: string[], repositoryRoot: stri
         await captureProductScreenshot(ready.page, ready.api.origin, path.join(evidenceDir, `${id}.png`), deadlineAt);
         result.screenshots = [{ id, label: productJourneys.find(j => j.id === id)!.label, file: `${id}.png` }];
       } catch (error) {
+        if (error instanceof JourneyError) {
+          await error.retainFailure?.(path.join(outputDir, "private-stories", id)).catch(() => undefined);
+        }
         if (id === "hire-delegate-reuse" && phase === "setup") {
           await retainHireRequestFailure(path.join(outputDir, "private-stories", id), error);
         }

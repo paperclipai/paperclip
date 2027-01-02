@@ -1,7 +1,4 @@
 import { randomUUID } from "node:crypto";
-import os from "node:os";
-import path from "node:path";
-import { promises as fs } from "node:fs";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -37,7 +34,6 @@ describeEmbeddedPostgres("companySkillService skill test runs", () => {
   let db!: ReturnType<typeof createDb>;
   let svc!: ReturnType<typeof companySkillService>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
-  const cleanupDirs = new Set<string>();
 
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-company-skill-test-runs-");
@@ -57,8 +53,6 @@ describeEmbeddedPostgres("companySkillService skill test runs", () => {
     await db.delete(agents);
     await db.delete(companySkills);
     await db.delete(companies);
-    await Promise.all(Array.from(cleanupDirs, (dir) => fs.rm(dir, { recursive: true, force: true })));
-    cleanupDirs.clear();
   });
 
   afterAll(async () => {
@@ -67,11 +61,7 @@ describeEmbeddedPostgres("companySkillService skill test runs", () => {
 
   async function seedSkillAndAgent() {
     const companyId = randomUUID();
-    const skillId = randomUUID();
     const agentId = randomUUID();
-    const skillDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-skill-test-run-"));
-    cleanupDirs.add(skillDir);
-    await fs.writeFile(path.join(skillDir, "SKILL.md"), "# Review Skill\n", "utf8");
     await db.insert(companies).values({
       id: companyId,
       name: "Paperclip",
@@ -85,24 +75,14 @@ describeEmbeddedPostgres("companySkillService skill test runs", () => {
       role: "engineer",
       status: "idle",
       adapterType: "codex_local",
-      adapterConfig: { model: "gpt-5.4" },
+      adapterConfig: {
+        model: "gpt-5.4",
+        paperclipSkillSync: { desiredSkills: [`company/${companyId}/review`] },
+        instructionsFilePath: "/tmp/AGENTS.md",
+      },
     });
-    await db.insert(companySkills).values({
-      id: skillId,
-      companyId,
-      key: `company/${companyId}/review`,
-      slug: "review",
-      name: "Review Skill",
-      description: null,
-      markdown: "# Review Skill\n",
-      sourceType: "local_path",
-      sourceLocator: skillDir,
-      trustLevel: "markdown_only",
-      compatibility: "compatible",
-      fileInventory: [{ path: "SKILL.md", kind: "skill" }],
-      metadata: { sourceKind: "managed_local" },
-    });
-    return { companyId, skillId, agentId };
+    const skill = await svc.createLocalSkill(companyId, { name: "Review Skill", slug: "review", markdown: "# Review Skill\n" });
+    return { companyId, skillId: skill.id, agentId, versionId: skill.currentVersionId };
   }
 
   const runDeps = (companyId: string) => ({
@@ -381,6 +361,8 @@ describeEmbeddedPostgres("companySkillService skill test runs", () => {
       runDeps(companyId),
     );
     const pinnedVersionId = first.skillVersionId;
+    const edited = await svc.updateFile(companyId, skillId, "SKILL.md", "# Revised skill");
+    expect(edited.versionId).not.toBe(pinnedVersionId);
 
     const reRun = await svc.createTestRun(
       companyId,
@@ -401,6 +383,20 @@ describeEmbeddedPostgres("companySkillService skill test runs", () => {
         runDeps(companyId),
       ),
     ).rejects.toThrow(/skill version not found/i);
+  });
+
+  it("requires a published version and never snapshots a linked directory for a test run", async () => {
+    const { companyId, skillId, agentId, versionId } = await seedSkillAndAgent();
+    await db.update(companySkills).set({ sourceType: "local_path", sourceLocator: "/missing-linked-folder",
+      metadata: { sourceKind: "local_path" } }).where(eq(companySkills.id, skillId));
+    const run = () => svc.createTestRun(companyId, skillId, { content: "try it", agentId }, null, runDeps(companyId));
+    expect((await run()).skillVersionId).toBe(versionId);
+    await db.update(companySkills).set({ metadata: { missingSource: { reason: "local_source_missing" } } })
+      .where(eq(companySkills.id, skillId));
+    await expect(run()).rejects.toThrow("skill is unavailable");
+    await db.update(companySkills).set({ currentVersionId: null, metadata: {} }).where(eq(companySkills.id, skillId));
+    await expect(run()).rejects.toThrow("no committed version");
+    expect(await svc.listVersions(companyId, skillId)).toHaveLength(1);
   });
 
   it("ignores superseded test harness issue transitions", async () => {
@@ -468,48 +464,7 @@ describeEmbeddedPostgres("companySkillService skill test runs", () => {
   });
 
   it("snapshots output and keeps run history after harness issue retention", async () => {
-    const companyId = randomUUID();
-    const skillId = randomUUID();
-    const agentId = randomUUID();
-    const skillDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-skill-test-run-"));
-    cleanupDirs.add(skillDir);
-    await fs.writeFile(path.join(skillDir, "SKILL.md"), "# Review Skill\n", "utf8");
-
-    await db.insert(companies).values({
-      id: companyId,
-      name: "Paperclip",
-      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
-      requireBoardApprovalForNewAgents: false,
-    });
-    await db.insert(agents).values({
-      id: agentId,
-      companyId,
-      name: "Tester",
-      role: "engineer",
-      status: "idle",
-      adapterType: "codex_local",
-      adapterConfig: {
-        model: "gpt-5.4",
-        paperclipSkillSync: { desiredSkills: [`company/${companyId}/review`] },
-        instructionsFilePath: "/tmp/AGENTS.md",
-      },
-    });
-    await db.insert(companySkills).values({
-      id: skillId,
-      companyId,
-      key: `company/${companyId}/review`,
-      slug: "review",
-      name: "Review Skill",
-      description: null,
-      markdown: "# Review Skill\n",
-      sourceType: "local_path",
-      sourceLocator: skillDir,
-      trustLevel: "markdown_only",
-      compatibility: "compatible",
-      fileInventory: [{ path: "SKILL.md", kind: "skill" }],
-      metadata: { sourceKind: "managed_local" },
-    });
-
+    const { companyId, skillId, agentId } = await seedSkillAndAgent();
     const input = await svc.createTestInput(companyId, skillId, {
       name: "cases/simple",
       content: "Try the review skill",

@@ -11,11 +11,15 @@ function respond(status: number, body: unknown = "") {
   return vi.fn().mockResolvedValue(new Response(typeof body === "string" ? body : JSON.stringify(body), { status }));
 }
 
-async function failure(request: typeof fetch, provider: Parameters<typeof validateAiApiKey>[0] = "anthropic") {
-  const error = await validateAiApiKey(provider, KEY, request).then(() => null, (thrown: unknown) => thrown);
+async function failure(
+  request: typeof fetch,
+  provider: Parameters<typeof validateAiApiKey>[0] = "anthropic",
+  options?: Parameters<typeof validateAiApiKey>[3],
+) {
+  const error = await validateAiApiKey(provider, KEY, request, options).then(() => null, (thrown: unknown) => thrown);
   expect(error).not.toBeNull();
-  const { status, message, details } = error as { status: number; message: string; details: { code: string } };
-  return { status, message, code: details.code };
+  const { status, message, details } = error as { status: number; message: string; details: { code: string; reason?: string } };
+  return { status, message, code: details.code, ...(details.reason ? { reason: details.reason } : {}) };
 }
 
 describe("validateAiApiKey", () => {
@@ -99,5 +103,125 @@ describe("validateAiApiKey", () => {
     expect(unreachable.code).toBe("ai_connection_provider_unreachable");
 
     expect(warn.mock.calls.map(([fields]) => fields.networkError)).toEqual(["timeout", "ENOTFOUND"]);
+  });
+
+  it("classifies Boundless 402 budget errors with actionable Team vs Member key guidance", async () => {
+    const teamEmpty = await failure(
+      respond(402, { error: { type: "budget_exceeded", code: "member_credits_exhausted", message: "Team credits empty" } }),
+      "boundless",
+    );
+    expect(teamEmpty).toMatchObject({
+      status: 422,
+      code: "ai_connection_billing_required",
+      reason: "boundless_team_credits_empty",
+    });
+    expect(teamEmpty.message).toMatch(/Team keys/i);
+    expect(teamEmpty.message).toMatch(/Member key/i);
+
+    const keyCap = await failure(
+      respond(402, { error: { type: "budget_exceeded", code: "key_budget_exhausted", message: "Key cap hit" } }),
+      "boundless",
+    );
+    expect(keyCap).toMatchObject({
+      status: 422,
+      code: "ai_connection_billing_required",
+      reason: "boundless_key_budget_exhausted",
+    });
+    expect(keyCap.message).toMatch(/spending limit/i);
+    const devEmpty = await failure(
+      respond(402, { error: { type: "budget_exceeded", code: "development_credits_exhausted", message: "Dev credits empty" } }),
+      "boundless",
+    );
+    expect(devEmpty).toMatchObject({
+      status: 422,
+      code: "ai_connection_billing_required",
+      reason: "boundless_credits_exhausted",
+    });
+  });
+
+  it("rejects a Boundless key with $0 balance on /v1/credits and distinguishes Team keys, key caps, and seat plans", async () => {
+    const mockBoundless = (creditsStatus: number, creditsBody: unknown) =>
+      vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(new Response(JSON.stringify({ data: [] }), { status: 200 }))
+        .mockResolvedValueOnce(new Response(typeof creditsBody === "string" ? creditsBody : JSON.stringify(creditsBody), { status: creditsStatus }));
+
+    const teamKey = await failure(
+      mockBoundless(200, { object: "credits", currency: "usd", balance: 0, total_credits: 0, total_spent: 0, key: { spent: 0, limit: null }, plan: null }),
+      "boundless",
+      { region: "us" },
+    );
+    expect(teamKey).toMatchObject({
+      status: 422,
+      code: "ai_connection_billing_required",
+      reason: "boundless_team_credits_empty",
+    });
+
+    const teamKeyWithNonSeatPlanAndPositiveBalance = await failure(
+      mockBoundless(200, { object: "credits", currency: "usd", balance: "25", total_credits: "0", total_spent: "0", key: { spent: 0, limit: null }, plan: { name: "Starter" } }),
+      "boundless",
+    );
+    expect(teamKeyWithNonSeatPlanAndPositiveBalance).toMatchObject({
+      status: 422,
+      code: "ai_connection_billing_required",
+      reason: "boundless_team_credits_empty",
+    });
+
+    const cappedKey = await failure(
+      mockBoundless(200, { object: "credits", currency: "usd", balance: 25, total_credits: 25, total_spent: 0, key: { spent: 5, limit: 5 }, plan: { name: "Starter", left: 25 } }),
+      "boundless",
+    );
+    expect(cappedKey).toMatchObject({
+      status: 422,
+      code: "ai_connection_billing_required",
+      reason: "boundless_key_budget_exhausted",
+    });
+
+    const emptySeat = await failure(
+      mockBoundless(200, { object: "credits", currency: "usd", balance: "0", total_credits: 0, total_spent: 0, key: { spent: 25, limit: null }, plan: { name: "Starter", left: 0 } }),
+      "boundless",
+    );
+    expect(emptySeat).toMatchObject({
+      status: 422,
+      code: "ai_connection_billing_required",
+      reason: "boundless_credits_exhausted",
+    });
+  });
+
+  it("accepts Boundless keys with available balance, unlimited plans, null balance, or non-402 /v1/credits errors", async () => {
+    const erroredCreditsResponse = () => {
+      const body = new ReadableStream({
+        start(controller) {
+          controller.error(new Error("stream reset"));
+        },
+      });
+      return new Response(body, { status: 500 });
+    };
+    const cases: Array<() => typeof fetch> = [
+      () => vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(new Response(JSON.stringify({ data: [] }), { status: 200 }))
+        .mockResolvedValueOnce(new Response(JSON.stringify({ balance: 25, key: { spent: 0, limit: null }, plan: { name: "Starter", left: 25 } }), { status: 200 })),
+      () => vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(new Response(JSON.stringify({ data: [] }), { status: 200 }))
+        .mockResolvedValueOnce(new Response(JSON.stringify({ balance: 0, key: { spent: 0, limit: null }, plan: { name: "Unlimited", left: 0 } }), { status: 200 })),
+      () => vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(new Response(JSON.stringify({ data: [] }), { status: 200 }))
+        .mockResolvedValueOnce(new Response(JSON.stringify({ balance: 0, key: { spent: 0, limit: null }, plan: { tier: "unlimited" } }), { status: 200 })),
+      () => vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(new Response(JSON.stringify({ data: [] }), { status: 200 }))
+        .mockResolvedValueOnce(new Response(JSON.stringify({ balance: null, key: { spent: 0, limit: null }, plan: null }), { status: 200 })),
+      () => vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(new Response(JSON.stringify({ data: [] }), { status: 200 }))
+        .mockResolvedValueOnce(new Response("forbidden", { status: 403 })),
+      () => vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(new Response(JSON.stringify({ data: [] }), { status: 200 }))
+        .mockResolvedValueOnce(erroredCreditsResponse()),
+      () => vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(new Response(JSON.stringify({ data: [] }), { status: 200 }))
+        .mockRejectedValueOnce(new TypeError("fetch failed")),
+    ];
+
+    for (const makeFetch of cases) {
+      await expect(validateAiApiKey("boundless", KEY, makeFetch())).resolves.toBeUndefined();
+    }
   });
 });

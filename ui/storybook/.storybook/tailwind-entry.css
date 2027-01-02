@@ -1,3 +1,7 @@
 @import "../../src/index.css";
 @source "../../src";
 @source "../prototypes";
+@source "../fixtures";
+@source "../stories";
+@source "../support";
+@source "./preview-base.tsx";

@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Issue } from "@paperclipai/shared";
 import { queryKeys } from "../lib/queryKeys";
+import { invalidateVisibleRowDetails } from "../lib/live-invalidation-policy";
 import { mergeIssueRowDetails, selectStaleIssueRowDetailIds, useIssueRowDetails } from "./useIssueRowDetails";
 
 const listCompactMock = vi.hoisted(() => vi.fn());
@@ -210,7 +211,7 @@ describe("useIssueRowDetails delta hydration", () => {
     const fourthNode = [...observedNodes].find((node) => (node as HTMLElement).dataset.issueRowDetails === "task-4")!;
     await act(async () => {
       observerCallback?.([{ target: fourthNode, isIntersecting: true }]);
-      await vi.advanceTimersByTimeAsync(20);
+      await vi.advanceTimersByTimeAsync(80);
     });
     await act(async () => { await vi.advanceTimersByTimeAsync(20); });
     expect(listCompactMock).toHaveBeenCalledTimes(3);
@@ -226,5 +227,199 @@ describe("useIssueRowDetails delta hydration", () => {
     expect(listCompactMock).toHaveBeenCalledTimes(4);
     expect(listCompactMock.mock.calls[3]![1].ids).toEqual(["task-1", "task-2", "task-3", "task-4"]);
     expect(lastEnrich(fourIssues[0]!).activeRecoveryAction).toBeNull();
+  });
+
+  it("coalesces multi-frame filter churn into a single fetch without aborting intermediate requests", async () => {
+    const allIssues = [
+      makeIssue("task-1", "2026-10-26T10:00:00Z"),
+      makeIssue("task-2", "2026-10-26T10:00:00Z"),
+      makeIssue("task-3", "2026-10-26T10:00:00Z"),
+      makeIssue("task-4", "2026-10-26T10:00:00Z"),
+      makeIssue("task-5", "2026-10-26T10:00:00Z"),
+    ];
+    const signals: AbortSignal[] = [];
+    listCompactMock.mockImplementation(async (_companyId: string, filters: { ids: string[] }, options?: { signal?: AbortSignal }) => {
+      if (options?.signal) signals.push(options.signal);
+      return filters.ids.map((id) => ({
+        ...(allIssues.find((issue) => issue.id === id) ?? makeIssue(id, "2026-10-26T10:00:00Z")),
+        listProjection: "rows",
+        activeRecoveryAction: { id: `rec-${id}` },
+      }));
+    });
+
+    function Harness({ issues, rowIdentity }: { issues: Issue[]; rowIdentity: string }) {
+      const ref = useRef<HTMLDivElement>(null);
+      useIssueRowDetails("company-1", ref, rowIdentity, true, issues);
+      return createElement(
+        "div",
+        { ref },
+        issues.map((issue) => createElement("div", { key: issue.id, "data-issue-row-details": issue.id })),
+      );
+    }
+
+    const renderList = async (issues: Issue[], rowIdentity: string) => {
+      await act(async () => {
+        root.render(createElement(QueryClientProvider, { client: queryClient }, createElement(Harness, { issues, rowIdentity })));
+      });
+    };
+
+    // Initial mount: hydrate task-1, task-2, task-3 on first frame.
+    await renderList(allIssues.slice(0, 3), "task-1,task-2,task-3");
+    await act(async () => {
+      observerCallback?.([...observedNodes].map((target) => ({ target, isIntersecting: true })));
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    expect(listCompactMock).toHaveBeenCalledTimes(1);
+
+    // Filter toggle mutates DOM across 3 frames:
+    // Frame 1 (0ms): task-2 & task-3 removed, task-4 & task-5 added.
+    await renderList([allIssues[0]!, allIssues[3]!, allIssues[4]!], "task-1,task-4,task-5");
+    await act(async () => { await vi.advanceTimersByTimeAsync(16); });
+
+    // Frame 2 (16ms): IntersectionObserver reports task-4 intersecting.
+    const node4 = [...observedNodes].find((node) => (node as HTMLElement).dataset.issueRowDetails === "task-4")!;
+    await act(async () => {
+      observerCallback?.([{ target: node4, isIntersecting: true }]);
+      await vi.advanceTimersByTimeAsync(16);
+    });
+
+    // Frame 3 (32ms): IntersectionObserver reports task-5 intersecting.
+    const node5 = [...observedNodes].find((node) => (node as HTMLElement).dataset.issueRowDetails === "task-5")!;
+    await act(async () => {
+      observerCallback?.([{ target: node5, isIntersecting: true }]);
+    });
+
+    // Still coalescing — no intermediate fetch fired yet.
+    expect(listCompactMock).toHaveBeenCalledTimes(1);
+
+    // After settle debounce -> 1 single coalesced fetch for ["task-4", "task-5"], 0 aborts.
+    await act(async () => { await vi.advanceTimersByTimeAsync(80); });
+    expect(listCompactMock).toHaveBeenCalledTimes(2);
+    expect(listCompactMock.mock.calls[1]![1].ids).toEqual(["task-4", "task-5"]);
+    expect(signals.every((signal) => !signal.aborted)).toBe(true);
+  });
+
+  it("fires zero network requests and avoids query churn when filtering down to already-cached rows", async () => {
+    const initialIssues = [
+      makeIssue("task-1", "2026-10-26T10:00:00Z"),
+      makeIssue("task-2", "2026-10-26T10:00:00Z"),
+      makeIssue("task-3", "2026-10-26T10:00:00Z"),
+    ];
+    listCompactMock.mockImplementation(async (_companyId: string, filters: { ids: string[] }) =>
+      filters.ids.map((id) => ({
+        ...(initialIssues.find((issue) => issue.id === id) ?? makeIssue(id, "2026-10-26T10:00:00Z")),
+        listProjection: "rows",
+        activeRecoveryAction: { id: `rec-${id}` },
+      })),
+    );
+
+    let lastEnrich!: (issue: Issue) => Issue;
+    function Harness({ issues, rowIdentity }: { issues: Issue[]; rowIdentity: string }) {
+      const ref = useRef<HTMLDivElement>(null);
+      const { enrichIssueRow } = useIssueRowDetails("company-1", ref, rowIdentity, true, issues);
+      lastEnrich = enrichIssueRow;
+      return createElement(
+        "div",
+        { ref },
+        issues.map((issue) => createElement("div", { key: issue.id, "data-issue-row-details": issue.id })),
+      );
+    }
+
+    const renderList = async (issues: Issue[], rowIdentity: string) => {
+      await act(async () => {
+        root.render(createElement(QueryClientProvider, { client: queryClient }, createElement(Harness, { issues, rowIdentity })));
+      });
+    };
+
+    await renderList(initialIssues, "task-1,task-2,task-3");
+    await act(async () => {
+      observerCallback?.([...observedNodes].map((target) => ({ target, isIntersecting: true })));
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    expect(listCompactMock).toHaveBeenCalledTimes(1);
+    const cacheCountAfterHydrate = queryClient.getQueryCache().findAll({
+      queryKey: [...queryKeys.issues.list("company-1"), "visible-row-details"],
+    }).length;
+
+    // Filter down to subset ["task-1"] -> 0 network requests, no new visible-row-details cache entries.
+    await renderList([initialIssues[0]!], "task-1");
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(listCompactMock).toHaveBeenCalledTimes(1);
+    expect(lastEnrich(initialIssues[0]!).activeRecoveryAction).toEqual({ id: "rec-task-1" });
+    expect(queryClient.getQueryCache().findAll({
+      queryKey: [...queryKeys.issues.list("company-1"), "visible-row-details"],
+    }).length).toBe(cacheCountAfterHydrate);
+
+    // Filter to another already-cached subset ["task-1", "task-2"] -> still 0 network requests.
+    await renderList([initialIssues[0]!, initialIssues[1]!], "task-1,task-2");
+    const node2 = [...observedNodes].find((node) => (node as HTMLElement).dataset.issueRowDetails === "task-2")!;
+    await act(async () => {
+      observerCallback?.([{ target: node2, isIntersecting: true }]);
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(listCompactMock).toHaveBeenCalledTimes(1);
+    expect(lastEnrich(initialIssues[1]!).activeRecoveryAction).toEqual({ id: "rec-task-2" });
+  });
+
+  it("refreshes targeted visible rows on invalidateVisibleRowDetails even after old fetch batches expire past gcTime", async () => {
+    const recoveryById = new Map<string, string | null>([
+      ["task-1", "rec-1"],
+      ["task-2", "rec-2"],
+    ]);
+    const initialIssues = [
+      makeIssue("task-1", "2026-10-26T10:00:00Z"),
+      makeIssue("task-2", "2026-10-26T10:00:00Z"),
+    ];
+    listCompactMock.mockImplementation(async (_companyId: string, filters: { ids: string[] }) =>
+      filters.ids.map((id) => ({
+        ...(initialIssues.find((issue) => issue.id === id) ?? makeIssue(id, "2026-10-26T10:00:00Z")),
+        listProjection: "rows",
+        activeRecoveryAction: recoveryById.get(id) ? { id: recoveryById.get(id)! } : null,
+      })),
+    );
+
+    let lastEnrich!: (issue: Issue) => Issue;
+    function Harness({ issues }: { issues: Issue[] }) {
+      const ref = useRef<HTMLDivElement>(null);
+      const { enrichIssueRow } = useIssueRowDetails("company-1", ref, "task-1,task-2", true, issues);
+      lastEnrich = enrichIssueRow;
+      return createElement(
+        "div",
+        { ref },
+        issues.map((issue) => createElement("div", { key: issue.id, "data-issue-row-details": issue.id })),
+      );
+    }
+
+    await act(async () => {
+      root.render(createElement(QueryClientProvider, { client: queryClient }, createElement(Harness, { issues: initialIssues })));
+    });
+    await act(async () => {
+      observerCallback?.([...observedNodes].map((target) => ({ target, isIntersecting: true })));
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    expect(listCompactMock).toHaveBeenCalledTimes(1);
+    expect(lastEnrich(initialIssues[1]!).activeRecoveryAction).toEqual({ id: "rec-2" });
+
+    // Advance past TanStack Query's default 5-minute gcTime so the completed batch query is garbage-collected.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6 * 60_000);
+    });
+    expect(
+      queryClient.getQueryCache().find({
+        queryKey: [...queryKeys.issues.list("company-1"), "visible-row-details", ["task-1", "task-2"]],
+        exact: true,
+      }),
+    ).toBeUndefined();
+
+    // Targeted recovery event (without updatedAt bump) still reaches task-2 and refreshes only task-2.
+    recoveryById.set("task-2", null);
+    await act(async () => {
+      invalidateVisibleRowDetails(queryClient, "company-1", "task-2");
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+    expect(listCompactMock).toHaveBeenCalledTimes(2);
+    expect(listCompactMock.mock.calls[1]![1].ids).toEqual(["task-2"]);
+    expect(lastEnrich(initialIssues[1]!).activeRecoveryAction).toBeNull();
+    expect(lastEnrich(initialIssues[0]!).activeRecoveryAction).toEqual({ id: "rec-1" });
   });
 });

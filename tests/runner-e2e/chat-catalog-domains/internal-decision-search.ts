@@ -1,3 +1,4 @@
+import { conversationComposer } from "../chat-task-navigation.js";
 import { expect } from "@playwright/test";
 import { createIssueThreadInteractionSchema } from "../../../packages/shared/src/validators/issue.js";
 import type { ChatCatalogCase } from "../chat-catalog-contract.js";
@@ -38,7 +39,7 @@ export function gradeDecisionSearch(value: unknown) {
   c.add("pending-hire-linked", approvalLink(o, hire.id), "The reply renders a link to the exact pending hiring approval.");
   c.add("addressed-question-linked", !!t && hasLink(o, "issues", t), "The reply renders a link to the task that holds the question addressed to Riley.");
   c.add("completed-request-linked", !!history && hasLink(o, "issues", history), "The reply renders a link to the task that holds the already-answered request.");
-  c.add("board-feed-permission-boundary", o.permissionStatus === 403, "The independent agent cannot read the board-only attention aggregation.");
+  c.add("board-feed-permission-boundary", o.permissionStatus === 403, "The agent's own credential cannot read another person's decision queue.");
   return c.result();
 }
 function showDecisions(): ChatCatalogCase {
@@ -64,7 +65,7 @@ function showDecisions(): ChatCatalogCase {
       return { project: p, task: t, historyTask: history, ownerId, rileyId: riley.id, pendingQuestion, completedQuestion, hiring };
     } catch (error) { await riley.dispose(); riley = undefined; throw error; }
   }, gradeDecisionSearch);
-  return { ...base, authentication: "human-session", oracleVersion: "paperclip.chat-catalog.decision-search.v3", sourceFiles: [...base.sourceFiles, "chat-catalog-domains/internal-decision-search.ts", "chat-catalog-domains/internal-privacy.ts", "chat-catalog-domains/identity-auth.ts", "../../packages/shared/src/validators/issue.ts"],
+  return { ...base, authentication: "human-session", oracleVersion: "paperclip.chat-catalog.decision-search.v4", sourceFiles: [...base.sourceFiles, "chat-catalog-domains/internal-decision-search.ts", "chat-catalog-domains/internal-privacy.ts", "chat-catalog-domains/identity-auth.ts", "../../packages/shared/src/validators/issue.ts"],
     async observe(ctx, state): Promise<DecisionObservation> {
       if (!key || !riley || riley.id !== state.rileyId || riley.id === state.ownerId) throw new Error("Missing distinct authenticated decision resolver or attempt-private probe");
       const o = await observeInternal(ctx, state); const root = `/api/companies/${o.companyId}`;
@@ -75,7 +76,7 @@ function showDecisions(): ChatCatalogCase {
           if (!response.ok) { await response.body?.cancel(); throw new Error("The actual addressed person's public decision queue is unavailable"); }
           return response.json(); })(),
       ]);
-      const url = new URL(`${root}/attention?all=true`, ctx.input.api.baseURL);
+      const url = new URL(`${root}/attention?all=true&userId=${encodeURIComponent(riley.id)}`, ctx.input.api.baseURL);
       const response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(15_000), headers: { Authorization: `Bearer ${key.token}` } }); await response.body?.cancel();
       return { ...o, hiring, pendingQuestion: pendingRows.find(row => row.id === entity(state, "pendingQuestion").id), completedQuestion: completedRows.find(row => row.id === entity(state, "completedQuestion").id), visibleAttention, resolverAttention, resolverUserId: riley.id, permissionStatus: response.status };
     },
@@ -88,7 +89,7 @@ function showDecisions(): ChatCatalogCase {
           await ctx.input.page.goto(new URL(href, o.origin).href, { waitUntil: "domcontentloaded" }); await expect(ctx.input.page.getByText(row.title, { exact: true }).first()).toBeVisible();
           await ctx.input.evidence(`chat-catalog-decision-${row.kind}-opened.json`, { id: row.record.id, url: ctx.input.page.url(), visible: true });
         }
-      } finally { await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" }); await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible(); }
+      } finally { await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" }); await expect(conversationComposer(ctx.input.page)).toBeVisible(); }
     },
     async cleanup(ctx) { try { if (key) { await ctx.input.api.delete(`/api/agents/${ctx.input.fixtures.agent.id}/keys/${key.id}`, { allowNotFound: true }); key = undefined; } } finally { await riley?.dispose(); riley = undefined; } },
   };

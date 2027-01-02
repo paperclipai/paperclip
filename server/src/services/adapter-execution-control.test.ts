@@ -282,9 +282,9 @@ it("aborts a registered preparation controller independently of adapter ownershi
   const controller = new AbortController();
   const unregister = registerPreparationAbortController(runId, controller);
   expect(adapterExecutionControls.has(runId)).toBe(false);
-  expect(abortRunPreparation(runId, "Cancelled by a board operator")).toBe(true);
+  expect(abortRunPreparation(runId, "Cancelled by a user")).toBe(true);
   expect(controller.signal.aborted).toBe(true);
-  expect((controller.signal.reason as Error).message).toBe("Cancelled by a board operator");
+  expect((controller.signal.reason as Error).message).toBe("Cancelled by a user");
   expect(abortRunPreparation(runId, "Cancelled again")).toBe(false);
   unregister();
   const next = new AbortController();

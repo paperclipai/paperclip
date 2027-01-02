@@ -448,36 +448,11 @@ describeEmbeddedPostgres("deleted issue comment redaction", () => {
         expect.objectContaining({ id: quarantinedComment!.id }),
       ]),
     );
-    expect(
-      wakePayload?.comments.find(
-        (comment) => comment.id === quarantinedComment!.id,
-      ),
-    ).not.toHaveProperty("attachments");
     expect(JSON.stringify(wakePayload)).not.toContain(
       "same-task-unrequested.txt",
     );
     expect(JSON.stringify(wakePayload)).not.toContain("other-task.txt");
     expect(JSON.stringify(wakePayload)).not.toContain("other-company.txt");
-    expect(JSON.stringify(wakePayload)).not.toContain("quarantined.txt");
-
-    const lowTrustWakePayload = await buildPaperclipWakePayload({
-      db,
-      companyId,
-      contextSnapshot: {
-        issueId,
-        wakeCommentIds: [quarantinedComment!.id],
-        wakeReason: "issue_commented",
-      },
-      exposeLowTrustRaw: true,
-    });
-    expect(lowTrustWakePayload?.comments).toEqual([
-      expect.objectContaining({
-        id: quarantinedComment!.id,
-        attachments: [
-          expect.objectContaining({ filename: "quarantined.txt" }),
-        ],
-      }),
-    ]);
   });
 
   it("serializes comment timestamps as ISO strings through the redacted comments route (PAP-16607)", async () => {

@@ -30,6 +30,15 @@ describe("Claude effort admission", () => {
     expect(admission.isReady()).toBe(true);
     expect(() => guard("outbound", { id: 3, method: "session/prompt", params: { sessionId: "s" } })).not.toThrow();
   });
+  it.each(["session/new", "session/load", "session/resume"])("admits initial %s when provider already acknowledges requested effort and still rejects drift", method => {
+    const admission = createClaudeEffortAdmission("high");
+    const guard = admission.createGuard();
+    guard("outbound", { id: 1, method, params: method === "session/new" ? {} : { sessionId: "s" } });
+    guard("inbound", { id: 1, result: response("high", method === "session/new" ? "s" : undefined) });
+    expect(admission.isReady()).toBe(true);
+    expect(() => guard("outbound", { id: 2, method: "session/prompt", params: { sessionId: "s" } })).not.toThrow();
+    expect(() => guard("inbound", { method: "session/update", params: { sessionId: "s", update: { sessionUpdate: "config_option_update", ...response("default") } } })).toThrow("drifted");
+  });
 
   it("rejects a resumed session with missing effort configuration", () => {
     const admission = createClaudeEffortAdmission("high");

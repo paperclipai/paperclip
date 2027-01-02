@@ -35,6 +35,17 @@ describe("executionWorkspacesApi.listSummaries", () => {
     );
   });
 
+  it("serializes excludeArchived and includeRuntimeServices summary filters for the project Workspaces tab", async () => {
+    await executionWorkspacesApi.listSummaries("company-1", {
+      projectId: "project-1",
+      excludeArchived: true,
+      includeRuntimeServices: true,
+    });
+    expect(mockApi.get).toHaveBeenCalledWith(
+      "/companies/company-1/execution-workspaces?projectId=project-1&excludeArchived=true&includeRuntimeServices=true&summary=true",
+    );
+  });
+
   it("requests and normalizes the bounded overview payload", async () => {
     mockApi.get.mockResolvedValue({
       items: [
@@ -124,6 +135,24 @@ describe("executionWorkspacesApi.listSummariesByIds", () => {
     });
     expect(chunks.map((chunk) => chunk.length)).toEqual([100, 100, 5]);
     expect(summaries.map((summary) => summary.id)).toEqual(ids);
+  });
+
+  it("forwards RequestOptions signal through listSummariesByIds and listSummaries when provided", async () => {
+    const controller = new AbortController();
+    await executionWorkspacesApi.listSummariesByIds("company-1", ["ws-1"], { signal: controller.signal });
+    expect(mockApi.get).toHaveBeenCalledWith(
+      "/companies/company-1/execution-workspaces?ids=ws-1&summary=true",
+      { signal: controller.signal },
+    );
+  });
+
+  it("forwards RequestOptions signal through list when provided", async () => {
+    const controller = new AbortController();
+    await executionWorkspacesApi.list("company-1", { projectId: "project-1" }, { signal: controller.signal });
+    expect(mockApi.get).toHaveBeenCalledWith(
+      "/companies/company-1/execution-workspaces?projectId=project-1",
+      { signal: controller.signal },
+    );
   });
 });
 

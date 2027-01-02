@@ -1,10 +1,14 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import type { Db } from "@paperclipai/db";
 import {
   getCloudRuntimeIdentity,
   verifyCloudControlAssertion,
 } from "../../services/cloud-runtime-identity.js";
-import { paperclipCloudConnectorConfigFromEnv } from "../../services/paperclip-cloud-connector.js";
+import {
+  hasRegisteredMcpBrokerManager,
+  resolveMcpBrokerIdentity,
+} from "../../services/mcp-broker-plugin.js";
 
 export const dotPrincipalControlPath = "/mcp/runner/oauth/cloud-principal";
 export const dotPrincipalControlBodySchema = z
@@ -72,25 +76,43 @@ export function verifyDotPrincipalControl(
     now,
   });
 }
-export function readDotPrincipalControlAuthority() {
-  const identity = getCloudRuntimeIdentity(),
-    connector = paperclipCloudConnectorConfigFromEnv();
-  return identity && connector
-    ? {
+export type DotPrincipalControlAuthority = {
+  stackId: string;
+  claimId: string;
+  canonicalOrigin: string;
+  instanceId: string;
+  environment: string;
+  baseUrl: string;
+  credentialGeneration?: string | null;
+  pluginId?: string | null;
+  processToken?: symbol | null;
+};
+export async function resolveDotPrincipalControlAuthority(
+  db?: Db,
+): Promise<DotPrincipalControlAuthority | null> {
+  const identity = getCloudRuntimeIdentity();
+  if (!identity) return null;
+  if (db && hasRegisteredMcpBrokerManager(db)) {
+    const resolution = await resolveMcpBrokerIdentity(db, {
+      bypassCache: true,
+      method: "syncMcpClientMirror",
+    });
+    if (resolution.identity) {
+      return {
         stackId: identity.stackId,
         claimId: identity.claimId,
         canonicalOrigin: identity.canonicalOrigin,
-        instanceId: connector.instanceId,
-        environment: connector.environment,
-        baseUrl: connector.baseUrl,
-        signPrivateKey: connector.signPrivateKey,
-        sealPrivateKey: connector.sealPrivateKey,
-      }
-    : null;
+        instanceId: resolution.identity.instanceId,
+        environment: resolution.identity.environment,
+        baseUrl: resolution.identity.brokerBaseUrl ?? "",
+        credentialGeneration: resolution.identity.credentialGeneration,
+        pluginId: resolution.identity.pluginId,
+        processToken: resolution.identity.processToken,
+      };
+    }
+  }
+  return null;
 }
-export type DotPrincipalControlAuthority = NonNullable<
-  ReturnType<typeof readDotPrincipalControlAuthority>
->;
 export function sameDotPrincipalControlAuthority(
   left: DotPrincipalControlAuthority,
   right: DotPrincipalControlAuthority | null,
@@ -103,7 +125,8 @@ export function sameDotPrincipalControlAuthority(
     left.instanceId === right.instanceId &&
     left.environment === right.environment &&
     left.baseUrl === right.baseUrl &&
-    left.signPrivateKey === right.signPrivateKey &&
-    left.sealPrivateKey === right.sealPrivateKey
+    (left.credentialGeneration ?? null) === (right.credentialGeneration ?? null) &&
+    (left.pluginId ?? null) === (right.pluginId ?? null) &&
+    (left.processToken ?? null) === (right.processToken ?? null)
   );
 }

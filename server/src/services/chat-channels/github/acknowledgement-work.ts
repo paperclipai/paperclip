@@ -1,6 +1,6 @@
 import { readGitHubResponseRuns, type GitHubResponseRunRead } from "./response-run-state.js";
 import { githubRunReplyState } from "../../chat-run-publications.js";
-import { and, asc, eq, gt, isNotNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, isNotNull, sql } from "drizzle-orm";
 import { chatActions, chatConversations, chatEndpointLeases, chatEndpointResources,
   chatPublications, fastResponseRequests, chatEndpoints, chatMessageLinks, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordinator.js";
@@ -39,15 +39,42 @@ export function registerGitHubAcknowledgementWork(
         and f.delivery_id = ${chatActions.deliveryId} limit 1)`,
   };
   async function page(scope?: Scope, cursor?: string, actionId?: string) {
+    let issueConversationIds: string[] | undefined;
+    if (scope?.issueId && !actionId) {
+      // Short-circuit run-milestone wakes for issues with no GitHub
+      // conversations before scanning open github_response_comment actions.
+      const conversations = await db
+        .select({ id: chatConversations.id })
+        .from(chatConversations)
+        .innerJoin(
+          chatEndpoints,
+          and(
+            eq(chatEndpoints.id, chatConversations.endpointId),
+            eq(chatEndpoints.companyId, chatConversations.companyId),
+          ),
+        )
+        .where(
+          and(
+            eq(chatConversations.companyId, scope.companyId),
+            eq(chatConversations.issueId, scope.issueId),
+            sql`${chatEndpoints.provider} = 'github'`,
+            scope.endpointId ? eq(chatConversations.endpointId, scope.endpointId) : undefined,
+            scope.conversationId ? eq(chatConversations.id, scope.conversationId) : undefined,
+          ),
+        );
+      if (conversations.length === 0) return [];
+      issueConversationIds = conversations.map((c) => c.id);
+    }
     return db.select(selection).from(chatActions)
       .innerJoin(chatEndpoints, and(eq(chatEndpoints.id, chatActions.endpointId), eq(chatEndpoints.companyId, chatActions.companyId)))
       .leftJoin(chatConversations, and(eq(chatConversations.id, chatActions.conversationId), eq(chatConversations.companyId, chatActions.companyId)))
       .leftJoin(chatEndpointResources, and(eq(chatEndpointResources.id, chatConversations.resourceId), eq(chatEndpointResources.companyId, chatActions.companyId)))
-      .where(and(eq(chatActions.kind, "github_response_comment"), isNotNull(chatActions.deliveryId),
+      .where(and(sql`${chatActions.kind} = 'github_response_comment'`, isNotNull(chatActions.deliveryId),
         sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`,
-        or(eq(chatActions.status, "received"), and(eq(chatActions.status, "failed"), sql`${chatActions.result}->>'retryable' = 'true'`)),
+        sql`(${chatActions.status} = 'received' or (${chatActions.status} = 'failed' and ${chatActions.result}->>'retryable' = 'true'))`,
         scope ? eq(chatActions.companyId, scope.companyId) : undefined,
         scope?.issueId ? eq(chatConversations.issueId, scope.issueId) : undefined,
+        issueConversationIds ? sql`${chatActions.conversationId} = any(${sql.param(issueConversationIds)}::uuid[])` : undefined,
         scope?.conversationId ? eq(chatActions.conversationId, scope.conversationId) : undefined,
         scope?.deliveryId ? eq(chatActions.deliveryId, scope.deliveryId) : undefined,
         scope?.endpointId ? eq(chatActions.endpointId, scope.endpointId) : undefined,

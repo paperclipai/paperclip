@@ -27,6 +27,14 @@ declare global {
         isInstanceAdmin?: boolean;
         ignoreInstanceAdmin?: boolean;
         canManageExperimentalSettings?: boolean;
+        /** Set only by verified tenant authentication for this request. */
+        experimentalFeatureGrants?: readonly string[];
+        /**
+         * Paperclip staff in a Cloud workspace through an audited admin
+         * support login. Such a session never reads or uses the workspace
+         * owner's Google Workspace data.
+         */
+        supportSession?: boolean;
         keyId?: string;
         keyScope?: AgentApiKeyScope;
         keyCompanyId?: string | null;
@@ -35,6 +43,7 @@ declare global {
         runId?: string;
         onBehalfOfUserId?: string | null;
         authorizingUserId?: string;
+        mcpMutationReceiptId?: string;
         identityContextId?: string | null;
         source?: "local_implicit" | "session" | "board_key" | "agent_key" | "agent_jwt" | "mcp_oauth" | "cloud_tenant" | "cloud_control" | "none";
       };

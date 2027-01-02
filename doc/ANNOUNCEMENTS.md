@@ -151,11 +151,11 @@ For Paperclip's existing preview host, use the branch preview area that
 CloudFront already has permission to read:
 
 ```sh
-aws sso login --profile paperclip-dev
-export PAPERCLIP_PAGE_AWS_PROFILE=paperclip-dev
-export PAPERCLIP_PAGE_BUCKET=paperclipai-runner-e2e-history-078455283791-us-east-1
-export PAPERCLIP_PAGE_BASE_URL=https://d1p6rlowie26tp.cloudfront.net
-export PAPERCLIP_PAGE_DEFAULT_PREFIX=storybook/branches/codex-announcements
+aws sso login --profile <your-aws-profile>
+export PAPERCLIP_PAGE_AWS_PROFILE=<your-aws-profile>
+export PAPERCLIP_PAGE_BUCKET=<your-preview-s3-bucket>
+export PAPERCLIP_PAGE_BASE_URL=https://<your-preview-cdn-host>
+export PAPERCLIP_PAGE_DEFAULT_PREFIX=<your-preview-prefix>
 
 # Copy the public fixture into an ignored directory and edit current.json there.
 mkdir -p .paperclip
@@ -181,7 +181,7 @@ mkdir -p .paperclip/announcement-test-drive/instances/default
 # On a new test directory, create this file. On reuse, update these entries
 # while preserving the file's existing keys.
 cat > .paperclip/announcement-test-drive/instances/default/.env <<'EOF'
-PAPERCLIP_ANNOUNCEMENTS_FEED_URL=https://d1p6rlowie26tp.cloudfront.net/storybook/branches/codex-announcements/announcements/staging/my-preview/v1/current.json
+PAPERCLIP_ANNOUNCEMENTS_FEED_URL=https://<your-preview-cdn-host>/<your-preview-prefix>/announcements/staging/my-preview/v1/current.json
 PAPERCLIP_ANNOUNCEMENTS_ENABLED=true
 PAPERCLIP_DB_BACKUP_ENABLED=false
 HEARTBEAT_SCHEDULER_ENABLED=false
@@ -257,12 +257,19 @@ period. A hidden tab clears the card; becoming visible fetches fresh dismissal
 state before showing anything, even if that lookup takes longer than three
 seconds.
 
-The Connectors promotion (`2026-09-14-connectors`) also waits for
-the user's second visit. In this browser, returning to Paperclip or interacting
-with it after 30 minutes of inactivity starts that visit. The board records
-first-visit activity per account across tabs and companies, including time in
-the onboarding wizard and the agent chat. Once eligible, the browser remembers
-that the account has returned. Clearing site data starts the visit history over.
+Connector promotions use `/apps` as their primary route. They wait until the
+user has both returned after at least 30 minutes of inactivity and created a
+real task in the selected company. A task created by the user directly or by
+their acceptance of a proposal counts. Welcome chats, seeded onboarding tasks,
+agent-created work and routine runs do not. The board sends the company ID
+with its normal announcement lookup only after the first qualifying return;
+the server checks the caller’s task eligibility. Switching companies checks
+the new company. Plugins and direct connection requests remain available.
+
+The board records first-visit activity per account across tabs and companies,
+including time in the onboarding wizard and the agent chat. The browser
+remembers that the account has returned; clearing site data starts the visit
+history over.
 
 The instance caches the feed for an hour, deduplicates concurrent fetches, and
 uses conditional requests. Failed requests have a fifteen-minute cooldown; no

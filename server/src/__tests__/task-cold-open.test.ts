@@ -121,6 +121,49 @@ const support = externalDatabase ? { supported: true } : await getEmbeddedPostgr
     expect(await activity.runsForIssue(randomUUID(), issueId, null, undefined, [runId])).toEqual([]);
     expect(await activity.runsForIssue(companyId, issueId, null, undefined, [])).toEqual([]);
   });
+  it("returns only compact work markers and counts a tool lifecycle once", async () => {
+    const id = randomUUID();
+    const taskId = randomUUID();
+    await db.insert(issues).values({ id: taskId, companyId, title: "Disclosure preview" });
+    await db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId: taskId, runtimeMode: "native", status: "succeeded" });
+    const activity = activityService(db);
+    const preview = async () => (await activity.runsForIssue(companyId, taskId, null, undefined, [id], { skipLivenessBackfill: true }))[0].workPreview;
+    expect(await preview()).toEqual([]);
+    const emittedAt = "2026-12-01T12:00:00.000Z";
+    const event = (seq: number, eventType: string, payload: Record<string, unknown>) => ({
+      companyId, runId: id, agentId, seq, eventType,
+      payload: { prpEvent: { schema: "paperclip.prp.event.v1", schemaVersion: 1, runId: id, emittedAt, eventType, payload } },
+    });
+    const read = { schema: "paperclip.tool.execution.v1", executionId: "read", operation: "read", target: "report.md", transport: "process" };
+    await db.insert(heartbeatRunEvents).values([
+      event(1, "item.completed", { channel: "final", text: "Here is the answer." }),
+      event(2, "tool.execution.started", read),
+      event(3, "tool.execution.completed", { ...read, output: "sensitive output".repeat(10_000) }),
+      event(4, "item.started", { item: { type: "tool_use", id: "grep", name: "Grep" } }),
+      event(5, "item.completed", { item: { type: "tool_result", tool_use_id: "grep" } }),
+      event(6, "item.started", { item: { type: "tool_use", id: "finish", name: "paperclip_finish" } }),
+    ]);
+    const markers = await preview();
+    expect(markers).toEqual(expect.arrayContaining([
+      { at: emittedAt, kind: "tool", name: "Read" }, { at: emittedAt, kind: "tool", name: "Grep" },
+    ]));
+    expect(markers).toHaveLength(2);
+
+    // A provider and its bridge can assign different IDs to the same call.
+    const search = { schema: "paperclip.tool.execution.v1", namespace: "paperclip", name: "search_tasks", executionId: "provider-1" };
+    await db.insert(heartbeatRunEvents).values([
+      event(7, "tool.execution.started", search),
+      event(8, "item.started", { item: { type: "tool_use", id: "bridge-1", name: "search_tasks" } }),
+      event(9, "item.completed", { item: { type: "tool_result", tool_use_id: "bridge-1" } }),
+      event(10, "tool.execution.completed", search),
+    ]);
+    expect((await preview()).filter(mark => mark.name === "search_tasks")).toHaveLength(1);
+    // A later call to the same tool has its own row.
+    await db.insert(heartbeatRunEvents).values([
+      event(11, "item.started", { item: { type: "tool_use", id: "bridge-2", name: "search_tasks" } }),
+    ]);
+    expect((await preview()).filter(mark => mark.name === "search_tasks")).toHaveLength(2);
+  });
   it.each(["user", null] as const)("preserves initial and latest human instructions without a description (authorType=%s)", async (authorType) => {
     const bareIssueId = randomUUID();
     await db.insert(issues).values({ id: bareIssueId, companyId, title: "No description" });
@@ -190,15 +233,18 @@ const support = externalDatabase ? { supported: true } : await getEmbeddedPostgr
       event(9, "provider.notice.recorded", { schema: "paperclip.provider.notice.v1", category: "mcp_server_startup_failed",
         summary: "github MCP server failed to start: No such file or directory (os error 2)" }),
       event(10, "provider.notice.recorded", { schema: "paperclip.provider.notice.v1", category: "configWarning", summary: "diagnostic" }),
+      event(11, "item.started", { kind: "userMessage" }, "input"),
+      event(12, "item.completed", { kind: "userMessage" }, "input"),
+      event(13, "item.completed", { kind: "steering_acknowledgement" }, "turn-1:steer:comment"),
     ]);
     const service = createHeartbeatRunState(db);
     const first = await service.listEvents(runId, 0, 2, true);
     expect(first.map(e => e.seq)).toEqual([3, 4]);
     const rest = await service.listEvents(runId, 4, 1000, true);
     // A settled run keeps the MCP startup failure that explains missing tools.
-    expect(rest.map(e => e.seq)).toEqual([5, 6, 7, 8, 9]);
+    expect(rest.map(e => e.seq)).toEqual([5, 6, 7, 8, 9, 11, 13]);
     expect(JSON.stringify([...first, ...rest])).not.toContain("large tool arguments");
-    expect(await service.listEvents(runId)).toHaveLength(10);
+    expect(await service.listEvents(runId)).toHaveLength(13);
     await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, status: "succeeded", createdAt: new Date(Date.now() + 1000) });
     const activity = activityService(db);
     await db.insert(activityLog).values(Array.from({ length: 55 }, () => ({

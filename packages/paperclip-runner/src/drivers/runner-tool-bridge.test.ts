@@ -63,6 +63,20 @@ describe("runner semantic MCP bridge", () => {
     expect(listed.result.tools.find(tool => tool.name === "documents.read")?._meta).toBeUndefined();
   });
 
+  it.each([true, false])("preloads the first tools of a chat turn only in a chat (%s)", async chat => {
+    const bridge = await startRunnerToolBridge({
+      preloadClaudeTaskTools: true,
+      tools: [tool("create_task"), ...(chat ? [tool("react_to_message")] : [])],
+      handler: async () => ({ ok: true }),
+    });
+    bridges.push(bridge);
+    const listed = await (await rpc(bridge, { id: 1, method: "tools/list" })).json() as {
+      result: { tools: Array<{ name: string; _meta?: Record<string, unknown> }> };
+    };
+    expect(listed.result.tools.filter(tool => tool._meta?.["anthropic/alwaysLoad"] === true).map(({ name }) => name))
+      .toEqual([...(chat ? ["create_task", "react_to_message"] : []), "paperclip_finish", "paperclip_block"]);
+  });
+
   it("binds to loopback, requires authentication, and exposes a closed catalog", async () => {
     const bridge = await startRunnerToolBridge({
       secret: "session-secret",
@@ -175,6 +189,78 @@ describe("runner semantic MCP bridge", () => {
       }),
     );
   });
+
+  it("isolates reconnected MCP client sessions that restart JSON-RPC request ids while retaining duplicate protection on earlier sessions", async () => {
+    let invocation = 0;
+    const seenCallIds: string[] = [];
+    const handler = vi.fn(async (call: RunnerToolCall) => {
+      seenCallIds.push(call.callId);
+      return { invocation: ++invocation, args: call.arguments };
+    });
+    const bridge = await startRunnerToolBridge({
+      tools: [tool("documents.read")],
+      handler,
+    });
+    bridges.push(bridge);
+
+    const initSession = async () => {
+      const reply = await rpc(bridge, { id: 0, method: "initialize" });
+      expect(reply.status).toBe(200);
+      await reply.text();
+      const sessionId = reply.headers.get("mcp-session-id");
+      expect(sessionId).toBeTruthy();
+      return sessionId!;
+    };
+    const callWithSession = (sessionId: string | null, id: number, args: Record<string, unknown>) =>
+      fetch(bridge.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${bridge.secret}`,
+          "Content-Type": "application/json",
+          ...(sessionId ? { "Mcp-Session-Id": sessionId } : {}),
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id,
+          method: "tools/call",
+          params: { name: "documents.read", arguments: args },
+        }),
+      });
+
+    // Connection 1 calls id=1.
+    const session1 = await initSession();
+    expect(await (await callWithSession(session1, 1, { id: "same" })).json()).toMatchObject({
+      result: { content: [{ text: JSON.stringify({ invocation: 1, args: { id: "same" } }) }] },
+    });
+
+    // Connection 2 reconnects and restarts at id=1 with identical arguments: must execute fresh, not return Connection 1's cached result.
+    const session2 = await initSession();
+    expect(await (await callWithSession(session2, 1, { id: "same" })).json()).toMatchObject({
+      result: { content: [{ text: JSON.stringify({ invocation: 2, args: { id: "same" } }) }] },
+    });
+
+    // Connection 3 reconnects and restarts at id=1 with different arguments (even without echoing Mcp-Session-Id): must execute fresh, not conflict.
+    await initSession();
+    expect(await (await callWithSession(null, 1, { id: "different" })).json()).toMatchObject({
+      result: { content: [{ text: JSON.stringify({ invocation: 3, args: { id: "different" } }) }] },
+    });
+
+    // Even after >1,024 subsequent MCP reconnects, session1 retains its exact deterministic call identity and never repeats a completed call.
+    for (let batch = 0; batch < 33; batch += 1) {
+      await Promise.all(Array.from({ length: 32 }, () => initSession()));
+    }
+    expect(await (await callWithSession(session1, 1, { id: "same" })).json()).toMatchObject({
+      result: { content: [{ text: JSON.stringify({ invocation: 1, args: { id: "same" } }) }] },
+    });
+    expect(await (await callWithSession(session1, 1, { id: "conflicting" })).json()).toMatchObject({
+      result: { isError: true, content: [{ text: "Duplicate call identity conflict." }] },
+    });
+    expect(handler).toHaveBeenCalledTimes(3);
+    expect(new Set(seenCallIds).size).toBe(3);
+    expect(seenCallIds[0]).toMatch(/^ms\.[0-9a-f]{24}:1$/);
+    expect(seenCallIds[1]).toMatch(/^ms\.[0-9a-f]{24}:1$/);
+    expect(seenCallIds[2]).toBe("mi.3:1");
+  }, 15_000);
 
   it("rejects conflicting duplicate identities and validates before dispatch", async () => {
     const handler = vi.fn(async () => ({ ok: true }));
@@ -775,16 +861,16 @@ describe("runner bridge repeated identical input rejections", () => {
   it("corrects the second identical rejection and stops the third", async () => {
     const handler = vi.fn(async () => ({ ok: true }));
     const bridge = await startRunnerToolBridge({
-      tools: [{ name: "update_case", inputSchema: { type: "object", additionalProperties: false, required: ["idempotencyKey"], properties: { idempotencyKey: { type: "string" }, title: { type: "string" } } } }],
+      tools: [{ name: "update_task", inputSchema: { type: "object", additionalProperties: false, required: ["idempotencyKey"], properties: { idempotencyKey: { type: "string" }, title: { type: "string" } } } }],
       handler,
     });
     bridges.push(bridge);
-    const text = async (id: number) => ((await (await rpc(bridge, { id, method: "tools/call", params: { name: "update_case", arguments: {} } })).json()) as {
+    const text = async (id: number) => ((await (await rpc(bridge, { id, method: "tools/call", params: { name: "update_task", arguments: {} } })).json()) as {
       result: { content: Array<{ text: string }> };
     }).result.content[0]!.text;
     expect(await text(1)).not.toContain("rejected");
     expect(await text(2)).toContain("Expected properties: required idempotencyKey; optional title.");
-    expect(await text(3)).toMatch(/^This call was not accepted: update_case was already rejected 2 times/);
+    expect(await text(3)).toMatch(/^This call was not accepted: update_task was already rejected 2 times/);
     expect(handler).not.toHaveBeenCalled();
   });
 });
@@ -794,20 +880,20 @@ describe("runner bridge input coercion", () => {
     const handler = vi.fn(async () => ({ ok: true }));
     const diagnostics: string[] = [];
     const bridge = await startRunnerToolBridge({
-      tools: [{ name: "update_case", inputSchema: { type: "object", additionalProperties: false, required: ["title", "patch"], properties: {
+      tools: [{ name: "update_task", inputSchema: { type: "object", additionalProperties: false, required: ["title", "patch"], properties: {
         title: { type: "string" }, patch: { type: ["object", "null"], required: ["status"], properties: { status: { type: "string" } } },
       } } }],
       handler,
       onDiagnostic: message => diagnostics.push(message),
     });
     bridges.push(bridge);
-    const send = async (id: number, args: unknown) => ((await (await rpc(bridge, { id, method: "tools/call", params: { name: "update_case", arguments: args } })).json()) as {
+    const send = async (id: number, args: unknown) => ((await (await rpc(bridge, { id, method: "tools/call", params: { name: "update_task", arguments: args } })).json()) as {
       result: { isError?: boolean; content: Array<{ text: string }> };
     }).result;
     expect((await send(1, { title: '{"a":1}', patch: '{"status":"done"}' })).isError).not.toBe(true);
     expect(handler).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ arguments: { title: '{"a":1}', patch: { status: "done" } } }));
     expect(diagnostics.map(message => JSON.parse(message))).toEqual([
-      expect.objectContaining({ schema: "paperclip.runner.tool-input-coerced/v1", tool: "update_case", paths: ["/patch"] }),
+      expect.objectContaining({ schema: "paperclip.runner.tool-input-coerced/v1", tool: "update_task", paths: ["/patch"] }),
     ]);
     expect((await send(2, { title: "t", patch: "done" })).isError).toBe(true);
     expect(handler).toHaveBeenCalledOnce();

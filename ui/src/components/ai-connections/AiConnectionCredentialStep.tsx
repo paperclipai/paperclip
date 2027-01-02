@@ -4,13 +4,14 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type AiProvider, type AiAuthMethod, type AiConnectionLoginIntent } from "@paperclipai/shared";
 import { AccountProviderTiles } from "../onboarding/ModelSourceTiles";
 import { AppLogo } from "@/pages/apps/AppLogo";
-import { AgentProviderConnection } from "@/components/new-agent/AgentProviderConnection";
+import { ProviderAuthStep } from "@/components/provider-auth/ProviderAuthStep";
 import { ProviderApiKeyCard } from "@/components/AdapterLoginChrome";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { describeError } from "@/api/errors";
 import { environmentsApi } from "@/api/environments";
+import { companyEnvironmentsQuery } from "@/lib/company-environments-query";
 import { healthApi } from "@/api/health";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { instanceSettingsApi } from "@/api/instanceSettings";
@@ -29,6 +30,7 @@ type Props = {
   defaultAccountDialog?: boolean;
   /** The Plugins connect page: one column, sign-in inside the card, no sign-in environment choice. */
   connectPage?: boolean;
+  renderPageIntro?: (showCancel: boolean) => ReactNode;
   providerDialog?: boolean;
   onOtherModels?: () => void;
   advancedProviders?: ReactNode;
@@ -50,12 +52,12 @@ export function AiConnectionCredentialStep(props: Props) {
   return <SubscriptionConnectionStep {...props} />;
 }
 
-function SubscriptionConnectionStep({ defaultAccountDialog, connectPage, providerDialog, onOtherModels, advancedProviders, companyId, provider, initialMethod, fixedMethod, connectionId, name: initialName, hideName, nameForMethod, ownership, agentIds, allAgents, environmentId: suppliedEnvironmentId, loginAgentId, onComplete, onCancel, defaults, disabled }: Props) {
+function SubscriptionConnectionStep({ defaultAccountDialog, connectPage, renderPageIntro, providerDialog, onOtherModels, advancedProviders, companyId, provider, initialMethod, fixedMethod, connectionId, name: initialName, hideName, nameForMethod, ownership, agentIds, allAgents, environmentId: suppliedEnvironmentId, loginAgentId, onComplete, onCancel, defaults, disabled }: Props) {
   const [name, setName] = useState(initialName);
   const [draftMethod, setDraftMethod] = useState<"subscription" | "api">(initialMethod === "api_key" ? "api" : "subscription");
   const [draftKey, setDraftKey] = useState("");
   const client = useQueryClient();
-  const envs = useQuery({ queryKey: queryKeys.environments.list(companyId), queryFn: () => environmentsApi.list(companyId) });
+  const envs = useQuery(companyEnvironmentsQuery(companyId, { refetchOnWindowFocus: true }));
   const caps = useQuery({ queryKey: queryKeys.environments.capabilities(companyId), queryFn: () => environmentsApi.capabilities(companyId) });
   const settings = useQuery({ queryKey: queryKeys.instance.settings, queryFn: instanceSettingsApi.get });
   const experimental = useQuery({ queryKey: queryKeys.instance.experimentalSettings, queryFn: instanceSettingsApi.getExperimental });
@@ -116,11 +118,12 @@ function SubscriptionConnectionStep({ defaultAccountDialog, connectPage, provide
   const intent: AiConnectionLoginIntent = { provider: provider as AiConnectionLoginIntent["provider"], method: "subscription", name, ownership, agentIds, allAgents, connectionId };
   const dialogFields = connectPage || (defaultAccountDialog && (provider === "anthropic" || provider === "openai"));
   const accountFields = <>{!hideName && <label className="grid gap-2 text-sm">Connection name<Input className={connectPage ? "h-auto px-4 py-3 md:leading-5" : undefined} value={name} onChange={(event) => setName(event.target.value)} disabled={Boolean(connectionId)} /></label>}{!providerDialog && (connectPage && defaults ? <div className="*:mt-0">{defaults}</div> : defaults)}</>;
-  return <div className={connectPage ? "mx-auto w-full min-w-0 max-w-xl space-y-6" : dialogFields || providerDialog ? "w-full min-w-0 space-y-6" : "mx-auto w-full min-w-0 max-w-xl space-y-6"}>
+  const cancelInFooter = Boolean(renderPageIntro) && draftMethod === "subscription";
+  const form = <div className={connectPage ? "mx-auto w-full min-w-0 max-w-xl space-y-6" : dialogFields || providerDialog ? "w-full min-w-0 space-y-6" : "mx-auto w-full min-w-0 max-w-xl space-y-6"}>
     {!dialogFields && accountFields}
     {loadError ? <QueryErrorState size="inline" error={loadError.error} action="prepare sign-in" onRetry={loadError.retry} retrying={loadError.isFetching} />
       : environmentError && !loading ? <p role="alert" className="text-sm text-destructive">{environmentError}</p> : null}
-    {loading && !dialogFields ? <p role="status" className="text-sm text-muted-foreground">Preparing sign-in…</p> : <AgentProviderConnection
+    {loading && !dialogFields ? <p role="status" className="text-sm text-muted-foreground">Preparing sign-in…</p> : <ProviderAuthStep
       key={JSON.stringify([companyId, provider, connectionId, requestedEnvironment?.id])}
       companyId={companyId}
       adapterType={provider === "google" ? "antigravity_runtime" : provider === "anthropic" ? "claude_local" : provider === "xai" ? "grok_local" : "codex_local"}
@@ -129,12 +132,35 @@ function SubscriptionConnectionStep({ defaultAccountDialog, connectPage, provide
       requiresAgent={environmentLoginRequiresAgent(environment, caps.data)}
       agentId={environmentLoginRequiresAgent(environment, caps.data) && environmentId === (suppliedEnvironmentId ?? settings.data?.defaultEnvironmentId) ? loginAgentId : undefined}
       localEnvironment={!loading && environment?.driver === "local"}
+      preparingEnvironment={loading}
+      allowSavedCredentials={false}
+      setAsDefaultOnCreate={false}
+      fixedMethod={fixedMethod ?? Boolean(connectionId)}
+      initialMethod={initialMethod === "api_key" ? "api" : "subscription"}
+      controlledDraft={dialogFields ? { method: draftMethod, setMethod: setDraftMethod, apiKey: draftKey, setApiKey: setDraftKey } : undefined}
+      accountFields={dialogFields ? accountFields : undefined}
+      accessSettings={providerDialog ? defaults : undefined}
+      advancedSlot={advancedProviders}
+      hideFooterOnInlineSubscription={Boolean(defaultAccountDialog || connectPage || providerDialog)}
+      hideBackButton={Boolean(onOtherModels || defaultAccountDialog || connectPage || providerDialog)}
+      compactFooter={Boolean(defaultAccountDialog || connectPage)}
+      footerSecondaryAction={cancelInFooter ? <Button type="button" variant="ghost" size="sm" onClick={onCancel}>Cancel</Button> : undefined}
+      disabled={disabled || loading || Boolean(environmentError) || Boolean(loadError) || !name.trim()}
       onBack={onCancel}
       onConnected={() => {}}
-      testConnection={async () => false}
-      managedAccount={{ draft: dialogFields ? { method: draftMethod, setMethod: setDraftMethod, apiKey: draftKey, setApiKey: setDraftKey } : undefined, preparingEnvironment: loading, providerDialog, accessSettings: providerDialog ? defaults : undefined, defaultAccountDialog, connectPage, onOtherModels, accountFields: dialogFields ? accountFields : undefined, advancedProviders, intent, nameForMethod, initialMethod, fixedMethod: fixedMethod ?? Boolean(connectionId), disabled: disabled || loading || Boolean(environmentError) || Boolean(loadError) || !name.trim(), onComplete: (result) => { void client.invalidateQueries({ queryKey: ["ai-connections", companyId] }); void client.invalidateQueries({ queryKey: ["tools"] }); onComplete(result); } }}
+      managedAccount={{
+        intent,
+        nameForMethod,
+        onOtherModels,
+        onComplete: (result) => {
+          void client.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
+          void client.invalidateQueries({ queryKey: ["tools"] });
+          onComplete(result);
+        },
+      }}
     />}
   </div>;
+  return renderPageIntro ? <>{renderPageIntro(!cancelInFooter)}{form}</> : form;
 }
 
 function ApiKeyConnectionStep({ providerDialog, connectPage, onOtherModels, advancedProviders, companyId, provider, connectionId, name: initialName, hideName, nameForMethod, ownership, agentIds, allAgents, environmentId: suppliedEnvironmentId, defaults, disabled, onComplete, onCancel }: Props) {
@@ -142,14 +168,14 @@ function ApiKeyConnectionStep({ providerDialog, connectPage, onOtherModels, adva
   const [apiKey, setApiKey] = useState("");
   const client = useQueryClient();
   const copilot = provider === "github";
-  const envs = useQuery({ queryKey: queryKeys.environments.list(companyId), queryFn: () => environmentsApi.list(companyId), enabled: copilot });
+  const envs = useQuery(companyEnvironmentsQuery(companyId, { enabled: copilot, refetchOnWindowFocus: true }));
   const settings = useQuery({ queryKey: queryKeys.instance.settings, queryFn: instanceSettingsApi.get, enabled: copilot });
   const environmentId = suppliedEnvironmentId ?? settings.data?.defaultEnvironmentId ?? resolveLocalDefaultEnvironmentId(envs.data);
   const environmentError = copilot ? envs.error?.message ?? settings.error?.message : undefined;
   const preparing = copilot && (envs.isPending || settings.isPending);
   const save = useMutation({
     mutationFn: () => aiConnectionsApi.create(companyId, { provider, method: "api_key", name: connectionId ? name : nameForMethod?.("api_key") ?? name, ownership, agentIds, allAgents, connectionId, apiKey, ...(copilot ? { environmentId } : {}) }),
-    onSuccess: (result) => { void client.invalidateQueries({ queryKey: ["ai-connections", companyId] }); void client.invalidateQueries({ queryKey: ["tools"] }); onComplete({ ...result, method: "api_key" }); },
+    onSuccess: (result) => { void client.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) }); void client.invalidateQueries({ queryKey: ["tools"] }); onComplete({ ...result, method: "api_key" }); },
     onSettled: () => setApiKey(""),
   });
   return <div className={providerDialog ? "w-full min-w-0 space-y-4" : "mx-auto w-full min-w-0 max-w-xl space-y-4"}>

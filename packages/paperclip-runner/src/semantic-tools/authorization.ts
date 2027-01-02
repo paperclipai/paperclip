@@ -112,11 +112,11 @@ export function decidePaperclipSemanticAuthorization(
   }
   if (
     phase === "invocation" &&
-    descriptor.operationId === "request_human_input" &&
-    context.policy?.allowedInteractionKinds !== undefined
+    descriptor.operationId === "request_human_input"
   ) {
     const interactionKind = stringProperty(input, "interactionKind");
     if (
+      context.policy?.allowedInteractionKinds !== undefined &&
       interactionKind !== undefined &&
       !context.policy.allowedInteractionKinds.includes(interactionKind)
     ) {

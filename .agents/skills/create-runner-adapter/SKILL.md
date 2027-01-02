@@ -9,6 +9,11 @@ description: >
 
 # Add a native Runner adapter
 
+For a personal agent such as Dot, Grok Bot or Muse, first use
+[create-external-bot-integration](../create-external-bot-integration/SKILL.md)
+to define direct access and two-way delivery. Use this skill for any new
+native harness support its managed assignments require.
+
 Use this skill to add a harness to the **new, native Paperclip Runner** execution
 system. Here, adapter means the provider translation and launch integration
 behind a Runner harness driver. Preserve existing direct adapters and historical

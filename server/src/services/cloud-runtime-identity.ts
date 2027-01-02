@@ -1,3 +1,4 @@
+import { activateCloudBootstrapDiagnostics, beginCloudBootstrapPhase, createCloudBootstrapIdentityQueryScope, measureCloudBootstrapPhase } from "./cloud-bootstrap-diagnostics.js";
 import { DEFAULT_JSON_BODY_LIMIT_BYTES } from "../http/body-limits.js";
 import { parseIdleCapabilities, type IdleCapabilities } from "./idle-incoming-wake-capability.js";
 import { createHash, createPublicKey, timingSafeEqual, verify, type JsonWebKey } from "node:crypto";
@@ -405,38 +406,55 @@ export async function applyCloudRuntimeIdentityAssertion(input: {
   const previousOrigin = claims.previousOrigin;
   const canonicalOrigin = claims.canonicalOrigin;
 
-  const row = await input.db.transaction(async (tx) => {
-    const existing = await readPersistedIdentity(tx);
-    if (existing) {
-      if (!assertionsEqual(existing, claims)) {
+  activateCloudBootstrapDiagnostics();
+  const opened = beginCloudBootstrapPhase("identity.transaction_open");
+  let settled = (_failed = false) => {};
+  let transactionFailed = true;
+  const queries = createCloudBootstrapIdentityQueryScope();
+  const row = await queries.run(() => input.db.transaction(async (tx) => {
+    opened();
+    try {
+      const existing = await measureCloudBootstrapPhase("identity.read", () => readPersistedIdentity(tx));
+      if (existing) {
+        if (!assertionsEqual(existing, claims)) {
+          throw new Error("Cloud runtime identity is already claimed by another assertion");
+        }
+        return existing;
+      }
+
+      const now = input.now ?? new Date();
+      await measureCloudBootstrapPhase("identity.write", () => tx
+        .insert(instanceSettings)
+        .values({
+          singletonKey: SINGLETON_KEY,
+          general: {
+            v: 1,
+            stackId: claims.sub,
+            claimId: claims.claimId,
+            previousOrigin,
+            canonicalOrigin,
+            stackSlug: claims.stackSlug,
+          },
+          experimental: {},
+          createdAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoNothing({ target: instanceSettings.singletonKey }));
+      const durable = await measureCloudBootstrapPhase("identity.read_back", () => readPersistedIdentity(tx));
+      if (!durable || !assertionsEqual(durable, claims)) {
         throw new Error("Cloud runtime identity is already claimed by another assertion");
       }
-      return existing;
+      return durable;
+    } finally {
+      queries.settling();
+      settled = beginCloudBootstrapPhase("identity.transaction_settle");
     }
-
-    const now = input.now ?? new Date();
-    await tx
-      .insert(instanceSettings)
-      .values({
-        singletonKey: SINGLETON_KEY,
-        general: {
-          v: 1,
-          stackId: claims.sub,
-          claimId: claims.claimId,
-          previousOrigin,
-          canonicalOrigin,
-          stackSlug: claims.stackSlug,
-        },
-        experimental: {},
-        createdAt: now,
-        updatedAt: now,
-      })
-      .onConflictDoNothing({ target: instanceSettings.singletonKey });
-    const durable = await readPersistedIdentity(tx);
-    if (!durable || !assertionsEqual(durable, claims)) {
-      throw new Error("Cloud runtime identity is already claimed by another assertion");
-    }
-    return durable;
+  })).then((result) => {
+    transactionFailed = false;
+    return result;
+  }).finally(() => {
+    opened(transactionFailed);
+    settled(transactionFailed);
   });
 
   const previousIdentity = currentIdentity;
@@ -485,6 +503,7 @@ export const CLOUD_CONTROL_ACTIONS = [
   "task-drain:read-body",
   "task-drain:start",
   "task-drain:stop",
+  "managed-config:apply",
   "lifecycle:read",
   "lifecycle:unarchive-primary",
   "connector-events:wake",
@@ -628,8 +647,23 @@ export function verifyCloudControlAssertion(input: {
       throw new Error("Invalid Cloud idle status body");
     }
     payload.idleCapabilities = parseIdleCapabilities(Reflect.get(body, "idleCapabilities"));
+  } else if (payload.action === "managed-config:apply") {
+    if (
+      payload.idleCapabilities !== undefined
+      || typeof payload.bodySha256 !== "string"
+      || !/^[a-f0-9]{64}$/.test(payload.bodySha256)
+      || !input.rawBody
+      || input.rawBody.byteLength === 0
+      || input.rawBody.byteLength > DEFAULT_JSON_BODY_LIMIT_BYTES
+    ) {
+      throw new Error("Invalid Cloud managed-config body binding");
+    }
+    const raw = Buffer.from(input.rawBody);
+    if (createHash("sha256").update(raw).digest("hex") !== payload.bodySha256) {
+      throw new Error("Cloud managed-config body digest changed");
+    }
   } else {
-    if (payload.bodySha256 !== undefined) throw new Error("Cloud body binding requires task-drain:read-body");
+    if (payload.bodySha256 !== undefined) throw new Error("Cloud body binding requires task-drain:read-body or managed-config:apply");
     if (payload.idleCapabilities !== undefined) {
       if (payload.action !== "task-drain:read") throw new Error("Idle capabilities require task-drain:read");
       payload.idleCapabilities = parseIdleCapabilities(payload.idleCapabilities);

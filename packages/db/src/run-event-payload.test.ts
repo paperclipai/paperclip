@@ -44,4 +44,34 @@ describe("run-event JSONB payload codec", () => {
       expect(decodeRunEventPayload(encodeRunEventPayload(payload))).toEqual(payload);
     }
   });
+
+  it("round-trips unpaired UTF-16 surrogates in nested strings, arrays and keys without leaving lone surrogates in JSONB", () => {
+    const loneLow = "\udee1";
+    const loneHigh = "\ud83d";
+    const payload = {
+      prpEvent: {
+        sourceKind: "runner",
+        payload: {
+          output: `${loneLow} sliced emoji ${loneHigh} and valid 🧪 and literal \\udee1`,
+          items: [loneLow, loneHigh, "🧪", "\\udee1"],
+        },
+      },
+      [`key${loneLow}`]: "a",
+      [`key${loneHigh}`]: "b",
+    };
+    const encoded = encodeRunEventPayload(payload);
+    // No unescaped lone UTF-16 surrogate escape may remain in the JSON sent to PostgreSQL jsonb.
+    expect(encoded).not.toMatch(/(?<!\\)(?:\\\\)*\\ud[89a-f][0-9a-f]{2}/i);
+    const stored = JSON.parse(encoded);
+    expect(stored.prpEvent.sourceKind).toBe("runner");
+    expect(decodeRunEventPayload(encoded)).toEqual(payload);
+    expect(decodeRunEventPayload(stored)).toEqual(payload);
+  });
+
+  it("leaves literal backslash-u surrogate text and valid emoji pairs unchanged", () => {
+    const payload = { prpEvent: { payload: { output: "literal:\\udee1 emoji:🚀" } } };
+    const encoded = encodeRunEventPayload(payload);
+    expect(encoded).toBe(JSON.stringify(payload));
+    expect(decodeRunEventPayload(encoded)).toEqual(payload);
+  });
 });

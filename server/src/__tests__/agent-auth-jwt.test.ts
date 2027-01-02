@@ -322,4 +322,27 @@ describe("agent local JWT", () => {
       run_id: "run-1",
     });
   });
+
+  it("rejects legacy master-secret and foreign-instance tokens under strictRunAuthority", () => {
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+    process.env[instanceIdEnv] = "home-instance";
+    const valid = createLocalAgentJwt("agent-1", "company-1", "process", "run-1")!;
+    expect(verifyLocalAgentJwt(valid, { strictRunAuthority: true })).toMatchObject({
+      sub: "agent-1",
+      company_id: "company-1",
+      run_id: "run-1",
+      instance_id: "home-instance",
+    });
+
+    const [header, payload] = valid.split(".");
+    const input = `${header}.${payload}`;
+    const legacy = `${input}.${createHmac("sha256", process.env[secretEnv]!).update(input).digest("base64url")}`;
+    expect(verifyLocalAgentJwt(legacy)).not.toBeNull();
+    expect(verifyLocalAgentJwt(legacy, { strictRunAuthority: true })).toBeNull();
+
+    process.env[instanceIdEnv] = "foreign-clone";
+    const foreign = createLocalAgentJwt("agent-1", "company-1", "process", "run-1")!;
+    process.env[instanceIdEnv] = "home-instance";
+    expect(verifyLocalAgentJwt(foreign, { strictRunAuthority: true })).toBeNull();
+  });
 });

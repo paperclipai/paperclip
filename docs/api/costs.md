@@ -64,10 +64,13 @@ The cost reports above use the current UTC calendar month by default. To change 
 
 ```
 GET /api/companies/{companyId}/costs/subscriptions
+POST /api/companies/{companyId}/costs/subscriptions/refresh
 GET /api/companies/{companyId}/costs/quota-windows
 ```
 
 `costs/subscriptions` returns the subscription accounts that the caller can see, with their monthly fees. `costs/quota-windows` returns the quota windows that each connected subscription provider reports, with the percent used and the reset time.
+
+`POST /api/companies/{companyId}/costs/subscriptions/refresh` starts background subscription account discovery for the calling board member (viewers receive `403`). It returns HTTP `202` with `{ "status": "accepted" }` when discovery is started or already in flight. After a successful discovery completes, automatic requests for the same `(companyId, userId)` within the 5-minute cooldown window return HTTP `202` with `{ "status": "skipped" }`. Pass `{ "manual": true }` or `{ "force": true }` in the JSON body to bypass the cooldown for an explicit retry. Subscription price or link mutations clear the company cooldown automatically.
 
 Both are board-only. Both are separate from budgets.
 
@@ -81,9 +84,19 @@ Budgets count billed cost in cents (`billed_cents`). Usage with the billing type
 
 ```
 GET /api/companies/{companyId}/budgets/overview
+GET /api/companies/{companyId}/budgets/overview?scopeType=agent&scopeId={agentId}
 ```
 
-Returns every budget policy with its observed spend, status (`ok`, `warning`, or `hard_stop`), and window. Also returns the open budget incidents and the number of paused agents and projects.
+Returns budget policies with their observed spend, status (`ok`, `warning`, or `hard_stop`), and window, along with open budget incidents and counts of paused agents, paused projects, and pending incident approvals.
+
+Without query parameters, returns every budget policy and open budget incident for the company. To scope the overview to a single target, pass both `scopeType` and `scopeId`:
+
+| Query parameter | Accepted values | Meaning |
+|-----------------|-----------------|---------|
+| `scopeType` | `company`, `agent`, or `project` | Target scope kind. Must be paired with `scopeId` |
+| `scopeId` | UUID | Target company, agent, or project ID. Must be paired with `scopeType` |
+
+Passing only one parameter or an invalid value returns `400`. When filtered, `policies` and `activeIncidents` include only records for that scope, and `pausedAgentCount`, `pausedProjectCount`, and `pendingApprovalCount` are computed from those filtered results.
 
 ### Set Company Budget
 

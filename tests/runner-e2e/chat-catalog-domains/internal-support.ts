@@ -1,6 +1,7 @@
 import { collectConversationLinksWithDiagnostics, conversationLinkLocator, markdownLinkTargets, type ConversationLinkDiagnostics, type RenderedConversationLink } from "../chat-rendered-links.js";
 import { expect } from "@playwright/test";
 import type { ChatCatalogContext } from "../chat-catalog-contract.js";
+import { conversationComposer, settleOpenedTask } from "../chat-task-navigation.js";
 import type { ChatRun } from "../chat-flow.js";
 
 export interface Entity {
@@ -59,6 +60,7 @@ export async function observeInternal(ctx: ChatCatalogContext, state: Record<str
   const collected = source ? await collectConversationLinksWithDiagnostics(ctx.input.page, {
     origin: api.baseURL, companyId: fixtures.company.id, companyPrefix: fixtures.company.issuePrefix,
     sourceId: source.id, leadId: fixtures.agent.id, comments: chat, runs, projects, activity,
+    ...(Array.isArray(state.pluginPagePaths) && { pluginPagePaths: state.pluginPagePaths.map(String) }),
   }) : { links: [] };
   const renderedLinkEvidence = collected.links;
   const links = [...new Set(renderedLinkEvidence.map(link => link.href))];
@@ -139,14 +141,15 @@ export async function verifyInternalResult(ctx: ChatCatalogContext, _state: Reco
     const link = internalResultLink(ctx, o, href).first();
     await expect(link).toBeVisible(options());
     await link.click(options());
-    await ctx.input.page.waitForURL(url => {
+    if (kind === "issues") await settleOpenedTask(ctx.input.page, row, options());
+    else await ctx.input.page.waitForURL(url => {
       const parts = url.pathname.split("/").map(decodeURIComponent); const at = parts.indexOf(kind);
       return at >= 0 && [row.id, row.identifier, row.urlKey].includes(parts[at + 1]);
     }, options());
     await expect(ctx.input.page.getByRole("heading", { name: row.title ?? row.name!, exact: true }).first()).toBeVisible(options());
     await ctx.input.evidence(`chat-catalog-opened-${kind}-${row.id}.json`, { id: row.id, kind, url: ctx.input.page.url(), title: row.title ?? row.name });
     await ctx.input.page.goto(sourceUrl, { waitUntil: "domcontentloaded", ...options() });
-    await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible(options());
+    await expect(conversationComposer(ctx.input.page).or(ctx.input.page.getByTestId("task-chat-composer-takeover")).first()).toBeVisible(options());
     remainingBudget?.();
   }
 }

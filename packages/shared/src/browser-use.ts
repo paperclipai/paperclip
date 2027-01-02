@@ -1,6 +1,8 @@
 import { z } from "zod";
 
 export const BROWSER_USE_API_URL = "https://api.browser-use.com/api/v4";
+/** The only origin Browser Use live viewers are embedded from. */
+export const BROWSER_USE_LIVE_VIEW_ORIGIN = "https://live.browser-use.com";
 export const BROWSER_USE_IDLE_MS = 10 * 60 * 1000;
 /** Remote viewport dimensions, not Paperclip layout tokens. */
 export const BROWSER_USE_VIEWPORT_PRESETS = [

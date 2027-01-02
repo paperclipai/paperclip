@@ -1,3 +1,4 @@
+import { withPhotonConnectionRetirement } from "../../chat-channels/imessage-photon/company-retirement.js";
 import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
 import { notifyVoiceChange } from "../../voice/voice-recovery-notifications.js";
 import { notifyChatEndpointWork } from "../../chat-work-notifications.js";
@@ -9,10 +10,11 @@ import { publishActivity } from "../../activity-log.js";
 import type { ActivityPublication } from "../../../types/activity-publication.js";
 import { contentDeletionActor, deleteGoogleContentWhenAccessEnds } from "./google-content-retention.js";
 import { abandonedInvocationSql } from "./tool-invocation-liveness.js";
-import type { PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import type { PaperclipCloudConnector } from "../../oauth-broker-types.js";
 import { actorBinding, connectionActorUserId } from "../actor.js";
 import { deleteConnectionIntentPolicies } from "../connection-intent-policies.js";
 import { stageSlackCloudEnrollmentIntent } from "../../chat-channels/slack/cloud-enrollment.js";
+import { getRegisteredPluginWorkerManager } from "../../plugin-worker-registry.js";
 import { vercelConnectResourcesFor } from "../vercel-credentials.js";
 import type { ActorInfo } from "../types.js";
 import { chatCredentialMutationLease } from "../../chat-credential-mutation-lease.js";
@@ -21,6 +23,7 @@ import { chatEndpoints } from "@paperclipai/db";
 import { isBrowserUseConnection } from "../../browser-use-client.js";
 import { browserUseService } from "../../browser-use.js";
 import { emitConnectionUpdated } from "../../connector-telemetry.js";
+import { emitChatChannelDisconnectedAfterCommit } from "../../chat-channels/telemetry.js";
 import { and, eq, inArray, isNull, ne, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { connectionGrants, connectionTokenIssuances, companySecretBindings, companySecrets, userSecretDefinitions, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolOauthStates, toolGatewaySessions, toolMcpGateways, toolMcpGatewayTokens, toolProfileBindings, toolProfileEntries, toolInvocations, toolProfiles, toolRuntimeSlots } from "@paperclipai/db";
@@ -90,7 +93,7 @@ type RemovalDependencies = {
   secrets: ReturnType<typeof secretService>;
   runtimeSupervisor: Pick<ReturnType<typeof createToolRuntimeSupervisor>, "stopSlot">;
   vercelConnect: VercelConnectClient | null;
-  currentCloudConnector: () => PaperclipCloudConnector | null;
+  currentCloudConnector: (companyId?: string, pinnedBrokerId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
   getConnectionRow(idOrUid: string, companyId?: string): Promise<typeof toolConnections.$inferSelect>;
 };
 
@@ -199,14 +202,32 @@ async function removeConnection(
   ): Promise<ToolConnectionRemovalResult> {
     await actor?.managementContext?.reauthorize();
     const connection = await getConnectionRow(connectionId, companyId);
+    const retirement = await withPhotonConnectionRetirement(db, connection.id, connection.companyId,
+      () => removeConnectionUnlocked(connectionId, companyId, actor), connectionActorUserId(actor), actor?.managementContext);
+    if (retirement.handled) return retirement.value;
     const [endpoint] = await db.select().from(chatEndpoints).where(and(eq(chatEndpoints.connectionId, connection.id), eq(chatEndpoints.companyId, connection.companyId), eq(chatEndpoints.provider, "slack")));
     if (!endpoint) return removeConnectionUnlocked(connectionId, companyId, actor);
     return chatCredentialMutationLease(db)(endpoint, async lease => {
       await db.transaction(async tx => {
         await lease.assertOwned(tx);
+        const [currentEndpoint] = await tx
+          .select({ status: chatEndpoints.status })
+          .from(chatEndpoints)
+          .where(eq(chatEndpoints.id, endpoint.id))
+          .for("update");
         await tx.update(chatEndpoints).set({ status: "archived", updatedAt: new Date() }).where(eq(chatEndpoints.id, endpoint.id));
         await tx.update(toolConnections).set({ status: "archived", enabled: false, updatedAt: new Date() }).where(eq(toolConnections.id, connection.id));
-        await stageSlackCloudEnrollmentIntent(tx as unknown as Db, endpoint.id, connectionActorUserId(actor));
+        await stageSlackCloudEnrollmentIntent(tx as unknown as Db, endpoint.id, connectionActorUserId(actor), {
+          workerManager: getRegisteredPluginWorkerManager(db),
+        });
+        if (currentEndpoint && currentEndpoint.status !== "archived") {
+          emitChatChannelDisconnectedAfterCommit({
+            endpoint,
+            reason: "removed",
+            previousStatus: currentEndpoint.status,
+            actorUserId: connectionActorUserId(actor),
+          });
+        }
         await lease.assertOwned(tx);
       });
       await removeSlackRegistration(db, endpoint.id, lease);

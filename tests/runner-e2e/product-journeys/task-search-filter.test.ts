@@ -33,10 +33,11 @@ function fixture(fault?: Fault, shell: "coordinator" | "streamlined" | "legacy" 
   const observed: Array<{ event: "reload" | "back"; route: "collection" | "detail"; query: string;
     backlog: boolean; taskIds: string[]; displayedId: string | null; view: string }> = [];
   let pathname = "/QA/issues";
-  let collection: CollectionState = { query: "old search", backlog: true };
+  let collection: CollectionState = { query: shell === "coordinator" ? "old search" : "", backlog: true };
   let previous: CollectionState | undefined;
   let allTasks = shell !== "streamlined";
   let selectedView = allTasks ? "all" : "mine";
+  let expanded = false;
   let viewMenu = false;
   let filterMenu = false;
   let displayedId: string | null = null;
@@ -79,12 +80,14 @@ function fixture(fault?: Fault, shell: "coordinator" | "streamlined" | "legacy" 
           if (fault !== "ignore-named-view") selectedView = "backlog";
           collection = { query: "", backlog: true }; viewMenu = false;
         } },
-      { key: "search", role: "textbox", name: "Search tasks", visible: allTasks && !displayedId,
+      { key: "expand-search", role: "button", name: "Search tasks", visible: allTasks && !displayedId && !collection.query && !expanded,
+        click: () => { expanded = true; } },
+      { key: "search", role: "textbox", name: "Search tasks", visible: allTasks && !displayedId && (expanded || !!collection.query),
         fill: value => { collection.query = value; }, value: () => collection.query },
       { key: "layout", role: "button", name: "List view", visible: allTasks && !displayedId, click: () => {} },
       { key: "filter", role: "button", name: collection.backlog ? "1" : "Filter",
         title: collection.backlog ? "Filters: 1" : "Filter", visible: allTasks && !displayedId,
-        click: () => { filterMenu = true; } },
+        click: () => { expanded = false; filterMenu = true; } },
       { key: "filters", role: "dialog", name: "Filters", visible: filterMenu, children: [clear,
         { key: "status-group", children: [{ key: "status-heading", text: "Status" }, status] },
         { key: "responsible-group", children: [{ key: "responsible-heading", text: "Responsible" },
@@ -142,6 +145,7 @@ function fixture(fault?: Fault, shell: "coordinator" | "streamlined" | "legacy" 
   const page = {
     url: () => `${origin}${pathname}`,
     locator(selector: string) {
+      if (selector === 'input[aria-label="Search tasks"]') return locator(() => nodes().filter(node => node.key === "search"));
       if (selector === "main#main-content") return locator(() => [{ key: "main" }]);
       if (selector === "main#main-content a[data-inbox-issue-link]") return locator(links);
       throw Error(`Unsupported product selector: ${selector}`);

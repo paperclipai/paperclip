@@ -1,5 +1,5 @@
 import { HttpError } from "../errors.js";
-import { BROWSER_USE_API_URL } from "@paperclipai/shared";
+import { BROWSER_USE_API_URL, BROWSER_USE_LIVE_VIEW_ORIGIN } from "@paperclipai/shared";
 import { z } from "zod";
 import { guardedRemoteHttpFetch } from "./remote-http-fetch.js";
 
@@ -36,7 +36,7 @@ export function browserUseViewerUrl(value: unknown): string {
     );
   }
   if (
-    url.origin !== "https://live.browser-use.com" ||
+    url.origin !== BROWSER_USE_LIVE_VIEW_ORIGIN ||
     url.username ||
     url.password
   ) {

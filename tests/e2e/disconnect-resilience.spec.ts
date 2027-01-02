@@ -257,52 +257,19 @@ test("a reload during a 20-second outage restores settings, sidebar and a recent
     await expect(page.locator('input[type="text"]').first()).toHaveValue(data.company.name);
     await expectReconnecting(page);
     await page.goBack();
-    await expect(page.getByRole("link").filter({ hasText: data.issue.title }).first()).toBeVisible();
+    await expect(page).toHaveURL(data.route);
+    const sidebar = page.getByRole("navigation", { name: "Workspace navigation" });
+    const tasks = sidebar.getByRole("link", { name: "Tasks", exact: true });
+    await expect(tasks).toBeVisible();
+    await expect(tasks).toHaveAttribute("href", `/${data.company.issuePrefix}/issues`);
     await expect(page.getByTestId("issue-detail-header").getByRole("heading", { name: data.issue.title, exact: true })).toBeVisible();
     await expectReconnecting(page);
     await expect(page.getByText(data.issue.description, { exact: true }).first()).toBeVisible();
     interruption.end();
     await expect(page.locator('[data-connection-status="back_online"]')).toBeVisible({ timeout: 35_000 });
-  } finally {
-    await request.patch(`/api/companies/${data.company.id}`, { data: { status: "archived" } });
-  }
-});
-
-test("a legacy Inbox reload retains its saved task rows during a 20-second outage", async ({ page, request }) => {
-  const data = await fixture(request);
-  try {
-    const session = await json(await request.get("/api/auth/get-session"));
-    await json(await request.patch(`/api/issues/${data.issue.id}`, { data: { status: "todo", assigneeUserId: session.user.id } }));
-    // Serve complete server-derived settings throughout reloads without
-    // retaining route.fetch responses that can be disposed during teardown.
-    const [experimental, preferences] = await Promise.all([
-      request.get("/api/instance/settings/experimental").then(json),
-      request.get("/api/workspace-preferences/me").then(json),
-    ]);
-    await page.route("**/api/instance/settings/experimental", route => route.fulfill({
-      json: { ...experimental, enableClassicTaskInterface: true, enableStreamlinedUi: false },
-    }));
-    await page.route("**/api/workspace-preferences/me", route => route.fulfill({
-      json: { ...preferences, coordinatorWorkspaceEnabled: false },
-    }));
-    await page.goto(`/${data.company.issuePrefix}/inbox/all`);
-    const row = page.locator("[data-inbox-item]").filter({ hasText: data.issue.title });
-    await expect(row).toBeVisible({ timeout: 30_000 });
-    await expect.poll(() => page.evaluate(id => Object.entries(localStorage).some(([key, value]) => {
-      if (!key.startsWith("paperclip:query-cache:v1:")) return false;
-      try {
-        return JSON.parse(value).state?.queries?.some((query: { queryKey: unknown[]; state: { data?: Array<{ id: string }> } }) =>
-          query.queryKey.includes("compact") && Array.isArray(query.state.data) && query.state.data.some(task => task.id === id)) ?? false;
-      } catch { return false; }
-    }), data.issue.id)).toBe(true);
-    const interruption = await outage(page);
-    await page.reload();
-    await expectReconnecting(page);
-    await expect(row).toBeVisible();
-    await expect(page.getByRole("status", { name: "Loading tasks" })).toHaveCount(0);
-    interruption.end();
-    await expect(page.locator('[data-connection-status="back_online"]')).toBeVisible({ timeout: 35_000 });
-    await expect(row).toBeVisible();
+    const recentTask = sidebar.getByRole("link").filter({ hasText: data.issue.title });
+    await expect(recentTask).toBeVisible();
+    await expect(recentTask).toHaveAttribute("href", data.route);
   } finally {
     await request.patch(`/api/companies/${data.company.id}`, { data: { status: "archived" } });
   }

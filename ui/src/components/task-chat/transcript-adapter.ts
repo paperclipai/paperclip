@@ -18,6 +18,7 @@ import type {
   TaskChatTurnChildItem,
   TaskChatTurnItem,
   TaskChatProviderActivityItem,
+  TaskChatProtocolChild,
   TaskChatProtocolDetail,
   TaskChatProtocolItem,
   TaskChatProtocolStep,
@@ -28,10 +29,12 @@ import type {
   TaskChatMarkerItem,
   TaskChatSubagent,
   TaskChatSubagentGroupItem,
+  TaskChatWorkflowItem,
 } from "./task-chat-model";
 import {
   humanizeToolName,
   isGenericToolName,
+  meaningfulProviderToolSummary,
   toolActivityPresentation,
   toolTaxonomy,
 } from "./tool-taxonomy";
@@ -57,6 +60,33 @@ export interface TranscriptTimeSegment {
   entries: TranscriptEntry[];
 }
 
+export function unclassifiedTextAsProgress(items: readonly TaskChatItem[]): TaskChatItem[] {
+  return items.map((item) => item.kind === "message" && (item.channel == null || item.channel === "unknown")
+    ? { ...item, channel: "progress" }
+    : item);
+}
+
+export function steeredTimelineMs(entries: readonly TranscriptEntry[], running: boolean): (entry: TranscriptEntry) => number {
+  const entryMs = (entry: TranscriptEntry) => {
+    const parsed = Date.parse(entry.ts);
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+  const finishedMs = new Map<string, number>();
+  const messageMs = new Map<string, number>();
+  for (const entry of entries) {
+    if (entry.kind === "assistant" && entry.itemId && !messageMs.has(entry.itemId)) {
+      const startedMs = entry.startedTs ? Date.parse(entry.startedTs) : NaN;
+      messageMs.set(entry.itemId, Number.isFinite(startedMs) ? startedMs : entryMs(entry));
+    }
+    if (entry.kind === "tool_result" && !entry.delta) finishedMs.set(entry.toolUseId, entryMs(entry));
+  }
+  return (entry) => {
+    if (entry.kind === "assistant" && entry.itemId) return messageMs.get(entry.itemId) ?? entryMs(entry);
+    if ((entry.kind !== "tool_call" && entry.kind !== "tool_result" && entry.kind !== "diff") || !entry.toolUseId) return entryMs(entry);
+    return finishedMs.get(entry.toolUseId) ?? (running ? Number.MAX_SAFE_INTEGER : entryMs(entry));
+  };
+}
+
 /**
  * Split one provider run at durable in-turn input timestamps. Each boundary
  * belongs to the segment after it, so a steering acknowledgement can stay in
@@ -67,6 +97,10 @@ export function splitTranscriptAtAnchors(
   entries: readonly TranscriptEntry[],
   startMs: number,
   rawAnchors: readonly number[],
+  timelineMs: (entry: TranscriptEntry) => number = (entry) => {
+    const parsed = Date.parse(entry.ts);
+    return Number.isFinite(parsed) ? parsed : 0;
+  },
 ): TranscriptTimeSegment[] {
   const anchors = [...new Set(rawAnchors.filter(Number.isFinite))].sort(
     (a, b) => a - b,
@@ -80,19 +114,38 @@ export function splitTranscriptAtAnchors(
       },
     ];
   }
-  return [startMs, ...anchors].map((segmentStartMs, index) => {
+  const segments = [startMs, ...anchors].map((segmentStartMs, index) => {
     const segmentEndMs = anchors[index] ?? Number.POSITIVE_INFINITY;
     return {
       startMs: segmentStartMs,
       endMs: segmentEndMs,
       entries: entries.filter((entry) => {
-        const parsed = Date.parse(entry.ts);
-        const entryMs = Number.isFinite(parsed) ? parsed : 0;
+        const entryMs = timelineMs(entry);
         const afterStart = index === 0 || entryMs >= segmentStartMs;
         return afterStart && entryMs < segmentEndMs;
       }),
     };
   });
+  // A background workflow can outlast a segment. Each report is a full
+  // snapshot, so only the latest segment that has one keeps the card.
+  const claimed = new Set<string>();
+  for (const segment of [...segments].reverse()) {
+    const own = new Set<string>();
+    segment.entries = segment.entries.filter((entry) => {
+      const id = workflowEntryId(entry);
+      if (!id) return true;
+      own.add(id);
+      return !claimed.has(id);
+    });
+    own.forEach((id) => claimed.add(id));
+  }
+  return segments;
+}
+
+function workflowEntryId(entry: TranscriptEntry): string | undefined {
+  return entry.kind === "provider_activity" && entry.family === "delegation" && entry.payload.workflow !== undefined
+    ? stringValue(entry.payload.delegationId)
+    : undefined;
 }
 
 /**
@@ -536,6 +589,7 @@ function providerActivityItem(
             progress: stringValue(child.activitySummary),
             prompt: stringValue(child.prompt),
             result: stringValue(child.result),
+            ...workflowAgentFacts(child.workflowAgent),
           }))
       : [];
 
@@ -587,10 +641,56 @@ function providerActivityItem(
           const atMs = Date.parse(entry.ts);
           return {
             activityId: stringValue(entry.payload.delegationId),
+            ...workflowFacts(entry.payload.workflow),
             ...(Number.isFinite(atMs) ? { startedAtMs: atMs, updatedAtMs: atMs } : {}),
           };
         })()
       : {}),
+  };
+}
+
+function countValue(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function workflowAgentFacts(value: unknown): Pick<TaskChatProtocolChild, "workflowAgent"> {
+  if (value === undefined) return {};
+  const agent = objectRecord(value);
+  const totalTokens = countValue(agent.totalTokens);
+  return {
+    workflowAgent: {
+      phase: countValue(agent.phase),
+      startedAtMs: countValue(agent.startedAtMs),
+      durationMs: countValue(agent.durationMs),
+      toolCalls: countValue(agent.toolCalls),
+      ...(totalTokens === null ? {} : { totalTokens }),
+    },
+  };
+}
+
+function workflowFacts(value: unknown): Pick<TaskChatProviderActivityItem, "workflow"> {
+  if (value === undefined) return {};
+  const workflow = objectRecord(value);
+  const agents = objectRecord(workflow.agents);
+  return {
+    workflow: {
+      name: stringValue(workflow.name) ?? "Workflow",
+      description: stringValue(workflow.description),
+      startedAtMs: countValue(workflow.startedAtMs),
+      phases: (Array.isArray(workflow.phases) ? workflow.phases : []).slice(0, 64).map(objectRecord).map((phase, index) => ({
+        index: countValue(phase.index) ?? index,
+        title: stringValue(phase.title) ?? `Phase ${index + 1}`,
+        total: countValue(phase.total) ?? 0,
+        done: countValue(phase.done) ?? 0,
+      })),
+      counts: {
+        total: countValue(agents.total) ?? 0,
+        running: countValue(agents.running) ?? 0,
+        completed: countValue(agents.completed) ?? 0,
+        failed: countValue(agents.failed) ?? 0,
+      },
+      totalTokens: countValue(workflow.totalTokens) ?? 0,
+    },
   };
 }
 
@@ -601,21 +701,53 @@ function providerItemDetail(
   return item.details.find((detail) => detail.label === label)?.value;
 }
 
-function meaningfulProviderToolSummary(value: string | undefined): boolean {
-  return Boolean(
-    value && !isGenericToolName(value) && !/^tool(?:\s+|_)call\b/i.test(value),
-  );
-}
-
 /**
  * Provider lifecycle records are deltas. A terminal update owns status and
  * output, while earlier identity/progress fields survive when later frames
  * omit them or carry ACPX's literal `tool call` placeholder.
  */
+function mergeDelegationChildren(
+  previous: readonly TaskChatProtocolChild[],
+  incoming: readonly TaskChatProtocolChild[],
+): TaskChatProtocolChild[] {
+  if (incoming.length === 0) return [...previous];
+  const previousById = new Map(previous.map((child) => [child.id, child]));
+  const singleFallback =
+    previous.length === 1 && incoming.length === 1 ? previous[0] : undefined;
+  return incoming.map((child) => {
+    const prev = previousById.get(child.id) ?? singleFallback;
+    if (!prev) return child;
+    const role = child.role ?? prev.role;
+    const model = child.model ?? prev.model;
+    const summary = child.summary ?? prev.summary;
+    const prompt = child.prompt ?? prev.prompt;
+    const result = child.result ?? prev.result;
+    return {
+      ...child,
+      title: role ?? (child.title !== "Subagent" ? child.title : prev.title),
+      role,
+      model,
+      summary,
+      prompt,
+      result,
+      metadata: [model, child.progress].filter(Boolean).join(" · ") || undefined,
+    };
+  });
+}
+
 function mergeProviderActivityItem(
   previous: TaskChatProviderActivityItem,
   incoming: TaskChatProviderActivityItem,
 ): TaskChatProviderActivityItem {
+  if (previous.family === "delegation" && incoming.family === "delegation") {
+    return {
+      ...incoming,
+      id: previous.id,
+      startedAt: previous.startedAt ?? incoming.startedAt,
+      ...(previous.startedAtMs != null ? { startedAtMs: previous.startedAtMs } : {}),
+      children: mergeDelegationChildren(previous.children, incoming.children),
+    };
+  }
   if (
     previous.family !== "tool_execution" ||
     incoming.family !== "tool_execution"
@@ -719,12 +851,12 @@ export function reconcileSegmentRuntimeRequests(
     const state = context.get(item.id);
     if (!state || (state.item.status === "pending" ? !carryPending : !owned.has(state.origin))) return [];
     retained.add(item.id);
-    return [state.item];
+    return [owned.has(state.origin) ? state.item : { ...state.item, carried: true }];
   });
   const carried: TaskChatItem[] = [];
   if (carryPending) {
     for (const { item } of context.values()) {
-      if (item.status === "pending" && !retained.has(item.id)) carried.push(item);
+      if (item.status === "pending" && !retained.has(item.id)) carried.push({ ...item, carried: true });
     }
   }
   // A carried request predates this section. Keep newer requests last so the
@@ -1194,6 +1326,7 @@ export function transcriptToTaskChatItems(
           ...(entry.acceptedResponseWake
             ? { acceptedResponseWake: entry.acceptedResponseWake }
             : {}),
+          ...(entry.summaryIsReply ? { summaryIsReply: true } : {}),
         });
         resetInline();
         break;
@@ -1279,7 +1412,9 @@ export function transcriptToTaskChatItems(
       } else if (
         item.kind === "protocol" &&
         item.surface === "provider_activity" &&
-        item.status === "running"
+        item.status === "running" &&
+        // A workflow can outlast this part of the turn; workflowRow settles it.
+        !item.workflow
       ) {
         item.status = "interrupted";
         item.summary = item.summary
@@ -1323,10 +1458,11 @@ export function transcriptToTaskChatItems(
  */
 export function settledRunChildren(
   parsed: readonly TaskChatItem[],
+  runLive = false,
 ): TaskChatTurnChildItem[] {
   // A finished run's compactions render as thread dividers (see
   // settledCompactionMarkers), not inside its collapsed turn.
-  return buildTurnTimelineRows(parsed, false).filter((item) => !isCompactionDivider(item));
+  return buildTurnTimelineRows(parsed, false, runLive).filter((item) => !isCompactionDivider(item));
 }
 
 /**
@@ -1344,6 +1480,57 @@ export function settledCompactionMarkers(
     markers.push(contextCompactedMarker(entry, `${runId}:compaction:${String(entry.payload.compactionId ?? "")}:${index}`));
   });
   return markers;
+}
+
+/**
+ * Collapse back-to-back `context_compacted` dividers that have no visible
+ * message or activity between them into a single counted divider, keeping
+ * the latest timestamp and the most recent token transition detail.
+ */
+function collapseConsecutiveCompactionMarkers<T extends TaskChatItem | TaskChatTurnChildItem>(
+  items: readonly T[],
+): T[] {
+  const result: T[] = [];
+  let index = 0;
+  while (index < items.length) {
+    const item = items[index]!;
+    if (item.kind !== "marker" || item.variant !== "context_compacted") {
+      result.push(item);
+      index += 1;
+      continue;
+    }
+    let end = index + 1;
+    while (end < items.length) {
+      const next = items[end]!;
+      if (next.kind === "marker" && next.variant === "context_compacted") {
+        end += 1;
+      } else {
+        break;
+      }
+    }
+    const count = end - index;
+    if (count === 1) {
+      result.push(item);
+    } else {
+      const last = items[end - 1] as TaskChatMarkerItem;
+      let detail: string | undefined;
+      for (let cursor = end - 1; cursor >= index; cursor -= 1) {
+        const candidate = (items[cursor] as TaskChatMarkerItem).detail;
+        if (candidate) {
+          detail = candidate;
+          break;
+        }
+      }
+      result.push({
+        ...item,
+        label: `Context compacted (${count}×)`,
+        ...(detail ? { detail } : {}),
+        createdAtIso: last.createdAtIso ?? item.createdAtIso,
+      } as T);
+    }
+    index = end;
+  }
+  return result;
 }
 
 /**
@@ -1411,13 +1598,16 @@ export function omitProgressRepeatedByResponseAcrossSegments(
  * joined by a blank line. The closing message is the response's own item, so
  * its progress is already gone; the earlier messages remain as progress. When
  * the latest progress messages make up the whole response, or its opening
- * paragraphs, the response bubble owns them. One backward walk, bounded by the
- * response length.
+ * lines, the response bubble owns them. Blank lines do not count, because an
+ * agent that repeats its messages in the response can space them differently.
+ * One backward walk, bounded by the response length.
  */
 function omitProgressComposingResponse(
   segments: readonly (readonly TaskChatItem[])[],
   normalizedResponse: string,
 ): readonly (readonly TaskChatItem[])[] {
+  const lines = (text: string) => text.trim().replace(/[ \t]*\n(?:[ \t]*\n)*/g, "\n");
+  const response = lines(normalizedResponse);
   let composed = "";
   let matched = 0;
   let count = 0;
@@ -1426,20 +1616,43 @@ function omitProgressComposingResponse(
     const items = segments[segmentIndex]!;
     for (let index = items.length - 1; index >= 0; index -= 1) {
       const item = items[index]!;
-      const text = item.kind === "message" && item.interstitial && item.channel === "progress" ? item.text.trim() : "";
+      const text = item.kind === "message" && item.interstitial && item.channel === "progress" ? lines(item.text) : "";
       if (!text) continue;
-      composed = composed ? `${text}\n\n${composed}` : text;
-      if (composed.length > normalizedResponse.length) break walk;
+      composed = composed ? `${text}\n${composed}` : text;
+      if (composed.length > response.length) break walk;
       count += 1;
       omitted.push(`${segmentIndex}:${index}`);
-      if ((count > 1 && composed === normalizedResponse) || normalizedResponse.startsWith(`${composed}\n\n`)) matched = count;
+      if (composed === response || response.startsWith(`${composed}\n`)) matched = count;
     }
   }
-  if (!matched) return segments;
-  const hidden = new Set(omitted.slice(0, matched));
+  const hidden = new Set(matched ? omitted.slice(0, matched) : interruptedProgressOfResponse(segments, response, lines));
+  if (!hidden.size) return segments;
   return segments.map((items, segmentIndex) =>
     items.filter((_, index) => !hidden.has(`${segmentIndex}:${index}`)),
   );
+}
+
+function interruptedProgressOfResponse(
+  segments: readonly (readonly TaskChatItem[])[],
+  response: string,
+  lines: (text: string) => string,
+): string[] {
+  const progressText = (item: TaskChatItem) =>
+    item.kind === "message" && item.interstitial && item.channel === "progress" ? lines(item.text) : "";
+  const segmentIndex = segments.findLastIndex((items) => items.some((item) => progressText(item)));
+  const items = segments[segmentIndex] ?? [];
+  const matched: string[] = [];
+  let remaining = response;
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const text = progressText(items[index]!);
+    if (!text) continue;
+    const complete = remaining === text || remaining.startsWith(`${text}\n`);
+    if (!complete && !remaining.endsWith(`\n${text}`)) continue;
+    matched.push(`${segmentIndex}:${index}`);
+    if (complete) return matched;
+    remaining = remaining.slice(0, -text.length - 1);
+  }
+  return [];
 }
 
 /**
@@ -1702,6 +1915,7 @@ export function paperclipRunnerFinalResponse(
     // It streamed into view while the turn was live; dropping it on settle
     // makes the conversation flash and lose that reply. Wait stubs are
     // skipped, not terminal: a provider may echo one after its reply.
+    const summaryIsReply = yieldedResults.some((result) => result.summaryIsReply);
     const waitSummaries = [
       options?.waitSummary,
       ...yieldedResults.map((result) => result.summary),
@@ -1709,7 +1923,7 @@ export function paperclipRunnerFinalResponse(
     for (let index = parsed.length - 1; index >= 0; index -= 1) {
       const item = parsed[index];
       if (item.kind !== "message" || item.channel !== "final") continue;
-      if (isYieldedWaitStub(item.text, waitSummaries)) continue;
+      if (summaryIsReply ? !item.text.trim() : isYieldedWaitStub(item.text, waitSummaries)) continue;
       return item;
     }
     return undefined;
@@ -2057,7 +2271,7 @@ function delegationItem(
     item.kind === "protocol" &&
     item.surface === "provider_activity" &&
     item.family === "delegation" &&
-    item.children.length > 0
+    (item.children.length > 0 || item.workflow !== undefined)
   ) ? item : null;
 }
 
@@ -2070,6 +2284,34 @@ function subagentStatus(
   if (raw === "interrupted" || raw === "cancelled") return "cancelled";
   // A child still running after its run settled was cut off.
   return running ? "running" : "cancelled";
+}
+
+/** One card per workflow, with a row for each of its agents. */
+function workflowRow(
+  item: TaskChatProviderActivityItem,
+  workflow: NonNullable<TaskChatProviderActivityItem["workflow"]>,
+  running: boolean,
+): TaskChatWorkflowItem {
+  const status = subagentStatus(item.status, running);
+  return {
+    ...workflow,
+    id: `${item.id}:workflow`,
+    kind: "workflow",
+    status,
+    finishedAtMs: status === "running" ? null : (item.updatedAtMs ?? null),
+    agents: item.children.map((child) => ({
+      phase: null,
+      startedAtMs: null,
+      durationMs: null,
+      toolCalls: null,
+      ...child.workflowAgent,
+      id: child.id,
+      label: child.summary ?? "Agent",
+      status: child.status === "waiting" && running ? "queued" : subagentStatus(child.status, running),
+      model: child.model,
+      activity: child.progress,
+    })),
+  };
 }
 
 /** One subagent per delegation child; the first child owns nested tools. */
@@ -2100,6 +2342,8 @@ function subagentsFromDelegation(
 export function buildTurnTimelineRows(
   parsed: readonly TaskChatItem[],
   running: boolean,
+  /** A background workflow outlives the reply, so its state follows the run. */
+  runLive = running,
 ): TaskChatTurnChildItem[] {
   const rows: TaskChatTurnChildItem[] = [];
   let current: TaskChatActivityPhaseItem | null = null;
@@ -2148,6 +2392,11 @@ export function buildTurnTimelineRows(
   });
   for (const item of parsed) {
     const delegation = delegationItem(item);
+    if (delegation?.workflow) {
+      rows.push(workflowRow(delegation, delegation.workflow, runLive));
+      current = null;
+      continue;
+    }
     if (delegation) {
       const subagents = subagentsFromDelegation(delegation, running);
       if (delegation.activityId && subagents[0])
@@ -2288,7 +2537,7 @@ export function buildTurnTimelineRows(
     if (row.kind === "activity_phase") row.summary = phaseSummary(row.items);
   }
   if (running && current && meaningful.includes(current)) current.active = true;
-  return meaningful;
+  return collapseConsecutiveCompactionMarkers(meaningful);
 }
 
 /**
@@ -2331,7 +2580,7 @@ export function buildActivityPhases(
   );
 }
 
-function formatDurationLabel(ms: number): string | undefined {
+export function formatDurationLabel(ms: number): string | undefined {
   if (!Number.isFinite(ms) || ms <= 0) return undefined;
   const totalSec = Math.round(ms / 1000);
   if (totalSec < 1) return "1s";
@@ -2471,7 +2720,7 @@ export function assembleThreadItems(
     if (following) out.push(...following);
   }
   while (next < unanchored.length) out.push(unanchored[next++].turn);
-  return out;
+  return collapseConsecutiveCompactionMarkers(out);
 }
 
 /** Stable id of the description-as-first-bubble item (PAP-375). */
@@ -2573,6 +2822,7 @@ export function coalesceSettledTurns(
         const mcpStartupFailures = mergeMcpStartupFailures(held.mcpStartupFailures, item.mcpStartupFailures);
         out.push({
           ...held,
+          sourceRunId: item.sourceRunId ?? held.sourceRunId,
           items: [...held.items, ...item.items],
           ...(mcpStartupFailures ? { mcpStartupFailures } : {}),
           finalResponse: item.finalResponse ?? held.finalResponse,

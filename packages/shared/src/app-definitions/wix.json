@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "slug": "wix",
   "name": "Wix",
-  "description": "Connect Wix's provider-hosted MCP server.",
+  "description": "Manage Wix sites, domains, media, APIs, and documentation through Wix's hosted MCP server.",
   "categories": [
     "content"
   ],
@@ -24,22 +24,74 @@
       "ownershipModes": [
         "dcr"
       ],
-      "whenToUse": "Use browser sign-in for the provider-hosted MCP server.",
+      "whenToUse": "Use browser sign-in for Wix's provider-hosted MCP server.",
       "defaults": {
         "serverUrl": "https://mcp.wix.com/mcp",
         "scopesHint": [
           "offline_access"
         ]
       },
-      "guidanceMd": "Connect Wix in the browser. A Wix account with access to the relevant sites.",
+      "guidanceMd": "Sign in to Wix in your browser to authorize Paperclip against `https://mcp.wix.com/mcp`.",
       "riskTier": "S3",
       "label": "Sign in with Wix",
       "consoleLinks": {
         "docs": "https://www.wix.com/studio/developers/mcp-server"
       },
       "warnings": [
-        "A Wix account with access to the relevant sites."
+        "All read and write actions start Allowed; adjust any tool to Ask first or Blocked on the Permissions screen."
       ]
     }
-  ]
+  ],
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "quarantineNewEntries": true,
+    "unlisted": "write",
+    "read": [
+      "BrowseWixRESTDocsMenu",
+      "CheckDomainAvailability",
+      "GetSiteContext",
+      "GetSuggestedDomains",
+      "ListWixSites",
+      "PreviewWixEmailCampaign",
+      "ReadFullDocsArticle",
+      "ReadFullDocsMethodSchema",
+      "SearchBuildAppsDocumentation",
+      "SearchDevelopmentDocumentation",
+      "SearchSiteTemplates",
+      "SearchWixAPISpec",
+      "SearchWixCLIDocumentation",
+      "SearchWixHeadlessDocumentation",
+      "SearchWixHelpCenter",
+      "SearchWixRESTDocumentation",
+      "SearchWixSDKDocumentation",
+      "SearchWixWDSDocumentation",
+      "StartDeployWebsite",
+      "StartHeadlessBuild",
+      "StartStudioTwoSite",
+      "WixREADME",
+      "WixSiteCreation",
+      "WixSitePanel",
+      "pullSiteCreationJob"
+    ],
+    "write": [
+      "ClaimAnonymousSite",
+      "CreateSiteFromTemplate",
+      "ReportIssueToWix",
+      "UploadImageToWixSite",
+      "WixHarmonyEditorBuild",
+      "import-claude-design-from-url"
+    ],
+    "destructive": [
+      "CallWixSiteAPI",
+      "ExecuteWixAPI",
+      "ManageWixSite",
+      "UploadHeadlessWebsiteFiles"
+    ]
+  },
+  "agentInstructions": {
+    "id": "wix-default-v1",
+    "version": 1,
+    "title": "Wix operational guidance",
+    "text": "## Wix connector guidance\n\n- **Orient first**: Call `ListWixSites` to discover authorized sites and `GetSiteContext` before inspecting or updating a specific site.\n- **Verify REST schemas before mutating**: Use `SearchWixRESTDocumentation` and `ReadFullDocsMethodSchema` (or `SearchWixAPISpec`) to confirm exact endpoints and payloads before calling `CallWixSiteAPI`, `ExecuteWixAPI`, or `ManageWixSite`.\n- **Preview before sending campaigns**: When working with email campaigns, call `PreviewWixEmailCampaign` to verify output without sending.\n- **Avoid unintended publishing or account changes**: Do not create sites (`CreateSiteFromTemplate`), publish headless files (`UploadHeadlessWebsiteFiles`), or run destructive `ManageWixSite` / `CallWixSiteAPI` mutations unless explicitly requested."
+  }
 }

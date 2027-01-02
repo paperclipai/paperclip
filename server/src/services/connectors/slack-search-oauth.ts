@@ -24,6 +24,7 @@ import {
 import { secretService } from "../secrets.js";
 import { toolAccessService } from "../tool-access.js";
 import { logActivity } from "../activity-log.js";
+import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "../assigned-mcp-invalidation-guard.js";
 import { object, slackClient } from "./slack-client.js";
 
 export const SLACK_SEARCH_USER_SCOPES = [
@@ -355,23 +356,26 @@ export function slackSearchOAuthService(
             )
               refs.push(ref);
           }
-        await tx
-          .update(connectionGrants)
-          .set({
-            credentialSecretRefs: refs,
-            providerTenant: {
-              ...grant.providerTenant,
-              oauth: {
-                ...grant.providerTenant?.oauth,
-                scopes,
-                accessTokenExpiresAt: new Date(
-                  Date.now() + user.expires_in * 1000,
-                ).toISOString(),
+        const accessTokenExpiresAt = new Date(
+          Date.now() + user.expires_in * 1000,
+        ).toISOString();
+        await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+          tx
+            .update(connectionGrants)
+            .set({
+              credentialSecretRefs: refs,
+              providerTenant: {
+                ...grant.providerTenant,
+                oauth: {
+                  ...grant.providerTenant?.oauth,
+                  scopes,
+                  accessTokenExpiresAt,
+                },
               },
-            },
-            updatedAt: new Date(),
-          })
-          .where(eq(connectionGrants.id, grant.id));
+              updatedAt: new Date(),
+            })
+            .where(eq(connectionGrants.id, grant.id)),
+        );
         return { token: user.access_token, scopes, grantId: grant.id };
       });
     },

@@ -61,7 +61,7 @@ process.on("message", async (message: { id: number; method: string; input?: Reco
     } else if (message.method === "runtime") {
       const started = performance.now();
       result = await companySkillService(db).withRuntimeSkillEntries(input.companyId, {
-        onlyKeys: new Set([input.key]), snapshotLatest: true,
+        onlyKeys: new Set([input.key]),
         ...(input.versionId ? { versionSelections: new Map([[input.key, input.versionId]]) } : {}),
       }, async entries => {
         const entry = entries[0];

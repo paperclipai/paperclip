@@ -58,7 +58,7 @@ type Checkpoint = {
   statements: number;
 };
 
-function readLinuxMainThreadCpuMs(): number | null {
+export function readLinuxMainThreadCpuMs(): number | null {
   if (process.platform !== "linux") return null;
   try {
     const stat = readFileSync(`/proc/self/task/${process.pid}/stat`, "utf8");

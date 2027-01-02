@@ -28,6 +28,7 @@ import { cn, relativeTime } from "@/lib/utils";
 import type { DocumentAnnotationTarget } from "@/api/document-annotations";
 import { useCopyToast } from "@/lib/use-copy-action";
 import { deriveInitials } from "./Identity";
+import { REACTION_DISPLAY } from "@/components/document-editor/review/reactions";
 import { MarkdownBody } from "./MarkdownBody";
 import type { PendingAnchor } from "./DocumentAnnotationLayer";
 import type { Agent } from "@paperclipai/shared";
@@ -65,6 +66,8 @@ export interface AnnotationPanelProps {
   agentMap?: ReadonlyMap<string, Pick<Agent, "id" | "name"> & Partial<Pick<Agent, "icon" | "appearance">>>;
   /** Resolve `<authorUserId>` to a display name. */
   userProfileMap?: ReadonlyMap<string, CompanyUserProfile>;
+  /** Override the pathname used when copying an annotation deep link (e.g., right-panel tasks). */
+  annotationLinkPathname?: string;
 }
 
 export function DocumentAnnotationPanel(props: AnnotationPanelProps) {
@@ -106,7 +109,7 @@ export function DocumentAnnotationPanel(props: AnnotationPanelProps) {
 }
 
 export function AnnotationPanelBody(props: AnnotationPanelProps) {
-  const copyAnnotationLink = useCopyAnnotationLink();
+  const copyAnnotationLink = useCopyAnnotationLink(props.annotationLinkPathname);
   const [composerValue, setComposerValue] = useState("");
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
@@ -518,12 +521,7 @@ function CommentRow({
   );
 }
 
-const REACTION_DISPLAY: Record<DocumentAnnotationCommentReactionName, { emoji: string; label: string }> = {
-  done: { emoji: "✅", label: "Done" },
-  check: { emoji: "✔️", label: "Check" },
-  thumbs_up: { emoji: "👍", label: "Thumbs up" },
-  question: { emoji: "❓", label: "Question" },
-};
+const ONE_TAP_REACTIONS: ReadonlySet<DocumentAnnotationCommentReactionName> = new Set(["done", "check", "thumbs_up", "question"]);
 
 function CommentReactions({
   comment,
@@ -545,7 +543,7 @@ function CommentReactions({
       className="mt-1 flex flex-wrap items-center gap-1"
       onClick={(event) => event.stopPropagation()}
     >
-      {DOCUMENT_ANNOTATION_COMMENT_REACTIONS.map((reaction) => {
+      {DOCUMENT_ANNOTATION_COMMENT_REACTIONS.filter((reaction) => ONE_TAP_REACTIONS.has(reaction) || byName.has(reaction)).map((reaction) => {
         const summary = byName.get(reaction);
         const display = REACTION_DISPLAY[reaction];
         const reacted = summary?.reactedByMe === true;
@@ -619,7 +617,7 @@ function resolveAuthor(
       imageUrl: profile?.image ?? null,
     };
   }
-  return { name: comment.authorType === "agent" ? "Agent" : "Board", role: comment.authorType === "agent" ? "agent" : "board" };
+  return { name: comment.authorType === "agent" ? "Agent" : "User", role: comment.authorType === "agent" ? "agent" : "board" };
 }
 
 export function truncate(value: string, limit: number) {
@@ -633,15 +631,15 @@ export function truncate(value: string, limit: number) {
  * The trigger is a menu item that closes on click, so the confirmation is a
  * toast rather than an inline state nobody would still be looking at.
  */
-export function useCopyAnnotationLink() {
+export function useCopyAnnotationLink(pathnameOverride?: string) {
   const copyWithToast = useCopyToast();
   return useCallback(
     (documentKey: string, threadId: string) => {
       if (typeof window === "undefined") return;
-      const { pathname } = window.location;
+      const pathname = pathnameOverride || window.location.pathname;
       const hash = `#document-${encodeURIComponent(documentKey)}&thread=${encodeURIComponent(threadId)}`;
       void copyWithToast(`${window.location.origin}${pathname}${hash}`, "Link copied");
     },
-    [copyWithToast],
+    [copyWithToast, pathnameOverride],
   );
 }

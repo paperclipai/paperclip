@@ -240,4 +240,76 @@ describe("Daytona completed session commands", () => {
       expect(vi.getTimerCount()).toBe(0);
     } finally { restore(); }
   });
+
+  it("deduplicates repeated fallback poll snapshots with multibyte UTF-8 and trailing replacement characters", async () => {
+    const { process, execute } = fixture();
+    const emitted: Array<{ stream: string; text: string }> = [];
+    const restore = __setDaytonaPluginContextForTest({
+      execution: {
+        log: (stream: string, text: string) => { emitted.push({ stream, text }); },
+      },
+    } as unknown as PluginContext);
+    let statusCalls = 0;
+    let pollCalls = 0;
+    const base = `${"line-".repeat(20_000)}αβ🚀\n`;
+    const snapshots = [
+      base,
+      `${base}chunk-1-é\uFFFD`,
+      `${base}chunk-1-é\uFFFD`,
+      `${base}chunk-1-é🚀\n`,
+      `${base}chunk-1-é🚀\nfinal-tail\uFFFD`,
+    ];
+    process.getSessionCommand.mockImplementation(async () => {
+      statusCalls += 1;
+      return { exitCode: statusCalls >= 10 ? 0 : undefined };
+    });
+    process.getSessionCommandLogs.mockImplementation(async (_session, _command, stdout) => {
+      if (stdout) {
+        stdout(base);
+        return new Promise(() => {});
+      }
+      const next = snapshots[Math.min(pollCalls, snapshots.length - 1)];
+      pollCalls += 1;
+      return { stdout: next, stderr: "" };
+    });
+    try {
+      const pending = execute(120_000);
+      await vi.advanceTimersByTimeAsync(25_000);
+      const result = await pending;
+      expect(result).toMatchObject({
+        exitCode: 0,
+        timedOut: false,
+        stdout: `${base}chunk-1-é🚀\nfinal-tail\uFFFD`,
+        stderr: "",
+      });
+      expect(emitted.map(entry => entry.text)).toEqual([base, "chunk-1-é", "🚀\n", "final-tail", "\uFFFD"]);
+    } finally { restore(); }
+  });
+
+  it("isolates cached sandbox handles when DAYTONA_API_KEY env changes and config omits apiKey", async () => {
+    vi.stubEnv("DAYTONA_API_KEY", "env-key-a");
+    const first = fixture();
+    const executeWithEnvKey = () => plugin.definition.onEnvironmentExecute!({
+      driverKey: "daytona",
+      companyId: "fixture-company",
+      environmentId: "fixture-environment",
+      config: { timeoutMs: 30_000 },
+      lease: { providerLeaseId: "fixture-sandbox" },
+      command: "printf",
+      args: ["fixture"],
+      commandTimeoutMs: 2_000,
+    });
+    try {
+      await executeWithEnvKey();
+      expect(getSandbox).toHaveBeenCalledTimes(1);
+      await executeWithEnvKey();
+      expect(getSandbox).toHaveBeenCalledTimes(1);
+      vi.stubEnv("DAYTONA_API_KEY", "env-key-b");
+      await executeWithEnvKey();
+      expect(getSandbox).toHaveBeenCalledTimes(2);
+      expect(first.process.executeSessionCommand).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { railwayCommandBudgetMs, createRailwayClient, discoverRailwayWorkspace, isRailwayConnection, isRailwayEndpoint, isRailwayToolBlocked, RAILWAY_API_URL, RAILWAY_MCP_URL, RAILWAY_QUERIES, RAILWAY_TOOLS, railwayRisk } from "../services/railway.js";
+import { classifyRailwayToolRisk, railwayCommandBudgetMs, createRailwayClient, discoverRailwayWorkspace, isRailwayConnection, isRailwayEndpoint, isRailwayToolBlocked, RAILWAY_API_URL, RAILWAY_MCP_URL, RAILWAY_QUERIES, RAILWAY_TOOLS, railwayRisk } from "../services/railway.js";
 import { deploymentData, instanceId, target, targetData } from "./fixtures/railway/provider.js";
 
 function fixture(responder?: (query: string) => Response | undefined) {
@@ -107,6 +107,13 @@ describe("Railway governed operations", () => {
     expect(railwayCommandBudgetMs({ timeoutSeconds: 1 })).toBe(11000);
     expect(railwayCommandBudgetMs({ timeoutSeconds: 60 })).toBe(60000);
     expect(railwayCommandBudgetMs({ timeoutSeconds: 999 })).toBe(60000);
+  });
+
+  it("treats the hosted log reader's normalized names as reads unless the provider marks a write", () => {
+    expect(classifyRailwayToolRisk({ name: "get-logs" })).toBe("read");
+    expect(classifyRailwayToolRisk({ name: "getLogs" })).toBe("read");
+    expect(classifyRailwayToolRisk({ name: "get-logs", annotations: { readOnlyHint: false } })).toBe("write");
+    expect(classifyRailwayToolRisk({ name: "getLogs", annotations: { writeHint: true } })).toBe("write");
   });
 
   it("checks full deployment membership before a single fixed mutation", async () => {

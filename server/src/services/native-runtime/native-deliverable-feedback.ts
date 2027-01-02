@@ -1,9 +1,11 @@
 import { NativePullRequestCompletionError, nativePullRequestCompletionKey, nativePullRequestCompletionReferences, verifyNativePullRequestCompletion } from "./native-pull-request-completion.js";
 import { and, eq } from "drizzle-orm";
 import { createHash } from "node:crypto";
+import type { SchemaBlock } from "@paperclipai/shared";
 import { assets, companies, completionContracts, documents, documentRevisions, heartbeatRuns, issueDocuments, issueAttachments, issues, issueThreadInteractions, issueWorkProducts, mcpAttachmentUploads, dotRunnerAssignments, type Db } from "@paperclipai/db";
 import { projectHumanInteractionResponse } from "../execution-continuation.js";
 import { isCommittedToolReceiptResult } from "../heartbeat-run-summary.js";
+import { workProductReferenceForms } from "../work-product-references.js";
 import { assertNativeResultSchemaSatisfied } from "./native-task-metadata.js";
 
 export class NativeDeliverableEvidenceError extends Error {}
@@ -215,6 +217,10 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
             const directObject = /^\s*(?:(?:a|an|the|my|your|our|their|his|her|its|this|that)\s+(?:(?:new|separate|downloadable|attached)\s+)*([\p{L}\p{N}_-]+\s+)?|(?:(?:new|separate|downloadable|attached)\s+)*)["'`*]*(?:[^\s]*\/)?$/iu.exec(prefix);
             if (!destination && (!directObject || inputReference.test(directObject[1] ?? ""))) return false;
           } else if (!destination && inputReference.test(prefix)) return false;
+          // Publishing edits through Git does not request a downloadable file.
+          if (/^publish$/iu.test(create[0]) && /^file$/iu.test(match[0])
+            && /^\s+changes\s+(?:directly\s+)?(?:through|via|using)\s+(?:the\s+)?git(?:hub(?:['’]s)?\s+git)?(?:\s+data)?\s+api\b/iu.test(suffix)
+            && !/\b(?:archive|zip|downloadable)\b/iu.test(output)) return false;
           if (/^files?$/iu.test(match[0]) && /^\s+(?:tools?|permissions?|systems?|formats?|names?|paths?|types?|sizes?|descriptors?)\b/iu.test(suffix)) return false;
           return true;
         });
@@ -349,7 +355,18 @@ async function completedChildAttachment(db: Db, binding: { companyId: string; is
 /** Files cited as completed output must be reachable outside the agent workspace. */
 export async function validateNativeDeliverableEvidence(
   db: Db,
-  binding: { companyId: string; issueId: string; runId: string; objective: string; semanticToolReceipts: unknown; lockSources?: boolean; authoritativeDone?: true; enteringConfiguredReview?: boolean; verifiedMergedPullRequests?: ReadonlySet<string> },
+  binding: {
+    companyId: string;
+    issueId: string;
+    runId: string;
+    objective: string;
+    semanticToolReceipts: unknown;
+    lockSources?: boolean;
+    authoritativeDone?: true;
+    enteringConfiguredReview?: boolean;
+    verifiedMergedPullRequests?: ReadonlySet<string>;
+    onResultSchemaBlock?: (block: SchemaBlock | null) => void;
+  },
   result: unknown,
 ): Promise<void> {
   const evidence = publicationEvidence(result);
@@ -436,15 +453,16 @@ export async function validateNativeDeliverableEvidence(
       // its current bytes nor keeps them alive after workspace cleanup. Requested
       // files need a published URL or the verified attachment receipt above.
       const accessible = typeof product.url === "string" && /^https?:\/\//iu.test(product.url);
-      return accessible && [product.url, `work_product:${product.id}`, `work-product:${product.id}`, `artifact:${product.id}`]
+      return accessible && [product.url, ...workProductReferenceForms(product.id)]
         .some(ref => typeof ref === "string" && refs.has(ref));
     });
     if (!accessibleProduct) throw new NativeDeliverableEvidenceError("The requested file has no accessible delivery evidence. Use register_deliverable and cite deliverable:<attachmentId>, or cite an accessible work product registered by this run for this task. Empty evidence, prior-run output, and a verification result cannot substitute for the requested file. Continue publishing or report a concrete blocker; no human completion approval was created.");
   }
-  await assertNativeResultSchemaSatisfied(
+  const validatedResultSchemaBlock = await assertNativeResultSchemaSatisfied(
     db,
     binding,
     result,
     (message) => new NativeDeliverableEvidenceError(message),
   );
+  binding.onResultSchemaBlock?.(validatedResultSchemaBlock);
 }

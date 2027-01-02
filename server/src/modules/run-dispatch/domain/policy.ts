@@ -50,6 +50,7 @@ export type ReviewParticipantFacts = {
 
 export type ScheduledRetryGateErrorCode =
   | "agent_not_invokable"
+  | "agent_interaction_delivery_denied"
   | "heartbeat_wake_on_demand_disabled"
   | "budget_blocked"
   | "issue_not_found"
@@ -163,6 +164,8 @@ export type QueuedRunFacts = {
   wakeCommentIdPresent: boolean;
   /** Verified from current company-scoped parent/child state immediately before dispatch. */
   isCompletedOnboardingHandoffWake?: boolean;
+  /** Verified against a dispatched issue_timers row for a completed (`done`) task. */
+  isAuthorizedIssueTimerWake?: boolean;
 
   /** True when the run's wake or retry reason asks for a continuation the parked-summary check must inspect. */
   continuationParkApplies: boolean;
@@ -643,6 +646,9 @@ export function decideQueuedRunStaleness(
     terminalBypass: facts.resumeIntent || facts.wakeCommentIdPresent || (
       facts.isCompletedOnboardingHandoffWake === true &&
       facts.wakeReason === "issue_children_completed" && facts.issueStatus === "done"
+    ) || (
+      facts.isAuthorizedIssueTimerWake === true &&
+      facts.wakeReason === "issue_timer_due" && facts.issueStatus === "done"
     ),
   });
   if (statusOutcome === "terminal") {

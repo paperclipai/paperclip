@@ -2,7 +2,10 @@ import type {
   DocumentAnnotationAnchorConfidence,
   DocumentAnnotationAnchorSelector,
   DocumentAnnotationAnchorState,
+  DocumentAnnotationThreadKind,
   DocumentAnnotationThreadStatus,
+  DocumentSuggestionOutcome,
+  DocumentSuggestionPatch,
 } from "@paperclipai/shared";
 import { sql } from "drizzle-orm";
 import { check, index, integer, jsonb, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
@@ -13,6 +16,7 @@ import { documents } from "./documents.js";
 import { issues } from "./issues.js";
 import { routines } from "./routines.js";
 import { cases } from "./cases.js";
+import { records } from "./records.js";
 
 export const documentAnnotationThreads = pgTable(
   "document_annotation_threads",
@@ -22,8 +26,12 @@ export const documentAnnotationThreads = pgTable(
     issueId: uuid("issue_id").references(() => issues.id, { onDelete: "cascade" }),
     routineId: uuid("routine_id").references(() => routines.id, { onDelete: "cascade" }),
     caseId: uuid("case_id").references(() => cases.id, { onDelete: "cascade" }),
+    recordId: uuid("record_id").references(() => records.id, { onDelete: "cascade" }),
     documentId: uuid("document_id").notNull().references(() => documents.id, { onDelete: "cascade" }),
     documentKey: text("document_key").notNull(),
+    kind: text("kind").$type<DocumentAnnotationThreadKind>().notNull().default("comment"),
+    suggestion: jsonb("suggestion").$type<DocumentSuggestionPatch>(),
+    suggestionOutcome: text("suggestion_outcome").$type<DocumentSuggestionOutcome>(),
     status: text("status").$type<DocumentAnnotationThreadStatus>().notNull().default("open"),
     anchorState: text("anchor_state").$type<DocumentAnnotationAnchorState>().notNull().default("active"),
     originalRevisionId: uuid("original_revision_id").references(() => documentRevisions.id, { onDelete: "set null" }),
@@ -81,9 +89,10 @@ export const documentAnnotationThreads = pgTable(
       table.companyId,
       table.anchorState,
     ),
+    recordIdx: index("document_annotation_threads_record_idx").on(table.recordId),
     exactlyOneOwnerChk: check(
       "document_annotation_threads_exactly_one_owner_chk",
-      sql`num_nonnulls(${table.issueId}, ${table.routineId}, ${table.caseId}) = 1`,
+      sql`num_nonnulls(${table.issueId}, ${table.routineId}, ${table.caseId}, ${table.recordId}) = 1`,
     ),
   }),
 );

@@ -30,6 +30,18 @@ const failed: RunProcessResult = {
   pid: null, startedAt: "2020-01-01T00:00:00.000Z", durationMs: 100,
 };
 
+const streamingSessionCapabilities = {
+  reusableLeases: true,
+  nativeSyncIn: true,
+  nativeSyncOut: true,
+  persistentProcessSessions: true,
+  independentControlCommands: true,
+  incrementalSessionOutput: true,
+  concurrentSyncOperations: false,
+  duplexCommandStream: false,
+  runnerWebSocketIngress: false,
+} as const;
+
 describe("OpenCode timeout reporting", () => {
   let dir: string;
   beforeEach(async () => {
@@ -50,7 +62,15 @@ describe("OpenCode timeout reporting", () => {
     config: { command: "opencode", model: "openai/fixture", cwd: dir, timeoutSec,
       env: { OPENCODE_ALLOW_ALL_MODELS: "1" } },
     context: {}, onLog: async () => {},
-    ...(remote ? { executionTarget: { kind: "remote", transport: "sandbox", providerKey: "daytona", remoteCwd: "/workspace" } } : {}),
+    ...(remote ? {
+      executionTarget: {
+        kind: "remote",
+        transport: "sandbox",
+        providerKey: "fixture-sandbox",
+        remoteCwd: "/workspace",
+        effectiveCapabilities: streamingSessionCapabilities,
+      },
+    } : {}),
   });
 
   it.each([
@@ -112,7 +132,14 @@ describe("OpenCode timeout reporting", () => {
     };
     const ctx = context(0);
     ctx.onLog = logs;
-    ctx.executionTarget = { kind: "remote", transport: "sandbox", providerKey: "daytona", remoteCwd: "/workspace", runner };
+    ctx.executionTarget = {
+      kind: "remote",
+      transport: "sandbox",
+      providerKey: "fixture-streaming-sandbox",
+      remoteCwd: "/workspace",
+      effectiveCapabilities: streamingSessionCapabilities,
+      runner,
+    };
     const result = await execute(ctx);
     expect(result).toMatchObject({ timedOut: false, exitCode: 0, errorMessage: null,
       resultJson: { stdout: "streamed fixture output", adapterExecutionTimeout: { timeoutSec: 14400, source: "sandbox_default" } } });
@@ -123,9 +150,19 @@ describe("OpenCode timeout reporting", () => {
     expect(mocks.stop).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps other sandbox providers on their existing command path", async () => {
+  it.each([
+    ["absent effectiveCapabilities", undefined],
+    ["incrementalSessionOutput disabled", { ...streamingSessionCapabilities, incrementalSessionOutput: false }],
+    ["persistentProcessSessions disabled", { ...streamingSessionCapabilities, persistentProcessSessions: false }],
+  ])("keeps sandbox providers without streaming session capabilities on the one-shot path (%s)", async (_label, effectiveCapabilities) => {
     const ctx = context(12);
-    ctx.executionTarget = { kind: "remote", transport: "sandbox", providerKey: "fixture-provider", remoteCwd: "/workspace" };
+    ctx.executionTarget = {
+      kind: "remote",
+      transport: "sandbox",
+      providerKey: "daytona",
+      remoteCwd: "/workspace",
+      ...(effectiveCapabilities ? { effectiveCapabilities } : {}),
+    };
     await execute(ctx);
     expect(mocks.process.mock.calls[0]![4]).not.toHaveProperty("useSession");
   });

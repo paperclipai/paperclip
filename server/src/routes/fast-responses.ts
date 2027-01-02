@@ -9,19 +9,17 @@ import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
 import { canManageAiConnections } from "./ai-connections.js";
 import { forbidden } from "../errors.js";
 import { validate } from "../middleware/validate.js";
-import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { fastResponseService } from "../services/fast-responses.js";
+import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { listOpenRouterModels } from "../services/openrouter-models.js";
+import { listBoundlessModels } from "../services/boundless-models.js";
 import { fastResponseCatalogModels } from "../services/fast-response-models.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 import { parseCostDateRange, parseCostLimit } from "./costs.js";
 
 function isFastResponseConfigOperatorManaged(): boolean {
-  return (
-    isCloudManagedInstance() ||
-    hidesCompanySection(getHiddenSettings(), "company.connections.fastResponses")
-  );
+  return hidesCompanySection(getHiddenSettings(), "company.connections.fastResponses");
 }
 
 function assertFastResponseConfigEditable(req: Request, _res: Response, next: NextFunction) {
@@ -30,21 +28,23 @@ function assertFastResponseConfigEditable(req: Request, _res: Response, next: Ne
   assertBoard(req);
   if (isFastResponseConfigOperatorManaged()) {
     throw forbidden(
-      isCloudManagedInstance()
-        ? "Fast responses are managed by Paperclip Cloud on this instance"
-        : "Fast response configuration is managed by the hosting operator on this instance",
+      "Fast response configuration is managed by the hosting operator on this instance",
       { code: SETTINGS_OPERATOR_MANAGED_ERROR_CODE },
     );
   }
   next();
 }
 
-export function fastResponseRoutes(db: Db) {
+export function fastResponseRoutes(
+  db: Db,
+  options: { pluginWorkerManager?: PluginWorkerManager } = {},
+) {
   const router = Router();
   const service = fastResponseService(db, {
     budgetHooks: {
       cancelWorkForScope: heartbeatService(db).cancelBudgetScopeWork,
     },
+    pluginWorkerManager: options.pluginWorkerManager,
   });
   router.get("/companies/:companyId/fast-response", async (req, res) => {
     const companyId = req.params.companyId as string;
@@ -53,7 +53,6 @@ export function fastResponseRoutes(db: Db) {
     if (isFastResponseConfigOperatorManaged()) {
       res.json({
         canManage: false,
-        ...(isCloudManagedInstance() ? { managedByCloud: true } : {}),
         settings: null,
         choices: [],
       });
@@ -101,7 +100,9 @@ export function fastResponseRoutes(db: Db) {
               ...m,
               id: m.id.replace(/^openrouter\//, ""),
             }))
-          : fastResponseCatalogModels(connection);
+          : connection.routing?.kind === "boundless" && !connection.routing.models.length
+            ? await listBoundlessModels()
+            : fastResponseCatalogModels(connection);
       res.json(models);
     },
   );

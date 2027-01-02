@@ -1,3 +1,4 @@
+import { managedSandboxRequired } from "./managed-sandbox-host-floor.js";
 import { agents, environments, executionWorkspaces, issues, projects, projectWorkspaces, type Db } from "@paperclipai/db";
 import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER } from "@paperclipai/adapter-claude-local";
 import { envBindingSchema } from "@paperclipai/shared";
@@ -113,7 +114,7 @@ export async function claudeCodeRetryBlocks(db: Db, companyId: string, candidate
   const settings = await instanceSettingsService(db).get();
   // Dispatch owns remote configuration and never uses the host's ACP bundle
   // when local execution is forbidden.
-  if (settings.general.executionMode === "kubernetes" || settings.experimental.enableManagedSandboxOnly) return blocked;
+  if (settings.general.executionMode === "kubernetes" || managedSandboxRequired(settings.experimental)) return blocked;
   const candidatesWithConfig = active.map(({ row, failure }) => {
     const trust = resolveCoreTrustPreset({
       companyId,

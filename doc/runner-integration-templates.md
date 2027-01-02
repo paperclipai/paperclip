@@ -10,6 +10,10 @@ these are documentation templates, not executable schemas or proof of completion
 Repository plans belong in dated `doc/plans/YYYY-MM-DD-<harness>-integration.md`
 files. A Paperclip issue's requested plan belongs in its plan document.
 
+For a [personal agent](PERSONAL-AGENT-PLAYBOOK.md), give direct reads, direct
+changes and managed assignments separate rows in the acceptance ledger. Record
+expected and observed task, run and reply counts for each direction.
+
 ## 1. Release contract
 
 ```markdown

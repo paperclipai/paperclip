@@ -108,6 +108,7 @@ export function createStorageService(provider: StorageProvider): StorageService 
   return {
     provider: provider.id,
     ...(provider.immutableObjectNamespace ? { immutableObjectNamespace: provider.immutableObjectNamespace } : {}),
+    ...(provider.destinationCacheKey ? { destinationCacheKey: provider.destinationCacheKey } : {}),
 
     async putFile(input: PutFileInput): Promise<PutFileResult> {
       assertPutFileInput(input);
@@ -164,5 +165,23 @@ export function createStorageService(provider: StorageProvider): StorageService 
       if (!provider.abortIncompleteUploads) return 0;
       return cancellable(options?.signal, () => provider.abortIncompleteUploads!({ objectKey, signal: options?.signal }));
     },
+
+    ...(provider.presignPutObject
+      ? {
+          async presignPutObject(companyId: string, objectKey: string, options) {
+            ensureCompanyPrefix(companyId, objectKey);
+            return provider.presignPutObject!({ objectKey, ...options });
+          },
+        }
+      : {}),
+
+    ...(provider.presignGetObject
+      ? {
+          async presignGetObject(companyId: string, objectKey: string, options) {
+            ensureCompanyPrefix(companyId, objectKey);
+            return provider.presignGetObject!({ objectKey, ...options });
+          },
+        }
+      : {}),
   };
 }

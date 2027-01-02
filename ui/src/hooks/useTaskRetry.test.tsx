@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Issue } from "@paperclipai/shared";
+import type { Issue, TaskInterruptionPresentation } from "@paperclipai/shared";
 import { useTaskRetry } from "./useTaskRetry";
 import { ExecutionBlockerNotice } from "../components/ExecutionBlockerNotice";
 import { ApiError } from "../api/client";
@@ -26,6 +26,37 @@ describe("optimistic task Retry", () => {
   });
   afterEach(async () => { await act(async () => root.unmount()); client.clear(); container.remove(); vi.useRealTimers(); });
   async function render(task = issue) { await act(async () => root.render(<QueryClientProvider client={client}><View task={task} /></QueryClientProvider>)); }
+  it.each([
+    ["openai_dot", "Dot", "ChatGPT", "https://chatgpt.com/"],
+    ["grok_bot", "Grok Bot", "desktop app", undefined],
+    ["claude_duet", "Claude Duet", "Check Claude Duet", "https://claude.ai/duet"],
+  ] as const)("lets the operator check expired accepted %s work before a manual Retry", async (provider, name, guidance, url) => {
+    const retry = vi.fn();
+    const presentation: TaskInterruptionPresentation = { intentId: null, responsibility: "system", state: "failed", canRetry: true,
+      nextRetryAt: null, userAction: null, sourceRunIds: ["run"], observedRunId: "run", expiredAcceptedAssignment: provider };
+    const show = (allowed: boolean, value = presentation) => act(async () => root.render(<ExecutionBlockerNotice
+      presentation={value} canRetry={allowed} onRetry={retry} />));
+    await show(false);
+    expect(container.textContent).toContain(name + " may still be working");
+    expect(container.querySelector("button")).toBeNull();
+    await show(true);
+    expect(container.querySelector("a")?.href).toBe(url);
+    expect(container.textContent).toContain(guidance);
+    if (provider === "grok_bot") expect(container.textContent).toContain("Runtime");
+    expect(container.textContent).toContain("before retrying");
+    const retryWait = { reason: "retry_authority_denied", message: "Retry could not start with the requesting user's access." };
+    await show(true, { ...presentation, retryWait });
+    expect(container.textContent).toContain(retryWait.message);
+    expect(container.textContent).toContain(name + " may still be working");
+    expect(container.querySelector("a")?.href).toBe(url);
+    expect(retry).not.toHaveBeenCalled();
+    await act(async () => container.querySelector("button")!.click());
+    expect(retry).toHaveBeenCalledOnce();
+    await show(true, { ...presentation, canRetry: false,
+      retryWait: { reason: "previous_execution_unverified", message: "Paperclip could not confirm the previous stop." } });
+    expect(container.textContent).toContain(name + " may still be working");
+    expect(container.querySelector("button")).toBeNull();
+  });
   it("shows the saved-work continuation path after normal Retry is definitively denied", async () => {
     const message = "This attempt already recorded a result. Send a new message on the task to continue from the saved work.";
     vi.mocked(issuesApi.retryTask).mockRejectedValue(new ApiError(message, 409,
@@ -146,5 +177,32 @@ describe("optimistic task Retry", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
     expect(queryFn).toHaveBeenCalledTimes(reads);
     expect(issuesApi.retryTask).toHaveBeenCalledTimes(1);
+  });
+  it.each([false, true])("renders no top notice or Retry header when blocked by a pending question (canRetry=%s)", async (canRetry) => {
+    const questionWait = {
+      intentId: null,
+      responsibility: "user" as const,
+      state: "waiting_for_user" as const,
+      canRetry,
+      nextRetryAt: null,
+      userAction: "question" as const,
+      sourceRunIds: ["failed-run"],
+      observedRunId: "failed-run",
+    };
+    await act(async () => root.render(
+      <ExecutionBlockerNotice presentation={questionWait} canRetry onRetry={vi.fn()} />,
+    ));
+    expect(container.textContent).toBe("");
+    expect(container.querySelector('[data-testid="task-execution-waiting"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-execution-retry"]')).toBeNull();
+
+    await act(async () => root.render(
+      <ExecutionBlockerNotice
+        presentation={{ ...questionWait, responsibility: "system", state: "failed", userAction: null, canRetry: true }}
+        canRetry
+        onRetry={vi.fn()}
+      />,
+    ));
+    expect(container.querySelector('[data-testid="task-execution-retry"]')).not.toBeNull();
   });
 });

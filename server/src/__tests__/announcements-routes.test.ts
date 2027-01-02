@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import { activityLog, announcementDismissals, announcementPublications, companies, createDb, startEmbeddedPostgresTestDatabase, type EmbeddedPostgresTestDatabase } from "@paperclipai/db";
+import { activityLog, announcementDismissals, announcementPublications, companies, createDb, issues, startEmbeddedPostgresTestDatabase, type EmbeddedPostgresTestDatabase } from "@paperclipai/db";
 import { announcementRoutes } from "../routes/announcements.js";
 import { announcementService } from "../services/announcements.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -37,6 +37,33 @@ describe("announcement routes and durable dismissals", () => {
     expect(response.status).toBe(200);
     expect(response.body).toBeNull();
     expect(response.headers["cache-control"]).toBe("private, no-store");
+  });
+  it("shows app promos only after the caller creates a real task in the requested company", async () => {
+    const slack = { ...item, id: "2026-12-17-slack", primaryAction: { kind: "route", label: "Connect Slack", path: "/apps" } };
+    const server = app("promo-tester", undefined, slack);
+    const current = (id?: string) => request(server).get("/api/announcements/current").query(id ? { companyId: id } : {});
+    await db.insert(issues).values([
+      { companyId, createdByUserId: "promo-tester", originKind: "onboarding_first_task", title: "Sample task" },
+      { companyId, createdByUserId: "promo-tester", originKind: "onboarding_chat", title: "Welcome chat" },
+      { companyId, createdByUserId: "promo-tester", originKind: "routine_execution", title: "Background task" },
+      { companyId, createdByUserId: "promo-tester", harnessKind: "skill_test", title: "Skill-test fixture" },
+      { companyId, createdByUserId: "promo-tester", scope: "chat", title: "Chat-scoped draft" },
+      { companyId, title: "Unattributed task" },
+      { companyId, createdByUserId: "teammate", title: "Someone else’s task" },
+      { companyId: otherCompanyId, createdByUserId: "promo-tester", title: "Task in a different company" },
+    ]);
+    expect((await current()).body).toBeNull();
+    expect((await current(companyId)).body).toBeNull();
+    expect((await current(otherCompanyId)).body.id).toBe(slack.id);
+    expect((await current("invalid")).status).toBe(400);
+    const unauthorized = app("promo-tester", { type: "board", userId: "promo-tester", source: "session", companyIds: [companyId] }, slack);
+    expect((await request(unauthorized).get("/api/announcements/current").query({ companyId: otherCompanyId })).body).toBeNull();
+
+    await db.insert(issues).values({ companyId, createdByUserId: "promo-tester", title: "Real task" });
+    expect((await current()).body).toBeNull();
+    expect((await current(companyId)).body.id).toBe(slack.id);
+    await request(server).post(`/api/announcements/${slack.id}/dismiss`).send({ companyId }).expect(204);
+    expect((await current(companyId)).body).toBeNull();
   });
   it("serves animation documents with a sandbox and network-denying CSP", async () => {
     const html = "<div>Team</div>";

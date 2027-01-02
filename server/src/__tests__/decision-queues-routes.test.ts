@@ -8,15 +8,27 @@ import {
   activityLog,
   agents,
   approvals,
+  authUsers,
+  budgetIncidents,
+  budgetPolicies,
   companies,
+  companyMemberships,
   createDb, applyPendingMigrations,
   decisionQueueItems,
   decisionQueues,
+  decisions,
   decisionTriage,
   decisionTriageEvents,
+  heartbeatRuns,
+  invites,
+  issueApprovals,
+  issueRecoveryActions,
   issueThreadInteractions,
   issueWorkProducts,
   issues,
+  joinRequests,
+  projectAccessMembers,
+  projects,
 } from "@paperclipai/db";
 import type { AttentionItem } from "@paperclipai/shared";
 import { DEFAULT_DECISION_SHELF_DAYS } from "../services/decision-retention.js";
@@ -24,8 +36,15 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
+import {
+  assertDecisionQueueVisibilityScaleParityAndBudgets,
+  seedDecisionQueueVisibilityScaleFixture,
+  withProjectsResolvedBeforeIssues,
+} from "./helpers/decision-queue-visibility-scale-fixture.js";
 import { errorHandler } from "../middleware/index.js";
 import { decisionQueueRoutes } from "../routes/decision-queues.js";
+import { authorizationService } from "../services/authorization.js";
 import { decisionQueueService } from "../services/decision-queues.js";
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_DECISION_QUEUES_TEST_DATABASE_URL");
@@ -54,12 +73,24 @@ describeEmbeddedPostgres("decision queue routes", () => {
     await db.delete(decisionTriage);
     await db.delete(decisionQueues);
     await db.delete(activityLog);
+    await db.delete(decisions);
+    await db.delete(issueRecoveryActions);
+    await db.delete(issueApprovals);
+    await db.delete(budgetIncidents);
+    await db.delete(budgetPolicies);
+    await db.delete(joinRequests);
+    await db.delete(invites);
+    await db.delete(heartbeatRuns);
     await db.delete(issueThreadInteractions);
     await db.delete(issueWorkProducts);
     await db.delete(approvals);
     await db.delete(issues);
+    await db.delete(projectAccessMembers);
+    await db.delete(projects);
+    await db.delete(companyMemberships);
     await db.delete(agents);
     await db.delete(companies);
+    await db.delete(authUsers);
   });
 
   afterAll(async () => {
@@ -115,22 +146,22 @@ describeEmbeddedPostgres("decision queue routes", () => {
     return { companyId, agentId, issueId, interactionId, approvalId };
   }
 
-  function app(actor: Record<string, unknown>) {
+  function app(actor: Record<string, unknown>, database: ReturnType<typeof createDb> = db) {
     const testApp = express();
     testApp.use(express.json());
     testApp.use((req, _res, next) => {
       (req as any).actor = actor;
       next();
     });
-    testApp.use("/api", decisionQueueRoutes(db));
+    testApp.use("/api", decisionQueueRoutes(database));
     testApp.use(errorHandler);
     return testApp;
   }
 
   function boardActor(companyId: string, userId = "board-user") {
     return {
-      type: "board",
-      source: "local_implicit",
+      type: "board" as const,
+      source: "local_implicit" as const,
       userId,
       companyIds: [companyId],
       isInstanceAdmin: false,
@@ -139,12 +170,12 @@ describeEmbeddedPostgres("decision queue routes", () => {
 
   function agentActor(companyId: string, agentId: string) {
     return {
-      type: "agent",
-      source: "agent_key",
+      type: "agent" as const,
+      source: "agent_key" as const,
       companyId,
       agentId,
       keyId: null,
-      keyScope: { kind: "standard" },
+      keyScope: { kind: "standard" as const },
       runId: null,
     };
   }
@@ -542,5 +573,343 @@ describeEmbeddedPostgres("decision queue routes", () => {
       .send({ sourceKind: "approval", sourceId: randomUUID() })
       .expect(404);
     expect(unauthorized.body).toEqual(missing.body);
+  });
+
+  it("batches source visibility checks across queues and items without N+1 SQL round-trips while preserving board vs agent permissions", async () => {
+    const { companyId, agentId } = await seed();
+    const otherAgentId = randomUUID();
+    const alertAgentIds = Array.from({ length: 15 }, () => randomUUID());
+    await db.insert(agents).values([
+      {
+        id: otherAgentId,
+        companyId,
+        name: "Other Agent",
+        role: "engineer",
+        status: "idle",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+      ...alertAgentIds.map((id, idx) => ({
+        id,
+        companyId,
+        name: `Alert Agent ${idx + 1}`,
+        role: "engineer",
+        status: "error",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      })),
+    ]);
+
+    const authorizingUserId = `auth-user-${randomUUID()}`;
+    const now = new Date();
+    await db.insert(authUsers).values({
+      id: authorizingUserId,
+      name: "Authorizing Member",
+      email: `${authorizingUserId}@example.test`,
+      emailVerified: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: authorizingUserId,
+      status: "active",
+      membershipRole: "owner",
+      updatedAt: now,
+    });
+
+    const board = boardActor(companyId);
+    const agent = {
+      ...agentActor(companyId, agentId),
+      authorizingUserId,
+    };
+
+    const openIssues = Array.from({ length: 40 }, (_, i) => ({
+      id: randomUUID(),
+      companyId,
+      identifier: `DQC-BATCH-${i + 1}`,
+      title: `Batch issue ${i + 1}`,
+      status: "in_review",
+      assigneeAgentId: agentId,
+    }));
+    const hiddenIssueId = randomUUID();
+    await db.insert(issues).values([
+      ...openIssues,
+      {
+        id: hiddenIssueId,
+        companyId,
+        identifier: "DQC-HIDDEN",
+        title: "Hidden issue",
+        status: "in_review",
+        hiddenAt: new Date("2026-07-01T00:00:00.000Z"),
+      },
+    ]);
+
+    const interactions = openIssues.map((iss) => ({
+      id: randomUUID(),
+      companyId,
+      issueId: iss.id,
+      kind: "ask_user_questions" as const,
+      status: "pending" as const,
+      payload: { version: 1, questions: [] } as never,
+    }));
+    await db.insert(issueThreadInteractions).values(interactions);
+
+    const unlinkedApprovals = Array.from({ length: 20 }, () => ({
+      id: randomUUID(),
+      companyId,
+      type: "request_board_approval",
+      status: "pending",
+      payload: {},
+    }));
+    await db.insert(approvals).values(unlinkedApprovals);
+
+    const ownFailedRunId = randomUUID();
+    const otherFailedRunId = randomUUID();
+    await db.insert(heartbeatRuns).values([
+      {
+        id: ownFailedRunId,
+        companyId,
+        agentId,
+        status: "failed",
+        contextSnapshot: { padded: "x".repeat(18_000) },
+      },
+      {
+        id: otherFailedRunId,
+        companyId,
+        agentId: otherAgentId,
+        status: "failed",
+        contextSnapshot: { padded: "x".repeat(18_000) },
+      },
+    ]);
+
+    const [prsQueue, questionsQueue] = await db
+      .insert(decisionQueues)
+      .values([
+        {
+          companyId,
+          key: "prs",
+          title: "PRs",
+          createdByType: "system",
+          seedRulesEnabled: true,
+        },
+        {
+          companyId,
+          key: "questions",
+          title: "Questions",
+          createdByType: "system",
+          seedRulesEnabled: true,
+        },
+      ])
+      .returning();
+
+    // Seed 146 queue items across 2 queues (including uppercase UUIDs, hidden issues, failed runs, agent alerts, malformed IDs, missing sources, and board-only approvals).
+    const prsItems = [
+      ...openIssues.map((iss, idx) => ({
+        companyId,
+        queueId: prsQueue!.id,
+        sourceKind: "review",
+        sourceId: idx === 0 ? iss.id.toUpperCase() : iss.id,
+        addedByType: "system",
+      })),
+      ...interactions.map((itx) => ({
+        companyId,
+        queueId: prsQueue!.id,
+        sourceKind: "issue_thread_interaction",
+        sourceId: itx.id,
+        addedByType: "system",
+      })),
+      ...unlinkedApprovals.map((appr) => ({
+        companyId,
+        queueId: prsQueue!.id,
+        sourceKind: "approval",
+        sourceId: appr.id,
+        addedByType: "system",
+      })),
+      {
+        companyId,
+        queueId: prsQueue!.id,
+        sourceKind: "failed_run",
+        sourceId: ownFailedRunId,
+        addedByType: "system",
+      },
+      {
+        companyId,
+        queueId: prsQueue!.id,
+        sourceKind: "failed_run",
+        sourceId: otherFailedRunId,
+        addedByType: "system",
+      },
+      ...[agentId, ...alertAgentIds].map((id) => ({
+        companyId,
+        queueId: prsQueue!.id,
+        sourceKind: "agent_error_alert",
+        sourceId: id,
+        addedByType: "system",
+      })),
+      {
+        companyId,
+        queueId: prsQueue!.id,
+        sourceKind: "review",
+        sourceId: "not-a-valid-uuid",
+        addedByType: "system",
+      },
+      {
+        companyId,
+        queueId: prsQueue!.id,
+        sourceKind: "review",
+        sourceId: hiddenIssueId,
+        addedByType: "system",
+      },
+      {
+        companyId,
+        queueId: prsQueue!.id,
+        sourceKind: "review",
+        sourceId: randomUUID(),
+        addedByType: "system",
+      },
+    ];
+    const questionItems = interactions.map((itx) => ({
+      companyId,
+      queueId: questionsQueue!.id,
+      sourceKind: "issue_thread_interaction",
+      sourceId: itx.id,
+      addedByType: "system",
+    }));
+
+    await db.insert(decisionQueueItems).values([...prsItems, ...questionItems]);
+
+    const connectionUrl = external ?? tempDb!.connectionString;
+    const meteredDb = createDb(connectionUrl);
+    const meter = meterDatabaseStatements(meteredDb, connectionUrl);
+    const measureRequest = async <T>(work: () => Promise<T>) => {
+      const before = meter.read();
+      const result = await work();
+      const after = meter.read();
+      return {
+        result,
+        statements: after.statements - before.statements,
+        waits: after.waits - before.waits,
+      };
+    };
+
+    try {
+      const boardMeasured = await measureRequest(() =>
+        request(app(board, meteredDb))
+          .get(`/api/companies/${companyId}/decision-queues`)
+          .expect(200),
+      );
+      const byKey = new Map(
+        boardMeasured.result.body.map((q: { key: string; itemCount: number }) => [q.key, q.itemCount]),
+      );
+      // Board sees 40 open reviews + 40 interactions + 20 unlinked approvals + 2 failed_runs + 16 agent_error_alerts = 118 in prs, 40 in questions.
+      expect(byKey.get("prs")).toBe(118);
+      expect(byKey.get("questions")).toBe(40);
+      expect(boardMeasured.result.headers["server-timing"]).toContain("paperclip_decision_queues");
+      expect(boardMeasured.result.headers["server-timing"]).toContain("dq_queues;dur=");
+      expect(boardMeasured.result.headers["server-timing"]).toContain("dq_items;dur=");
+      expect(boardMeasured.result.headers["server-timing"]).toContain("dq_visibility;dur=");
+
+      const agentMeasured = await measureRequest(() =>
+        request(app(agent, meteredDb))
+          .get(`/api/companies/${companyId}/decision-queues`)
+          .expect(200),
+      );
+      const agentByKey = new Map(
+        agentMeasured.result.body.map((q: { key: string; itemCount: number }) => [q.key, q.itemCount]),
+      );
+      // Agent with authorizingUserId sees 40 open reviews + 40 interactions + 1 own failed_run + 16 same-company agent_error_alerts = 97 in prs (20 unlinked approvals + 1 other-agent failed_run hidden), 40 in questions.
+      expect(agentByKey.get("prs")).toBe(97);
+      expect(agentByKey.get("questions")).toBe(40);
+
+      const itemsMeasured = await measureRequest(() =>
+        request(app(agent, meteredDb))
+          .get(`/api/companies/${companyId}/decision-queues/prs/items`)
+          .expect(200),
+      );
+      expect(itemsMeasured.result.body).toHaveLength(97);
+      expect(itemsMeasured.result.headers["server-timing"]).toContain("paperclip_decision_queues");
+
+      // Without batching, 146 items triggered ~350-450 serial SQL statements and waits per request.
+      // Batched resolution must record real work (> 0) and stay bounded (O(sourceKinds)).
+      for (const sample of [boardMeasured, agentMeasured, itemsMeasured]) {
+        expect(sample.statements).toBeGreaterThan(0);
+        expect(sample.statements).toBeLessThan(25);
+        expect(sample.waits).toBeGreaterThan(0);
+        expect(sample.waits).toBeLessThan(20);
+      }
+    } finally {
+      meter.uninstall();
+      await meteredDb.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("resolves 2,800+ queue items across all 11 source kinds without TOAST wire bloat while preserving multi-actor parity", async () => {
+    const { companyId, agentId } = await seed();
+    const fx = await seedDecisionQueueVisibilityScaleFixture(db, companyId, agentId);
+    await assertDecisionQueueVisibilityScaleParityAndBudgets({
+      db,
+      connectionUrl: external ?? tempDb!.connectionString,
+      fx,
+      fetchQueues: async (actor, meteredDb) => {
+        const res = await request(app(actor, meteredDb)).get(`/api/companies/${companyId}/decision-queues`).expect(200);
+        return res.body as Array<{ itemCount: number }>;
+      },
+    });
+  }, 60_000);
+
+  it("preserves project executionWorkspacePolicy trust restrictions when eager project and issue reads run together", async () => {
+    const { companyId, agentId } = await seed();
+    const restrictedProjectId = randomUUID();
+    const restrictedIssueId = randomUUID();
+    const runIdA = randomUUID();
+    const runIdB = randomUUID();
+
+    await db.insert(projects).values({
+      id: restrictedProjectId,
+      companyId,
+      name: "Restricted Policy Project",
+      visibility: "open",
+      executionWorkspacePolicy: { enabled: true, authorizationPolicy: { trustPreset: "low_trust_review" } },
+    });
+    await db.insert(issues).values({
+      id: restrictedIssueId,
+      companyId,
+      projectId: restrictedProjectId,
+      identifier: "DQC-PROJ-RESTRICTED",
+      title: "Task inside low-trust project without boundary",
+      status: "in_review",
+      visibility: "open",
+    });
+    await db.insert(heartbeatRuns).values([
+      { id: runIdA, companyId, agentId, status: "running", contextSnapshot: {} },
+      { id: runIdB, companyId, agentId, status: "running", contextSnapshot: {} },
+    ]);
+
+    const authz = authorizationService(db);
+    const singleAgent = agentActor(companyId, agentId);
+    const resources = [
+      { type: "project" as const, companyId, projectId: restrictedProjectId },
+      { type: "issue" as const, companyId, issueId: restrictedIssueId, projectId: restrictedProjectId },
+    ];
+    const expectedDenied = [
+      { allowed: false, reason: "deny_policy_restricted" },
+      { allowed: false, reason: "deny_policy_restricted" },
+    ];
+
+    const singleAgentDecisions = await withProjectsResolvedBeforeIssues(db, () => authz.decideReads(singleAgent, resources));
+    expect(singleAgentDecisions.map((d) => ({ allowed: d.allowed, reason: d.reason }))).toEqual(expectedDenied);
+
+    const multiRunDecisions = await withProjectsResolvedBeforeIssues(db, () =>
+      authz.decideReadsForActors([{ ...singleAgent, runId: runIdA }, { ...singleAgent, runId: runIdB }], resources),
+    );
+    for (const actorDecisions of multiRunDecisions) {
+      expect(actorDecisions.map((d) => ({ allowed: d.allowed, reason: d.reason }))).toEqual(expectedDenied);
+    }
   });
 });

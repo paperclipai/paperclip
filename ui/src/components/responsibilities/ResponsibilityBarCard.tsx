@@ -64,6 +64,7 @@ function useUpdateResponsibility(id: string) {
       queryClient.setQueriesData<ResponsibilityDetail>({ queryKey: queryKeys.responsibilities.detail(id) }, (old) =>
         old ? { ...old, ...updated } : old);
       void queryClient.invalidateQueries({ queryKey: queryKeys.responsibilities.all });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.coordination.responsibilityOverview(id) });
     },
   });
 }
@@ -87,8 +88,13 @@ function useReadingAuthor(responsibility: ResponsibilityDetail, agentsById: Read
   return null;
 }
 
+export type RecordReadingTarget = Pick<
+  ResponsibilityDetail,
+  "id" | "metricKind" | "metricUnit" | "metricCurrent"
+>;
+
 /** Record a new reading: one number saved on Enter, or Yes / No for a yes-or-no bar. */
-export function RecordReading({ responsibility }: { responsibility: ResponsibilityDetail }) {
+export function RecordReading({ responsibility }: { responsibility: RecordReadingTarget }) {
   const inputId = useId();
   const update = useUpdateResponsibility(responsibility.id);
   const [value, setValue] = useState("");
@@ -154,13 +160,28 @@ export function RecordReading({ responsibility }: { responsibility: Responsibili
   );
 }
 
+export type EditBarTarget = Pick<
+  ResponsibilityDetail,
+  | "id"
+  | "title"
+  | "standard"
+  | "metricName"
+  | "metricDirection"
+  | "metricTarget"
+  | "metricUnit"
+  | "metricCurrent"
+  | "metricKind"
+  | "metricLow"
+  | "metricHigh"
+>;
+
 /** Edit the bar by hand: the sentence, the kind of measure, what is measured and that template's inputs. */
 export function EditBarDialog({
   responsibility,
   open,
   onOpenChange,
 }: {
-  responsibility: ResponsibilityDetail;
+  responsibility: EditBarTarget;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {

@@ -3,11 +3,35 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { unprocessable } from "../../../errors.js";
+import { logger } from "../../../middleware/logger.js";
 import { parseTailscaleLoginStatus, type TailscaleLoginStatus } from "./device-login-status.js";
 
 const exec = promisify(execFile);
 const STATE_PREFIX = "paperclip-tailscale-state-v1:";
 const MAX_STATE_BYTES = 2 * 1024 * 1024;
+const MIN_TAILSCALE_MTU = 576;
+const MAX_TAILSCALE_MTU = 1500;
+const CONNECT_FAILED = "Tailscale could not connect. Reconnect Tailscale and check its access policy.";
+
+/**
+ * The tailnet refused this node: `tailscale up` exited non-zero, or the node
+ * never reached Running. That is the user's tailnet state (expired or removed
+ * node, revoked key, access policy), not a server fault, so callers answer 422.
+ */
+class TailscaleSignInRejected extends Error {}
+
+export function parseTailscaleMtu(raw: string | undefined): number | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  const message = `Invalid PAPERCLIP_TAILSCALE_MTU; expected an integer between ${MIN_TAILSCALE_MTU} and ${MAX_TAILSCALE_MTU}`;
+  if (!/^\d+$/.test(trimmed)) throw new Error(message);
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < MIN_TAILSCALE_MTU || value > MAX_TAILSCALE_MTU) {
+    throw new Error(message);
+  }
+  return value;
+}
 
 export function isTailscaleNodeState(value: string): boolean {
   return value.startsWith(STATE_PREFIX);
@@ -61,10 +85,11 @@ export function createTailscaleNetworkManager(commands: { cli?: string; daemon?:
       if (connection.closed) throw new Error("Tailscale stopped");
       connection.credential = credential;
       return start({ ...input, credential }, connection);
-    })().catch(async () => {
+    })().catch(async (error: unknown) => {
       await connection.close().catch(() => undefined);
       if (connections.get(input.identity) === connection) connections.delete(input.identity);
-      throw new Error("Tailscale could not connect. Reconnect Tailscale and check its access policy.");
+      if (error instanceof TailscaleSignInRejected) throw unprocessable(CONNECT_FAILED, { code: "tailscale_reauthorization_required" });
+      throw new Error(CONNECT_FAILED);
     });
     return connection.ready;
   }
@@ -75,6 +100,16 @@ export function createTailscaleNetworkManager(commands: { cli?: string; daemon?:
     if (state && (state.length > MAX_STATE_BYTES || !state.length)) throw new Error("Invalid state");
     if (state) JSON.parse(state.toString("utf8"));
     if (!restored && (!input.credential || input.credential.length > 4096 || /\s/.test(input.credential))) throw new Error("Invalid authorization token");
+    let mtu: number | undefined;
+    try {
+      mtu = parseTailscaleMtu(process.env.PAPERCLIP_TAILSCALE_MTU);
+    } catch (error) {
+      logger.error(
+        { envVar: "PAPERCLIP_TAILSCALE_MTU", min: MIN_TAILSCALE_MTU, max: MAX_TAILSCALE_MTU },
+        `Invalid PAPERCLIP_TAILSCALE_MTU; expected an integer between ${MIN_TAILSCALE_MTU} and ${MAX_TAILSCALE_MTU}`,
+      );
+      throw error;
+    }
 
     let dir: string | undefined;
     let statePath: string | undefined;
@@ -140,8 +175,10 @@ export function createTailscaleNetworkManager(commands: { cli?: string; daemon?:
     if (connection.closed) throw new Error("Tailscale stopped");
     const daemonCommand = commands.daemon ?? (process.env.PAPERCLIP_TAILSCALED?.trim() || "tailscaled");
     const cliCommand = commands.cli ?? (process.env.PAPERCLIP_TAILSCALE_CLI?.trim() || "tailscale");
+    const daemonEnv = mtu === undefined ? undefined : { ...process.env, TS_DEBUG_MTU: String(mtu) };
     const child = spawn(daemonCommand, ["--tun=userspace-networking", "--port=0", `--socket=${socket}`, `--state=${statePath}`, `--statedir=${dir}`], {
       stdio: "ignore",
+      ...(daemonEnv ? { env: daemonEnv } : {}),
     });
     connection.child = child;
     let failed = false;
@@ -205,11 +242,16 @@ export function createTailscaleNetworkManager(commands: { cli?: string; daemon?:
       await cli(["up", "--accept-dns=false", "--accept-routes=false", "--shields-up", "--timeout=30s",
         `--hostname=paperclip-${input.identity.replace(/[^a-z0-9]/gi, "").slice(-16)}`,
         ...(!restored ? [`--auth-key=file:${keyPath}`] : [])], 35_000);
+    } catch (error) {
+      const exitCode = (error as { code?: unknown; killed?: unknown }).code;
+      if (failed || connection.closed || typeof exitCode !== "number" || (error as { killed?: unknown }).killed) throw error;
+      logger.warn({ exitCode }, "Tailscale rejected the network sign-in");
+      throw new TailscaleSignInRejected("Tailscale rejected the network sign-in");
     } finally {
       await fs.rm(keyPath, { force: true });
     }
     const status = JSON.parse((await cli(["status", "--json"])).stdout);
-    if (status.BackendState !== "Running") throw new Error("Tailscale requires authorization");
+    if (status.BackendState !== "Running") throw new TailscaleSignInRejected("Tailscale requires authorization");
     connection.savedCredential = input.credential;
     await save();
     if (failed || connection.closed) throw new Error("Tailscale stopped");

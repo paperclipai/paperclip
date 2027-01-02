@@ -63,7 +63,8 @@ describe("actorMiddleware authenticated session profile", () => {
       res.json(req.actor);
     });
 
-    const res = await request(app).get("/actor");
+    const res = await request(app).get("/actor").set("x-paperclip-cloud-experimental-grants", "enableThreeColumnDecisionInbox");
+    expect(res.body.experimentalFeatureGrants).toBeUndefined();
 
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({
@@ -121,7 +122,7 @@ describe("actorMiddleware authenticated session profile", () => {
       res.json(req.actor);
     });
 
-    const res = await request(app)
+    const tenantRequest = () => request(app)
       .get("/actor")
       .set("x-paperclip-cloud-tenant-token", "tenant-token")
       .set("x-paperclip-cloud-user-id", "global-user-1")
@@ -131,6 +132,9 @@ describe("actorMiddleware authenticated session profile", () => {
       .set("x-paperclip-cloud-paperclip-company-id", "paperclip-stack-alpha")
       .set("x-paperclip-cloud-paperclip-company-name", "Purple Rain")
       .set("x-paperclip-cloud-stack-role", "owner");
+    const header = "x-paperclip-cloud-experimental-grants";
+    const res = await tenantRequest().set(header, "enableThreeColumnDecisionInbox, enableGoalsSidebarLink");
+    expect(res.body.experimentalFeatureGrants).toEqual(["enableThreeColumnDecisionInbox", "enableGoalsSidebarLink"]);
 
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({
@@ -157,6 +161,19 @@ describe("actorMiddleware authenticated session profile", () => {
       expect.objectContaining({ name: "Purple Rain" }),
       expect.objectContaining({ singletonKey: "default" }),
     ]));
+
+    // No grant survives a request, even if the membership sync is cached.
+    const next = await tenantRequest().expect(200);
+    expect(next.body.source).toBe("cloud_tenant");
+    expect(next.body.experimentalFeatureGrants).toBeUndefined();
+    const support = await tenantRequest().set(header, "enableThreeColumnDecisionInbox")
+      .set("x-paperclip-cloud-support-session", "1").expect(200);
+    expect(support.body.supportSession).toBe(true);
+    expect(support.body.experimentalFeatureGrants).toBeUndefined();
+    const untrusted = await tenantRequest().set(header, "enableThreeColumnDecisionInbox")
+      .set("x-paperclip-cloud-tenant-token", "invalid").expect(200);
+    expect(untrusted.body.type).toBe("none");
+    expect(untrusted.body.experimentalFeatureGrants).toBeUndefined();
   });
 
   it("lets the cloud tenant actor through assertCompanyAccess for a company it holds a membership row in", async () => {

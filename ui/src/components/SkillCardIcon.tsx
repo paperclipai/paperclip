@@ -19,6 +19,8 @@ export function SkillCardIcon({ card, size = 36 }: { card: SkillIconCard; size?:
       <img
         src={card.iconUrl}
         alt=""
+        loading="lazy"
+        decoding="async"
         className="shrink-0 rounded-md object-cover"
         style={{ width: size, height: size }}
       />

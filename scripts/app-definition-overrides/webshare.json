@@ -1,0 +1,80 @@
+{
+  "schemaVersion": 1,
+  "slug": "webshare",
+  "name": "Webshare",
+  "description": "Manage residential, ISP, and datacenter proxies, inspect bandwidth and error metrics, and retrieve proxy endpoints through Webshare's official hosted MCP server.",
+  "categories": [
+    "data",
+    "developer"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/webshare.png"
+  },
+  "urlPatterns": [
+    "https://mcp.webshare.io/*",
+    "https://proxy.webshare.io/*",
+    "https://dashboard.webshare.io/*",
+    "https://www.webshare.io/*"
+  ],
+  "docsUrl": "https://apidocs.webshare.io/",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "webshare-default-v1",
+    "version": 1,
+    "text": "When using Webshare, never print, echo, log, commit, or paste proxy usernames, passwords, or authenticated proxy URLs (such as http://user:pass@p.webshare.io:80) into chat responses, git files, or persistent logs. Keep proxy credentials strictly scoped to transient runtime commands or environment variables, monitor residential bandwidth usage (billed per GB), and never use proxies to solve or bypass CAPTCHAs or anti-bot gates."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2027-01-02",
+    "sourceUrl": "https://mcp.webshare.io/.well-known/oauth-protected-resource",
+    "read": [],
+    "write": [],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with Webshare",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "oauthClientRegistration": "dcr",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "grantKinds": [
+        "organization",
+        "user"
+      ],
+      "whenToUse": "Use browser sign-in for Webshare's official hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://mcp.webshare.io/",
+        "discoveryUrl": "https://mcp.webshare.io/.well-known/oauth-protected-resource",
+        "authorizationEndpoint": "https://proxy.webshare.io/oauth/authorize/",
+        "tokenEndpoint": "https://proxy.webshare.io/oauth/token/",
+        "metadataUrl": "https://proxy.webshare.io/.well-known/oauth-authorization-server",
+        "scopesHint": [
+          "account:read",
+          "billing:read",
+          "catalog:read",
+          "proxy:read"
+        ]
+      },
+      "guidanceMd": "Sign in with your Webshare account owner credentials and approve access on the Webshare OAuth consent screen. Paperclip registers its own OAuth client automatically, so no API key is required. Newly discovered tools are quarantined for review in Permissions before first use, and write/destructive actions default to Ask first.",
+      "warnings": [
+        "Granting Proxies Read (proxy:read) allows agents to retrieve proxy endpoints and credentials from your Webshare account. Untick Proxies Read on the Webshare consent screen if you only want account and usage inspection.",
+        "Residential proxy bandwidth is billed per GB on your Webshare plan. Only the Webshare account owner can authorize OAuth applications."
+      ],
+      "consoleLinks": {
+        "docs": "https://apidocs.webshare.io/"
+      },
+      "riskTier": "S4",
+      "capabilityProfile": {
+        "key": "read",
+        "label": "Proxy & account access",
+        "description": "List proxies, inspect bandwidth and error statistics, view billing/plan details, and manage authorized proxy operations via Webshare's official hosted MCP server."
+      }
+    }
+  ]
+}

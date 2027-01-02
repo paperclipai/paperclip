@@ -6,6 +6,14 @@ export interface InputFileFixture {
   expected: { reference: string; acceptedRows: number; acceptedUnits: number };
 }
 
+export function inputFilePrompt(filename: string, key: string): string {
+  return `Read the attached ${filename}. Count only rows whose decision is accepted and sum their units. `
+    + `Save a task document with key ${key} containing JSON with exactly these fields: reference (the reference in the file), `
+    + "acceptedRows (the accepted row count), and acceptedUnits (their units total). Do not count declined rows. "
+    + "The document body must contain only the JSON object, with no headings, code fences, source notes, or other text. "
+    + "Keep the original attachment unchanged, then finish the task. No other tasks or agents are needed.";
+}
+
 /** Answers exist only in the uploaded bytes, never in the task prompt. */
 export function inputFileFixture(reference: string): InputFileFixture {
   const seed = createHash("sha256").update(reference).digest();

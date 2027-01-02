@@ -37,16 +37,23 @@ export function repositoryPackageInspection(files: CompanySkillVersionFileInvent
  * The full tree travels inside the skill on every existing adapter and sandbox
  * transport. Never rewrite authored relative links or use host-only symlinks.
  */
-export function repositorySkillProjection(files: CompanySkillVersionFileInventoryEntry[], skillPath: string): CompanySkillVersionFileInventoryEntry[] {
+export function repositorySkillWrapper(skillPath: string, skill: Pick<CompanySkillVersionFileInventoryEntry, 'content' | 'encoding'> | undefined) {
   assertSkillSnapshotPath(skillPath);
-  const skill = files.find(file => file.path === skillPath);
   if (!skill || skill.encoding === 'base64') throw new Error('Repository skill entrypoint is missing or not text.');
   const frontmatter = repositorySkillFrontmatter(skill.content);
   if (!frontmatter) throw new Error('Repository skill entrypoint has no frontmatter.');
   const target = `${REPOSITORY_CONTENT_DIR}/${skillPath}`;
-  const wrapper = `${frontmatter.trimEnd()}\n\nRead and follow the complete skill instructions in [${skillPath}](${target.split('/').map(encodeURIComponent).join('/')}). Resolve the original skill's relative file references from its directory inside \`${REPOSITORY_CONTENT_DIR}/\`. That directory contains the included pinned repository files, including supporting skills and shared files. Repository-root paths are relative to that directory.\n`;
-  // Host-specific discovery policy belongs beside the generated entrypoint too.
-  const policyPath = path.posix.join(path.posix.dirname(skillPath), 'agents/openai.yaml');
+  return `${frontmatter.trimEnd()}\n\nRead and follow the complete skill instructions in [${skillPath}](${target.split('/').map(encodeURIComponent).join('/')}). Resolve the original skill's relative file references from its directory inside \`${REPOSITORY_CONTENT_DIR}/\`. That directory contains the included pinned repository files, including supporting skills and shared files. Repository-root paths are relative to that directory.\n`;
+}
+
+export function repositoryPolicyPath(skillPath: string) {
+  return path.posix.join(path.posix.dirname(assertSkillSnapshotPath(skillPath)), 'agents/openai.yaml');
+}
+
+// Editable forks need the whole portable tree, including the saved discovery files.
+export function repositorySkillProjection(files: CompanySkillVersionFileInventoryEntry[], skillPath: string, savedWrapper?: string | null): CompanySkillVersionFileInventoryEntry[] {
+  const wrapper = savedWrapper ?? repositorySkillWrapper(skillPath, files.find(file => file.path === skillPath));
+  const policyPath = repositoryPolicyPath(skillPath);
   return [{ path: 'SKILL.md', kind: 'skill', content: wrapper },
     ...files.filter(file => file.path === policyPath).map(file => ({ ...file, path: 'agents/openai.yaml' })),
     ...files.map(file => ({ ...file, path: `${REPOSITORY_CONTENT_DIR}/${assertSkillSnapshotPath(file.path)}` }))];

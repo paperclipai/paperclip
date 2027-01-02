@@ -443,12 +443,16 @@ export function createGitHubHarness(h: ChatChannelHarness) {
     ));
     if (!delivery) throw new Error("Expected admitted legacy GitHub delivery");
     const fence = delivery.normalizedEvent.runtimeContext as { generation: number; credentialFingerprint: string };
-    const [action] = await db.insert(chatActions).values({ companyId: delivery.companyId,
+    const [inserted] = await db.insert(chatActions).values({ companyId: delivery.companyId,
       endpointId: input.endpointId, deliveryId: delivery.id, kind: "receipt_reaction",
       providerActionId: `receipt_reaction:${delivery.id}`, status: "received",
       payload: { version: 1, operation: "add", threadId: input.thread.id, messageId: input.message.id,
         reaction: "eyes", runtimeGeneration: fence.generation, credentialFingerprint: fence.credentialFingerprint },
-    }).returning();
+    }).onConflictDoNothing().returning();
+    const action = inserted ?? (await db.select().from(chatActions).where(and(
+      eq(chatActions.endpointId, input.endpointId),
+      eq(chatActions.providerActionId, `receipt_reaction:${delivery.id}`),
+    )))[0]!;
     await service.processPendingReceiptReactions(1, action.id);
   }
 

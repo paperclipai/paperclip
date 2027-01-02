@@ -1,4 +1,4 @@
-import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
+import { textAsUuid } from "../../database-id-filter.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { notifyIssueReviewState } from "../issue-review-state-notifications.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
@@ -538,7 +538,9 @@ export function createHeartbeatScheduling(
           issue: input.claimed, policy: input.policy, clearReason: input.clearReason, clearedAt: input.now,
         })),
         updatedAt: input.now,
-      }).where(issueMonitorClaimCondition(input.claimed)).returning({ id: issues.id });
+      }).where(issueMonitorClaimCondition(input.claimed, {
+        allowConversationActivation: input.recoveryPolicy === "wake_owner",
+      })).returning({ id: issues.id });
       if (rows.length && input.recoveryPolicy === "escalate_to_board") {
         await insertIssueComment(tx, {
           companyId: input.claimed.companyId,
@@ -605,10 +607,17 @@ export function createHeartbeatScheduling(
     };
   }
 
-  function issueMonitorClaimCondition(claimed: IssueMonitorDispatchRow) {
+  function issueMonitorClaimCondition(
+    claimed: IssueMonitorDispatchRow,
+    opts?: { allowConversationActivation?: boolean },
+  ) {
+    const allowedStatuses =
+      opts?.allowConversationActivation && claimed.status === "in_review"
+        ? ["in_review", "in_progress"]
+        : [claimed.status];
     return and(eq(issues.id, claimed.id), eq(issues.companyId, claimed.companyId),
       eq(issues.assigneeAgentId, claimed.assigneeAgentId!), isNull(issues.assigneeUserId),
-      eq(issues.status, claimed.status), eq(issues.monitorNextCheckAt, claimed.monitorNextCheckAt!),
+      inArray(issues.status, allowedStatuses), eq(issues.monitorNextCheckAt, claimed.monitorNextCheckAt!),
       eq(issues.monitorWakeRequestedAt, claimed.monitorWakeRequestedAt!));
   }
 
@@ -638,7 +647,6 @@ export function createHeartbeatScheduling(
     try {
       await db.transaction(async (tx) => {
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-        await notifyStatusCardIssueChange(tx, claimed.companyId);
         const { patch, quietWindowMs } = await resolveReleaseUpdate(tx as unknown as Db);
         const released = await tx.update(issues)
           .set(patch)
@@ -673,7 +681,6 @@ export function createHeartbeatScheduling(
       // failed, and never clobber a monitor that was replaced in the meantime.
       await db.transaction(async tx => {
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-        await notifyStatusCardIssueChange(tx, claimed.companyId);
         const { patch } = await resolveReleaseUpdate(tx as unknown as Db);
         await tx.update(issues).set(patch)
           .where(issueMonitorClaimCondition(claimed));
@@ -888,7 +895,6 @@ export function createHeartbeatScheduling(
       }
 
       const consumed = await db.transaction(async tx => {
-        await notifyStatusCardIssueChange(tx, claimed.companyId);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
         return tx.update(issues)
         .set({
@@ -899,7 +905,7 @@ export function createHeartbeatScheduling(
           })),
           updatedAt: new Date(),
         })
-        .where(issueMonitorClaimCondition(claimed))
+        .where(issueMonitorClaimCondition(claimed, { allowConversationActivation: true }))
         .returning({ id: issues.id });
       });
       if (consumed.length === 0) return { outcome: "triggered" as const };
@@ -985,7 +991,9 @@ export function createHeartbeatScheduling(
           or exists (select 1 from ${nativeRunFinalizations} monitor_finalization
             where monitor_finalization.company_id = monitor_run.company_id
               and monitor_finalization.run_id = monitor_run.id
-              and monitor_finalization.phase not in ('committed', 'terminal_failure'))))`;
+              and monitor_finalization.phase not in ('committed', 'terminal_failure')
+              and not (monitor_finalization.result_id is null
+                and coalesce(monitor_finalization.failure_detail->>'replacementDenied', '') <> ''))))`;
   }
 
   async function triggerIssueMonitor(
@@ -1041,7 +1049,6 @@ export function createHeartbeatScheduling(
 
     const staleClaimThreshold = new Date(now.getTime() - 5 * 60 * 1000);
     const claimed = await db.transaction(async (tx) => {
-      await notifyStatusCardIssueChange(tx, issue.companyId);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       const [updated] = await tx
         .update(issues)
@@ -1115,7 +1122,6 @@ export function createHeartbeatScheduling(
     for (const due of dueMonitors) {
       if (!canContinue()) break;
       const claimed = await db.transaction(async (tx) => {
-        await notifyStatusCardIssueChange(tx, due.companyId);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
         const [updated] = await tx
           .update(issues)
@@ -1207,7 +1213,7 @@ export function createHeartbeatScheduling(
       .innerJoin(
         issues,
         and(
-          sql`${issues.id}::text = ${agentTaskSessions.taskKey}`,
+          eq(issues.id, textAsUuid(agentTaskSessions.taskKey)),
           eq(issues.companyId, agentTaskSessions.companyId),
           eq(issues.assigneeAgentId, agentTaskSessions.agentId),
         ),
@@ -1262,7 +1268,7 @@ export function createHeartbeatScheduling(
       .innerJoin(
         issues,
         and(
-          sql`${issues.id}::text = ${agentTaskSessions.taskKey}`,
+          eq(issues.id, textAsUuid(agentTaskSessions.taskKey)),
           eq(issues.companyId, agentTaskSessions.companyId),
           eq(issues.assigneeAgentId, agentTaskSessions.agentId),
         ),

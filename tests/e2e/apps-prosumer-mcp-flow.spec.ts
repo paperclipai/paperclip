@@ -34,7 +34,7 @@ async function newCompany(request: APIRequestContext, label: string): Promise<Se
 
 type MockMcpServer = { url: string; close: () => Promise<void>; captures: Array<{ method: string; params: unknown }> };
 
-async function startMockMcp(options: { expectedHeader?: string } = {}): Promise<MockMcpServer> {
+async function startMockMcp(options: { expectedHeader?: string; port?: number } = {}): Promise<MockMcpServer> {
   const captures: Array<{ method: string; params: unknown }> = [];
   const server: Server = createServer(async (req, res) => {
     if (req.method !== "POST") {
@@ -99,7 +99,7 @@ async function startMockMcp(options: { expectedHeader?: string } = {}): Promise<
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ jsonrpc: "2.0", id: payload.id ?? null, result: {} }));
   });
-  const port = await listenOnFetchAllowedPort(server);
+  const port = await listenOnFetchAllowedPort(server, options.port);
   return {
     url: `http://127.0.0.1:${port}/`,
     captures,
@@ -279,17 +279,9 @@ test.describe.serial("prosumer MCP flow prosumer MCP flow", () => {
       await expect(page.getByRole("button", { name: /Reconnect|Replace key/i }).first()).toBeVisible({ timeout: 20_000 });
       await page.screenshot({ path: `${SCREENSHOT_DIR}/prosumer-mcp-08-app-detail-reconnect.png`, fullPage: true });
 
-      // Bring the mock back so reconnect succeeds.
-      const recovered = await startMockMcp();
+      // Bring the server back at the address the connection was saved for.
+      const recovered = await startMockMcp({ port: Number(new URL(ephemeral.url).port) });
       try {
-        // The reconnect endpoint replaces credentials but does not change the URL,
-        // so we update the connection URL through PATCH first to point at the
-        // recovered mock — this mirrors what users do when the remote moves.
-        const repatch = await request.patch(`/api/tool-connections/${connectionId}`, {
-          data: { config: { url: recovered.url } },
-        });
-        expect(repatch.ok(), `patch url failed ${repatch.status()}: ${await repatch.text()}`).toBe(true);
-
         await page.reload();
         await page.getByLabel("App key", { exact: true }).fill("fresh-key");
         await page.getByRole("button", { name: "Check & reconnect", exact: true }).click();

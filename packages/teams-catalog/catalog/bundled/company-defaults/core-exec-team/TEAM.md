@@ -29,7 +29,7 @@ requiredSkills:
 
 # Core Exec Team
 
-The Core Exec Team is the bundled default install for a new Paperclip company. It boots the smallest org that can take a board prompt, plan it, implement it, and verify it.
+The Core Exec Team is the bundled default install for a new Paperclip company. It boots the smallest org that can take a user request, plan it, implement it, and verify it.
 
 ## Contents
 

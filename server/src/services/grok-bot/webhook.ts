@@ -1,3 +1,5 @@
+import { performance } from "node:perf_hooks";
+import { ROOT_CONTEXT, SpanStatusCode, trace } from "@opentelemetry/api";
 import { z } from "zod";
 import { guardedRemoteHttpFetch } from "../remote-http-fetch.js";
 
@@ -38,6 +40,30 @@ const routineFetch: RoutineFetch = (url, init) => guardedRemoteHttpFetch(url, in
   error: () => new Error("Grok routine destination is unavailable"),
 });
 
+async function traceGrokWebhookRequest(kind: GrokRoutineWake["kind"], request: () => Promise<Response>): Promise<Response> {
+  if (!process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim()) return request();
+  const startTime = performance.timeOrigin + performance.now();
+  let status: number | undefined;
+  try {
+    const response = await request();
+    status = response.status;
+    return response;
+  } finally {
+    const endTime = performance.timeOrigin + performance.now();
+    try {
+      const span = trace.getTracer("paperclip.grok-bot").startSpan("grok.webhook.http", {
+        startTime,
+        attributes: {
+          "paperclip.grok.wake_kind": kind,
+          ...(status === undefined ? {} : { "http.response.status_code": status }),
+        },
+      }, ROOT_CONTEXT);
+      if (status === undefined || status >= 400) span.setStatus({ code: SpanStatusCode.ERROR });
+      span.end(endTime);
+    } catch {}
+  }
+}
+
 /**
  * Call only after a durable dispatch intent has been reserved and authority
  * rechecked. This transport sends once: uncertainty must be reconciled by the
@@ -59,10 +85,10 @@ export async function deliverGrokRoutineWake(
     return { delivery: "rejected", httpStatus: null };
   }
   try {
-    const response = await fetcher(destination.webhookUrl, {
+    const response = await traceGrokWebhookRequest(wake.kind, () => fetcher(destination.webhookUrl, {
       method: "POST", redirect: "error", signal: AbortSignal.timeout(10_000),
       headers: { Authorization: `Bearer ${destination.webhookKey}`, "Content-Type": "application/json" }, body,
-    });
+    }));
     // The provider documents 200 as receipt/start, not completed execution.
     // A proxy timeout or server error can occur after processing the request.
     const delivery = response.status === 200 ? "accepted"

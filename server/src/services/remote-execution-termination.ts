@@ -78,6 +78,23 @@ export function hasRecoveredCleanupStopReceipt(lease: LeaseIdentity & {
     metadata: { remoteExecutionTermination: cleanup.stopReceipt } });
 }
 
+/** An ephemeral plugin task whose provider attested executionStopped with a
+ * bound stop receipt, while resource teardown or credential writeback retries
+ * in pending_cleanup. A replacement run acquires a fresh ephemeral task and
+ * cannot collide with the stopped one; background cleanup still continues. */
+export function hasStoppedEphemeralPluginTaskCleanupReceipt(lease: LeaseIdentity & {
+  leasePolicy: string; releasedAt: unknown; status: string; metadata: Record<string, unknown> | null;
+}): boolean {
+  return Boolean(
+    lease.leasePolicy === "ephemeral" &&
+    lease.releasedAt &&
+    ["pending_cleanup", "released", "expired", "failed"].includes(lease.status) &&
+    lease.metadata?.runnerTaskLease === true &&
+    lease.metadata?.runnerTaskExecutionStopped === true &&
+    hasBoundRemoteStopReceipt(lease),
+  );
+}
+
 export function remoteLeaseCleanupScope(lease: Pick<LeaseIdentity, "provider" | "providerLeaseId">) {
   return lease.provider && lease.provider !== "local" && lease.providerLeaseId
     ? JSON.stringify([lease.provider, lease.providerLeaseId]) : undefined;
@@ -145,5 +162,7 @@ export async function terminatedRemoteCleanupScope(db: Db, companyId: string, re
     .orderBy(desc(environmentLeases.createdAt), desc(environmentLeases.id));
   if (leases.length === 0 || leases.some(lease => !lease.releasedAt)) return null;
   const newest = await resolveRemoteTerminationLease(db, leases[0]!);
-  return hasRemoteTerminationReceipt(newest) ? newest : null;
+  return hasRemoteTerminationReceipt(newest) || hasStoppedEphemeralPluginTaskCleanupReceipt(newest)
+    ? newest
+    : null;
 }
