@@ -2864,6 +2864,65 @@ process.stderr.write(${JSON.stringify(stderr)}, () => { process.exitCode = ${cod
     expect(actualHead).toBe(expectedHead);
   });
 
+  it.skipIf(process.platform === "win32")("reuses an existing branch when git reports errors in the host language", async () => {
+    const repoRoot = await createTempRepo();
+    const branchName = "PAP-451-localized-git";
+    await runGit(repoRoot, ["branch", branchName]);
+
+    const realGit = (await execFileAsync("/bin/sh", ["-c", "command -v git"])).stdout.trim();
+    const localizedBin = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-localized-git-"));
+    await fs.writeFile(
+      path.join(localizedBin, "git"),
+      [
+        "#!/bin/sh",
+        `if [ "$LC_ALL" = "C" ]; then exec '${realGit}' "$@"; fi`,
+        `'${realGit}' "$@" 2>"$0.$$"`,
+        "code=$?",
+        `sed 's/already exists/existiert bereits/' "$0.$$" >&2`,
+        "exit $code",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    vi.stubEnv("PATH", `${localizedBin}${path.delimiter}${process.env.PATH ?? ""}`);
+    vi.stubEnv("LC_ALL", "de_DE.UTF-8");
+
+    try {
+      const workspace = await realizeExecutionWorkspace({
+        base: {
+          baseCwd: repoRoot,
+          source: "project_primary",
+          projectId: "project-1",
+          workspaceId: "workspace-1",
+          repoUrl: null,
+          repoRef: "HEAD",
+        },
+        config: {
+          workspaceStrategy: {
+            type: "git_worktree",
+            branchTemplate: "{{issue.identifier}}-{{slug}}",
+          },
+        },
+        issue: {
+          id: "issue-1",
+          identifier: "PAP-451",
+          title: "Localized git",
+        },
+        agent: {
+          id: "agent-1",
+          name: "Codex Coder",
+          companyId: "company-1",
+        },
+      });
+
+      expect(workspace.branchName).toBe(branchName);
+      await expect(readGit(workspace.cwd, ["branch", "--show-current"])).resolves.toBe(branchName);
+    } finally {
+      vi.unstubAllEnvs();
+      await fs.rm(localizedBin, { recursive: true, force: true });
+    }
+  });
+
   it("reattaches a missing persisted git worktree before manual control starts it", async () => {
     const repoRoot = await createTempRepo();
     const branchName = "PAP-451-restore-persisted-worktree";
