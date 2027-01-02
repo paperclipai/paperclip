@@ -3,7 +3,6 @@ import { liveNativeFinalizationReserved } from "./live-native-finalization.js";
 import { appendBoundedRecoveryHistory } from "./native-restart-recovery.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { currentControllerProcessStamp } from "../controller-process-identity.js";
-import { NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES } from "./native-session-resumption-statuses.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { pendingNativeRunProjectionCondition } from "./native-run-projection.js";
 import { answeredConversationStatusCondition, nativeStatusReassessmentSourceIsSuperseded, reassessNativeStatusFromSource } from "./native-status-reassessment.js";
@@ -191,7 +190,6 @@ export async function claimNativeSessionResumptions(input: {
         }
         return false;
       }
-      if (!(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)) return false;
       const row = { run, coordinator };
       if (
         row.run.runtimeMode !== "native" ||
@@ -298,11 +296,39 @@ export async function claimNativeSessionResumptions(input: {
         // unless that earlier write was an unreported pending retry.
         terminalRunToEmit =
           updatedRun && isNewTerminalRunFailure(row.run, updatedRun) ? updatedRun : null;
-        await issueService(tx as unknown as Db).update(
-          row.coordinator.issueId,
-          { status: "blocked" },
-          tx,
-        );
+        if (issue.status !== "done") {
+          await issueService(tx as unknown as Db).update(
+            row.coordinator.issueId,
+            { status: "blocked" },
+            tx,
+          );
+        } else {
+          await tx
+            .update(issues)
+            .set({
+              executionRunId: null,
+              executionAgentNameKey: null,
+              executionLockedAt: null,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(issues.id, row.coordinator.issueId),
+                eq(issues.companyId, row.run.companyId),
+                eq(issues.executionRunId, row.run.id),
+              ),
+            );
+          await tx
+            .update(issues)
+            .set({ checkoutRunId: null, updatedAt: now })
+            .where(
+              and(
+                eq(issues.id, row.coordinator.issueId),
+                eq(issues.companyId, row.run.companyId),
+                eq(issues.checkoutRunId, row.run.id),
+              ),
+            );
+        }
         await issueRecoveryActionService(tx as unknown as Db).upsertSourceScoped({
           companyId: row.run.companyId,
           sourceIssueId: row.coordinator.issueId,

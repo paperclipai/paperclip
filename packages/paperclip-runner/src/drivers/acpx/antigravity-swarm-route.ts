@@ -104,7 +104,7 @@ export function antigravitySwarmBinding(environment: NodeJS.ProcessEnv): { chann
  * true unless explicitly disabled by the connection's settings.
  */
 export function antigravityUsePaidCredits(environment: NodeJS.ProcessEnv | undefined): boolean {
-  if (!environment?.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET) return true;
+  if (!environment?.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET?.trim()) return true;
   try {
     const parsed = JSON.parse(environment.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET) as Record<string, unknown> | null;
     const facts = readGeneratedAntigravitySwarmCredentialFacts(parsed?.[GENERATED_ANTIGRAVITY_SWARM_CREDENTIAL_FACTS_FIELD]);
@@ -123,7 +123,7 @@ export function antigravitySwarmRouteRefusal(input: { environment: NodeJS.Proces
   if (!Object.hasOwn(ANTIGRAVITY_CLI_DISTRIBUTION.platforms, target)) {
     return new AntigravitySwarmError("ANTIGRAVITY_SWARM_UNAVAILABLE", `Swarm is not available on this computer: the Antigravity CLI has no pinned build for ${target}.`);
   }
-  if (!input.environment.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET) {
+  if (!input.environment.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET?.trim()) {
     return new AntigravitySwarmError("ANTIGRAVITY_SWARM_UNAVAILABLE",
       "Swarm is not available with a Gemini API key: helpers can only change files in Antigravity's auto mode, which needs a Google sign-in.");
   }

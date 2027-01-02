@@ -1,6 +1,7 @@
+import { dotSubscriptionScope } from "./dot-subscription.js";
 import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
-import { withExternalAdmissionGuard, withExternalExecutionAdmission } from "./admission.js";
+import { externalAdmissionLockSql, withExternalAdmissionGuard, withExternalExecutionAdmission } from "./admission.js";
 import { connectionActivity } from "./connection-activity.js";
 import { assignmentStopRequested, fenceTerminalDotAssignments } from "./dot-assignment-fencing.js";
 import { createNativeExternalBroker, CONNECTED_RECEIPT_WAIT_MS, type NativeOperationOptions } from "./native-broker.js";
@@ -107,9 +108,7 @@ const dotActiveBindingStatement = preparedStatement((db) =>
 const dotActiveSubscriptionStatement = preparedStatement((db) =>
   db.select({ expiresAt: mcpEventSubscriptions.expiresAt }).from(mcpEventSubscriptions)
     .where(and(
-      eq(mcpEventSubscriptions.grantId, sql.placeholder("grantId")),
-      eq(mcpEventSubscriptions.bindingId, sql.placeholder("bindingId")),
-      isNull(mcpEventSubscriptions.stoppedAt),
+      dotSubscriptionScope(sql.placeholder("companyId"), sql.placeholder("bindingId"), sql.placeholder("grantId")),
       gt(mcpEventSubscriptions.expiresAt, columnPlaceholder("now", mcpEventSubscriptions.expiresAt)),
     ))
     .orderBy(desc(mcpEventSubscriptions.expiresAt))
@@ -419,7 +418,45 @@ function pendingDotOfferId(db: Pick<Db, "select">, b: typeof bindings.$inferSele
   return sql<string | null>`(${offer})`;
 }
 
+type StartupBinding = Pick<typeof bindings.$inferSelect, "companyId" | "agentId" | "id" | "generation" | "providerKind">;
+
 function createBroker(db: Db) {
+  async function reconcileTerminalAssignments(companyId: string, agentId: string, bindingId: string) {
+    await db.transaction(tx => withExternalAdmissionGuard(tx, companyId, agentId,
+      () => fenceTerminalDotAssignments(tx, { companyId, agentId, bindingId })));
+  }
+
+  async function readAssignmentAfterBindingWriters({ companyId, agentId, id, generation, providerKind }: StartupBinding) {
+    const [current] = await db.execute(sql`
+      with admission as materialized (select ${externalAdmissionLockSql(companyId, agentId)})
+      select b.id from admission cross join ${bindings} b
+      where b.id = ${id} and b.company_id = ${companyId} and b.agent_id = ${agentId}
+        and b.generation = ${generation} and b.revoked_at is null
+      for update of b
+    `);
+    if (!current) {
+      throw providerKind === "openai_dot"
+        ? failUnavailable("dot_pairing_required", "Binding authority changed. Check the Dot connection.")
+        : fail("Binding authority changed. Check the agent connection.");
+    }
+    const [active] = await dotActiveAssignmentStatement(db).execute({ bindingId: id });
+    return active;
+  }
+
+  async function assertAssignmentSlotAvailable(state: StartupBinding & { assignment: { id: string } | null }) {
+    const { companyId, agentId, id: bindingId, providerKind } = state;
+    if (state.assignment || await readAssignmentAfterBindingWriters(state)) {
+      await reconcileTerminalAssignments(companyId, agentId, bindingId);
+    } else if (providerKind !== "grok_bot") {
+      return;
+    }
+    if (providerKind === "grok_bot" && await grokRoutineService(db).recoveryNeeded(companyId, agentId)) {
+      throw fail("Recover remote activity before another assignment.");
+    }
+    const [active] = await dotActiveAssignmentStatement(db).execute({ bindingId });
+    if (active) throw fail("This external agent already has an active assignment. Reconcile it before assigning another task.");
+  }
+
   async function enabled(provider: typeof bindings.$inferSelect.providerKind = "openai_dot") {
     return externalBotEnabled(db, provider);
   }
@@ -809,7 +846,7 @@ function createBroker(db: Db) {
       const checkGrant = operator && (verifying || (readyOperator && viewer.idle));
       const [activeSubscriptions, [active], routineState, [operatorGrant]] = await Promise.all([
         b.providerKind === "openai_dot" && b.grantId
-          ? dotActiveSubscriptionStatement(db).execute({ grantId: b.grantId, bindingId: b.id, now })
+          ? dotActiveSubscriptionStatement(db).execute({ companyId, grantId: b.grantId, bindingId: b.id, now })
           : Promise.resolve([]),
         dotActiveAssignmentStatement(db).execute({ bindingId: b.id }),
         b.providerKind === "grok_bot"
@@ -830,6 +867,7 @@ function createBroker(db: Db) {
       const nowMs = Date.now();
       const expiresAt = activeSubscriptions[0]?.expiresAt.getTime();
       const subscriptionVerified = expiresAt !== undefined && expiresAt > nowMs;
+      const subscriptionExpired = b.providerKind === "openai_dot" && b.status === "ready" && !!b.readyAt && !!b.grantId && !subscriptionVerified;
       const [offered] = readyOperator && b.grantId && subscriptionVerified
         && active?.status === "offered"
         ? await db.select({ assignmentId: assignments.id, runId: assignments.runId,
@@ -852,21 +890,19 @@ function createBroker(db: Db) {
         readyAt: b.readyAt, pairingExpiresAt: b.pairingExpiresAt, challengeExpiresAt: b.challengeExpiresAt, connected, subscriptionVerified,
         ...(setupVerification && { setupVerification }),
         ...(readyOperator && operatorGrant && subscriptionVerified && !active ? { chatOperatorId: b.operatorId } : {}),
+        ...(readyOperator && viewer.idle && operatorGrant && subscriptionExpired && !active ? { subscriptionRenewalOperatorId: b.operatorId } : {}),
         ...(offered && pickupExpiresInMs > 0 ? { pickupOffer: {
           assignmentId: offered.assignmentId, runId: offered.runId, operatorId: b.operatorId, expiresInMs: pickupExpiresInMs,
         } } : {}),
         ...(b.providerKind === "openai_dot" && { subscriptionExpiresInMs: subscriptionVerified ? expiresAt - nowMs : null }),
         // Event subscriptions last at most 24 hours. A ready binding keeps its
         // pairing; the Dot only needs to subscribe again.
-        subscriptionExpired: b.providerKind === "openai_dot" && b.status === "ready" && !!b.readyAt && !!b.grantId && !subscriptionVerified,
+        subscriptionExpired,
         wakeVerified: b.providerKind === "grok_bot" ? connected && routine?.verified === true && !routine.recoveryNeeded : subscriptionVerified && !!b.readyAt, routine,
         hasPendingChallenge: !!b.challengeHash && !!b.challengeExpiresAt && b.challengeExpiresAt.getTime() > nowMs,
         assignment: active ? { ...active, attentionRequired: active.status === "accepted" && active.lastActivityAt.getTime() < nowMs - 15 * 60_000 } : null };
     },
-    async reconcileTerminalAssignments(companyId: string, agentId: string, bindingId: string) {
-      await db.transaction(tx => withExternalAdmissionGuard(tx, companyId, agentId,
-        () => fenceTerminalDotAssignments(tx, { companyId, agentId, bindingId })));
-    },
+    reconcileTerminalAssignments,
     async canStartNewWork(companyId: string, agentId: string, bindingId: string, provider: "grok_bot" | "claude_duet" = "grok_bot"): Promise<boolean> {
       try {
         await this.snapshot(companyId, agentId, bindingId, provider);
@@ -921,10 +957,7 @@ function createBroker(db: Db) {
         }
         throw error;
       }
-      await this.reconcileTerminalAssignments(companyId, agentId, bindingId);
-      if (state.providerKind === "grok_bot" && await grokRoutineService(db).recoveryNeeded(companyId, agentId)) throw fail("Recover remote activity before another assignment.");
-      const [active] = await db.select({ id: assignments.id }).from(assignments).where(and(eq(assignments.bindingId, bindingId), inArray(assignments.status, ["offered", "accepted"])));
-      if (active) throw fail("This external agent already has an active assignment. Reconcile it before assigning another task.");
+      await assertAssignmentSlotAvailable(state);
       return { companyId, agentId, bindingId, bindingGeneration: state.generation,
         acceptByUnixMs: Date.now() + 10 * 60_000, expiresAtUnixMs: Date.now() + 2 * 60 * 60_000 };
     },
@@ -1326,7 +1359,7 @@ function createBroker(db: Db) {
       if (assignment.status !== "settled") {
         const acceptance = await nativeBroker.operation(principal, assignmentId, acceptRequestId, "accept", {}, undefined, {
           deadline,
-          waitForConnectedDotReply: true,
+          waitForDotReply: true,
           beforeReserve: async tx => {
             const query = tx as unknown as Db;
             const live = await authorizeAssignment(principal, assignmentId, false, query);
@@ -1438,7 +1471,7 @@ function createBroker(db: Db) {
       try {
         return await nativeBroker.operation(principal, assignmentId, requestId, action, input, undefined, {
           deadline: replyDeadline ?? Infinity,
-          waitForConnectedDotReply: replyDeadline !== undefined,
+          waitForDotReply: replyDeadline !== undefined,
           beforeReserve: async tx => {
             const query = tx as unknown as Db;
             const live = await authorizeAssignment(principal, assignmentId, false, query);
@@ -1804,7 +1837,7 @@ function createBroker(db: Db) {
         if (current.id !== b.id || current.generation !== b.generation) throw fail("Binding authority changed.");
         const now = new Date();
         const [subscription] = await dotActiveSubscriptionStatement(query).execute({
-          grantId: principal.grant.id, bindingId: b.id, now,
+          companyId: b.companyId, grantId: principal.grant.id, bindingId: b.id, now,
         });
         if (!subscription) throw fail("The event subscription is no longer verified.");
         const [updated] = await tx.update(bindings).set({

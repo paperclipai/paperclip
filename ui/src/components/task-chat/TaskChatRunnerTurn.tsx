@@ -1,6 +1,7 @@
 import { TaskChatRunnerTimeline } from "./TaskChatRunnerTimeline";
 import { motionTokenMs } from "./motion-tokens";
 import { AgentQueueWait } from "@/components/AgentQueueWait";
+import { providerStopCause } from "@/components/ProviderStopGuidance";
 import { agentQueueWaitOf } from "@/lib/agent-queue-wait";
 import { WAITING_TO_START_LABEL, useWaitingToStart } from "./useWaitingToStart";
 import { McpAppTurnViews, mcpAppRunRefreshKey } from "@/components/mcp-app/McpAppTurnViews";
@@ -187,7 +188,7 @@ interface RunnerHeaderProps {
 
 function runnerWaitingLabel({ runId, status, execution, preparationLabel }: RunnerHeaderProps, waitingToStart = false) {
   if (isTerminalRunStatus(status)) return null;
-  if (execution?.phase === "waiting_for_provider" || execution?.cause === "duet_stopping" || execution?.cause === "muse_stopping") return execution.label;
+  if (execution && (execution.phase === "waiting_for_provider" || providerStopCause(execution))) return execution.label;
   if (!runId && preparationLabel) return preparationLabel;
   if (status === "queued" && execution?.cause) return execution.label;
   return waitingToStart ? WAITING_TO_START_LABEL : null;
@@ -516,6 +517,7 @@ export function TaskChatRunnerTurn({
         <LazyPluginChatTurnEmbeds runId={runId} />
       </Suspense>
       {!final && currentActivityItems.length === 0 && execution?.phase !== "waiting_for_provider"
+        && !providerStopCause(execution)
         && !(status === "queued" && (waitingLabel || agentQueueWaitFor({ status, execution })))
         ? <RunnerCurrentActivityTail status={status} waitingLabel={waitingLabel}
           startupLabel={runnerStartupLabel(status, startupStage, startupSessionResumed)}

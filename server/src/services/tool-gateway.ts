@@ -362,7 +362,11 @@ import {
 } from "./tool-content-guards.js";
 import { extendApprovedExecutionWaitDeadline } from "./approved-execution-wait.js";
 import { agentGrantPreference, agentGrantScope } from "./tool-access/connections/agent-grant.js";
-import { buildHumanizedActionPreview } from "./tool-action-preview.js";
+import {
+  buildHumanizedActionPreview,
+  buildPersistedToolActionApprovalPayload,
+  extractStructuredToolActionDetails,
+} from "./tool-action-preview.js";
 
 export { buildHumanizedActionPreview };
 
@@ -3977,28 +3981,20 @@ export function createToolGatewayService(
 
     let formalApprovalId: string | null = null;
     if (toolRequiresFormalApproval(input.tool)) {
+      const approvalPayload = buildPersistedToolActionApprovalPayload({
+        tool: input.tool,
+        invocationId: input.invocation.id,
+        actionRequestId: actionRequest.id,
+        argumentsHash: canonicalArgumentsHash,
+        issueId: input.session.issueId,
+      });
       const [approval] = await writeApprovalChange(db, input.session.companyId, tx => tx
         .insert(approvals)
         .values({
           companyId: input.session.companyId,
           type: "request_board_approval",
           requestedByAgentId: input.session.originatingAgentId ?? input.session.agentId,
-          payload: {
-            title: `Approve high-risk tool action: ${input.tool.name}`,
-            summary: `${input.tool.name} is classified as ${input.tool.risk} and requires formal approval before execution.`,
-            recommendedAction:
-              "Approve only if the reviewed arguments match the intended operation.",
-            risks: [
-              "The tool may perform irreversible or externally visible side effects.",
-              "Execution will use the stored reviewed arguments exactly once.",
-            ],
-            source: "tool_gateway",
-            invocationId: input.invocation.id,
-            actionRequestId: actionRequest.id,
-            tool: input.tool.name,
-            risk: input.tool.risk,
-            argumentsHash: canonicalArgumentsHash,
-          },
+          payload: approvalPayload,
         })
         .returning());
       formalApprovalId = approval.id;
@@ -4077,12 +4073,21 @@ export function createToolGatewayService(
     // an expired row. When the guard matches no row, the row is already resolved.
     // Do not emit an approval card for a dead row; throw a retriable conflict so
     // the retry finds the live request or creates a fresh, signable one.
+    const structuredDetails = extractStructuredToolActionDetails({
+      parameters: input.parameters,
+      argumentsSummary: input.argumentsSummary,
+    });
+    const canonicalArgumentsSummary = {
+      ...input.argumentsSummary,
+      structuredDetails,
+    };
+
     const signedRows = await writeToolReviewChange(db, actionRequest.companyId, tx => tx
       .update(toolActionRequests)
       .set({
         interactionId: interaction.id,
         canonicalArgumentsHash,
-        canonicalArgumentsSummary: input.argumentsSummary,
+        canonicalArgumentsSummary,
         signedArguments,
         previewMarkdown,
         approvalId: formalApprovalId,

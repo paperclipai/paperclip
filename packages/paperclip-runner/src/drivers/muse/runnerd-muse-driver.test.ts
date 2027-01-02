@@ -62,7 +62,7 @@ it("describes Muse without allocating a broker or process", async () => {
     const backend = createNativeSessionBackend(input, { museRunnerOptions: {
       stateDirectory: "/must-not-be-created", identity: { runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(), runId: input.binding.runId,
         normalizedSessionId: input.session.normalizedSessionId!, turnId: "turn", itemId: "item" },
-      port: { dispatch: async () => {}, settle: async () => {}, inputAvailable: async () => {}, attach: async () => async () => {} },
+      port: { dispatch: async () => "acknowledge" as const, settle: async () => {}, inputAvailable: async () => {}, attach: async () => async () => {} },
     } });
     const descriptor = await describeRunnerdNativeSessionBackend(input);
     expect(descriptor).toEqual(await backend.descriptor());
@@ -86,7 +86,7 @@ it.each(["combined", "legacy"])("uses the native request, exact question command
     onSpawn: async process => { spawned = process; },
     controlPlaneRegistration: async authority => { await authority.start(controllerPort); controllerPort = Number(new URL(authority.connectUrl).port);
       return { connectUrl: authority.connectUrl, release: () => authority.stop() }; },
-    port: { dispatch: async () => {}, settle: async event => { settlements.push({ requestId: String(event.payload.requestId), outcome: event.payload.outcome }); },
+    port: { dispatch: async () => "acknowledge" as const, settle: async event => { settlements.push({ requestId: String(event.payload.requestId), outcome: event.payload.outcome }); },
       inputAvailable: async event => { deliveries.push(event); }, attach: async callback => { send = callback; return async () => { send = undefined; }; } },
   };
   const operation = (action: ExternalProviderOperation["action"], args: Record<string, unknown>): ExternalProviderOperation => ({
@@ -190,7 +190,7 @@ it("bounds default Muse question answer command IDs at the native queue boundary
     onSpawn: async process => { spawned = process; },
     controlPlaneRegistration: async authority => { await authority.start(controllerPort); controllerPort = Number(new URL(authority.connectUrl).port);
       return { connectUrl: authority.connectUrl, release: () => authority.stop() }; },
-    port: { dispatch: async () => {}, settle: async event => { settlements.set(String(event.payload.requestId), event.payload.outcome); },
+    port: { dispatch: async () => "acknowledge" as const, settle: async event => { settlements.set(String(event.payload.requestId), event.payload.outcome); },
       inputAvailable: async event => { deliveries.push(event); }, attach: async callback => { send = callback; return async () => { send = undefined; }; } },
   };
   const operation = (action: ExternalProviderOperation["action"], args: Record<string, unknown>): ExternalProviderOperation => ({
@@ -293,7 +293,7 @@ it("submits the same native completion after controller replacement with a settl
       controllerPort = Number(new URL(authority.connectUrl).port);
       return { connectUrl: authority.connectUrl, release: () => authority.stop() };
     },
-    port: { dispatch: async () => { dispatchCount += 1; }, inputAvailable: async () => {},
+    port: { dispatch: async () => { dispatchCount += 1; return "acknowledge" as const; }, inputAvailable: async () => {},
       settle: async event => { settlements.set(String(event.payload.requestId), event.payload.outcome); },
       attach: async callback => { send = callback; return async () => { send = undefined; }; } },
   };
@@ -394,7 +394,7 @@ it("rejects bridge-unsupported questions at native admission without a stored re
     identity: { runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(), runId: input.binding.runId,
       normalizedSessionId: input.session.normalizedSessionId!, turnId: "turn-" + input.binding.runId, itemId: "item-" + input.binding.runId },
     onSpawn: async process => { spawned = process; },
-    port: { dispatch: async () => {}, settle: async () => {}, inputAvailable: async () => {},
+    port: { dispatch: async () => "acknowledge" as const, settle: async () => {}, inputAvailable: async () => {},
       attach: async callback => { send = callback; return async () => { send = undefined; }; } },
   };
   const operation = (args: Record<string, unknown>): ExternalProviderOperation => ({
@@ -468,7 +468,7 @@ it("keeps the exact Muse question and assignment alive past the native live wind
   const driver = new RunnerdMuseDriver({
     execution: input, stateDirectory: join(root, "state"), identity,
     runnerBinary: resolve("runner/target/debug/paperclip-runnerd"), onSpawn: async process => { spawned = process; },
-    port: { dispatch: async event => { dispatches.push(event); }, inputAvailable: async event => { deliveries.push(event); },
+    port: { dispatch: async event => { dispatches.push(event); return "acknowledge" as const; }, inputAvailable: async event => { deliveries.push(event); },
       settle: async event => { settlements.set(String(event.payload.requestId), event.payload.outcome as Record<string, unknown>); },
       attach: async callback => { send = callback; return async () => { send = undefined; }; } },
   });

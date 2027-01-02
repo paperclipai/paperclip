@@ -18,9 +18,11 @@ export async function stageManagedGrokCredential(input: {
   retainRefresh?: () => boolean;
 }): Promise<AcpxProviderLifetimeLease> {
   const source = input.environment ?? {};
-  const inline = source.PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET;
-  const apiKey = source.XAI_API_KEY;
-  const file = typeof input.sourcePath === "string" && input.sourcePath.length > 0 ? input.sourcePath : undefined;
+  const nonBlank = (value: string | undefined): string | undefined =>
+    typeof value === "string" && value.trim().length > 0 ? value : undefined;
+  const inline = nonBlank(source.PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET);
+  const apiKey = nonBlank(source.XAI_API_KEY);
+  const file = nonBlank(input.sourcePath);
   const sources = [inline, apiKey, file].filter(Boolean).length;
   if (sources > 1) throw new Error("Grok credential source is ambiguous");
   if (sources === 0) throw new Error("Grok login or explicit XAI_API_KEY is required");

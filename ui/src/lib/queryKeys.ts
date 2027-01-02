@@ -832,6 +832,8 @@ export const queryKeys = {
   heartbeats: (companyId: string, agentId?: string) =>
     ["heartbeats", companyId, agentId] as const,
   runDetail: (runId: string) => ["heartbeat-run", runId] as const,
+  runReplacementCheck: (runId: string, companyId: string, agentId: string) =>
+    ["run-replacement-check", companyId, agentId, runId] as const,
   providerTraceMetadata: (companyId: string, runIds: readonly string[]) =>
     ["provider-trace-metadata", companyId, [...runIds].sort()] as const,
   runWorkspaceOperations: (runId: string) =>

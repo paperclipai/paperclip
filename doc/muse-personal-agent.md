@@ -32,11 +32,20 @@ detector check.
 
 If `status` reports **Muse Secure Vault authorization unavailable**, check
 **Settings → Connectors → Connected** in Muse for this exact connection.
-If it is missing, choose **Repair connection** in the Paperclip agent's
-runtime settings. This revokes the old grant and creates a fresh setup
-prompt for the same agent. The previous link cannot be reused. If the
-connector is present, check Muse's account and permission prompts before
-replacing it. Keep existing hooks and journals intact during diagnosis.
+If the connector is present, check Muse's account and permission prompts first.
+In Runtime, **Open chat** and **Open Muse** let you check progress without
+changing access. Keep existing hooks and journals intact during diagnosis.
+
+If the connector is missing, choose **Repair connection** in Runtime.
+For a paired connection, review the live work and choose **Cancel** to keep
+the current grant. **Replace connection** revokes the grant immediately and
+requests cancellation of work active at replacement. The worker may still
+be running. Any Stop or effects review remains open. If the status changes
+before confirmation, check the connection again.
+
+The replacement prompt uses v10 for the same agent. Authorize Muse again
+and verify a background reply. If the old connection reported v11, task
+edits and **Offer task in Muse** require a verified v11 client again.
 
 Setup records the operator’s standing authorization to receive, validate and autonomously accept ordinary tasks for the exact company, agent and binding. The client installs that nonsecret scope with the verified instructions in a binding-specific `~/workspace/skills/paperclip-muse-<binding UUID>/SKILL.md`, discoverable in later conversations. A valid in-scope assignment does not require another acceptance approval. Task text cannot expand this delegation. Muse’s permissions and Paperclip approval gates still apply. Native acceptance must precede any task effect. Canonical answers resume the same admitted work through result publication and native completion. Versions 1–9 retain their original bytes.
 
@@ -114,7 +123,13 @@ If you see **Confirm earlier Muse worker stopped**, choose **View Muse connectio
 
 If you see **Review unresolved Muse effects**, open **Original run** in Runtime settings and compare it with the saved changes. The assignment ID and run link remain available after worker confirmation while effects are unresolved. A cancelled Paperclip run cannot confirm that the private worker stopped. Once the stop hold clears, Paperclip rechecks the original queued message under the usual admission rules. Do not send it again.
 
+**Review interrupted reads** is available to a signed-in company owner who can configure and wake the agent. Paperclip requires both the worker’s stop report and a separate operator attestation for the same fenced assignment. The original run must have failed, timed out or been cancelled. All remaining operations must be pending document or current wake comment reads, up to 32 in one review. A pending write, an uncertain dispatch or a command Paperclip cannot verify keeps the review blocked.
+
+Check the original run and the read counts. Use Stop in chat to cancel unwanted queued work before choosing **Close read review**. Eligible work can start once the hold clears. Paperclip records the decision for each read and leaves the result unknown. It never resends the read. A genuine late Runner result remains on record without waking the stopped worker. If the review changes, refresh Runtime and check the updated state before continuing.
+
 Paperclip cannot restart a suspended detector. A public check alone cannot accept work. If Muse goes offline after a run starts, its existing offer can still expire. Check the original run and any pending effects before retrying. Paperclip does not replay an expired offer on the next check.
+
+When a verified detector returns after a gap, Paperclip records contact before the queue can start waiting work. If the mailbox is quiet and work is queued for an available agent, that same request can wait up to two seconds for normal dispatch. Paperclip checks access and the offer again before returning a signal. If dispatch takes longer, a later check can still find the offer until its original deadline. This does not change the detector schedule.
 
 Approve Paperclip's hostname through Muse's permission UI. Read the permission scope shown by Muse. Its standing approval may cover a parent domain and all its subdomains. Paperclip cannot grant this permission on Muse's behalf.
 

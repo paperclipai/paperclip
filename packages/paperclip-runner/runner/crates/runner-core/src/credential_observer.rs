@@ -205,6 +205,15 @@ impl CredentialObserver {
         payload: &Value,
         host_file: Option<PathBuf>,
     ) -> Result<(), DurableRunnerError> {
+        self.configure_with_host_file_and_env(payload, host_file, |name| std::env::var(name).ok())
+    }
+
+    pub(crate) fn configure_with_host_file_and_env(
+        &mut self,
+        payload: &Value,
+        host_file: Option<PathBuf>,
+        env_var: impl Fn(&str) -> Option<String>,
+    ) -> Result<(), DurableRunnerError> {
         let observe = payload.get("observeCredentials") == Some(&Value::Bool(true));
         if !observe && host_file.is_none() {
             return Ok(());
@@ -270,12 +279,12 @@ impl CredentialObserver {
                         .ok()
                         .map(|(bytes, _)| bytes)
                 } else if name == "grok" || name == "antigravity" {
-                    std::env::var(if name == "grok" {
+                    env_var(if name == "grok" {
                         "PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET"
                     } else {
                         "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET"
                     })
-                    .ok()
+                    .filter(|value| !value.trim().is_empty())
                     .map(String::into_bytes)
                 } else {
                     None
@@ -293,19 +302,27 @@ impl CredentialObserver {
             }
             return Ok(());
         }
-        let snapshot = seed
-            .as_ref()
-            .and_then(|bytes| parse_snapshot(name, bytes))
-            .or_else(|| {
-                if name == "antigravity" {
-                    None
-                } else {
-                    read_snapshot(name, &path)
-                }
-            });
+        let env_seeded = host_file.is_none() && seed.is_some();
+        let parsed_seed = seed.as_ref().and_then(|bytes| parse_snapshot(name, bytes));
         if let Some(bytes) = seed.as_mut() {
             bytes.fill(0);
         }
+        if env_seeded && parsed_seed.is_none() {
+            return Err(observer_error(if name == "antigravity" {
+                "invalid Google credential seed"
+            } else if name == "grok" {
+                "invalid Grok credential seed"
+            } else {
+                "invalid credential seed"
+            }));
+        }
+        let snapshot = parsed_seed.or_else(|| {
+            if name == "antigravity" {
+                None
+            } else {
+                read_snapshot(name, &path)
+            }
+        });
         if name == "antigravity" && snapshot.is_none() {
             return Err(observer_error("invalid Google credential seed"));
         }
@@ -744,7 +761,7 @@ fn host_credential_file() -> Result<Option<PathBuf>, DurableRunnerError> {
 fn parse_host_credential_file(
     value: Option<std::ffi::OsString>,
 ) -> Result<Option<PathBuf>, DurableRunnerError> {
-    let Some(path) = value.filter(|value| !value.is_empty()) else {
+    let Some(path) = value.filter(|value| !value.to_string_lossy().trim().is_empty()) else {
         return Ok(None);
     };
     let path = PathBuf::from(path);

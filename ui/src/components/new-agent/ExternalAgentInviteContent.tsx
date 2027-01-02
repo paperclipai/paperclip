@@ -7,11 +7,11 @@ import { agentDetailHref } from "@/pages/agent-detail-navigation";
 import { ArrowLeft, Bot, Check, Circle, CircleAlert, Loader2 } from "lucide-react";
 import { AdapterMark } from "../AdapterMark";
 import { AgentSetupPrompt } from "../AgentSetupPrompt";
-import { DotManualPairingGuide } from "../DotManualPairingGuide";
-import { DotVerificationPrompt } from "../DotVerificationPrompt";
+import { DotManualPairingGuide, type DotManualPairingCode } from "../DotManualPairingGuide";
+import { DotConnectionPrompt } from "../DotConnectionPrompt";
 import { Button } from "../ui/button";
 import { DialogDescription, DialogTitle } from "../ui/dialog";
-import { dotReconnect, dotSubscriptionRenewal, type DotVerification } from "@/lib/dot-setup-prompt";
+import { dotExpiredSubscriptionHelp, dotReconnect, dotSubscriptionRenewal, type DotVerification, type DotVerificationTarget } from "@/lib/dot-setup-prompt";
 import { cn } from "@/lib/utils";
 
 export type ExternalAgentPreset = "dot" | "grok_bot" | "muse" | "claude_duet" | "hermes" | "other";
@@ -54,7 +54,7 @@ const checks = [
 ];
 
 /** Controlled by server evidence in the invite controller, never by copying a prompt. */
-export function DotConnectionChecks({ state }: { state: DotConnectionState }) {
+export function DotConnectionChecks({ state, canRenew }: { state: DotConnectionState; canRenew?: boolean }) {
   const completed = state.problem === "offline" || state.problem === "connection_unavailable" ? 0 : { waiting: 0, connected: 1, subscribed: 2, testing: 2, finishing: 3, ready: 3 }[state.phase];
   const message = state.problem === "agent_unavailable" ? "Connection checks passed, but this agent cannot receive tasks. Resolve the agent’s setup blocker in Paperclip."
     : state.problem === "offline" ? "Connection updates paused. Reconnect to check the latest status."
@@ -62,7 +62,7 @@ export function DotConnectionChecks({ state }: { state: DotConnectionState }) {
     : state.problem === "prompt_missing" ? "Create a prompt to continue this invitation."
     : state.problem === "prompt_unavailable" ? "Use your existing setup prompt if it’s still valid. Creating a new prompt replaces any previous code."
     : state.problem === "prompt_expiry_invalid" ? "The new setup code is expired or has an invalid expiry. Check your device’s date and time, then create a new prompt."
-    : state.problem === "subscription_expired" ? dotSubscriptionRenewal
+    : state.problem === "subscription_expired" ? canRenew ? "Send the renewal prompt to your connected Dot." : dotExpiredSubscriptionHelp
     : state.problem === "event_timeout" ? state.phase === "connected" ? dotSubscriptionRenewal
       : "The test event expired. Retry the test before copying the verification prompt."
     : state.phase === "finishing" ? "Your Dot confirmed the test event. Paperclip is finishing agent setup."
@@ -173,7 +173,7 @@ export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) 
 /** Shared presentation for the invitation flow. The caller owns invitations and watching. */
 export function ExternalAgentInviteContent({
   preset, prompt, companyName, museAgentName, museAgentId, connection, onSelect, onBack, onClose, onCopied, validateDotPrompt, onRetry, onNewPrompt,
-  dotDisabledReason, dotResourceUrl, dotVerification, dotReconnectAgentId, dotApprovalPending, dotAccountPending, grokDisabledReason, busy = false, error, approvalHref, museEnabled = false, duetEnabled = false, museConnection, museDraft, onMuseDraftChange, onMuseContinue,
+  dotDisabledReason, dotResourceUrl, dotVerification, dotRenewal, dotReconnectAgentId, dotApprovalPending, dotAccountPending, dotManualSetup, grokDisabledReason, busy = false, error, approvalHref, museEnabled = false, duetEnabled = false, museConnection, museDraft, onMuseDraftChange, onMuseContinue,
 }: {
   museEnabled?: boolean;
   duetEnabled?: boolean;
@@ -186,6 +186,7 @@ export function ExternalAgentInviteContent({
   dotDisabledReason?: string;
   dotResourceUrl?: string | null;
   dotVerification?: DotVerification;
+  dotRenewal?: DotVerificationTarget;
   dotReconnectAgentId?: string;
   grokDisabledReason?: string;
   busy?: boolean;
@@ -200,6 +201,7 @@ export function ExternalAgentInviteContent({
   onClose: () => void;
   onCopied?: () => void;
   validateDotPrompt?: () => Promise<boolean>;
+  dotManualSetup?: { phase: "pairing"; pairingCode: DotManualPairingCode } | { phase: "finish" };
   dotApprovalPending?: boolean;
   dotAccountPending?: boolean;
   onRetry: () => void;
@@ -221,6 +223,9 @@ export function ExternalAgentInviteContent({
   const verificationTarget = connecting && dotResourceUrl && !connection.problem
     && connection.phase !== "ready" && connection.phase !== "finishing"
     && dotVerification !== "operator_required" ? dotVerification : undefined;
+  const verificationHandoff = dotManualSetup?.phase === "finish"
+    ? { purpose: "manual-setup", description: "Attach the connected plugin to your Dot conversation, then send the manual setup prompt to enable task updates." } as const
+    : { purpose: "verify", description: "Paperclip access is authorized. Send the verification prompt in your Dot conversation with the private plugin attached if Dot still needs to finish setup." } as const;
   const dotNeedsPrompt = dot && (connection.problem === "prompt_unavailable" || connection.problem === "prompt_missing" || connection.problem === "prompt_expiry_invalid");
   const progressLabel = connection.problem === "agent_unavailable" ? "Agent unavailable"
     : connection.problem === "offline" ? "Updates paused"
@@ -254,10 +259,10 @@ export function ExternalAgentInviteContent({
               : connection.problem === "agent_unavailable" ? "Your Dot is connected. This agent must be available in Paperclip before it can receive assignments."
               : connection.phase === "finishing" ? "Your Dot has connected and confirmed task updates. Paperclip is preparing it for assignments."
               : connection.problem === "event_timeout" ? "Your Dot is connected. The last test event expired."
-              : verificationTarget ? "Paperclip access is authorized. Send the verification prompt in your Dot conversation with the private plugin attached if Dot still needs to finish setup."
+              : verificationTarget ? verificationHandoff.description
               : connecting ? "Your Dot has connected. We’re checking that task updates can travel both ways."
               : dotNeedsPrompt ? "Finish connecting your Dot in ChatGPT."
-              : dot ? "Copy the setup prompt and send it to your Dot in ChatGPT. If Dot needs help adding the plugin, follow the manual steps below."
+              : dot ? "Set up the private plugin in ChatGPT, then send one setup message to Dot. If your Dot can add private plugins, it can also start from the setup prompt."
               : `Copy the invitation prompt and send it to your ${preset === "hermes" ? "Hermes " : ""}agent. Approve its join request in Paperclip when it’s ready.`}
           </DialogDescription>
         </div>
@@ -298,8 +303,9 @@ export function ExternalAgentInviteContent({
         : dotReconnectAgentId ? null
         : busy && !prompt && connection.phase === "waiting" && !(dot && dotResourceUrl) ? <p role="status" className="text-sm text-muted-foreground">Preparing your invitation…</p> : dot ? <>
         {!verificationTarget && !expired && !dotUnavailable && connection.problem !== "event_timeout" && connection.phase !== "ready" && connection.phase !== "finishing" && dotResourceUrl &&
-          <DotManualPairingGuide resourceUrl={dotResourceUrl} connected={connecting} verification={dotVerification} />}
-        <div className="border-t pt-6"><DotConnectionChecks state={connection} />
+          <DotManualPairingGuide resourceUrl={dotResourceUrl} connected={connecting} verification={dotVerification}
+            pairingCode={dotManualSetup?.phase === "pairing" ? dotManualSetup.pairingCode : undefined} />}
+        <div className="border-t pt-6"><DotConnectionChecks state={connection} canRenew={expired && !!dotRenewal} />
           {connection.phase === "waiting" && <p className="mt-4 text-xs text-muted-foreground">Dot uses your OpenAI account. Provider usage and cost aren’t reported to Paperclip.</p>}</div>
         {connection.problem === "event_timeout" && connection.phase === "subscribed" && <Button variant="outline" disabled={busy} onClick={onRetry}>Retry test event</Button>}
         {connection.problem === "offline" && <Button variant="outline" disabled={busy} onClick={onRetry}>Reconnect updates</Button>}
@@ -324,7 +330,8 @@ export function ExternalAgentInviteContent({
           : <Button asChild><a href="https://muse.ai" target="_blank" rel="noopener noreferrer">Open Muse</a></Button>
         : dotReconnectAgentId ? <Button asChild><Link to={agentDetailHref(dotReconnectAgentId, "runtime")} onClick={onClose}>Open Runtime settings</Link></Button>
         : dotUnavailable ? <Button disabled={busy} onClick={onRetry}>Refresh connection</Button>
-        : verificationTarget ? <DotVerificationPrompt key={`${verificationTarget.bindingId}:${verificationTarget.generation}`} target={verificationTarget} align="end" />
+        : expired && dotRenewal ? <DotConnectionPrompt purpose="renew" key={JSON.stringify(dotRenewal)} target={dotRenewal} align="end" />
+        : verificationTarget ? <DotConnectionPrompt purpose={verificationHandoff.purpose} key={`${verificationTarget.bindingId}:${verificationTarget.generation}`} target={verificationTarget} align="end" />
         : connecting ? <Button disabled aria-live="polite">
           {!connection.problem && <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
           {progressLabel}

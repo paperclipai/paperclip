@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { AgentLifecycleState } from "./types/agent-lifecycle.js";
-import type { MUSE_ASSET_VERSIONS, MuseStopBoundary } from "./muse-protocol.js";
+import { museStopBoundarySchema, type MUSE_ASSET_VERSIONS, type MuseStopBoundary } from "./muse-protocol.js";
 
 /** Only transient pairing responses contain the ticket/setup instruction. */
 export interface MuseBinding {
@@ -28,6 +28,7 @@ export const musePairingInputSchema = z.union([
   z.object({ freshSetup: museFreshSetupReviewSchema, confirm: z.literal(true) }).strict(),
 ]);
 export interface MuseConnection {
+  readReview?: { reviewId: string; documentReads: number; wakeCommentReads: number };
   freshSetup?: { review: MuseFreshSetupReview | null; pending: boolean; unavailable?: boolean };
   enabled: boolean; publicOrigin: string | null; agentStatus: string; agentLifecycleState: AgentLifecycleState;
   canConfigureConnection: boolean; binding: MuseBinding | null; usage: null; cost: null;
@@ -77,6 +78,11 @@ export interface MuseDetectorCleanupEvidence {
   recordedAt: string; observedAt: string; operatorId: string | null; hookId: string | null;
 }
 export interface MuseAttestStopInput { boundary: MuseStopBoundary; expectedRevision: number; workerStopped: true }
+export const museReconcileReadsSchema = z.object({
+  boundary: museStopBoundarySchema, expectedRevision: z.number().int().positive(),
+  reviewId: z.string().regex(/^sha256:[0-9a-f]{64}$/), confirm: z.literal(true),
+}).strict();
+export type MuseReconcileReadsInput = z.infer<typeof museReconcileReadsSchema>;
 
 export interface MuseQualificationBeginResult { qualificationId: string; startedAt: string; expiresAt: string; revision: number }
 export interface MuseQualificationEvidence {

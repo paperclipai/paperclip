@@ -3,12 +3,15 @@ import type { AgentLifecycleState } from "./types/agent-lifecycle.js";
 /** JSON responses for the operator-owned Dot invitation flow. Pairing capabilities are transient. */
 export interface DotBinding {
   id: string;
+  companyId?: string;
+  agentId?: string;
   generation?: number;
   status: string;
   connected: boolean;
   subscriptionVerified: boolean;
   setupVerification?: "available" | "operator_required" | "reconnect";
   subscriptionExpired?: boolean;
+  subscriptionRenewalOperatorId?: string;
   subscriptionExpiresInMs?: number | null;
   assignment?: { status: string; attentionRequired: boolean } | null;
   /** Returned only to the pairing operator on a ready, idle Dot connection. */
