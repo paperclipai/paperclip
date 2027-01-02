@@ -96,7 +96,8 @@ function completedDecision(alias: string): string {
     AND ${alias}.continuation_policy IN ('none', 'wake_origin_agent')
     AND jsonb_typeof(${alias}.metadata) = 'object'
     AND COALESCE(${alias}.metadata->>'continuationPending', 'false') = 'false'
-    AND (${alias}.continuation_policy = 'none' OR ${alias}.metadata->>'continuationDeliveredAt' IS NOT NULL)
+    AND (${alias}.continuation_policy = 'none' OR ${alias}.metadata->>'continuationDeliveredAt' IS NOT NULL
+      OR (${alias}.status = 'cancelled' AND ${alias}.metadata->>'continuationSkippedAt' IS NOT NULL))
     AND EXISTS (SELECT 1 FROM heartbeat_runs r JOIN issues i ON i.id = ${alias}.origin_issue_id
       AND i.company_id = r.company_id WHERE r.id = ${alias}.origin_run_id
         AND r.company_id = ${alias}.company_id AND r.agent_id = ${alias}.origin_agent_id AND ${finishedIdleRun('r')})

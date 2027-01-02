@@ -196,6 +196,47 @@ if (!support.supported) console.warn(`Skipping idle sleep Postgres tests: ${supp
     expect(await read()).toEqual(none);
   });
 
+  it("treats an origin-agent self-cancelled decision as settled while a failed human continuation stays awake", async () => {
+    const { companyId, agentId, runId } = await seed();
+    const issueId = randomUUID();
+    await harness.db.insert(issues).values({ id: issueId, companyId, title: "Decision origin", status: "done", assigneeAgentId: agentId });
+    await harness.db.update(heartbeatRuns).set({ contextSnapshot: { issueId }, finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    const { decisionService } = await import("../services/decisions.js");
+    let wakeAvailable = false;
+    let wakeCalls = 0;
+    const service = decisionService(harness.db, { wakeOriginAgent: async () => {
+      wakeCalls += 1;
+      if (!wakeAvailable) throw new Error("wake unavailable");
+    } });
+    const createDecision = (title: string) => service.create({
+      companyId,
+      agentId,
+      runId,
+      actor: { type: "agent", companyId, agentId, runId, source: "agent_jwt" },
+      title,
+      body: title,
+      continuationPolicy: "wake_origin_agent",
+      options: [{ id: "yes", label: "Yes", effects: [] }],
+    });
+
+    const selfCancelled = await createDecision("Replace decision");
+    await service.cancel(selfCancelled.id, { actorType: "agent", actorId: agentId, runId });
+    expect(await service.get(selfCancelled.id)).toMatchObject({ status: "cancelled", metadata: { continuationPending: false, continuationSkippedAt: expect.any(String) } });
+    expect(wakeCalls).toBe(0);
+    expect(await read()).toEqual(none);
+
+    const humanCancelled = await createDecision("Human cancellation");
+    await expect(service.cancel(humanCancelled.id, { actorType: "user", actorId: "human-reviewer" })).rejects.toThrow("wake unavailable");
+    expect(wakeCalls).toBe(1);
+    expect(await read()).toEqual(present);
+
+    wakeAvailable = true;
+    await service.sweepContinuations();
+    expect(wakeCalls).toBe(2);
+
+    expect(await read()).toEqual(none);
+  });
+
   it("retains committed budget stop intent until its exact generation is delivered", async () => {
     const f = await seed();
     const [policy] = await harness.db.insert(budgetPolicies).values({ companyId: f.companyId, scopeType: "company", scopeId: f.companyId,

@@ -572,14 +572,60 @@ describePg("decisionService", () => {
     expect(await db.select().from(issueComments).where(eq(issueComments.issueId, targetIssueId))).toHaveLength(1);
   });
 
-  it("delivers the continuation when the origin agent cancels a decision", async () => {
+  it("delivers the continuation when a user cancels a decision", async () => {
     const created = await createCommentDecision();
+
+    const cancelled = await service().cancel(created.id, { actorType: "user", actorId: decidedByUserId });
+
+    expect(cancelled.status).toBe("cancelled");
+    expect(cancelled.decidedByUserId).toBe(decidedByUserId);
+    expect(cancelled.metadata).toMatchObject({ continuationPending: false });
+    expect(wakes).toEqual([{ companyId, agentId, issueId: originIssueId, decisionId: created.id, outcome: "cancelled" }]);
+    await service().cancel(created.id, { actorType: "user", actorId: decidedByUserId });
+    expect(wakes).toHaveLength(1);
+  });
+
+  it("does not wake the origin agent when it cancels its own decision", async () => {
+    const created = await createCommentDecision();
+    const replacement = await createCommentDecision("lenient", { title: "Replacement?" });
 
     const cancelled = await service().cancel(created.id, { actorType: "agent", actorId: agentId, runId });
 
     expect(cancelled.status).toBe("cancelled");
-    expect(cancelled.metadata).toMatchObject({ continuationPending: false });
+    expect(cancelled.metadata).toMatchObject({ continuationPending: false, continuationSkippedAt: expect.any(String) });
+    expect((await service().get(replacement.id))?.status).toBe("open");
+    expect(wakes).toEqual([]);
+    await service().sweepContinuations();
+    expect(wakes).toEqual([]);
+    expect((await service().cancel(created.id, { actorType: "agent", actorId: agentId, runId })).status).toBe("cancelled");
+    expect(wakes).toEqual([]);
+    expect(await db.select().from(activityLog).where(eq(activityLog.action, "decision.cancelled"))).toHaveLength(1);
+  });
+
+  it("rejects cancellation by another agent without changing the decision", async () => {
+    const created = await createCommentDecision();
+
+    await expect(service().cancel(created.id, { actorType: "agent", actorId: randomUUID() }))
+      .rejects.toThrow("Only the origin agent may cancel");
+
+    expect((await service().get(created.id))?.status).toBe("open");
+    expect(wakes).toEqual([]);
+  });
+
+  it("recovers a failed wake after a user cancels through the continuation sweep", async () => {
+    const created = await createCommentDecision();
+    const crashingService = decisionService(db, { wakeOriginAgent: async () => {
+      throw new Error("simulated cancel wake failure");
+    } });
+
+    await expect(crashingService.cancel(created.id, { actorType: "user", actorId: decidedByUserId }))
+      .rejects.toThrow("simulated cancel wake failure");
+    expect((await service().get(created.id))?.metadata).toMatchObject({ continuationPending: true });
+
+    await service().sweepContinuations();
+
     expect(wakes).toEqual([{ companyId, agentId, issueId: originIssueId, decisionId: created.id, outcome: "cancelled" }]);
+    expect((await service().get(created.id))?.metadata).toMatchObject({ continuationPending: false });
   });
 
   it("adds open decisions to the attention feed and badge count", async () => {
@@ -829,13 +875,13 @@ describePg("decisionService", () => {
       const row = await createCommentDecision();
       const svc = workerService(), sweep = vi.spyOn(svc, "sweepContinuations");
       await start(svc); await quiet(); sweep.mockClear();
-      await svc.cancel(row.id, { actorType: "agent", actorId: agentId });
+      await svc.cancel(row.id, { actorType: "user", actorId: decidedByUserId });
       await vi.advanceTimersByTimeAsync(1000);
       await vi.waitFor(() => expect(idleWorkSnapshot().active).toBe(0));
       expect(sweep).toHaveBeenCalledTimes(1);
       for (let i = 0; i < 5; i++) {
         const next = await createCommentDecision();
-        await svc.cancel(next.id, { actorType: "agent", actorId: agentId });
+        await svc.cancel(next.id, { actorType: "user", actorId: decidedByUserId });
         await vi.advanceTimersByTimeAsync(1000);
       }
       expect(sweep).toHaveBeenCalledTimes(1);
@@ -854,7 +900,7 @@ describePg("decisionService", () => {
       await start(); await quiet();
       const svc = workerService();
       if (action === "decide") await svc.decide({ id: row.id, optionId: "yes", decidedByUserId, userActor: boardActor() });
-      if (action === "cancel") await svc.cancel(row.id, { actorType: "agent", actorId: agentId });
+      if (action === "cancel") await svc.cancel(row.id, { actorType: "user", actorId: decidedByUserId });
       if (action === "dismiss") await svc.dismiss(row.id, decidedByUserId, boardActor());
       if (action === "expire") { await expireDecisionNow(row.id); await svc.sweepTtlExpiry(); }
       await quiet(); await delivered(row.id);
@@ -919,7 +965,7 @@ describePg("decisionService", () => {
         if NEW.metadata ->> 'continuationPending' = 'false' then raise exception 'ack unavailable'; end if;
         return NEW; end $$`);
       await db.execute(sql`create trigger decision_ack_fail before update on decisions for each row execute function decision_ack_fail()`);
-      await expect(workerService().cancel(row.id, { actorType: "agent", actorId: agentId })).rejects.toMatchObject({ cause: { message: "ack unavailable" } });
+      await expect(workerService().cancel(row.id, { actorType: "user", actorId: decidedByUserId })).rejects.toMatchObject({ cause: { message: "ack unavailable" } });
       await pending(row.id);
       await vi.advanceTimersByTimeAsync(60_000);
       await db.execute(sql`drop trigger decision_ack_fail on decisions`);
