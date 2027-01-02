@@ -18,6 +18,8 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import type { AuthorizationActor } from "./authorization.js";
+import { executeIssuePostCommitActions, type IssuePostCommitAction } from "./issues.js";
 import type { heartbeatService } from "./heartbeat.js";
 import { issueTreeControlService } from "./issue-tree-control.js";
 import {
@@ -638,6 +640,7 @@ export async function cancelTask(
   db: Db,
   issueId: string,
   actor: HeadlessActorContext,
+  authorizationActor: AuthorizationActor,
   rawInput: unknown,
   headerToken?: string,
 ): Promise<HeadlessIssueView> {
@@ -734,6 +737,17 @@ export async function cancelTask(
       })
       .where(eq(issues.id, issue.id))
       .returning();
+    if (!updated) throw notFound("Issue not found");
+
+    const postCommitActions: IssuePostCommitAction[] = [];
+    if (issue.status !== updated.status) {
+      const { closeTerminalIssueInteractions } = await import("./issue-thread-interactions.js");
+      await closeTerminalIssueInteractions(tx as unknown as Db, updated, postCommitActions, {
+        authorizationActor,
+        agentId: actor.agentId,
+        userId: actor.agentId ? null : actor.userId,
+      });
+    }
 
     if (input.reason?.trim()) {
       await tx.insert(issueComments).values({
@@ -749,7 +763,7 @@ export async function cancelTask(
       ...activityActorFields(actor),
       action: "issue.cancelled",
       entityType: "issue",
-      entityId: updated!.id,
+      entityId: updated.id,
       details: {
         ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
       },
@@ -758,22 +772,23 @@ export async function cancelTask(
     const event = await appendBoardEvent(tx, {
       companyId: issue.companyId,
       type: "task.cancelled",
-      channelId: updated!.channelId,
+      channelId: updated.channelId,
       channelPath: targetChannel?.path ?? null,
-      issueId: updated!.id,
-      identifier: updated!.identifier ?? updated!.id,
+      issueId: updated.id,
+      identifier: updated.identifier ?? updated.id,
       actor,
       payload: {
         ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
-        kvLabels: updated!.kvLabels ?? {},
+        kvLabels: updated.kvLabels ?? {},
       },
     });
 
-    const view = await loadHeadlessIssueView(tx, updated!.id, event.cursor);
-    return { view, event };
+    const view = await loadHeadlessIssueView(tx, updated.id, event.cursor);
+    return { view, event, postCommitActions };
   });
 
   publishCommittedBoardEvent(committed.event);
+  await executeIssuePostCommitActions(db, committed.postCommitActions);
   return committed.view;
 }
 

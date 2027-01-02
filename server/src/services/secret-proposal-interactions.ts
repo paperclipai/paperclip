@@ -8,7 +8,7 @@ import {
   issueThreadInteractions,
 } from "@paperclipai/db";
 import { notFound } from "../errors.js";
-import { logActivity } from "./activity-log.js";
+import { logActivity, logActivityAfterCommit } from "./activity-log.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 
 type Proposal = typeof companySecretProposals.$inferSelect;
@@ -289,7 +289,7 @@ export async function cascadeRejectDependentProposals(
   const interactionById = new Map(linkedInteractions.map((row) => [row.id, row]));
 
   for (const dependent of dependents) {
-    await logActivity(txDb, {
+    await logActivityAfterCommit(txDb, {
       companyId: proposal.companyId,
       actorType: input.actorType,
       actorId: input.actorId,
