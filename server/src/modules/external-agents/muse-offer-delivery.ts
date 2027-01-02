@@ -78,7 +78,9 @@ export const museOfferGuidance = {
   },
   presented: {
     cause: "muse_offer_presented", label: "Awaiting Muse acceptance",
-    nextAction: "Automatic pickup is paused. Paperclip can’t confirm delivery. Check Muse’s main chat for the original request or a review notice. If unsure, use Stop.",
+    nextAction: "Automatic pickup is paused. Paperclip can’t confirm delivery. Don’t repeat pickup. " +
+      "Check Muse’s main chat for the request or a review notice. If needed, ask Muse to inspect the original offer without accepting it. " +
+      "If the saved offer is missing or you’re unsure, use Stop.",
   },
 } as const;
 

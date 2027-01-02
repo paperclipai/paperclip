@@ -241,6 +241,7 @@ import { Button } from "@/components/ui/button";
 import { useIssuePlanDocument } from "@/hooks/useIssuePlanDocument";
 import { isRedundantAiRecoveryNotice, latestSameRunHandoffTimestamp } from "@/lib/issue-chat-messages";
 import { isLiveIssueRun, isTerminalIssueStatus } from "@/lib/liveIssueIds";
+import { musePickupPauseReason } from "@/lib/muse-offer";
 import {
   resolveTaskChatBlockers,
   resolveTaskChatLiveWork,
@@ -3231,8 +3232,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const musePickupClosed = waitingForProvider
     && (liveRun?.execution?.cause === "muse_offer_expiring" || liveRun?.execution?.cause === "muse_claimed");
   const delayedExternalPickup = waitingForProvider && !!externalProvider && !musePickupClosed;
-  const museOfferHeld = delayedExternalPickup && externalProvider === "muse" && liveRun?.execution?.cause === "muse_offer_held";
-  const museOfferPresented = liveRun?.execution?.cause === "muse_offer_presented";
+  const musePause = musePickupPauseReason(liveRun?.execution?.cause);
   const workingGrok = externalProvider === "grok_bot" && tailStatus === "running" && liveRun?.execution?.phase === "working";
   const grokWait = externalProvider === "grok_bot" && tailAgent && liveRun?.agentId === tailAgent.id
     ? grokChatWait(liveRun, agentRouteRef(tailAgent), tailSegmentStartMs ?? null) : null;
@@ -3276,16 +3276,16 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
         )}
         {externalProvider === "muse" && delayedExternalPickup && !stoppingTail && (
           <span className="text-xs text-muted-foreground">
-            {museOfferHeld ? "Check the notice in " : museOfferPresented
-              ? "Automatic pickup is paused. Paperclip can’t confirm delivery. Check "
+            {musePause === "held" ? "Check the notice in " : musePause === "presented"
+              ? "Paperclip can’t confirm delivery. Don’t repeat pickup. Check "
               : "Muse has not accepted this assignment yet. Check "}
             <a href="https://muse.ai" target="_blank" rel="noopener noreferrer" className="underline underline-offset-2 hover:text-foreground">
               Muse’s main chat
             </a>
-            {museOfferHeld ? ". To cancel this assignment, use Stop in Paperclip." : museOfferPresented
-              ? " for the original request or a review notice. If the response was lost, ask Muse to inspect the original offer without accepting it. If unsure, use Stop."
+            {musePause === "held" ? ". To cancel this assignment, use Stop in Paperclip." : musePause === "presented"
+              ? " for the request or a review notice. If needed, ask Muse to inspect the original offer without accepting it. If the saved offer is missing or you’re unsure, use Stop."
               : " for a request or safety notice."}
-            {!museOfferHeld && liveRun?.execution?.cause === "muse_receiver_wait"
+            {liveRun?.execution?.cause === "muse_receiver_wait"
               && connectionStatus === "online" && <> If there’s no notice, ask Muse to run <code>pickup --brief</code> with the paired Paperclip client and review this {conversationMode ? "message" : "task"} before accepting.</>}
           </span>
         )}
