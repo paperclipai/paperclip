@@ -81,6 +81,7 @@ import {
 } from "./status-arbiter.js";
 
 import { readNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
+import { isUniqueViolation } from "../../db-errors.js";
 import { retireSupersededNativeRetry } from "./native-superseded-retry.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
 
@@ -393,8 +394,16 @@ export async function claimNativeSessionResumptions(input: {
       return true;
     }).catch((error: unknown) => {
       claimFailed = true;
-      input.onError?.(error);
       terminalRunToEmit = null;
+      // A sibling execution of the same routine holds the lane. This run
+      // only has to wait, as in claimNativeRestartRecoveries. The deferral
+      // below retries after 30 seconds. Other errors stay failed claims.
+      if (isUniqueViolation(error, "issues_open_routine_execution_uq")) {
+        logger.info({ companyId: candidate.companyId, runId: candidate.runId, reason: "routine_execution_busy" },
+          "native session recovery waits for a sibling routine execution");
+        return false;
+      }
+      input.onError?.(error);
       logger.warn({ err: error, companyId: candidate.companyId, runId: candidate.runId },
         "failed to claim native session recovery candidate");
       return false;
