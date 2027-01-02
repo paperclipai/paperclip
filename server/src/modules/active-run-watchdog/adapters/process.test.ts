@@ -36,6 +36,47 @@ describe("adapters", () => {
       expect(mockedIsPidAlive).not.toHaveBeenCalled();
     });
 
+    it.each([true, false])("gates an external adapter's cleanup on its registry tracksLocalChildProcess flag (flagged=%s)", async (flagged) => {
+      const previous = process.env.PAPERCLIP_ADAPTERS;
+      process.env.PAPERCLIP_ADAPTERS = JSON.stringify([
+        flagged
+          ? { adapterType: "acme_local", tracksLocalChildProcess: true }
+          : { adapterType: "acme_api" },
+      ]);
+      try {
+        mockedIsPidAlive.mockReturnValueOnce(true).mockReturnValueOnce(false);
+        mockedIsProcessGroupAlive.mockReturnValue(false);
+        mockedTerminateLocalService.mockResolvedValue(undefined);
+        const adapter = createProcessAdapter();
+        const adapterType = flagged ? "acme_local" : "acme_api";
+
+        const outcome = await adapter.cleanupRunProcess({
+          runId: "run-1",
+          adapterType,
+          fallbackPid: 4242,
+          fallbackProcessGroupId: null,
+        });
+
+        if (flagged) {
+          expect(outcome).toEqual({
+            attempted: true,
+            outcome: "terminated",
+            adapterType,
+            pid: 4242,
+            processGroupId: null,
+          });
+          expect(mockedTerminateLocalService).toHaveBeenCalledTimes(1);
+        } else {
+          expect(outcome).toEqual({ attempted: false, outcome: "skipped_non_local_adapter", adapterType });
+          expect(mockedIsPidAlive).not.toHaveBeenCalled();
+          expect(mockedTerminateLocalService).not.toHaveBeenCalled();
+        }
+      } finally {
+        if (previous === undefined) delete process.env.PAPERCLIP_ADAPTERS;
+        else process.env.PAPERCLIP_ADAPTERS = previous;
+      }
+    });
+
     it("reports no_process_metadata when no pid or process group is known", async () => {
       const adapter = createProcessAdapter();
 
