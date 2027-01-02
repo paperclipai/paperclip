@@ -13,8 +13,9 @@ type BuildInvocationEnvForLogsOptions = {
   resolvedCommandEnvKey?: string;
 };
 
-export const runningProcesses: Map<string, { child: ChildProcess; graceSec: number; processGroupId: number | null }> =
-  serverUtils.runningProcesses;
+export type { RunningProcess } from "@paperclipai/adapter-utils/server-utils";
+export const runningProcesses: typeof serverUtils.runningProcesses = serverUtils.runningProcesses;
+export const stopRunningProcess = serverUtils.stopRunningProcess;
 export const MAX_CAPTURE_BYTES = serverUtils.MAX_CAPTURE_BYTES;
 export const MAX_EXCERPT_BYTES = serverUtils.MAX_EXCERPT_BYTES;
 export const parseObject = serverUtils.parseObject;
