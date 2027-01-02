@@ -2866,6 +2866,59 @@ function loadActualToolCommands(
   return dispatcher;
 }
 
+/** Actual publishWorkflow helper; only sidecar turn/host state and emit are supplied. */
+function loadActualPublishWorkflow(input: {
+  emitted: Array<{ eventType: string; payload: unknown; turnId: string | null }>;
+  emit?: (eventType: string, payload: unknown, turnId: string | null) => boolean;
+  activeStalledToolWatchdog?: AcpxStalledToolWatchdog | null;
+}): {
+  publish: (activeHost: object, event: unknown) => void;
+  host: object;
+  setState: (patch: {
+    turnId?: string | null;
+    runId?: string | null;
+    closing?: boolean;
+    providerTurnArmed?: boolean;
+    providerTurnOffer?: unknown;
+  }) => void;
+} {
+  const source = readFileSync(new URL("./acpx-runtime-sidecar.ts", import.meta.url), "utf8");
+  const start = source.indexOf("function publishWorkflow(");
+  const end = source.indexOf("\nfunction providerTurnsLost(", start);
+  if (start < 0 || end < 0) throw new Error("publishWorkflow source not found");
+  const activeHost = {};
+  const runner = new Function(
+    "validateAcpxRichEvent",
+    "emit",
+    "activeStalledToolWatchdog",
+    "activeHost",
+    `
+      let host = activeHost, runId = "test-run", closing = false, turnId = "test-turn", providerTurnArmed = false, providerTurnOffer = null;
+      ${stripTypeScriptTypes(source.slice(start, end))}
+      return {
+        publish: (candidateHost, event) => publishWorkflow(candidateHost, event),
+        setState: (patch) => {
+          if ("turnId" in patch) turnId = patch.turnId;
+          if ("runId" in patch) runId = patch.runId;
+          if ("closing" in patch) closing = patch.closing;
+          if ("providerTurnArmed" in patch) providerTurnArmed = patch.providerTurnArmed;
+          if ("providerTurnOffer" in patch) providerTurnOffer = patch.providerTurnOffer;
+        },
+      };
+    `,
+  )(
+    validateAcpxRichEvent,
+    (eventType: string, payload: unknown, eventTurnId: string | null) => {
+      const accepted = input.emit?.(eventType, payload, eventTurnId) ?? true;
+      if (accepted) input.emitted.push({ eventType, payload, turnId: eventTurnId });
+      return accepted;
+    },
+    input.activeStalledToolWatchdog ?? null,
+    activeHost,
+  );
+  return { ...runner, host: activeHost };
+}
+
 describe("ACPX stalled-tool watchdog progress from sidecar tool calls", () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -2954,6 +3007,128 @@ describe("ACPX stalled-tool watchdog progress from sidecar tool calls", () => {
     await expect(commands.resolve({ turnId: "other-turn", callId: "missing", result: { ok: true } }))
       .rejects.toThrow("tool call is stale or unknown");
 
+    vi.advanceTimersByTime(20_000);
+    expect(trips).toHaveLength(1);
+    expect(trips[0]).toMatchObject({
+      code: ACPX_STALLED_TOOL_ERROR_CODE,
+      toolKind: "other",
+    });
+    watchdog.dispose();
+  });
+
+  it("extends the stalled-tool deadline for accepted semantic tool calls but not rejected ones", async () => {
+    vi.useFakeTimers();
+    const trips: AcpxStalledToolTrip[] = [];
+    const watchdog = createAcpxStalledToolWatchdog({
+      timeoutMs: 60_000,
+      onStall: (trip) => trips.push(trip),
+    });
+    let acceptEmit = false;
+    const tools = new Map<string, unknown>();
+    const emitted: unknown[] = [];
+    const waitForTool = loadWaitForTool({
+      tools,
+      emitted,
+      emit: () => acceptEmit,
+      activeStalledToolWatchdog: watchdog,
+    });
+
+    watchdog.observe({ type: "tool_call", toolCallId: "call_workflow", kind: "other", status: "in_progress" });
+    vi.advanceTimersByTime(40_000);
+
+    // Rejected semantic completion (frame limit) must not extend the deadline.
+    await expect(waitForTool({
+      tool: "paperclip_finish",
+      callId: "ms.semantic:rejected",
+      arguments: { reportedWorkDisposition: "done", summary: "finished" },
+      signal: new AbortController().signal,
+    })).rejects.toThrow("ACPX semantic tool call exceeds the sidecar frame limit");
+    expect(emitted).toHaveLength(0);
+
+    // Accepted semantic completion extends the deadline.
+    acceptEmit = true;
+    const semanticAbort = new AbortController();
+    const semanticPromise = waitForTool({
+      tool: "paperclip_finish",
+      callId: "ms.semantic:accepted",
+      arguments: { reportedWorkDisposition: "done", summary: "finished" },
+      signal: semanticAbort.signal,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(emitted).toHaveLength(1);
+
+    // 45s after accepted semantic call (85s after workflow start): still active.
+    vi.advanceTimersByTime(45_000);
+    expect(trips).toEqual([]);
+    expect(watchdog.tripped).toBeNull();
+
+    // Remaining 15s of genuine silence trips the watchdog.
+    vi.advanceTimersByTime(15_000);
+    expect(trips).toHaveLength(1);
+    expect(trips[0]).toMatchObject({
+      code: ACPX_STALLED_TOOL_ERROR_CODE,
+      toolKind: "other",
+    });
+
+    semanticAbort.abort();
+    await expect(semanticPromise).rejects.toThrow("ACPX tool call was cancelled");
+    watchdog.dispose();
+  });
+
+  it("extends the stalled-tool deadline for accepted in-turn publishWorkflow events, ignores idle or rejected events, and trips on subsequent silence", () => {
+    vi.useFakeTimers();
+    const trips: AcpxStalledToolTrip[] = [];
+    const watchdog = createAcpxStalledToolWatchdog({
+      timeoutMs: 60_000,
+      onStall: (trip) => trips.push(trip),
+    });
+    let acceptEmit = true;
+    const emitted: Array<{ eventType: string; payload: unknown; turnId: string | null }> = [];
+    const workflow = loadActualPublishWorkflow({
+      emitted,
+      emit: () => acceptEmit,
+      activeStalledToolWatchdog: watchdog,
+    });
+    const validWorkflowEvent = {
+      eventType: "provider.notice.recorded",
+      itemId: "workflow.step.1",
+      payload: {
+        schema: "paperclip.provider.notice.v1",
+        noticeId: "workflow.step.1",
+        severity: "info",
+        category: "workflow_progress",
+        scope: "turn",
+        recoverable: true,
+        userActionable: false,
+        summary: "Workflow child step running",
+      },
+    };
+
+    watchdog.observe({ type: "tool_call", toolCallId: "call_workflow", kind: "other", status: "in_progress" });
+    vi.advanceTimersByTime(40_000);
+
+    // Accepted in-turn workflow event extends the silence deadline.
+    workflow.publish(workflow.host, validWorkflowEvent);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]).toMatchObject({ eventType: "runtime.rich_event", turnId: "test-turn" });
+
+    // 40s after the accepted event (80s since tool start): still within the extended 60s window.
+    vi.advanceTimersByTime(40_000);
+    expect(trips).toEqual([]);
+    expect(watchdog.tripped).toBeNull();
+
+    // Rejected emit, invalid event, wrong host, and idle (between-turn) events must NOT extend the deadline.
+    acceptEmit = false;
+    workflow.publish(workflow.host, validWorkflowEvent);
+    acceptEmit = true;
+    workflow.publish(workflow.host, { eventType: "harness.diagnostic", itemId: "bad", payload: {} });
+    workflow.publish({}, validWorkflowEvent);
+    workflow.setState({ turnId: null, providerTurnArmed: true });
+    workflow.publish(workflow.host, validWorkflowEvent);
+    expect(emitted).toHaveLength(2);
+    expect(emitted[1]).toMatchObject({ eventType: "runtime.rich_event", turnId: null });
+
+    // Remaining 20s from the last accepted in-turn event (60s total since that event): now trips.
     vi.advanceTimersByTime(20_000);
     expect(trips).toHaveLength(1);
     expect(trips[0]).toMatchObject({
