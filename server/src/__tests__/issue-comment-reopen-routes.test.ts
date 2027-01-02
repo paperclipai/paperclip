@@ -7,6 +7,7 @@ import { HttpError, unprocessable } from "../errors.js";
 import { normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.js";
 import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/index.js";
+import { canonicalizePostgresUuidInput } from "@paperclipai/shared";
 
 vi.mock("../services/claude-code-version-failure.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../services/claude-code-version-failure.js")>(),
@@ -4333,5 +4334,89 @@ describe("issue comment reopen routes", () => {
         }),
       ),
     );
+  });
+
+  it.each([
+    ["upper-case", "ABCDEF01-2345-4678-9ABC-DEF012345678"],
+    ["braced", "{abcdef01-2345-4678-9abc-def012345678}"],
+    ["unhyphenated", "abcdef01234546789abcdef012345678"],
+    ["four-digit-grouped", "abcd-ef01-2345-4678-9abc-def0-1234-5678"],
+  ])("canonicalizes %s UUID issue route params for comment wakes", async (_label, rawId) => {
+    const issue = { ...makeIssue("in_progress"), id: "abcdef01-2345-4678-9abc-def012345678" };
+    mockIssueService.getById.mockImplementation(async (id: string) => (id === issue.id ? issue : null));
+    mockIssueService.addComment.mockResolvedValue({
+      id: "comment-1", issueId: issue.id, companyId: "company-1", body: "note",
+      createdAt: new Date(), updatedAt: new Date(), authorAgentId: null, authorUserId: "local-board",
+    });
+
+    const res = await request(await installActor(createApp()))
+      .post(`/api/issues/${rawId}/comments`)
+      .send({ body: "note" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    await waitForWakeup(() => expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
+      issue.assigneeAgentId,
+      expect.objectContaining({
+        reason: "issue_commented",
+        payload: expect.objectContaining({ issueId: issue.id }),
+        contextSnapshot: expect.objectContaining({ issueId: issue.id, taskId: issue.id }),
+      }),
+    ));
+  });
+
+  it.each([
+    ["upper-case", "ABCDEF01-2345-4678-9ABC-DEF012345678"],
+    ["braced", "{abcdef01-2345-4678-9abc-def012345678}"],
+    ["unhyphenated", "abcdef01234546789abcdef012345678"],
+    ["four-digit-grouped", "abcd-ef01-2345-4678-9abc-def0-1234-5678"],
+  ])("canonicalizes %s UUID issue route params in patch-comment wakes", async (_label, rawId) => {
+    const issue = { ...makeIssue("in_progress"), id: "abcdef01-2345-4678-9abc-def012345678" };
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) =>
+      makeIssueUpdateReceipt(issue, patch));
+
+    const res = await request(await installActor(createApp()))
+      .patch(`/api/issues/${rawId}`)
+      .send({ comment: "note" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    await waitForWakeup(() => expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
+      issue.assigneeAgentId,
+      expect.objectContaining({
+        payload: expect.objectContaining({ issueId: issue.id }),
+        contextSnapshot: expect.objectContaining({ issueId: issue.id, taskId: issue.id }),
+      }),
+    ));
+  });
+
+  it("canonicalizes every PostgreSQL uuid_in accepted spelling", () => {
+    const canonical = "abcdef01-2345-4678-9abc-def012345678";
+    for (const value of [
+      canonical,
+      canonical.toUpperCase(),
+      `{${canonical}}`,
+      `{${canonical.toUpperCase()}}`,
+      canonical.replace(/-/g, ""),
+      "abcd-ef01-2345-4678-9abc-def0-1234-5678",
+      "{abcdef01234546789abcdef012345678}",
+      "ABCDEF01-2345-4678-9ABC-DEF0-1234-5678",
+    ]) {
+      expect(canonicalizePostgresUuidInput(value), value).toBe(canonical);
+    }
+  });
+
+  it.each([
+    ["unbalanced opening brace", "{abcdef01-2345-4678-9abc-def012345678"],
+    ["unbalanced closing brace", "abcdef01-2345-4678-9abc-def012345678}"],
+    ["misplaced hyphen", "abcdef0-12345-4678-9abc-def012345678"],
+    ["doubled hyphen", "abcdef01--2345-4678-9abc-def012345678"],
+    ["trailing hyphen", "abcdef01-2345-4678-9abc-def012345678-"],
+    ["31 digits", "abcdef01-2345-4678-9abc-def01234567"],
+    ["33 digits", "abcdef01-2345-4678-9abc-def0123456789"],
+    ["non-hex digit", "abcdef01-2345-4678-9abc-def01234567g"],
+    ["leading space", " abcdef01-2345-4678-9abc-def012345678"],
+    ["identifier", "PAP-580"],
+  ])("rejects %s", (_label, value) => {
+    expect(canonicalizePostgresUuidInput(value)).toBeNull();
   });
 });

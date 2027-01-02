@@ -274,6 +274,7 @@ import {
   isMarkdownArtifactWorkProduct,
   isMarkdownAttachmentContent,
   isUuidLike,
+  canonicalizePostgresUuidInput,
   type IssueCreationSource,
   type IssueParentAdjustment,
   normalizeIssueIdentifier as normalizeIssueReferenceIdentifier,
@@ -8654,7 +8655,7 @@ export function issueRoutes(
           void memoizeIssueReadAccessContext(req, context.id, () => Promise.resolve(context));
           return context.id;
         }
-        return rawId;
+        return canonicalizePostgresUuidInput(rawId) ?? rawId;
       }
       if (
         req.method === "GET"
@@ -8670,7 +8671,7 @@ export function issueRoutes(
           void memoizeQueuedCommentsIssueContext(req, context.id, () => Promise.resolve(context));
           return context.id;
         }
-        return rawId;
+        return canonicalizePostgresUuidInput(rawId) ?? rawId;
       }
       if (
         req.method === "GET"
@@ -8687,7 +8688,7 @@ export function issueRoutes(
             void memoizeConversationAccessContext(req, context.id, () => Promise.resolve(context));
             return context.id;
           }
-          return rawId;
+          return canonicalizePostgresUuidInput(rawId) ?? rawId;
         }
       }
       const issue = req.method === "GET"
@@ -8703,7 +8704,7 @@ export function issueRoutes(
         return issue.id;
       }
     }
-    return rawId;
+    return canonicalizePostgresUuidInput(rawId) ?? rawId;
   }
 
   async function resolveIssueProjectAndGoal(issue: {
