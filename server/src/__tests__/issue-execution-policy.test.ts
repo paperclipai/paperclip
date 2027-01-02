@@ -2003,7 +2003,7 @@ describe("issue execution policy transitions", () => {
       ).toThrow("Monitor can only be scheduled");
     });
 
-    it("rejects explicitly re-arming a monitor after max attempts are exhausted", () => {
+    it("resets the attempt budget when re-arming after a consumed trigger, even at maxAttempts", () => {
       const policy = normalizeIssueExecutionPolicy({
         stages: [],
         monitor: {
@@ -2013,6 +2013,105 @@ describe("issue execution policy transitions", () => {
         },
       })!;
 
+      const result = applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "in_review",
+          assigneeAgentId: coderAgentId,
+          assigneeUserId: null,
+          executionPolicy: null,
+          executionState: null,
+          monitorAttemptCount: 1,
+          monitorNextCheckAt: null,
+          monitorLastTriggeredAt: new Date("2099-04-11T11:30:00.000Z"),
+          monitorNotes: null,
+          monitorScheduledBy: "assignee",
+        },
+        policy,
+        previousPolicy: null,
+        requestedAssigneePatch: {},
+        actor: { agentId: coderAgentId },
+        monitorExplicitlyUpdated: true,
+      });
+
+      expect(result.patch.monitorNextCheckAt).toEqual(new Date("2099-04-11T12:30:00.000Z"));
+      expect(result.patch.monitorAttemptCount).toBe(0);
+      expect(result.patch.executionState).toMatchObject({
+        monitor: {
+          status: "scheduled",
+          attemptCount: 0,
+        },
+      });
+    });
+
+    it("keeps the attempt count when rescheduling a monitor that is still scheduled", () => {
+      const policy = normalizeIssueExecutionPolicy({
+        stages: [],
+        monitor: {
+          nextCheckAt: "2099-04-11T13:30:00.000Z",
+          maxAttempts: 5,
+          scheduledBy: "assignee",
+        },
+      })!;
+      const scheduledState = {
+        status: "scheduled",
+        nextCheckAt: "2099-04-11T12:30:00.000Z",
+        lastTriggeredAt: null,
+        attemptCount: 3,
+        notes: null,
+        scheduledBy: "assignee",
+        clearedAt: null,
+        clearReason: null,
+      };
+
+      const result = applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "in_progress",
+          assigneeAgentId: coderAgentId,
+          assigneeUserId: null,
+          executionPolicy: null,
+          executionState: { monitor: scheduledState },
+          monitorAttemptCount: 3,
+          monitorNextCheckAt: new Date("2099-04-11T12:30:00.000Z"),
+          monitorLastTriggeredAt: null,
+          monitorNotes: null,
+          monitorScheduledBy: "assignee",
+        },
+        policy,
+        previousPolicy: null,
+        requestedAssigneePatch: {},
+        actor: { agentId: coderAgentId },
+        monitorExplicitlyUpdated: true,
+      });
+
+      expect(result.patch.monitorAttemptCount).toBeUndefined();
+      expect(result.patch.executionState).toMatchObject({
+        monitor: {
+          status: "scheduled",
+          attemptCount: 3,
+        },
+      });
+    });
+
+    it("rejects an explicit re-arm whose carried budget is already exhausted", () => {
+      const policy = normalizeIssueExecutionPolicy({
+        stages: [],
+        monitor: {
+          nextCheckAt: "2099-04-11T12:30:00.000Z",
+          maxAttempts: 1,
+          scheduledBy: "assignee",
+        },
+      })!;
+      const scheduledState = {
+        status: "scheduled",
+        nextCheckAt: "2099-04-11T11:30:00.000Z",
+        lastTriggeredAt: null,
+        attemptCount: 1,
+        notes: null,
+        scheduledBy: "assignee",
+        clearedAt: null,
+        clearReason: null,
+      };
+
       expect(() =>
         applyIssueExecutionPolicyTransition({
           issue: {
@@ -2020,9 +2119,9 @@ describe("issue execution policy transitions", () => {
             assigneeAgentId: coderAgentId,
             assigneeUserId: null,
             executionPolicy: null,
-            executionState: null,
+            executionState: { monitor: scheduledState },
             monitorAttemptCount: 1,
-            monitorNextCheckAt: null,
+            monitorNextCheckAt: new Date("2099-04-11T11:30:00.000Z"),
             monitorLastTriggeredAt: null,
             monitorNotes: null,
             monitorScheduledBy: "assignee",
