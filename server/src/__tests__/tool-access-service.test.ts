@@ -18008,18 +18008,21 @@ describeEmbeddedPostgres("tool access service", () => {
       eq(toolProfileEntries.profileId, profile!.id),
       eq(toolProfileEntries.catalogEntryId, offToolId),
     ));
+    const firstSeenAt = new Date("2099-01-01T00:00:00Z");
     const [legacyOrganizationAdvisory] = await db.insert(toolCatalogEntries).values({
       companyId: company.id, applicationId: connection.applicationId, connectionId: connection.id,
       name: organizationAdvisoryTool.name, toolName: organizationAdvisoryTool.name, status: "active", riskLevel: "read",
-      versionHash: "legacy-organization-advisory",
+      versionHash: "legacy-organization-advisory", firstSeenAt,
     }).returning();
+    await db.update(toolCatalogEntries).set({ firstSeenAt }).where(eq(toolCatalogEntries.id, offToolId));
     expect((await service.listCatalog(connection.id, company.id)).map(entry => entry.toolName))
       .not.toContain(organizationAdvisoryTool.name);
+    expect((await service.listProfileNewTools(profile!.id, company.id)).tools.map(entry => entry.toolName)).toEqual([offTool.name]);
     await expect(service.finishGalleryAppConnection(company.id, connection.id, {
       enabledCatalogEntryIds: [legacyOrganizationAdvisory!.id], askFirstCatalogEntryIds: [], access: "all_agents",
     })).rejects.toThrow(/Disabled actions cannot be enabled/);
     await expect(service.addProfileEntry(profile!.id, {
-      selectorType: "catalog_entry", catalogEntryId: legacyOrganizationAdvisory!.id,
+      selectorType: "catalog_entry", effect: "include", catalogEntryId: legacyOrganizationAdvisory!.id,
     })).rejects.toThrow(/Disabled actions cannot be enabled/);
     const endpoint = `/api/tool-connections/${connection.id}/github-toolsets`;
     const selection = { mode: "custom", additionalToolsets: ["security_advisories"] };

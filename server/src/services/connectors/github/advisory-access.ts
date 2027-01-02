@@ -7,13 +7,14 @@ import {
   isHostedGitHubToolsetConnection,
   type GitHubAdvisoryAccess,
 } from "@paperclipai/shared";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { conflict, forbidden, notFound, unprocessable } from "../../../errors.js";
 import { isConnectionBlockedForAgent, readConnectionAccessBoundaries } from "../../tool-access/connection-access-boundary.js";
 import { resolveCoreTrustPreset } from "../../trust-preset-resolver.js";
 import type { ActorInfo } from "../../tool-access/types.js";
 
 const SOURCE = "github_advisory_access";
+const CONNECTION_BATCH_SIZE = 500;
 const policyName = (entryId: string) => `GitHub repository advisory access (${entryId})`;
 
 export const unmanagedGitHubAdvisoryPolicy = sql`${toolPolicies.config}->>'source' IS DISTINCT FROM ${SOURCE}`;
@@ -31,6 +32,30 @@ export function isBuiltInGitHubAdvisoryAction(
   toolName: string | null,
 ) {
   return toolName === GITHUB_REPOSITORY_ADVISORY_ACTION && isHostedGitHubToolsetConnection(connection);
+}
+
+export async function readHostedGitHubConnectionIds(db: ReadDb, companyId: string, connectionIds: Iterable<string>) {
+  const ids = [...new Set(connectionIds)];
+  const hosted = new Set<string>();
+  for (let index = 0; index < ids.length; index += CONNECTION_BATCH_SIZE) {
+    const rows = await db.select({
+      id: toolConnections.id,
+      transport: toolConnections.transport,
+      sourceTemplateKey: sql<string | null>`${toolConnections.config}->>'sourceTemplateKey'`,
+      transportSourceTemplateKey: sql<string | null>`${toolConnections.transportConfig}->>'sourceTemplateKey'`,
+      endpoint: sql<string | null>`coalesce(${toolConnections.config}->>'url', ${toolConnections.config}->>'endpoint', ${toolConnections.config}->>'remoteUrl')`,
+    }).from(toolConnections).where(and(
+      eq(toolConnections.companyId, companyId), inArray(toolConnections.id, ids.slice(index, index + CONNECTION_BATCH_SIZE)),
+    ));
+    for (const row of rows) {
+      if (isHostedGitHubToolsetConnection({
+        transport: row.transport,
+        config: { sourceTemplateKey: row.sourceTemplateKey, url: row.endpoint },
+        transportConfig: { sourceTemplateKey: row.transportSourceTemplateKey },
+      })) hosted.add(row.id);
+    }
+  }
+  return hosted;
 }
 
 export function githubAdvisoryAccessFromPolicy(policy: PolicyRow, connectionId: string, entryId: string, versionHash: string | null) {

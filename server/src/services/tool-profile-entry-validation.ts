@@ -1,7 +1,8 @@
 import { toolApplications, toolCatalogEntries, toolConnections, type Db } from "@paperclipai/db";
-import { GITHUB_ORGANIZATION_ADVISORY_ACTION, isHostedGitHubOrgAdvisoryAction, type CreateToolProfileEntryForProfile } from "@paperclipai/shared";
+import { GITHUB_ORGANIZATION_ADVISORY_ACTION, type CreateToolProfileEntryForProfile } from "@paperclipai/shared";
 import { and, eq, inArray, or } from "drizzle-orm";
 import { badRequest, notFound, unprocessable } from "../errors.js";
+import { readHostedGitHubConnectionIds } from "./connectors/github/advisory-access.js";
 
 const UUID_IDENTIFIER = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const REFERENCE_BATCH_SIZE = 500;
@@ -70,15 +71,7 @@ export async function assertProfileEntryInputs(
       if (row.toolName === GITHUB_ORGANIZATION_ADVISORY_ACTION) organizationAdvisories.set(id, row.connectionId);
     }
   }
-  const blockedAdvisoryConnections = new Set<string>();
-  for (const ids of referenceBatches([...new Set(organizationAdvisories.values())])) {
-    const rows = await db.select({ id: toolConnections.id, transport: toolConnections.transport,
-      config: toolConnections.config, transportConfig: toolConnections.transportConfig }).from(toolConnections)
-      .where(and(eq(toolConnections.companyId, companyId), inArray(toolConnections.id, ids)));
-    for (const row of rows) {
-      if (isHostedGitHubOrgAdvisoryAction(row, GITHUB_ORGANIZATION_ADVISORY_ACTION)) blockedAdvisoryConnections.add(row.id);
-    }
-  }
+  const blockedAdvisoryConnections = await readHostedGitHubConnectionIds(db, companyId, organizationAdvisories.values());
 
   for (const entry of entries) {
     assertProfileEntryShape(entry);
