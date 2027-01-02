@@ -287,6 +287,10 @@ answer a self-contained text request from the pairing operator in one
 Follow its feedback instructions instead of making a separate inbox check.
 Acceptance, report and finish each keep a distinct stable request ID.
 The wake acknowledgment alone never accepts work.
+The Runner can mask a credential example in the conversation context, such as
+the sample header in an assigned chat connector guide. The compact offer then
+keeps the masked text. Any other difference from the saved execution input
+returns the full offer.
 
 For a complete direct wake, the fresh conversation history can show an
 earlier saved answer once. If the same run produced identical full text

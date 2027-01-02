@@ -628,7 +628,12 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     if (!opts?.retryReason && run.errorCode === STORAGE_UNAVAILABLE_CODE) opts = { ...STORAGE_UNAVAILABLE_RETRY, ...opts };
     const runtimeWait = workspaceRuntimeWaitRetry(run.errorCode);
     if (!opts?.retryReason && runtimeWait) opts = { ...runtimeWait, ...opts };
-    if (!opts?.retryReason && run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
+    // A sandbox worker that stays down past the fast retries is the same outage
+    // as an unavailable provider, so the run waits for it instead of stopping
+    // until someone presses Retry. Fenced external chats keep their own proof chain.
+    const providerOutage = run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
+      || (run.errorCode === PLUGIN_WORKER_UNAVAILABLE_CODE && !requiresExternalRetryFence(run, agent));
+    if (!opts?.retryReason && providerOutage
         && (run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
           || executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS)) {
       const providerWait = environmentProviderWaitRetry(run, opts?.now ?? new Date());
@@ -1340,7 +1345,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           }
           const continuation = issueId && (retryReason === "transient_failure" || retryReason === SERVER_RESTART_RETRY_REASON
             || retryReason === INTERRUPTED_PREPARATION_RETRY_REASON || isPreparationWaitRetryReason(retryReason)
-            || retryReason === AGENT_DIRECTORY_BUSY_RETRY_REASON)
+            || retryReason === AGENT_DIRECTORY_BUSY_RETRY_REASON || retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON)
             ? await admitExplicitContinuationRetry({
             db: tx as unknown as Db, companyId: run.companyId, issueId, agentId: run.agentId,
             parentRunId: run.id, successorRunId: scheduledRunId, now,

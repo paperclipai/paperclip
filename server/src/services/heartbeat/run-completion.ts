@@ -2580,6 +2580,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // bootstrap budget; the worker is restarted or replaced meanwhile.
     const pluginWorkerUnavailableFailure = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null ? findPluginWorkerUnavailableError(outerErr) : null;
+    // Names the environment whose lease the stopped worker refused. Once the
+    // bootstrap budget is spent, the run waits for that environment's provider.
+    const stoppedWorkerEnvironment = pluginWorkerUnavailableFailure && outerErr instanceof EnvironmentRunError
+      && outerErr.code === "lease_acquire_failed" && outerErr.environmentId
+      ? { environmentId: outerErr.environmentId, environmentName: outerErr.environmentName ?? null } : null;
     // A prior plugin Runner lease moved to pending_cleanup before this run
     // started any provider work. Retry within the bootstrap budget while the
     // cleanup sweep retires the prior lease; predecessor_cleanup_pending holds
@@ -2782,6 +2787,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(resolvedEnvironmentProviderUnavailable?.environmentId ? { environmentProvider: {
         environmentId: resolvedEnvironmentProviderUnavailable.environmentId,
         environmentName: resolvedEnvironmentProviderUnavailable.environmentName } } : {}),
+      ...(stoppedWorkerEnvironment ? { environmentProvider: stoppedWorkerEnvironment } : {}),
       ...(workspaceProviderFailure ? { workspaceProviderFailure } : {}),
       // Names the configured setup command that exited non-zero, for the task page.
       ...setupCommandFailureResultJson(outerErr, readFailureReportSecrets()),
