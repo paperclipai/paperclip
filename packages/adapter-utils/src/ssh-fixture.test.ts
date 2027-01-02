@@ -1156,10 +1156,10 @@ describe("ssh env-lab fixture", () => {
     expect(await git(localRepo, ["status", "--short", "--untracked-files=all"])).toBe("");
   }, SSH_FIXTURE_TEST_TIMEOUT_MS * 2);
 
-  it("fails closed when .paperclip-repositories holds something other than a git checkout", async () => {
+  it("fails closed when .paperclip-repositories holds an invalid entry", async () => {
     const rootDir = await createFixtureRootDir();
     const localRepo = path.join(rootDir, "local-workspace");
-    await mkdir(path.join(localRepo, ".paperclip-repositories", "not-a-repo"), { recursive: true });
+    await mkdir(path.join(localRepo, ".paperclip-repositories", "not-a-repo.backup"), { recursive: true });
     await git(localRepo, ["init"]);
     await git(localRepo, ["checkout", "-b", "main"]);
     await git(localRepo, ["config", "user.name", "Paperclip Test"]);
@@ -1169,7 +1169,7 @@ describe("ssh env-lab fixture", () => {
     await git(localRepo, ["commit", "-m", "initial"]);
 
     await expect(prepareWorkspaceForSshExecution({ spec: UNREACHABLE_SSH_SPEC, localDir: localRepo, remoteDir: "/nonexistent" }))
-      .rejects.toThrow("Project repository is not a Git checkout: .paperclip-repositories/not-a-repo");
+      .rejects.toThrow("Invalid project repository directory");
   }, SSH_FIXTURE_TEST_TIMEOUT_MS);
 
   it("rejects inconsistent project repository restores before any SSH connection", async () => {

@@ -12,11 +12,15 @@ import { MAX_SANDBOX_SYNC_TIMEOUT_MS, type SandboxSyncOperation, type SandboxSyn
 import {
   createUnrelatedHistoryGraftCommit,
   GIT_SYNC_COMMIT_IDENTITY_ARGS,
+  isProjectRepositoryCheckout,
+  listNonCheckoutProjectRepositoryPaths,
   listProjectRepositoryStagingPaths,
   PROJECT_REPOSITORIES_DIR,
+  PROJECT_REPOSITORY_NAME_PATTERN,
   PROJECT_REPOSITORY_STAGING_PATTERN,
   readSanitizedOriginRemoteUrl,
   resetLocalGitIndexToHead,
+  warnSkippedNonCheckoutProjectRepository,
 } from "./git-workspace-sync.js";
 import type { RunProcessResult } from "./server-utils.js";
 import type { DirectorySnapshot } from "./workspace-restore-merge.js";
@@ -1468,25 +1472,6 @@ async function removeDeletedPathsOnSsh(input: {
   });
 }
 
-const PROJECT_REPOSITORY_NAME_PATTERN = /^[a-zA-Z0-9_-]+$/;
-
-async function isLocalGitRepositoryRoot(localDir: string): Promise<boolean> {
-  try {
-    const toplevel = await runLocalGit(localDir, ["rev-parse", "--show-toplevel"], {
-      timeout: 10_000,
-      maxBuffer: 16 * 1024,
-    });
-    const [directory, repository] = await Promise.all([
-      fs.realpath(localDir),
-      fs.realpath(toplevel.stdout.trim()),
-    ]);
-    return directory === repository;
-  } catch (error) {
-    throwIfRepositoryUnavailable(error);
-    return false;
-  }
-}
-
 export async function listLocalProjectRepositories(localDir: string): Promise<string[]> {
   const root = path.join(localDir, PROJECT_REPOSITORIES_DIR);
   const rootStat = await fs.lstat(root).catch((error: NodeJS.ErrnoException) => {
@@ -1504,8 +1489,9 @@ export async function listLocalProjectRepositories(localDir: string): Promise<st
       throw new Error("Invalid project repository directory");
     }
     const relative = `${PROJECT_REPOSITORIES_DIR}/${entry.name}`;
-    if (!(await isLocalGitRepositoryRoot(path.join(localDir, relative)))) {
-      throw new Error(`Project repository is not a Git checkout: ${relative}`);
+    if (!(await isProjectRepositoryCheckout(path.join(localDir, relative)))) {
+      warnSkippedNonCheckoutProjectRepository(relative);
+      continue;
     }
     repositories.push(relative);
   }
@@ -2051,7 +2037,12 @@ export async function prepareWorkspaceForSshExecution(input: {
 }): Promise<{ gitBacked: boolean; repositories?: string[]; excludedPaths?: string[] }> {
   const remoteDir = input.remoteDir ?? input.spec.remoteCwd;
   const gitSnapshot = input.workspaceFileMode === "all" ? null : await readLocalGitWorkspaceSnapshot(input.localDir);
-  const excludedPaths = await listProjectRepositoryStagingPaths(input.localDir);
+  const stagingPaths = await listProjectRepositoryStagingPaths(input.localDir);
+  const nonCheckoutPaths = gitSnapshot ? await listNonCheckoutProjectRepositoryPaths(input.localDir) : [];
+  for (const relative of nonCheckoutPaths) {
+    await input.onProgress?.(`[paperclip] Skipping project repository folder that is not a Git checkout: ${relative}\n`);
+  }
+  const excludedPaths = [...stagingPaths, ...nonCheckoutPaths];
   const excludedResult = excludedPaths.length > 0 ? { excludedPaths } : {};
 
   if (gitSnapshot) {
@@ -2065,6 +2056,16 @@ export async function prepareWorkspaceForSshExecution(input: {
       onProgress: input.onProgress,
       progressLabel: "workspace",
     });
+    if (nonCheckoutPaths.length > 0) {
+      // The HEAD checkout above can carry parent-tracked files from a
+      // skipped folder into the remote workspace even though the directory
+      // sync excluded it. Remove the skipped folders there.
+      await removeDeletedPathsOnSsh({
+        spec: input.spec,
+        remoteDir,
+        deletedPaths: nonCheckoutPaths,
+      });
+    }
     if (repositories.length > 0) {
       await excludeProjectRepositoriesOnSsh(input.spec, remoteDir);
     }
@@ -2161,6 +2162,7 @@ async function restoreRepositoriesFromSsh(
     onNotice: input.onNotice,
     progressLabel: "workspace",
     hasProjectRepositories: repositories.length > 0,
+    skipNonCheckoutProjectRepositories: true,
   });
 }
 
@@ -2174,6 +2176,7 @@ async function restoreWorkspaceRootFromSsh(input: {
   onNotice?: RuntimeProgressSink;
   progressLabel: string;
   hasProjectRepositories?: boolean;
+  skipNonCheckoutProjectRepositories?: boolean;
 }): Promise<void> {
   const remoteDir = input.remoteDir;
   if (input.baselineSnapshot) {
@@ -2241,6 +2244,13 @@ async function restoreWorkspaceRootFromSsh(input: {
   if (await readLocalGitWorkspaceSnapshot(input.localDir)) {
     excluded.push(".git");
     if (input.hasProjectRepositories) excluded.push(PROJECT_REPOSITORIES_DIR);
+    else if (input.skipNonCheckoutProjectRepositories) {
+      // A direct restore without a supplied baseline captures its baseline
+      // here. Skipped plain folders were never shipped, so exclude them
+      // from both the baseline and the sync back or their absence remotely
+      // would read as a deletion of the host copies.
+      excluded.push(...await listNonCheckoutProjectRepositoryPaths(input.localDir));
+    }
     await exportGitWorkspaceFromSsh({
       spec: input.spec,
       remoteDir,

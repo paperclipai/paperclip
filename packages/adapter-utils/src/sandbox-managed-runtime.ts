@@ -30,6 +30,7 @@ import {
   integrateImportedGitHead,
   readGitWorkspaceSnapshot,
   readManagedWorkspaceRepositories,
+  listNonCheckoutProjectRepositoryPaths,
   listProjectRepositoryStagingPaths,
   copyCloneTree,
   disposeGitWorkspaceSnapshot,
@@ -1442,7 +1443,15 @@ export async function prepareSandboxManagedRuntime(input: {
     return [`${relative}/.git`, ...repositoryGitPaths(repo.snapshot.repositories ?? [], relative)];
   });
   const repositoryMetadataExcludes = repositoryGitPaths(repositories);
-  const repositoryStagingExcludes = syncWorkspace ? await listProjectRepositoryStagingPaths(input.workspaceLocalDir) : [];
+  const nonCheckoutRepositoryPaths = syncWorkspace && gitSnapshot
+    ? await listNonCheckoutProjectRepositoryPaths(input.workspaceLocalDir)
+    : [];
+  for (const relative of nonCheckoutRepositoryPaths) {
+    await input.onProgress?.(`[paperclip] Skipping project repository folder that is not a Git checkout: ${relative}\n`);
+  }
+  const repositoryStagingExcludes = syncWorkspace
+    ? [...await listProjectRepositoryStagingPaths(input.workspaceLocalDir), ...nonCheckoutRepositoryPaths]
+    : [];
   let managedIgnored: Awaited<ReturnType<typeof createWorkspaceManifest>> | null = null;
   let ignoredPaths = input.workspaceFileMode === "all" ? undefined : gitSnapshot?.ignoredPaths;
   if (!gitSnapshot && repositories.length) {
@@ -1507,9 +1516,10 @@ export async function prepareSandboxManagedRuntime(input: {
         }),
       )))
     : null;
-  if (input.workspaceBaseline && repositoryMetadataExcludes.length) {
+  if (input.workspaceBaseline && (repositoryMetadataExcludes.length || nonCheckoutRepositoryPaths.length)) {
+    const baselineOmitPaths = [...repositoryMetadataExcludes, ...nonCheckoutRepositoryPaths];
     baselineSnapshot = await selectDirectorySnapshot(input.workspaceBaseline, {
-      omit: repositoryMetadataExcludes, exclude: mergeExcludes(input.workspaceBaseline.exclude, repositoryMetadataExcludes),
+      omit: baselineOmitPaths, exclude: mergeExcludes(input.workspaceBaseline.exclude, baselineOmitPaths),
       ignoredPaths: input.workspaceBaseline.ignoredPaths,
     });
   }
