@@ -20938,6 +20938,11 @@ async function executePaperclipNativeSessionAttempt(
         // Emit after rollback so the diagnostic sink cannot deadlock on the
         // coordinator transaction. Reporting failure cannot change fencing.
         if (failure instanceof NativePostResultFailureError) {
+          await boundedExecutionCleanup(async () => {
+            const detail = redactOutputText(error instanceof Error ? error.stack ?? error.message : String(error)).slice(-4_096);
+            await input.onLog?.("stderr",
+              `[paperclip-runner] native session execution failed after result acceptance: ${detail}\n`);
+          });
           // The rejected write proved this exact, unexpired owner holds an
           // accepted result. Provider work is over and renewal is stopping, so
           // hand the lease to finalization now, as the success path does. A

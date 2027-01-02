@@ -188,6 +188,33 @@ describe("selectHeartbeatRunFinalAgentMessage", () => {
 });
 
 describe("readCompletedAssistantMessageCandidate", () => {
+  it("reads a persisted nested final answer and strips only its recorded plan", () => {
+    const prpEvent = { sourceEventId: "nested-final", payload: { item: {
+      id: "nested-1", type: "agentMessage", phase: "final_answer",
+      text: "Ready.\n<proposed_plan>\n# Plan\n</proposed_plan>",
+    } } };
+    expect(readCompletedAssistantMessageCandidate({ seq: 9, prpEvent, proposedItemIds: new Set(["nested-1"]) }))
+      .toEqual({ seq: 9, text: "Ready.", sourceEventId: "nested-final", channel: "final" });
+    expect(readCompletedAssistantMessageCandidate({ seq: 9, prpEvent })?.text).toBe(prpEvent.payload.item.text);
+  });
+
+  it.each([
+    { type: "agentMessage", phase: "analysis", text: "Private scratch text" },
+    { type: "agentMessage", phase: "commentary", text: "Progress only" },
+    { type: "toolResult", phase: "final_answer", text: "Tool text" },
+    { type: "agentMessage", text: "Unclassified text" },
+    { type: "agentMessage", phase: "final_answer", text: "" },
+  ])("rejects nested non-final or empty items: %j", item => {
+    expect(readCompletedAssistantMessageCandidate({ seq: 9, prpEvent: { payload: { item } } })).toBeNull();
+  });
+
+  it("does not override a canonical progress channel with a nested final answer", () => {
+    expect(readCompletedAssistantMessageCandidate({ seq: 9, prpEvent: { payload: {
+      kind: "agentMessage", channel: "progress", text: "Progress",
+      item: { type: "agentMessage", phase: "final_answer", text: "Nested" },
+    } } })).toBeNull();
+  });
+
   it.each(["final", "unknown"] as const)(
     "accepts completed %s-channel assistant messages",
     (channel) => {

@@ -72,6 +72,78 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
     }
   });
 
+  it("recovers the persisted assistant_message alias through the final-message query", async () => {
+    const f = await fixture(false);
+    await db.update(heartbeatRunEvents).set({ payload: { prpEvent: { ...f.prpEvent,
+      payload: { ...f.prpEvent.payload, kind: "assistant_message" },
+    } } }).where(and(eq(heartbeatRunEvents.runId, f.runId), eq(heartbeatRunEvents.eventType, "item.completed")));
+    await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(true);
+    expect(await comments(f.runId)).toEqual([expect.objectContaining({ body: f.reply })]);
+  });
+
+  it.each([false, true])("recovers nested accepted final prose once from an exhausted receipt (conversation=%s)", async conversation => {
+    const f = await fixture(conversation);
+    const failed = { schema: "paperclip.native_response_publication.v1", state: "failed", attempts: 6,
+      firstAttemptAt: "2020-01-01T00:00:00.000Z", lastAttemptAt: "2020-01-01T00:01:00.000Z",
+      nextAttemptAt: null, lastReason: "publication_refused" };
+    await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ responsePublication: failed })}::jsonb` })
+      .where(eq(heartbeatRuns.id, f.runId));
+    await db.update(heartbeatRunEvents).set({ payload: { prpEvent: { ...f.prpEvent,
+      payload: { item: { id: "nested-final", type: "agentMessage", phase: "final_answer", text: f.reply } },
+    } } }).where(and(eq(heartbeatRunEvents.runId, f.runId), eq(heartbeatRunEvents.eventType, "item.completed")));
+    expect(await nativeResponsePresentationWork(db).load(f.input)).toEqual([]);
+    await reconcileNativeFinalizations(db, [f.runId]);
+    expect(await comments(f.runId)).toEqual([expect.objectContaining({ body: f.reply, authorAgentId: f.agentId, createdByRunId: f.runId })]);
+    const result = (await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0].resultJson;
+    expect(result).toMatchObject({ responsePublication: { state: "resolved", attempts: 6, lastReason: "publication_refused" } });
+    expect(result).toMatchObject({ responsePublication: { resolvedAt: expect.any(String) } });
+    await reconcileNativeFinalizations(db, [f.runId]);
+    expect(await comments(f.runId)).toHaveLength(1);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.nativeIssueId, f.issueId))).toHaveLength(1);
+  });
+
+  it.each(["digest", "generation", "skip", "company"])(
+    "nested exhausted reply guard: rejects %s without changing receipt or task", async fault => {
+      const f = await fixture();
+      await db.update(heartbeatRunEvents).set({ payload: { prpEvent: { ...f.prpEvent,
+        payload: { item: { id: "nested-final", type: "agentMessage", phase: "final_answer", text: f.reply } },
+      } } }).where(and(eq(heartbeatRunEvents.runId, f.runId), eq(heartbeatRunEvents.eventType, "item.completed")));
+      const receipt = { schema: "paperclip.native_response_publication.v1", state: "failed", attempts: 6,
+        firstAttemptAt: "2020-01-01T00:00:00.000Z", lastAttemptAt: "2020-01-01T00:01:00.000Z",
+        nextAttemptAt: null, lastReason: "publication_refused" };
+      await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ responsePublication: receipt })}::jsonb` })
+        .where(eq(heartbeatRuns.id, f.runId));
+      if (fault === "digest") await db.update(nativeRunResults).set({ canonicalSha256: "invalid-digest" }).where(eq(nativeRunResults.runId, f.runId));
+      if (["generation", "skip"].includes(fault)) await db.update(heartbeatRuns).set({ contextSnapshot: {
+        issueId: f.issueId, source: "issue.comment", wakeCommentId: f.wakeId,
+        conversationSessionGeneration: fault === "generation" ? 1 : 0,
+        ...(fault === "skip" ? { skipIssueComment: true } : {}),
+      } }).where(eq(heartbeatRuns.id, f.runId));
+      const before = await issue(f.issueId);
+      const resultBefore = (await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0].resultJson;
+      await expect(recoverCommittedNativeChatResponse(db, fault === "company" ? { ...f.input, companyId: randomUUID() } : f.input)).resolves.toBe(false);
+      expect(await comments(f.runId)).toEqual([]);
+      expect(await issue(f.issueId)).toEqual(before);
+      expect((await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0].resultJson).toEqual(resultBefore);
+    },
+  );
+
+  it("nested exhausted reply guard: concurrent recoveries publish the original answer once", async () => {
+    const f = await fixture(false);
+    await db.update(heartbeatRunEvents).set({ payload: { prpEvent: { ...f.prpEvent,
+      payload: { item: { id: "nested-final", type: "agentMessage", phase: "final_answer", text: f.reply } },
+    } } }).where(and(eq(heartbeatRunEvents.runId, f.runId), eq(heartbeatRunEvents.eventType, "item.completed")));
+    await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
+      responsePublication: { schema: "paperclip.native_response_publication.v1", state: "failed", attempts: 6,
+        firstAttemptAt: "2020-01-01T00:00:00.000Z", lastAttemptAt: "2020-01-01T00:01:00.000Z", nextAttemptAt: null,
+        lastReason: "publication_refused" },
+    })}::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
+    expect((await Promise.all([recoverCommittedNativeChatResponse(db, f.input), recoverCommittedNativeChatResponse(db, f.input)])).sort()).toEqual([false, true]);
+    expect(await comments(f.runId)).toEqual([expect.objectContaining({ body: f.reply, authorAgentId: f.agentId, createdByRunId: f.runId })]);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.nativeIssueId, f.issueId))).toHaveLength(1);
+  });
+
+
   async function fixture(conversation = true, options: { succeed?: boolean; disposition?: "done" | "needs_review" | "yielded"; channel?: "final" | "unknown";
     beforeFinalize?: (ids: { companyId: string; issueId: string; runId: string; agentId: string }) => Promise<void>;
     reply?: string; logRef?: string } = {}) {
