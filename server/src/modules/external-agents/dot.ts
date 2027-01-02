@@ -151,6 +151,7 @@ const DOT_LEGACY_FINISH_INSTRUCTIONS =
 const DOT_COMPLETION_POINTER = "Follow this assignment's completionInstructions.";
 const DOT_COMBINED_REPLY_OUTCOME =
   "If paperclip_dot_accept_and_reply returns phase=finish and status=completed, this turn is complete. Do not report or finish again. " +
+  "End now: do not drain the inbox or read the reply back. A new event announces any new work. " +
   "For pending, check paperclip_dot_operation_status with the returned requestId. For feedback_required, use paperclip_dot_finish with corrections and the same IDs. " +
   "Use the steps below for separate acceptance. ";
 const DOT_CHAT_LOOKUP_TOOLS = new Set(["search_tasks", "get_task", "list_task_documents", "read_task_document"]);

@@ -205,6 +205,10 @@ Before sending or retrying a callback for an assignment or follow-up, Paperclip
 checks that the run still owns the visible task and has not stopped. It also
 filters follow-ups already consumed by the current run. Authority revocation
 notices still use the verified connection so Dot can observe a Stop.
+Each callback starts a turn in Dot, and Dot handles one turn at a time. A
+receipt callback therefore waits five seconds and is skipped once its assignment
+has settled, so a finished chat reply does not delay the next message. The
+receipt stays readable in the mailbox.
 If an assignment still needs acceptance 45 seconds after delivery, Paperclip
 can send one reminder with a fresh mailbox cursor for the same assignment.
 If an acceptance is pending or its outcome is unknown, Paperclip waits and
