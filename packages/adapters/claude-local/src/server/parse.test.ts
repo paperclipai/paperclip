@@ -134,6 +134,51 @@ describe("detectClaudeLoginRequired", () => {
     expect(isClaudeTransientUpstreamError(input)).toBe(true);
   });
 
+  it("does not misclassify Paperclip prompt instructions containing 'unauthorized' in raw stdout (#23728)", () => {
+    const injectedJsonl =
+      '{"type":"user","message":{"content":[{"type":"text","text":"The server rejects unknown or unauthorized recipients."}]}}';
+    expect(
+      detectClaudeLoginRequired({
+        parsed: {
+          is_error: false,
+          subtype: "success",
+          result: "Completed task.",
+        },
+        stdout: injectedJsonl,
+        stderr: "",
+      }).requiresLogin,
+    ).toBe(false);
+    expect(
+      detectClaudeLoginRequired({
+        parsed: null,
+        stdout: "The server rejects unknown or unauthorized recipients.",
+        stderr: "",
+      }).requiresLogin,
+    ).toBe(false);
+  });
+
+  it("ignores login-prompt phrases echoed inside JSONL stream events while preserving plain-text CLI prompts", () => {
+    expect(
+      detectClaudeLoginRequired({
+        parsed: {
+          is_error: false,
+          subtype: "success",
+          result: "Done.",
+        },
+        stdout:
+          '{"type":"assistant","message":{"content":[{"type":"text","text":"If someone sees not logged in or login required, run claude login."}]}}',
+        stderr: "",
+      }).requiresLogin,
+    ).toBe(false);
+    expect(
+      detectClaudeLoginRequired({
+        parsed: null,
+        stdout: "Not logged in · Please run /login",
+        stderr: "",
+      }).requiresLogin,
+    ).toBe(true);
+  });
+
   it("does not treat a bare token phrase in raw stdout with no parsed result as login required", () => {
     // Untrusted stdout alone must not satisfy a token-failure marker. Only the
     // parsed terminal result fields of a failed run can trip the token markers.
