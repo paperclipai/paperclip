@@ -8,6 +8,7 @@ import { RemoteHttpConnectionPool } from "./remote-http-connection-pool.js";
 import { classifyRemoteConnectionError, markRemoteConnectionFailure, recordRemoteConnectionAttempts } from "./remote-connection-failure.js";
 
 import {
+  guardOptionsForEndpoint,
   isAlwaysDeniedLinkLocalIp,
   isPrivateOrReservedIp,
   normalizeIpAddress,
@@ -96,9 +97,10 @@ export type GuardedRemoteHttpFetchOptions = RemoteHttpEndpointGuardOptions & {
 export async function guardedRemoteHttpFetch(
   url: string | URL,
   init: RequestInit,
-  options: GuardedRemoteHttpFetchOptions,
+  requestedOptions: GuardedRemoteHttpFetchOptions,
 ): Promise<Response> {
   const endpoint = url instanceof URL ? url : new URL(url);
+  const options = guardOptionsForEndpoint(endpoint, requestedOptions);
   const literalHost = isIP(endpoint.hostname.replace(/^\[|\]$/g, "")) !== 0;
   if (options.connectionPool && !literalHost) return pooledRequest(endpoint, init, options, options.connectionPool);
   const approved = await resolveApprovedRemoteHttpAddresses(endpoint, options, options.error);
@@ -144,8 +146,9 @@ async function pooledRequest(
 export async function openGuardedRemoteSocket(
   endpoint: URL,
   signal: AbortSignal | null,
-  options: GuardedRemoteHttpFetchOptions,
+  requestedOptions: GuardedRemoteHttpFetchOptions,
 ): Promise<Socket> {
+  const options = guardOptionsForEndpoint(endpoint, requestedOptions);
   const approved = await resolveApprovedRemoteHttpAddresses(endpoint, options, options.error);
   const useTls = endpoint.protocol === "https:";
   return dialApprovedAddress({
