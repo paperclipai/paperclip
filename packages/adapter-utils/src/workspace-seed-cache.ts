@@ -136,14 +136,17 @@ async function evictSeedGenerations(company: string, root: string, input: {
     if (entry.evictable && entry.directory !== target && entry.usedAt < input.now - input.eviction.idleMs) await remove(entry.directory);
     else live.push(entry);
   }
+  const incoming = input.apply && live.some(entry => entry.directory === target)
+    ? { generations: 0, bytes: 0 }
+    : { generations: 1, bytes: input.incomingBytes };
   const over = () => {
     const inWorkspace = live.filter(entry => entry.workspace === root);
     const workspaces = new Set([...live.map(entry => entry.workspace), root]).size;
     return {
-      workspace: inWorkspace.length + 1 > input.limits.workspaceGenerations
-        || inWorkspace.reduce((sum, entry) => sum + entry.bytes, 0) + input.incomingBytes > input.limits.workspaceBytes,
-      company: live.length + 1 > input.limits.companyGenerations
-        || live.reduce((sum, entry) => sum + entry.bytes, 0) + input.incomingBytes > input.limits.companyBytes
+      workspace: inWorkspace.length + incoming.generations > input.limits.workspaceGenerations
+        || inWorkspace.reduce((sum, entry) => sum + entry.bytes, 0) + incoming.bytes > input.limits.workspaceBytes,
+      company: live.length + incoming.generations > input.limits.companyGenerations
+        || live.reduce((sum, entry) => sum + entry.bytes, 0) + incoming.bytes > input.limits.companyBytes
         || workspaces > input.limits.companyWorkspaces,
     };
   };

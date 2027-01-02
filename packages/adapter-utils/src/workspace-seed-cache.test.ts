@@ -424,6 +424,20 @@ describe("eviction", () => {
     expect((await fs.readdir(f.workspace)).sort()).toEqual([generation(2), generation(3)]);
   });
 
+  it.each(["companyGenerations", "companyBytes"] as const)("counts a concurrent publish of the same seed only once against %s", async limit => {
+    const f = await fixture(); const now = Date.now();
+    await fs.writeFile(f.archive, "x".repeat(8192));
+    const limits = { [limit]: limit === "companyBytes" ? 25_000 : 2 };
+    const options = { companyDirectory: f.company, scope: "company" as const, limits, now: () => now };
+    expect(await publishWorkspaceSeedGeneration(f.workspace, generation(1), f.seed, options)).toBe(true);
+    await lastUsed(path.join(f.workspace, generation(1)), now - 2 * 60 * 60 * 1000);
+
+    const verify = vi.fn(() => publishWorkspaceSeedGeneration(f.workspace, generation(2), f.seed, options));
+    expect(await publishWorkspaceSeedGeneration(f.workspace, generation(2), f.seed, { ...options, verify })).toBe(true);
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect((await fs.readdir(f.workspace)).sort()).toEqual([generation(1), generation(2)]);
+  });
+
   it("evicts across workspaces under company pressure but never a generation used within the last hour", async () => {
     const f = await fixture(); const now = Date.now();
     const options = { companyDirectory: f.company, limits: { companyGenerations: 2 }, now: () => now };
@@ -498,11 +512,13 @@ describe("eviction", () => {
     expect(await fs.readdir(path.join(replacement, "workspace"))).toEqual([generation(1)]);
   });
 
-  it("removes empty workspace directories so they do not hold workspace slots", async () => {
-    const f = await fixture(); await fs.mkdir(path.join(f.company, "abandoned"), { recursive: true });
-    expect(await publishWorkspaceSeedGeneration(f.workspace, generation(1), f.seed, {
-      companyDirectory: f.company, limits: { companyWorkspaces: 1 },
-    })).toBe(true);
+  it.each(["new", "existing"])("removes empty workspace directories for %s seeds", async state => {
+    const f = await fixture();
+    const options = { companyDirectory: f.company, limits: { companyWorkspaces: 1 } };
+    const publish = () => publishWorkspaceSeedGeneration(f.workspace, generation(1), f.seed, options);
+    if (state === "existing") expect(await publish()).toBe(true);
+    await fs.mkdir(path.join(f.company, "abandoned"), { recursive: true });
+    expect(await publish()).toBe(true);
     expect(await fs.readdir(f.company)).toEqual(["workspace"]);
   });
 
