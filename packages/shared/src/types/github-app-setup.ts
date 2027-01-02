@@ -86,14 +86,18 @@ export interface GitHubAppConnectionMetadata {
   installationAccountLogin?: string | null;
   installationAccountType?: "organization" | "personal" | null;
   installationSettingsUrl?: string | null;
+  fetchedAt?: string | null;
 }
 
 /** True when a tool connection uses the GitHub App bot credential minter. */
 export function isGitHubAppConnection(
   connection:
     | {
+        id?: string;
+        companyId?: string;
         transport?: string | null;
         config?: Record<string, unknown> | null;
+        credentialSecretRefs?: readonly unknown[];
       }
     | null
     | undefined,

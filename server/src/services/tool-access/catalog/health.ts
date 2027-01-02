@@ -333,7 +333,7 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
             actor?.actorType === "system" && actor?.actorId === "tool_health_sweep";
           if (
             githubAppTarget &&
-            (!isScheduledSweep || !hasFreshGitHubAppMetadata(config, githubAppTarget))
+            (!isScheduledSweep || !hasFreshGitHubAppMetadata(config, githubAppTarget, now().getTime()))
           ) {
             githubAppMetadata = await resolveGitHubAppMetadata(connection, actor).catch(() => null);
           }

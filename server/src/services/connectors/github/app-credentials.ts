@@ -84,13 +84,22 @@ export function gitHubAppConfigTarget(
   };
 }
 
+export const GITHUB_APP_METADATA_TTL_MS = 24 * 60 * 60 * 1000;
+
 export function hasFreshGitHubAppMetadata(
   config: Record<string, unknown>,
   target: GitHubAppConfigTarget,
+  nowMs: number = Date.now(),
 ): boolean {
   const cached = asRecord(config.githubApp);
   if (trimmedNonEmpty(cached.appId) !== target.appId) return false;
   if (!trimmedNonEmpty(cached.appSlug)) return false;
+  const fetchedAtRaw = trimmedNonEmpty(cached.fetchedAt);
+  if (!fetchedAtRaw) return false;
+  const fetchedAtMs = Date.parse(fetchedAtRaw);
+  if (!Number.isFinite(fetchedAtMs) || nowMs - fetchedAtMs >= GITHUB_APP_METADATA_TTL_MS) {
+    return false;
+  }
   if (target.installationId) {
     return (
       trimmedNonEmpty(cached.installationId) === target.installationId &&
@@ -581,6 +590,7 @@ export async function fetchGitHubAppMetadata(input: {
 
   const metadata: GitHubAppConnectionMetadata = {
     appId: input.appId.trim(),
+    fetchedAt: new Date(now()).toISOString(),
   };
 
   if (appData) {

@@ -1,6 +1,7 @@
 import { generateKeyPairSync } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import {
+  GITHUB_APP_METADATA_TTL_MS,
   createGitHubAppCredentialMinter,
   fetchGitHubAppMetadata,
   gitHubAppSettings,
@@ -301,6 +302,7 @@ describe("GitHub App bot credential minter", () => {
       installationAccountLogin: "paperclipai",
       installationAccountType: "organization",
       installationSettingsUrl: "https://github.com/organizations/paperclipai/settings/installations/196060544",
+      fetchedAt: expect.any(String),
     });
   });
 
@@ -341,6 +343,7 @@ describe("GitHub App bot credential minter", () => {
       installationAccountLogin: "alice",
       installationAccountType: "personal",
       installationSettingsUrl: "https://github.com/settings/installations/555666",
+      fetchedAt: expect.any(String),
     });
   });
 
@@ -362,7 +365,8 @@ describe("GitHub App bot credential minter", () => {
     expect(pinned).toBeNull();
   });
 
-  it("preserves existing cached fields across partial metadata endpoint failures", async () => {
+  it("preserves existing cached fields across partial metadata endpoint failures and enforces TTL", async () => {
+    const fetchedAtMs = Date.parse("2027-01-02T12:00:00.000Z");
     const existing = {
       appId: "6343789",
       appSlug: "paperclip-support-bot",
@@ -373,6 +377,7 @@ describe("GitHub App bot credential minter", () => {
       installationAccountLogin: "paperclipai",
       installationAccountType: "organization" as const,
       installationSettingsUrl: "https://github.com/organizations/paperclipai/settings/installations/196060544",
+      fetchedAt: new Date(fetchedAtMs).toISOString(),
     };
 
     // Installation endpoint fails, /app succeeds
@@ -390,6 +395,7 @@ describe("GitHub App bot credential minter", () => {
       appId: "6343789",
       privateKey: TEST_PEM,
       installationId: "196060544",
+      now: () => fetchedAtMs + 60_000,
       fetchImpl: installFailFetch as unknown as typeof fetch,
     });
     expect(partialFromApp).toEqual({
@@ -398,6 +404,7 @@ describe("GitHub App bot credential minter", () => {
       appOwnerLogin: "paperclipai",
       appOwnerType: "organization",
       appSettingsUrl: "https://github.com/organizations/paperclipai/settings/apps/paperclip-support-bot-v2",
+      fetchedAt: new Date(fetchedAtMs + 60_000).toISOString(),
     });
 
     const merged = mergeGitHubAppMetadata(existing, partialFromApp!, {
@@ -408,6 +415,7 @@ describe("GitHub App bot credential minter", () => {
       ...existing,
       appSlug: "paperclip-support-bot-v2",
       appSettingsUrl: "https://github.com/organizations/paperclipai/settings/apps/paperclip-support-bot-v2",
+      fetchedAt: new Date(fetchedAtMs + 60_000).toISOString(),
     });
 
     // Existing cache for a different appId is replaced, not merged
@@ -422,18 +430,35 @@ describe("GitHub App bot credential minter", () => {
       hasFreshGitHubAppMetadata(
         { githubApp: existing },
         { appId: "6343789", installationId: "196060544" },
+        fetchedAtMs + 1000,
       ),
     ).toBe(true);
     expect(
       hasFreshGitHubAppMetadata(
         { githubApp: existing },
+        { appId: "6343789", installationId: "196060544" },
+        fetchedAtMs + GITHUB_APP_METADATA_TTL_MS,
+      ),
+    ).toBe(false);
+    expect(
+      hasFreshGitHubAppMetadata(
+        { githubApp: { ...existing, fetchedAt: undefined } },
+        { appId: "6343789", installationId: "196060544" },
+        fetchedAtMs + 1000,
+      ),
+    ).toBe(false);
+    expect(
+      hasFreshGitHubAppMetadata(
+        { githubApp: existing },
         { appId: "9999999", installationId: "196060544" },
+        fetchedAtMs + 1000,
       ),
     ).toBe(false);
     expect(
       hasFreshGitHubAppMetadata(
         { githubApp: existing },
         { appId: "6343789", installationId: "888888" },
+        fetchedAtMs + 1000,
       ),
     ).toBe(false);
   });

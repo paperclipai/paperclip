@@ -219,6 +219,7 @@ describeEmbeddedPostgres("connectApp GitHub App under existing GitHub applicatio
         installationAccountLogin: "paperclipai",
         installationAccountType: "organization",
         installationSettingsUrl: "https://github.com/organizations/paperclipai/settings/installations/196060544",
+        fetchedAt: expect.any(String),
       });
       expect(result.actions.readOnly.length + result.actions.canMakeChanges.length).toBeGreaterThan(0);
 
@@ -267,6 +268,7 @@ describeEmbeddedPostgres("connectApp GitHub App under existing GitHub applicatio
         installationAccountLogin: "paperclipai",
         installationAccountType: "organization",
         installationSettingsUrl: "https://github.com/organizations/paperclipai/settings/installations/196060544",
+        fetchedAt: expect.any(String),
       });
 
       // If methodConfig.appId changes while a health check's metadata lookup is in flight,
