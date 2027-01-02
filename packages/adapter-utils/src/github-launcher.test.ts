@@ -31,6 +31,53 @@ describe("managed GitHub launchers", () => {
     expect((await exec(launcher, ["--version"], { env })).stdout).toBe("private interpreter works");
   });
 
+  it.runIf(process.platform === "darwin")(
+    "uses Command Line Tools Git for the system shim and gh children while preserving another PATH Git",
+    async () => {
+      const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-github-clt-"));
+      cleanups.push(() => rm(root, { recursive: true, force: true }));
+      const managed = path.join(root, "managed"), custom = path.join(root, "custom");
+      await mkdir(managed); await mkdir(custom);
+      const gitLauncher = path.join(managed, "git"), ghLauncher = path.join(managed, "gh");
+      const cltGit = "/Library/Developer/CommandLineTools/usr/bin/git";
+      const patchedSpawn = path.join(root, "system-git.cjs");
+      for (const launcher of [gitLauncher, ghLauncher]) {
+        await writeFile(launcher, githubLauncherSource({ interpreterPath: process.execPath }), { mode: 0o700 });
+      }
+      await writeFile(path.join(custom, "gh"), `#!${process.execPath}
+if (process.env.PATH.split(":").some(dir => dir === ${JSON.stringify(path.dirname(cltGit))})) {
+  process.stdout.write("gh receives Command Line Tools Git");
+} else {
+  process.stdout.write(require("node:child_process").execFileSync("git", ["--version"]));
+}
+`, { mode: 0o700 });
+      await writeFile(path.join(custom, "git"), "#!/bin/sh\nprintf 'custom Git'\n", { mode: 0o700 });
+      await writeFile(patchedSpawn, `
+        const fs = require("node:fs");
+        const child = require("node:child_process");
+        const stat = fs.statSync, access = fs.accessSync, spawn = child.spawn;
+        fs.statSync = (p, ...args) => p === ${JSON.stringify(cltGit)} ? { isFile: () => true } : stat(p, ...args);
+        fs.accessSync = (p, ...args) => p === ${JSON.stringify(cltGit)} ? undefined : access(p, ...args);
+        child.spawn = (p, args, options) => p === ${JSON.stringify(cltGit)}
+          ? spawn("/bin/echo", ["Command Line Tools Git", options.env.PATH.split(":")[0]], options) : spawn(p, args, options);
+      `);
+      const env = {
+        HOME: root,
+        PATH: `${managed}:/usr/bin:/bin`,
+        GH_CONFIG_DIR: path.join(root, "config"),
+        PAPERCLIP_RUNNER_MACOS_CLT_GIT: "1",
+      };
+      const run = (launcher: string, PATH: string) => exec(process.execPath, ["--require", patchedSpawn, launcher, "--version"], {
+        cwd: root, env: { ...env, PATH },
+      });
+      expect((await run(gitLauncher, env.PATH)).stdout.trim()).toBe(`Command Line Tools Git ${path.dirname(cltGit)}`);
+      expect((await run(ghLauncher, `${managed}:/usr/bin:${custom}:/bin`)).stdout.trim()).toBe("gh receives Command Line Tools Git");
+      for (const launcher of [gitLauncher, ghLauncher]) {
+        expect((await run(launcher, `${managed}:${custom}:/usr/bin:/bin`)).stdout.trim()).toBe("custom Git");
+      }
+    },
+  );
+
   it.each(["", "relative/node", "/runtime/node --flag", "/runtime/node\nexit 1", "/runtime/node\0"])(
     "rejects an invalid interpreter path %j", interpreterPath => {
       expect(() => githubLauncherSource({ interpreterPath })).toThrow("absolute path without whitespace");
