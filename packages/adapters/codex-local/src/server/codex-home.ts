@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import type { AdapterExecutionContext } from "@paperclipai/adapter-utils";
 import type { SandboxManagedRuntimeAssetProvision } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { shellQuote } from "@paperclipai/adapter-utils/ssh";
@@ -72,6 +73,12 @@ export type ManagedCodexMcpGateway = {
   endpointPath: string;
   bearerToken: string;
 };
+
+/** Stable across resumes, gateway ordering and sanitized server-name collisions.
+ * Values are bound only to this invocation's child environment, never config. */
+export function managedCodexMcpTokenEnvVar(name: string): string {
+  return `PAPERCLIP_MCP_TOKEN_${createHash("sha256").update(name).digest("hex").slice(0, 24).toUpperCase()}`;
+}
 
 export function mergeManagedCodexMcpGateways(
   primary: ManagedCodexMcpGateway[],
@@ -356,7 +363,7 @@ function buildManagedMcpBlock(input: {
       "",
       `[mcp_servers.${tomlString(managedName)}]`,
       `url = ${tomlString(url)}`,
-      `http_headers = { Authorization = ${tomlString(`Bearer ${gateway.bearerToken}`)} }`,
+      `bearer_token_env_var = ${tomlString(managedCodexMcpTokenEnvVar(gateway.name))}`,
     );
   });
   lines.push(MANAGED_MCP_BLOCK_END);
@@ -367,7 +374,10 @@ export async function writeManagedCodexMcpConfig(input: {
   codexHome: string;
   apiBaseUrl: string;
   gateways: ManagedCodexMcpGateway[];
-}): Promise<{ configPath: string; warnings: string[] }> {
+}): Promise<{ configPath: string; warnings: string[]; env: Record<string, string> }> {
+  if (new Set(input.gateways.map(gateway => gateway.name)).size !== input.gateways.length) {
+    throw new Error("Managed Codex MCP gateway names must be unique");
+  }
   const configPath = path.join(input.codexHome, "config.toml");
   await fs.mkdir(input.codexHome, { recursive: true });
   const existing = await fs.readFile(configPath, "utf8").catch((error) => {
@@ -385,7 +395,10 @@ export async function writeManagedCodexMcpConfig(input: {
     : `${unmanagedConfig}${unmanagedConfig ? "\n" : ""}`;
   await fs.writeFile(configPath, next, { mode: 0o600 });
   await fs.chmod(configPath, 0o600);
-  return { configPath, warnings };
+  const env = Object.fromEntries(input.gateways.map(gateway => [
+    managedCodexMcpTokenEnvVar(gateway.name), gateway.bearerToken,
+  ]));
+  return { configPath, warnings, env };
 }
 
 /**
