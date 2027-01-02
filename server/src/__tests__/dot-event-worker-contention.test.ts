@@ -1,12 +1,13 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { agents, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, heartbeatRuns, issueComments, issues, issueThreadInteractions, mcpEventDeliveries, mcpEventSubscriptions, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, heartbeatRuns, issueComments, issues, issueThreadInteractions, mcpEventDeliveries, mcpEventSubscriptions, nativeRunFinalizations, scheduledBoardPosts } from "@paperclipai/db";
 import { DATABASE_WORK_CHANNEL, enableDatabaseWorkNotifications, receiveDatabaseWorkNotification, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { createDeliveryWorkCoordinator, DEFAULT_DELIVERY_WORK_MAX_CONCURRENT_RUNS } from "../services/delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
+import { createScheduledBoardPostsWorker } from "../services/headless-events-schedules-interactions.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { insertIssueComment } from "../services/issue-comment-writes.js";
 import { webhookSignature } from "../services/public-mcp/event-webhooks.js";
@@ -741,6 +742,59 @@ it("rechecks a missing Dot follow-up after acquiring the binding lock", async ()
     eq(dotMailboxItems.assignmentId, assignment!.id), eq(dotMailboxItems.kind, "follow_up"),
   ))).toEqual([]);
   expect(f.received.some(event => event.data.kind === "follow_up")).toBe(false);
+}, 15_000);
+
+it("wakes the Dot worker for a committed scheduled post on an accepted assignment", async () => {
+  const f = await fixture({}, db);
+  const work = await offer(f);
+  await work.publish();
+  const [assignment] = await db.update(dotRunnerAssignments).set({ status: "accepted" })
+    .where(eq(dotRunnerAssignments.runId, work.runId)).returning({ id: dotRunnerAssignments.id });
+  const schedules = await db.insert(scheduledBoardPosts).values(["A scheduled task note", "A second scheduled task note"].map(message => ({
+    companyId: f.company.id, issueId: work.issueId, target: work.issueId, nextRunAt: new Date(0),
+    postOnly: true, authorUserId: f.userId, message,
+  }))).returning({ id: scheduledBoardPosts.id });
+  const callbacks: string[] = [];
+  const onError = vi.fn();
+  const onWakeAssignee = vi.fn();
+  const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError });
+  const events = createPublicMcpEvents(db, f.oauth, async () => { throw new Error("Unexpected personal dispatch"); }, {
+    enableDotRunner: true,
+    fetch: async (_url, init) => {
+      const { data, eventId } = JSON.parse(String(init.body));
+      if (data.bindingId === f.snapshot.bindingId && data.kind === "follow_up") callbacks.push(eventId);
+      return new Response(null, { status: 204 });
+    },
+  });
+  try {
+    await events.start(coordinator).ready;
+    expect(callbacks).toEqual([]);
+    const intents = vi.fn();
+    onTestFinished(subscribeDatabaseWork(db, DELIVERY_QUEUES.dotEvents, (event, hints) => {
+      if (event === "intent" && hints?.has(`company:${f.company.id}`)) intents();
+    }));
+    const scheduled = createScheduledBoardPostsWorker(db, { onWakeAssignee });
+    await scheduled.runDueScheduledPosts();
+    const posted = await db.select({ id: issueComments.id }).from(issueComments).where(eq(issueComments.issueId, work.issueId));
+    const states = await db.select({ status: scheduledBoardPosts.status }).from(scheduledBoardPosts)
+      .where(inArray(scheduledBoardPosts.id, schedules.map(schedule => schedule.id)));
+    expect(posted).toHaveLength(2);
+    expect(states).toEqual([{ status: "completed" }, { status: "completed" }]);
+    await vi.waitFor(() => expect(callbacks).toHaveLength(2), { interval: 10, timeout: 1200 });
+    const followUps = await db.select({ references: dotMailboxItems.references }).from(dotMailboxItems).where(and(
+      eq(dotMailboxItems.assignmentId, assignment!.id), eq(dotMailboxItems.kind, "follow_up"),
+    ));
+    expect(followUps).toHaveLength(2);
+    expect(followUps).toEqual(expect.arrayContaining(posted.map(comment => ({
+      references: { assignmentId: assignment!.id, commentId: comment.id },
+    }))));
+    expect(intents).toHaveBeenCalledOnce();
+    expect(onWakeAssignee).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+  } finally {
+    await coordinator.stop();
+    await events.stop();
+  }
 }, 15_000);
 
 it.each(["standby", "drain", "worker disabled"] as const)("holds committed Dot offers during %s", async phase => {

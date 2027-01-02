@@ -35,6 +35,8 @@ const revokedDotSubscriptionBatchSize = 20;
 const dotPickupSourcePrefix = "dot-pickup-reminder:";
 const dotPickupEventPrefix = "evt_dot_pickup_";
 type Subscription = typeof subscriptions.$inferSelect;
+type DotFollowUpBinding = Pick<typeof dotAgentBindings | typeof dotAgentBindings.$inferSelect,
+  "id" | "companyId" | "generation" | "agentId">;
 export type {CloudEventAuthority} from "./cloud-event-authority.js";
 type DotCallbackOffer = { runId: string; assignmentCreatedAtMs: number; mailboxCreatedAtMs: number };
 type Destination = { url: string; secret: string; previousSecret?: string; previousUntil?: number; cloud?: CloudEventAuthority };
@@ -286,9 +288,7 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     });
   }
 
-  function missingDotFollowUps(query: Pick<Db, "select">, binding: Pick<
-    typeof dotAgentBindings | typeof dotAgentBindings.$inferSelect, "id" | "companyId" | "generation" | "agentId"
-  >) {
+  function missingDotFollowUps(query: Pick<Db, "select">, binding: DotFollowUpBinding) {
     return query.select({ assignmentId: dotRunnerAssignments.id, commentId: issueComments.id })
       .from(dotRunnerAssignments).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, dotRunnerAssignments.runId),
         eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.status, "running")))
