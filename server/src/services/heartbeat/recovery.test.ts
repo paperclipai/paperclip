@@ -14,6 +14,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { classifyEnvironmentCapabilities, environmentRuntimeService } from "../environment-runtime.js";
 import { environmentService } from "../environments.js";
 import { createHeartbeatRecovery, type HeartbeatRecoveryDependencies } from "./recovery.js";
+import { runningProcesses } from "../../adapters/index.js";
 import { createHeartbeatRunState } from "./run-state.js";
 import type { HotRestartIntent } from "../hot-restart.js";
 import type { NativeRestartRecoveryClaim, NativeRestartRecoveryDisposition } from "../native-runtime/index.js";
@@ -783,6 +784,101 @@ describePostgres("heartbeat recovery module ownership", () => {
     } finally {
       registerRunStartHandover(null);
       try { await f.cleanupAll(); } finally { await child.stop(); }
+    }
+  });
+
+  it.each(["activeRunExecutions", "runningProcesses"] as const)("defers a processless native retry while the first execution is still in %s", async guard => {
+    const child = await ownedProcess();
+    await child.stop();
+    const f = await nativeProcessFixture(child.pid, "local", "failed");
+    await db.update(agents).set({ adapterType: "paperclip_runner", status: "active" }).where(eq(agents.id, f.run.agentId));
+    await db.update(issues).set({ status: "in_progress", assigneeAgentId: f.run.agentId, executionRunId: null, checkoutRunId: null }).where(eq(issues.id, f.run.issueId!));
+    await db.update(nativeRunFinalizations).set({ failureDetail: { recoveryMode: "bootstrap_retry", providerSessionEstablished: false } }).where(eq(nativeRunFinalizations.runId, f.run.id));
+    const nativeExecutionInput = {
+      schema: "paperclip.native-execution-input.v1", provider: { kind: "codex", model: null },
+      binding: { companyId: f.run.companyId, issueId: f.run.issueId, agentId: f.run.agentId, runId: f.run.id, executionWorkspaceId: "workspace" },
+      task: { identifier: "TEST", title: "Continue", description: null, prompt: "Continue", workMode: "standard" },
+      workspace: { cwd: tmpdir(), repoUrl: null, repoRef: null, branchName: null },
+      session: { normalizedSessionId: randomUUID(), driverKind: "codex_app_server", protocolVersion: 1,
+        lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
+      completionContract: { id: "contract", sha256: "sha", schemaVersion: "paperclip.completion-contract.v1",
+        contract: { revision: "1", objective: "Continue", criteria: [{ id: "objective", requirement: "Continue" }] } },
+      interactionResponses: [], credentialBindings: [],
+    };
+    await db
+      .update(heartbeatRuns)
+      .set({ status: "running", processPid: null, processGroupId: null, processStartedAt: null, runnerProfileJson: { nativeExecutionInput } })
+      .where(eq(heartbeatRuns.id, f.run.id));
+    try {
+      if (guard === "activeRunExecutions") f.deps.activeRunExecutions.add(f.run.id);
+      else runningProcesses.set(f.run.id, {} as never);
+      native.claims.mockClear();
+      const deferred = vi.fn();
+      const before = Date.now();
+      await createHeartbeatRecovery(db, f.deps).resumeRetryableNativeProcessSessions({
+        runId: f.run.id,
+        onDeferredDeadline: deferred,
+      });
+      expect(deferred).toHaveBeenCalledTimes(1);
+      expect(deferred.mock.calls[0]?.[0]).toBeGreaterThanOrEqual(before + 30_000);
+      expect(native.claims.mock.calls.some(([input]) => input?.runIds?.includes(f.run.id))).toBe(false);
+      expect(f.deps.executeRun).not.toHaveBeenCalled();
+
+      if (guard === "activeRunExecutions") f.deps.activeRunExecutions.delete(f.run.id);
+      else runningProcesses.delete(f.run.id);
+      await createHeartbeatRecovery(db, f.deps).resumeRetryableNativeProcessSessions({ runId: f.run.id });
+      await Promise.all([...f.deps.activeRunExecutionPromises]);
+      expect(f.deps.executeRun).toHaveBeenCalledWith(f.run.id, expect.objectContaining({ nativeResumeClaim: expect.any(Object) }));
+    } finally {
+      f.deps.activeRunExecutions.delete(f.run.id);
+      runningProcesses.delete(f.run.id);
+      await f.cleanup();
+    }
+  });
+
+  it.each(["activeRunExecutions", "runningProcesses"] as const)("defers a dead local native retry while the run is still in %s", async guard => {
+    const child = await ownedProcess();
+    await child.stop();
+    const f = await nativeProcessFixture(child.pid, "local", "failed");
+    await db.update(agents).set({ adapterType: "paperclip_runner", status: "active" }).where(eq(agents.id, f.run.agentId));
+    await db.update(issues).set({ status: "in_progress", assigneeAgentId: f.run.agentId, executionRunId: null, checkoutRunId: null }).where(eq(issues.id, f.run.issueId!));
+    await db.update(nativeRunFinalizations).set({ failureDetail: { recoveryMode: "bootstrap_retry", providerSessionEstablished: false } }).where(eq(nativeRunFinalizations.runId, f.run.id));
+    const nativeExecutionInput = {
+      schema: "paperclip.native-execution-input.v1", provider: { kind: "codex", model: null },
+      binding: { companyId: f.run.companyId, issueId: f.run.issueId, agentId: f.run.agentId, runId: f.run.id, executionWorkspaceId: "workspace" },
+      task: { identifier: "TEST", title: "Continue", description: null, prompt: "Continue", workMode: "standard" },
+      workspace: { cwd: tmpdir(), repoUrl: null, repoRef: null, branchName: null },
+      session: { normalizedSessionId: randomUUID(), driverKind: "codex_app_server", protocolVersion: 1,
+        lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
+      completionContract: { id: "contract", sha256: "sha", schemaVersion: "paperclip.completion-contract.v1",
+        contract: { revision: "1", objective: "Continue", criteria: [{ id: "objective", requirement: "Continue" }] } },
+      interactionResponses: [], credentialBindings: [],
+    };
+    await db.update(heartbeatRuns).set({ status: "running", runnerProfileJson: { nativeExecutionInput } }).where(eq(heartbeatRuns.id, f.run.id));
+    try {
+      if (guard === "activeRunExecutions") f.deps.activeRunExecutions.add(f.run.id);
+      else runningProcesses.set(f.run.id, {} as never);
+      native.claims.mockClear();
+      const deferred = vi.fn();
+      await createHeartbeatRecovery(db, f.deps).resumeRetryableNativeProcessSessions({
+        runId: f.run.id,
+        onDeferredDeadline: deferred,
+      });
+      expect(deferred).toHaveBeenCalledTimes(1);
+      expect(native.claims.mock.calls.some(([input]) => input?.runIds?.includes(f.run.id))).toBe(false);
+      expect(f.deps.executeRun).not.toHaveBeenCalled();
+      expect((await f.current()).processPid).toBe(child.pid);
+
+      if (guard === "activeRunExecutions") f.deps.activeRunExecutions.delete(f.run.id);
+      else runningProcesses.delete(f.run.id);
+      await createHeartbeatRecovery(db, f.deps).resumeRetryableNativeProcessSessions({ runId: f.run.id });
+      await Promise.all([...f.deps.activeRunExecutionPromises]);
+      expect((await f.current()).processPid).toBeNull();
+      expect(f.deps.executeRun).toHaveBeenCalledWith(f.run.id, expect.objectContaining({ nativeResumeClaim: expect.any(Object) }));
+    } finally {
+      f.deps.activeRunExecutions.delete(f.run.id);
+      runningProcesses.delete(f.run.id);
+      await f.cleanup();
     }
   });
 

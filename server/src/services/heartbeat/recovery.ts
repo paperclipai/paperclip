@@ -2385,16 +2385,22 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       .filter(({ run, nextAttemptAt }) => inheritedStops.has(run.id) && !(nextAttemptAt && nextAttemptAt > now) &&
         !activeRunExecutions.has(run.id) && !runningProcesses.has(run.id))
       .map(({ run }) => run));
+    const deferIfExecutionActive = (runId: string, nextAttemptAt: Date | null) => {
+      if (!activeRunExecutions.has(runId) && !runningProcesses.has(runId)) return false;
+      scope.onDeferredDeadline?.(Math.max(nextAttemptAt?.getTime() ?? 0, now.getTime() + 30_000));
+      return true;
+    };
     for (const { run, nextAttemptAt } of retryableNativeProcesses) {
       if (isNativeRunnerOwnershipHeld(run)) continue;
       if (!run.processPid && !run.processGroupId) {
+        if (deferIfExecutionActive(run.id, nextAttemptAt)) continue;
         claimableNativeRunIds.add(run.id);
         continue;
       }
       const inheritedStop = inheritedStops.has(run.id);
       if (!await nativeProcessIsLocal(run)) {
         if (nextAttemptAt && nextAttemptAt > now) continue;
-        if (activeRunExecutions.has(run.id) || runningProcesses.has(run.id)) continue;
+        if (deferIfExecutionActive(run.id, nextAttemptAt)) continue;
         const profile = parseObject(run.runnerProfileJson);
         if (profile.nativeWorkspaceSync != null || profile.remoteWorkspace != null) {
           // A continuation that never started its own runner holds only its
@@ -2433,6 +2439,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           continue;
         }
       }
+      if (deferIfExecutionActive(run.id, nextAttemptAt)) continue;
       const cleared = await db.transaction(async tx => {
         const cleared = await tx
           .update(heartbeatRuns)
