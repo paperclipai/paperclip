@@ -15,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { RadioCardGroup } from "@/components/ui/radio-card";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 
 const modes = [
@@ -91,7 +92,7 @@ export function GitHubToolsetsControl({
         </Button>
       </DialogTrigger>
         {draft !== null ? (
-          <DialogContent className="max-h-(--sz-85vh) overflow-y-auto sm:max-w-2xl" showCloseButton={!save.isPending}>
+          <DialogContent className={cn(ANALYTICS_MASK_CLASS, "max-h-(--sz-85vh) overflow-y-auto sm:max-w-2xl")} showCloseButton={!save.isPending}>
             <DialogHeader className="text-left">
               <DialogTitle className="flex items-center gap-2">
                 <SlidersHorizontal aria-hidden className="size-4 text-muted-foreground" />
@@ -153,7 +154,7 @@ export function GitHubToolsetsControl({
                 <p className="text-muted-foreground">After discovery, review which actions agents can use.</p>
               </div>
             </div>
-            {save.isError ? (
+            {save.error ? (
               <div role="alert"><InlineBanner tone="danger" compact>{describeError(save.error).body}</InlineBanner></div>
             ) : null}
             <DialogFooter className="flex-row items-center justify-between border-t pt-4 sm:justify-between">
@@ -167,7 +168,7 @@ export function GitHubToolsetsControl({
                 onClick={() => save.mutate(draft.mode === "custom" ? draft : { ...draft, additionalToolsets: [] })}
               >
                 {save.isPending ? <Loader2 aria-hidden className="animate-spin" /> : null}
-                {save.isPending ? "Discovering actions…" : save.isError ? "Retry discovery" : "Save and discover"}
+                {save.isPending ? "Discovering actions…" : save.error ? "Retry discovery" : "Save and discover"}
               </Button>
             </DialogFooter>
           </DialogContent>

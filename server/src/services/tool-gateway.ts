@@ -6530,7 +6530,7 @@ export function createToolGatewayService(
     session: ToolGatewaySession,
     connection: typeof toolConnections.$inferSelect,
     grant: typeof connectionGrants.$inferSelect,
-    resolveOptions: { forceRefresh?: boolean; githubRepository?: string } = {},
+    resolveOptions: { forceRefresh?: boolean; githubAdvisoryRepository?: string } = {},
   ): Promise<Record<string, string>> {
     const tracked =
       session.identityContextId &&
@@ -6540,7 +6540,7 @@ export function createToolGatewayService(
       await assertGatewayCredentialDestination(connection);
       const captured = githubOperationCredentials.get(session);
       const headers =
-        !resolveOptions.forceRefresh && !resolveOptions.githubRepository && captured?.grant.id === grant.id
+        !resolveOptions.forceRefresh && !resolveOptions.githubAdvisoryRepository && captured?.grant.id === grant.id
           ? captured.headers
           : await resolveCredentialHeadersUnrecorded(
               session,
@@ -6593,7 +6593,7 @@ export function createToolGatewayService(
     session: ToolGatewaySession,
     connection: typeof toolConnections.$inferSelect,
     grant: typeof connectionGrants.$inferSelect,
-    resolveOptions: { forceRefresh?: boolean; githubRepository?: string } = {},
+    resolveOptions: { forceRefresh?: boolean; githubAdvisoryRepository?: string } = {},
   ): Promise<Record<string, string>> {
     if (connection.credentialSource === "vercel_connect") {
       if (!connection.externalCredential || !vercelConnect) {
@@ -6834,7 +6834,7 @@ export function createToolGatewayService(
     session: ToolGatewaySession,
     connection: typeof toolConnections.$inferSelect,
     grant: typeof connectionGrants.$inferSelect,
-    resolveOptions: { forceRefresh?: boolean; githubRepository?: string },
+    resolveOptions: { forceRefresh?: boolean; githubAdvisoryRepository?: string },
   ): Promise<Record<string, string>> {
     try {
       const authorized = await resolveGitHubAppAuthorization({
@@ -6851,7 +6851,8 @@ export function createToolGatewayService(
           credentialSecretRefs: grant.credentialSecretRefs,
         },
         forceRefresh: resolveOptions.forceRefresh,
-        repoFullName: resolveOptions.githubRepository,
+        repoFullName: resolveOptions.githubAdvisoryRepository,
+        repositoryAdvisoriesRead: Boolean(resolveOptions.githubAdvisoryRepository),
         readRef: (ref) => resolveGrantSecretValue(session, connection, grant, ref),
       });
       return authorized.headers;
@@ -10498,11 +10499,11 @@ export function createToolGatewayService(
     // managed headers so callers cannot override the scope that was reviewed
     // during tools/list. Credentials remain authoritative on collisions.
     const scopedGitHubAppCall = isBuiltInGitHubAdvisoryAction(connection, entry.toolName) && isGitHubAppConnection(connection);
-    const githubRepository = scopedGitHubAppCall ? githubAdvisoryRepositoryFromArguments(parameters) : null;
-    if (scopedGitHubAppCall && !githubRepository) {
+    const githubAdvisoryRepository = scopedGitHubAppCall ? githubAdvisoryRepositoryFromArguments(parameters) : null;
+    if (scopedGitHubAppCall && !githubAdvisoryRepository) {
       throw new ToolGatewayHttpError(403, "A repository is required to list security advisories.", "deny_policy_block");
     }
-    const credentialOptions = githubRepository ? { githubRepository } : {};
+    const credentialOptions = githubAdvisoryRepository ? { githubAdvisoryRepository } : {};
     let resolvedCredentials = await resolveCredentialHeaders(session, connection, grant, credentialOptions);
     let credentialHeaders = {
       ...projectedConnectionHeaders(connection), ...resolvedCredentials,
@@ -10589,13 +10590,13 @@ export function createToolGatewayService(
             refreshedResponse.headers.get("traceparent"),
         };
         // Minted credentials are not OAuth tokens: say what actually happened.
-        const minted = isAwsMcpConnection(connection) || isGitHubAppConnection(connection);
+        const mintedProvider = isAwsMcpConnection(connection) ? "AWS" : isGitHubAppConnection(connection) ? "GitHub" : null;
         throw new ToolGatewayHttpError(
           409,
-          minted
-            ? "The provider refused the saved credentials, and Paperclip has made new ones. Retry the action explicitly; the original call was not replayed."
+          mintedProvider
+            ? `${mintedProvider} refused the saved credentials, and Paperclip has made new ones. Retry the action explicitly; the original call was not replayed.`
             : "The provider rejected the saved OAuth token, which has now been refreshed. Retry the action explicitly; the original call was not replayed.",
-          minted ? "credentials_refreshed_retry_required" : "oauth_refreshed_retry_required",
+          mintedProvider ? "credentials_refreshed_retry_required" : "oauth_refreshed_retry_required",
           { connectionId: connection.id, catalogEntryId: entry.id, execution },
         );
       };
@@ -10720,7 +10721,6 @@ export function createToolGatewayService(
           requestHeaders = await openSession();
         } catch (error) {
           if (!(error instanceof McpHttpInitializationError && error.status === 401 && (isAwsMcpConnection(connection) || isGitHubAppConnection(connection)))) throw error;
-          // so mint a fresh token and open the session once more.
           await remintProviderCredentials();
           requestHeaders = await openSession();
         }

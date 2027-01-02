@@ -437,9 +437,10 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   const agents = agentsQuery.data ?? [];
   const canConfigureConnection = grantsQuery.data?.capabilities.canConfigure === true;
   const editableAgentIds = grantsQuery.data?.capabilities.editableAgentIds;
+  const editableAgentIdSet = useMemo(() => editableAgentIds ? new Set(editableAgentIds) : null, [editableAgentIds]);
   const scopedAdvisoryAgents = scopedAdvisoryEntry ? agents.filter((agent) => (
     agent.status !== "terminated" && agent.status !== "pending_approval"
-    && (!editableAgentIds || editableAgentIds.includes(agent.id))
+    && (!editableAgentIdSet || editableAgentIdSet.has(agent.id))
     && (access.mode === "specific"
       ? access.agentIds.has(agent.id)
       : getTrustPreset(agent.permissions) !== "low_trust_review" || install.agentIds.has(agent.id))

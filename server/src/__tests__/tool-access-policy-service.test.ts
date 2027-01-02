@@ -2090,7 +2090,7 @@ describeEmbeddedPostgres("tool access policy service", () => {
       request: { connectionId: connection.id, catalogEntryId: catalogEntry.id, toolName, arguments: args },
     }, { forListing: listing });
     const repo = { owner: "paperclipai", repo: "paperclip" };
-    await policy.createPolicy(company.id, {
+    const broadAllow = await policy.createPolicy(company.id, {
       name: "Broad allow on this shared connection",
       policyType: "allow",
       enabled: true,
@@ -2115,7 +2115,42 @@ describeEmbeddedPostgres("tool access policy service", () => {
     };
     expect(await policy.decide(testInput)).toMatchObject({ allowed: false });
     expect(await policy.decide(testInput, { forConnectionTest: true })).toMatchObject({ allowed: true });
+
+    const boardApproval = await policy.createPolicy(company.id, {
+      name: "Approval required before reading repository advisories",
+      policyType: "require_approval",
+      enabled: true,
+      priority: 200,
+      selectors: { catalogEntryId: catalogEntry.id },
+    });
+    expect(await call(agent.id, repo)).toMatchObject({ decision: "require_approval", matchedPolicyIds: [boardApproval.id] });
+    expect(await policy.decide(testInput, { forConnectionTest: true })).toMatchObject({ decision: "require_approval" });
+    await policy.deletePolicy({ companyId: company.id, policyId: boardApproval.id });
+
+    const rateLimit = await policy.createPolicy(company.id, {
+      name: "One advisory read per minute",
+      policyType: "rate_limit",
+      enabled: true,
+      priority: 200,
+      selectors: { catalogEntryId: catalogEntry.id },
+      config: { limit: 1, windowSeconds: 60, keyBy: ["agent", "tool"] },
+    });
+    const meteredInput = { ...testInput, actor: { actorType: "agent" as const, actorId: agent.id, agentId: agent.id }, consumeRateLimit: true };
+    expect(await policy.decide(meteredInput)).toMatchObject({ allowed: true });
+    expect(await policy.decide(meteredInput)).toMatchObject({ decision: "rate_limited", matchedPolicyIds: [rateLimit.id] });
+    await policy.deletePolicy({ companyId: company.id, policyId: rateLimit.id });
+
+    await policy.deletePolicy({ companyId: company.id, policyId: broadAllow.id });
+    await db.update(toolConnections).set({ config: { ...github!.config, url: "https://api.githubcopilot.com/mcp/x/repos" } })
+      .where(eq(toolConnections.id, connection.id));
+    expect(await call(agent.id, repo)).toMatchObject({ decision: "deny" });
+    await db.update(toolConnections).set({ config: github!.config }).where(eq(toolConnections.id, connection.id));
+
     await advisory.save(github!, catalogEntry.id, { ...grant, mode: "ask_first" }, actor);
+    await expect(advisory.save(github!, catalogEntry.id, { ...grant, mode: "allowed" }, {
+      actorType: "agent", actorId: other.id,
+    })).rejects.toMatchObject({ status: 403 });
+    expect(await advisory.get(github!, catalogEntry.id)).toEqual({ grant: { ...grant, mode: "ask_first" } });
     expect(await call(agent.id, repo)).toMatchObject({ decision: "require_approval" });
     expect(await policy.decide(testInput, { forConnectionTest: true })).toMatchObject({ decision: "require_approval" });
     await db.update(toolCatalogEntries).set({ versionHash: randomUUID() }).where(eq(toolCatalogEntries.id, catalogEntry.id));

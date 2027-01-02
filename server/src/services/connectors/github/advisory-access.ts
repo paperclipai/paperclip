@@ -8,7 +8,7 @@ import {
   type GitHubAdvisoryAccess,
 } from "@paperclipai/shared";
 import { and, eq, sql } from "drizzle-orm";
-import { conflict, notFound, unprocessable } from "../../../errors.js";
+import { conflict, forbidden, notFound, unprocessable } from "../../../errors.js";
 import { isConnectionBlockedForAgent, readConnectionAccessBoundaries } from "../../tool-access/connection-access-boundary.js";
 import { resolveCoreTrustPreset } from "../../trust-preset-resolver.js";
 import type { ActorInfo } from "../../tool-access/types.js";
@@ -21,6 +21,10 @@ export const unmanagedGitHubAdvisoryPolicy = sql`${toolPolicies.config}->>'sourc
 type PolicyRow = typeof toolPolicies.$inferSelect;
 type CatalogRow = typeof toolCatalogEntries.$inferSelect;
 type ReadDb = Pick<Db, "select">;
+
+export function isManagedGitHubAdvisoryPolicy(config: PolicyRow["config"] | undefined) {
+  return config?.source === SOURCE;
+}
 
 export function isBuiltInGitHubAdvisoryAction(
   connection: { transport: string; config: Record<string, unknown>; transportConfig?: Record<string, unknown> },
@@ -80,6 +84,9 @@ export function githubAdvisoryAccessService(db: Db) {
   }
 
   async function save(connection: typeof toolConnections.$inferSelect, entryId: string, grant: GitHubAdvisoryAccess, actor: ActorInfo) {
+    if (actor.actorType !== "user" || actor.managementContext?.actor.type === "agent") {
+      throw forbidden("A board user must configure repository security advisory access");
+    }
     await actor.managementContext?.reauthorize();
     return db.transaction(async tx => {
       await tx.select({ id: toolApplications.id }).from(toolApplications).where(and(
@@ -133,8 +140,7 @@ export function githubAdvisoryAccessService(db: Db) {
             ...values,
             companyId: current.companyId,
             name: policyName(entryId),
-            createdByUserId: actor.actorType === "user" ? actor.actorId ?? null : null,
-            createdByAgentId: actor.actorType === "agent" ? actor.actorId ?? null : null,
+            createdByUserId: actor.actorId ?? null,
           });
         }
       }
@@ -144,8 +150,8 @@ export function githubAdvisoryAccessService(db: Db) {
         quarantineReason: null,
         quarantinedAt: null,
         reviewedAt: now,
-        reviewedByAgentId: actor.actorType === "agent" ? actor.actorId ?? null : null,
-        reviewedByUserId: actor.actorType === "user" ? actor.actorId ?? null : null,
+        reviewedByAgentId: null,
+        reviewedByUserId: actor.actorId ?? null,
         updatedAt: now,
       }).where(entryFilter);
       return { grant: grant.mode === "off" ? null : grant };

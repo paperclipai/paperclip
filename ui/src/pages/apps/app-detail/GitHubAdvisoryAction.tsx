@@ -10,8 +10,10 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { RadioCardGroup } from "@/components/ui/radio-card";
 import { useCompany } from "@/context/CompanyContext";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { queryKeys } from "@/lib/queryKeys";
 import { getTrustPreset } from "@/lib/trust-policy-ui";
+import { cn } from "@/lib/utils";
 import { ActionTestDialog } from "./ActionTestDialog";
 import { actionLabel } from "./action-permissions";
 
@@ -105,9 +107,9 @@ export function GitHubAdvisoryActionControls({
 
   return (
     <div className="flex flex-wrap items-center gap-2">
-      {access.isPending ? (
+      {!access.data && access.isPending ? (
         <span role="status" className="text-xs text-muted-foreground">Checking access…</span>
-      ) : access.isError ? (
+      ) : !access.data ? (
         <Button type="button" size="sm" variant="ghost" onClick={() => void access.refetch()}>Retry loading access</Button>
       ) : (
         <>
@@ -125,7 +127,7 @@ export function GitHubAdvisoryActionControls({
               <Button type="button" size="sm" variant="outline" disabled={disabled || save.isPending}>Configure access</Button>
             </DialogTrigger>
             {draft !== null ? (
-              <DialogContent className="max-h-(--sz-85vh) overflow-y-auto sm:max-w-xl" showCloseButton={!save.isPending}>
+              <DialogContent className={cn(ANALYTICS_MASK_CLASS, "max-h-(--sz-85vh) overflow-y-auto sm:max-w-xl")} showCloseButton={!save.isPending}>
                 <DialogHeader className="text-left">
                   <DialogTitle>Configure action access</DialogTitle>
                   <DialogDescription>{title}</DialogDescription>
@@ -173,7 +175,7 @@ export function GitHubAdvisoryActionControls({
                     </div>
                   </>
                 ) : null}
-                {save.isError ? (
+                {save.error ? (
                   <div role="alert"><InlineBanner tone="danger" compact>{describeError(save.error).body}</InlineBanner></div>
                 ) : null}
                 <DialogFooter className="flex-row items-center justify-between border-t pt-4 sm:justify-between">

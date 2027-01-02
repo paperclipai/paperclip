@@ -3,7 +3,7 @@ import { registerHooks } from "node:module";
 const fixtureInstallation = "991700123";
 const fixtureApp = "991700122";
 const fixtureInstallationToken = "paperclip-e2e-toolsets-installation";
-const fixtureRepositoryToken = `${fixtureInstallationToken}-repository`;
+const fixtureAdvisoryReadToken = `${fixtureInstallationToken}-advisory-read`;
 const fixtureAdvisory = {
   ghsa_id: "GHSA-0000-0000-0000",
   summary: "Private repository advisory fixture",
@@ -47,7 +47,7 @@ async function fixtureMcpResponse(init, headers) {
     case "tools/call":
       if (expanded && request.params?.name === repoAdvisoryTool &&
         request.params.arguments?.owner === "paperclipai" && request.params.arguments?.repo === "paperclip" &&
-        headers.get("authorization") === `Bearer ${fixtureRepositoryToken}`) {
+        headers.get("authorization") === `Bearer ${fixtureAdvisoryReadToken}`) {
         return json({ content: [{ type: "text", text: JSON.stringify([fixtureAdvisory]) }] });
       }
       return json({
@@ -64,7 +64,7 @@ export function githubFixtureMcpResponse(url, init) {
   const headers = new Headers(init?.headers);
   const authorization = headers.get("authorization");
   if (endpoint.origin !== "https://api.githubcopilot.com" || endpoint.pathname !== "/mcp/" ||
-    (authorization !== `Bearer ${fixtureInstallationToken}` && authorization !== `Bearer ${fixtureRepositoryToken}`)) return null;
+    (authorization !== `Bearer ${fixtureInstallationToken}` && authorization !== `Bearer ${fixtureAdvisoryReadToken}`)) return null;
   return fixtureMcpResponse(init, headers);
 }
 
@@ -121,11 +121,14 @@ if (process.env.NODE_ENV === "test") {
       url.pathname === `/app/installations/${fixtureInstallation}/access_tokens` &&
       init?.method === "POST" && isFixtureAppJwt(headers.get("authorization"))) {
       const body = JSON.parse(String(init.body ?? "{}"));
-      if (body.repositories && JSON.stringify(body.repositories) !== '["paperclip"]') {
-        return Response.json({ error: "Unexpected repository on fixture installation token" }, { status: 422 });
+      const advisoryRead = Array.isArray(body.repositories) && body.repositories.length === 1 &&
+        body.repositories[0] === "paperclip" && Object.keys(body.permissions ?? {}).length === 1 &&
+        body.permissions.repository_advisories === "read";
+      if (!advisoryRead && Object.keys(body).length !== 0) {
+        return Response.json({ error: "Expected a repository advisory read token or an unscoped discovery token" }, { status: 422 });
       }
       return Response.json({
-        token: body.repositories ? fixtureRepositoryToken : fixtureInstallationToken,
+        token: advisoryRead ? fixtureAdvisoryReadToken : fixtureInstallationToken,
         expires_at: new Date(Date.now() + 60 * 60_000).toISOString(),
       }, { status: 201 });
     }

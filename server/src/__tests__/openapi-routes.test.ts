@@ -384,6 +384,30 @@ function loadSpecRoutes() {
 }
 
 describe("openapi routes", () => {
+  it("documents GitHub toolset expansion and restricts advisory grant changes to board users", () => {
+    const { paths } = buildOpenApiSpec();
+    const toolsets = paths["/api/tool-connections/{connectionId}/github-toolsets"].patch;
+    const advisory = paths["/api/tool-connections/{connectionId}/catalog/{catalogEntryId}/github-advisory-access"];
+
+    expect(toolsets["x-paperclip-connection-management"]).toBe("connections:configure");
+    expect(toolsets.requestBody.content["application/json"].schema).toMatchObject({
+      required: ["mode", "additionalToolsets"],
+      properties: {
+        mode: { enum: ["basic", "custom", "all"] },
+        additionalToolsets: { items: { enum: expect.arrayContaining(["security_advisories"]) } },
+      },
+    });
+    expect(advisory.get.responses["200"].content["application/json"].schema.properties.grant).toMatchObject({
+      type: "object", nullable: true, required: ["mode", "agentId", "repository"],
+    });
+    expect(advisory.put.security).toEqual([{ BoardSessionAuth: [] }, { BoardApiKeyAuth: [] }]);
+    expect(advisory.put.requestBody.content["application/json"].schema.oneOf[0].properties).toMatchObject({
+      mode: { enum: ["off"] },
+      agentId: { nullable: true, enum: [null] },
+      repository: { nullable: true, enum: [null] },
+    });
+  });
+
   it("tells agents what lifecycle controls do to running work and where a person finds them", () => {
     const { paths } = buildOpenApiSpec();
     expect(paths["/api/companies/{companyId}/archive"].post.description).toContain("stops its agents and cancels their queued and running work");

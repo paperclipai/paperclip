@@ -3143,9 +3143,8 @@ export function toolAccessRoutes(
   });
 
   const githubAdvisories = githubAdvisoryAccessService(db);
-  const githubAdvisoryAccessRoute = "/tool-connections/:connectionId/catalog/:catalogEntryId/github-advisory-access";
 
-  router.get(githubAdvisoryAccessRoute, managementGuard("connections:profiles", `GET ${githubAdvisoryAccessRoute}`, { personal: true }), async (req, res) => {
+  router.get("/tool-connections/:connectionId/catalog/:catalogEntryId/github-advisory-access", managementGuard("connections:profiles", "GET /tool-connections/:connectionId/catalog/:catalogEntryId/github-advisory-access", { personal: true }), async (req, res) => {
     const connection = await getAccessibleResource(req, res, svc.getConnectionRow(req.params.connectionId as string), "Tool connection not found");
     if (!connection) return;
     await assertToolConnectionConfigureAccess(req, connection);
@@ -3154,7 +3153,8 @@ export function toolAccessRoutes(
     res.json(await githubAdvisories.get(connection, entryId));
   });
 
-  router.put(githubAdvisoryAccessRoute, managementGuard("connections:profiles", `PUT ${githubAdvisoryAccessRoute}`, { personal: true }), validate(githubAdvisoryAccessSchema), async (req, res) => {
+  router.put("/tool-connections/:connectionId/catalog/:catalogEntryId/github-advisory-access", managementGuard("connections:profiles", "PUT /tool-connections/:connectionId/catalog/:catalogEntryId/github-advisory-access", { personal: true }), validate(githubAdvisoryAccessSchema), async (req, res) => {
+    assertBoard(req);
     const connection = await getAccessibleResource(req, res, svc.getConnectionRow(req.params.connectionId as string), "Tool connection not found");
     if (!connection) return;
     await assertToolConnectionConfigureAccess(req, connection);

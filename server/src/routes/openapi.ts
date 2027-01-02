@@ -360,6 +360,10 @@ import {
   finalizeOAuthAccessSchema,
   finishToolAppSchema,
   reconnectToolAppSchema,
+  gitHubToolsetSelectionSchema,
+  githubAdvisoryAccessSchema,
+  githubAdvisoryGrantSchema,
+  TOOL_CATALOG_ENTRY_STATUSES,
   startToolOAuthSchema,
   completeToolOAuthCodeSchema,
   updateToolConnectionSchema,
@@ -566,6 +570,7 @@ function zodToOpenApiSchema(schema: z.ZodTypeAny): JsonSchema {
   }
 
   if (typeName === "boolean") return { type: "boolean" };
+  if (typeName === "null") return { type: "string", nullable: true, enum: [null] };
   if (typeName === "date") return { type: "string", format: "date-time" };
   if (typeName === "any" || typeName === "unknown") return {};
 
@@ -1703,6 +1708,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "POST /api/companies/{companyId}/tools/stdio-templates",
   "POST /api/companies/{companyId}/tools/stdio-templates/{templateId}/disable",
   "POST /api/companies/{companyId}/tools/mcp/import-json",
+  "PUT /api/tool-connections/{connectionId}/catalog/{catalogEntryId}/github-advisory-access",
   "POST /api/tool-gateway/action-requests/{id}/approve",
   "POST /api/tool-gateway/action-requests/{id}/decline",
   "POST /api/companies/{companyId}/email/deliveries/{publicationId}/resolve",
@@ -14604,12 +14610,76 @@ registerCurrentRoute({
 
 registerCurrentRoute({
   "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "patch",
+  path: "/api/tool-connections/{connectionId}/github-toolsets",
+  tags: ["tool-access"],
+  summary: "Save the toolsets for an existing GitHub connection and discover actions",
+  description: "Requires an active built-in GitHub connection. Basic and All use an empty additionalToolsets array. Custom adds at least one toolset to Basic. Newly discovered actions require review before use.",
+  body: gitHubToolsetSelectionSchema,
+  responses: {
+    200: r.ok(z.object({
+      connection: z.object({
+        id: z.string().uuid(),
+        config: z.object({ githubToolsets: gitHubToolsetSelectionSchema }),
+      }),
+      catalog: z.array(z.object({
+        id: z.string().uuid(),
+        toolName: z.string(),
+        status: z.enum(TOOL_CATALOG_ENTRY_STATUSES),
+      })),
+      discoveredCount: z.number().int().nonnegative(),
+      quarantinedCount: z.number().int().nonnegative(),
+    })),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
   "x-paperclip-connection-management": "connections:read",
   method: "get",
   path: "/api/tool-connections/{connectionId}/catalog",
   tags: ["tool-access"],
   summary: "List a tool connection catalog",
   description: QUARANTINED_ACTION_REVIEW,
+});
+
+const githubAdvisoryAccessResponse = r.ok(z.object({ grant: githubAdvisoryGrantSchema.nullable() }));
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:profiles",
+  method: "get",
+  path: "/api/tool-connections/{connectionId}/catalog/{catalogEntryId}/github-advisory-access",
+  tags: ["tool-access"],
+  summary: "Read the GitHub repository security advisory grant",
+  description: "Returns the current agent and owner/repo scope, or a null grant when the action is Off.",
+  responses: { 200: githubAdvisoryAccessResponse, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  method: "put",
+  path: "/api/tool-connections/{connectionId}/catalog/{catalogEntryId}/github-advisory-access",
+  tags: ["tool-access"],
+  summary: "Set or clear the GitHub repository security advisory grant",
+  description: "A board user with connection management access can grant one assigned agent read access to one owner/repo. Off clears the grant and uses null for agentId and repository.",
+  body: githubAdvisoryAccessSchema,
+  responses: {
+    200: githubAdvisoryAccessResponse,
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    422: r.unprocessable,
+  },
 });
 
 registerCurrentRoute({
