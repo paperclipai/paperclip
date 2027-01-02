@@ -2351,9 +2351,19 @@ function RequestToolActionCard({
           <pre className={cn("mt-2 max-h-72 overflow-auto overscroll-y-contain whitespace-pre-wrap break-words font-mono text-xs text-foreground", ANALYTICS_MASK_CLASS)}>{formatBoundedJsonText(inspectableArguments)}</pre>
           <ToolActionAuditHashCopy hash={payload.argumentsHash} />
         </details> : <p className="text-xs text-muted-foreground">Request arguments are unavailable.</p> : null}
-        {isPending && !appsReview ? (
+        {isPending && (!appsReview || isDestructive || Boolean(payload.expiresAt)) ? (
           <NeedsYouPanelNote>
-            {payload.risk === "destructive" ? "Destructive action. " : ""}Runs once when you allow it{payload.expiresAt ? <> · Expires {formatShortDate(payload.expiresAt)}</> : null}
+            {appsReview ? (
+              <>
+                {isDestructive ? "Destructive action" : null}
+                {isDestructive && payload.expiresAt ? " · " : null}
+                {payload.expiresAt ? <>Expires {formatShortDate(payload.expiresAt)}</> : null}
+              </>
+            ) : (
+              <>
+                {isDestructive ? "Destructive action. " : ""}Runs once when you allow it{payload.expiresAt ? <> · Expires {formatShortDate(payload.expiresAt)}</> : null}
+              </>
+            )}
           </NeedsYouPanelNote>
         ) : null}
       </>

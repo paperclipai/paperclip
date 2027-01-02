@@ -321,7 +321,7 @@ function ReviewRow({
 
   if (decision && interactionQuery.isLoading) {
     return (
-      <article className="coordinator-decision-card space-y-3" aria-busy="true">
+      <article className={cn("coordinator-decision-card space-y-3", ANALYTICS_MASK_CLASS)} aria-busy="true">
         <ReviewDecisionHeader
           connectionName={connectionDisplayName}
           brandKey={brandKey}
@@ -351,7 +351,7 @@ function ReviewRow({
     );
     if (decision) {
       return (
-        <article className="coordinator-decision-card space-y-3">
+        <article className={cn("coordinator-decision-card space-y-3", ANALYTICS_MASK_CLASS)}>
           <ReviewDecisionHeader
             connectionName={connectionDisplayName}
             brandKey={brandKey}
@@ -474,6 +474,78 @@ function ReviewRow({
   );
 }
 
+function ReviewAgentAttribution({
+  agent,
+  withDivider = false,
+}: {
+  agent: ToolActionRequestAgentSummary;
+  withDivider?: boolean;
+}) {
+  return (
+    <span
+      className={cn(
+        "inline-flex min-w-0 items-center gap-1.5 text-xs leading-4.5 text-muted-foreground",
+        withDivider && "border-s border-border ps-2.5",
+      )}
+    >
+      <span className="shrink-0">from</span>
+      <Link
+        to={agentUrl(agent)}
+        data-review-requester-agent={agent.id}
+        className="inline-flex min-w-0 items-center gap-1.5 rounded-sm font-medium text-foreground/90 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        title={`Requested by ${agent.name}`}
+      >
+        <AgentAvatar agent={agent} name={agent.name} size={20} />
+        <span className="truncate">{agent.name}</span>
+      </Link>
+    </span>
+  );
+}
+
+function ReviewRightAttribution({
+  agent,
+  responsibleUser,
+  createdAt,
+  trailingAction,
+}: {
+  agent?: ToolActionRequestAgentSummary | null;
+  responsibleUser: ToolActionRequestUserSummary | null;
+  createdAt: Date | string;
+  trailingAction?: ReactNode;
+}) {
+  const createdDate = new Date(createdAt);
+  const createdIso = Number.isNaN(createdDate.getTime()) ? undefined : createdDate.toISOString();
+  const createdTitle = Number.isNaN(createdDate.getTime()) ? undefined : createdDate.toLocaleString();
+
+  return (
+    <div className="ms-auto flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1" data-attention-context>
+      {agent ? <ReviewAgentAttribution agent={agent} /> : null}
+      {responsibleUser ? (
+        <span
+          data-review-responsible-user={responsibleUser.id}
+          className="inline-flex min-w-0 items-center gap-1.5 text-xs leading-4.5 text-muted-foreground"
+          title={`Responsible user: ${responsibleUser.name}`}
+        >
+          <span className="shrink-0">for</span>
+          <Avatar size="xs" aria-hidden="true">
+            {responsibleUser.avatarUrl ? <AvatarImage src={responsibleUser.avatarUrl} alt="" /> : null}
+            <AvatarFallback>{deriveInitials(responsibleUser.name)}</AvatarFallback>
+          </Avatar>
+          <span className="truncate font-medium text-foreground/90">{responsibleUser.name}</span>
+        </span>
+      ) : null}
+      <time
+        className="shrink-0 whitespace-nowrap text-xs leading-4.5 text-muted-foreground"
+        dateTime={createdIso}
+        title={createdTitle}
+      >
+        {timeAgo(createdAt)}
+      </time>
+      {trailingAction}
+    </div>
+  );
+}
+
 function ReviewDecisionHeader({
   connectionName,
   brandKey,
@@ -489,10 +561,6 @@ function ReviewDecisionHeader({
   createdAt: Date | string;
   trailingAction?: ReactNode;
 }) {
-  const createdDate = new Date(createdAt);
-  const createdIso = Number.isNaN(createdDate.getTime()) ? undefined : createdDate.toISOString();
-  const createdTitle = Number.isNaN(createdDate.getTime()) ? undefined : createdDate.toLocaleString();
-
   return (
     <div
       className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5"
@@ -502,7 +570,7 @@ function ReviewDecisionHeader({
         data-decision-prompt
         className="inline-flex min-w-0 items-center gap-2 text-base font-medium text-foreground"
       >
-        <span className="min-w-0 truncate">
+        <span className={cn("min-w-0 truncate", ANALYTICS_MASK_CLASS)}>
           {connectionName ? `Approve tool action from ${connectionName}` : "Approve tool action"}
         </span>
         {connectionName ? (
@@ -515,44 +583,12 @@ function ReviewDecisionHeader({
           />
         ) : null}
       </h2>
-      <div className="ms-auto flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1" data-attention-context>
-        {agent ? (
-          <span className="inline-flex min-w-0 items-center gap-1.5 text-xs leading-4.5 text-muted-foreground">
-            <span className="shrink-0">from</span>
-            <Link
-              to={agentUrl(agent)}
-              data-review-requester-agent={agent.id}
-              className="inline-flex min-w-0 items-center gap-1.5 rounded-sm font-medium text-foreground/90 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              title={`Requested by ${agent.name}`}
-            >
-              <AgentAvatar agent={agent} name={agent.name} size={20} />
-              <span className="truncate">{agent.name}</span>
-            </Link>
-          </span>
-        ) : null}
-        {responsibleUser ? (
-          <span
-            data-review-responsible-user={responsibleUser.id}
-            className="inline-flex min-w-0 items-center gap-1.5 text-xs leading-4.5 text-muted-foreground"
-            title={`Responsible user: ${responsibleUser.name}`}
-          >
-            <span className="shrink-0">for</span>
-            <Avatar size="xs" aria-hidden="true">
-              {responsibleUser.avatarUrl ? <AvatarImage src={responsibleUser.avatarUrl} alt="" /> : null}
-              <AvatarFallback>{deriveInitials(responsibleUser.name)}</AvatarFallback>
-            </Avatar>
-            <span className="truncate font-medium text-foreground/90">{responsibleUser.name}</span>
-          </span>
-        ) : null}
-        <time
-          className="shrink-0 whitespace-nowrap text-xs leading-4.5 text-muted-foreground"
-          dateTime={createdIso}
-          title={createdTitle}
-        >
-          {timeAgo(createdAt)}
-        </time>
-        {trailingAction}
-      </div>
+      <ReviewRightAttribution
+        agent={agent}
+        responsibleUser={responsibleUser}
+        createdAt={createdAt}
+        trailingAction={trailingAction}
+      />
     </div>
   );
 }
@@ -570,10 +606,6 @@ function ReviewProvenanceHeader({
   createdAt: Date | string;
   trailingAction?: ReactNode;
 }) {
-  const createdDate = new Date(createdAt);
-  const createdIso = Number.isNaN(createdDate.getTime()) ? undefined : createdDate.toISOString();
-  const createdTitle = Number.isNaN(createdDate.getTime()) ? undefined : createdDate.toLocaleString();
-
   return (
     <div
       className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5"
@@ -581,45 +613,13 @@ function ReviewProvenanceHeader({
     >
       <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
         <span className="shrink-0 text-xs leading-4.5 text-muted-foreground">{label}</span>
-        {agent ? (
-          <span className="inline-flex min-w-0 items-center gap-1.5 border-s border-border ps-2.5 text-xs leading-4.5 text-muted-foreground">
-            <span className="shrink-0">from</span>
-            <Link
-              to={agentUrl(agent)}
-              data-review-requester-agent={agent.id}
-              className="inline-flex min-w-0 items-center gap-1.5 rounded-sm font-medium text-foreground/90 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              title={`Requested by ${agent.name}`}
-            >
-              <AgentAvatar agent={agent} name={agent.name} size={20} />
-              <span className="truncate">{agent.name}</span>
-            </Link>
-          </span>
-        ) : null}
+        {agent ? <ReviewAgentAttribution agent={agent} withDivider /> : null}
       </div>
-      <div className="ms-auto flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1" data-attention-context>
-        {responsibleUser ? (
-          <span
-            data-review-responsible-user={responsibleUser.id}
-            className="inline-flex min-w-0 items-center gap-1.5 text-xs leading-4.5 text-muted-foreground"
-            title={`Responsible user: ${responsibleUser.name}`}
-          >
-            <span className="shrink-0">for</span>
-            <Avatar size="xs" aria-hidden="true">
-              {responsibleUser.avatarUrl ? <AvatarImage src={responsibleUser.avatarUrl} alt="" /> : null}
-              <AvatarFallback>{deriveInitials(responsibleUser.name)}</AvatarFallback>
-            </Avatar>
-            <span className="truncate font-medium text-foreground/90">{responsibleUser.name}</span>
-          </span>
-        ) : null}
-        <time
-          className="shrink-0 whitespace-nowrap text-xs leading-4.5 text-muted-foreground"
-          dateTime={createdIso}
-          title={createdTitle}
-        >
-          {timeAgo(createdAt)}
-        </time>
-        {trailingAction}
-      </div>
+      <ReviewRightAttribution
+        responsibleUser={responsibleUser}
+        createdAt={createdAt}
+        trailingAction={trailingAction}
+      />
     </div>
   );
 }

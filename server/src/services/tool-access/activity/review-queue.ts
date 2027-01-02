@@ -14,6 +14,8 @@ import {
 } from "@paperclipai/db";
 import {
   agentAvatarUrl,
+  aiConnectionRouterSlug,
+  connectionSourceSlug,
   deriveAgentUrlKey,
   resolveAgentAppearance,
   type ToolActionRequestListItem,
@@ -57,34 +59,26 @@ function resolveResponsibleUserId(
     null
   );
 }
-function resolveReviewBrandKey(
-  connection: typeof toolConnections.$inferSelect | undefined,
-  application: typeof toolApplications.$inferSelect | undefined,
+export function resolveReviewBrandKey(
+  connection: Pick<typeof toolConnections.$inferSelect, "config" | "transportConfig"> | undefined,
+  application: Pick<typeof toolApplications.$inferSelect, "applicationKey" | "metadata" | "name"> | undefined,
 ): string | null {
-  const connConfig = connection?.config as Record<string, unknown> | null | undefined;
-  const connTransport = connection?.transportConfig as Record<string, unknown> | null | undefined;
-  const appMeta = application?.metadata as Record<string, unknown> | null | undefined;
-  const candidates = [
-    connConfig?.sourceTemplateKey,
-    connTransport?.sourceTemplateKey,
-    appMeta?.sourceTemplateKey,
-    appMeta?.galleryKey,
-  ];
-  for (const candidate of candidates) {
-    if (typeof candidate === "string" && candidate.trim()) {
-      return candidate.trim();
-    }
-  }
+  const appSource = application ? connectionSourceSlug(application)?.trim() : null;
+  if (appSource) return appSource;
   const appKey = application?.applicationKey?.trim();
   if (appKey) {
+    const router = appKey.match(/^plugin:(.+):ai-router$/);
+    if (router) return aiConnectionRouterSlug(router[1]!) ?? null;
     const galleryPrefix = "app-gallery:";
     if (appKey.startsWith(galleryPrefix)) {
       const slug = appKey.slice(galleryPrefix.length).split(":")[0]?.trim() || null;
       if (slug && slug !== "link") return slug;
-    } else if (!appKey.startsWith("plugin:")) {
+    } else {
       return appKey;
     }
   }
+  const connSource = connection ? connectionSourceSlug(connection)?.trim() : null;
+  if (connSource) return connSource;
   const appName = application?.name?.trim();
   return appName || null;
 }

@@ -9,6 +9,7 @@ import type {
   ToolActionRequestListItem,
   ToolActionRequestsResponse,
 } from "@paperclipai/shared";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { queryKeys } from "@/lib/queryKeys";
 import { ReviewQueueCard } from "./ReviewQueueCard";
 import { useReviewCount } from "./useReviewCount";
@@ -237,9 +238,12 @@ describe("ReviewQueueCard provenance and polish", () => {
     expect(userBadge?.querySelector('[data-slot="avatar"]')).not.toBeNull();
 
     // 2 & 3. Heading moved into top row as "Approve tool action from <connection name>" with connection icon to its right
+    const article = container.querySelector("article");
+    expect(article?.className).toContain(ANALYTICS_MASK_CLASS);
     const heading = container.querySelector('[data-review-provenance] h2');
     expect(heading).not.toBeNull();
     expect(heading?.textContent).toBe("Approve tool action from GitHub bot");
+    expect(heading?.querySelector("span")?.className).toContain(ANALYTICS_MASK_CLASS);
     const logo = heading?.querySelector('[data-app-logo]');
     expect(logo).not.toBeNull();
     expect(logo?.getAttribute("data-app-logo-name")).toBe("GitHub bot");
@@ -274,6 +278,35 @@ describe("ReviewQueueCard provenance and polish", () => {
 
     // No extra agents.list fetch needed when requestedByAgent is already provided
     expect(api.listAgents).not.toHaveBeenCalled();
+  });
+
+  it("preserves destructive warning and expiry timestamp on /apps/review while omitting the generic Runs once hint", async () => {
+    const item = makeItem({ riskLevel: "destructive" });
+    api.listActionRequests.mockResolvedValue({ actionRequests: [item] });
+    api.listInteractions.mockResolvedValue([
+      makeInteraction({
+        risk: "destructive",
+        expiresAt: "2027-01-10T18:00:00.000Z",
+      }),
+    ]);
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ReviewQueueCard layout="decisions" />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[aria-busy="true"]')).toBeNull();
+      expect(container.querySelector('[data-review-tool-action-body]')).not.toBeNull();
+    });
+
+    expect(container.textContent).toContain("Destructive action");
+    expect(container.textContent).toContain("Expires");
+    expect(container.textContent).not.toContain("Runs once when you allow it");
+    expect(container.querySelector('[data-needs-you-panel]')).toBeNull();
   });
 
   it("renders fallback decision cards with full provenance and graceful fallbacks when optional fields are missing", async () => {
