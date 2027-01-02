@@ -6,14 +6,18 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
-/** Interaction receipts keep their typed payload; they never become editable comments. */
-export function queuedInteractionId(payload: unknown): string | null {
+function resolvedInteractionId(payload: unknown): string | null {
   const p = record(payload);
-  return p.mutation === "interaction" && typeof p.interactionId === "string"
+  return typeof p.interactionId === "string"
     && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(p.interactionId)
     && ["accepted", "answered", "rejected"].includes(String(p.interactionStatus))
     && p.externalChatContinuation !== true
     ? p.interactionId : null;
+}
+
+/** Interaction receipts keep their typed payload; they never become editable comments. */
+export function queuedInteractionId(payload: unknown): string | null {
+  return record(payload).mutation === "interaction" ? resolvedInteractionId(payload) : null;
 }
 
 /**
@@ -95,7 +99,7 @@ export type QueuedInteractionResponse = NonNullable<Awaited<ReturnType<typeof re
 export async function isVerifiedDependencyInteractionResponse(db: Pick<Db, "select">, input: {
   companyId: string; issueId: string; agentId: string; context: unknown;
 }): Promise<boolean> {
-  const id = queuedInteractionId(input.context);
+  const id = resolvedInteractionId(input.context);
   if (!id) return false;
   const context = record(input.context);
   const [interaction] = await db.select({ status: issueThreadInteractions.status, kind: issueThreadInteractions.kind,

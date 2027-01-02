@@ -96,6 +96,35 @@ describe("wake context", () => {
     },
   );
 
+  it.each(["accepted", "rejected"])(
+    "recognizes %s confirmation continuations without a mutation marker",
+    (interactionStatus) => {
+      for (const interactionKind of ["request_confirmation", "request_checkbox_confirmation"]) {
+        expect(isResolvedInteractionContinuationWakeContext({
+          interactionId: "interaction-1",
+          interactionKind,
+          interactionStatus,
+          wakeReason: "issue_commented",
+        })).toBe(true);
+        expect(isResolvedInteractionContinuationWakeContext({
+          interactionId: "interaction-1",
+          interactionKind,
+          interactionStatus,
+          dependencyBlockedInteraction: true,
+          retryReason: "workspace_busy",
+          wakeReason: "workspace_busy_retry",
+        })).toBe(true);
+      }
+      // Other interaction kinds still need the mutation marker.
+      expect(isResolvedInteractionContinuationWakeContext({
+        interactionId: "interaction-1",
+        interactionKind: "ask_user_questions",
+        interactionStatus,
+        wakeReason: "issue_commented",
+      })).toBe(false);
+    },
+  );
+
   it.each(["accepted", "answered", "cancelled", "rejected"])(
     "recognizes %s infrastructure continuations and rejects incomplete contexts",
     (interactionStatus) => {

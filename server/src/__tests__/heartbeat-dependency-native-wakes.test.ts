@@ -692,7 +692,7 @@ describeEmbeddedPostgres("heartbeat dependency-aware native wakes", () => {
         result: response === "pending" ? null : confirmation ? { version: 1, outcome: response }
           : { version: 1, answers: [{ questionId: "access", optionIds: ["ready"] }] },
       }).returning();
-      const context = { issueId, mutation: "interaction", interactionId: response === "missing" ? randomUUID() : interaction.id,
+      const context = { issueId, interactionId: response === "missing" ? randomUUID() : interaction.id,
         interactionKind: interaction.kind, interactionStatus: status, wakeReason: "issue_commented" };
       const resourceWait = response === "workspace_wait" || response === "workspace_wait_changed";
       let deferredSourceId: string | null = null;
@@ -712,7 +712,8 @@ describeEmbeddedPostgres("heartbeat dependency-aware native wakes", () => {
         },
       }) : heartbeat;
       const wake = await service.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
-        payload: context, contextSnapshot: context, requestedByActorType: "user", requestedByActorId: "responsible-user" });
+        payload: { ...context, mutation: "interaction" }, contextSnapshot: context,
+        requestedByActorType: "user", requestedByActorId: "responsible-user" });
       let dispatchedRunId = wake?.id;
       if (resourceWait) {
         expect(wake).not.toBeNull();

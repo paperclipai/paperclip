@@ -227,10 +227,16 @@ export function isResolvedInteractionContinuationWakeContext(contextSnapshot: un
   const mutation = readNonEmptyString(context.mutation);
   const wakeReason = readNonEmptyString(context.wakeReason);
   const retryReason = readNonEmptyString(context.retryReason);
+  // Confirmation answers reach the run context without the mutation marker
+  // other interaction receipts carry. They are still resolved-interaction
+  // continuations, so the final ownership checks must apply to them too.
+  const confirmationContinuation = context.interactionKind === "request_confirmation"
+    || context.interactionKind === "request_checkbox_confirmation";
+  const interactionContinuation = mutation === "interaction" || confirmationContinuation;
   return (
-    (mutation === "interaction" && wakeReason === "issue_commented") ||
-    (mutation === "interaction" && isPreparationWaitRetryReason(retryReason)) ||
-    (mutation === "interaction" && context.dependencyBlockedInteraction === true && retryReason !== null
+    (interactionContinuation && wakeReason === "issue_commented") ||
+    (interactionContinuation && isPreparationWaitRetryReason(retryReason)) ||
+    (interactionContinuation && context.dependencyBlockedInteraction === true && retryReason !== null
       && RESOLVED_INTERACTION_RESOURCE_WAIT_REASONS.has(retryReason)) ||
     wakeReason === INTERACTION_CONTINUATION_INFRA_WAKE_REASON ||
     retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON
