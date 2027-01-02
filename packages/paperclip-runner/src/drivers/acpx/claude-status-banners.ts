@@ -21,6 +21,8 @@ export interface ClaudeStatusBanner {
 
 export const CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE = "context_window_exhausted" as const;
 
+const MAX_UNPRODUCTIVE_COMPACTIONS = 2;
+
 export interface ClaudeCompactionLoopTrip {
   code: typeof CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE;
   reason: "compaction_loop" | "compaction_failed";
@@ -54,8 +56,9 @@ export function isClaudeContextWindowExhaustedText(text: string): boolean {
  * progress settles an active compaction.
  */
 export function createClaudeCompactionTracker(options?: { maxUnproductiveCompactions?: number }) {
-  const maxUnproductive = Math.max(2, options?.maxUnproductiveCompactions ?? 2);
+  const maxUnproductive = Math.max(MAX_UNPRODUCTIVE_COMPACTIONS, options?.maxUnproductiveCompactions ?? MAX_UNPRODUCTIVE_COMPACTIONS);
   let compactionsWithoutProgress = 0;
+  let compactionFailuresInARow = 0;
   let compactionInFlight = false;
   let noticeSequence = 0;
   let tripped: ClaudeCompactionLoopTrip | null = null;
@@ -63,12 +66,14 @@ export function createClaudeCompactionTracker(options?: { maxUnproductiveCompact
   return {
     beginTurn(): void {
       compactionsWithoutProgress = 0;
+      compactionFailuresInARow = 0;
       compactionInFlight = false;
       tripped = null;
     },
     observeProgress(): void {
       compactionInFlight = false;
       compactionsWithoutProgress = 0;
+      compactionFailuresInARow = 0;
     },
     observeBanner(banner: ClaudeStatusBanner): ClaudeCompactionBannerObservation {
       if (banner.category !== "context_compaction") {
@@ -97,10 +102,13 @@ export function createClaudeCompactionTracker(options?: { maxUnproductiveCompact
       }
       if (noticeSequence === 0) noticeSequence = 1;
       compactionInFlight = false;
+      if (banner.phase === "completed") compactionFailuresInARow = 0;
       if (banner.phase === "failed" && !tripped) {
-        if (TRANSIENT_COMPACTION_ABORT_RE.test(banner.summary)) {
+        if (!isClaudeContextWindowExhaustedText(banner.summary)) {
           compactionsWithoutProgress = Math.max(0, compactionsWithoutProgress - 1);
-          return { noticeSequence, trip: null };
+          if (TRANSIENT_COMPACTION_ABORT_RE.test(banner.summary)) return { noticeSequence, trip: null };
+          compactionFailuresInARow += 1;
+          if (compactionFailuresInARow < maxUnproductive) return { noticeSequence, trip: null };
         }
         tripped = {
           code: CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE,

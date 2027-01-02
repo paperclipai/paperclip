@@ -132,6 +132,85 @@ describe("createClaudeCompactionLoopGuard", () => {
   });
 });
 
+describe("Claude compaction failures", () => {
+  const banner = (text: string) => classifyClaudeStatusBanner(text, null)!;
+  const running = banner("Compacting...");
+  const completed = banner("\n\nCompacting completed.");
+  const unexplained = banner("\n\nCompacting failed: summarization produced empty response");
+
+  it("lets the turn continue and retry after one unexplained failure", () => {
+    const guard = createClaudeCompactionLoopGuard();
+    expect(guard.observeBanner(running)).toBeNull();
+    expect(guard.observeBanner(unexplained)).toBeNull();
+    expect(guard.observeBanner(running)).toBeNull();
+    expect(guard.observeBanner(completed)).toBeNull();
+    expect(guard.tripped).toBeNull();
+  });
+
+  it("trips on the second unexplained failure in a row", () => {
+    const guard = createClaudeCompactionLoopGuard();
+    expect(guard.observeBanner(running)).toBeNull();
+    expect(guard.observeBanner(unexplained)).toBeNull();
+    expect(guard.observeBanner(running)).toBeNull();
+    expect(guard.observeBanner(unexplained)).toMatchObject({
+      reason: "compaction_failed",
+      code: "context_window_exhausted",
+      detail: "summarization produced empty response",
+    });
+  });
+
+  it("keeps the failure count across a transient failure", () => {
+    const guard = createClaudeCompactionLoopGuard();
+    guard.observeBanner(running);
+    guard.observeBanner(unexplained);
+    guard.observeBanner(running);
+    guard.observeBanner(banner("\n\nCompacting failed: API Error: 529 Overloaded"));
+    guard.observeBanner(running);
+    expect(guard.observeBanner(unexplained)).toMatchObject({ reason: "compaction_failed" });
+  });
+
+  it("restarts the failure count after progress", () => {
+    const guard = createClaudeCompactionLoopGuard();
+    guard.observeBanner(running);
+    guard.observeBanner(unexplained);
+    guard.observeBanner(running);
+    guard.observeProgress();
+    guard.observeBanner(running);
+    expect(guard.observeBanner(unexplained)).toBeNull();
+  });
+
+  it("restarts the failure count on a completed compaction", () => {
+    const tracker = createClaudeCompactionTracker({ maxUnproductiveCompactions: 3 });
+    tracker.observeBanner(running);
+    tracker.observeBanner(unexplained);
+    tracker.observeBanner(running);
+    tracker.observeBanner(unexplained);
+    tracker.observeBanner(running);
+    tracker.observeBanner(completed);
+    tracker.observeBanner(running);
+    expect(tracker.observeBanner(unexplained).trip).toBeNull();
+  });
+
+  it("restarts the failure count on a new turn", () => {
+    const tracker = createClaudeCompactionTracker();
+    tracker.observeBanner(running);
+    tracker.observeBanner(unexplained);
+    tracker.beginTurn();
+    tracker.observeBanner(running);
+    expect(tracker.observeBanner(unexplained).trip).toBeNull();
+  });
+
+  it.each([
+    "Conversation too long. Press esc twice to go up a few messages and try again.",
+    "Prompt is too long",
+    "context window is full",
+  ])("trips at once when the failure names a full window: %s", (reason) => {
+    const guard = createClaudeCompactionLoopGuard();
+    guard.observeBanner(running);
+    expect(guard.observeBanner(banner(`\n\nCompacting failed: ${reason}`))).toMatchObject({ reason: "compaction_failed" });
+  });
+});
+
 describe("isClaudeContextWindowExhaustedText", () => {
   it("matches provider context-window overflow diagnostics", () => {
     expect(isClaudeContextWindowExhaustedText("Prompt is too long")).toBe(true);

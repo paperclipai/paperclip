@@ -399,14 +399,18 @@ const classifyClaudeOutputSafetyNotice: NonNullable<AcpxEngineExecutorOptions["c
 const CLAUDE_TRANSIENT_COMPACTION_ABORT_RE =
   /\b(?:aborted|cancel(?:led|ed)|interrupted|connection|network|timeout|econnreset|overloaded|rate[- ]?limit|too many requests|429|502|503|504|529|service unavailable|temporarily unavailable|try again)\b/i;
 
+const CLAUDE_MAX_UNPRODUCTIVE_COMPACTIONS = 2;
+
 export function createClaudeAcpCompactionLoopGuard(): NonNullable<AcpxEngineExecutorOptions["createCompactionLoopGuard"]> extends () => infer R ? R : never {
   let compactionsWithoutProgress = 0;
+  let compactionFailuresInARow = 0;
   let compactionInFlight = false;
   return {
     observeEvent(event) {
       if (event.type === "tool_call") {
         compactionInFlight = false;
         compactionsWithoutProgress = 0;
+        compactionFailuresInARow = 0;
         return null;
       }
       if (event.type !== "text_delta" || event.stream === "thought") return null;
@@ -416,7 +420,7 @@ export function createClaudeAcpCompactionLoopGuard(): NonNullable<AcpxEngineExec
         if (compactionInFlight) return null;
         compactionInFlight = true;
         compactionsWithoutProgress += 1;
-        if (compactionsWithoutProgress >= 2) {
+        if (compactionsWithoutProgress >= CLAUDE_MAX_UNPRODUCTIVE_COMPACTIONS) {
           return {
             code: "context_window_exhausted",
             message:
@@ -428,14 +432,17 @@ export function createClaudeAcpCompactionLoopGuard(): NonNullable<AcpxEngineExec
       }
       if (!messageId && trimmed === "Compacting completed.") {
         compactionInFlight = false;
+        compactionFailuresInARow = 0;
         return null;
       }
       if (!messageId && trimmed.startsWith("Compacting failed")) {
         compactionInFlight = false;
         const detail = trimmed.slice("Compacting failed".length).replace(/^[:.]\s*/, "");
-        if (CLAUDE_TRANSIENT_COMPACTION_ABORT_RE.test(detail)) {
+        if (!isClaudeContextWindowExhaustedText(detail)) {
           compactionsWithoutProgress = Math.max(0, compactionsWithoutProgress - 1);
-          return null;
+          if (CLAUDE_TRANSIENT_COMPACTION_ABORT_RE.test(detail)) return null;
+          compactionFailuresInARow += 1;
+          if (compactionFailuresInARow < CLAUDE_MAX_UNPRODUCTIVE_COMPACTIONS) return null;
         }
         return {
           code: "context_window_exhausted",
@@ -447,6 +454,7 @@ export function createClaudeAcpCompactionLoopGuard(): NonNullable<AcpxEngineExec
       if (trimmed.length > 0) {
         compactionInFlight = false;
         compactionsWithoutProgress = 0;
+        compactionFailuresInARow = 0;
       }
       return null;
     },
