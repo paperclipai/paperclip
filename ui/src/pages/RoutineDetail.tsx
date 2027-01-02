@@ -14,7 +14,7 @@ import { PageSkeleton } from "@/components/PageSkeleton";
 import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { RoutineHistoryTab } from "@/components/RoutineHistoryTab";
 import { RoutineRunVariablesDialog, type RoutineRunDialogSubmitData } from "@/components/RoutineRunVariablesDialog";
-import { RoutineEditDialog, type RoutineFormDraft } from "@/components/routine-page/RoutineEditDialog";
+import { RoutineEditDialog, type RoutineEditFocus, type RoutineFormDraft } from "@/components/routine-page/RoutineEditDialog";
 import type { RoutineAgentRunSettingsChange } from "@/components/routine-page/RoutineAgentRunSettingsPicker";
 import {
   RoutinePage,
@@ -94,6 +94,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   const options = useRoutineFormOptions(companyId, {
     includeSecrets: editOpen || view === "history",
   });
+  const [editFocus, setEditFocus] = useState<RoutineEditFocus | undefined>(undefined);
   const [editInitial, setEditInitial] = useState<RoutineFormDraft | null>(null);
   const [saveConflict, setSaveConflict] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -372,7 +373,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     return links.responsibilities.find((entry) => entry.via === "direct")?.id ?? "";
   }, [companyId, options.responsibilitiesOn, queryClient, routineId, userId]);
 
-  const openEdit = useCallback(async () => {
+  const openEdit = useCallback(async (focus?: RoutineEditFocus) => {
     const current = routineRef.current;
     if (!current) return;
     let responsibilityId = "";
@@ -389,6 +390,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     setSaveConflict(false);
     setSaveError(null);
     setRemovedWebhooks([]);
+    setEditFocus(focus);
     setEditOpen(true);
   }, [loadDirectResponsibility, toastError]);
 
@@ -766,6 +768,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
           onRemoveWebhook={(trigger) => removeWebhook.mutate(trigger)}
           removedWebhooks={removedWebhooks}
           onRestoreWebhook={(trigger) => restoreWebhook.mutate(trigger)}
+          initialFocus={editFocus}
         >
           {editOpen ? webhookDialog : null}
         </RoutineEditDialog>
