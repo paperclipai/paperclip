@@ -139,6 +139,10 @@ function stripGitHubCommentCodeSpans(body: string): string {
           fenceListIndent = null;
           fenceQuoted = false;
         }
+        // A blank line consumed as fence content still separates the text
+        // around the fence: when the fence ends, the next line starts in a
+        // blank context where deep indentation is code again.
+        if (scanned.trim() === "") blankContext = true;
         continue;
       }
     }

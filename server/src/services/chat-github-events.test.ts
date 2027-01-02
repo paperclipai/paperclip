@@ -120,6 +120,10 @@ describe("explicit GitHub mentions", () => {
     // continuation lines, so an unquoted line is outside content.
     expect(githubBodyMentionsBot("> ~~~\n@maya example\n> ~~~", "maya[bot]")).toBe(true);
     expect(githubBodyMentionsBot("> ~~~\n> log\n\n@maya please help", "maya[bot]")).toBe(true);
+    // A blank line consumed inside the quote's fence still separates the
+    // text around it: the indented line that ends the blockquote renders
+    // as an indented code block on GitHub, not as a prose mention.
+    expect(githubBodyMentionsBot("> prose\n> ~~~\n> log\n\n    @maya", "maya[bot]")).toBe(false);
     // A blank line does not by itself end the blockquote; quoted content on
     // the following line stays inside the fence.
     expect(githubBodyMentionsBot("> ~~~\n> a\n\n> @maya\n> ~~~", "maya[bot]")).toBe(false);
