@@ -67,6 +67,12 @@ describe("document text projection", () => {
     expect(projectMarkdownToText(markdown).text).toBe("Map, notes (draft)");
   });
 
+  it("treats a quote at the start of a destination as part of the address", () => {
+    const markdown = "[Guide]( 'guide) today.";
+    expect(projectMarkdownToText(markdown).text).toBe("Guide today.");
+    expect(selectorFor(markdown, "Guide today").position.markdownStart).toBe(1);
+  });
+
   it("ignores parentheses inside angle-bracket destinations and quoted titles", () => {
     const markdown = '[Guide]( <docs/part(> "Chapter (one") and [index](index.md).';
 

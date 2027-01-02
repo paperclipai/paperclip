@@ -282,7 +282,7 @@ function findInlineLinkEnd(text: string, start: number): number {
       if (char === delimiter) delimiter = "";
     } else if (char === "<" && index === start) {
       delimiter = ">";
-    } else if ((char === '"' || char === "'") && /\s/.test(text[index - 1] ?? "")) {
+    } else if (index > start && (char === '"' || char === "'") && /\s/.test(text[index - 1] ?? "")) {
       delimiter = char;
     } else if (char === "(") {
       depth += 1;
