@@ -6,7 +6,9 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
   agents,
+  authUsers,
   companies,
+  companyMemberships,
   createDb,
   heartbeatRuns,
   issueCreateIdempotencyKeys,
@@ -50,6 +52,8 @@ describeEmbeddedPostgres("issue create deduplication routes", () => {
     await db.delete(issues);
     await db.delete(heartbeatRuns);
     await db.delete(agents);
+    await db.delete(companyMemberships);
+    await db.delete(authUsers);
     await db.delete(companies);
   });
 
@@ -65,6 +69,85 @@ describeEmbeddedPostgres("issue create deduplication routes", () => {
     app.use(errorHandler);
     return app;
   }
+
+  function createAppAs(actor: Express.Request["actor"]) {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = actor;
+      next();
+    });
+    app.use("/api", issueRoutes(db, {} as any));
+    app.use(errorHandler);
+    return app;
+  }
+
+  async function seedPrivateSibling() {
+    const companyId = await seedCompany();
+    const ownerId = `owner-${randomUUID()}`;
+    const memberId = `member-${randomUUID()}`;
+    const now = new Date();
+    await db.insert(authUsers).values([ownerId, memberId].map((id) => ({
+      id,
+      name: id,
+      email: `${id}@example.test`,
+      createdAt: now,
+      updatedAt: now,
+    })));
+    await db.insert(companyMemberships).values([ownerId, memberId].map((principalId) => ({
+      companyId,
+      principalType: "user",
+      principalId,
+      status: "active",
+      membershipRole: principalId === ownerId ? "owner" : "operator",
+    })));
+    const parent = await seedParent(companyId);
+    const privateId = randomUUID();
+    const [privateSibling] = await db.insert(issues).values({
+      id: privateId,
+      companyId,
+      parentId: parent.id,
+      title: "Rotate signing keys",
+      status: "todo",
+      priority: "medium",
+      visibility: "private",
+      privacyRootIssueId: privateId,
+      createdByUserId: ownerId,
+      responsibleUserId: ownerId,
+    }).returning();
+    await db.insert(issueCreateIdempotencyKeys).values({
+      companyId,
+      idempotencyKey: "owner-run:rotate-keys",
+      issueId: privateSibling.id,
+    });
+    const member: Express.Request["actor"] = {
+      type: "board",
+      userId: memberId,
+      companyIds: [companyId],
+      source: "session",
+      isInstanceAdmin: false,
+    };
+    return { companyId, parent, privateSibling, member };
+  }
+
+  it("does not reuse a matching sibling the actor cannot read", async () => {
+    const { companyId, parent, privateSibling, member } = await seedPrivateSibling();
+    const app = createAppAs(member);
+
+    const responses = [
+      await request(app)
+        .post(`/api/companies/${companyId}/issues`)
+        .send({ parentId: parent.id, title: "Rotate signing keys" }),
+      await request(app)
+        .post(`/api/companies/${companyId}/issues`)
+        .send({ parentId: parent.id, title: "Unrelated", idempotencyKey: "owner-run:rotate-keys" }),
+    ];
+
+    for (const res of responses) {
+      expect(res.status).toBe(403);
+      expect(JSON.stringify(res.body)).not.toContain(privateSibling.id);
+    }
+  });
 
   async function seedCompany() {
     const companyId = randomUUID();
