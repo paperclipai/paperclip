@@ -104,6 +104,53 @@ describe("claude_local failure classification precedence", () => {
     expect(result.errorCode).toBe("model_not_found");
   });
 
+  it("does not classify error_during_execution runs as model_not_found from tool_result stdout", async () => {
+    const toolResultLine = JSON.stringify({
+      type: "user",
+      session_id: "claude-session-1",
+      message: {
+        role: "user",
+        content: [{ type: "tool_result", content: POISONED_TOOL_OUTPUT }],
+      },
+    });
+    const proc = buildProcResult({
+      is_error: true,
+      subtype: "error_during_execution",
+      result: "Script failed during verification",
+    });
+    proc.stdout = [toolResultLine, proc.stdout].join("\n");
+    mockExecutionResult(proc);
+
+    const result = await execute(buildContext() as never);
+
+    expect(result.errorCode).not.toBe("model_not_found");
+    expect(result.errorCode).toBeNull();
+  });
+
+  it("does not classify unparsed fallback runs as model_not_found from raw stdout", async () => {
+    const toolResultLine = JSON.stringify({
+      type: "user",
+      session_id: "claude-session-1",
+      message: {
+        role: "user",
+        content: [{ type: "tool_result", content: POISONED_TOOL_OUTPUT }],
+      },
+    });
+    mockExecutionResult({
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      stdout: toolResultLine,
+      stderr: "",
+      pid: 321,
+      startedAt: new Date().toISOString(),
+    });
+
+    const result = await execute(buildContext() as never);
+
+    expect(result.errorCode).toBeNull();
+  });
+
   it.each([
     "The page says login required for guests.",
     "Login test: authentication failed, the bearer token is invalid as expected.",

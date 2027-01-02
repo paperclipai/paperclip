@@ -164,6 +164,47 @@ describe("isClaudeModelNotFoundError", () => {
       errorMessage: "API Error: 503 service unavailable",
     })).toBe(false);
   });
+
+  it("ignores stdout tool output, successful result prose, and cross-line stderr noise", () => {
+    expect(isClaudeModelNotFoundError({
+      parsed: {
+        is_error: true,
+        subtype: "error_during_execution",
+        result: "Command exited with status 1",
+      },
+      stdout: JSON.stringify({
+        type: "user",
+        message: { content: [{ type: "tool_result", content: "errorCode: model_not_found" }] },
+      }),
+      stderr: "",
+    })).toBe(false);
+
+    expect(isClaudeModelNotFoundError({
+      parsed: null,
+      stdout: 'execute.ts:1107: isClaudeModelNotFoundError ? "model_not_found"',
+      stderr: "",
+      errorMessage: "Claude exited with code 1",
+    })).toBe(false);
+
+    expect(isClaudeModelNotFoundError({
+      parsed: {
+        is_error: false,
+        subtype: "success",
+        result: "The source checks for model_not_found on failed runs.",
+      },
+    })).toBe(false);
+
+    expect(isClaudeModelNotFoundError({
+      parsed: {
+        is_error: true,
+        error: "unknown_model",
+      },
+    })).toBe(true);
+
+    expect(isClaudeModelNotFoundError({
+      stderr: "HTTP 404 from webhook\nunknown error occurred",
+    })).toBe(false);
+  });
 });
 
 describe("isClaudeTransientUpstreamError", () => {
