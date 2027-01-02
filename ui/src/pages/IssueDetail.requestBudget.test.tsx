@@ -810,7 +810,7 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     await settleUi(6);
     expect(container.textContent).toContain(comments[0].body);
     expect(container.textContent).toContain(comments[1].body);
-    expect(container.querySelector(`#comment-${comments[0].id} [data-testid="task-chat-bubble-actions"]`)).toBeNull();
+    expect(container.querySelector(`#comment-${comments[0].id} button[aria-label="Copy message"]`)).toBeNull();
     expect(container.querySelector(`#comment-${comments[1].id} [data-testid="task-chat-agent-identity"]`)).toBeNull();
     expect(requests.filter(request => request.includes("/runs?runIds="))).toEqual([]);
   });

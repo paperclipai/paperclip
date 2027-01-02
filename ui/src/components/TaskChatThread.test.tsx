@@ -377,6 +377,27 @@ describe.each(["legacy", "native"] as const)("historical %s system status", (run
     expect(container.textContent).toContain("I couldn't reach the GitHub MCP server.");
   });
 
+  it("offers delete on a stored agent comment only when the host allows it", () => {
+    const onDeleteComment = vi.fn();
+    const props = {
+      issueStatus: "in_progress" as const,
+      comments: [comment("agent-comment", "Agent output to remove")],
+      linkedRuns: [],
+      onAdd: async () => {},
+      onDeleteComment,
+    };
+    render(<TaskChatThread {...props} />);
+    expect(container.querySelector("button[aria-label='Delete comment']")).toBeNull();
+    render(<TaskChatThread {...props} canDeleteAgentComments />);
+    const trigger = container.querySelector<HTMLButtonElement>("button[aria-label='Delete comment']");
+    expect(trigger).not.toBeNull();
+    flushSync(() => trigger!.click());
+    const confirm = Array.from(document.body.querySelectorAll("button"))
+      .find((button) => button.textContent === "Delete comment");
+    flushSync(() => confirm!.click());
+    expect(onDeleteComment).toHaveBeenCalledWith("agent-comment");
+  });
+
   it("replaces old failure and wait notices when a new attempt succeeds, regardless of fetch order", () => {
     setTranscript("old");
     const notice = { ...comment("notice", "Old recovery details."), authorType: "system" as const,
@@ -9421,6 +9442,24 @@ describe("fast-response causal ordering and queued-tray visibility", () => {
       agentMap: new Map([[run.agentId, { id: run.agentId, name: run.agentName } as Agent]]) };
     return { run, linked, prompt, receipt, answer, props };
   }
+
+  it.each([true, false])("offers delete on every stored comment in a grouped reply (streamlined=%s)", (streamlined) => {
+    streamlinedState.enabled = streamlined;
+    const { linked, prompt, receipt, answer, props } = exchange();
+    const onDeleteComment = vi.fn();
+    render(<TaskChatThread {...props} comments={[prompt, receipt, answer]} linkedRuns={[linked]}
+      onDeleteComment={onDeleteComment} canDeleteAgentComments />);
+    expect(container.querySelectorAll("button[aria-label='Copy message']")).toHaveLength(1);
+    for (const id of [receipt.id, answer.id]) {
+      const trigger = container.querySelector<HTMLButtonElement>(`#comment-${id} button[aria-label='Delete comment']`);
+      expect(trigger, id).not.toBeNull();
+      flushSync(() => trigger!.click());
+      const confirm = Array.from(document.body.querySelectorAll("button"))
+        .find((button) => button.textContent === "Delete comment");
+      flushSync(() => confirm!.click());
+      expect(onDeleteComment).toHaveBeenLastCalledWith(id);
+    }
+  });
 
   it.each([true, false])("continues the fast reply through streaming, save and reload with activity last (streamlined=%s)", async (streamlined) => {
     streamlinedState.enabled = streamlined;

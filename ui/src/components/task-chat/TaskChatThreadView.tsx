@@ -427,7 +427,7 @@ function renderItem(
           // message between parents. Mounting must never replay a fade.
           animateEntry={false}
           actions={
-            item.attachedTurn?.standaloneHeader
+            item.hasContinuation || item.attachedTurn?.standaloneHeader
               ? actions
               : item.attachedTurn
                 ? undefined
