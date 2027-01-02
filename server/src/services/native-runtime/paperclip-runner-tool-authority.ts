@@ -1972,12 +1972,17 @@ export class PaperclipRunnerToolAuthority {
     if (!apiUrl) throw new Error("Paperclip API origin is unavailable");
     const token = this.#apiToken(bound);
     if (!token) throw new Error("Paperclip run authentication is unavailable");
+    let dispatchAttempted = false;
     const execute = async (callKey?: string, current?: CallApiBoundContext) => {
       current ??= await this.#boundContext();
       assertAvailable();
       let unchangedSinceBind: CallApiBoundContext | undefined = input.files?.length ? undefined : current;
       const result = await executeRunnerApi(input, { ...context, workMode: current.issue.workMode }, {
         apiUrl, token, callKey,
+        fetch: (...args) => {
+          dispatchAttempted = true;
+          return globalThis.fetch(...args);
+        },
         beforeDispatch: async () => {
           const fresh = unchangedSinceBind ?? await this.#boundContext();
           unchangedSinceBind = undefined;
@@ -2000,6 +2005,7 @@ export class PaperclipRunnerToolAuthority {
     // outcome rather than replaying a possibly committed external mutation.
     const key = toolCallKey(callId);
     const digest = toolInputDigest(input);
+    const reservationId = randomUUID();
     const prior = await this.db.transaction(async (tx) => {
       const locked = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
       const resultJson = record(locked.run.resultJson);
@@ -2017,12 +2023,35 @@ export class PaperclipRunnerToolAuthority {
       // pending receipt; that would make its callId report an unknown outcome.
       assertRunnerApiDispatchable(operation, input, record(value));
       if (Object.keys(receipts).length >= 512) throw badRequest("Run API mutation limit reached");
-      receipts[key] = { digest, operationId: operation.operationId, state: "pending" };
+      receipts[key] = { digest, operationId: operation.operationId, state: "pending", reservationId };
       await tx.update(heartbeatRuns).set(attentionNeutralRunUpdate({ resultJson: { ...resultJson, apiToolReceipts: receipts } })).where(eq(heartbeatRuns.id, this.binding.runId));
       return null;
     });
     if (prior) return prior.result;
-    const result = await execute(key);
+    let result: Awaited<ReturnType<typeof execute>>;
+    try {
+      result = await execute(key);
+    } catch (error) {
+      // A refusal before fetch was invoked cannot have applied a mutation.
+      // Release only this invocation's reservation. Any ambiguity after
+      // transport starts, a crash, or a failed settlement preserves the fence.
+      if (!dispatchAttempted) {
+        await this.db.transaction(async (tx) => {
+          const [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, this.binding.runId)).for("no key update");
+          if (!run) return;
+          const resultJson = record(run.resultJson);
+          const receipts = record(resultJson.apiToolReceipts);
+          const receipt = record(receipts[key]);
+          if (receipt.state !== "pending" || receipt.digest !== digest || receipt.operationId !== operation.operationId ||
+              receipt.reservationId !== reservationId) return;
+          delete receipts[key];
+          await tx.update(heartbeatRuns).set(attentionNeutralRunUpdate({ resultJson: { ...resultJson, apiToolReceipts: receipts } })).where(eq(heartbeatRuns.id, this.binding.runId));
+        }).catch(() => {
+          logger.warn({ runId: this.binding.runId }, "could not release unsent runner API receipt");
+        });
+      }
+      throw error;
+    }
     const storedResult = provider
       ? { encryptedResult: (await provider.createSecret({ value: JSON.stringify(result) })).material }
       : { result };
