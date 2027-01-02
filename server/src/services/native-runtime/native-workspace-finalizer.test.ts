@@ -928,6 +928,17 @@ describe("native workspace finalization recovery", () => {
         taskLease: { environmentId, driverKey: "portable", providerLeaseId: "executed-expired-task" },
       });
 
+    // Two unsuperseded dispatched expired leases for the same run fail closed rather than guessing.
+    const [conflictingDispatched] = await db.insert(environmentLeases).values({
+      companyId, environmentId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
+      status: "expired", provider: "plugin:fixture:portable", providerLeaseId: "second-dispatched-expired-task",
+      createdAt: new Date(Date.now() - 1_000),
+      metadata: { pluginId, agentId, driverKey: "portable", runnerTaskLease: true, runnerTaskDispatched: true },
+    }).returning();
+    await expect(pluginWorkspaces.resolvePluginWorkspaceFinalization(db, workspace, { runId, agentId }))
+      .rejects.toThrow("Workspace Launcher placement is ambiguous");
+    await db.delete(environmentLeases).where(eq(environmentLeases.id, conflictingDispatched.id));
+
     // An active lease still takes precedence over expired history, and >1 active leases still fail closed.
     const [activeOne] = await db.insert(environmentLeases).values({
       companyId, environmentId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
@@ -1042,8 +1053,10 @@ describe("native workspace finalization recovery", () => {
     "transport",
     "worker_exited",
     "legacy_running_then_timeout",
+    "legacy_running_then_provider_error",
+    "branch_mismatch_after_completed_save",
   ] as const)(
-    "preserves the original lease-less operationId on retry when a prior save had an uncertain outcome (%s)",
+    "preserves the original lease-less operationId on retry when a prior save completed or had an uncertain outcome (%s)",
     async (uncertainMode) => {
       const pluginId = randomUUID(), environmentId = randomUUID(), workspaceId = randomUUID();
       const binding = {
@@ -1089,8 +1102,10 @@ describe("native workspace finalization recovery", () => {
         }),
       ).rejects.toThrow();
 
-      const causeKind = uncertainMode === "legacy_running_then_timeout" ? "timeout" : uncertainMode;
-      if (uncertainMode === "legacy_running_then_timeout") {
+      if (
+        uncertainMode === "legacy_running_then_timeout" ||
+        uncertainMode === "legacy_running_then_provider_error"
+      ) {
         await db.insert(workspaceOperations).values({
           companyId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
           phase: "workspace_finalize", status: "running",
@@ -1098,15 +1113,26 @@ describe("native workspace finalization recovery", () => {
           metadata: {},
         });
       }
+      const recordedCause =
+        uncertainMode === "branch_mismatch_after_completed_save"
+          ? "plugin_workspace_branch_mismatch"
+          : uncertainMode === "legacy_running_then_provider_error"
+            ? "plugin_workspace_inspection_failed: kind=provider reason=remote_incomplete"
+            : `plugin_workspace_inspection_failed: kind=${
+                uncertainMode === "legacy_running_then_timeout" ? "timeout" : uncertainMode
+              }`;
       await db.insert(workspaceOperations).values({
         companyId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
         phase: "workspace_finalize", status: "failed",
-        stderrExcerpt: "plugin_workspace_inspection_failed\n",
+        stderrExcerpt:
+          uncertainMode === "branch_mismatch_after_completed_save"
+            ? "plugin_workspace_branch_mismatch\n"
+            : "plugin_workspace_inspection_failed\n",
         metadata: {
           owningService: "native_workspace_finalizer",
           workspaceSync: {
             code: "workspace_sync_out_failed",
-            cause: `plugin_workspace_inspection_failed: kind=${causeKind}`,
+            cause: recordedCause,
           },
         },
       });

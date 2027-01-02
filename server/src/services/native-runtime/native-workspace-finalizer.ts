@@ -45,35 +45,29 @@ function readString(value: unknown) {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
-const DEFINITIVE_PROVIDER_WORKSPACE_FAILURE_CAUSES = new Set([
-  "plugin_workspace_branch_mismatch",
-  "plugin_workspace_owner_mismatch",
-]);
+function isFailedBeforeSaveCommitCause(cause: string | null): boolean {
+  return Boolean(
+    cause &&
+      /^plugin_workspace_inspection_failed: kind=(?:provider(?:\s+reason=[a-z_]+)?|worker_unavailable)$/.test(
+        cause,
+      ),
+  );
+}
 
 function canSafelyResolveMissingFinalizationTaskLease(input: {
   priorOperations: Array<{ status: string; metadata?: Record<string, unknown> | null }>;
   coordinatorFailureDetail: unknown;
 }): boolean {
-  const latest = input.priorOperations[0];
-  if (!latest) return true;
-  if (latest.status !== "failed") return false;
-  const operationCause = readString(record(record(latest.metadata).workspaceSync).cause);
-  const coordinatorCause =
-    input.priorOperations.length === 1
-      ? readString(record(input.coordinatorFailureDetail).failureCause)
-      : null;
-  const cause = operationCause ?? coordinatorCause;
-  if (!cause) return false;
-  if (
-    DEFINITIVE_PROVIDER_WORKSPACE_FAILURE_CAUSES.has(cause) ||
-    /^plugin_workspace_inspection_failed: kind=provider(?:\s+reason=[a-z_]+)?$/.test(cause)
-  ) {
-    return true;
-  }
-  return (
-    input.priorOperations.length === 1 &&
-    cause === "plugin_workspace_inspection_failed: kind=worker_unavailable"
-  );
+  if (input.priorOperations.length === 0) return true;
+  return input.priorOperations.every((operation, index) => {
+    if (operation.status !== "failed") return false;
+    const operationCause = readString(record(record(operation.metadata).workspaceSync).cause);
+    const coordinatorCause =
+      index === 0 && input.priorOperations.length === 1
+        ? readString(record(input.coordinatorFailureDetail).failureCause)
+        : null;
+    return isFailedBeforeSaveCommitCause(operationCause ?? coordinatorCause);
+  });
 }
 
 function workspaceSyncFailure(
@@ -232,7 +226,7 @@ export async function attemptNativeWorkspaceFinalization(input: {
     eq(workspaceOperations.heartbeatRunId, input.runId),
     eq(workspaceOperations.issueId, bound.issueId),
     eq(workspaceOperations.phase, "workspace_finalize"),
-  )).orderBy(desc(workspaceOperations.createdAt)).limit(2);
+  )).orderBy(desc(workspaceOperations.createdAt));
   const previous = priorOperations[0] ?? null;
 
   const persistedInput = record(
