@@ -12,6 +12,7 @@ import { useCompany } from "../context/CompanyContext";
 import { queryKeys } from "../lib/queryKeys";
 import { ComposerSubmitSetting } from "@/components/ComposerSubmitSetting";
 import { InboxAgentPolicyControl } from "@/components/InboxAgentPolicyControl";
+import { DesktopNotificationsSettings } from "@/components/DesktopNotificationsSettings";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -296,6 +297,7 @@ export function ProfileSettings() {
         <ComposerSubmitSetting />
 
         <InboxAgentPolicyControl companyId={selectedCompanyId} />
+        <DesktopNotificationsSettings />
       </section>
     </div>
   );

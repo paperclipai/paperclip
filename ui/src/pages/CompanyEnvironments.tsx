@@ -67,6 +67,7 @@ import {
 } from "@/components/SecretBindingPicker";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
+import { DESKTOP_NOTIFICATION_NAVIGATE_EVENT } from "@/lib/desktop-notifications";
 import { useToast } from "@/context/ToastContext";
 import { companyEnvironmentsQuery } from "@/lib/company-environments-query";
 import {
@@ -1874,10 +1875,17 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
       event.stopPropagation();
     }
 
+    function handleNotificationNavigate(event: Event) {
+      if (window.confirm(DISCARD_ENVIRONMENT_CHANGES_MESSAGE)) return;
+      event.preventDefault();
+    }
+
     window.addEventListener("beforeunload", handleBeforeUnload);
+    window.addEventListener(DESKTOP_NOTIFICATION_NAVIGATE_EVENT, handleNotificationNavigate);
     document.addEventListener("click", handleDocumentClick, true);
     return () => {
       window.removeEventListener("beforeunload", handleBeforeUnload);
+      window.removeEventListener(DESKTOP_NOTIFICATION_NAVIGATE_EVENT, handleNotificationNavigate);
       document.removeEventListener("click", handleDocumentClick, true);
     };
   }, [environmentHasUnsavedChanges]);
