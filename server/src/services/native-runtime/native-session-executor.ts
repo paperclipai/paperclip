@@ -519,6 +519,14 @@ import {
   execFileBuffered,
 } from "./off-loop-file-work.js";
 import {
+  assertSafeLocalCheckpointTree,
+  assertSafeRemoteCheckpointListing,
+  omitUnsafeRemoteCheckpointEntries,
+  prepareLocalCheckpointRestore,
+  remoteCheckpointSnapshotSanitizeCommand,
+  sanitizeLocalCheckpointTree,
+} from "./remote-checkpoint-archive.js";
+import {
   SSH_PROVIDER_PACK_CACHE_DISCOVER_SCRIPT,
   discoverCachedSshRunner,
   installCachedSshProviderPack,
@@ -22024,114 +22032,126 @@ export async function stageRemoteRunnerDirectory(input: {
   mode: number;
   excludeEntries?: readonly string[];
   signal?: AbortSignal;
+  checkpointRestore?: boolean;
 }): Promise<void> {
   const excludeArgs = archiveExcludeArgs(input.excludeEntries ?? []);
-  if (input.runner.syncIn) {
-    let stagingParent: string | null = null;
-    let sourcePath = input.sourcePath;
-    try {
-      if (excludeArgs.length > 0) {
-        stagingParent = mkdtempSync(join(tmpdir(), "paperclip-runner-restore-"));
-        const stagingRoot = join(stagingParent, "content");
-        const archivePath = join(stagingParent, "stage.tar");
-        mkdirSync(stagingRoot, { mode: 0o700 });
-        const tarEnv = process.platform === "darwin" && process.env.COPYFILE_DISABLE !== "1"
-          ? { ...process.env, COPYFILE_DISABLE: "1" }
-          : process.env;
-        try {
-          await execFileBuffered(
-            "tar",
-            [...excludeArgs, "--no-xattrs", "-cf", archivePath, "-C", input.sourcePath, "."],
-            {
-              maxBuffer: 16 * 1024 * 1024,
-              env: tarEnv,
-            },
-          );
-          await execFileBuffered("tar", ["-xf", archivePath, "-C", stagingRoot], {
-            maxBuffer: 16 * 1024 * 1024,
-          });
-        } finally {
-          rmSync(archivePath, { force: true });
-        }
-        sourcePath = stagingRoot;
-      }
-      const syncOptions = resolveSandboxSyncOptions(
-        await localDirectoryByteSize(sourcePath),
-        CHECKPOINT_SYNC_MS_PER_MIB,
-      );
-      await runRunnerDirectorySync(
-        input.runner.syncIn,
-        [
-          {
-            operationId: `runner-stage-dir-${randomUUID()}`,
-            files: [
+  let checkpointRestoreStaging: string | null = null;
+  let sourcePath = input.sourcePath;
+  try {
+    if (input.checkpointRestore) {
+      const prepared = await prepareLocalCheckpointRestore(input.sourcePath);
+      sourcePath = prepared.path;
+      checkpointRestoreStaging = prepared.stagingParent;
+    }
+    if (input.runner.syncIn) {
+      let stagingParent: string | null = null;
+      let syncSourcePath = sourcePath;
+      try {
+        if (excludeArgs.length > 0) {
+          stagingParent = mkdtempSync(join(tmpdir(), "paperclip-runner-restore-"));
+          const stagingRoot = join(stagingParent, "content");
+          const archivePath = join(stagingParent, "stage.tar");
+          mkdirSync(stagingRoot, { mode: 0o700 });
+          const tarEnv = process.platform === "darwin" && process.env.COPYFILE_DISABLE !== "1"
+            ? { ...process.env, COPYFILE_DISABLE: "1" }
+            : process.env;
+          try {
+            await execFileBuffered(
+              "tar",
+              [...excludeArgs, "--no-xattrs", "-cf", archivePath, "-C", sourcePath, "."],
               {
-                sourcePath,
-                targetPath: input.targetPath,
-                kind: "directory",
-                mode: input.mode,
+                maxBuffer: 16 * 1024 * 1024,
+                env: tarEnv,
               },
-            ],
-          },
-        ],
-        syncOptions,
-      );
-    } finally {
-      if (stagingParent) rmSync(stagingParent, { recursive: true, force: true });
+            );
+            await execFileBuffered("tar", ["-xf", archivePath, "-C", stagingRoot], {
+              maxBuffer: 16 * 1024 * 1024,
+            });
+          } finally {
+            rmSync(archivePath, { force: true });
+          }
+          syncSourcePath = stagingRoot;
+        }
+        const syncOptions = resolveSandboxSyncOptions(
+          await localDirectoryByteSize(syncSourcePath),
+          CHECKPOINT_SYNC_MS_PER_MIB,
+        );
+        await runRunnerDirectorySync(
+          input.runner.syncIn,
+          [
+            {
+              operationId: `runner-stage-dir-${randomUUID()}`,
+              files: [
+                {
+                  sourcePath: syncSourcePath,
+                  targetPath: input.targetPath,
+                  kind: "directory",
+                  mode: input.mode,
+                },
+              ],
+            },
+          ],
+          syncOptions,
+        );
+      } finally {
+        if (stagingParent) rmSync(stagingParent, { recursive: true, force: true });
+      }
+      return;
     }
-    return;
-  }
-  if (input.target.transport === "ssh" && input.target.spec && (input.mode & 0o222) !== 0) {
-    try {
-      await streamDirectoryToSsh({
-        spec: input.target.spec,
-        sourceDir: input.sourcePath,
-        targetDir: input.targetPath,
-        mode: input.mode,
-        excludeArgs,
-        timeoutMs: REMOTE_RUNNER_STAGE_TIMEOUT_MS,
-        signal: input.signal,
-      });
-    } catch (error) {
-      if (input.signal?.aborted) throw error;
-      throw remoteStagingFailure("runner_remote_directory_staging_failed", {
-        stderr: error instanceof Error ? error.message : String(error),
-      });
+    if (input.target.transport === "ssh" && input.target.spec && (input.mode & 0o222) !== 0) {
+      try {
+        await streamDirectoryToSsh({
+          spec: input.target.spec,
+          sourceDir: sourcePath,
+          targetDir: input.targetPath,
+          mode: input.mode,
+          excludeArgs,
+          timeoutMs: REMOTE_RUNNER_STAGE_TIMEOUT_MS,
+          signal: input.signal,
+        });
+      } catch (error) {
+        if (input.signal?.aborted) throw error;
+        throw remoteStagingFailure("runner_remote_directory_staging_failed", {
+          stderr: error instanceof Error ? error.message : String(error),
+        });
+      }
+      return;
     }
-    return;
-  }
-  const archive = await execFileBuffered(
-    "tar",
-    [...excludeArgs, "--no-xattrs", "-czf", "-", "-C", input.sourcePath, "."],
-    {
-      maxBuffer: 64 * 1024 * 1024,
-      env: { ...process.env, COPYFILE_DISABLE: "1" },
-    },
-  );
-  const escapedTarget = input.targetPath.replaceAll("'", "'\\''");
-  const compareImmutable = `const fs=require("node:fs"),p=require("node:path");function same(a,b){const x=fs.lstatSync(a),y=fs.lstatSync(b);if((x.mode&511)!==(y.mode&511))return false;if(x.isDirectory())return y.isDirectory()&&fs.readdirSync(a).every(n=>same(p.join(a,n),p.join(b,n)));return x.isFile()&&y.isFile()&&fs.readFileSync(a).equals(fs.readFileSync(b));}try{process.exit(same(process.argv[1],process.argv[2])?0:1)}catch{process.exit(1)}`;
-  const immutableStage = (input.mode & 0o222) === 0
-    ? `staging=$(mktemp -d) && mkdir "$staging/compare" || exit 1; ` +
-      `trap 'find "$staging" -type d -exec chmod u+w {} +; rm -rf -- "$staging"' EXIT; ` +
-      `base64 -d > "$staging/archive" && ` +
-      `tar "$@" -xzf "$staging/archive" -C "$staging/compare" && ` +
-      `chmod ${input.mode.toString(8)} "$staging/compare" || exit 1; ` +
-      `if node -e '${compareImmutable}' "$staging/compare" '${escapedTarget}'; then exit 0; fi; ` +
-      `tar "$@" -xzf "$staging/archive" -C '${escapedTarget}'`
-    : `base64 -d | tar "$@" -xzf - -C '${escapedTarget}'`;
-  const script =
-    `case "$(tar --version 2>/dev/null)" in *"GNU tar"*) set -- --delay-directory-restore ;; *) set -- ;; esac; ` +
-    `umask 077; test ! -L '${escapedTarget}' && mkdir -p '${escapedTarget}' && ` +
-    `{ ${immutableStage}; } && chmod ${input.mode.toString(8)} '${escapedTarget}'`;
-  const result = await input.runner.execute({
-    command: "sh",
-    args: ["-c", script],
-    stdin: archive.toString("base64"),
-    timeoutMs: REMOTE_RUNNER_STAGE_TIMEOUT_MS,
-    bypassSession: true,
-  });
-  if (result.exitCode !== 0 || result.timedOut) {
-    throw remoteStagingFailure("runner_remote_directory_staging_failed", result);
+    const archive = await execFileBuffered(
+      "tar",
+      [...excludeArgs, "--no-xattrs", "-czf", "-", "-C", sourcePath, "."],
+      {
+        maxBuffer: 64 * 1024 * 1024,
+        env: { ...process.env, COPYFILE_DISABLE: "1" },
+      },
+    );
+    const escapedTarget = input.targetPath.replaceAll("'", "'\\''");
+    const compareImmutable = `const fs=require("node:fs"),p=require("node:path");function same(a,b){const x=fs.lstatSync(a),y=fs.lstatSync(b);if((x.mode&511)!==(y.mode&511))return false;if(x.isDirectory())return y.isDirectory()&&fs.readdirSync(a).every(n=>same(p.join(a,n),p.join(b,n)));return x.isFile()&&y.isFile()&&fs.readFileSync(a).equals(fs.readFileSync(b));}try{process.exit(same(process.argv[1],process.argv[2])?0:1)}catch{process.exit(1)}`;
+    const immutableStage = (input.mode & 0o222) === 0
+      ? `staging=$(mktemp -d) && mkdir "$staging/compare" || exit 1; ` +
+        `trap 'find "$staging" -type d -exec chmod u+w {} +; rm -rf -- "$staging"' EXIT; ` +
+        `base64 -d > "$staging/archive" && ` +
+        `tar "$@" -xzf "$staging/archive" -C "$staging/compare" && ` +
+        `chmod ${input.mode.toString(8)} "$staging/compare" || exit 1; ` +
+        `if node -e '${compareImmutable}' "$staging/compare" '${escapedTarget}'; then exit 0; fi; ` +
+        `tar "$@" -xzf "$staging/archive" -C '${escapedTarget}'`
+      : `base64 -d | tar "$@" -xzf - -C '${escapedTarget}'`;
+    const script =
+      `case "$(tar --version 2>/dev/null)" in *"GNU tar"*) set -- --delay-directory-restore ;; *) set -- ;; esac; ` +
+      `umask 077; test ! -L '${escapedTarget}' && mkdir -p '${escapedTarget}' && ` +
+      `{ ${immutableStage}; } && chmod ${input.mode.toString(8)} '${escapedTarget}'`;
+    const result = await input.runner.execute({
+      command: "sh",
+      args: ["-c", script],
+      stdin: archive.toString("base64"),
+      timeoutMs: REMOTE_RUNNER_STAGE_TIMEOUT_MS,
+      bypassSession: true,
+    });
+    if (result.exitCode !== 0 || result.timedOut) {
+      throw remoteStagingFailure("runner_remote_directory_staging_failed", result);
+    }
+  } finally {
+    if (checkpointRestoreStaging) rmSync(checkpointRestoreStaging, { recursive: true, force: true });
   }
 }
 
@@ -22419,12 +22439,7 @@ async function assertSafeRemoteCheckpointArchive(archive: Buffer): Promise<void>
       throw new Error("runner_remote_checkpoint_archive_unsafe_path");
     }
   }
-  for (const entry of verboseEntries) {
-    const type = entry.trimStart()[0];
-    if (type !== "-" && type !== "d") {
-      throw new Error("runner_remote_checkpoint_archive_unsafe_entry");
-    }
-  }
+  assertSafeRemoteCheckpointListing(verboseEntries);
   try {
     await execFileBuffered("tar", ["-xOzf", "-"], {
       input: archive,
@@ -22437,34 +22452,10 @@ async function assertSafeRemoteCheckpointArchive(archive: Buffer): Promise<void>
 }
 
 function assertSafeExtractedCheckpoint(root: string): void {
-  const pending = [root];
-  let entries = 0;
-  let totalBytes = 0;
-  while (pending.length > 0) {
-    const directory = pending.pop()!;
-    for (const entry of readdirSync(directory, { withFileTypes: true })) {
-      entries += 1;
-      if (entries > MAX_REMOTE_CHECKPOINT_ENTRIES) {
-        throw new Error("runner_remote_checkpoint_too_many_entries");
-      }
-      const path = join(directory, entry.name);
-      const metadata = lstatSync(path);
-      if (
-        metadata.isSymbolicLink() ||
-        (!metadata.isDirectory() && !metadata.isFile())
-      ) {
-        throw new Error("runner_remote_checkpoint_unsafe_entry");
-      }
-      if (metadata.isDirectory()) {
-        pending.push(path);
-      } else {
-        totalBytes += metadata.size;
-        if (totalBytes > MAX_REMOTE_CHECKPOINT_EXPANDED_BYTES) {
-          throw new Error("runner_remote_checkpoint_expanded_too_large");
-        }
-      }
-    }
-  }
+  assertSafeLocalCheckpointTree(root, {
+    maxEntries: MAX_REMOTE_CHECKPOINT_ENTRIES,
+    maxBytes: MAX_REMOTE_CHECKPOINT_EXPANDED_BYTES,
+  });
 }
 
 const REMOTE_CHECKPOINT_CAPTURE_ATTEMPTS = 3;
@@ -22520,11 +22511,13 @@ export async function retryTransientRemoteCheckpointRead<T>(
  * Copy a remote runner directory into durable local state.
  *
  * Some provider homes contain process-local scratch trees (for example Codex's
- * `tmp/arg0` executable aliases). Those aliases can point outside the directory
- * and are neither portable nor required to resume a provider session. When a
- * provider supplies a native syncOut implementation, create a sibling snapshot
- * first so the live runtime remains untouched and the provider's archive safety
- * checks still apply to every persisted entry.
+ * `tmp/arg0` executable aliases) and runtime sockets or absolute links such as
+ * Pulse's `/tmp` runtime symlink. Those entries are neither portable nor
+ * required to resume a provider session. Capture never follows a symlink:
+ * confined relative links are kept, and absolute, escaping, or special entries
+ * are omitted. When a provider supplies a native syncOut implementation, create
+ * a sibling snapshot first so the live runtime remains untouched and the
+ * provider's archive safety checks still apply to every persisted entry.
  *
  * The snapshot needs free sandbox disk. When the disk is full, the provider
  * applies the exclusions itself: its transfer can stream the directory without
@@ -22560,7 +22553,7 @@ export async function syncRemoteRunnerDirectoryOut(input: {
     let providerExclude: string[] | null = null;
     let syncBytes: number | null = null;
     let snapshotStdoutNonEmpty = false;
-    if (excluded.length > 0) {
+    {
       const checkpointId = randomUUID();
       snapshotPath = posix.join(
         posix.dirname(input.sourcePath),
@@ -22578,7 +22571,8 @@ export async function syncRemoteRunnerDirectoryOut(input: {
             `trap "rm -f '${escapedArchive}'" EXIT; ` +
             `tar ${excludeArgs} -cf '${escapedArchive}' -C '${escapedSource}' .; ` +
             `printf '\\n${CHECKPOINT_ARCHIVE_BYTES_PREFIX}%s\\n' "$(wc -c < '${escapedArchive}' | tr -d '[:space:]')"; ` +
-            `tar -xf '${escapedArchive}' -C '${escapedSnapshot}'`,
+            `tar -xf '${escapedArchive}' -C '${escapedSnapshot}'; ` +
+            remoteCheckpointSnapshotSanitizeCommand(snapshotPath),
         ],
         bypassSession: true,
         timeoutMs: REMOTE_RUNNER_STAGE_TIMEOUT_MS,
@@ -22606,7 +22600,7 @@ export async function syncRemoteRunnerDirectoryOut(input: {
       // Snapshot tar scripts emit a delimited archive size marker on stdout;
       // fall back to du -sk when no snapshot ran, disk-full fell back to provider
       // exclusions, or non-empty provider output omitted the marker.
-      if (syncBytes === null && (excluded.length === 0 || providerExclude !== null || snapshotStdoutNonEmpty)) {
+      if (syncBytes === null && (providerExclude !== null || snapshotPath === null || snapshotStdoutNonEmpty)) {
         syncBytes = await remoteRunnerDirectoryByteSize(input.runner, syncSourcePath);
       }
       const syncOptions = resolveSandboxSyncOptions(syncBytes, CHECKPOINT_SYNC_MS_PER_MIB);
@@ -22633,6 +22627,10 @@ export async function syncRemoteRunnerDirectoryOut(input: {
         await removeRemoteCheckpointSnapshot(input.runner, snapshotPath);
       }
     }
+    if (existsSync(input.targetPath) && lstatSync(input.targetPath).isDirectory()) {
+      sanitizeLocalCheckpointTree(input.targetPath);
+      assertSafeLocalCheckpointTree(input.targetPath);
+    }
     return;
   }
   const escapedSource = input.sourcePath.replaceAll("'", "'\\''");
@@ -22645,7 +22643,14 @@ export async function syncRemoteRunnerDirectoryOut(input: {
   if (result.exitCode !== 0 || result.timedOut) {
     throw new Error("runner_remote_checkpoint_failed");
   }
-  const archive = Buffer.from(result.stdout.replace(/\s+/g, ""), "base64");
+  const archive = await omitUnsafeRemoteCheckpointEntries(
+    Buffer.from(result.stdout.replace(/\s+/g, ""), "base64"),
+    {
+      maxArchiveBytes: MAX_REMOTE_CHECKPOINT_ARCHIVE_BYTES,
+      maxExpandedBytes: MAX_REMOTE_CHECKPOINT_EXPANDED_BYTES,
+      maxEntries: MAX_REMOTE_CHECKPOINT_ENTRIES,
+    },
+  );
   await assertSafeRemoteCheckpointArchive(archive);
   const parent = resolve(input.targetPath, "..");
   const stagingRoot = mkdtempSync(join(parent, ".paperclip-checkpoint-"));
@@ -22673,6 +22678,7 @@ export async function syncRemoteRunnerDirectoryOut(input: {
       ],
       { input: archive, maxBuffer: 8 * 1024 * 1024, timeout: 60_000 },
     );
+    sanitizeLocalCheckpointTree(stagedTarget);
     assertSafeExtractedCheckpoint(stagedTarget);
     chmodSync(stagedTarget, input.mode);
     if (existsSync(input.targetPath)) {
@@ -26599,6 +26605,7 @@ async function createRunnerdBackendWithinSessionClaim(
             sourcePath: resolve(backup.root, directory.name),
             targetPath,
             mode: 0o700,
+            checkpointRestore: true,
           });
         }
       },
@@ -26909,6 +26916,7 @@ async function createRunnerdBackendWithinSessionClaim(
                         targetPath: remoteDirectory,
                         mode: 0o700,
                         excludeEntries: directory.excludeEntries,
+                        checkpointRestore: true,
                       });
                     }
                   }
