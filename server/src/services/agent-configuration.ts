@@ -13,7 +13,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
 import { and, eq } from "drizzle-orm";
 import { agents, assets, agentConfigRevisions, agentTaskSessions, agentRuntimeState, issues, type Db } from "@paperclipai/db";
-import { normalizeAgentUrlKey, extractAgentMentionIds, aiRoutingHarness } from "@paperclipai/shared";
+import { normalizeAgentUrlKey, extractAgentMentionIds, agentRuntimeSettingsHarness } from "@paperclipai/shared";
 import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { agentRecordQueries, type UpdateAgentOptions, type AgentConfigurationPatch, type AgentConfigurationRecord, isPlainRecord, buildConfigSnapshot,
@@ -224,8 +224,11 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
   // On the host sign-in there is no AI connection to change. A harness change
   // still moves the agent to another account, so held work rechecks then too.
   // A model change on the same harness keeps the wait.
-  const harnessChanged = aiRoutingHarness(existing.adapterType, priorAdapterConfig.provider, priorAdapterConfig.acpxAgent)
-    !== aiRoutingHarness(updated.adapterType, afterConfig.provider, afterConfig.acpxAgent);
+  // agentRuntimeSettingsHarness distinguishes every supported harness,
+  // including acpx/cursor and acpx/kimi, which aiRoutingHarness both
+  // reports as unsupported.
+  const harnessChanged = agentRuntimeSettingsHarness(existing.adapterType, priorAdapterConfig)
+    !== agentRuntimeSettingsHarness(updated.adapterType, afterConfig);
   if (connectionChanged || harnessChanged) {
     // A usage limit belongs to the account it was reported on. Work held for
     // it rechecks now, against the account the agent uses from here on.
