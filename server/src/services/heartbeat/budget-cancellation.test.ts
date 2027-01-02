@@ -320,6 +320,31 @@ describe.skipIf(!runControlPostgresSupport.supported)("scoped budget cancellatio
     expect(await listPendingBudgetCancellationScopes(db)).toEqual([]);
   });
 
+  it.each([false, true])("completes a budget Stop for a runner run interrupted before runtime selection (adapter invoked: %s)", async invoked => {
+    const { company, agent } = await fixture();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id,
+      status: "interrupted", runtimeMode: "legacy", executionStage: "preparing", startedAt: new Date(), finishedAt: new Date(),
+      errorCode: "lease_released_before_terminal", runnerProfileJson: { adapterDispatch: { adapterType: "paperclip_runner" } },
+      resultJson: { startupCancellation: { beforeNativeSelection: true, budgetEnforcement: { companyId: company.id,
+        scopeType: "agent", scopeId: agent.id, policyId: randomUUID(), version: 1 } } } }).returning();
+    const deps = callbacks(db);
+    await deps.appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info", message: "run started" });
+    if (invoked) await deps.appendRunEvent(run, { eventType: "adapter.invoke", stream: "system", level: "info", message: "adapter invocation" });
+    const control = createHeartbeatRunControl(db, deps);
+    const [scope] = await listPendingBudgetCancellationScopes(db);
+    if (invoked) {
+      await expect(control.cancelBudgetScopeWork(scope)).rejects.toThrow("Budget cancellation delivery remains pending");
+      expect(await listPendingBudgetCancellationScopes(db)).toHaveLength(1);
+    } else {
+      await control.cancelBudgetScopeWork(scope);
+      expect(await listPendingBudgetCancellationScopes(db)).toEqual([]);
+      const persisted = await deps.getRun(run.id);
+      expect((persisted?.resultJson?.startupCancellation as { budgetEnforcement?: Record<string, unknown> })?.budgetEnforcement)
+        .toMatchObject({ deliveredAt: expect.any(String), terminationProof: "never_launched_before_runtime_selection" });
+    }
+    expect(terminateLocalService).not.toHaveBeenCalled();
+  });
+
   it.each(["local exit", "remote receipt", "unproven", "later launch"] as const)("reconciles normal completion before queued budget Stop using %s evidence", async evidence => {
     const { company, agent } = await fixture();
     const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id,
