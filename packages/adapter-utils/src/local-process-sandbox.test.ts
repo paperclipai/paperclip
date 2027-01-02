@@ -129,6 +129,27 @@ describe("local process sandbox", () => {
     }
   });
 
+  it.runIf(process.platform === "linux")("mounts /etc/alternatives so Debian alternative symlinks resolve", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-fs-alternatives-"));
+    cleanup.push(root);
+    const workspace = path.join(root, "workspace");
+    await fs.mkdir(workspace);
+
+    const target = await buildLocalProcessSandboxSpawnTarget({
+      executable: process.execPath,
+      args: ["-e", "process.exit(0)"],
+      cwd: workspace,
+      options: { workspaceDir: workspace, filesystemScope: "workspace" },
+    });
+
+    const hostHasAlternatives = await fs.stat("/etc/alternatives").then(() => true, () => false);
+    const mounted = target.args.some((arg, index) =>
+      arg === "--ro-bind" &&
+      target.args[index + 1] === "/etc/alternatives" &&
+      target.args[index + 2] === "/etc/alternatives");
+    expect(mounted).toBe(hostHasAlternatives);
+  });
+
   it.runIf(process.platform === "linux")("binds a confined absolute alias to the synchronized workspace", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-fs-alias-"));
     cleanup.push(root);
