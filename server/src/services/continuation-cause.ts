@@ -34,6 +34,7 @@ import { PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX } from "./plugin-task-ownersh
 import {
   PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE,
   PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE,
+  PENDING_WORKSPACE_SELECTION_STALE_CODE,
 } from "./execution-workspace-policy.js";
 import {
   PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
@@ -76,6 +77,7 @@ export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
   "chat_failed_run_retry_not_authorized",
   CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE,
   PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE,
+  PENDING_WORKSPACE_SELECTION_STALE_CODE,
   // A requested /swarm that cannot run waits for the user (send /swarm again or Retry).
   ANTIGRAVITY_SWARM_UNAVAILABLE,
 ]);
@@ -93,6 +95,7 @@ export const PERSON_OWNED_FAILURE_CODES = [
   "acpx_auth_required", "codex_auth_required", "claude_auth_required", "provider_auth_failed", "hermes_gateway_auth_failed",
   // A configuration choice the person must change.
   "native_provider_model_rejected", "provider_tool_definition_invalid", "turn_limit_exhausted", CLAUDE_CODE_VERSION_FAILURE,
+  PENDING_WORKSPACE_SELECTION_STALE_CODE,
   PROVIDER_INPUT_LIMIT_ERROR_CODE,
   "dot_remote_workspace_access_unavailable",
   // Budget stops.
@@ -127,6 +130,7 @@ export const PERMANENT_FAILURE_CODES = [
   PLUGIN_TASK_OPERATION_FAILED_CODE,
   PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX,
   PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE,
+  PENDING_WORKSPACE_SELECTION_STALE_CODE,
   PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
   PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
   ...TRUST_PRESET_DENY_REASONS,

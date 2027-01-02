@@ -13,7 +13,8 @@ import {
   nativeRunFinalizations,
   type Db,
 } from "@paperclipai/db";
-import type { ExecutionProjection } from "@paperclipai/shared";
+import type { ExecutionProjection, PendingWorkspaceSelectionStale } from "@paperclipai/shared";
+import { pendingWorkspaceSelectionStaleDetails } from "./execution-workspace-policy.js";
 import { EXECUTION_CONTROL_DEADLINE_MS } from "./execution-control-deadline.js";
 import { executionFailureRetryCount } from "./execution-recovery-attempt.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
@@ -450,6 +451,8 @@ export async function executionProjectionsForRuns(
           executionRunId: issues.executionRunId,
           status: issues.status,
           lastStatusDecisionId: issues.lastStatusDecisionId,
+          workspacePendingSelection: issues.workspacePendingSelection,
+          workspaceBindingRevision: issues.workspaceBindingRevision,
         })
         .from(issues)
         .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, combinedLookupIssueIds))))
@@ -667,6 +670,10 @@ export async function executionProjectionsForRuns(
   }
 
   const responseWaitIssueById = new Map(lookedUpIssues.map((row) => [row.id, row]));
+  const staleSelectionByIssue = new Map(lookedUpIssues.flatMap((row) => {
+    const stale = pendingWorkspaceSelectionStaleDetails(row.workspacePendingSelection, row.workspaceBindingRevision);
+    return stale ? [[row.id, stale] as const] : [];
+  }));
   const currentResponseWait = (run: Run) => {
     const issue = responseWaitIssueById.get(issueIdOf(run) ?? "");
     const decisionId = coordinatorByRun.get(run.id)?.decisionId;
@@ -700,6 +707,7 @@ export async function executionProjectionsForRuns(
         revisionWaitSuccessorByRun.get(run.id) ?? null,
         stoppingDuetRuns.has(run.id) ? "stopping" : duetStates.get(run.id) ?? null,
         museWaits.get(run.agentId),
+        run.status === "queued" && !run.startedAt ? staleSelectionByIssue.get(issueId ?? "") ?? null : null,
       ),
     );
   }
@@ -734,6 +742,7 @@ export function projectExecution(
   retrySuccessorRunId: string | null = null,
   duetState: DuetPickupState | null = null,
   museWait?: MuseQueueWait,
+  pendingWorkspaceSelectionStale: PendingWorkspaceSelectionStale | null = null,
 ): ExecutionProjection {
   const detail = coordinator?.failureDetail ?? {};
   const successorRunId = text(detail.successorRunId) ?? retrySuccessorRunId ?? null;
@@ -1027,6 +1036,18 @@ export function projectExecution(
     return leaseConfirmed || processConfirmed
       ? set("working", "Working")
       : set("reconnecting", "Confirming execution");
+  }
+  // A stale pending selection holds admission until a person confirms it, so
+  // it outranks waits that clear on their own (setup, capacity, settling).
+  if (run.status === "queued" && !run.startedAt && pendingWorkspaceSelectionStale) {
+    projection.cause = pendingWorkspaceSelectionStale.code;
+    projection.pendingWorkspaceSelectionStale = pendingWorkspaceSelectionStale;
+    projection.recoveryOwner = "board";
+    projection.nextAction = "The pending workspace selection is stale. Confirm it with select_workspace"
+      + ` against binding revision ${pendingWorkspaceSelectionStale.expectedBindingRevision}`
+      + (pendingWorkspaceSelectionStale.requestKey ? " using the same request key" : "")
+      + " before this turn can start.";
+    return set("queued", "Workspace selection needs confirmation");
   }
   if (run.status === "queued" && !run.startedAt && setupAgent
     && isAgentAwaitingSetup(setupAgent)) {

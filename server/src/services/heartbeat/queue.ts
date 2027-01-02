@@ -1100,6 +1100,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       executionRunId: string | null;
       checkoutRunId: string | null;
       workspacePendingSelection?: typeof issues.$inferSelect["workspacePendingSelection"];
+      workspaceBindingRevision?: number;
     };
     lockedRun?: typeof heartbeatRuns.$inferSelect;
     chatControlProfilePatch?: Record<string, unknown>;
@@ -1189,6 +1190,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             executionRunId: issues.executionRunId,
             checkoutRunId: issues.checkoutRunId,
             workspacePendingSelection: issues.workspacePendingSelection,
+            workspaceBindingRevision: issues.workspaceBindingRevision,
           })
           .from(issues)
           .where(
@@ -2227,6 +2229,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         executionRunId: string | null;
         checkoutRunId: string | null;
         workspacePendingSelection?: typeof issues.$inferSelect["workspacePendingSelection"];
+        workspaceBindingRevision?: number;
       },
     ) {
       const owner = prefetchedOwner
@@ -2240,6 +2243,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   executionRunId: issues.executionRunId,
                   checkoutRunId: issues.checkoutRunId,
                   workspacePendingSelection: issues.workspacePendingSelection,
+                  workspaceBindingRevision: issues.workspaceBindingRevision,
                 })
                 .from(issues)
                 .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)))
@@ -2313,6 +2317,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           hasLeaseOwner: false,
         })
       ) {
+        if (owner.workspaceBindingRevision !== undefined &&
+            owner.workspacePendingSelection.expectedBindingRevision !== owner.workspaceBindingRevision) {
+          return declined("pending_workspace_selection_stale");
+        }
         const selectionHold = await inspectPendingTaskWorkspaceSelectionHold(
           tx,
           { companyId: run.companyId, issueId, excludeRunId: run.id },

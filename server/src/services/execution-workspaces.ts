@@ -40,7 +40,7 @@ import { readGitCacheRestoration, restoreGitCacheBase, recoverGitCacheExpiration
 
 export const GIT_RESTORE_POINT_EXPIRED_WARNING = "The saved state of this workspace expired, so it was reopened as a fresh workspace on its branch. Unpushed and uncommitted work from before it was cleaned up is no longer available.";
 import { parseObject } from "../adapters/utils.js";
-import { PendingTaskWorkspaceRecoveryHoldError } from "./execution-workspace-policy.js";
+import { PendingTaskWorkspaceRecoveryHoldError, PendingWorkspaceSelectionStaleError, pendingWorkspaceSelectionStaleDetails } from "./execution-workspace-policy.js";
 import {
   hasPendingTaskWorkspaceRecovery,
   inspectPendingTaskWorkspaceSelectionHold,
@@ -1747,7 +1747,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     if (task.executionWorkspaceId && !workspace) throw notFound("Workspace is unavailable or inaccessible");
     if (workspace) await assertExecutionWorkspaceRecordAccess(db, actor, companyId, workspace.id);
     return { issueId: task.id, bindingRevision: task.workspaceBindingRevision, selection: task.workspaceSelection,
-      pendingSelection: task.workspacePendingSelection, workspace: workspace ? toExecutionWorkspace(workspace) : null };
+      pendingSelection: task.workspacePendingSelection,
+      pendingSelectionStale: pendingWorkspaceSelectionStaleDetails(task.workspacePendingSelection, task.workspaceBindingRevision),
+      workspace: workspace ? toExecutionWorkspace(workspace) : null };
   }
 
   async function selectTaskWorkspace(input: { companyId: string; issueId: string; actor: AuthorizationActor;
@@ -1770,13 +1772,42 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         return { kind: "applied" as const, bindingRevision: task.workspaceBindingRevision };
       }
       if (task.workspacePendingSelection?.requestKey === input.requestKey) {
-        if ((task.workspacePendingSelection.intent.request?.expectedBindingRevision ?? task.workspacePendingSelection.expectedBindingRevision) !== input.expectedBindingRevision ||
-            JSON.stringify(taskWorkspaceSelectionSchema.parse(task.workspacePendingSelection.intent.selection)) !== JSON.stringify(taskWorkspaceSelectionSchema.parse(input.selection))) {
+        const pending = task.workspacePendingSelection;
+        if (JSON.stringify(taskWorkspaceSelectionSchema.parse(pending.intent.selection)) !== JSON.stringify(taskWorkspaceSelectionSchema.parse(input.selection))) {
           throw conflict("Workspace selection request key was already used for different intent");
         }
-        return { kind: "scheduled" as const, applies: "next_normal_admission" as const, bindingRevision: task.workspaceBindingRevision };
+        if ((pending.intent.request?.expectedBindingRevision ?? pending.expectedBindingRevision) === input.expectedBindingRevision) {
+          if (pending.expectedBindingRevision !== task.workspaceBindingRevision) {
+            throw new PendingWorkspaceSelectionStaleError({
+              expectedBindingRevision: task.workspaceBindingRevision,
+              requestKey: pending.requestKey,
+            });
+          }
+          return { kind: "scheduled" as const, applies: "next_normal_admission" as const, bindingRevision: task.workspaceBindingRevision };
+        }
+        if (pending.expectedBindingRevision !== task.workspaceBindingRevision &&
+            input.expectedBindingRevision === task.workspaceBindingRevision) {
+          await validateSelection(input, tx);
+          const intent: TaskWorkspaceIntent = { ...pending.intent,
+            request: { key: input.requestKey, expectedBindingRevision: input.expectedBindingRevision } };
+          const nextRevision = task.workspaceBindingRevision + 1;
+          await tx.update(issues).set({ workspaceBindingRevision: nextRevision,
+            workspacePendingSelection: { version: 1, requestKey: input.requestKey,
+              expectedBindingRevision: nextRevision, intent }, updatedAt: new Date() }).where(eq(issues.id, task.id));
+          return { kind: "scheduled" as const, applies: "next_normal_admission" as const, bindingRevision: nextRevision };
+        }
+        throw conflict("Workspace selection request key was already used for different intent");
       }
-      if (task.workspaceBindingRevision !== input.expectedBindingRevision) throw conflict("Task workspace binding changed; inspect it before selecting again");
+      if (task.workspaceBindingRevision !== input.expectedBindingRevision) {
+        if (task.workspacePendingSelection &&
+            task.workspacePendingSelection.expectedBindingRevision !== task.workspaceBindingRevision) {
+          throw new PendingWorkspaceSelectionStaleError({
+            expectedBindingRevision: task.workspaceBindingRevision,
+            requestKey: task.workspacePendingSelection.requestKey,
+          });
+        }
+        throw conflict("Task workspace binding changed; inspect it before selecting again");
+      }
       await validateSelection(input, tx);
       const intent: TaskWorkspaceIntent = { version: 1, request: { key: input.requestKey, expectedBindingRevision: input.expectedBindingRevision }, selection: input.selection, source: input.source ?? "explicit" };
       const nextRevision = task.workspaceBindingRevision + 1;
@@ -1792,7 +1823,12 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       const [task] = await tx.select().from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).for("update");
       if (!task?.workspacePendingSelection) return false;
       const pending = task.workspacePendingSelection;
-      if (pending.expectedBindingRevision !== task.workspaceBindingRevision) throw conflict("Pending workspace selection is stale");
+      if (pending.expectedBindingRevision !== task.workspaceBindingRevision) {
+        throw new PendingWorkspaceSelectionStaleError({
+          expectedBindingRevision: task.workspaceBindingRevision,
+          requestKey: pending.requestKey,
+        });
+      }
       const recovery = await inspectPendingTaskWorkspaceSelectionHold(
         tx,
         { companyId: input.companyId, issueId: input.issueId, excludeRunId: input.runId },

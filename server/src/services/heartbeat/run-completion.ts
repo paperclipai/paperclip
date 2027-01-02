@@ -129,7 +129,7 @@ import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { notifyExecutionRunWork, writeExecutionControl } from "../execution-control-notifications.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
-import { findPendingTaskWorkspaceRecoveryHoldError } from "../execution-workspace-policy.js";
+import { findPendingTaskWorkspaceRecoveryHoldError, findPendingWorkspaceSelectionStaleError } from "../execution-workspace-policy.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
 import { publishLiveEvent } from "../live-events.js";
 import { HttpError } from "../../errors.js";
@@ -2644,6 +2644,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const pendingTaskWorkspaceRecoveryHold = !providerDispatchStarted
       ? findPendingTaskWorkspaceRecoveryHoldError(outerErr)
       : null;
+    const pendingWorkspaceSelectionStale = !providerDispatchStarted
+      ? findPendingWorkspaceSelectionStaleError(outerErr)
+      : null;
     const attachmentStagingRefusal = !providerDispatchStarted ? classifyNativeAttachmentStagingRefusal(outerErr) : null;
     const sandboxDiskFull = !storageUnavailable
       && (isSandboxProviderDiskFullError(outerErr) || isRemoteWorkspaceSandboxDiskFullError(outerErr));
@@ -2688,6 +2691,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       (remoteWorkspaceAuthorityChanged ? REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE : null) ??
       (isRemoteRecoveryLeaseMismatchError(outerErr) ? NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH : null) ??
       (portableTaskOwnershipUnverified ? PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX : null) ??
+      pendingWorkspaceSelectionStale?.code ??
       pendingTaskWorkspaceRecoveryHold?.code ??
       attachmentStagingRefusal ??
       pluginTaskFailureCode ??
@@ -2771,6 +2775,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           }
         : {}),
       ...(failureCause ? { failureCause } : {}),
+      ...(pendingWorkspaceSelectionStale ? { pendingWorkspaceSelectionStale: {
+        code: pendingWorkspaceSelectionStale.code, recoverable: true, action: pendingWorkspaceSelectionStale.action,
+        expectedBindingRevision: pendingWorkspaceSelectionStale.expectedBindingRevision,
+        ...(pendingWorkspaceSelectionStale.requestKey ? { requestKey: pendingWorkspaceSelectionStale.requestKey } : {}),
+      } } : {}),
       ...(repositoryCatalogUnavailable ? { errorFamily: "transient_upstream",
         ...(repositoryCatalogUnavailable.retryAt ? { retryNotBefore: new Date(repositoryCatalogUnavailable.retryAt).toISOString() } : {}),
       } : {}),
