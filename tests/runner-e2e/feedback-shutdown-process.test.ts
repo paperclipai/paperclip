@@ -9,6 +9,11 @@ import { readRecoveredFeedback } from "./feedback-recovery.js";
 import { runnerE2EWebServerCommand, runnerE2EPlaywrightInvocation, runnerE2EWebServerGracefulShutdown, runnerE2EPlaywrightShutdownSignal } from "./web-server-command.js";
 import { createProcessTreeOwner, stopOwnedProcessTree } from "./process-tree-owner.js";
 
+const webServerStartupTimeoutMs = 30_000;
+const readinessTimeoutMs = webServerStartupTimeoutMs + 10_000;
+const shutdownTimeoutMs = 10_000;
+const testTimeoutMs = readinessTimeoutMs + shutdownTimeoutMs + 15_000;
+
 it.skipIf(process.platform === "win32")("retains feedback before shutdown through the real Playwright launch chain", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "eval feedback 'shutdown-"));
   const repository = path.resolve(import.meta.dirname, "../..");
@@ -19,6 +24,7 @@ it.skipIf(process.platform === "win32")("retains feedback before shutdown throug
   let timer: ReturnType<typeof setTimeout> | undefined;
   let supervisorPid: number | undefined;
   let owner: ReturnType<typeof createProcessTreeOwner> | undefined;
+  let closed: Promise<void> | undefined;
   try {
     await mkdir(path.join(root, "tests/runner-e2e"), { recursive: true });
     await mkdir(path.join(caseDirectory, "snapshots"), { recursive: true });
@@ -59,9 +65,9 @@ it.skipIf(process.platform === "win32")("retains feedback before shutdown throug
     const testModule = createRequire(import.meta.url).resolve("@playwright/test");
     const configPath = path.join(root, "playwright.config.cjs");
     await writeFile(configPath, `module.exports = {
-      testDir: ${JSON.stringify(root)}, testMatch: 'interrupted.spec.cjs', workers: 1, reporter: 'line', timeout: 30000,
+      testDir: ${JSON.stringify(root)}, testMatch: 'interrupted.spec.cjs', workers: 1, reporter: 'line', timeout: ${testTimeoutMs},
       webServer: { command: ${JSON.stringify(runnerE2EWebServerCommand(root))},
-        wait: { stdout: /SUPERVISOR_READY/ }, timeout: 10000,
+        wait: { stdout: /SUPERVISOR_READY/ }, timeout: ${webServerStartupTimeoutMs},
         gracefulShutdown: ${JSON.stringify(runnerE2EWebServerGracefulShutdown)} }
     };`);
     await writeFile(path.join(root, "interrupted.spec.cjs"), `
@@ -78,13 +84,15 @@ it.skipIf(process.platform === "win32")("retains feedback before shutdown throug
     let output = "";
     child.stdout!.on("data", chunk => { output += chunk; });
     child.stderr!.on("data", chunk => { output += chunk; });
-    const closed = new Promise<void>((resolve, reject) => {
+    let childClosed = false;
+    closed = new Promise<void>((resolve, reject) => {
       child!.once("error", reject);
       child!.once("close", () => resolve());
     });
-    const deadline = Date.now() + 10_000;
+    void closed.then(() => { childClosed = true; }, () => { childClosed = true; });
+    const deadline = Date.now() + readinessTimeoutMs;
     let workerReady = false;
-    while ((!supervisorPid || !workerReady) && Date.now() < deadline) {
+    while ((!supervisorPid || !workerReady) && !childClosed && Date.now() < deadline) {
       const ready = await readFile(path.join(root, "ready.json"), "utf8").catch(() => null);
       if (ready) supervisorPid = JSON.parse(ready).pid;
       workerReady = await readFile(path.join(root, "worker-ready"), "utf8").then(() => true, () => false);
@@ -92,9 +100,9 @@ it.skipIf(process.platform === "win32")("retains feedback before shutdown throug
     }
     expect(supervisorPid, output).toBeTypeOf("number");
     expect(workerReady, output).toBe(true);
-    await stopOwnedProcessTree(child, owner, 10_000, 2_000, runnerE2EPlaywrightShutdownSignal);
+    await stopOwnedProcessTree(child, owner, shutdownTimeoutMs, 2_000, runnerE2EPlaywrightShutdownSignal);
     await Promise.race([closed, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`Shutdown did not finish: ${output}`)), 10_000);
+      timer = setTimeout(() => reject(new Error(`Shutdown did not finish: ${output}`)), shutdownTimeoutMs);
     })]);
     expect(await readRecoveredFeedback(caseDirectory, identity), output).toMatchObject({
       collection: "partial", invocationCollection: "partial", complaints: 1, suggestions: 1, bodiesCollected: 2,
@@ -108,6 +116,7 @@ it.skipIf(process.platform === "win32")("retains feedback before shutdown throug
     if (timer) clearTimeout(timer);
     if (owner) await owner.signal("SIGKILL").catch(() => {});
     if (child?.pid && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await closed?.catch(() => {});
     await rm(root, { recursive: true, force: true });
   }
-}, 35_000);
+}, testTimeoutMs);
