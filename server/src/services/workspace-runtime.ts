@@ -3487,8 +3487,8 @@ async function ensureGitBranchUpstream(
   if (!tracking) return;
   const upstream = `refs/remotes/${tracking.remote}/${tracking.branch}`;
   if (!await resolveBaseRefSha(repoRoot, upstream)) return;
-  const remote = await runGit(["config", "--get", `branch.${branchName}.remote`], repoRoot).catch(() => null);
-  const merge = await runGit(["config", "--get", `branch.${branchName}.merge`], repoRoot).catch(() => null);
+  const remote = await runGit(["config", "--get", `branch.${branchName}.remote`], repoRoot).catch(ifGitFails(() => null));
+  const merge = await runGit(["config", "--get", `branch.${branchName}.merge`], repoRoot).catch(ifGitFails(() => null));
   if (remote && merge && !newBranch) return;
   await recordGitOperation(recorder, {
     phase: "worktree_prepare",
@@ -3528,7 +3528,7 @@ async function createTrackedGitWorktree(input: {
     try {
       await rollBackCreatedGitWorktree({ repoRoot, worktreePath, branchName, recorder });
     } catch (rollbackError) {
-      throw new AggregateError([error, rollbackError], `Worktree preparation and rollback failed for ${branchName}`);
+      throw new AggregateError([error, rollbackError], `Worktree preparation and rollback failed for ${branchName}`, { cause: rollbackError });
     }
     throw error;
   }
@@ -4565,8 +4565,8 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
       isolatedSource ?? input.projectWorkspace?.cwd ?? null,
     )
     : null;
-  const cleanup = () => cleanupWorkspaceArtifacts(input, repoRoot, workspacePath, isolatedSource, warnings);
-  return repoRoot ? withRepositoryWorktreeLock(repoRoot, cleanup) : cleanup();
+  const cleanUpArtifacts = () => cleanupWorkspaceArtifacts(input, repoRoot, workspacePath, isolatedSource, warnings);
+  return repoRoot ? withRepositoryWorktreeLock(repoRoot, cleanUpArtifacts) : cleanUpArtifacts();
 }
 
 async function cleanupWorkspaceArtifacts(

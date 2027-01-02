@@ -17,7 +17,7 @@ const USES_HELPER: Record<string, number> = {
   "packages/adapter-utils/src/ssh.ts": 1,
   "packages/adapter-utils/src/workspace-git-stream.ts": 1,
   "server/src/services/git-restore-point.ts": 2,
-  "server/src/services/workspace-runtime.ts": 9,
+  "server/src/services/workspace-runtime.ts": 6,
 };
 const NO_TASK_REPOSITORY: Record<string, number> = {
   "packages/adapter-utils/src/execution-target.ts": 2,
