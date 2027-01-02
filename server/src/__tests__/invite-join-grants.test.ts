@@ -21,6 +21,15 @@ describe("agentJoinGrantsFromDefaults", () => {
     expect(agentJoinGrantsFromDefaults(null, invitedAgentId)).toEqual(defaultAgentGrants);
   });
 
+  it("withholds the four unscoped tool keys by default but keeps one passed explicitly", () => {
+    const toolKeys = ["tools:manage_connections", "tools:manage_profiles", "tools:use", "tools:manage_runtime"];
+    expect(agentJoinGrantsFromDefaults(null, invitedAgentId)
+      .filter((grant) => toolKeys.includes(grant.permissionKey))).toEqual([]);
+    expect(agentJoinGrantsFromDefaults({
+      agent: { grants: [{ permissionKey: "tools:use", scope: null }] },
+    }, invitedAgentId)).toEqual([{ permissionKey: "tools:use", scope: null }, ...defaultAgentGrants]);
+  });
+
   it("preserves invite agent grants and appends the missing defaults", () => {
     expect(
       agentJoinGrantsFromDefaults({
