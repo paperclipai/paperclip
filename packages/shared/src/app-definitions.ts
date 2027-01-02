@@ -592,10 +592,11 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
   // publish_article puts a post live, Lovable's MCP server can spend build
   // credits, publish live apps, and execute arbitrary SQL against Lovable Cloud
   // databases, Higgsfield's MCP server deducts paid plan credits on every
-  // generation, and Greptile's dashboard API keys carry the organization ADMIN
-  // role and its writes post PR reviews, change org-wide review settings, and
-  // invite members. Start write and destructive actions on Ask first on new
-  // connections while keeping read actions immediately usable.
+  // generation, Automatio's apify_run_actor starts a paid job, and Greptile's
+  // dashboard API keys carry the organization ADMIN role and its writes post PR
+  // reviews, change org-wide review settings, and invite members. Start write
+  // and destructive actions on Ask first on new connections while keeping read
+  // actions immediately usable.
   if (
     app.slug === "spreadjam" ||
     app.slug === "okara" ||
@@ -603,7 +604,8 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
     app.slug === "lovable" ||
     app.slug === "higgsfield" ||
     app.slug === "x" ||
-    app.slug === "greptile"
+    app.slug === "greptile" ||
+    app.slug === "automatio"
   ) {
     return {
       access: "all_agents",
