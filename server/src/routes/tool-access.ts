@@ -3155,7 +3155,9 @@ export function toolAccessRoutes(
     assertBoardOrAgent(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    res.json({ profiles: await filterConnectionManagementRows(db, req, "connections:profiles", await svc.listProfiles(companyId), row => ({ profileId: row.id })) });
+    const profiles = await svc.listProfiles(companyId);
+    res.json({ profiles: await withFreshAuthorizationReads(() =>
+      filterConnectionManagementRows(db, req, "connections:profiles", profiles, row => ({ profileId: row.id }), { batchProfileAuthorization: true })) });
   });
 
   router.get("/companies/:companyId/tools/profiles/summary", managementGuard("connections:profiles", "GET /companies/:companyId/tools/profiles/summary", { personal: true }), async (req, res) => {
@@ -3163,7 +3165,8 @@ export function toolAccessRoutes(
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     const profiles = await svc.listProfileSummaries(companyId);
-    res.json({ profiles: await filterConnectionManagementRows(db, req, "connections:profiles", profiles, row => ({ profileId: row.id })) });
+    res.json({ profiles: await withFreshAuthorizationReads(() =>
+      filterConnectionManagementRows(db, req, "connections:profiles", profiles, row => ({ profileId: row.id }), { batchProfileAuthorization: true })) });
   });
 
   router.get("/tool-connections/:connectionId/profile-configuration", managementGuard("connections:profiles", "GET /tool-connections/:connectionId/profile-configuration", { personal: true }), async (req, res) => {

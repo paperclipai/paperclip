@@ -1,6 +1,6 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
-import { authorizationCheckScopeActive, withFreshAuthorizationReads } from "./authorization-read-scope.js";
+import { authorizationCheckScopeActive, readOncePerAuthorizationCheck, withFreshAuthorizationReads } from "./authorization-read-scope.js";
 import { inUuidArray } from "../database-id-filter.js";
 import { and, eq, inArray, or } from "drizzle-orm";
 import { isUuidLike } from "@paperclipai/shared";
@@ -24,7 +24,20 @@ export type ConnectionManagementContext = {
 type CapturedConnectionRun = RunIdentityCapture<"task_authorization">;
 const connectionReadRuns = new WeakMap<ConnectionManagementContext, CapturedConnectionRun>();
 
-type AuthorizationOptions = { targetAgentIds?: string[]; mutation?: boolean; afterHumanAction?: boolean; expandedProfile?: boolean; gatewayContextChecked?: boolean; readContext?: ConnectionManagementContext; capabilityProbe?: boolean; probeScope?: CapabilityProbeScope };
+type ProfileAuthorizationBatch = {
+  companyId: string;
+  companyAgentIds?: ReadonlySet<string>;
+  profiles: Map<string, typeof toolProfiles.$inferSelect>;
+  bindingsByProfileId: Map<string, (typeof toolProfileBindings.$inferSelect)[]>;
+  gatewaysByProfileId: Map<string, Array<{ id: string }>>;
+  entriesByProfileId: Map<string, (typeof toolProfileEntries.$inferSelect)[]>;
+  catalogEntriesById: Map<string, { id: string; connectionId: string; applicationId: string | null }>;
+  applicationIds: Set<string>;
+  connectionsByApplicationId: Map<string, string[]>;
+  activeCatalogConnectionIdsByProfileId: Map<string, string[]>;
+};
+
+type AuthorizationOptions = { targetAgentIds?: string[]; mutation?: boolean; afterHumanAction?: boolean; expandedProfile?: boolean; gatewayContextChecked?: boolean; readContext?: ConnectionManagementContext; capabilityProbe?: boolean; probeScope?: CapabilityProbeScope; profileAuthorizationBatch?: ProfileAuthorizationBatch };
 
 /**
  * Shares one actor's own reads (agent, run identity and task) across the
@@ -93,6 +106,124 @@ export async function assertAgentToolAssignmentInteractions(db: Db, actorAgentId
 /** Used at HTTP and service boundaries; capability probes call the same evaluator. */
 export function connectionManagementService(db: Db) {
   const authorization = authorizationService(db);
+
+  function companyAgentIds(companyId: string): Promise<string[]> {
+    return readOncePerAuthorizationCheck(`connection-management:company-agent-ids:${companyId}`, async () =>
+      (await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, companyId))).map(agent => agent.id));
+  }
+
+  async function loadProfileAuthorizationBatch(companyId: string, profileIds: readonly string[]): Promise<ProfileAuthorizationBatch> {
+    const ids = [...new Set(profileIds)];
+    const batch: ProfileAuthorizationBatch = {
+      companyId,
+      profiles: new Map(),
+      bindingsByProfileId: new Map(),
+      gatewaysByProfileId: new Map(),
+      entriesByProfileId: new Map(),
+      catalogEntriesById: new Map(),
+      applicationIds: new Set(),
+      connectionsByApplicationId: new Map(),
+      activeCatalogConnectionIdsByProfileId: new Map(),
+    };
+    if (!ids.length) return batch;
+
+    const [profiles, bindings, gateways, entries] = await Promise.all([
+      db.select().from(toolProfiles).where(and(eq(toolProfiles.companyId, companyId), inArray(toolProfiles.id, ids))),
+      db.select().from(toolProfileBindings).where(inArray(toolProfileBindings.profileId, ids)),
+      db.select({ id: toolMcpGateways.id, profileId: toolMcpGateways.profileId }).from(toolMcpGateways)
+        .where(and(eq(toolMcpGateways.companyId, companyId), inArray(toolMcpGateways.profileId, ids))),
+      db.select().from(toolProfileEntries).where(and(eq(toolProfileEntries.companyId, companyId), inArray(toolProfileEntries.profileId, ids))),
+    ]);
+    profiles.forEach(profile => batch.profiles.set(profile.id, profile));
+    for (const id of ids) {
+      batch.bindingsByProfileId.set(id, []);
+      batch.gatewaysByProfileId.set(id, []);
+      batch.entriesByProfileId.set(id, []);
+    }
+    bindings.forEach(binding => batch.bindingsByProfileId.get(binding.profileId)?.push(binding));
+    gateways.forEach(gateway => {
+      if (gateway.profileId) batch.gatewaysByProfileId.get(gateway.profileId)?.push({ id: gateway.id });
+    });
+    entries.forEach(entry => batch.entriesByProfileId.get(entry.profileId)?.push(entry));
+    if (bindings.length || gateways.length) {
+      batch.companyAgentIds = new Set(await companyAgentIds(companyId));
+    }
+
+    const catalogIds = new Set<string>();
+    const applicationIds = new Set<string>();
+    const toolNamesByProfile = new Map<string, Set<string>>();
+    const riskLevelsByProfile = new Map<string, Set<string>>();
+    let needsAllActiveCatalogEntries = false;
+    for (const profile of profiles) {
+      const profileEntries = batch.entriesByProfileId.get(profile.id) ?? [];
+      for (const entry of profileEntries) {
+        if (entry.selectorType === "application" && entry.applicationId) applicationIds.add(entry.applicationId);
+        if (entry.catalogEntryId) catalogIds.add(entry.catalogEntryId);
+      }
+      const toolNames = new Set(profileEntries.flatMap(entry =>
+        entry.selectorType === "tool_name" && entry.toolName ? [entry.toolName] : []));
+      const riskLevels = new Set(profileEntries.flatMap(entry =>
+        entry.selectorType === "risk_level" && entry.riskLevel ? [entry.riskLevel] : []));
+      toolNamesByProfile.set(profile.id, toolNames);
+      riskLevelsByProfile.set(profile.id, riskLevels);
+      if (profile.defaultAction === "allow") needsAllActiveCatalogEntries = true;
+    }
+
+    const [selectedCatalogEntries, activeCatalogEntries] = await Promise.all([
+      catalogIds.size
+        ? db.select({ id: toolCatalogEntries.id, connectionId: toolCatalogEntries.connectionId, applicationId: toolCatalogEntries.applicationId })
+          .from(toolCatalogEntries)
+          .where(and(eq(toolCatalogEntries.companyId, companyId), inArray(toolCatalogEntries.id, [...catalogIds])))
+        : Promise.resolve([]),
+      needsAllActiveCatalogEntries || [...toolNamesByProfile.values(), ...riskLevelsByProfile.values()].some(values => values.size)
+        ? db.selectDistinct({
+          connectionId: toolCatalogEntries.connectionId,
+          toolName: toolCatalogEntries.toolName,
+          riskLevel: toolCatalogEntries.riskLevel,
+        }).from(toolCatalogEntries).where(and(
+          eq(toolCatalogEntries.companyId, companyId),
+          eq(toolCatalogEntries.status, "active"),
+          needsAllActiveCatalogEntries ? undefined : or(
+            [...toolNamesByProfile.values()].some(values => values.size)
+              ? inArray(toolCatalogEntries.toolName, [...new Set([...toolNamesByProfile.values()].flatMap(values => [...values]))])
+              : undefined,
+            [...riskLevelsByProfile.values()].some(values => values.size)
+              ? inArray(toolCatalogEntries.riskLevel, [...new Set([...riskLevelsByProfile.values()].flatMap(values => [...values]))])
+              : undefined,
+          ),
+        ))
+        : Promise.resolve([]),
+    ]);
+    selectedCatalogEntries.forEach(entry => batch.catalogEntriesById.set(entry.id, entry));
+    selectedCatalogEntries.forEach(entry => { if (entry.applicationId) applicationIds.add(entry.applicationId); });
+    const [applications, connections] = await Promise.all([
+      applicationIds.size
+        ? db.select({ id: toolApplications.id }).from(toolApplications)
+          .where(and(eq(toolApplications.companyId, companyId), inArray(toolApplications.id, [...applicationIds])))
+        : Promise.resolve([]),
+      applicationIds.size
+        ? db.select({ id: toolConnections.id, applicationId: toolConnections.applicationId }).from(toolConnections)
+          .where(and(eq(toolConnections.companyId, companyId), inArray(toolConnections.applicationId, [...applicationIds])))
+        : Promise.resolve([]),
+    ]);
+    applications.forEach(application => batch.applicationIds.add(application.id));
+    for (const applicationId of applicationIds) batch.connectionsByApplicationId.set(applicationId, []);
+    connections.forEach(connection => {
+      if (connection.applicationId) batch.connectionsByApplicationId.get(connection.applicationId)?.push(connection.id);
+    });
+
+    for (const profile of profiles) {
+      const names = toolNamesByProfile.get(profile.id) ?? new Set<string>();
+      const risks = riskLevelsByProfile.get(profile.id) ?? new Set<string>();
+      const selectedConnections = profile.defaultAction === "allow"
+        ? activeCatalogEntries.map(entry => entry.connectionId)
+        : activeCatalogEntries
+          .filter(entry => (entry.toolName != null && names.has(entry.toolName)) || (entry.riskLevel != null && risks.has(entry.riskLevel)))
+          .map(entry => entry.connectionId);
+      batch.activeCatalogConnectionIdsByProfileId.set(profile.id, selectedConnections);
+    }
+    return batch;
+  }
 
   async function prepareAuthorization(
     actor: AuthorizationActor,
@@ -171,32 +302,48 @@ export function connectionManagementService(db: Db) {
       }
     }
     if (resource.profileId && !options.expandedProfile) {
-      const [profile] = await db.select().from(toolProfiles).where(and(eq(toolProfiles.id, resource.profileId), eq(toolProfiles.companyId, resource.companyId)));
+      const profileBatch = options.profileAuthorizationBatch?.companyId === resource.companyId
+        ? options.profileAuthorizationBatch
+        : undefined;
+      const [profile] = profileBatch
+        ? [profileBatch.profiles.get(resource.profileId)]
+        : await db.select().from(toolProfiles).where(and(eq(toolProfiles.id, resource.profileId), eq(toolProfiles.companyId, resource.companyId)));
       if (!profile) throw forbidden("Profile is unavailable in this company");
       // Managed installation profiles can be empty while their labels still
       // identify the connection they administer.
       if (profile.profileKey.startsWith("app:") && isUuidLike(profile.profileKey.slice(4))) referencedConnections.push(profile.profileKey.slice(4));
-      const bindings = await db.select().from(toolProfileBindings).where(eq(toolProfileBindings.profileId, profile.id));
+      const bindings = profileBatch
+        ? profileBatch.bindingsByProfileId.get(profile.id) ?? []
+        : await db.select().from(toolProfileBindings).where(eq(toolProfileBindings.profileId, profile.id));
       for (const binding of bindings) {
         if (binding.targetType === "agent") expandedTargets.add(binding.targetId);
         if (binding.targetType === "company") {
-          const companyAgents = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, resource.companyId));
-          companyAgents.forEach(agent => expandedTargets.add(agent.id));
+          const companyIds = profileBatch?.companyAgentIds ?? new Set(await companyAgentIds(resource.companyId));
+          companyIds.forEach(agentId => expandedTargets.add(agentId));
         }
         if (["project", "issue", "routine", "gateway"].includes(binding.targetType)) {
           await authorizeBindingTarget(actor, action, resource, binding, options);
         }
 
       }
-      const linkedGateways = await db.select({ id: toolMcpGateways.id }).from(toolMcpGateways).where(and(eq(toolMcpGateways.companyId, resource.companyId), eq(toolMcpGateways.profileId, profile.id)));
+      const linkedGateways = profileBatch
+        ? profileBatch.gatewaysByProfileId.get(profile.id) ?? []
+        : await db.select({ id: toolMcpGateways.id }).from(toolMcpGateways).where(and(eq(toolMcpGateways.companyId, resource.companyId), eq(toolMcpGateways.profileId, profile.id)));
       for (const gateway of linkedGateways) await authorizeBindingTarget(actor, action, resource, { targetType: "gateway", targetId: gateway.id }, options);
-      const entries = await db.select().from(toolProfileEntries).where(and(eq(toolProfileEntries.companyId, resource.companyId), eq(toolProfileEntries.profileId, profile.id)));
+      const entries = profileBatch
+        ? profileBatch.entriesByProfileId.get(profile.id) ?? []
+        : await db.select().from(toolProfileEntries).where(and(eq(toolProfileEntries.companyId, resource.companyId), eq(toolProfileEntries.profileId, profile.id)));
       for (const entry of entries) if (entry.connectionId) referencedConnections.push(entry.connectionId);
       const applicationIds = new Set(entries.flatMap(entry => entry.selectorType === "application" && entry.applicationId ? [entry.applicationId] : []));
       const catalogIds = new Set(entries.flatMap(entry => entry.catalogEntryId ? [entry.catalogEntryId] : []));
       if (catalogIds.size) {
-        const selected = await db.select({ id: toolCatalogEntries.id, connectionId: toolCatalogEntries.connectionId, applicationId: toolCatalogEntries.applicationId }).from(toolCatalogEntries)
-          .where(and(eq(toolCatalogEntries.companyId, resource.companyId), inArray(toolCatalogEntries.id, [...catalogIds])));
+        const selected = profileBatch
+          ? [...catalogIds].flatMap(id => {
+            const entry = profileBatch.catalogEntriesById.get(id);
+            return entry ? [entry] : [];
+          })
+          : await db.select({ id: toolCatalogEntries.id, connectionId: toolCatalogEntries.connectionId, applicationId: toolCatalogEntries.applicationId }).from(toolCatalogEntries)
+            .where(and(eq(toolCatalogEntries.companyId, resource.companyId), inArray(toolCatalogEntries.id, [...catalogIds])));
         if (selected.length !== catalogIds.size) throw forbidden("Profile catalog selection is unavailable in this company");
         for (const entry of selected) {
           referencedConnections.push(entry.connectionId);
@@ -206,19 +353,27 @@ export function connectionManagementService(db: Db) {
         }
       }
       if (applicationIds.size) {
-        const selected = await db.select({ id: toolApplications.id }).from(toolApplications).where(and(eq(toolApplications.companyId, resource.companyId), inArray(toolApplications.id, [...applicationIds])));
+        const selected = profileBatch
+          ? [...applicationIds].filter(id => profileBatch.applicationIds.has(id)).map(id => ({ id }))
+          : await db.select({ id: toolApplications.id }).from(toolApplications).where(and(eq(toolApplications.companyId, resource.companyId), inArray(toolApplications.id, [...applicationIds])));
         if (selected.length !== applicationIds.size) throw forbidden("Profile application selection is unavailable in this company");
-        const connections = await db.select({ id: toolConnections.id }).from(toolConnections).where(and(eq(toolConnections.companyId, resource.companyId), inArray(toolConnections.applicationId, [...applicationIds])));
+        const connections = profileBatch
+          ? [...applicationIds].flatMap(id => (profileBatch.connectionsByApplicationId.get(id) ?? []).map(connectionId => ({ id: connectionId })))
+          : await db.select({ id: toolConnections.id }).from(toolConnections).where(and(eq(toolConnections.companyId, resource.companyId), inArray(toolConnections.applicationId, [...applicationIds])));
         connections.forEach(connection => referencedConnections.push(connection.id));
       }
       const toolNames = entries.flatMap(entry => entry.selectorType === "tool_name" && entry.toolName ? [entry.toolName] : []);
       const riskLevels = entries.flatMap(entry => entry.selectorType === "risk_level" && entry.riskLevel ? [entry.riskLevel] : []);
       if (profile.defaultAction === "allow" || toolNames.length || riskLevels.length) {
-        const selected = await db.selectDistinct({ connectionId: toolCatalogEntries.connectionId }).from(toolCatalogEntries).where(and(
-          eq(toolCatalogEntries.companyId, resource.companyId), eq(toolCatalogEntries.status, "active"),
-          profile.defaultAction === "allow" ? undefined : or(toolNames.length ? inArray(toolCatalogEntries.toolName, toolNames) : undefined, riskLevels.length ? inArray(toolCatalogEntries.riskLevel, riskLevels) : undefined),
-        ));
-        selected.forEach(entry => referencedConnections.push(entry.connectionId));
+        if (profileBatch) {
+          (profileBatch.activeCatalogConnectionIdsByProfileId.get(profile.id) ?? []).forEach(connectionId => referencedConnections.push(connectionId));
+        } else {
+          const selected = await db.selectDistinct({ connectionId: toolCatalogEntries.connectionId }).from(toolCatalogEntries).where(and(
+            eq(toolCatalogEntries.companyId, resource.companyId), eq(toolCatalogEntries.status, "active"),
+            profile.defaultAction === "allow" ? undefined : or(toolNames.length ? inArray(toolCatalogEntries.toolName, toolNames) : undefined, riskLevels.length ? inArray(toolCatalogEntries.riskLevel, riskLevels) : undefined),
+          ));
+          selected.forEach(entry => referencedConnections.push(entry.connectionId));
+        }
       }
     }
     if (resource.connectionId) {
@@ -377,11 +532,16 @@ export function connectionManagementService(db: Db) {
     const { actor, action, resource, options, responsibleUserId, workContext, capturedRun,
       expandedTargets, referencedConnections, currentGatewayResource } = prepared;
     const targets = [...new Set([...expandedTargets, ...(resource.targetAgentId ? [resource.targetAgentId] : [])])];
+    const profileBatch = options.profileAuthorizationBatch?.companyId === resource.companyId
+      ? options.profileAuthorizationBatch
+      : undefined;
     // Preserve the ordinary lookup for noncanonical UUID spellings. Decisions
     // remain per target, including scoped grants and agent interaction checks.
     const companyTargets =
       prepared.prefetchedCompanyTargets && targets.length === 1 && targets[0] === resource.targetAgentId
         ? prepared.prefetchedCompanyTargets
+        : profileBatch?.companyAgentIds && targets.length && targets.every(id => isUuidLike(id) && id === id.toLowerCase())
+          ? profileBatch.companyAgentIds
         : authorizationCheckScopeActive() && targets.length && targets.every(id => isUuidLike(id) && id === id.toLowerCase())
           ? new Set((await db.select({ id: agents.id }).from(agents)
             .where(and(eq(agents.companyId, resource.companyId), inArray(agents.id, targets)))).map(row => row.id))
@@ -430,8 +590,9 @@ export function connectionManagementService(db: Db) {
     const checkOptions = { ...options, expandedProfile: true };
     if (binding.targetType === "project") {
       resolved.projectId = binding.targetId;
-      const rows = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, resource.companyId));
-      checkOptions.targetAgentIds = [...new Set([...(options.targetAgentIds ?? []), ...rows.map(row => row.id)])];
+      const companyIds = options.profileAuthorizationBatch?.companyAgentIds
+        ?? new Set((await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, resource.companyId))).map(row => row.id));
+      checkOptions.targetAgentIds = [...new Set([...(options.targetAgentIds ?? []), ...companyIds])];
     }
     else if (binding.targetType === "issue") resolved.issueId = binding.targetId;
     else if (binding.targetType === "routine") resolved.routineId = binding.targetId;
@@ -443,8 +604,9 @@ export function connectionManagementService(db: Db) {
       const targets = new Set(options.targetAgentIds ?? []);
       if (gateway.agentId) targets.add(gateway.agentId);
       else {
-        const rows = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, resource.companyId));
-        rows.forEach(row => targets.add(row.id));
+        const companyIds = options.profileAuthorizationBatch?.companyAgentIds
+          ?? new Set((await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, resource.companyId))).map(row => row.id));
+        companyIds.forEach(agentId => targets.add(agentId));
       }
       checkOptions.targetAgentIds = [...targets];
     } else throw forbidden("Unsupported profile binding target");
@@ -718,7 +880,7 @@ export function connectionManagementService(db: Db) {
       return accounts.filter((account) => allowedIds.has(account.id));
     });
   }
-  return { authorize, authorizeBindingTarget, capability, describeAgentInstallCapabilities, filterReadableAiConnections };
+  return { authorize, authorizeBindingTarget, capability, describeAgentInstallCapabilities, filterReadableAiConnections, loadProfileAuthorizationBatch };
 }
 
 /** A pending provider login can finish after a successful yielding run. This

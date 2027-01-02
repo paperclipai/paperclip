@@ -433,6 +433,96 @@ describe("connection management with production default agents", () => {
     } finally { factory.mockRestore(); }
   });
 
+  it("keeps the visible profile list unchanged when profile authorization facts are batched", async () => {
+    const f = await fixture();
+    const visibleConnection = await f.request("POST", `/companies/${f.companyId}/tools/connections`, {
+      name: "Visible profile account",
+      transport: "mcp_remote",
+      authKind: "none",
+      config: { url: "https://1.1.1.1/mcp" },
+    });
+    expect(visibleConnection, JSON.stringify(visibleConnection)).toMatchObject({ status: 201 });
+    const privateConnection = await f.request("POST", `/companies/${f.companyId}/tools/connections`, {
+      name: "Private profile account",
+      applicationId: visibleConnection.body.applicationId,
+      transport: "mcp_remote",
+      authKind: "none",
+      config: { url: "https://1.1.1.1/mcp" },
+    });
+    expect(privateConnection, JSON.stringify(privateConnection)).toMatchObject({ status: 201 });
+    await server.db.update(toolConnections).set({ credentialPolicy: "per_user", createdByUserId: randomUUID() })
+      .where(eq(toolConnections.id, privateConnection.body.id));
+
+    const [visibleCatalogEntry, privateCatalogEntry] = await server.db.insert(toolCatalogEntries).values([
+      {
+        companyId: f.companyId,
+        applicationId: visibleConnection.body.applicationId,
+        connectionId: visibleConnection.body.id,
+        name: "visible_tool",
+        toolName: "visible_tool",
+        versionHash: "visible_tool",
+      },
+      {
+        companyId: f.companyId,
+        applicationId: privateConnection.body.applicationId,
+        connectionId: privateConnection.body.id,
+        name: "private_tool",
+        toolName: "private_tool",
+        versionHash: "private_tool",
+      },
+    ]).returning();
+    const [visibleProfile, deniedProfile] = await server.db.insert(toolProfiles).values([
+      { companyId: f.companyId, profileKey: "visible-batch-profile", name: "Visible profile", defaultAction: "deny" },
+      { companyId: f.companyId, profileKey: "denied-batch-profile", name: "Denied profile", defaultAction: "deny" },
+    ]).returning();
+    await server.db.insert(toolProfileEntries).values([
+      { companyId: f.companyId, profileId: visibleProfile.id, selectorType: "catalog_entry", catalogEntryId: visibleCatalogEntry.id, effect: "include" },
+      { companyId: f.companyId, profileId: deniedProfile.id, selectorType: "catalog_entry", catalogEntryId: privateCatalogEntry.id, effect: "include" },
+    ]);
+
+    const profileRows = [visibleProfile, deniedProfile];
+    const actor: AuthorizationActor = {
+      type: "agent",
+      agentId: f.agentId,
+      companyId: f.companyId,
+      keyId: f.key.id,
+      onBehalfOfUserId: f.userId,
+      source: "agent_key",
+    };
+    const resource: ConnectionManagementResource = {
+      type: "connection_management",
+      companyId: f.companyId,
+      purpose: "tool",
+      operation: "GET /companies/:companyId/tools/profiles",
+      readOnly: true,
+      selfServiceUserId: f.userId,
+    };
+    const management = connectionManagementService(server.db);
+    const authorizationBatch = await management.loadProfileAuthorizationBatch(
+      f.companyId,
+      profileRows.map(profile => profile.id),
+    );
+    const visibleProfileIds = async (profileAuthorizationBatch?: typeof authorizationBatch) => {
+      const decisions = await Promise.all(profileRows.map(profile => management.capability(
+        actor,
+        "connections:profiles",
+        { ...resource, profileId: profile.id },
+        { mutation: false, ...(profileAuthorizationBatch ? { profileAuthorizationBatch } : {}) },
+      )));
+      return profileRows.filter((_, index) => decisions[index]!.allowed).map(profile => profile.id);
+    };
+
+    const withoutBatch = await visibleProfileIds();
+    const withBatch = await visibleProfileIds(authorizationBatch);
+    expect(withoutBatch).toEqual([visibleProfile.id]);
+    expect(withBatch).toEqual(withoutBatch);
+
+    const listed = await f.request("GET", `/companies/${f.companyId}/tools/profiles`);
+    expect(listed, JSON.stringify(listed)).toMatchObject({ status: 200 });
+    expect(listed.body.profiles.map((profile: { id: string }) => profile.id)).toContain(visibleProfile.id);
+    expect(listed.body.profiles.map((profile: { id: string }) => profile.id)).not.toContain(deniedProfile.id);
+  });
+
   it("checks every saved profile selector and effective projection against personal account visibility", async () => {
     const f = await fixture();
     const first = await f.request("POST", `/companies/${f.companyId}/tools/connections`, { name: "Owned profile account", transport: "mcp_remote", authKind: "none", config: { url: "https://1.1.1.1/mcp" } });

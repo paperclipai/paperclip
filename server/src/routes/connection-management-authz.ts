@@ -523,7 +523,8 @@ export async function aiLoginUserAction(db: Db, req: Request, companyId: string,
 
 /** Collection projections use the same resolved-resource policy as individual reads. */
 export async function filterConnectionManagementRows<T>(db: Db, req: Request, action: ConnectionManagementAction,
-  rows: T[], resource: (row: T) => Partial<ConnectionManagementResource>): Promise<T[]> {
+  rows: T[], resource: (row: T) => Partial<ConnectionManagementResource>,
+  options: { batchProfileAuthorization?: boolean } = {}): Promise<T[]> {
   if (isCloudSupportSession(req.actor)) {
     const companyId = connectionRequestContext(req)?.resource.companyId || (typeof req.params.companyId === "string" ? req.params.companyId : "");
     return companyId ? withoutGoogleRowsForSupportSession(db, req.actor, companyId, rows, row => resource(row).connectionId) : rows;
@@ -531,9 +532,20 @@ export async function filterConnectionManagementRows<T>(db: Db, req: Request, ac
   if (req.actor.type !== "agent") return rows;
   const context = connectionRequestContext(req);
   if (!context) throw forbidden("Connection management authority is required");
+  const management = connectionManagementService(db);
+  const profileIds = options.batchProfileAuthorization && action === "connections:profiles"
+    ? rows.map(row => resource(row).profileId).filter((id): id is string => typeof id === "string")
+    : [];
+  const profileAuthorizationBatch = profileIds.length === rows.length && profileIds.length > 0
+    ? await management.loadProfileAuthorizationBatch(context.resource.companyId, profileIds)
+    : undefined;
   const visible: T[] = [];
   for (const row of rows) {
-    const decision = await connectionManagementService(db).capability(req.actor, action, { ...context.resource, ...resource(row) }, { mutation: false, readContext: context });
+    const decision = await management.capability(req.actor, action, { ...context.resource, ...resource(row) }, {
+      mutation: false,
+      readContext: context,
+      ...(profileAuthorizationBatch ? { profileAuthorizationBatch } : {}),
+    });
     if (decision.allowed) visible.push(row);
   }
   return visible;
