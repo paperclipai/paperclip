@@ -16,6 +16,7 @@ import {
   type ClipboardEvent as ReactClipboardEvent,
   type ReactNode,
 } from "react";
+import { flushSync } from "react-dom";
 import { useVisibleWelcomeEntry } from "@/lib/onboarding-chat";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { ProjectChatRecipientPicker } from "@/components/project-chat/ProjectChatRecipientPicker";
@@ -1184,6 +1185,9 @@ export function TaskChatComposer({
   const reducedMotion = usePrefersReducedMotion();
   const takeoverHeaderRef = useRef<HTMLDivElement | null>(null);
   const takeoverBodyRef = useRef<HTMLDivElement | null>(null);
+  const [takeoverHasField, setTakeoverHasField] = useState(false);
+  const [takeoverUsed, setTakeoverUsed] = useState(false);
+  const closeTakeoverFieldRef = useRef<(() => boolean) | null>(null);
   const docked = useProjectChatLaneSlot()?.docked ?? true;
   const { scrubbedCompact, expandFromScrub } = useTakeoverScrollScrub({
     active: takeoverVisible && docked,
@@ -1772,6 +1776,40 @@ export function TaskChatComposer({
     setUncertainSubmission(null);
   }
 
+  useLayoutEffect(() => {
+    const body = takeoverBodyRef.current;
+    if (!body) return;
+    const detectField = () => setTakeoverHasField(body.querySelector("textarea, [contenteditable]") !== null);
+    detectField();
+    const fields = new MutationObserver(detectField);
+    fields.observe(body, { childList: true, subtree: true });
+    // The field and its actions end the card. Keep them in view when a phone's
+    // keyboard shrinks it, and the field first if both do not fit.
+    const size = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => {
+      const field = document.activeElement;
+      if (mobile && field?.matches("textarea, [contenteditable='true']") && body.contains(field)) {
+        body.scrollTop = body.scrollHeight;
+        field.scrollIntoView({ block: "nearest" });
+      }
+    });
+    size?.observe(body);
+    return () => {
+      fields.disconnect();
+      size?.disconnect();
+      setTakeoverHasField(false);
+      setTakeoverUsed(false);
+    };
+  }, [mobile, takeover?.id, takeoverVisible]);
+
+  function backToMessage() {
+    // Commit first: iOS keeps its keyboard only for a focus inside the tap.
+    flushSync(() => {
+      if (closeTakeoverFieldRef.current?.()) setTakeoverHasField(false);
+      else setTakeoverCollapsed(true);
+    });
+    surfaceRef.current?.querySelector<HTMLElement>("[contenteditable='true'], textarea")?.focus({ preventScroll: true });
+  }
+
   function skipTakeover() {
     if (!takeover) return;
     setTakeoverBusy(true);
@@ -1803,6 +1841,9 @@ export function TaskChatComposer({
 
   const takeoverCompact = takeoverCollapsed || scrubbedCompact;
   const mobileSummary = mobile && takeoverCompact;
+  // Once the person uses a card, its text field takes the message box's place.
+  // The box stays mounted, so its draft survives.
+  const takeoverFieldOpen = takeoverVisible && !takeoverCompact && takeoverHasField && takeoverUsed;
   const toggleTakeoverExpanded = () => {
     if (scrubbedCompact && !takeoverCollapsed) {
       expandFromScrub();
@@ -1841,6 +1882,7 @@ export function TaskChatComposer({
             scrubbedCompact && "cursor-pointer hover:border-foreground/25",
             onWelcomeChoicesRevealed && (revealChoices ? "tc-onboarding-choices" : "invisible"),
             mobile || takeover.selfScrolling ? "flex flex-col overflow-hidden" : "overflow-y-auto scrollbar-auto-hide",
+            mobile && takeoverFieldOpen && "in-data-[keyboard-open=true]:px-3 in-data-[keyboard-open=true]:py-2 [--tc-mobile-interaction-card-max-h:var(--tc-mobile-interaction-card-field-max-h)]",
             mobile ? "max-h-(--tc-mobile-interaction-card-max-h) overscroll-y-contain" : "max-h-(--tc-interaction-card-max-h) overscroll-y-contain",
           )}
           ref={takeoverElement}
@@ -1863,6 +1905,7 @@ export function TaskChatComposer({
                 : !mobile && takeover.hideLabel && takeover.pendingCount === 1
                   ? "absolute right-0 top-0 z-10"
                   : "mb-3",
+              takeoverFieldOpen && "in-data-[keyboard-open=true]:hidden",
             )}
             data-testid="task-chat-composer-takeover-header"
           >
@@ -1992,7 +2035,7 @@ export function TaskChatComposer({
               ))}
             </div>
           ) : null}
-          <div ref={takeoverBodyRef} id={takeoverBodyId} className={cn(
+          <div ref={takeoverBodyRef} id={takeoverBodyId} onClickCapture={() => setTakeoverUsed(true)} onInputCapture={() => setTakeoverUsed(true)} className={cn(
             takeover.selfScrolling
               ? "flex min-h-0 flex-initial flex-col"
               : !mobile && takeover.hideLabel && takeover.pendingCount === 1 ? "pr-8" : "pr-1",
@@ -2008,6 +2051,7 @@ export function TaskChatComposer({
                 headerSlot: takeoverHeaderSlot,
                 controlsSlot: takeoverControlsSlot,
                 setHeaderClaimed: setTakeoverHeaderClaimed,
+                closeFieldRef: closeTakeoverFieldRef,
               }}
             >
               {takeover.content}
@@ -2044,11 +2088,26 @@ export function TaskChatComposer({
           ) : null}
         </ul>
       ) : null}
+      {takeoverFieldOpen ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          className={cn("self-start text-muted-foreground", mobile && "h-11")}
+          onClick={backToMessage}
+        >
+          <ChevronLeft aria-hidden />
+          Back to message
+        </Button>
+      ) : null}
       <div
         ref={surfaceRef}
         data-editor-autocomplete-anchor=""
         data-composer-compact={isCompact ? "true" : undefined}
-        className={taskChatComposerSurfaceClasses(mobile, streamlined, isCompact)}
+        className={cn(
+          taskChatComposerSurfaceClasses(mobile, streamlined, isCompact),
+          takeoverFieldOpen && "hidden",
+        )}
         onPointerDownCapture={markPointerInsideSurface}
         onMouseDownCapture={markPointerInsideSurface}
         onFocusCapture={(e) => {

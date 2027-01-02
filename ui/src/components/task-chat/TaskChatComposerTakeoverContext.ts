@@ -3,6 +3,7 @@ import {
   useContext,
   useLayoutEffect,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
 
@@ -14,6 +15,8 @@ interface TaskChatComposerTakeoverActions {
   headerSlot: HTMLElement | null;
   controlsSlot: HTMLElement | null;
   setHeaderClaimed: (claimed: boolean) => void;
+  /** Set by a card that can close its text field for Back to message. Returns false when none was closed. */
+  closeFieldRef?: RefObject<(() => boolean) | null>;
 }
 
 export const TaskChatComposerTakeoverActionsContext =

@@ -89,9 +89,9 @@ test.describe("Chat launch after onboarding wizard", () => {
         await field.fill("discard this draft");
         await choices.getByRole("radio", { name: "Interview me about my goals" }).click();
         await expect(field).toHaveCount(0);
+        await expectWelcomeCardAboveComposer(page);
         await choices.getByRole("radio", { name: option }).click();
         await field.fill(task);
-        await expectWelcomeCardAboveComposer(page);
         const companies = await (await page.request.get("/api/companies")).json();
         const company = companies.find((candidate: {name: string}) => candidate.name === companyName);
         expect(await (await page.request.get(`/api/companies/${company.id}/heartbeat-runs`)).json()).toEqual([]);

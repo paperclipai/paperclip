@@ -431,6 +431,10 @@ reminder; dismissing one clears the composer and stays effective after reload fo
 that person and task. Other inputs keep a pending indicator that can reopen them;
 resolving or skipping the input removes that indicator.
 
+Once a person uses a card that shows a text field, the message box gives its place
+to the card. **Back to message** returns the message box, clears a chosen write-in
+option, and keeps both texts.
+
 A routine offer is not an input the agent waits on, so it stays in the
 conversation instead of above the composer. After an agent finishes a task that
 recurs, its offer appears directly after the completion message as a card from

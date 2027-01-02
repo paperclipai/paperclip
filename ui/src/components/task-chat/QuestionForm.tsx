@@ -384,6 +384,12 @@ function QuestionFormForRequest({
       ),
     [answers, customActive, questionSet.questions, serverChecksPatterns],
   );
+  useEffect(() => {
+    const ref = takeoverActions?.closeFieldRef;
+    if (!ref || !question) return;
+    ref.current = closeField;
+    return () => { ref.current = null; };
+  });
   if (!question)
     return (
       <p className="text-sm text-muted-foreground">
@@ -452,6 +458,16 @@ function QuestionFormForRequest({
       ...(!multiple && active ? { selectedOptionIds: [] } : {}),
       ...(active ? { customText: answer.customText ?? "" } : {}),
     }, active, false);
+  }
+
+  /** Back to message clears the write-in that opened the field, but keeps its text. */
+  function closeField() {
+    if (busy) return false;
+    if (isCustomActive) updateAnswer(answer, false);
+    else if (inlineTextOption && inlineField) {
+      updateAnswer({ ...answer, selectedOptionIds: selected.filter(id => id !== inlineTextOption.optionId) });
+    } else return false;
+    return true;
   }
 
   async function submit(draft = latestDraft()) {
