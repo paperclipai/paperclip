@@ -5,6 +5,7 @@ import { assignmentStopFieldsSql, assignmentStopRequested } from "./dot-assignme
 import { observeDuetReceipt } from "./duet-receipt-access.js";
 import { publishLiveEvent } from "../../services/live-events.js";
 import { createReceiptSignals } from "./receipt-signals.js";
+import { receiptWaitPolicy, RECEIPT_RECOVERY_INTERVAL_MS } from "./receipt-wait.js";
 import { grokIntakeOfferSignals } from "./grok-intake-offer-wait.js";
 import { recordMuseHandoff } from "../../services/muse-handoff-timing.js";
 import { publishDatabaseWorkSettled, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
@@ -40,7 +41,7 @@ const STORES = {
 const MUSE_FEEDBACK_MESSAGE = "Read and apply each current correction before proposing completion.";
 type Provider=keyof typeof STORES;
 type Database=Db|ExternalAdmissionTransaction;
-export const CONNECTED_RECEIPT_WAIT_MS = 12_000;
+export { CONNECTED_RECEIPT_WAIT_MS } from "./receipt-wait.js";
 export type NativeOperationOptions = {
   deadline?: number;
   waitForDotReply?: boolean;
@@ -418,23 +419,21 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     const {reserved, inserted}=await reserveNativeOperation(subject,authority,command,proof,options?.beforeReserve);
     if (inserted && provider === "muse" && action === "accept") recordMuseHandoff("claim", a.runId, a.offeredAt ?? a.createdAt);
     const localController = ports.has(a.runId);
-    const dotReply = provider === "openai_dot" && b.providerKind === "openai_dot" &&
-      options?.waitForDotReply === true;
-    const crossReplicaWait = !localController && (provider === "muse" || dotReply);
     if(localController && store.replay.some(status=>status===reserved.status))void forward(reserved).catch(()=>{});
-    const localMuseWait = provider === "muse" && localController;
     const runnerConnected = () => ports.get(a.runId)?.isRunnerConnected?.() === true;
-    const grokWait = provider === "openai_dot" && b.providerKind === "grok_bot" &&
-      (action === "accept" || action === "tool" || (action === "finish" && options?.deadline !== undefined)) && runnerConnected();
-    const connectedReceiptWait = grokWait || (dotReply && runnerConnected());
-    const checkAtDeadline = connectedReceiptWait || (crossReplicaWait && dotReply);
+    const wait = receiptWaitPolicy({
+      provider: provider === "muse" ? "muse" : b.providerKind,
+      action,
+      controller: !localController ? "remote" : runnerConnected() ? "connected" : "disconnected",
+      waitForDotReply: options?.waitForDotReply,
+      deadline: options?.deadline,
+    });
     const waitStartedAt = performance.now();
-    const deadline = Math.min(waitStartedAt + (connectedReceiptWait ? CONNECTED_RECEIPT_WAIT_MS : crossReplicaWait ? 2_500 : 1_500),
-      options?.deadline ?? Infinity);
+    const deadline = Math.min(waitStartedAt + wait.windowMs, options?.deadline ?? Infinity);
     // Subscribe before the first read. Signals only wake readers. Each one
     // still checks the durable outcome and current authority on return.
-    const observer = connectedReceiptWait || localMuseWait ? receiptSignals.observe(reserved.id) : null;
-    let replicaDelay = 50;
+    const observer = wait.observeSignals ? receiptSignals.observe(reserved.id) : null;
+    let attempt = 0;
     try {
       for (;;) {
         const r = await receipt(db, reserved.id);
@@ -454,14 +453,11 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
           return { status: "unknown", assignmentId: id, requestId, canReplay: false };
         }
         const now = performance.now();
-        if (now >= deadline || (connectedReceiptWait && !runnerConnected())) break;
-        const interval = localMuseWait ? 250 : crossReplicaWait ? replicaDelay
-          : connectedReceiptWait && now - waitStartedAt >= 400 ? 550 : 50;
-        const delay = Math.min(interval, deadline - now);
+        if (now >= deadline || (wait.stopOnDisconnect && !runnerConnected())) break;
+        const delay = Math.min(wait.intervalMs(now - waitStartedAt, attempt++), deadline - now);
         if (observer) await observer.wait(delay);
         else await new Promise(resolve => setTimeout(resolve, delay));
-        if (crossReplicaWait) replicaDelay = Math.min(replicaDelay * 2, 250);
-        if (!checkAtDeadline && performance.now() >= deadline) break;
+        if (!wait.finalRead && performance.now() >= deadline) break;
       }
     } finally {
       observer?.close();
@@ -537,7 +533,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
             draining = false;
             if (ports.get(runId)?.token === token) {
               if (queued) { queued = false; kick(); }
-              else { timer = setTimeout(kick, 2000); timer.unref(); }
+              else { timer = setTimeout(kick, RECEIPT_RECOVERY_INTERVAL_MS); timer.unref(); }
             }
           }
         };
