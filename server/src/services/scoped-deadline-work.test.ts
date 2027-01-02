@@ -615,7 +615,6 @@ describe("registerScopedDeadlineWork scope matching and draining", () => {
           queue: DELIVERY_QUEUES.nativeHarnessBackupExpiration,
           batchSize: 10,
           minimumPassIntervalMs: 1000,
-          backstop: (scope) => (scope ? now + 30_000 : null),
           decodeScope: (hint) => (hint === "*" ? undefined : { scopeId: hint }),
           matches: (entry, scope) => {
             if (!scope) return true;
@@ -650,6 +649,7 @@ describe("registerScopedDeadlineWork scope matching and draining", () => {
       expect(onError).not.toHaveBeenCalled();
       // Without lazy matching in takeCompanyWorkBatch and early cutoff in next(),
       // 2000 entries x 50 scopes would be 100,000+ matches() calls per pass.
+      expect(matchCalls).toBeGreaterThan(0);
       expect(matchCalls).toBeLessThan(2_000);
     } finally {
       await coordinator.stop();
