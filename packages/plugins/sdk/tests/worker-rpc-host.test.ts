@@ -2301,3 +2301,75 @@ describe("worker telemetry event delivery", () => {
     }
   });
 });
+
+describe("worker http.fetch binary response", () => {
+  it("rebuilds the Response bytes from bodyBase64 and keeps text as text", async () => {
+    const input = new PassThrough(), output = new PassThrough();
+    const reader = createInterface({ input: output });
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff]);
+    const plugin = definePlugin({
+      async setup(ctx) {
+        ctx.data.register("fetch", async (params) => {
+          const response = await ctx.http.fetch(String(params.url));
+          const bytes = Buffer.from(await response.arrayBuffer());
+          return { base64: bytes.toString("base64"), contentType: response.headers.get("content-type"), status: response.status };
+        });
+      },
+    });
+    const worker = startWorkerRpcHost({ plugin, stdin: input, stdout: output });
+    let sequence = 0;
+    const pending = new Map<string, (value: JsonRpcResponse) => void>();
+    const fetchRequests: Array<{ url: string; acceptsBodyBase64?: boolean }> = [];
+    reader.on("line", line => {
+      const message = parseMessage(line);
+      if (isJsonRpcResponse(message)) {
+        pending.get(String(message.id))?.(message);
+        pending.delete(String(message.id));
+        return;
+      }
+      if (!isJsonRpcRequest(message) || message.method !== "http.fetch") return;
+      const params = message.params as { url: string; acceptsBodyBase64?: boolean };
+      fetchRequests.push(params);
+      const result = params.url.endsWith("/binary")
+        ? { status: 200, statusText: "OK", headers: { "content-type": "image/png" }, body: png.toString("utf8"), bodyBase64: png.toString("base64") }
+        : params.url.endsWith("/empty")
+          ? { status: 204, statusText: "No Content", headers: {}, body: "" }
+          : { status: 200, statusText: "OK", headers: { "content-type": "text/plain" }, body: "hello text" };
+      input.write(serializeMessage(createSuccessResponse(message.id, result)));
+    });
+    const call = (method: string, params: unknown) => new Promise<JsonRpcResponse>(resolve => {
+      const id = String(++sequence);
+      pending.set(id, resolve);
+      input.write(serializeMessage(createRequest(method, params, id)));
+    });
+    try {
+      await call("initialize", {
+        manifest: {
+          id: "fixture.http",
+          apiVersion: 1,
+          version: "1.0.0",
+          displayName: "HTTP",
+          description: "Fixture",
+          author: "Tests",
+          categories: ["automation"],
+          capabilities: ["http.outbound"],
+          entrypoints: {},
+        },
+        config: {},
+        databaseNamespace: null,
+      });
+      const binary = await call("getData", { key: "fetch", companyId: "company", params: { url: "https://example.test/binary" } }) as { result?: unknown };
+      expect(binary.result).toEqual({ base64: png.toString("base64"), contentType: "image/png", status: 200 });
+      const text = await call("getData", { key: "fetch", companyId: "company", params: { url: "https://example.test/text" } }) as { result?: unknown };
+      expect(text.result).toEqual({ base64: Buffer.from("hello text").toString("base64"), contentType: "text/plain", status: 200 });
+      const empty = await call("getData", { key: "fetch", companyId: "company", params: { url: "https://example.test/empty" } }) as { result?: unknown };
+      expect(empty.result).toEqual({ base64: "", contentType: null, status: 204 });
+      expect(fetchRequests.map((request) => request.acceptsBodyBase64)).toEqual([true, true, true]);
+    } finally {
+      worker.stop();
+      reader.close();
+      input.destroy();
+      output.destroy();
+    }
+  });
+});
