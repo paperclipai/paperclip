@@ -95,4 +95,54 @@ describe("released Antigravity without a candidate grant", () => {
     });
     expect(environment.PAPERCLIP_ACPX_PROVIDER_RECOVERY_POLICY).toBe("allow_replacement_after_governed_wait");
   });
+
+  it("propagates validated provider pack roots only to Antigravity and rejects unsafe paths", () => {
+    qualification.antigravity = "qualified";
+    const remotePackEnv = createCapabilityRunnerdProviderEnvironment({
+      provider: "acpx",
+      options: {
+        provider: "acpx",
+        acpxAgent: "antigravity",
+        environment: { PATH: "/bin", PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH: " /opt/paperclip-runner/provider-pack/ " },
+      },
+      identity, codexHome: "/isolated/home", runtimeContextPath: "/isolated/context.json", hasRuntimeContext: false,
+    });
+    expect(remotePackEnv.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH).toBe("/opt/paperclip-runner/provider-pack");
+
+    const daytonaPackEnv = createCapabilityRunnerdProviderEnvironment({
+      provider: "acpx",
+      options: {
+        provider: "acpx",
+        acpxAgent: "antigravity",
+        environment: { PATH: "/bin", PAPERCLIP_RUNNER_PROVIDER_PACK_ROOT: "/opt/paperclip-runner/provider-pack" },
+      },
+      identity, codexHome: "/isolated/home", runtimeContextPath: "/isolated/context.json", hasRuntimeContext: false,
+    });
+    expect(daytonaPackEnv.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH).toBe("/opt/paperclip-runner/provider-pack");
+
+    for (const agent of ["codex", "claude"] as const) {
+      const sibling = createCapabilityRunnerdProviderEnvironment({
+        provider: "acpx",
+        options: {
+          provider: "acpx",
+          acpxAgent: agent,
+          environment: { PATH: "/bin", PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH: "/opt/paperclip-runner/provider-pack" },
+        },
+        identity, codexHome: "/isolated/home", runtimeContextPath: "/isolated/context.json", hasRuntimeContext: false,
+      });
+      expect(sibling.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH).toBeUndefined();
+    }
+
+    for (const bad of ["relative/pack", "/opt/paperclip-runner/../etc", "/opt/pack\0bad"]) {
+      expect(() => createCapabilityRunnerdProviderEnvironment({
+        provider: "acpx",
+        options: {
+          provider: "acpx",
+          acpxAgent: "antigravity",
+          environment: { PATH: "/bin", PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH: bad },
+        },
+        identity, codexHome: "/isolated/home", runtimeContextPath: "/isolated/context.json", hasRuntimeContext: false,
+      })).toThrow(/normalized absolute path/);
+    }
+  });
 });

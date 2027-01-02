@@ -75,7 +75,23 @@ describe("Antigravity runtime resolution", () => {
     expect(() => antigravityProviderPackRoot({ [PACK_ENV]: "provider-pack" })).toThrow(/normalized absolute path/);
     expect(() => antigravityProviderPackRoot({ [PACK_ENV]: "/opt/paperclip-runner/../etc" })).toThrow(/normalized absolute path/);
     expect(antigravityProviderPackRoot({ [PACK_ENV]: " /opt/paperclip-runner/provider-pack/ " })).toBe("/opt/paperclip-runner/provider-pack");
+    expect(antigravityProviderPackRoot({ PAPERCLIP_RUNNER_PROVIDER_PACK_ROOT: " /opt/paperclip-runner/provider-pack/ " })).toBe("/opt/paperclip-runner/provider-pack");
+    expect(antigravityProviderPackRoot({ [PACK_ENV]: "", PAPERCLIP_RUNNER_PROVIDER_PACK_ROOT: "/opt/paperclip-runner/provider-pack" })).toBeUndefined();
+    expect(() => antigravityProviderPackRoot({ PAPERCLIP_RUNNER_PROVIDER_PACK_ROOT: "provider-pack" })).toThrow(/normalized absolute path/);
+    expect(() => antigravityProviderPackRoot({ PAPERCLIP_RUNNER_PROVIDER_PACK_ROOT: "/opt/paperclip-runner/../etc" })).toThrow(/normalized absolute path/);
     expect(antigravityProviderPackRoot({})).toBeUndefined();
+  });
+
+  it("resolves the Docker provider pack from PAPERCLIP_RUNNER_PROVIDER_PACK_ROOT without host cache fallback", async () => {
+    const { root, pack, packed } = await layout();
+    await mkdir(packed("linux-x64"), { recursive: true });
+    const emptyHome = join(root, "empty-home");
+    const spec = antigravityNativeDistributionSpec("linux", "x64", [], {
+      home: emptyHome,
+      environment: { PAPERCLIP_RUNNER_PROVIDER_PACK_ROOT: pack },
+    });
+    expect(spec.distributionRoot).toBe(packed("linux-x64"));
+    expect(spec.distributionRoot).not.toContain(emptyHome);
   });
 
   it.runIf(pinned)("binds sign-in, model discovery and installation verification to the same provider pack", async () => {
