@@ -35,6 +35,7 @@ import { getCachedIssueDetail } from "../lib/issueDetailCache";
 import { queryKeys } from "../lib/queryKeys";
 import { isCompanyBoardPath, parseIssueReferenceFromHref, remarkLinkIssueReferences } from "../lib/issue-reference";
 import {
+  createRemarkLocalFileLinkDemotion,
   createRemarkWorkspaceFileRefs,
   parseWorkspaceFileHref,
   WORKSPACE_FILE_HREF_PREFIX,
@@ -1284,6 +1285,7 @@ function MarkdownBodyImpl({
     if (linkIssueReferences) {
       plugins.push([remarkLinkIssueReferences, { knownPrefixes }]);
     }
+    plugins.push(createRemarkLocalFileLinkDemotion());
     if (softBreaks) {
       plugins.push(remarkSoftBreaks);
     }
