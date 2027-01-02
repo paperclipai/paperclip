@@ -157,6 +157,14 @@ vi.mock("@/hooks/useIssueNavigationPrefetch", () => ({
   useIssueNavigationPrefetch: () => ({}),
 }));
 
+vi.mock("@/plugins/slots", () => ({
+  PluginSlotOutlet: () => null,
+}));
+
+vi.mock("@/plugins/launchers", () => ({
+  PluginLauncherOutlet: () => null,
+}));
+
 vi.mock("./SidebarCompanyMenu", () => ({
   SidebarCompanyMenu: () => <div data-testid="company-menu">Paperclip</div>,
 }));

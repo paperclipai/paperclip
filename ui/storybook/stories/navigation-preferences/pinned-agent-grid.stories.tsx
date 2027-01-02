@@ -2,6 +2,7 @@ import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, fireEvent, userEvent, waitFor, within } from "storybook/test";
 import { appearanceForPalette, type Agent, type Issue } from "@paperclipai/shared";
 import { CoordinatorSidebar } from "@/components/CoordinatorSidebar";
+import { PluginLauncherProvider } from "@/plugins/launchers";
 import { agentChatPinKey } from "@/components/AgentChatPin";
 import { projectPinKey, taskPinKey } from "@/lib/navigation-pin-keys";
 import { getRecentTasksStorageKey, recordRecentTask } from "@/lib/recent-tasks";
@@ -118,7 +119,7 @@ function PinnedAgentGridSidebarFrame(_args: Args) {
   return (
     <div className="coordinator-workspace flex h-screen bg-background">
       <div className="h-screen w-64 shrink-0">
-        <CoordinatorSidebar />
+        <PluginLauncherProvider><CoordinatorSidebar /></PluginLauncherProvider>
       </div>
       <main className="flex flex-1 flex-col items-center justify-center p-8 text-center text-sm text-muted-foreground">
         <p className="font-medium text-foreground">Pinned agent grid (Experimental)</p>

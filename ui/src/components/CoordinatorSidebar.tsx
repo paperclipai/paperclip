@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Inbox, Boxes, CircleCheck, Compass, Database, Folder, History, LayoutDashboard, MessageCircle, MoreHorizontal, Network, Plus, Repeat, Search, Settings, SquarePen, Unplug, type LucideIcon } from "lucide-react";
+import { focusAwareExperimentalSettingsQueryOptions } from "@/api/companies-query";
+import { Inbox, Boxes, CircleCheck, Compass, Database, Folder, History, LayoutDashboard, MessageCircle, MoreHorizontal, Network, Plus, Repeat, Search, Settings, SquarePen, Target, Unplug, type LucideIcon } from "lucide-react";
 import type { Agent, Issue, IssueSummary, Project } from "@paperclipai/shared";
-import { queryKeys } from "@/lib/queryKeys";
 import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
 import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 import { useInboxMinePrefetchHandlers } from "@/hooks/useInboxMineIssues";
@@ -11,6 +11,7 @@ import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
 import { useRecentTasks } from "@/hooks/useRecentTasks";
 import { useRecentTaskOpenWarmup } from "@/hooks/useRecentTaskOpenWarmup";
 import { projectPinKey, usePinnedNavigation } from "@/hooks/usePinnedNavigation";
+import { useCompany } from "@/context/CompanyContext";
 import { useDialogActions } from "@/context/DialogContext";
 import { useSidebar } from "@/context/SidebarContext";
 import { useCoarsePointer } from "@/hooks/useCoarsePointer";
@@ -50,6 +51,8 @@ import {
   buildPinnedAgentGridItems,
   mergeReorderedAgentPinKeys,
 } from "./SidebarPinnedAgentGrid";
+import { PluginSlotOutlet } from "@/plugins/slots";
+import { PluginLauncherOutlet } from "@/plugins/launchers";
 
 const NO_AGENTS: readonly Agent[] = [];
 const NO_CHATS: readonly Issue[] = [];
@@ -278,6 +281,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   // Responsibilities (experimental) is home, named Dashboard, and leads Chat,
   // Tasks and Inbox. The classic dashboard leaves More: one Dashboard at a time.
   const { enabled: responsibilitiesHome } = useResponsibilitiesEnabled();
+  const { data: experimentalSettings } = useQuery(focusAwareExperimentalSettingsQueryOptions);
   const destinations = useMemo(
     () =>
       moreDestinations.filter((item) => {
@@ -286,6 +290,8 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       }),
     [responsibilitiesHome],
   );
+  const { selectedCompany } = useCompany();
+  const pluginContext = { companyId, companyPrefix: selectedCompany?.issuePrefix ?? null };
   const [moreOpen, setMoreOpen] = useState(false);
   const [recentsOpen, setRecentsOpen] = useState(true);
   const moreContentRef = useRef<HTMLDivElement>(null);
@@ -496,9 +502,12 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
           className="absolute right-3 top-1/2 -translate-y-1/2 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity group-hover/coordinator-new:opacity-100 group-focus-within/coordinator-new:opacity-100 pointer-coarse:opacity-100 hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring"><Plus className="size-4" /></button>
       </div>
       <SidebarNavItem className="design-sidebar-item" to="/decisions" label="Inbox" icon={Inbox} badge={attentionCount} badgeLabel="decisions" />
+      {experimentalSettings?.enableGoalsSidebarLink === true && <SidebarNavItem className="design-sidebar-item" to="/goals" label="Goals" icon={Target} />}
     </div>
   </>;
   const pinnedAndMoreItems = <>
+    <PluginSlotOutlet slotTypes={["sidebar"]} context={pluginContext} className="flex flex-col gap-0.5" itemClassName="design-sidebar-plugin-item" missingBehavior="placeholder" />
+    <PluginLauncherOutlet placementZones={["sidebar"]} context={pluginContext} className="flex flex-col gap-0.5" itemClassName="design-sidebar-plugin-item mx-2" onNavigate={isMobile ? () => setSidebarOpen(false) : undefined} />
     {orderedPins.length > 0 && <PinnedNavigationList
       key={`${companyId}:${userId}`}
       items={orderedPins}
@@ -551,6 +560,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       </div>
     </SidebarSection></div>}
     {children}
+    <PluginSlotOutlet slotTypes={["sidebarPanel"]} context={pluginContext} className="flex flex-col gap-3 px-3" itemClassName="rounded-lg border border-border p-3" missingBehavior="placeholder" />
   </>;
   return <SidebarNumberShortcuts keys={shortcutKeys}><FlyoutAppearanceProvider><TruncatedTextMarqueeProvider><aside
     data-sidebar-edit={editMode ? "true" : undefined}
