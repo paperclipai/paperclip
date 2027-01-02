@@ -32,6 +32,27 @@ import {
 import { createSameTaskRetirementTransport } from "./plugin-runner-task-retirement.js";
 
 const RELAUNCH_TICKET_TTL_MS = 60_000;
+const REATTACHMENT_RETRY_DELAYS_MS = [100, 300] as const;
+
+async function retryReattachmentPluginTaskOperation<T>(
+  operation: () => Promise<T>,
+  deadlineMs: number,
+): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (readRemoteRunnerRecoveryError(error)) throw error;
+      const meta = readPluginTaskError(error);
+      const backoffMs = REATTACHMENT_RETRY_DELAYS_MS[attempt];
+      if (!meta || isNonRetryablePluginTaskError(meta) || backoffMs === undefined || Date.now() + backoffMs >= deadlineMs) {
+        throw error;
+      }
+      await new Promise<void>(resolve => setTimeout(resolve, backoffMs));
+      if (Date.now() >= deadlineMs) throw error;
+    }
+  }
+}
 
 async function createStoppedPluginRunnerTaskError(
   task: (operation: unknown) => Promise<unknown>,
@@ -42,29 +63,14 @@ async function createStoppedPluginRunnerTaskError(
 ): Promise<unknown> {
   const operation = environmentTaskOperationSchema.parse({ kind: "read_state", identity });
   const readStateTimeoutMs = settledExitPolicy ? SETTLED_EXIT_PROOF_READ_STATE_TIMEOUT_MS : undefined;
-  const readStateWithRetry = async () => {
-    if (!settledExitPolicy) return task(operation);
-    const retryDelaysMs = [100, 300] as const;
-    const deadline = Date.now() + SETTLED_EXIT_PROOF_READ_STATE_TIMEOUT_MS;
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        return await task(operation);
-      } catch (error) {
-        const meta = readPluginTaskError(error);
-        const backoffMs = retryDelaysMs[attempt];
-        if (!meta || isNonRetryablePluginTaskError(meta) || backoffMs === undefined || Date.now() + backoffMs >= deadline) {
-          throw error;
-        }
-        await delay(backoffMs);
-        if (Date.now() >= deadline) throw error;
-      }
-    }
-  };
+  const readStateDeadline = readStateTimeoutMs !== undefined ? Date.now() + readStateTimeoutMs : 0;
   const { durableState, readStateRecord, exitedDiagnostics } =
     operation.kind === "read_state"
       ? await readStoppedPluginTaskDiagnostics({
           status,
-          readState: readStateWithRetry,
+          readState: readStateTimeoutMs !== undefined
+            ? () => retryReattachmentPluginTaskOperation(() => task(operation), readStateDeadline)
+            : () => task(operation),
           parseStateResult: (raw) => environmentTaskResultSchema.parse(raw),
           matchesIdentity: (state) => pluginRunnerStateMatchesIdentity(state, operation.identity),
           redact: redactSensitiveText,
@@ -96,29 +102,17 @@ export async function verifyPluginRunnerTaskReattachment(
   const operation = environmentTaskOperationSchema.parse({ kind: "read_state", identity });
   if (operation.kind !== "read_state") throw new Error("Plugin Runner recovery identity unavailable");
   let rawStatus: unknown;
-  const retryDelaysMs = [100, 300] as const;
-  const reattachDeadline = Date.now() + DEFAULT_STATUS_READ_WINDOW_MS;
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      rawStatus = await task({ kind: "status" });
-      break;
-    } catch (error) {
-      if (readRemoteRunnerRecoveryError(error)) throw error;
-      const meta = readPluginTaskError(error);
-      if (
-        meta &&
-        !isNonRetryablePluginTaskError(meta) &&
-        attempt < retryDelaysMs.length &&
-        Date.now() < reattachDeadline
-      ) {
-        await delay(retryDelaysMs[attempt]!);
-        continue;
-      }
-      throw attachRemoteRunnerRecoveryDiagnostic(error, {
-        stage: "process_verification",
-        reason: "probe_transport_failed",
-      });
-    }
+  try {
+    rawStatus = await retryReattachmentPluginTaskOperation(
+      () => task({ kind: "status" }),
+      Date.now() + DEFAULT_STATUS_READ_WINDOW_MS,
+    );
+  } catch (error) {
+    if (readRemoteRunnerRecoveryError(error)) throw error;
+    throw attachRemoteRunnerRecoveryDiagnostic(error, {
+      stage: "process_verification",
+      reason: "probe_transport_failed",
+    });
   }
   const parsedStatus = environmentTaskResultSchema.safeParse(rawStatus);
   if (!parsedStatus.success || parsedStatus.data.kind !== "status") {

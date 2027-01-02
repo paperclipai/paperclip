@@ -451,7 +451,6 @@ export function formatStoppedPluginTaskStatus(
 }
 
 export const DEFAULT_STOPPED_PLUGIN_TASK_DIAGNOSTIC_TIMEOUT_MS = 1_500;
-/** Decision-bearing settled-exit proof (`settledExitPolicy`) needs room for remote sandbox RPCs. */
 export const SETTLED_EXIT_PROOF_READ_STATE_TIMEOUT_MS = 15_000;
 
 export async function readStoppedPluginTaskDiagnostics(input: {
