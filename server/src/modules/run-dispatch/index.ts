@@ -70,8 +70,8 @@ export type RunDispatchDeps = {
   adapter?: ScheduledRetryReader & RunDispatchWriter;
 };
 
-export function canClaimLockedAssignment(tx: Db, run: typeof heartbeatRuns.$inferSelect) {
-  return createPostgresRunDispatchAdapter(tx).canClaimLockedAssignment(run);
+export function canClaimLockedSelection(tx: Db, run: typeof heartbeatRuns.$inferSelect, source: "assignment" | "on_demand") {
+  return createPostgresRunDispatchAdapter(tx).canClaimLockedSelection(run, source);
 }
 
 /**

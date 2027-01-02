@@ -1042,14 +1042,17 @@ export function githubChatReviewService(
       const byPath = new Map(
         permittedFiles.map((file) => [file.filename, file]),
       );
-      if (
-        assessment.findings.some((f) => !byPath.has(f.path)) ||
-        assessment.coverage.reviewedPaths.some((path) => !byPath.has(path))
-      )
+      const findingIndex = assessment.findings.findIndex((f) => !byPath.has(f.path));
+      const reviewedPathIndex = assessment.coverage.reviewedPaths.findIndex((path) => !byPath.has(path));
+      if (findingIndex !== -1 || reviewedPathIndex !== -1) {
+        const field = findingIndex !== -1
+          ? `findings[${findingIndex}].path`
+          : `coverage.reviewedPaths[${reviewedPathIndex}]`;
         throw conflict(
-          "Assessment coverage and findings must refer to this PR's allowed changed files",
+          `${field} must match an allowed changed file for this PR head. Check read_pull_request(files) and submit the corrected review.`,
           { reasonCode: "github_review_path_not_in_pr" },
         );
+      }
       const coverageGap = assessment.complete
         ? githubCompleteCoverageGap(
             permittedFiles.map((file) => file.filename),

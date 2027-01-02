@@ -55,6 +55,13 @@ Grok can accept a trigger without running the routine. [Grok routine triggers](h
 authenticated reply before choosing **Done**. This creates no task. Use
 **Save & exit** to preserve unfinished setup.
 
+Only **Copy routine instructions** supplies text for the saved webhook routine.
+**Copy connection instructions** and **Copy tool refresh prompt** are separate
+one-time chat requests. In Grok Desktop **Activity**, long paragraphs in the
+saved routine can appear cut off. If a sentence looks incomplete, compare it
+with the full routine prompt in Paperclip. A shortened preview does not tell
+you which instructions Grok ran.
+
 Manage the Bot from its agent's **Runtime** settings. This shows connection
 health, routine configuration, and verification. Model selection, local paths,
 and runtime tests are managed outside Paperclip. **Verify connection** starts a
