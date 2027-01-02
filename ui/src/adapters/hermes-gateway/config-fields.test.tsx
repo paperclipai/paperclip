@@ -81,4 +81,31 @@ describe("HermesGatewayConfigFields", () => {
 
     expect(result.container.querySelector('button[aria-label="Show API key"]')).toBeTruthy();
   });
+
+  function profileInput(container: HTMLElement) {
+    const input = container.querySelector<HTMLInputElement>('input[placeholder="researcher"]');
+    if (!input) throw new Error("Missing profile field");
+    return input;
+  }
+
+  function type(input: HTMLInputElement, value: string) {
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+
+  it("saves the expected profile for a new and an existing agent", () => {
+    const set = vi.fn();
+    const created = renderFields({ mode: "create", isCreate: true, set, values: { adapterSchemaValues: {} } as never });
+    roots.push(created.root);
+    type(profileInput(created.container), "researcher");
+    expect(set).toHaveBeenLastCalledWith({ adapterSchemaValues: { expectedProfile: "researcher" } });
+
+    const edited = renderFields({ config: { expectedProfile: "researcher" } });
+    roots.push(edited.root);
+    expect(profileInput(edited.container).value).toBe("researcher");
+    type(profileInput(edited.container), "");
+    expect(edited.mark).toHaveBeenLastCalledWith("adapterConfig", "expectedProfile", undefined);
+  });
 });
