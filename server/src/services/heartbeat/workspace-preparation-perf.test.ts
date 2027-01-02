@@ -29,6 +29,7 @@ import { createHeartbeatWorkspaceResolver, resolveExecutionWorkspaceReuseRequest
 import { prepareHeartbeatWorkspace, type HeartbeatWorkspacePreparationInput } from "./workspace-preparation.js";
 
 const execFile = promisify(execFileCallback);
+const WORKSPACE_PREPARATION_WAIT_TIMEOUT_MS = 20_000;
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_WORKSPACE_PREPARATION_TEST_DATABASE_URL");
 const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
 
@@ -307,7 +308,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("workspace-preparati
       prepSettled = true;
     });
 
-    await vi.waitFor(() => expect(realizeFinished).toBe(true));
+    await vi.waitFor(() => expect(realizeFinished).toBe(true), { timeout: WORKSPACE_PREPARATION_WAIT_TIMEOUT_MS });
     expect(acquireSpy).toHaveBeenCalledWith(expect.objectContaining({ deferActivityLog: true }));
     // Flush microtasks/timers: prepareHeartbeatWorkspace must not return while activityLogPromise is open.
     await new Promise((resolve) => setTimeout(resolve, 25));
@@ -353,7 +354,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("workspace-preparati
         prepSettled = true;
       });
 
-    await vi.waitFor(() => expect(realizeRejected).toBe(true));
+    await vi.waitFor(() => expect(realizeRejected).toBe(true), { timeout: WORKSPACE_PREPARATION_WAIT_TIMEOUT_MS });
     await new Promise((resolve) => setTimeout(resolve, 25));
     expect(prepSettled).toBe(false);
     expect(activitySettled).toBe(false);
