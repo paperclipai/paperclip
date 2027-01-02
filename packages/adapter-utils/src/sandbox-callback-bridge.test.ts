@@ -1786,6 +1786,39 @@ describe("sandbox callback bridge", () => {
     }
   });
 
+  it("admits responsibility proposal and standing-check report routes and denies human/extra paths", () => {
+    const allowed = [
+      { method: "POST", path: "/api/issues/issue-1/bar-proposals" },
+      { method: "POST", path: "/api/issues/issue-1/automation-proposals" },
+      { method: "POST", path: "/api/issues/issue-1/dashboard-changes" },
+      { method: "POST", path: "/api/routines/routine-1/standing-check-results" },
+    ];
+    const denied = [
+      { method: "GET", path: "/api/issues/issue-1/bar-proposals" },
+      { method: "GET", path: "/api/issues/issue-1/automation-proposals" },
+      { method: "GET", path: "/api/issues/issue-1/dashboard-changes" },
+      { method: "GET", path: "/api/routines/routine-1/standing-check-results" },
+      { method: "POST", path: "/api/issues/issue-1/bar-proposals/int-1/accept" },
+      { method: "POST", path: "/api/issues/issue-1/bar-proposals/int-1/decline" },
+      { method: "POST", path: "/api/issues/issue-1/automation-proposals/int-1/accept" },
+      { method: "POST", path: "/api/issues/issue-1/automation-proposals/int-1/decline" },
+      { method: "POST", path: "/api/issues/issue-1/dashboard-changes/int-1/accept" },
+      { method: "POST", path: "/api/issues/issue-1/dashboard-changes/int-1/decline" },
+      { method: "POST", path: "/api/routines/routine-1/standing-check-results/extra" },
+    ];
+
+    for (const routes of [undefined, HTTP2_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST]) {
+      for (const request of allowed) {
+        expect(authorizeSandboxCallbackBridgeRequestWithRoutes(request, routes)).toBeNull();
+      }
+      for (const request of denied) {
+        expect(authorizeSandboxCallbackBridgeRequestWithRoutes(request, routes)).toBe(
+          `Route not allowed: ${request.method} ${request.path}`,
+        );
+      }
+    }
+  });
+
   it.each([
     [4 * 60 * 60 * 1000, 30_000],
     [250, 250],
