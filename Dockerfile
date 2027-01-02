@@ -117,8 +117,13 @@ RUN pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile && pnpm
 # TypeScript, ...) stays in the `build` stage. pnpm cannot prune a workspace
 # install in place, so the full install's node_modules trees go first.
 FROM deps AS prod-deps
+# pnpm's lockfile does not record `libc`, so the install also brings the musl
+# build of every native package (the Claude and OpenCode musl builds alone are
+# ~530 MB). The provider-pack helper drops the builds this image cannot load.
+COPY packages/paperclip-runner/scripts/provider-pack-runtime-tree.mjs packages/paperclip-runner/scripts/
 RUN find . -name node_modules -type d -prune -exec rm -rf {} + \
-  && pnpm install --frozen-lockfile --prod --offline --filter '!@paperclipai/ui'
+  && pnpm install --frozen-lockfile --prod --offline --filter '!@paperclipai/ui' \
+  && node --input-type=module -e 'import { providerPackLibc, removeForeignLibcPackagesFromProviderPack } from "./packages/paperclip-runner/scripts/provider-pack-runtime-tree.mjs"; const removed = removeForeignLibcPackagesFromProviderPack(process.cwd(), providerPackLibc()); console.log(`removed ${removed.length} foreign-libc store entries: ${removed.join(" ")}`);'
 # Each workspace package's own node_modules (its links into the root store and
 # its .bin shims) comes from this install too, so no link in the production
 # image points at a dev-only package that is not there.
