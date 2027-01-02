@@ -86,6 +86,8 @@ export const queryKeys = {
     connectionStoredContentDeletion: (connectionId: string) =>
       ["tools", "connection", connectionId, "stored-content", "deletion"] as const,
     catalog: (connectionId: string) => ["tools", "connection", connectionId, "catalog"] as const,
+    githubAdvisoryAccess: (connectionId: string, entryId: string) =>
+      ["tools", "connection", connectionId, "github-advisory-access", entryId] as const,
     connectionActivity: (connectionId: string) =>
       ["tools", "connection", connectionId, "activity"] as const,
     testAgents: (connectionId: string) =>

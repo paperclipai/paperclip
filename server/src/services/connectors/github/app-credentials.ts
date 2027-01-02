@@ -252,6 +252,7 @@ export interface GitHubAppCredentialMinter {
     privateKey: string;
     installationId?: string | null;
     repoFullName?: string | null;
+    repositoryAdvisoriesRead?: boolean;
     forceRefresh?: boolean;
     signal?: AbortSignal;
   }): Promise<MintedGitHubAppToken>;
@@ -279,7 +280,13 @@ export function createGitHubAppCredentialMinter(
       const normalizedKey = normalizeGitHubAppPrivateKey(input.privateKey);
       const keyFingerprint = createHash("sha256").update(normalizedKey).digest("hex").slice(0, 16);
       const parsedRepo = parseRepoFullName(input.repoFullName);
-      const effectiveCacheKey = `${input.cacheKey}:${input.appId}:${keyFingerprint}:${input.installationId ?? "auto"}:${parsedRepo ? `${parsedRepo.owner}/${parsedRepo.repo}`.toLowerCase() : "*"}`;
+      if (input.repositoryAdvisoriesRead && !parsedRepo) {
+        throw new GitHubAppCredentialError("github_app_settings_invalid", 422, "A GitHub repository is required for an advisory read token.");
+      }
+      const repository = parsedRepo ? `${parsedRepo.owner}/${parsedRepo.repo}`.toLowerCase() : "*";
+      const permissions = input.repositoryAdvisoriesRead ? { repository_advisories: "read" } : undefined;
+      const permissionScope = permissions ? "repository_advisories:read" : "*";
+      const effectiveCacheKey = `${input.cacheKey}:${input.appId}:${keyFingerprint}:${input.installationId ?? "auto"}:${repository}:${permissionScope}`;
       const currentMs = now();
       if (input.forceRefresh) {
         cache.delete(effectiveCacheKey);
@@ -306,7 +313,7 @@ export function createGitHubAppCredentialMinter(
       }
 
       let resolvedInstallationId = input.installationId?.trim() || null;
-      if (!resolvedInstallationId) {
+      if (!resolvedInstallationId || input.repositoryAdvisoriesRead) {
         if (parsedRepo) {
           const { status, data } = await githubAppApiFetch<{ id?: number; message?: string }>(
             fetchImpl,
@@ -335,7 +342,15 @@ export function createGitHubAppCredentialMinter(
               "GitHub returned an unexpected response while resolving the repository installation.",
             );
           }
-          resolvedInstallationId = String(data.id);
+          const repositoryInstallationId = String(data.id);
+          if (resolvedInstallationId && repositoryInstallationId !== resolvedInstallationId) {
+            throw new GitHubAppCredentialError(
+              "github_app_not_installed",
+              422,
+              `The configured GitHub App installation does not cover ${parsedRepo.owner}/${parsedRepo.repo}.`,
+            );
+          }
+          resolvedInstallationId = repositoryInstallationId;
         } else {
           const { status, data } = await githubAppApiFetch<Array<{ id?: number }>>(
             fetchImpl,
@@ -375,7 +390,7 @@ export function createGitHubAppCredentialMinter(
         }
       }
 
-      const tokenBody = parsedRepo ? { repositories: [parsedRepo.repo] } : undefined;
+      const tokenBody = parsedRepo ? { repositories: [parsedRepo.repo], ...(permissions ? { permissions } : {}) } : undefined;
       const { status, data } = await githubAppApiFetch<{
         token?: string;
         expires_at?: string;
@@ -408,6 +423,13 @@ export function createGitHubAppCredentialMinter(
         );
       }
       if (status === 422) {
+        if (input.repositoryAdvisoriesRead) {
+          throw new GitHubAppCredentialError(
+            "github_app_token_denied",
+            422,
+            "GitHub refused the advisory read token. Check this installation's repository access and Repository security advisories permission.",
+          );
+        }
         throw new GitHubAppCredentialError(
           "github_app_not_installed",
           422,
@@ -457,6 +479,7 @@ export async function resolveGitHubAppAuthorization(input: {
   grant?: { id: string; credentialSecretRefs?: readonly ToolCredentialSecretRef[] } | null;
   readRef: (ref: ToolCredentialSecretRef) => Promise<string>;
   repoFullName?: string | null;
+  repositoryAdvisoriesRead?: boolean;
   forceRefresh?: boolean;
   signal?: AbortSignal;
 }): Promise<MintedGitHubAppToken & { headers: Record<string, string> }> {
@@ -479,6 +502,7 @@ export async function resolveGitHubAppAuthorization(input: {
     privateKey,
     installationId: settings.installationId,
     repoFullName: input.repoFullName,
+    repositoryAdvisoriesRead: input.repositoryAdvisoriesRead,
     forceRefresh: input.forceRefresh,
     signal: input.signal,
   });

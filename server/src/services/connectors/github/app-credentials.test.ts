@@ -156,6 +156,60 @@ describe("GitHub App bot credential minter", () => {
     expect(expired.token).toBe("ghs_minted_3");
   });
 
+  it("mints and refreshes read-only advisory tokens separately from repository operation tokens", async () => {
+    const tokenRequests: unknown[] = [];
+    const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      if (String(url) === "https://api.github.com/repos/paperclipai/paperclip/installation") {
+        return jsonResponse(200, { id: 777888 });
+      }
+      expect(String(url)).toBe("https://api.github.com/app/installations/777888/access_tokens");
+      expect(init?.method).toBe("POST");
+      tokenRequests.push(JSON.parse(String(init?.body)));
+      if (tokenRequests.length === 3) return jsonResponse(422, { message: "Installation permissions changed" });
+      return jsonResponse(201, { token: `ghs_minted_${tokenRequests.length}` });
+    });
+    const minter = createGitHubAppCredentialMinter({ fetchImpl: fetchMock as unknown as typeof fetch });
+    const repository = {
+      cacheKey: "c1:conn1:g1",
+      appId: "123456",
+      privateKey: TEST_PEM,
+      installationId: "777888",
+      repoFullName: "paperclipai/paperclip",
+    };
+    const advisory = { ...repository, repositoryAdvisoriesRead: true };
+
+    expect((await minter.mintInstallationToken(repository)).token).toBe("ghs_minted_1");
+    expect((await minter.mintInstallationToken(advisory)).token).toBe("ghs_minted_2");
+    expect((await minter.mintInstallationToken(advisory)).token).toBe("ghs_minted_2");
+    await expect(minter.mintInstallationToken({ ...advisory, forceRefresh: true }))
+      .rejects.toMatchObject({ code: "github_app_token_denied", status: 422 });
+    expect((await minter.mintInstallationToken(advisory)).token).toBe("ghs_minted_4");
+    expect((await minter.mintInstallationToken(repository)).token).toBe("ghs_minted_1");
+
+    const advisoryRequest = { repositories: ["paperclip"], permissions: { repository_advisories: "read" } };
+    expect(tokenRequests).toEqual([
+      { repositories: ["paperclip"] }, advisoryRequest, advisoryRequest, advisoryRequest,
+    ]);
+  });
+
+  it("requires a repository belonging to the pinned installation for advisory tokens", async () => {
+    const fetchMock = vi.fn(async () => jsonResponse(200, { id: 777888 }));
+    const minter = createGitHubAppCredentialMinter({ fetchImpl: fetchMock as unknown as typeof fetch });
+    const advisory = {
+      cacheKey: "c1:conn1:g1",
+      appId: "123456",
+      privateKey: TEST_PEM,
+      installationId: "999999",
+      repositoryAdvisoriesRead: true,
+    };
+
+    await expect(minter.mintInstallationToken(advisory)).rejects.toMatchObject({ code: "github_app_settings_invalid" });
+    await expect(minter.mintInstallationToken({ ...advisory, repoFullName: "paperclipai/paperclip" }))
+      .rejects.toMatchObject({ code: "github_app_not_installed" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith("https://api.github.com/repos/paperclipai/paperclip/installation", expect.anything());
+  });
+
   it("handles missing or ambiguous installations cleanly when no installationId is pinned", async () => {
     const emptyFetch = vi.fn(async () => jsonResponse(200, []));
     const emptyMinter = createGitHubAppCredentialMinter({ fetchImpl: emptyFetch as unknown as typeof fetch });

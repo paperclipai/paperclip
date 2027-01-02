@@ -422,7 +422,9 @@ export {
 export { APP_DEFINITIONS } from "./app-definitions.generated.js";
 export * from "./google-workspace-connectors.js";
 export * from "./google-sign-in-deployment.js";
+export * from "./github-advisory-access.js";
 export * from "./github-connectors.js";
+export * from "./github-toolsets.js";
 export * from "./asana-connectors.js";
 export * from "./buffer-connectors.js";
 export * from "./dreamdata-connectors.js";

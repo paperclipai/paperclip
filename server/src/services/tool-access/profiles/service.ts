@@ -8,6 +8,8 @@ import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, issues, projects, routines, teams, toolCatalogEntries, toolConnections, toolMcpGateways, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import { readCachedCompanyToolApplications } from "../../tool-access-read-cache.js";
+import { GITHUB_ORGANIZATION_ADVISORY_ACTION } from "@paperclipai/shared";
+import { readHostedGitHubConnectionIds } from "../../connectors/github/advisory-access.js";
 import type { CreateToolProfileBindingForProfile, CreateToolProfileEntryForProfile, CreateToolProfileWithEntries, DeleteToolProfile, DuplicateToolProfile, ToolProfile, ToolProfileBinding, ToolProfileEntry, ToolProfileListItem, ToolProfileNewToolReviewItem, ToolProfileNewToolsReview, ToolProfileNewToolsReviewResult, ToolProfileSummary, ToolProfileWithDetails, ReviewToolProfileNewTools, UpdateToolProfileEntry, UpdateToolProfileWithEntries, UnbindToolProfileBinding } from "@paperclipai/shared";
 import { badRequest, conflict, notFound, unprocessable } from "../../../errors.js";
 import type { ActorInfo, ToolAccessMutationDb } from "../types.js";
@@ -149,16 +151,18 @@ export function createToolProfileService(db: Db, now: () => Date) {
         .from(toolConnections)
         .where(eq(toolConnections.companyId, profile.companyId)),
     ]);
+    const connectionsById = new Map(connections.map(connection => [connection.id, connection]));
+    const hostedAdvisoryConnections = await readHostedGitHubConnectionIds(db, profile.companyId,
+      catalog.filter(entry => entry.toolName === GITHUB_ORGANIZATION_ADVISORY_ACTION).map(entry => entry.connectionId));
     const tools = pendingNewToolsForProfile({
       profile,
       entries,
-      catalog,
+      catalog: catalog.filter(entry => entry.toolName !== GITHUB_ORGANIZATION_ADVISORY_ACTION
+        || !hostedAdvisoryConnections.has(entry.connectionId)),
       applicationsById: new Map(
         applications.map((application) => [application.id, application]),
       ),
-      connectionsById: new Map(
-        connections.map((connection) => [connection.id, connection]),
-      ),
+      connectionsById,
     });
     return {
       profileId: profile.id,

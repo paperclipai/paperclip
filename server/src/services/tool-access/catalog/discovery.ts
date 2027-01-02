@@ -12,7 +12,7 @@ import { projectedConnectionHeaders } from "../connection-methods.js";
 import { nativeProviderCatalogFor } from "../../native-provider-catalogs.js";
 import { restConnectorFor } from "../../connectors/rest-registry.js";
 import { googleWorkspaceCatalogToolTitle, listGoogleWorkspaceRest, probeGoogleWorkspaceRest } from "../../google-workspace-rest-dispatch.js";
-import { GOOGLE_WORKSPACE_SERVICES, GOOGLE_WORKSPACE_TOOL_TRANSPORT, googleWorkspaceServiceGranted, googleWorkspaceToolName, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted, isGoogleWorkspaceUnifiedSlug, type GoogleWorkspaceService } from "@paperclipai/shared";
+import { GOOGLE_WORKSPACE_SERVICES, GOOGLE_WORKSPACE_TOOL_TRANSPORT, googleWorkspaceServiceGranted, googleWorkspaceToolName, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted, isGoogleWorkspaceUnifiedSlug, type GitHubToolsetSelection, type GoogleWorkspaceService } from "@paperclipai/shared";
 import { isInsufficientConnectionScope, INSUFFICIENT_CONNECTION_SCOPE_MESSAGE } from "../../connection-permission-errors.js";
 import { mcpDiscoveryHttpFailure, withMcpConnectionFailure } from "../../mcp-connection-failure.js";
 import { BROWSER_USE_TOOLS, MCP_SKILLS_EXTENSION_ID } from "@paperclipai/shared";
@@ -108,6 +108,16 @@ const remoteToolListCache = new McpResultCache<McpToolDescriptor[]>(500);
 /** Fresh `skills/list` results (raw entries), honoring the server's `ttlMs` and `cacheScope`. */
 const remoteSkillListCache = new McpResultCache<unknown[]>(500);
 
+type RemoteListOptions = {
+  live?: boolean;
+  githubToolsets?: GitHubToolsetSelection;
+};
+
+function publicCatalogCacheKey(eraKey: string, headers: Record<string, string>) {
+  const toolsets = headers["X-MCP-Toolsets"];
+  return toolsets ? `${eraKey}:public:${toolsets}` : `${eraKey}:public`;
+}
+
 export function forgetRemoteToolListCache(connectionId: string) {
   remoteToolListCache.deletePrefix(`${connectionId}:`);
   remoteSkillListCache.deletePrefix(`${connectionId}:`);
@@ -154,13 +164,13 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
     actor?: ActorInfo,
     workspaceEndpoint?: string,
     unavailableServices: string[] = [],
-    /** `live` skips a fresh cached list: health checks must reach the server. */
-    listOptions: { live?: boolean } = {},
+    listOptions: RemoteListOptions = {},
   ): Promise<McpToolDescriptor[]> {
     assertSupportedConnection(connection);
     await assertConnectorConnectionSetupEnabled(connection);
+    const connectionHeaders = () => projectedConnectionHeaders(connection, listOptions.githubToolsets);
     let headers = credentialHeaders ?? {
-      ...projectedConnectionHeaders(connection),
+      ...connectionHeaders(),
       ...(await resolveCredentialHeaders(connection, actor)),
     };
     if (isGoogleWorkspaceUnifiedSlug(connection.config.sourceTemplateKey) && !workspaceEndpoint) {
@@ -241,7 +251,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
       else if (connectionConfig?.mcpSessionRequired === true || curatedMethodRequiresMcpSession) rememberMcpProtocolVersion(eraKey, MCP_PROTOCOL_VERSION);
     }
     const privateCacheKey = `${eraKey}:${mcpCredentialFingerprint(headers)}`;
-    const publicCacheKey = `${eraKey}:public`;
+    const publicCacheKey = publicCatalogCacheKey(eraKey, headers);
     if (!listOptions.live && isModernMcpProtocolVersion(knownMcpProtocolVersion(eraKey)) && !isRailwayConnection(connection)) {
       const cached = remoteToolListCache.get(privateCacheKey) ?? remoteToolListCache.get(publicCacheKey);
       if (cached) return structuredClone(cached);
@@ -359,7 +369,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
     if (response.status === 401 && (isAwsMcpConnection(connection) || isGitHubAppConnection(connection))) {
       // A refused minted token: mint a fresh one and list again (listing has no side effects).
       headers = {
-        ...projectedConnectionHeaders(connection),
+        ...connectionHeaders(),
         ...(await resolveCredentialHeaders(connection, actor, { forceRefresh: true })),
       };
       response = await relistAfterCredentialRefresh();
@@ -379,7 +389,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
       });
       vercelConnect?.evict(request);
       headers = {
-        ...projectedConnectionHeaders(connection),
+        ...connectionHeaders(),
         ...(await resolveVercelCredentialHeaders(connection, grant, {
           forceRefresh: true,
         })),
@@ -395,7 +405,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
       !(credentialHeaders && usesClientCredentials(connection))
     ) {
       headers = {
-        ...projectedConnectionHeaders(connection),
+        ...connectionHeaders(),
         ...(await resolveCredentialHeaders(connection, actor, {
           forceRefresh: true,
         })),
@@ -668,7 +678,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
     credentialHeaders?: Record<string, string>,
     actor?: ActorInfo,
     unavailableServices: string[] = [],
-    listOptions: { live?: boolean } = {},
+    listOptions: RemoteListOptions = {},
   ): Promise<McpToolDescriptor[]> {
     assertSupportedConnection(connection);
     await assertConnectorConnectionSetupEnabled(connection);
@@ -753,7 +763,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
     // Clients issue skills/list only after observing the server's declaration.
     if (!mcpServerDeclaresExtension(capabilities, MCP_SKILLS_EXTENSION_ID)) return null;
     const privateKey = `${eraKey}:${mcpCredentialFingerprint(headers)}`;
-    const publicKey = `${eraKey}:public`;
+    const publicKey = publicCatalogCacheKey(eraKey, headers);
     const cached = remoteSkillListCache.get(privateKey) ?? remoteSkillListCache.get(publicKey);
     if (cached) return { entries: structuredClone(cached), fresh: false };
     const entries: unknown[] = [];

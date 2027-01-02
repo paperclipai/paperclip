@@ -88,12 +88,16 @@ export function ActionTestDialog({
   entry,
   open,
   onOpenChange,
+  initialAgentId,
+  initialParameters,
 }: {
   connectionId: string;
   appName: string;
   entry: ToolCatalogEntry;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  initialAgentId?: string;
+  initialParameters?: Record<string, unknown>;
 }) {
   const testAgentsQuery = useQuery({
     queryKey: queryKeys.tools.testAgents(connectionId),
@@ -102,10 +106,10 @@ export function ActionTestDialog({
   });
   const testAgentsView = useQueryView(testAgentsQuery);
   const agents = useMemo(
-    () => [...(testAgentsQuery.data?.agents ?? [])].sort(
-      (a, b) => a.orgDepth - b.orgDepth || a.name.localeCompare(b.name),
-    ),
-    [testAgentsQuery.data],
+    () => (testAgentsQuery.data?.agents ?? [])
+      .filter((agent) => !initialAgentId || agent.id === initialAgentId)
+      .sort((a, b) => a.orgDepth - b.orgDepth || a.name.localeCompare(b.name)),
+    [initialAgentId, testAgentsQuery.data],
   );
   const [requestedAgentId, setRequestedAgentId] = useState<string | null>(null);
   const agentId = requestedAgentId && agents.some((agent) => agent.id === requestedAgentId)
@@ -196,6 +200,7 @@ export function ActionTestDialog({
               agent={selectedAgent}
               allAgents={agents}
               onSelectAgent={setRequestedAgentId}
+              initialParameters={initialParameters}
             />
           </div>
         )}
@@ -424,6 +429,7 @@ function ActionTester({
   agent,
   allAgents,
   onSelectAgent,
+  initialParameters,
 }: {
   entry: ToolCatalogEntry;
   decision: ToolConnectionTestDecision;
@@ -432,12 +438,13 @@ function ActionTester({
   appName: string;
   allAgents: ToolConnectionTestAgent[];
   onSelectAgent: (agentId: string) => void;
+  initialParameters?: Record<string, unknown>;
 }) {
   const queryClient = useQueryClient();
   const { selectedCompanyId } = useCompany();
   const rawSchema = (entry.inputSchema ?? { type: "object", properties: {} }) as JsonSchemaNode;
   const formSchema = useMemo(() => splitRequiredOptional(rawSchema), [rawSchema]);
-  const [values, setValues] = useState<Record<string, unknown>>(() => getDefaultValues(rawSchema));
+  const [values, setValues] = useState<Record<string, unknown>>(() => ({ ...getDefaultValues(rawSchema), ...initialParameters }));
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [outcome, setOutcome] = useState<RunOutcome | null>(() =>
     loadStoredAskFirstOutcome(connectionId, entry, agent)
@@ -509,7 +516,7 @@ function ActionTester({
     setOutcome(null);
     storeAskFirstOutcome(connectionId, entry, agent.id, null);
     setErrors({});
-    setValues(getDefaultValues(rawSchema));
+    setValues({ ...getDefaultValues(rawSchema), ...initialParameters });
   };
 
   const onCancelRunning = () => {

@@ -30,6 +30,8 @@ import { isToolApprovalConnectionError, toolApprovalConnectionRevision, toolAppr
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { McpSkillVerificationError, mcpSkillContentBytes, mcpSkillManifestFile, mcpSkillsService, verifyMcpSkillFileBytes, verifyMcpSkillFrontmatter, type McpSkillRow } from "./mcp-skills.js";
 import { writeToolConnectionHealthChange } from "./tool-connection-health-notifications.js";
+import { githubAdvisoryRepositoryFromArguments, isBuiltInGitHubAdvisoryAction } from "./connectors/github/advisory-access.js";
+import { GITHUB_REPOSITORY_ADVISORY_ACTION, isHostedGitHubOrgAdvisoryAction } from "@paperclipai/shared";
 import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "./assigned-mcp-invalidation-guard.js";
 import { notifyApprovalWork, writeApprovalChange } from "./approval-work-notifications.js";
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
@@ -2518,6 +2520,7 @@ export function createToolGatewayService(
             pluginApps.isAvailable(connectionSourceSlug(connection)) &&
             (!featureSettings || isConnectorFeatureEnabled(getAppDefinitionForApplicationKey(application.applicationKey), featureSettings)) &&
             !isRetiredComposioConnection(connection) &&
+            !isHostedGitHubOrgAdvisoryAction(connection, catalogEntry.toolName) &&
             !(nativeProviderCatalogFor(connection) && !nativeProviderCatalogFor(connection)!.isCurrentEntry(catalogEntry)) &&
             !(restConnectorFor(connection) && !restConnectorFor(connection)!.isCurrent(catalogEntry)) &&
             !(isRailwayEndpoint(connection.config.url) && (isRailwayToolBlocked(catalogEntry.toolName) || (normalizeRailwayToolName(catalogEntry.toolName).startsWith(RAILWAY_TOOL_PREFIX) && connection.config.railwayApiStatus !== "available"))) &&
@@ -4306,7 +4309,7 @@ export function createToolGatewayService(
     }
     return mapWithConcurrency(tools, LISTING_DECISION_CONCURRENCY, async (tool) => ({
       tool,
-      decision: await policyService.decide(inputForTool(tool), { cache }),
+      decision: await policyService.decide(inputForTool(tool), { cache, forListing: true }),
     }), signal);
   }
 
@@ -6528,7 +6531,7 @@ export function createToolGatewayService(
     session: ToolGatewaySession,
     connection: typeof toolConnections.$inferSelect,
     grant: typeof connectionGrants.$inferSelect,
-    resolveOptions: { forceRefresh?: boolean } = {},
+    resolveOptions: { forceRefresh?: boolean; githubAdvisoryRepository?: string } = {},
   ): Promise<Record<string, string>> {
     const tracked =
       session.identityContextId &&
@@ -6538,7 +6541,7 @@ export function createToolGatewayService(
       await assertGatewayCredentialDestination(connection);
       const captured = githubOperationCredentials.get(session);
       const headers =
-        !resolveOptions.forceRefresh && captured?.grant.id === grant.id
+        !resolveOptions.forceRefresh && !resolveOptions.githubAdvisoryRepository && captured?.grant.id === grant.id
           ? captured.headers
           : await resolveCredentialHeadersUnrecorded(
               session,
@@ -6591,7 +6594,7 @@ export function createToolGatewayService(
     session: ToolGatewaySession,
     connection: typeof toolConnections.$inferSelect,
     grant: typeof connectionGrants.$inferSelect,
-    resolveOptions: { forceRefresh?: boolean } = {},
+    resolveOptions: { forceRefresh?: boolean; githubAdvisoryRepository?: string } = {},
   ): Promise<Record<string, string>> {
     if (connection.credentialSource === "vercel_connect") {
       if (!connection.externalCredential || !vercelConnect) {
@@ -6828,12 +6831,11 @@ export function createToolGatewayService(
     return headers;
   }
 
-  /** AWS's Authorization header is minted per connection at call time and never stored. */
   async function resolveGitHubAppHeaders(
     session: ToolGatewaySession,
     connection: typeof toolConnections.$inferSelect,
     grant: typeof connectionGrants.$inferSelect,
-    resolveOptions: { forceRefresh?: boolean },
+    resolveOptions: { forceRefresh?: boolean; githubAdvisoryRepository?: string },
   ): Promise<Record<string, string>> {
     try {
       const authorized = await resolveGitHubAppAuthorization({
@@ -6850,6 +6852,8 @@ export function createToolGatewayService(
           credentialSecretRefs: grant.credentialSecretRefs,
         },
         forceRefresh: resolveOptions.forceRefresh,
+        repoFullName: resolveOptions.githubAdvisoryRepository,
+        repositoryAdvisoriesRead: Boolean(resolveOptions.githubAdvisoryRepository),
         readRef: (ref) => resolveGrantSecretValue(session, connection, grant, ref),
       });
       return authorized.headers;
@@ -7765,6 +7769,9 @@ export function createToolGatewayService(
     }
     if (isRetiredComposioConnection(connection)) {
       throw new ToolGatewayHttpError(422, RETIRED_COMPOSIO_MESSAGE, "composio_broker_retired");
+    }
+    if (isHostedGitHubOrgAdvisoryAction(connection, entry.toolName)) {
+      throw new ToolGatewayHttpError(403, "Organization-wide repository security advisories are unavailable on this GitHub connection.", "deny_policy_block");
     }
     if (!connection.enabled || connection.status !== "active") {
       throw new ToolGatewayHttpError(
@@ -10495,7 +10502,13 @@ export function createToolGatewayService(
     // Method-defined headers are trusted catalog configuration. Treat them as
     // managed headers so callers cannot override the scope that was reviewed
     // during tools/list. Credentials remain authoritative on collisions.
-    let resolvedCredentials = await resolveCredentialHeaders(session, connection, grant);
+    const scopedGitHubAppCall = isBuiltInGitHubAdvisoryAction(connection, entry.toolName) && isGitHubAppConnection(connection);
+    const githubAdvisoryRepository = scopedGitHubAppCall ? githubAdvisoryRepositoryFromArguments(parameters) : null;
+    if (scopedGitHubAppCall && !githubAdvisoryRepository) {
+      throw new ToolGatewayHttpError(403, "A repository is required to list security advisories.", "deny_policy_block");
+    }
+    const credentialOptions = githubAdvisoryRepository ? { githubAdvisoryRepository } : {};
+    let resolvedCredentials = await resolveCredentialHeaders(session, connection, grant, credentialOptions);
     let credentialHeaders = {
       ...projectedConnectionHeaders(connection), ...resolvedCredentials,
     };
@@ -10558,10 +10571,9 @@ export function createToolGatewayService(
               responseTimeoutMs: ms,
             });
       };
-      // AWS refused the minted token: drop it everywhere and rebuild this call's headers with a fresh one.
-      const remintAwsCredentials = async () => {
-        awsMcpMinter.evict(connection.companyId, connection.id);
-        resolvedCredentials = await resolveCredentialHeaders(session, connection, grant, { forceRefresh: true });
+      const remintProviderCredentials = async () => {
+        if (isAwsMcpConnection(connection)) awsMcpMinter.evict(connection.companyId, connection.id);
+        resolvedCredentials = await resolveCredentialHeaders(session, connection, grant, { ...credentialOptions, forceRefresh: true });
         credentialHeaders = { ...projectedConnectionHeaders(connection), ...resolvedCredentials };
         builtHeaders = buildRemoteHeaders({ session, connection, credentialHeaders, callerHeaders });
         headers = builtHeaders.headers;
@@ -10582,13 +10594,13 @@ export function createToolGatewayService(
             refreshedResponse.headers.get("traceparent"),
         };
         // Minted credentials are not OAuth tokens: say what actually happened.
-        const minted = isAwsMcpConnection(connection) || isGitHubAppConnection(connection);
+        const mintedProvider = isAwsMcpConnection(connection) ? "AWS" : isGitHubAppConnection(connection) ? "GitHub" : null;
         throw new ToolGatewayHttpError(
           409,
-          minted
-            ? "AWS refused the saved credentials, and Paperclip has made new ones. Retry the action explicitly; the original call was not replayed."
+          mintedProvider
+            ? `${mintedProvider} refused the saved credentials, and Paperclip has made new ones. Retry the action explicitly; the original call was not replayed.`
             : "The provider rejected the saved OAuth token, which has now been refreshed. Retry the action explicitly; the original call was not replayed.",
-          minted ? "credentials_refreshed_retry_required" : "oauth_refreshed_retry_required",
+          mintedProvider ? "credentials_refreshed_retry_required" : "oauth_refreshed_retry_required",
           { connectionId: connection.id, catalogEntryId: entry.id, execution },
         );
       };
@@ -10713,9 +10725,7 @@ export function createToolGatewayService(
           requestHeaders = await openSession();
         } catch (error) {
           if (!(error instanceof McpHttpInitializationError && error.status === 401 && (isAwsMcpConnection(connection) || isGitHubAppConnection(connection)))) throw error;
-          // AWS refused the cached token while opening the session. No tool ran,
-          // so mint a fresh token and open the session once more.
-          await remintAwsCredentials();
+          await remintProviderCredentials();
           requestHeaders = await openSession();
         }
         const sessionId = new Headers(requestHeaders).get("mcp-session-id");
@@ -10987,8 +10997,7 @@ export function createToolGatewayService(
         await requireExplicitRetryAfterOAuthRefresh(response);
       }
       if (response.status === 401 && (isAwsMcpConnection(connection) || isGitHubAppConnection(connection))) {
-        // The cached AWS token was refused: mint a fresh one, never replay the call.
-        await remintAwsCredentials();
+        await remintProviderCredentials();
         await requireExplicitRetryAfterOAuthRefresh(response);
       }
       if (
@@ -12499,6 +12508,13 @@ export function createToolGatewayService(
         if (!current.allowed && !(args.session.approvedInvocationId && current.decision === "require_approval")) {
           throw new ToolGatewayHttpError(403, current.explanation, current.reasonCode);
         }
+      } else if (args.tool.upstreamToolName === GITHUB_REPOSITORY_ADVISORY_ACTION) {
+        const current = await policyService.decide(policyInputForTool({ session: args.session, tool: args.tool, parameters: args.parameters }), {
+          admittedInvocationId: args.invocationId, forConnectionTest: true,
+        });
+        if (!current.allowed && !(args.approvedClaim && current.decision === "require_approval")) {
+          throw new ToolGatewayHttpError(403, current.explanation, current.reasonCode);
+        }
       }
       const executionTimeoutMs = timeoutMs(args.timeoutMs, args.tool);
       connectedMcpExecution =
@@ -12763,7 +12779,7 @@ export function createToolGatewayService(
             parameters: signedPayload.arguments, consumeRateLimit: true }) : null;
           const options = { admittedInvocationId: invocation.id };
           const caller = callerInput ? await policy.decide(callerInput, options) : null;
-          const target = await policy.decide(admissionInput, { ...options, sharedRateDecision: caller ?? undefined });
+          const target = await policy.decide(admissionInput, { ...options, sharedRateDecision: caller ?? undefined, forConnectionTest: true });
           const chosen = caller && !caller.allowed && caller.decision !== "require_approval" ? caller
             : !target.allowed ? target : caller?.decision === "require_approval" ? caller : target;
           if (callerInput && caller) await policy.writeAudit(callerInput, caller);
@@ -15287,7 +15303,7 @@ export function createToolGatewayService(
       const callerSession = delegatedTestCallerSession(session);
       const callerDecisionInput = callerSession ? policyInputForTool({ session: callerSession, tool, parameters: requestedParameters, consumeRateLimit: true }) : null;
       const callerDecision = callerDecisionInput ? await policyService.decide(callerDecisionInput) : null;
-      const targetDecision = await policyService.decide(decisionInput, { sharedRateDecision: callerDecision ?? undefined });
+      const targetDecision = await policyService.decide(decisionInput, { sharedRateDecision: callerDecision ?? undefined, forConnectionTest: true });
       // Both principals' action controls apply. Either denial wins; either
       // Ask first decision creates the ordinary human approval request.
       const chosenDecision = callerDecision && !callerDecision.allowed && callerDecision.decision !== "require_approval" ? callerDecision

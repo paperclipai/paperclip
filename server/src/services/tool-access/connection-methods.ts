@@ -1,10 +1,13 @@
 import { parseRemoteHttpEndpoint } from "../remote-http-endpoint-guard.js";
-import type { AppDefinition, ConnectionMethodDef, ToolConnectionTransport } from "@paperclipai/shared";
+import type { AppDefinition, ConnectionMethodDef, GitHubToolsetSelection, ToolConnectionTransport } from "@paperclipai/shared";
 import {
   credentialConfigPath,
   getAvailableConnectionMethod,
   getAvailableConnectionMethods,
   getConnectableAppDefinition,
+  gitHubToolsetHeader,
+  isHostedGitHubToolsetConnection,
+  readGitHubToolsetSelection,
   resolveConnectionMethodServerUrl,
   checkMcpRemoteHeaderName,
   checkMcpRemoteHeaderValue,
@@ -286,6 +289,7 @@ export function normalizeConnectionMethodConfig(
 
 export function projectedConnectionHeaders(
   connection: ConnectionSettings,
+  githubToolsets?: GitHubToolsetSelection,
 ): Record<string, string> {
   const sourceTemplateKey =
     typeof connection.config.sourceTemplateKey === "string"
@@ -312,7 +316,10 @@ export function projectedConnectionHeaders(
   ) {
     // GitHub excludes Actions from its default catalog. Project this on every
     // discovery and invocation so existing connections gain the toolset too.
-    headers["X-MCP-Toolsets"] = "default,actions";
+    const selection = isHostedGitHubToolsetConnection(connection)
+      ? githubToolsets ?? readGitHubToolsetSelection(connection.config.githubToolsets)
+      : readGitHubToolsetSelection(undefined);
+    headers["X-MCP-Toolsets"] = gitHubToolsetHeader(selection);
   }
   return headers;
 }

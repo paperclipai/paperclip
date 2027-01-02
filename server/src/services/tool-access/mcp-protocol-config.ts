@@ -2,6 +2,7 @@ import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { toolConnections } from "@paperclipai/db";
 import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "../assigned-mcp-invalidation-guard.js";
+import { remoteEndpointValue } from "./connection-methods.js";
 
 /** What MCP negotiation learns about a server and saves on its connection. */
 export type McpNegotiationFields = {
@@ -23,7 +24,8 @@ export async function saveMcpNegotiation(
 ): Promise<{ config: Record<string, unknown>; transportConfig: Record<string, unknown> } | null> {
   if (Object.keys(fields).length === 0) return null;
   const patch = JSON.stringify(fields);
-  const negotiatedUrl = typeof connection.config.url === "string" ? connection.config.url : null;
+  const endpoint = remoteEndpointValue(connection.config);
+  const negotiatedUrl = typeof endpoint === "string" ? endpoint : null;
   const [row] = await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
     db
       .update(toolConnections)
@@ -35,9 +37,7 @@ export async function saveMcpNegotiation(
       .where(and(
         eq(toolConnections.id, connection.id),
         eq(toolConnections.companyId, connection.companyId),
-        negotiatedUrl === null
-          ? sql`${toolConnections.config}->>'url' is null`
-          : sql`${toolConnections.config}->>'url' = ${negotiatedUrl}`,
+        sql`coalesce(${toolConnections.config}->>'url', ${toolConnections.config}->>'endpoint', ${toolConnections.config}->>'remoteUrl') is not distinct from ${negotiatedUrl}`,
       ))
       .returning({ config: toolConnections.config, transportConfig: toolConnections.transportConfig }),
   );
