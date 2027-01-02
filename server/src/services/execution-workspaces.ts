@@ -4976,15 +4976,32 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             } : undefined,
           });
           const expirationDueAt = now().getTime() + 60 * 60 * 1000;
+          const archiveCheckAt = archiveDueAt > now().getTime() ? archiveDueAt : expirationDueAt;
           terminalWorkspaceDeadlines.set(workspace.id,
             compactionPending && compactedTerminalAt.get(workspace.id) !== latestTerminalAt
-              ? Math.min(expirationDueAt, compactionDueAt) : expirationDueAt);
-          if (expiration.candidate) result.eligible += 1;
+              ? Math.min(expirationDueAt, archiveCheckAt, compactionDueAt)
+              : Math.min(expirationDueAt, archiveCheckAt));
           if (expiration.expired) result.archived += 1;
           logger.info({ event: "execution_workspace.git_cache_expiration", executionWorkspaceId: workspace.id,
             companyId: workspace.companyId, dryRun: opts.gitCacheExpirationDryRun ?? false, ...expiration },
           "Git workspace cache expiration inspected");
-          continue;
+          // Fall through to the reaper only when expiration affirmatively
+          // proved the workspace reproducible and changed no row: a clean
+          // dry run (candidate, no skip reason, no restore point). Every
+          // decline stays away from the reaper, because decline reasons
+          // can mean hidden local data the reaper's tracked/untracked
+          // checks cannot see (ignored files, skip-worktree modifications,
+          // nested checkouts). A restore-point result is not proof either:
+          // it only succeeded by relaxing those declines, and a dry run
+          // returns before any restore point is stored, so falling through
+          // would delete that hidden data with nothing saved. Listing
+          // individual reasons here would let any unlisted one reach
+          // deletion.
+          if (expiration.claimed || expiration.expired || isClosedExecutionWorkspaceStatus(workspace.status)
+            || !expiration.candidate || expiration.skipReason !== null || expiration.restorePoint) {
+            if (expiration.candidate) result.eligible += 1;
+            continue;
+          }
         }
         if (workspaceReaperCooldownMs > 0 && latestTerminalAt + workspaceReaperCooldownMs > now().getTime()) {
           result.skippedCooldown += 1;

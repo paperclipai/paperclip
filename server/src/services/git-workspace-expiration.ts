@@ -50,7 +50,7 @@ type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type Expiration = GitCacheExpiration;
 export type GitExpirationFailure = { name: string; code: string | null; at: string | null; stderr: string | null };
 
-export type GitExpirationResult = { candidate: boolean; expired: boolean; reclaimedBytes: number;
+export type GitExpirationResult = { candidate: boolean; expired: boolean; claimed: boolean; reclaimedBytes: number;
   candidateBytes: number; baseExpired: boolean; skipReason: string | null; restorePoint: boolean; failure?: GitExpirationFailure };
 
 function redactGitOutput(text: string) {
@@ -295,8 +295,11 @@ export async function expireReconstructableGitWorkspace(db: Db, snapshot: Worksp
   restorePoint?: GitRestorePointExpirationOptions;
   idleCutoff?: Date;
 }): Promise<GitExpirationResult> {
-  const result: GitExpirationResult = { candidate: false, expired: false, reclaimedBytes: 0,
-    candidateBytes: 0, baseExpired: false, skipReason: null, restorePoint: false };
+  // Claimed means expiration owns the row: it continues earlier expiration
+  // work, or it archives the row below. A dry run or an early decline claims
+  // nothing, so the terminal reaper may still apply its usual rules.
+  const result: GitExpirationResult = { candidate: false, expired: false, claimed: hasPendingGitExpiration(snapshot),
+    reclaimedBytes: 0, candidateBytes: 0, baseExpired: false, skipReason: null, restorePoint: false };
   let pendingRestorePoints: string[] = [];
   if (!snapshot.sourceIssueId) return { ...result, skipReason: "missing_source_issue" };
   try {
@@ -401,6 +404,7 @@ export async function expireReconstructableGitWorkspace(db: Db, snapshot: Worksp
             return rows;
           });
           pendingRestorePoints = [];
+          result.claimed = true;
         }
         if (!workspace) throw new Error("workspace_changed");
         const persist = async () => {
