@@ -113,7 +113,12 @@ describe("isVerifiedDependencyInteractionResponse", () => {
     interactionStatus: "accepted",
     wakeReason: "issue_commented",
   };
-  const row = {
+  const row: {
+    status: string;
+    kind: string;
+    resolvedByUserId: string | null;
+    resolvedAt: Date | null;
+  } = {
     status: "accepted",
     kind: "request_confirmation",
     resolvedByUserId: "user-1",
