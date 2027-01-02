@@ -23,6 +23,7 @@ import {
   projectNativeRuntimeRequest,
   registerNativeQuestionCommandTarget,
 } from "./native-question-bridge.js";
+import { publishNativePermissionRequested } from "./native-permission-plugin-event.js";
 import { PaperclipRunnerSemanticAuthority } from "./runner-semantic-authority.js";
 
 const UUID_PATTERN =
@@ -281,9 +282,12 @@ export function runnerPrpCoordinator(
         expectedRunnerDigest: input.runnerDigest,
         connectionLeaseTtlMs,
         onCommittedEvent: async (event) => {
-          await nativeStore.appendEvent(event);
+          const appended = await nativeStore.appendEvent(event);
           if (event.eventType === "runtime_request.created") {
             await projectNativeRuntimeRequest({ db, binding: storeBinding, event });
+            if (appended.disposition === "committed") {
+              publishNativePermissionRequested({ binding: storeBinding, event });
+            }
           }
           await nativeStore.reconcileTerminalEvent(event);
           if (event.eventType === "run.terminal") {
