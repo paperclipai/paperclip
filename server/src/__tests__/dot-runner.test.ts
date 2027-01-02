@@ -312,9 +312,20 @@ describe("durable Dot Runner integration", () => {
     await expect(f.events.subscribe(f.principal, f.subscription)).rejects.toThrow();
   }, 30000);
 
+  async function activeDotCallbackOffer(f: Awaited<ReturnType<typeof fixture>>) {
+    const work = await offeredWork(f);
+    const [task] = await db.insert(issues).values({
+      companyId: f.company.id, title: "Dot callback task", status: "in_progress", assigneeAgentId: f.agent.id,
+      checkoutRunId: work.run.id, executionRunId: work.run.id,
+    }).returning();
+    await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: task!.id,
+      nativeSessionId: work.assignment.normalizedSessionId }).where(eq(heartbeatRuns.id, work.run.id));
+    return work;
+  }
+
   it("delivers a ready Dot offer and a concurrent manual event test without rechecking setup", async () => {
     const f = await fixture();
-    await offeredWork(f);
+    await activeDotCallbackOffer(f);
     const queries: string[] = [];
     const measured = drizzle(db.$client, { schema: db._.fullSchema, logger: { logQuery: sql => queries.push(sql) } }) as typeof db;
     // An operator starts an event test after the follow-up scan, before the
@@ -2240,8 +2251,7 @@ describe("durable Dot Runner integration", () => {
     const extraSubscription = { ...f.subscription, delivery: { ...f.subscription.delivery, url: "https://example.com/dot-secondary-hook" } };
     if (state === "offered") await f.events.subscribe(f.principal, extraSubscription);
     const initialDeliveryCount = state === "offered" ? 2 : 1;
-    const { run, assignment } = await offeredWork(f);
-    await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, run.id));
+    const { assignment } = await activeDotCallbackOffer(f);
     const notifications = () => f.received.filter(event => event.data?.kind === "assignment");
     const wake = vi.fn();
     const unsubscribeWork = subscribeDatabaseWork(db, DELIVERY_QUEUES.dotEvents, (event, hints) => {
@@ -2290,8 +2300,7 @@ describe("durable Dot Runner integration", () => {
     "checks Dot acceptance before creating and delivering a pickup reminder (%s)", async state => {
       let now = Date.now();
       const f = await fixture({ now: () => now });
-      const { run, assignment } = await offeredWork(f);
-      await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, run.id));
+      const { assignment } = await activeDotCallbackOffer(f);
       const acceptance = async (status: "reserved" | "admitted" | "unknown") => {
         await db.insert(dotRunnerOperations).values({
           companyId: f.company.id, assignmentId: assignment.id, requestId: randomUUID(),
@@ -2370,8 +2379,7 @@ describe("durable Dot Runner integration", () => {
   it("drops a queued pickup reminder if the subscription expires during authorization", async () => {
     let now = Date.now();
     const f = await fixture({ now: () => now });
-    const { run } = await offeredWork(f);
-    await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, run.id));
+    await activeDotCallbackOffer(f);
     await f.tickDotEvents();
     now += 45_000;
     await f.events.tick(null);
@@ -2395,7 +2403,7 @@ describe("durable Dot Runner integration", () => {
 
   it("delivers deduplicated follow-up references only for the accepted current assignment", async () => {
     const f = await fixture(), { run, assignment } = await offeredWork(f);
-    const [task] = await db.insert(issues).values({ companyId: f.company.id, title: "Follow-up fixture", assigneeAgentId: f.agent.id }).returning();
+    const [task] = await db.insert(issues).values({ companyId: f.company.id, title: "Follow-up fixture", assigneeAgentId: f.agent.id, executionRunId: run.id }).returning();
     await db.update(heartbeatRuns).set({ nativeIssueId: task!.id, status: "running" }).where(eq(heartbeatRuns.id, run.id));
     await db.update(dotRunnerAssignments).set({ status: "accepted" }).where(eq(dotRunnerAssignments.id, assignment.id));
     const [incoming] = await db.insert(issueComments).values({ companyId: f.company.id, issueId: task!.id, authorUserId: f.userId, body: "Synthetic comment body must not be in webhook data" }).returning();
@@ -3661,7 +3669,7 @@ describe("durable Dot Runner integration", () => {
 
   it("verifies reconnects and wakes the same outstanding assignment after exhausted delivery", async () => {
     const f = await fixture();
-    const { assignment } = await offeredWork(f);
+    const { assignment } = await activeDotCallbackOffer(f);
     await f.tickDotEvents();
     const previousEventId = f.received.at(-1)?.eventId;
     const before = await f.broker.mailbox(f.principal);

@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { createDb, dotMailboxItems, dotRunnerAssignments, heartbeatRuns, issues, mcpEventDeliveries, mcpEventSubscriptions, nativeRunFinalizations } from "@paperclipai/db";
-import { eq } from "drizzle-orm";
+import { createDb, dotMailboxItems, dotRunnerAssignments, heartbeatRuns, issueComments, issues, mcpEventDeliveries, mcpEventSubscriptions, nativeRunFinalizations } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { createDeliveryWorkCoordinator, DEFAULT_DELIVERY_WORK_MAX_CONCURRENT_RUNS } from "../services/delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
@@ -55,6 +55,9 @@ async function offer(f: Awaited<ReturnType<typeof fixture>>) {
     bindingId: f.snapshot.bindingId, bindingGeneration: f.snapshot.bindingGeneration,
   };
   return {
+    issueId: issue!.id,
+    runId,
+    revoke: () => port.dispatch({ sourceEventId: "stop_" + randomUUID(), payload: { kind: "authority_revoked", binding } }),
     publish: () => port.dispatch({ sourceEventId: "offer_" + randomUUID(), payload: {
       kind: "assignment", binding, tools: [], acceptByUnixMs: Date.now() + 600_000,
       expiresAtUnixMs: Date.now() + 3_600_000,
@@ -66,6 +69,166 @@ async function offer(f: Awaited<ReturnType<typeof fixture>>) {
       .where(eq(dotRunnerAssignments.runId, runId)),
   };
 }
+
+it.each(["current", "stopped", "Stop requested", "lost checkout", "hidden", "turn_stopping"] as const)(
+  "rechecks Dot work before retry after the first callback fails (%s)",
+  async state => {
+    const f = await fixture({}, db);
+    const work = await offer(f);
+    let now = Date.now();
+    const calls: string[] = [];
+    const worker = createPublicMcpEvents(db, f.oauth, async () => { throw new Error("Unexpected personal dispatch"); }, {
+      enableDotRunner: true,
+      now: () => now,
+      fetch: async (_url, init) => {
+        const event = JSON.parse(String(init.body));
+        if (event.data.bindingId !== f.snapshot.bindingId) return new Response(null, { status: 204 });
+        expect(event.data.kind).toBe("assignment");
+        calls.push(event.eventId);
+        return new Response(null, { status: calls.length === 1 ? 503 : 204 });
+      },
+    });
+    try {
+      await work.publish();
+      await worker.tick();
+      expect(await work.deliveries()).toEqual([{ attempts: 1, outcome: "http_503" }]);
+      expect(calls).toHaveLength(1);
+
+      switch (state) {
+        case "stopped":
+          await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, work.runId));
+          break;
+        case "Stop requested":
+          await db.update(heartbeatRuns).set({ resultJson: { startupCancellation: { reason: "user" } } }).where(eq(heartbeatRuns.id, work.runId));
+          break;
+        case "lost checkout":
+          await db.update(issues).set({ checkoutRunId: null, executionRunId: null }).where(eq(issues.id, work.issueId));
+          break;
+        case "hidden":
+          await db.update(issues).set({ hiddenAt: new Date(now) }).where(eq(issues.id, work.issueId));
+          break;
+        case "turn_stopping":
+          await db.update(heartbeatRuns).set({ nativePhase: "turn_stopping" }).where(eq(heartbeatRuns.id, work.runId));
+          break;
+      }
+      now += 2_000;
+      await worker.tick();
+
+      if (state === "current") {
+        expect(calls).toEqual([calls[0], calls[0]]);
+        expect(await work.deliveries()).toEqual([{ attempts: 2, outcome: "delivered_waiting_for_pickup" }]);
+      } else {
+        expect(await work.deliveries()).toEqual([{ attempts: 2, outcome: "filtered" }]);
+        expect(calls).toHaveLength(1);
+      }
+    } finally {
+      await worker.stop();
+    }
+  },
+);
+
+it("filters a queued assignment after Stop while still delivering authority revocation to each Dot callback", async () => {
+  const f = await fixture({}, db);
+  const work = await offer(f);
+  await f.events.subscribe(f.principal, {
+    ...f.subscription, delivery: { ...f.subscription.delivery, url: "https://example.com/dot-stop-hook" },
+  });
+  const receiver = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  const worker = createPublicMcpEvents(db, f.oauth, async () => { throw new Error("Unexpected personal dispatch"); }, {
+    enableDotRunner: true,
+    fetch: async (_url, init) => {
+      const event = JSON.parse(String(init.body));
+      if (event.data.bindingId !== f.snapshot.bindingId) return new Response(null, { status: 204 });
+      calls.push(event.data.kind);
+      if (calls.length === 1) await receiver.promise;
+      return new Response(null, { status: 204 });
+    },
+  });
+  try {
+    await work.publish();
+    const pass = worker.tick();
+    await vi.waitFor(() => expect(calls).toEqual(["assignment"]), { interval: 10, timeout: 3_000 });
+    expect(await work.deliveries()).toHaveLength(2);
+    await db.update(heartbeatRuns).set({ nativePhase: "turn_stopping" }).where(eq(heartbeatRuns.id, work.runId));
+    await work.revoke();
+    receiver.resolve();
+    await pass;
+    await worker.tick();
+    expect(calls).toEqual(["assignment", "authority_revoked", "authority_revoked"]);
+  } finally {
+    receiver.resolve();
+    await worker.stop();
+  }
+});
+
+it("retires the scheduled Dot reminder without adding another mailbox reference once the task is hidden", async () => {
+  const f = await fixture({}, db);
+  const work = await offer(f);
+  let now = Date.now();
+  const calls: string[] = [];
+  const worker = createPublicMcpEvents(db, f.oauth, async () => { throw new Error("Unexpected personal dispatch"); }, {
+    enableDotRunner: true,
+    now: () => now,
+    fetch: async (_url, init) => {
+      const event = JSON.parse(String(init.body));
+      if (event.data.bindingId === f.snapshot.bindingId) calls.push(event.data.kind);
+      return new Response(null, { status: 204 });
+    },
+  });
+  try {
+    await work.publish();
+    await worker.tick();
+    expect(calls).toEqual(["assignment"]);
+    expect(await work.deliveries()).toEqual([{ attempts: 1, outcome: "delivered_waiting_for_pickup" }]);
+
+    await db.update(issues).set({ hiddenAt: new Date(now) }).where(eq(issues.id, work.issueId));
+    now += 45_000;
+    await worker.tick();
+    await worker.tick();
+
+    expect(await work.deliveries()).toEqual([{ attempts: 1, outcome: "delivered" }]);
+    expect(calls).toEqual(["assignment"]);
+  } finally {
+    await worker.stop();
+  }
+});
+
+it.each([false, true])("only retries a follow-up callback for an unread correction (consumed=%s)", async consumed => {
+  const f = await fixture({}, db);
+  const work = await offer(f);
+  let now = Date.now();
+  const callbacks: string[] = [];
+  const worker = createPublicMcpEvents(db, f.oauth, async () => { throw new Error("Unexpected personal dispatch"); }, {
+    enableDotRunner: true,
+    now: () => now,
+    fetch: async (_url, init) => {
+      const event = JSON.parse(String(init.body));
+      if (event.data.bindingId !== f.snapshot.bindingId || event.data.kind !== "follow_up") return new Response(null, { status: 204 });
+      callbacks.push(event.eventId);
+      return new Response(null, { status: callbacks.length === 1 ? 503 : 204 });
+    },
+  });
+  try {
+    await work.publish();
+    await db.update(dotRunnerAssignments).set({ status: "accepted", acceptBy: new Date(now - 1) }).where(eq(dotRunnerAssignments.runId, work.runId));
+    await db.insert(issueComments).values({ companyId: f.company.id, issueId: work.issueId, authorUserId: f.userId, body: "Correction" });
+    await worker.tick();
+    expect(callbacks).toHaveLength(1);
+    const [item] = await db.select().from(dotMailboxItems).where(and(
+      eq(dotMailboxItems.bindingId, f.snapshot.bindingId), eq(dotMailboxItems.kind, "follow_up"),
+    ));
+    if (consumed) await db.update(dotMailboxItems).set({ references: { ...item!.references, consumed: true } }).where(eq(dotMailboxItems.id, item!.id));
+    now += 2_000;
+    await worker.tick();
+    const [delivery] = await db.select({ attempts: mcpEventDeliveries.attempts, outcome: mcpEventDeliveries.outcome })
+      .from(mcpEventDeliveries).where(eq(mcpEventDeliveries.mailboxItemId, item!.id));
+    expect(delivery).toEqual({ attempts: 2, outcome: consumed ? "filtered" : "delivered" });
+    expect(callbacks).toEqual(consumed ? [callbacks[0]] : [callbacks[0], callbacks[0]]);
+  } finally {
+    await worker.stop();
+  }
+});
 
 it.each(["already due", "with a later retry", "during pagination"] as const)(
   "delivers an independent Dot offer while preserving same-binding callback order (%s)",
