@@ -768,4 +768,129 @@ describe("AppDetail custom MCP draft setup and error recovery", () => {
     );
     expect(managedSettingsReconnectButtons).toHaveLength(0);
   });
+
+  it("renders a Configure on GitHub header link on dedicated GitHub App bot pages across tabs and omits it for non-GitHub-App connections", async () => {
+    const githubEntry = getConnectableAppDefinition("github")!;
+    const botWithMetadata = makeCustomMcpConnection({
+      id: "conn-gh-bot-1",
+      name: "Paperclip Support Bot",
+      authKind: "api_key",
+      credentialPolicy: "per_agent",
+      status: "active",
+      enabled: true,
+      firstSignInPending: false,
+      healthStatus: "ok",
+      healthMessage: "Remote MCP server responded to tools/list.",
+      lastError: null,
+      config: {
+        sourceTemplateKey: "github",
+        connectionMethodKey: "github-app",
+        methodConfig: { appId: "6343789", installationId: "196060544" },
+        githubApp: {
+          appSlug: "paperclip-support-bot",
+          appOwnerLogin: "paperclipai",
+          appOwnerType: "organization",
+          appSettingsUrl: "https://github.com/organizations/paperclipai/settings/apps/paperclip-support-bot",
+          installationId: "196060544",
+          installationAccountLogin: "paperclipai",
+          installationAccountType: "organization",
+          installationSettingsUrl: "https://github.com/organizations/paperclipai/settings/installations/196060544",
+        },
+      },
+      transportConfig: { sourceTemplateKey: "github" },
+    });
+    setupDefaultMocks(botWithMetadata, { galleryApps: [githubEntry] });
+
+    const permissionsEl = await renderAppDetail(`/apps/${botWithMetadata.id}/permissions`);
+    const headerLink = Array.from(permissionsEl.querySelectorAll("header a")).find((link) =>
+      /Configure on GitHub/i.test(link.textContent ?? ""),
+    );
+    expect(headerLink?.getAttribute("href")).toBe(
+      "https://github.com/organizations/paperclipai/settings/installations/196060544",
+    );
+    expect(headerLink?.getAttribute("target")).toBe("_blank");
+    expect(headerLink?.getAttribute("rel")).toBe("noopener noreferrer");
+
+    await act(async () => {
+      root?.unmount();
+    });
+    permissionsEl.remove();
+    root = null;
+    container = null;
+
+    // Also renders on sibling Review tab sharing AppDetailHeader
+    const reviewEl = await renderAppDetail(`/apps/${botWithMetadata.id}/review`);
+    const reviewHeaderLink = Array.from(reviewEl.querySelectorAll("header a")).find((link) =>
+      /Configure on GitHub/i.test(link.textContent ?? ""),
+    );
+    expect(reviewHeaderLink?.getAttribute("href")).toBe(
+      "https://github.com/organizations/paperclipai/settings/installations/196060544",
+    );
+
+    await act(async () => {
+      root?.unmount();
+    });
+    reviewEl.remove();
+    root = null;
+    container = null;
+
+    // Fallback when only methodConfig.installationId is stored (no cached githubApp metadata)
+    const botFallback = makeCustomMcpConnection({
+      id: "conn-gh-bot-2",
+      name: "Paperclip Support Bot",
+      authKind: "api_key",
+      credentialPolicy: "per_agent",
+      status: "active",
+      enabled: true,
+      firstSignInPending: false,
+      healthStatus: "ok",
+      lastError: null,
+      config: {
+        sourceTemplateKey: "github",
+        connectionMethodKey: "github-app",
+        methodConfig: { appId: "6343789", installationId: "196060544" },
+      },
+      transportConfig: { sourceTemplateKey: "github" },
+    });
+    setupDefaultMocks(botFallback, { galleryApps: [githubEntry] });
+
+    const fallbackEl = await renderAppDetail(`/apps/${botFallback.id}/permissions`);
+    const fallbackLink = Array.from(fallbackEl.querySelectorAll("header a")).find((link) =>
+      /Configure on GitHub/i.test(link.textContent ?? ""),
+    );
+    expect(fallbackLink?.getAttribute("href")).toBe(
+      "https://github.com/settings/installations/196060544",
+    );
+
+    await act(async () => {
+      root?.unmount();
+    });
+    fallbackEl.remove();
+    root = null;
+    container = null;
+
+    // Omitted for non-GitHub-App connections (e.g. managed GitHub OAuth)
+    const managedGitHub = makeCustomMcpConnection({
+      id: "conn-gh-managed-1",
+      name: "GitHub",
+      authKind: "oauth",
+      status: "active",
+      enabled: true,
+      firstSignInPending: false,
+      healthStatus: "ok",
+      lastError: null,
+      config: {
+        sourceTemplateKey: "github",
+        connectionMethodKey: "managed",
+      },
+      transportConfig: { sourceTemplateKey: "github" },
+    });
+    setupDefaultMocks(managedGitHub, { galleryApps: [githubEntry] });
+
+    const managedEl = await renderAppDetail(`/apps/${managedGitHub.id}/permissions`);
+    const omittedLink = Array.from(managedEl.querySelectorAll("header a")).find((link) =>
+      /Configure on GitHub/i.test(link.textContent ?? ""),
+    );
+    expect(omittedLink).toBeUndefined();
+  });
 });

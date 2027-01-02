@@ -1,9 +1,17 @@
 import { createHash } from "node:crypto";
-import { getConnectableAppDefinition, type ToolCredentialSecretRef } from "@paperclipai/shared";
+import {
+  GITHUB_APP_CREDENTIAL_MINTER,
+  buildGitHubAppSettingsUrl,
+  buildGitHubInstallationSettingsUrl,
+  isGitHubAppConnection,
+  safeGitHubInstallationManagementUrl,
+  type GitHubAppConnectionMetadata,
+  type ToolCredentialSecretRef,
+} from "@paperclipai/shared";
 import { githubAppJwt } from "../../chat-github-client.js";
 
 /** The `credentialMinter` value GitHub App bot methods declare in their app definition. */
-export const GITHUB_APP_CREDENTIAL_MINTER = "github_app" as const;
+export { GITHUB_APP_CREDENTIAL_MINTER, isGitHubAppConnection };
 export const GITHUB_APP_METHOD_KEY = "github-app" as const;
 
 const NUMERIC_ID_PATTERN = /^[1-9][0-9]{0,19}$/;
@@ -57,20 +65,75 @@ function asRecord(value: unknown): Record<string, unknown> {
     : {};
 }
 
-function readConnectionCredentialMinter(connection: GitHubAppConnectionLike): string | null {
-  if (connection.transport !== "mcp_remote") return null;
-  const slug = connection.config.sourceTemplateKey;
-  const methodKey = connection.config.connectionMethodKey;
-  if (typeof slug !== "string" || typeof methodKey !== "string") return null;
-  const method = getConnectableAppDefinition(slug)?.methods.find(
-    (candidate) => candidate.key === methodKey,
-  );
-  return method?.credentialMinter ?? null;
+export interface GitHubAppConfigTarget {
+  appId: string;
+  installationId: string | null;
 }
 
-/** True when a tool connection uses the GitHub App bot credential minter. */
-export function isGitHubAppConnection(connection: GitHubAppConnectionLike): boolean {
-  return readConnectionCredentialMinter(connection) === GITHUB_APP_CREDENTIAL_MINTER;
+export function gitHubAppConfigTarget(
+  config: Record<string, unknown>,
+): GitHubAppConfigTarget | null {
+  const values = asRecord(config.methodConfig);
+  const rawAppId = trimmedNonEmpty(values.appId);
+  if (!rawAppId || !NUMERIC_ID_PATTERN.test(rawAppId)) return null;
+  const rawInstallationId = trimmedNonEmpty(values.installationId);
+  if (rawInstallationId && !NUMERIC_ID_PATTERN.test(rawInstallationId)) return null;
+  return {
+    appId: rawAppId,
+    installationId: rawInstallationId,
+  };
+}
+
+export const GITHUB_APP_METADATA_TTL_MS = 24 * 60 * 60 * 1000;
+
+export function hasFreshGitHubAppMetadata(
+  config: Record<string, unknown>,
+  target: GitHubAppConfigTarget,
+  nowMs: number = Date.now(),
+): boolean {
+  const cached = asRecord(config.githubApp);
+  if (trimmedNonEmpty(cached.appId) !== target.appId) return false;
+  if (!trimmedNonEmpty(cached.appSlug)) return false;
+  const fetchedAtRaw = trimmedNonEmpty(cached.fetchedAt);
+  if (!fetchedAtRaw) return false;
+  const fetchedAtMs = Date.parse(fetchedAtRaw);
+  if (!Number.isFinite(fetchedAtMs) || nowMs - fetchedAtMs >= GITHUB_APP_METADATA_TTL_MS) {
+    return false;
+  }
+  if (target.installationId) {
+    return (
+      trimmedNonEmpty(cached.installationId) === target.installationId &&
+      Boolean(trimmedNonEmpty(cached.installationSettingsUrl))
+    );
+  }
+  return Boolean(
+    trimmedNonEmpty(cached.installationSettingsUrl) ||
+      trimmedNonEmpty(cached.appSettingsUrl),
+  );
+}
+
+export function mergeGitHubAppMetadata(
+  existing: Record<string, unknown> | null | undefined,
+  incoming: GitHubAppConnectionMetadata,
+  target: GitHubAppConfigTarget,
+): GitHubAppConnectionMetadata {
+  const prev = asRecord(existing);
+  const prevAppId = trimmedNonEmpty(prev.appId);
+  const prevInstallationId = trimmedNonEmpty(prev.installationId);
+  const prevCompatible =
+    (!prevAppId || prevAppId === target.appId) &&
+    (!target.installationId ||
+      !prevInstallationId ||
+      prevInstallationId === target.installationId);
+
+  const base: Record<string, unknown> = prevCompatible ? { ...prev } : {};
+  for (const [key, value] of Object.entries(incoming)) {
+    if (value !== undefined) {
+      base[key] = value;
+    }
+  }
+  base.appId = target.appId;
+  return base as GitHubAppConnectionMetadata;
 }
 
 export function gitHubAppSettings(connection: GitHubAppConnectionLike): GitHubAppSettings {
@@ -423,4 +486,186 @@ export async function resolveGitHubAppAuthorization(input: {
     ...minted,
     headers: { Authorization: `Bearer ${minted.token}` },
   };
+}
+
+function normalizeGitHubAccountType(
+  raw: unknown,
+): "organization" | "personal" | null {
+  if (typeof raw !== "string") return null;
+  const lower = raw.trim().toLowerCase();
+  if (lower === "organization") return "organization";
+  if (lower === "user" || lower === "personal") return "personal";
+  return null;
+}
+
+function trimmedNonEmpty(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+interface GitHubAppInfoResponse {
+  slug?: string;
+  owner?: { login?: string; type?: string };
+}
+
+interface GitHubInstallationInfoResponse {
+  id?: number;
+  app_slug?: string;
+  html_url?: string;
+  target_type?: string;
+  account?: { login?: string; type?: string };
+}
+
+/**
+ * Best-effort fetch of non-secret GitHub App and installation metadata
+ * (`slug`, owner/account login & type, and GitHub settings URLs) using the
+ * App JWT. Never throws on API/network failures so it can safely enrich
+ * connections during connect and health checks.
+ */
+export async function fetchGitHubAppMetadata(input: {
+  appId: string;
+  privateKey: string;
+  installationId?: string | null;
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+  signal?: AbortSignal;
+}): Promise<GitHubAppConnectionMetadata | null> {
+  const fetchImpl: typeof fetch =
+    input.fetchImpl ?? ((target, init) => globalThis.fetch(target, init));
+  const now = input.now ?? Date.now;
+
+  let jwt: string;
+  try {
+    const normalizedKey = normalizeGitHubAppPrivateKey(input.privateKey);
+    jwt = githubAppJwt(input.appId, normalizedKey, new Date(now()));
+  } catch {
+    return null;
+  }
+
+  const pinnedInstallationId = trimmedNonEmpty(input.installationId);
+  const [appResult, installationResult] = await Promise.allSettled([
+    githubAppApiFetch<GitHubAppInfoResponse>(fetchImpl, jwt, "/app", {
+      signal: input.signal,
+    }),
+    pinnedInstallationId
+      ? githubAppApiFetch<GitHubInstallationInfoResponse>(
+          fetchImpl,
+          jwt,
+          `/app/installations/${encodeURIComponent(pinnedInstallationId)}`,
+          { signal: input.signal },
+        )
+      : githubAppApiFetch<GitHubInstallationInfoResponse[]>(
+          fetchImpl,
+          jwt,
+          "/app/installations?per_page=2",
+          { signal: input.signal },
+        ),
+  ]);
+
+  const appData =
+    appResult.status === "fulfilled" &&
+    appResult.value.status >= 200 &&
+    appResult.value.status < 300
+      ? appResult.value.data
+      : null;
+
+  let installationData: GitHubInstallationInfoResponse | null = null;
+  if (
+    installationResult.status === "fulfilled" &&
+    installationResult.value.status >= 200 &&
+    installationResult.value.status < 300
+  ) {
+    const raw = installationResult.value.data;
+    if (Array.isArray(raw)) {
+      if (raw.length === 1 && typeof raw[0]?.id === "number") {
+        installationData = raw[0];
+      }
+    } else if (raw && typeof raw === "object") {
+      installationData = raw;
+    }
+  }
+
+  if (!appData && !installationData) {
+    return null;
+  }
+
+  const metadata: GitHubAppConnectionMetadata = {
+    appId: input.appId.trim(),
+    fetchedAt: new Date(now()).toISOString(),
+  };
+
+  if (appData) {
+    const appSlug =
+      trimmedNonEmpty(appData.slug) ?? trimmedNonEmpty(installationData?.app_slug);
+    const appOwnerLogin = trimmedNonEmpty(appData.owner?.login);
+    const appOwnerType = normalizeGitHubAccountType(appData.owner?.type);
+    metadata.appSlug = appSlug;
+    metadata.appOwnerLogin = appOwnerLogin;
+    metadata.appOwnerType = appOwnerType;
+    metadata.appSettingsUrl =
+      buildGitHubAppSettingsUrl({ appSlug, appOwnerType, appOwnerLogin }) ?? null;
+  } else if (trimmedNonEmpty(installationData?.app_slug)) {
+    metadata.appSlug = trimmedNonEmpty(installationData?.app_slug);
+  }
+
+  if (installationData) {
+    const resolvedInstallationId =
+      typeof installationData.id === "number" &&
+      Number.isInteger(installationData.id) &&
+      installationData.id > 0
+        ? String(installationData.id)
+        : pinnedInstallationId;
+    const installationAccountLogin = trimmedNonEmpty(installationData.account?.login);
+    const installationAccountType = normalizeGitHubAccountType(
+      installationData.account?.type ?? installationData.target_type,
+    );
+    metadata.installationId = resolvedInstallationId;
+    metadata.installationAccountLogin = installationAccountLogin;
+    metadata.installationAccountType = installationAccountType;
+    metadata.installationSettingsUrl =
+      safeGitHubInstallationManagementUrl(installationData.html_url) ??
+      (resolvedInstallationId
+        ? buildGitHubInstallationSettingsUrl({
+            installationId: resolvedInstallationId,
+            accountType: installationAccountType,
+            accountLogin: installationAccountLogin,
+          }) ?? null
+        : null);
+  }
+
+  return metadata;
+}
+
+export async function resolveGitHubAppMetadata(input: {
+  connection: GitHubAppConnectionLike;
+  grant?: { id: string; credentialSecretRefs?: readonly ToolCredentialSecretRef[] } | null;
+  readRef: (ref: ToolCredentialSecretRef) => Promise<string>;
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+  signal?: AbortSignal;
+}): Promise<GitHubAppConnectionMetadata | null> {
+  if (!isGitHubAppConnection(input.connection)) return null;
+  let settings: GitHubAppSettings;
+  try {
+    settings = gitHubAppSettings(input.connection);
+  } catch {
+    return null;
+  }
+  const keyRef =
+    findGitHubAppPrivateKeyRef(input.grant?.credentialSecretRefs) ??
+    findGitHubAppPrivateKeyRef(input.connection.credentialSecretRefs);
+  if (!keyRef) return null;
+  let privateKey: string;
+  try {
+    privateKey = await input.readRef(keyRef);
+  } catch {
+    return null;
+  }
+  return fetchGitHubAppMetadata({
+    appId: settings.appId,
+    privateKey,
+    installationId: settings.installationId,
+    fetchImpl: input.fetchImpl,
+    now: input.now,
+    signal: input.signal,
+  });
 }

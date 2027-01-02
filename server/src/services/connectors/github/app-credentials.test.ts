@@ -1,9 +1,13 @@
 import { generateKeyPairSync } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import {
+  GITHUB_APP_METADATA_TTL_MS,
   createGitHubAppCredentialMinter,
+  fetchGitHubAppMetadata,
   gitHubAppSettings,
+  hasFreshGitHubAppMetadata,
   isGitHubAppConnection,
+  mergeGitHubAppMetadata,
   normalizeGitHubAppPrivateKey,
   resolveGitHubAppAuthorization,
 } from "./app-credentials.js";
@@ -258,5 +262,204 @@ describe("GitHub App bot credential minter", () => {
       installationId: "999",
     });
     expect(afterFailure.token).toBe("ghs_rotated_4");
+  });
+
+  it("fetches GitHub App and installation metadata and validates returned settings URLs", async () => {
+    const fetchMock = vi.fn(async (url: string | URL) => {
+      const target = String(url);
+      if (target === "https://api.github.com/app") {
+        return jsonResponse(200, {
+          id: 6343789,
+          slug: "paperclip-support-bot",
+          owner: { login: "paperclipai", type: "Organization" },
+        });
+      }
+      if (target === "https://api.github.com/app/installations/196060544") {
+        return jsonResponse(200, {
+          id: 196060544,
+          app_slug: "paperclip-support-bot",
+          html_url: "https://github.com/organizations/paperclipai/settings/installations/196060544",
+          account: { login: "paperclipai", type: "Organization" },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${target}`);
+    });
+
+    const metadata = await fetchGitHubAppMetadata({
+      appId: "6343789",
+      privateKey: TEST_PEM,
+      installationId: "196060544",
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    expect(metadata).toEqual({
+      appId: "6343789",
+      appSlug: "paperclip-support-bot",
+      appOwnerLogin: "paperclipai",
+      appOwnerType: "organization",
+      appSettingsUrl: "https://github.com/organizations/paperclipai/settings/apps/paperclip-support-bot",
+      installationId: "196060544",
+      installationAccountLogin: "paperclipai",
+      installationAccountType: "organization",
+      installationSettingsUrl: "https://github.com/organizations/paperclipai/settings/installations/196060544",
+      fetchedAt: expect.any(String),
+    });
+  });
+
+  it("auto-resolves a single installation and ignores untrusted html_url values", async () => {
+    const fetchMock = vi.fn(async (url: string | URL) => {
+      const target = String(url);
+      if (target === "https://api.github.com/app") {
+        return jsonResponse(200, {
+          slug: "solo-bot",
+          owner: { login: "alice", type: "User" },
+        });
+      }
+      if (target === "https://api.github.com/app/installations?per_page=2") {
+        return jsonResponse(200, [
+          {
+            id: 555666,
+            html_url: "https://evil.example/settings/installations/555666",
+            account: { login: "alice", type: "User" },
+          },
+        ]);
+      }
+      throw new Error(`Unexpected fetch: ${target}`);
+    });
+
+    const metadata = await fetchGitHubAppMetadata({
+      appId: "12345",
+      privateKey: TEST_PEM,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    expect(metadata).toEqual({
+      appId: "12345",
+      appSlug: "solo-bot",
+      appOwnerLogin: "alice",
+      appOwnerType: "personal",
+      appSettingsUrl: "https://github.com/settings/apps/solo-bot",
+      installationId: "555666",
+      installationAccountLogin: "alice",
+      installationAccountType: "personal",
+      installationSettingsUrl: "https://github.com/settings/installations/555666",
+      fetchedAt: expect.any(String),
+    });
+  });
+
+  it("returns null gracefully when GitHub metadata endpoints fail for both unpinned and pinned connections", async () => {
+    const fetchMock = vi.fn(async () => jsonResponse(503, { message: "unavailable" }));
+    const unpinned = await fetchGitHubAppMetadata({
+      appId: "12345",
+      privateKey: TEST_PEM,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    expect(unpinned).toBeNull();
+
+    const pinned = await fetchGitHubAppMetadata({
+      appId: "6343789",
+      privateKey: TEST_PEM,
+      installationId: "196060544",
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    expect(pinned).toBeNull();
+  });
+
+  it("preserves existing cached fields across partial metadata endpoint failures and enforces TTL", async () => {
+    const fetchedAtMs = Date.parse("2027-01-02T12:00:00.000Z");
+    const existing = {
+      appId: "6343789",
+      appSlug: "paperclip-support-bot",
+      appOwnerLogin: "paperclipai",
+      appOwnerType: "organization" as const,
+      appSettingsUrl: "https://github.com/organizations/paperclipai/settings/apps/paperclip-support-bot",
+      installationId: "196060544",
+      installationAccountLogin: "paperclipai",
+      installationAccountType: "organization" as const,
+      installationSettingsUrl: "https://github.com/organizations/paperclipai/settings/installations/196060544",
+      fetchedAt: new Date(fetchedAtMs).toISOString(),
+    };
+
+    // Installation endpoint fails, /app succeeds
+    const installFailFetch = vi.fn(async (url: string | URL) => {
+      if (String(url) === "https://api.github.com/app") {
+        return jsonResponse(200, {
+          slug: "paperclip-support-bot-v2",
+          owner: { login: "paperclipai", type: "Organization" },
+        });
+      }
+      return jsonResponse(503, { message: "unavailable" });
+    });
+
+    const partialFromApp = await fetchGitHubAppMetadata({
+      appId: "6343789",
+      privateKey: TEST_PEM,
+      installationId: "196060544",
+      now: () => fetchedAtMs + 60_000,
+      fetchImpl: installFailFetch as unknown as typeof fetch,
+    });
+    expect(partialFromApp).toEqual({
+      appId: "6343789",
+      appSlug: "paperclip-support-bot-v2",
+      appOwnerLogin: "paperclipai",
+      appOwnerType: "organization",
+      appSettingsUrl: "https://github.com/organizations/paperclipai/settings/apps/paperclip-support-bot-v2",
+      fetchedAt: new Date(fetchedAtMs + 60_000).toISOString(),
+    });
+
+    const merged = mergeGitHubAppMetadata(existing, partialFromApp!, {
+      appId: "6343789",
+      installationId: "196060544",
+    });
+    expect(merged).toEqual({
+      ...existing,
+      appSlug: "paperclip-support-bot-v2",
+      appSettingsUrl: "https://github.com/organizations/paperclipai/settings/apps/paperclip-support-bot-v2",
+      fetchedAt: new Date(fetchedAtMs + 60_000).toISOString(),
+    });
+
+    // Existing cache for a different appId is replaced, not merged
+    const replaced = mergeGitHubAppMetadata(
+      { ...existing, appId: "111111" },
+      partialFromApp!,
+      { appId: "6343789", installationId: "196060544" },
+    );
+    expect(replaced).toEqual(partialFromApp);
+
+    expect(
+      hasFreshGitHubAppMetadata(
+        { githubApp: existing },
+        { appId: "6343789", installationId: "196060544" },
+        fetchedAtMs + 1000,
+      ),
+    ).toBe(true);
+    expect(
+      hasFreshGitHubAppMetadata(
+        { githubApp: existing },
+        { appId: "6343789", installationId: "196060544" },
+        fetchedAtMs + GITHUB_APP_METADATA_TTL_MS,
+      ),
+    ).toBe(false);
+    expect(
+      hasFreshGitHubAppMetadata(
+        { githubApp: { ...existing, fetchedAt: undefined } },
+        { appId: "6343789", installationId: "196060544" },
+        fetchedAtMs + 1000,
+      ),
+    ).toBe(false);
+    expect(
+      hasFreshGitHubAppMetadata(
+        { githubApp: existing },
+        { appId: "9999999", installationId: "196060544" },
+        fetchedAtMs + 1000,
+      ),
+    ).toBe(false);
+    expect(
+      hasFreshGitHubAppMetadata(
+        { githubApp: existing },
+        { appId: "6343789", installationId: "888888" },
+        fetchedAtMs + 1000,
+      ),
+    ).toBe(false);
   });
 });

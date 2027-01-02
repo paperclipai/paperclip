@@ -12,7 +12,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { EmailConnectionAccess } from "@/components/EmailConnectionAccess";
 import { EmailConnectionInboxes } from "./chat/EmailEndpointSetup";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Check, Loader2, Pencil } from "lucide-react";
+import { ArrowLeft, Check, ExternalLink, Loader2, Pencil } from "lucide-react";
 import type {
   ToolConnection,
   ToolPolicy,
@@ -20,6 +20,7 @@ import type {
 } from "@paperclipai/shared";
 import {
   connectionDisplaySecondaryHint,
+  gitHubAppConfigureUrl,
   humanizeConnectionDisplayName,
   aiSubscriptionNeedsIsolatedLogin,
   isToolConnectionAttentionHealth as isAttentionHealthStatus,
@@ -1349,67 +1350,82 @@ export function AppDetailHeader({
 }) {
   const unverifiedHost = unverifiedRemoteHost(connection);
   const hint = connectionDisplaySecondaryHint(connection);
+  const githubConfigureUrl = gitHubAppConfigureUrl(connection);
   return (
-    <header className="flex flex-wrap items-center gap-4">
-      <AppLogo
-        name={appName}
-        brandKey={brandKey}
-        logoUrl={appDefinitionLogoUrl(logoEntry)}
-        darkLogoUrl={appDefinitionDarkLogoUrl(logoEntry)}
-        allowRemoteFallback={allowRemoteLogo}
-        size={64}
-        className="rounded-2xl"
-      />
-      <div className="flex min-w-0 flex-1 flex-col gap-1">
-        {renaming ? (
-          <form
-            className="flex items-center gap-2"
-            onSubmit={(event) => {
-              event.preventDefault();
-              onRenameSubmit(nameDraft.trim());
-            }}
-          >
-            <Input
-              aria-label="App name"
-              value={nameDraft}
-              onChange={(event) => onNameDraftChange(event.target.value)}
-              className="h-9 w-64 text-lg font-semibold"
-              autoFocus
-            />
-            <Button type="submit" size="sm" disabled={renamePending || !nameDraft.trim()}>
-              {renamePending ? <Loader2 className="size-3.5 animate-spin" /> : "Save"}
-            </Button>
-            <Button type="button" size="sm" variant="ghost" onClick={onRenameCancel} disabled={renamePending}>
-              Cancel
-            </Button>
-          </form>
-        ) : (
-          <div className="flex min-w-0 items-center gap-1.5">
-            <h1 className={cn("truncate text-2xl leading-8 font-semibold tracking-tight text-foreground", ANALYTICS_MASK_CLASS)}>{appName}</h1>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              className="shrink-0 text-muted-foreground"
-              aria-label="Rename app"
-              disabled={!canRename}
-              onClick={onRenameStart}
+    <header className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+      <div className="flex min-w-0 flex-1 items-center gap-4">
+        <AppLogo
+          name={appName}
+          brandKey={brandKey}
+          logoUrl={appDefinitionLogoUrl(logoEntry)}
+          darkLogoUrl={appDefinitionDarkLogoUrl(logoEntry)}
+          allowRemoteFallback={allowRemoteLogo}
+          size={64}
+          className="shrink-0 rounded-2xl"
+        />
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          {renaming ? (
+            <form
+              className="flex items-center gap-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                onRenameSubmit(nameDraft.trim());
+              }}
             >
-              <Pencil aria-hidden />
-            </Button>
-          </div>
-        )}
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
-          <StatusBadge status={status} />
-          {connection.config?.provider !== "agentmail" && actionCount !== null && (
-            <span className="tabular-nums">
-              {actionCount} {actionCount === 1 ? "action" : "actions"} available
-            </span>
+              <Input
+                aria-label="App name"
+                value={nameDraft}
+                onChange={(event) => onNameDraftChange(event.target.value)}
+                className="h-9 w-64 text-lg font-semibold"
+                autoFocus
+              />
+              <Button type="submit" size="sm" disabled={renamePending || !nameDraft.trim()}>
+                {renamePending ? <Loader2 className="size-3.5 animate-spin" /> : "Save"}
+              </Button>
+              <Button type="button" size="sm" variant="ghost" onClick={onRenameCancel} disabled={renamePending}>
+                Cancel
+              </Button>
+            </form>
+          ) : (
+            <div className="flex min-w-0 items-center gap-1.5">
+              <h1 className={cn("truncate text-2xl leading-8 font-semibold tracking-tight text-foreground", ANALYTICS_MASK_CLASS)}>{appName}</h1>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className="shrink-0 text-muted-foreground"
+                aria-label="Rename app"
+                disabled={!canRename}
+                onClick={onRenameStart}
+              >
+                <Pencil aria-hidden />
+              </Button>
+            </div>
           )}
-          {hint ? <span>{hint}</span> : null}
-          {unverifiedHost ? <UnverifiedServerBadge host={unverifiedHost} /> : null}
-          <ConnectionProvenanceChip connection={connection} />
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
+            <StatusBadge status={status} />
+            {connection.config?.provider !== "agentmail" && actionCount !== null && (
+              <span className="tabular-nums">
+                {actionCount} {actionCount === 1 ? "action" : "actions"} available
+              </span>
+            )}
+            {hint ? <span>{hint}</span> : null}
+            {unverifiedHost ? <UnverifiedServerBadge host={unverifiedHost} /> : null}
+            <ConnectionProvenanceChip connection={connection} />
+          </div>
         </div>
       </div>
+      {githubConfigureUrl ? (
+        <Button asChild variant="outline" size="sm" className="shrink-0 self-start sm:self-center">
+          <a
+            href={githubConfigureUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Configure on GitHub
+            <ExternalLink className="size-3.5" aria-hidden="true" />
+          </a>
+        </Button>
+      ) : null}
     </header>
   );
 }
