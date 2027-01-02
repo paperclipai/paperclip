@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { APP_STORE_DEFINITIONS, appearanceForPalette, getConnectableAppDefinition, type ToolConnection } from "@paperclipai/shared";
 import type { ChatEndpoint } from "@/api/chatEndpoints";
 import { agentsApi } from "@/api/agents";
+import { toolsApi } from "@/api/tools";
 import { BreadcrumbProvider } from "@/context/BreadcrumbContext";
 import { ToastProvider } from "@/context/ToastContext";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -186,6 +187,8 @@ async function renderBrowseAt(url: string) {
                   <Route path="/:companyPrefix/apps" element={<Browse />} />
                   <Route path="/:companyPrefix/apps/plugin/:pluginKey" element={<Browse />} />
                   <Route path="/:companyPrefix/apps/connect" element={<ConnectDestination />} />
+                  <Route path="/:companyPrefix/apps/byo" element={<ConnectDestination />} />
+                  <Route path="/:companyPrefix/apps/app/:applicationId/:tab" element={<ConnectDestination />} />
                   <Route path="/:companyPrefix/apps/chat/connect" element={<ConnectDestination />} />
                 </Routes>
               </BrowserRouter>
@@ -612,5 +615,39 @@ describe("Browse aggregator connect dialog navigation", () => {
       expect(host.querySelector("header")?.textContent).toContain("Microsoft Teams Bot");
       expect(findButton("Connect Microsoft Teams Bot", host)).toBeDefined();
     });
+  });
+
+  it.each([
+    ["a custom MCP server", { url: "https://mcp.acme.test/mcp" }, "mcp_remote",
+      "/PAP/apps/byo?applicationId=app-acme-1&name=Acme+MCP&link=https%3A%2F%2Fmcp.acme.test%2Fmcp"],
+    ["a local command", {}, "local_stdio", "/PAP/apps/app/app-acme-1/permissions"],
+    ["a provider without a gallery entry", { url: "https://mcp.clickup.test/mcp", sourceTemplateKey: "clickup" }, "mcp_remote",
+      "/PAP/apps/app/app-acme-1/permissions"],
+  ])("opens the right page when adding an account to %s", async (_label, config, transport, destination) => {
+    fixtures.connections = [{
+      ...activeComposioConnection(),
+      id: "conn-acme-1",
+      applicationId: "app-acme-1",
+      name: "Acme MCP",
+      transport,
+      config,
+      transportConfig: {},
+    } as unknown as ToolConnection];
+    vi.mocked(toolsApi.listApplications).mockResolvedValue({
+      applications: [{
+        id: "app-acme-1",
+        companyId: "company-1",
+        applicationKey: "app-gallery:link:app-acme-1",
+        name: "Acme MCP",
+        status: "active",
+        metadata: { source: "link" },
+      }],
+    } as never);
+
+    await renderBrowseAt("/PAP/apps/plugin/application%3Aapp-acme-1");
+    await vi.waitFor(() => expect(findButton("Add account")).toBeDefined());
+    await act(async () => findButton("Add account")!.click());
+
+    expect(document.querySelector("[data-testid='connect-destination']")?.textContent).toBe(destination);
   });
 });

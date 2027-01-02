@@ -739,4 +739,25 @@ describe("ConnectionSetupFlow — generic MCP OAuth recovery and draft resume", 
     expect(container.textContent).toContain(relayCallbackUrl);
     expect(container.textContent).not.toContain(CALLBACK_URL);
   });
+
+  it("adds a second account to an existing custom MCP application instead of reconnecting the first", async () => {
+    fixture.search = `applicationId=app-1&name=Acme+MCP&link=${encodeURIComponent(DREAMDATA_URL)}`;
+    fixture.listApplications.mockResolvedValue({
+      applications: [{ id: "app-1", applicationKey: "app-gallery:link:app-1", name: "Acme MCP" }],
+    });
+    fixture.listConnections.mockResolvedValue({
+      connections: [{ ...draftConnection("conn-1"), applicationId: "app-1", status: "active", enabled: true }],
+    });
+    fixture.connectApp.mockResolvedValue(oauthConnectResult("conn-2"));
+
+    await renderFlow({ byoOnly: true });
+    await act(async () => findButton("Check link").click());
+    await settle();
+
+    expect(fixture.connectApp).toHaveBeenCalledTimes(1);
+    const payload = fixture.connectApp.mock.calls[0]![1];
+    expect(payload).toMatchObject({ applicationId: "app-1", link: DREAMDATA_URL });
+    expect(payload).not.toHaveProperty("reconnectConnectionId");
+    expect(payload).not.toHaveProperty("resumeConnectionId");
+  });
 });
