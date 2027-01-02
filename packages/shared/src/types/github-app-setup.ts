@@ -67,7 +67,36 @@ export type GitHubAppWizardState = {
 
 const GITHUB_INSTALLATION_MANAGEMENT_PATH =
   /^\/(?:settings|organizations\/[A-Za-z0-9-]+?\/settings)\/installations\/[1-9][0-9]*$/;
+const GITHUB_APP_SETTINGS_PATH =
+  /^\/(?:settings|organizations\/[A-Za-z0-9-]+?\/settings)\/apps\/[A-Za-z0-9-]+$/;
 const GITHUB_APP_INSTALL_PATH = /^\/apps\/[a-z0-9-]+\/installations\/new$/;
+const GITHUB_NUMERIC_ID = /^[1-9][0-9]{0,19}$/;
+
+export interface GitHubAppConnectionMetadata {
+  appSlug?: string | null;
+  appOwnerLogin?: string | null;
+  appOwnerType?: "organization" | "personal" | null;
+  appSettingsUrl?: string | null;
+  installationId?: string | null;
+  installationAccountLogin?: string | null;
+  installationAccountType?: "organization" | "personal" | null;
+  installationSettingsUrl?: string | null;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function trimmedString(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function numericId(value: unknown): string | null {
+  const raw = trimmedString(value);
+  return raw && GITHUB_NUMERIC_ID.test(raw) ? raw : null;
+}
 
 function safeGitHubPathUrl(value: unknown, pattern: RegExp): string | undefined {
   if (typeof value !== "string" || !value.trim()) return undefined;
@@ -95,6 +124,10 @@ export function safeGitHubInstallationManagementUrl(
   return safeGitHubPathUrl(value, GITHUB_INSTALLATION_MANAGEMENT_PATH);
 }
 
+export function safeGitHubAppSettingsUrl(value: unknown): string | undefined {
+  return safeGitHubPathUrl(value, GITHUB_APP_SETTINGS_PATH);
+}
+
 export function safeGitHubAppInstallUrl(value: unknown): string | undefined {
   return safeGitHubPathUrl(value, GITHUB_APP_INSTALL_PATH);
 }
@@ -103,4 +136,142 @@ export function safeGitHubAppUrl(value: unknown): string | undefined {
   return (
     safeGitHubInstallationManagementUrl(value) ?? safeGitHubAppInstallUrl(value)
   );
+}
+
+export function buildGitHubAppSettingsUrl(input: {
+  appSlug?: string | null;
+  appOwnerType?: "organization" | "personal" | null;
+  appOwnerLogin?: string | null;
+}): string | undefined {
+  const slug = trimmedString(input.appSlug);
+  if (!slug) return undefined;
+  if (input.appOwnerType === "organization") {
+    const ownerLogin = trimmedString(input.appOwnerLogin);
+    if (!ownerLogin) return undefined;
+    return safeGitHubAppSettingsUrl(
+      `https://github.com/organizations/${encodeURIComponent(ownerLogin)}/settings/apps/${encodeURIComponent(slug)}`,
+    );
+  }
+  if (input.appOwnerType === "personal") {
+    return safeGitHubAppSettingsUrl(
+      `https://github.com/settings/apps/${encodeURIComponent(slug)}`,
+    );
+  }
+  return undefined;
+}
+
+export function buildGitHubInstallationSettingsUrl(input: {
+  installationId?: string | null;
+  accountType?: "organization" | "personal" | null;
+  accountLogin?: string | null;
+}): string | undefined {
+  const installationId = numericId(input.installationId);
+  if (!installationId) return undefined;
+  if (input.accountType === "organization") {
+    const login = trimmedString(input.accountLogin);
+    if (login) {
+      const orgUrl = safeGitHubInstallationManagementUrl(
+        `https://github.com/organizations/${encodeURIComponent(login)}/settings/installations/${installationId}`,
+      );
+      if (orgUrl) return orgUrl;
+    }
+  }
+  return safeGitHubInstallationManagementUrl(
+    `https://github.com/settings/installations/${installationId}`,
+  );
+}
+
+/**
+ * Resolves the direct GitHub configuration URL for a dedicated GitHub App
+ * (`github-app`) tool connection, or `null` when the connection is not a
+ * GitHub App connection or has no usable installation/app metadata.
+ */
+export function gitHubAppConfigureUrl(
+  connection:
+    | {
+        transport?: string | null;
+        config?: Record<string, unknown> | null;
+        transportConfig?: Record<string, unknown> | null;
+      }
+    | null
+    | undefined,
+): string | null {
+  if (!connection || connection.transport !== "mcp_remote") return null;
+  const config = asRecord(connection.config);
+  const transportConfig = asRecord(connection.transportConfig);
+  const sourceTemplateKey =
+    trimmedString(config.sourceTemplateKey) ??
+    trimmedString(transportConfig.sourceTemplateKey);
+  const connectionMethodKey =
+    trimmedString(config.connectionMethodKey) ??
+    trimmedString(transportConfig.connectionMethodKey);
+  if (sourceTemplateKey !== "github" || connectionMethodKey !== "github-app") {
+    return null;
+  }
+
+  const methodConfig = asRecord(config.methodConfig);
+  const githubApp = asRecord(config.githubApp);
+  const pinnedInstallationId = numericId(methodConfig.installationId);
+  const metadataInstallationId = numericId(githubApp.installationId);
+  const installationId = pinnedInstallationId ?? metadataInstallationId;
+
+  const installationMetadataMatches =
+    !pinnedInstallationId ||
+    !metadataInstallationId ||
+    metadataInstallationId === pinnedInstallationId;
+
+  if (installationMetadataMatches) {
+    const explicitInstallationUrl = safeGitHubInstallationManagementUrl(
+      githubApp.installationSettingsUrl,
+    );
+    if (
+      explicitInstallationUrl &&
+      (!pinnedInstallationId ||
+        explicitInstallationUrl.endsWith(`/installations/${pinnedInstallationId}`))
+    ) {
+      return explicitInstallationUrl;
+    }
+
+    const accountType =
+      githubApp.installationAccountType === "organization" ||
+      githubApp.installationAccountType === "personal"
+        ? githubApp.installationAccountType
+        : null;
+    const accountLogin = trimmedString(githubApp.installationAccountLogin);
+    if (installationId && accountType === "organization" && accountLogin) {
+      const orgInstallUrl = buildGitHubInstallationSettingsUrl({
+        installationId,
+        accountType,
+        accountLogin,
+      });
+      if (orgInstallUrl) return orgInstallUrl;
+    }
+    if (installationId && accountType === "personal") {
+      const personalInstallUrl = buildGitHubInstallationSettingsUrl({
+        installationId,
+        accountType,
+      });
+      if (personalInstallUrl) return personalInstallUrl;
+    }
+  }
+
+  const explicitAppSettingsUrl = safeGitHubAppSettingsUrl(githubApp.appSettingsUrl);
+  if (explicitAppSettingsUrl) return explicitAppSettingsUrl;
+
+  const appOwnerType =
+    githubApp.appOwnerType === "organization" || githubApp.appOwnerType === "personal"
+      ? githubApp.appOwnerType
+      : null;
+  const derivedAppSettingsUrl = buildGitHubAppSettingsUrl({
+    appSlug: trimmedString(githubApp.appSlug),
+    appOwnerType,
+    appOwnerLogin: trimmedString(githubApp.appOwnerLogin),
+  });
+  if (derivedAppSettingsUrl) return derivedAppSettingsUrl;
+
+  if (installationId) {
+    return buildGitHubInstallationSettingsUrl({ installationId }) ?? null;
+  }
+
+  return null;
 }

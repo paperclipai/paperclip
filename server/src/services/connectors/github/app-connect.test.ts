@@ -114,6 +114,27 @@ describeEmbeddedPostgres("connectApp GitHub App under existing GitHub applicatio
           { status: 201, headers: { "content-type": "application/json" } },
         );
       }
+      if (target === "https://api.github.com/app") {
+        return new Response(
+          JSON.stringify({
+            id: 6343789,
+            slug: "paperclip-support-bot",
+            owner: { login: "paperclipai", type: "Organization" },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (target === "https://api.github.com/app/installations/196060544") {
+        return new Response(
+          JSON.stringify({
+            id: 196060544,
+            app_slug: "paperclip-support-bot",
+            html_url: "https://github.com/organizations/paperclipai/settings/installations/196060544",
+            account: { login: "paperclipai", type: "Organization" },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
       if (target === "https://api.githubcopilot.com/mcp/") {
         const body = JSON.parse(String(init?.body ?? "{}")) as { id?: number; method?: string };
         if (body.method === "initialize") {
@@ -187,6 +208,16 @@ describeEmbeddedPostgres("connectApp GitHub App under existing GitHub applicatio
       expect(result.connection.authKind).toBe("api_key");
       expect(result.connection.credentialPolicy).toBe("per_agent");
       expect(result.connection.healthStatus).toBe("ok");
+      expect(result.connection.config?.githubApp).toEqual({
+        appSlug: "paperclip-support-bot",
+        appOwnerLogin: "paperclipai",
+        appOwnerType: "organization",
+        appSettingsUrl: "https://github.com/organizations/paperclipai/settings/apps/paperclip-support-bot",
+        installationId: "196060544",
+        installationAccountLogin: "paperclipai",
+        installationAccountType: "organization",
+        installationSettingsUrl: "https://github.com/organizations/paperclipai/settings/installations/196060544",
+      });
       expect(result.actions.readOnly.length + result.actions.canMakeChanges.length).toBeGreaterThan(0);
     } finally {
       fetchSpy.mockRestore();

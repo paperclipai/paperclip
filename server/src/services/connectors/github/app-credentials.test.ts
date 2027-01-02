@@ -2,6 +2,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import {
   createGitHubAppCredentialMinter,
+  fetchGitHubAppMetadata,
   gitHubAppSettings,
   isGitHubAppConnection,
   normalizeGitHubAppPrivateKey,
@@ -258,5 +259,94 @@ describe("GitHub App bot credential minter", () => {
       installationId: "999",
     });
     expect(afterFailure.token).toBe("ghs_rotated_4");
+  });
+
+  it("fetches GitHub App and installation metadata and validates returned settings URLs", async () => {
+    const fetchMock = vi.fn(async (url: string | URL) => {
+      const target = String(url);
+      if (target === "https://api.github.com/app") {
+        return jsonResponse(200, {
+          id: 6343789,
+          slug: "paperclip-support-bot",
+          owner: { login: "paperclipai", type: "Organization" },
+        });
+      }
+      if (target === "https://api.github.com/app/installations/196060544") {
+        return jsonResponse(200, {
+          id: 196060544,
+          app_slug: "paperclip-support-bot",
+          html_url: "https://github.com/organizations/paperclipai/settings/installations/196060544",
+          account: { login: "paperclipai", type: "Organization" },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${target}`);
+    });
+
+    const metadata = await fetchGitHubAppMetadata({
+      appId: "6343789",
+      privateKey: TEST_PEM,
+      installationId: "196060544",
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    expect(metadata).toEqual({
+      appSlug: "paperclip-support-bot",
+      appOwnerLogin: "paperclipai",
+      appOwnerType: "organization",
+      appSettingsUrl: "https://github.com/organizations/paperclipai/settings/apps/paperclip-support-bot",
+      installationId: "196060544",
+      installationAccountLogin: "paperclipai",
+      installationAccountType: "organization",
+      installationSettingsUrl: "https://github.com/organizations/paperclipai/settings/installations/196060544",
+    });
+  });
+
+  it("auto-resolves a single installation and ignores untrusted html_url values", async () => {
+    const fetchMock = vi.fn(async (url: string | URL) => {
+      const target = String(url);
+      if (target === "https://api.github.com/app") {
+        return jsonResponse(200, {
+          slug: "solo-bot",
+          owner: { login: "alice", type: "User" },
+        });
+      }
+      if (target === "https://api.github.com/app/installations?per_page=2") {
+        return jsonResponse(200, [
+          {
+            id: 555666,
+            html_url: "https://evil.example/settings/installations/555666",
+            account: { login: "alice", type: "User" },
+          },
+        ]);
+      }
+      throw new Error(`Unexpected fetch: ${target}`);
+    });
+
+    const metadata = await fetchGitHubAppMetadata({
+      appId: "12345",
+      privateKey: TEST_PEM,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    expect(metadata).toEqual({
+      appSlug: "solo-bot",
+      appOwnerLogin: "alice",
+      appOwnerType: "personal",
+      appSettingsUrl: "https://github.com/settings/apps/solo-bot",
+      installationId: "555666",
+      installationAccountLogin: "alice",
+      installationAccountType: "personal",
+      installationSettingsUrl: "https://github.com/settings/installations/555666",
+    });
+  });
+
+  it("returns null gracefully when GitHub metadata endpoints fail", async () => {
+    const fetchMock = vi.fn(async () => jsonResponse(503, { message: "unavailable" }));
+    const metadata = await fetchGitHubAppMetadata({
+      appId: "12345",
+      privateKey: TEST_PEM,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    expect(metadata).toBeNull();
   });
 });

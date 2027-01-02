@@ -3283,9 +3283,14 @@ export { isAppAggregator, aggregatorManagementUrl, aggregatorAppsSyncSchema, agg
 export * from "./connection-instructions.js";
 export * from "./customer-success.js";
 export {
+  buildGitHubAppSettingsUrl,
+  buildGitHubInstallationSettingsUrl,
+  gitHubAppConfigureUrl,
   safeGitHubAppInstallUrl,
+  safeGitHubAppSettingsUrl,
   safeGitHubAppUrl,
   safeGitHubInstallationManagementUrl,
+  type GitHubAppConnectionMetadata,
   type GitHubAppOwner,
   type GitHubAppRegistrationInput,
   type GitHubAppCloudState,

@@ -12,7 +12,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { EmailConnectionAccess } from "@/components/EmailConnectionAccess";
 import { EmailConnectionInboxes } from "./chat/EmailEndpointSetup";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Check, Loader2, Pencil } from "lucide-react";
+import { ArrowLeft, Check, ExternalLink, Loader2, Pencil } from "lucide-react";
 import type {
   ToolConnection,
   ToolPolicy,
@@ -20,6 +20,7 @@ import type {
 } from "@paperclipai/shared";
 import {
   connectionDisplaySecondaryHint,
+  gitHubAppConfigureUrl,
   humanizeConnectionDisplayName,
   aiSubscriptionNeedsIsolatedLogin,
   isToolConnectionAttentionHealth as isAttentionHealthStatus,
@@ -1349,6 +1350,7 @@ export function AppDetailHeader({
 }) {
   const unverifiedHost = unverifiedRemoteHost(connection);
   const hint = connectionDisplaySecondaryHint(connection);
+  const githubConfigureUrl = gitHubAppConfigureUrl(connection);
   return (
     <header className="flex flex-wrap items-center gap-4">
       <AppLogo
@@ -1410,6 +1412,18 @@ export function AppDetailHeader({
           <ConnectionProvenanceChip connection={connection} />
         </div>
       </div>
+      {githubConfigureUrl ? (
+        <Button asChild variant="outline" size="sm" className="shrink-0">
+          <a
+            href={githubConfigureUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Configure on GitHub
+            <ExternalLink className="size-3.5" aria-hidden="true" />
+          </a>
+        </Button>
+      ) : null}
     </header>
   );
 }
