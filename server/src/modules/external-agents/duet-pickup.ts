@@ -10,7 +10,7 @@ import { McpOAuthError, type McpPrincipal } from "../../services/public-mcp/oaut
 import { notifyQueuedRunDispatch } from "../../services/run-dispatch-notifications.js";
 import { withExternalAdmissionGuard, type ExternalAdmissionTransaction } from "./admission.js";
 import { duetDirectReadySql, duetPickupRecovery } from "./duet.js";
-import { assignmentStopFieldsSql, assignmentStopRequested } from "./dot-assignment-fencing.js";
+import { assignmentStopFieldsSql, assignmentStopRequested, isTerminalOrStoppingNativePhase } from "./dot-assignment-fencing.js";
 import { duetResetCommandSql } from "./duet-reset.js";
 import { duetCanReadRun, duetRunFields, duetTaskCondition, firstReadableDuetPickup } from "./duet-authority.js";
 
@@ -160,10 +160,11 @@ export async function pickUpDuetRun(db: Db, principal: McpPrincipal, requestedRu
   const binding = await authorizeExternalBotBinding(db, principal, { provider: "claude_duet" });
   const { companyId, agentId, id, generation } = binding;
   return db.transaction(async tx => {
-    const [run] = await tx.select({ ...duetRunFields, status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt })
+    const [run] = await tx.select({ ...duetRunFields, status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt,
+      nativePhase: heartbeatRuns.nativePhase })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, requestedRunId), eq(heartbeatRuns.companyId, companyId),
         eq(heartbeatRuns.agentId, agentId), currentIntake(binding), not(duetResetCommandSql()))).for("update");
-    if (!run) throw unavailable();
+    if (!run || (run.status === "running" && isTerminalOrStoppingNativePhase(run.nativePhase))) throw unavailable();
     const runId = run.id;
     return withExternalAdmissionGuard(tx, companyId, agentId, async () => {
       const [current] = await tx.select({ id: bindings.id }).from(bindings).where(and(
@@ -176,7 +177,7 @@ export async function pickUpDuetRun(db: Db, principal: McpPrincipal, requestedRu
         // The run and binding locks serialize retries. Register new work before
         // the durable receipt, without waking dispatch on each duplicate call.
         if ((await collectedDuetRuns(tx, companyId, agentId, id, [runId])).has(runId)) {
-          return { runId, status: run.status, assignment: null, newlyCollected: false };
+          return { runId, status: run.status, candidateId: null, newlyCollected: false };
         }
         await notifyQueuedRunDispatch(tx, { companyId, agentId });
         const [created] = await tx.insert(mailbox).values({ bindingId: id, companyId, bindingGeneration: generation,
@@ -191,10 +192,10 @@ export async function pickUpDuetRun(db: Db, principal: McpPrincipal, requestedRu
               payload: { issueId, runId, agentId, executionProjectionChanged: true } }));
           }
         }
-        return { runId, status: run.status, assignment: null, newlyCollected: !!created };
+        return { runId, status: run.status, candidateId: null, newlyCollected: !!created };
       }
       if (!(await collectedDuetRuns(tx, companyId, agentId, id, [runId])).has(runId)) throw unavailable();
-      const [assignment] = run.status === "running" ? await tx.select({ id: dotRunnerAssignments.id, status: dotRunnerAssignments.status })
+      const [assignment] = run.status === "running" ? await tx.select({ id: dotRunnerAssignments.id })
         .from(dotRunnerAssignments).where(and(eq(dotRunnerAssignments.companyId, companyId),
           eq(dotRunnerAssignments.agentId, agentId), eq(dotRunnerAssignments.runId, runId),
           eq(dotRunnerAssignments.bindingId, id), eq(dotRunnerAssignments.bindingGeneration, generation),
@@ -202,7 +203,7 @@ export async function pickUpDuetRun(db: Db, principal: McpPrincipal, requestedRu
             and(eq(dotRunnerAssignments.status, "offered"), gt(dotRunnerAssignments.acceptBy, sql`statement_timestamp()`))),
           gt(dotRunnerAssignments.expiresAt, sql`statement_timestamp()`)))
         .limit(1) : [];
-      return { runId, status: run.status, assignment: assignment ?? null, newlyCollected: false };
+      return { runId, status: run.status, candidateId: assignment?.id ?? null, newlyCollected: false };
     });
   });
 }

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { McpPrincipal } from "../../services/public-mcp/oauth.js";
 import { createDotRunnerMcpTools, dotRunnerBroker } from "./dot.js";
+import { duetInstructions } from "./duet.js";
 
 const runId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const principal = { grant: { purpose: "agent", id: "grant", agentId: "agent", companyId: "company" } } as McpPrincipal;
@@ -18,6 +19,12 @@ async function pickup(status: string, assignmentStatus?: "offered" | "accepted")
 }
 
 describe("Claude Duet pickup guidance", () => {
+  it("checks the current assignment before direct pickup and reserves inbox discovery for unspecified runs", () => {
+    const [selected, discovery] = duetInstructions.split("paperclip_duet_inbox");
+    expect(selected).toMatch(/paperclip_duet_capabilities.*assignment\.runId.*paperclip_duet_read.*paperclip_duet_pick_up/);
+    expect(discovery).toContain("pendingPickup.runId");
+  });
+
   it.each(["queued", "running"])("bounds retries for a %s run without a current offer", async status => {
     const instruction = await pickup(status);
     expect(instruction).toMatch(/same runId/i);
@@ -32,6 +39,11 @@ describe("Claude Duet pickup guidance", () => {
     const accepted = await pickup("running", "accepted");
     expect(accepted).toMatch(/already accepted/i);
     expect(accepted).toMatch(/do not.*repeat/i);
+    expect(accepted).toMatch(/completionInstructions.*paperclip_duet_read/i);
+    for (const guidance of [accepted, duetInstructions]) {
+      expect(guidance).toMatch(/pending, reserved or admitted.*paperclip_duet_operation_status.*same assignmentId and requestId/i);
+      expect(guidance).toContain("retryAfterMs");
+    }
   });
 
   it.each(["failed", "timed_out", "cancelled", "interrupted", "succeeded", "scheduled_retry"])(

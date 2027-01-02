@@ -18,9 +18,9 @@ export function dotConnectionQuery(
     refetchOnWindowFocus: "always",
     queryFn: async ({ signal }) => {
       const startedAt = performance.now();
-      const connection = surface === "invitation"
-        ? await dotInvitationsApi.connection(companyId!, agentId!, signal, true)
-        : await dotInvitationsApi.connection(companyId!, agentId!, signal);
+      // Both surfaces refetch before copying. Never reuse an HTTP read
+      // started before the click, even when it came from a different query.
+      const connection = await dotInvitationsApi.connection(companyId!, agentId!, signal, true);
       const lifetime = connection.binding?.subscriptionExpiresInMs;
       return { ...connection, recheckAt: lifetime == null ? null : startedAt + lifetime };
     },

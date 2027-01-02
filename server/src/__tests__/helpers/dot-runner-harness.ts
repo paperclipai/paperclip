@@ -20,7 +20,7 @@ import { and, eq, ne } from "drizzle-orm";
 import express, { type Request } from "express";
 import request from "supertest";
 import { afterAll, aroundEach, beforeAll, expect, onTestFinished, vi } from "vitest";
-import { grokBotDispatches, agents, authUsers, companies, companyMemberships, createDb, dotMailboxItems, dotRunnerAssignments, heartbeatRuns, mcpEventDeliveries, mcpEventSubscriptions } from "@paperclipai/db";
+import { grokBotDispatches, agents, authUsers, companies, companyMemberships, createDb, dotMailboxItems, dotRunnerAssignments, heartbeatRuns, mcpEventDeliveries, mcpEventSubscriptions, issues, completionContracts, nativeRunResults, workAssessments, statusDecisions, issueThreadInteractions, nativeRunFinalizations } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./embedded-postgres.js";
 import { createPublicMcpOAuth, type McpPrincipal } from "../../services/public-mcp/oauth.js";
 import { createPublicMcpExecutor } from "../../services/public-mcp/capabilities.js";
@@ -263,6 +263,40 @@ export async function offeredWork(f: Awaited<ReturnType<typeof fixture>>, includ
     references: { assignmentId: assignment!.id, runId: run!.id, revision: 1 } });
   return { run: run!, assignment: assignment! };
 }
+
+export async function offeredNativeReview(provider: "grok_bot" | "openai_dot" | "claude_duet", database = db) {
+  const f = await fixture({ provider }, database);
+  const { db } = f;
+  const companyId = f.company.id;
+  const [worker] = await db.insert(agents).values({ companyId, name: "Original worker", status: "active", adapterType: "paperclip_runner" }).returning();
+  const [issue] = await db.insert(issues).values({ companyId, title: "Review another agent's work", status: "in_review", statusVersion: 3, assigneeAgentId: worker!.id }).returning();
+  const issueId = issue!.id;
+  const [contract] = await db.insert(completionContracts).values({ companyId, issueId, revision: 1, schemaVersion: "paperclip.completion-contract.v1", policyVersion: "fixture",
+    risk: "low", completionAuthority: "agent", incompleteCriteriaPolicy: "block", contractJson: {}, canonicalSha256: randomUUID(), createdByActorType: "user", createdByActorId: f.userId }).returning();
+  const [source] = await db.insert(heartbeatRuns).values({ companyId, agentId: worker!.id, nativeIssueId: issueId, runtimeMode: "native", status: "succeeded",
+    completionContractId: contract!.id, completionContractSha256: contract!.canonicalSha256 }).returning();
+  const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId: source!.id, completionContractId: contract!.id,
+    serverFingerprint: randomUUID(), schemaStatus: "accepted", resultJson: {}, canonicalSha256: randomUUID() }).returning();
+  const [assessment] = await db.insert(workAssessments).values({ companyId, issueId, runId: source!.id, contractId: contract!.id, resultId: result!.id,
+    triggerKind: "native_result", triggerActorCompanyId: companyId, priorIssueStatus: "in_progress", priorStatusVersion: 2, policyVersion: "fixture", assessmentJson: {}, inputDigest: randomUUID() }).returning();
+  const [decision] = await db.insert(statusDecisions).values({ companyId, issueId, runId: source!.id, assessmentId: assessment!.id, decisionVersion: 1,
+    policyVersion: "fixture", fromStatus: "in_progress", toStatus: "in_review", reasonCode: "explicit_review", decisionJson: { projectedStatusVersion: 3 }, decisionDigest: randomUUID(), applicationState: "applied" }).returning();
+  const [interaction] = await db.insert(issueThreadInteractions).values({ companyId, issueId, kind: "request_confirmation", sourceRunId: source!.id,
+    addresseeAgentId: f.agent.id, createdByAgentId: worker!.id,
+    payload: { version: 1, prompt: "Review the completed work.", target: { type: "custom", key: "native_completion_review", revisionId: decision!.id } } }).returning();
+  const { run, assignment } = await offeredWork(f);
+  const contextSnapshot = { issueId, nativeReviewInteractionId: interaction!.id, nativeReviewDecisionId: decision!.id };
+  if (provider === "claude_duet") {
+    await db.update(heartbeatRuns).set({ issueId }).where(eq(heartbeatRuns.id, run.id));
+    await f.broker.collectDuetWork(f.principal, run.id);
+  }
+  await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId, nativeSessionId: assignment.normalizedSessionId,
+    driverKind: `${provider}_mcp`, contextSnapshot }).where(eq(heartbeatRuns.id, run.id));
+  await db.update(issues).set({ lastStatusDecisionId: decision!.id, executionRunId: run.id, checkoutRunId: source!.id }).where(eq(issues.id, issueId));
+  await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId, issueId, phase: "observed", controllerGeneration: assignment.controllerGeneration, leaseExpiresAt: new Date(Date.now() + 60_000) });
+  return { f, companyId, issueId, worker, interaction, run, assignment, contextSnapshot };
+}
+
 
 export function gateway(oauth: ReturnType<typeof createPublicMcpOAuth>, actor: Request["actor"]) {
   const personal = createPublicMcpOAuth(db, { ...oauth.config, resource: oauth.config.origin + "/mcp/paperclip" });

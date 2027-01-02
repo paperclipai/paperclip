@@ -15330,12 +15330,12 @@ registerCurrentRoute({
 });
 registerCurrentRoute({
   method: "get", path: `${museBindingPath}/pickup`, tags: ["agents"],
-  summary: "Check if the signed-in Muse owner can offer this queued task",
+  summary: "Check if the signed-in Muse owner can offer this queued task or direct message",
   query: musePickupTargetSchema, responses: { 200: r.ok(), ...museManagementErrors },
 });
 registerCurrentRoute({
   method: "post", path: `${museBindingPath}/pickup`, tags: ["agents"],
-  summary: "Submit one confirmed queued task for a Muse offer without accepting it",
+  summary: "Submit one confirmed task or direct message for a Muse offer without accepting it",
   body: musePickupSchema, responses: { 200: r.ok(), ...museManagementErrors },
 });
 registerCurrentRoute({
@@ -15401,6 +15401,7 @@ const dotInvitationResponseSchema = z.object({
     id: z.string().uuid(), companyId: z.string().uuid().optional(), agentId: z.string().uuid().optional(),
     generation: z.number().int().positive().optional(), status: z.string(), connected: z.boolean(),
     subscriptionVerified: z.boolean(), subscriptionExpired: z.boolean().optional(), hasPendingChallenge: z.boolean(),
+    pairingOperatorId: z.string().optional(),
     setupVerification: z.enum(["available", "operator_required", "reconnect"]).optional(),
     subscriptionExpiresInMs: z.number().int().positive().nullable().optional(),
     assignment: z.object({ status: z.string(), attentionRequired: z.boolean() }).nullable().optional(),
@@ -15468,7 +15469,16 @@ registerCurrentRoute({
 registerCurrentRoute({
   method: "get", path: "/api/companies/{companyId}/agents/{agentId}/duet-binding", tags: ["agents"],
   summary: "Check Claude connector authorization and confirmed tool access",
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+  description: "Only the operator who started a pending setup can replace its code. The binding includes pairingOperatorId only for that operator with configuration access.",
+  responses: { 200: r.ok(z.object({
+    enabled: z.boolean(), resourceUrl: z.string().nullable(), agentStatus: z.string(),
+    agentLifecycleState: z.enum(AGENT_LIFECYCLE_STATES), canConfigureConnection: z.boolean(), canManageBinding: z.boolean(),
+    binding: dotInvitationResponseSchema.shape.binding.unwrap().pick({
+      id: true, companyId: true, agentId: true, generation: true, status: true, connected: true,
+      subscriptionVerified: true, assignment: true, hasPendingChallenge: true,
+      pairingOperatorId: true, pairingExpiresAt: true, challengeExpiresAt: true,
+    }).extend({ providerKind: z.literal("claude_duet"), wakeVerified: z.literal(false) }).nullable(),
+  })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 registerCurrentRoute({
   method: "post", path: "/api/companies/{companyId}/agents/{agentId}/duet-binding", tags: ["agents"],

@@ -55,6 +55,13 @@ Grok can accept a trigger without running the routine. [Grok routine triggers](h
 authenticated reply before choosing **Done**. This creates no task. Use
 **Save & exit** to preserve unfinished setup.
 
+Only **Copy routine instructions** supplies text for the saved webhook routine.
+**Copy connection instructions** and **Copy tool refresh prompt** are separate
+one-time chat requests. In Grok Desktop **Activity**, long paragraphs in the
+saved routine can appear cut off. If a sentence looks incomplete, compare it
+with the full routine prompt in Paperclip. A shortened preview does not tell
+you which instructions Grok ran.
+
 Manage the Bot from its agent's **Runtime** settings. This shows connection
 health, routine configuration, and verification. Model selection, local paths,
 and runtime tests are managed outside Paperclip. **Verify connection** starts a
@@ -247,6 +254,9 @@ For a mailbox wake, set `includeAssignment` to true when the tool supports it
 to request an inline offer. A verified direct message from the pairing operator
 can include a compact offer even when this field is omitted. Set it to false
 to request a receipt without the offer. The webhook carries only references.
+If the run loses the task or starts stopping during the inbox lookup, the
+acknowledgment can succeed with `offerAvailable: false`. Stop without starting
+work, even if an earlier response included the assignment.
 If only the ID is returned, use `paperclip_grok_read`. Accept offered work
 with `paperclip_grok_accept` unless the offer explicitly supports accepting
 and answering together. When the Runner is connected,
@@ -311,8 +321,10 @@ call to continue. Stop when the finish succeeds. If an operation returns
 `unknown`, stop and reconcile that operation using its returned `requestId`.
 Do not replay an unknown operation.
 
-After a lost response, check the finish ID first. If no finish exists,
-repeat the identical call. A repeat of the short form without a feedback
+After a lost response, check the finish ID first. If operation status returns
+`operation_not_found` for that ID, repeat the identical call, including any
+correction and feedback receipt. A generic error cannot establish that the
+finish is missing. A repeat of the short form without a feedback
 receipt or cursor can also recover the recorded finish after settlement
 when all three operations match. After a definitive report rejection,
 use the separately accepted report flow with a new report ID. Never

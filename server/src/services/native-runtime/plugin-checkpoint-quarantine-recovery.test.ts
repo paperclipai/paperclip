@@ -703,4 +703,162 @@ describe("recoverPluginRunnerCheckpoint on quarantined prior roots", () => {
       ...identity,
     });
   });
+
+  it("recovers a settled plugin checkpoint on a fresh replacement sandbox when a prior warm-adoption probe runner.drain definitively failed", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "paperclip-plugin-failed-probe-"));
+    tempDirs.push(stateDir);
+    process.env.PAPERCLIP_RUNNER_STATE_DIR = stateDir;
+
+    const priorRunId = "60000000-0000-4000-8000-000000000051";
+    const nextRunId = "60000000-0000-4000-8000-000000000052";
+    const priorExecution = makeExecution(priorRunId, "warm");
+    const execution = makeExecution(nextRunId, "warm");
+    const scoped = scopedRunnerdStateRoot(execution);
+    mkdirSync(join(scoped, "control-plane"), { recursive: true, mode: 0o700 });
+
+    const identity = {
+      runnerInstanceId: "prior-runner",
+      environmentLeaseId: "prior-lease",
+      runId: priorRunId,
+      normalizedSessionId: execution.session.normalizedSessionId!,
+      turnId: "prior-turn",
+      itemId: "prior-item",
+    };
+    writeFileSync(
+      join(scoped, "control-plane", "control-plane-state.json"),
+      JSON.stringify({
+        schema: "paperclip.runner.durable.control-plane-state.v1",
+        identity,
+        commands: [
+          { commandId: "turn-start", controllerSeq: 1, type: "turn.start", status: "completed" },
+          {
+            commandId: "command_resume_probe_901f68200ad84d8b82313e2d89f3e56f",
+            controllerSeq: 2,
+            type: "runner.drain",
+            status: "failed",
+            payload: {},
+            result: {
+              commandId: "command_resume_probe_901f68200ad84d8b82313e2d89f3e56f",
+              commandType: "runner.drain",
+              controllerSeq: 2,
+              status: "failed",
+              result: {
+                code: "command_execution_failed",
+                message: "failed to resume Codex provider: failed to start codex provider: Codex thread/resume response timed out",
+              },
+            },
+          },
+        ],
+        committedEvents: [{ eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "done" } } }],
+      }),
+      { mode: 0o600 },
+    );
+
+    const db = await makeFakeDb(priorExecution);
+    vi.spyOn(environmentTaskRuntime, "resolvePluginTaskResume").mockResolvedValue("prior-task");
+    const runnerTask = vi.fn(async (operation: { kind: string }) => {
+      if (operation.kind === "describe") {
+        return { kind: "description", taskId: "next-task", runner: { version: "1", digest: `sha256:${"a".repeat(64)}` } };
+      }
+      return {
+        kind: "state",
+        taskId: "next-task",
+        state: {
+          schema: "paperclip.runner.durable.state.v1",
+          ...identity,
+          lifecycle: "suspended",
+          lastControllerCommandSeq: 1,
+          ackedSourceSeq: 3,
+          nextSourceSeq: 4,
+          outbox: [],
+          processedCommands: {
+            "turn-start": { commandId: "turn-start", controllerSeq: 1, commandType: "turn.start", status: "completed" },
+          },
+          pendingTerminalDelivery: null,
+          pendingProviderCleanup: null,
+          warmTransition: null,
+        },
+      };
+    });
+
+    const target = {
+      kind: "remote" as const,
+      transport: "sandbox" as const,
+      remoteCwd: ".",
+      leaseId: "next-lease",
+      runnerTask,
+      sandboxLeaseAcquisition: { outcome: "created" as const, providerLeaseId: "next-task" },
+    };
+
+    await expect(
+      recoverPluginRunnerCheckpoint({ db, execution, runnerExecutionTarget: target as never }, scoped),
+    ).resolves.toBeUndefined();
+    expect(JSON.parse(readFileSync(join(scoped, "plugin-runner-state.json"), "utf8"))).toEqual({
+      schema: "paperclip.runner.durable.state.v1",
+      lifecycle: "suspended",
+      ...identity,
+    });
+  });
+
+  it("still fails closed with journal_not_settled when a trailing recovery-probe runner.drain is execution_indeterminate", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "paperclip-plugin-indeterminate-probe-"));
+    tempDirs.push(stateDir);
+    process.env.PAPERCLIP_RUNNER_STATE_DIR = stateDir;
+
+    const priorRunId = "60000000-0000-4000-8000-000000000061";
+    const nextRunId = "60000000-0000-4000-8000-000000000062";
+    const priorExecution = makeExecution(priorRunId, "warm");
+    const execution = makeExecution(nextRunId, "warm");
+    const scoped = scopedRunnerdStateRoot(execution);
+    mkdirSync(join(scoped, "control-plane"), { recursive: true, mode: 0o700 });
+
+    const identity = {
+      runnerInstanceId: "prior-runner",
+      environmentLeaseId: "prior-lease",
+      runId: priorRunId,
+      normalizedSessionId: execution.session.normalizedSessionId!,
+      turnId: "prior-turn",
+      itemId: "prior-item",
+    };
+    writeFileSync(
+      join(scoped, "control-plane", "control-plane-state.json"),
+      JSON.stringify({
+        schema: "paperclip.runner.durable.control-plane-state.v1",
+        identity,
+        commands: [
+          { commandId: "turn-start", controllerSeq: 1, type: "turn.start", status: "completed" },
+          {
+            commandId: "command_resume_probe_indeterminate",
+            controllerSeq: 2,
+            type: "runner.drain",
+            status: "failed",
+            payload: {},
+            result: {
+              commandId: "command_resume_probe_indeterminate",
+              commandType: "runner.drain",
+              controllerSeq: 2,
+              status: "failed",
+              result: { code: "execution_indeterminate", message: "ambiguous drain outcome" },
+            },
+          },
+        ],
+        committedEvents: [{ eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "done" } } }],
+      }),
+      { mode: 0o600 },
+    );
+
+    const db = await makeFakeDb(priorExecution);
+    const target = {
+      kind: "remote" as const,
+      transport: "sandbox" as const,
+      remoteCwd: ".",
+      leaseId: "next-lease",
+      runnerTask: vi.fn(),
+      sandboxLeaseAcquisition: { outcome: "created" as const, providerLeaseId: "next-task" },
+    };
+
+    await expect(
+      recoverPluginRunnerCheckpoint({ db, execution, runnerExecutionTarget: target as never }, scoped),
+    ).rejects.toThrow("runner_state_identity_mismatch: plugin_checkpoint_recovery_unproven: journal_not_settled");
+  });
 });

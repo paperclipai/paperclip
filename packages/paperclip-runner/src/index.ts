@@ -48,6 +48,7 @@ export {
   inspectRetainedRunInstructions,
   inspectStagedRunAttachmentHeader,
   inspectReconcilableSuspendReceiptState,
+  isDefinitivelyFailedRecoveryProbeDrainCommand,
   type ReconcilableSuspendReceipt,
   type StagedRunAttachment,
   type DurablePrpControlPlaneOptions,

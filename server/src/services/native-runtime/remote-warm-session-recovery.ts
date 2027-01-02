@@ -1,7 +1,13 @@
 import { and, eq } from "drizzle-orm";
 import { agents, companies, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { parseNativeExecutionInput, type NativeExecutionInput, type PersistedNativeSession, type DurableRecoveryIdentity } from "../../vendor/paperclip-runner/index.js";
+import {
+  isDefinitivelyFailedRecoveryProbeDrainCommand,
+  parseNativeExecutionInput,
+  type NativeExecutionInput,
+  type PersistedNativeSession,
+  type DurableRecoveryIdentity,
+} from "../../vendor/paperclip-runner/index.js";
 import { currentNativeControllerIdentity, evaluateNativeControllerTakeover, recordLegacyHostFallbackProof } from "./native-restart-recovery.js";
 import { NativeControllerRecoveryWaitingError, readNativeControllerRecovery } from "./native-controller-recovery.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
@@ -90,24 +96,36 @@ function postTerminalEvents(control: Record<string, unknown>): unknown[] {
 const RUNNER_LIFECYCLE_COMMAND_TYPES = new Set(["runner.suspend", "runner.drain", "runner.shutdown"]);
 
 export function isIndeterminateControllerCommand(command: Record<string, unknown>): boolean {
+  const outerCode = record(command.result).code;
+  const innerCode = record(record(command.result).result).code;
   return command.status === "indeterminate" ||
-    (command.status === "failed" && (record(command.result).code === "execution_indeterminate" ||
-      record(record(command.result).result).code === "execution_indeterminate"));
+    (command.status === "failed" && (
+      (typeof outerCode === "string" && outerCode.trim() === "execution_indeterminate") ||
+      (typeof innerCode === "string" && innerCode.trim() === "execution_indeterminate")
+    ));
 }
 
-/** True for an unexecuted recovery barrier (`command_resume_probe_*` `runner.drain` with empty payload). */
+/** True for an unexecuted or definitively failed recovery barrier (`command_resume_probe_*` `runner.drain` with empty payload). */
 export function isUnsettledRecoveryProbeDrainCommand(command: Record<string, unknown>): boolean {
-  return (
-    command.type === "runner.drain" &&
-    command.status === "pending" &&
-    command.result == null &&
-    typeof command.commandId === "string" &&
-    command.commandId.startsWith("command_resume_probe_") &&
-    Object.keys(record(command.payload)).length === 0
-  );
+  const payloadInvalid =
+    command.payload !== undefined &&
+    (command.payload === null ||
+      typeof command.payload !== "object" ||
+      Array.isArray(command.payload) ||
+      Object.keys(command.payload).length !== 0);
+  if (
+    command.type !== "runner.drain" ||
+    typeof command.commandId !== "string" ||
+    !command.commandId.startsWith("command_resume_probe_") ||
+    payloadInvalid
+  ) {
+    return false;
+  }
+  return (command.status === "pending" && command.result == null) ||
+    isDefinitivelyFailedRecoveryProbeDrainCommand(command);
 }
 
-/** True when `commands[index]` and every subsequent command are unexecuted recovery-probe drains. */
+/** True when `commands[index]` and every subsequent command are unexecuted or definitively failed recovery-probe drains. */
 export function isTrailingRecoveryProbeDrainCommand(
   commands: readonly Record<string, unknown>[],
   index: number,

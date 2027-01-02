@@ -104,7 +104,7 @@ describe("Muse connection settings", () => {
     });
   }
 
-  it("directs operators to the detector when there is no assignment to pick up", async () => {
+  it("explains original Todo and chat offers on v11 and safe recovery on v10 after 341 seconds without contact", async () => {
     expect(host.textContent).not.toContain("request or safety notice");
     const binding = {
       ...snapshot.binding!, status: "ready", credentialState: "active",
@@ -115,19 +115,38 @@ describe("Muse connection settings", () => {
     await act(async () => button("Refresh").click());
     await vi.waitFor(() => expect(host.textContent).toContain("Queued requests stay in Paperclip"));
     expect(host.textContent).toContain("last run");
-    expect(host.textContent).toContain("Offer task in Muse");
+    const recovery = () => host.querySelector<HTMLAnchorElement>('a[href$="#when-background-checks-stop"]');
+    expect(host.textContent).toContain("company owner who connected Muse");
+    expect(host.textContent).toContain("Offer task in Muse on the queued Todo");
+    expect(host.textContent).toContain("when they created it");
+    expect(host.textContent).toContain("Later assignments");
+    expect(host.textContent).toContain("Offer message in Muse");
+    expect(host.textContent).toContain("a single original text message they sent directly to this agent");
+    expect(host.textContent).toContain("Edits, attachments, resets and combined requests don’t qualify");
+    expect(host.textContent).toContain("keep the original request queued");
+    expect(host.textContent).toContain("Don’t resend it");
+    expect(recovery()?.href).toBe("https://github.com/paperclipai/paperclip/blob/master/doc/muse-personal-agent.md#when-background-checks-stop");
+    expect(button("Offer task in Muse")).toBeUndefined();
     expect(host.textContent).not.toContain("request or safety notice");
 
     connection.mockResolvedValue({ ...snapshot, agentStatus: "idle", binding: { ...binding, clientVersion: "10" } });
     await act(async () => button("Refresh").click());
     await vi.waitFor(() => expect(host.textContent).toContain("v10 waits for detector checks"));
-    expect(host.textContent).not.toContain("Offer task in Muse");
+    expect(host.textContent).not.toMatch(/Offer task in Muse|Offer message in Muse|Later assignments/);
+    expect(host.textContent).toContain("Keep the original request queued");
+    expect(recovery()).not.toBeNull();
     expect(host.querySelector('a[href$="#testing-the-v11-candidate"]')?.textContent).toContain("v11");
+
+    connection.mockResolvedValue({ ...snapshot, agentStatus: "idle", binding: { ...binding, lastReceiverContactAt: new Date().toISOString() } });
+    await act(async () => button("Refresh").click());
+    await vi.waitFor(() => expect(recovery()).toBeNull());
+    expect(host.textContent).not.toContain("Offer task in Muse");
 
     connection.mockResolvedValue({ ...snapshot, agentStatus: "running", binding: { ...binding, liveAssignments: 1 } });
     await act(async () => button("Refresh").click());
     await vi.waitFor(() => expect(host.textContent).toContain("request or safety notice"));
     expect(host.textContent).not.toContain("Offer task in Muse");
+    expect(recovery()).toBeNull();
     expect(pair).not.toHaveBeenCalled();
     expect(attestStop).not.toHaveBeenCalled();
   });
@@ -155,7 +174,7 @@ describe("Muse connection settings", () => {
     await vi.waitFor(() => expect(button("Attest this worker stopped")).toBeDefined());
     expect(host.textContent).toContain("blocked until an operator confirms");
     expect(host.textContent).toContain("hasn’t checked in recently");
-    expect(host.textContent).not.toMatch(/Offer task in Muse|v11 test/);
+    expect(host.textContent).not.toMatch(/Offer task in Muse|v11 test|Recovery options/);
     expect(host.textContent).not.toMatch(/check that the Paperclip detector is enabled|request or safety notice/);
     expect(attestStop).not.toHaveBeenCalled();
     const checkRun = () => {

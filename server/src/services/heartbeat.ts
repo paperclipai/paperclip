@@ -120,7 +120,7 @@ import {
 } from "./heartbeat/runtime-execution.js";
 import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-workspace-recovery.js";
 import { startOverdueWorkspaceRecovery } from "./workspace-recovery.js";
-import { nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
+import { hasRequiredWorkspaceRecovery, nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
 import {
   prepareAndSelectHeartbeatRuntime,
   prestartHeartbeatNativeRuntimeSelectionReads,
@@ -2355,6 +2355,9 @@ export function heartbeatService(
     // Set once the dispatch gate enters the adapter or native executor. Unlike
     // nativeDispatchStarted it also covers a gate that fails after entering.
     let dispatchGateEntered = false;
+    const preparingNativeResume = () => !dispatchGateEntered && !nativeDispatchStarted &&
+      (Boolean(runOptions.nativeResumeClaim) || runOptions.nativeRestartRecovery?.kind === "bootstrap_incomplete"
+        || runOptions.nativeRestartRecovery?.kind === "resume_dead_runner");
     const nativeDispatchMayHaveStarted = () => nativeDispatchStarted || dispatchGateEntered || nativeOwnershipHeld
       || Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner);
     const preparationHandedOff = () => shutdownHandedOff() && !legacyAdapterEntered && !nativeDispatchStarted;
@@ -5397,6 +5400,7 @@ export function heartbeatService(
           nativeRestartRecovery: runOptions.nativeRestartRecovery,
           nativeLeaseOwner: runOptions.nativeLeaseOwner,
           nativeResumeClaim: runOptions.nativeResumeClaim,
+          preparingNativeResume: preparingNativeResume(),
           goalCheckpointSession, previousSessionDisplayId, taskSession, predecessorRetirementFallback,
         });
         // The failed run's workspace could not be proven unchanged: keep it as today.
@@ -5511,6 +5515,7 @@ export function heartbeatService(
             await runCompletion.failRunSetup({
               run, runId, outerErr, signal: executionControl.controller.signal,
               providerDispatchStarted: legacyAdapterEntered || nativeDispatchStarted,
+              preparingNativeResume: preparingNativeResume(),
               nativeDispatchMayHaveStarted: nativeDispatchMayHaveStarted(),
               identityRedactor, readFailureReportSecrets,
             });
@@ -5537,6 +5542,7 @@ export function heartbeatService(
       let failedProcessCancellationSeen = failedProcessRunCancellations.has(run.id);
       await instructionWorkingCopy?.nativeInstructionReservation?.release().catch(error => logger.warn({ runId: run.id, err: error }, "Managed warm session preparation cleanup failed"));
       let latestRun = await getRun(run.id).catch(() => null);
+      let stoppedResume: typeof latestRun = null;
       if (preparationHandedOff() && (!latestRun || latestRun.status === "running")) nativeSessionResumeScheduled = true;
       nativeOwnershipHeld =
         nativeOwnershipHeld ||
@@ -5603,15 +5609,17 @@ export function heartbeatService(
           !nativeWorkspaceFinalizeScheduled &&
           !nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError
         ) {
-          latestRun = await terminalizeRunOnLeaseRelease(latestRun).catch(
-            (terminalizeErr) => {
-              logger.error(
-                { err: terminalizeErr, runId: run.id },
-                "failed to terminalize run before environment lease release",
-              );
-              return latestRun;
-            },
-          );
+          const disposition = await runLifecycle.terminalizeForLeaseRelease(latestRun, preparingNativeResume()).catch(err => {
+            logger.error({ err, runId: run.id }, "failed to terminalize run before environment lease release");
+            return null;
+          });
+          if (disposition) {
+            latestRun = disposition.run;
+            if (disposition.releaseStoppedResume) stoppedResume = disposition.run;
+          }
+          if (preparingNativeResume() && latestRun?.status === "cancelled" && !hasRequiredWorkspaceRecovery(latestRun.resultJson)) {
+            await preserveNativeWorkspaceOnFailure();
+          }
         }
         // Warm retention is earned only by a fully successful turn. A failed,
         // cancelled, or timed-out run stops the reusable sandbox so the next
@@ -5827,6 +5835,11 @@ export function heartbeatService(
         if (adapterExecutionControls.get(run.id) === executionControl) {
           adapterExecutionControls.delete(run.id);
         }
+      }
+      if (stoppedResume && !nativeOwnershipHeld) {
+        await runControl.releaseCancelledRun(stoppedResume, stoppedResume.error ?? "Run cancelled").catch(err => {
+          logger.error({ err, runId: run.id }, "Failed to release a cancelled native resume after cleanup");
+        });
       }
       if (latestRun) await reconcileMuseNativeTerminalRun(db, latestRun);
       // Scratch preparation is optional. Its removal cannot be the only proof

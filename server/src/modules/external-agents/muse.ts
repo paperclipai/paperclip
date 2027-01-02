@@ -2,11 +2,11 @@ import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { museReadReconciliation } from "./muse-read-reconciliation.js";
 import { renderAgentChatDirective } from "../../services/agent-conversations.js";
 import { recordMuseHandoff } from "../../services/muse-handoff-timing.js";
-import { hasUnreadMuseOffer, museDetectorCheckOverdue, museStopHold, notifyWaitingMuseRuns } from "./muse-dispatch.js";
+import { canSignalMuseAssignment, museDetectorCheckOverdue, museStopHold, notifyWaitingMuseRuns } from "./muse-dispatch.js";
 import { fitsMuseOfferResponse, heldMuseOffer, oversizedMuseOffer, previousMuseOffer, publishMuseOfferChange, repeatedMuseRead, tracksMusePresentation } from "./muse-offer-delivery.js";
 import { pendingMuseTerminalAssignmentCondition, releaseCommittedMuseResult, releaseSettledMuseWorker } from "./muse-terminal-settlement.js";
 import { DIRECT_CHAT_INSTRUCTIONS, isDirectOperatorChatMessage } from "./direct-chat.js";
-import { assignmentStopFieldsSql, assignmentStopRequested } from "./dot-assignment-fencing.js";
+import { assignmentStopFieldsSql, assignmentStopRequested, isTerminalOrStoppingNativePhase } from "./dot-assignment-fencing.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, sql } from "drizzle-orm";
@@ -266,7 +266,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     const owns=run&&issue&&(reviewContext?!!review&&(review.interaction.status!=="pending"||issue.executionRunId===run.id):issue.assigneeAgentId===a.agentId&&[issue.checkoutRunId,issue.executionRunId].includes(run.id));
     const ownsController = owner && owner.controllerGeneration === a.controllerGeneration && owner.leaseExpiresAt && owner.leaseExpiresAt > new Date();
     if(!run||run.status!=="running"||run.runtimeMode!=="native"||run.nativeSessionId!==a.normalizedSessionId||!owns||(!ownsController && access!=="receipt")
-      ||["terminal_failure","turn_stopping","turn_stopped"].includes(run.nativePhase??"")||current.companyStatus!=="active"||["paused","terminated","pending_approval"].includes(current.agentStatus)
+      ||isTerminalOrStoppingNativePhase(run.nativePhase)||current.companyStatus!=="active"||["paused","terminated","pending_approval"].includes(current.agentStatus)
       ||await budgetServiceInTransaction(database as Db).getInvocationBlock(a.companyId,a.agentId,{issueId:run.nativeIssueId})) throw forbidden("Native run no longer owns execution authority.");
     if (!ownsController) throw new MuseReceiptControllerUnavailable(403, "Native run no longer owns execution authority.");
     return {b,a,run,issue,projection,companyPrefix: current.companyPrefix};
@@ -403,13 +403,13 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     stoppedReads: museReadReconciliation(db),
     connectionResource,
     enabled:identity.enabled,
-    async canSignalReturningOffer(tx: ExternalAdmissionTransaction, b: typeof bindings.$inferSelect, item: typeof mailbox.$inferSelect) {
-      if ((item.kind !== "assignment" && item.kind !== "follow_up") || !item.assignmentId ||
+    async canSignalWork(tx: ExternalAdmissionTransaction, b: typeof bindings.$inferSelect, item: typeof mailbox.$inferSelect) {
+      if (item.id <= b.workerCursor || (item.kind !== "assignment" && item.kind !== "follow_up") || !item.assignmentId ||
           item.references.assignmentId !== item.assignmentId) return false;
       const reader = { companyId: b.companyId, agentId: b.agentId, authorizingUserId: b.operatorId };
       try {
         const { a } = await checkAssignment(tx, b, reader, item.assignmentId, "operation");
-        return hasUnreadMuseOffer(tx, b, item, a);
+        return canSignalMuseAssignment(tx, b, item, a);
       } catch (error) {
         if (error instanceof HttpError && [403, 404].includes(error.status)) return false;
         throw error;

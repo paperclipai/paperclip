@@ -184,11 +184,23 @@ DELETE /api/agents/{agentId}/access-members/{memberId}
 
 Removes an access member. Returns `422` when attempting to remove the privacy owner, or when `visibility` is `"private"` and attempting to remove the target agent itself, the calling user or agent, or any responsible user of the calling agent.
 
+## Check Claude Duet setup
+
+```
+GET /api/companies/{companyId}/agents/{agentId}/duet-binding
+```
+
+During setup, only the operator who created the pending code and can still configure the agent receives `binding.pairingOperatorId`. Compare it with the current user ID before offering a replacement. This read never returns the code. Other editors with `canManageBinding` can still revoke the binding explicitly.
+
+To replace a code, send the current binding ID as `replaceBindingId` in a POST to the same path. Expiry does not transfer ownership. If the binding changed or consent completed, the request returns `409`. Read the current state before trying again.
+
 ## Check Dot setup
 
 ```
 GET /api/companies/{companyId}/agents/{agentId}/dot-binding
 ```
+
+While `binding.status` is `pairing`, only the signed-in operator who created the pending pairing can receive `binding.pairingOperatorId`. The operator must still be eligible to configure the agent. An absent field does not confirm ownership. Before showing or copying the one-use code or full prompt, fetch the connection again. Check the operator ID, binding ID, server URL and unexpired pairing deadline against the original pairing. This read never returns the code.
 
 While Dot awaits verification, `binding.setupVerification` tells a signed-in operator how to continue. Only `available` permits offering a verification prompt to the pairing operator. Check the same binding ID, generation and value again before copying, and retry any expired test event first. `operator_required` means a different operator paired this Dot. `reconnect` means the pairing operator needs a new authorization, even if `connected` is true or a test event expired. The field is omitted without a qualifying operator, on a changed binding or during an active assignment. An absent value gives no guidance about ownership. The field grants no task access.
 
@@ -457,16 +469,16 @@ can use the optional fresh setup review. The board verifies the release and
 submits the current review with explicit confirmation. The response contains
 the private prompt. Do not persist it or retry automatically.
 
-## Offer a queued task to Muse
+## Offer a queued task or direct message to Muse
 
 ```
 GET /api/companies/{companyId}/agents/{agentId}/muse-binding/pickup?issueId={issueId}&runId={runId}
 POST /api/companies/{companyId}/agents/{agentId}/muse-binding/pickup
 ```
 
-Requires a signed-in board or tenant session for the company owner who connected Muse. Support sessions and API keys cannot use these routes. The owner needs configuration, wake and task access. This recovery option is limited to a verified v11 agent with overdue detector checks and one unclaimed assignment wake for the selected Todo.
+Requires a signed-in board or tenant session for the company owner who connected Muse. Support sessions and API keys cannot use these routes. The owner needs configuration, wake and task access. The verified v11 agent must be idle with overdue detector checks. The selection must identify the original assignment of a new Todo or the owner's single unchanged plain-text message in their current direct chat with the agent. Chat requires no other queued work. Attachments, combined requests, retries and pending reviews are ineligible.
 
-The GET returns `{ selection: null }` when the task is ineligible. Otherwise it returns `taskTitle`, `taskIdentifier` and a `selection` containing the task, run, binding, generation, revision and update timestamps. After explicit confirmation, POST the fields of that selection together with `confirm: true` in one object.
+The GET returns `{ selection: null }` for ineligible work. Otherwise it returns `taskTitle`, `taskIdentifier` and a `selection` containing the task, run, binding, generation, revision and update timestamps. For chat, show the owner the exact `chatMessage` from the response. Only a message selection includes `kind: "message"` and `expectedChat` with the comment ID and digest. Keep the message private. After explicit confirmation, POST only the fields of the unchanged selection together with `confirm: true` in one object.
 
 A `submitted` receipt identifies the existing `runId`. Runner must still offer the task and Muse must accept separately. The same confirmed selection can retrieve the receipt while access remains valid. On a conflict or an interrupted response, check the original run before requesting another offer. This action cannot restore detector health or clear a Stop review.
 

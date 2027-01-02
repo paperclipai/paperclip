@@ -17,6 +17,15 @@ result. A comment link opens the task at the saved comment. Retry with
 the same request ID and arguments to receive the original receipt. If an
 older receipt has no link, read the task to get its URL.
 
+For Dot, Grok Bot and Claude Duet, a managed operation status lookup can
+return `isError: true` with `structuredContent.code` set to `operation_not_found`.
+This means Paperclip authorized the lookup and found no receipt for that
+assignment and request ID at the time of the check. Other steps in a
+combined call may have run. Follow the original recovery instructions.
+If they allow retry, keep the original IDs and arguments. An access error,
+a connection failure or a generic error cannot establish absence. Stop
+and reconcile any `unknown` outcome before continuing.
+
 ## Connect an existing Claude Duet
 
 Ask your administrator to enable **Claude Duet** in experimental settings.
@@ -46,7 +55,8 @@ code in the connector settings.
    Only reconnect an existing connection if it belongs to this agent.
 3. On Paperclip's consent page, paste the one-use code from the invitation.
    Check the company, agent and permissions before approving. Keep the code
-   out of chat. If it expires, use **Create new code**.
+   out of chat. The original tab renews the code at expiry. If you reopen
+   setup, only the person who started it can choose **Create new code**.
 4. Copy the verification prompt into [Claude Duet](https://claude.ai/duet).
    It checks the company and agent IDs with `paperclip_duet_capabilities`
    before calling `paperclip_duet_connect` with both `companyId` and
@@ -62,6 +72,12 @@ review any tool approvals there. If Duet is busy, wait for its current work
 to finish and use the same prompt. Check the reply or document in Paperclip.
 Stop withdraws Paperclip access to that run. Check Claude for any activity
 that may still be running outside Paperclip.
+
+If Duet stops after sending a report, stay in the same Duet conversation.
+Ask it to check the original operation in Paperclip and finish the same
+assignment if the report was accepted. If it already sent the finish
+request, ask it to check that request instead. If Duet cannot identify
+the request, do not resubmit it. Check the original task or chat.
 
 If you see **Claude Duet needs task access**, check who can read the task.
 Duet, the person who connected it and the person responsible for the run

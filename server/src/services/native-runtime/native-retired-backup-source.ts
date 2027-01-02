@@ -20,6 +20,23 @@ export const NATIVE_PROVIDER_DURABLE_EVENT_TYPES = new Set([
   "provider.rpc_result",
 ]);
 
+/** Canonical union of provider and turn activity events that forbid pre-turn bootstrap_retry. */
+export const NATIVE_PROVIDER_TURN_ACTIVITY_EVENT_TYPES: ReadonlySet<string> = new Set([
+  ...NATIVE_PROVIDER_DURABLE_EVENT_TYPES,
+  "turn.submitted",
+  "turn.accepted",
+  "turn.completed",
+  "turn.failed",
+  "turn.cancelled",
+  "turn.interrupted",
+  "item.started",
+  "item.delta",
+  "item.completed",
+  "tool.execution.started",
+  "run.result.proposed",
+  "run.result.accepted",
+]);
+
 export function nativeHarnessBackupManifestSha256(manifestBytes: Buffer | string): string {
   return `sha256:${createHash("sha256").update(manifestBytes).digest("hex")}`;
 }

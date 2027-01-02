@@ -1,6 +1,7 @@
 import { agents, companies, dotAgentBindings, mcpEventSubscriptions } from "@paperclipai/db";
 import { sql, type SQLWrapper } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
+import { dotSubscriptionScope } from "./dot-subscription.js";
 
 const binding = alias(dotAgentBindings, "direct_dot_binding");
 
@@ -10,8 +11,7 @@ export function dotDirectReadySql(bindingId: string | SQLWrapper, grantId: strin
     select 1 from ${dotAgentBindings} as ${binding}
     join ${companies} on ${companies.id} = ${binding.companyId}
     join ${agents} on ${agents.id} = ${binding.agentId} and ${agents.companyId} = ${binding.companyId}
-    join ${mcpEventSubscriptions} on ${mcpEventSubscriptions.companyId} = ${binding.companyId}
-      and ${mcpEventSubscriptions.bindingId} = ${binding.id} and ${mcpEventSubscriptions.grantId} = ${binding.grantId}
+    join ${mcpEventSubscriptions} on ${dotSubscriptionScope(binding.companyId, binding.id, binding.grantId)}
     where ${binding.id} = ${bindingId} and ${binding.grantId} = ${grantId}
       ${generation === undefined ? sql.empty() : sql`and ${binding.generation} = ${generation}`}
       and ${binding.providerKind} = 'openai_dot' and ${binding.status} = 'ready'
@@ -21,7 +21,6 @@ export function dotDirectReadySql(bindingId: string | SQLWrapper, grantId: strin
       and ${agents.adapterType} = 'paperclip_runner'
       and ${agents.adapterConfig}->>'provider' = 'openai_dot'
       and ${agents.adapterConfig}->>'dotBindingId' = ${binding.id}::text
-      and ${mcpEventSubscriptions.name} = 'paperclip.dot.mailbox_updated'
-      and ${mcpEventSubscriptions.stoppedAt} is null and ${mcpEventSubscriptions.expiresAt} > statement_timestamp()
+      and ${mcpEventSubscriptions.expiresAt} > statement_timestamp()
   )`;
 }

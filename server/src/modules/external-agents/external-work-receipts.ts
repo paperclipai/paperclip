@@ -2,7 +2,7 @@ import { agentWakeupRequests as wakes } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { isCanonicalUuid } from "../../database-id-filter.js";
 
-type WorkBinding = { companyId: string; agentId: string };
+type WorkBinding = Pick<typeof wakes.$inferSelect, "companyId" | "agentId">;
 
 export function workRequestIdentity(id: string) {
   const lower = id.toLowerCase();
@@ -10,15 +10,17 @@ export function workRequestIdentity(id: string) {
 }
 
 export function externalWorkReceiptCondition(binding: WorkBinding, key: string) {
+  const company = eq(wakes.companyId, binding.companyId);
   const parts = key.split(":");
+  if (parts.length !== 4 || !isCanonicalUuid(parts[3]!.toLowerCase())) {
+    return and(company, eq(wakes.agentId, binding.agentId), eq(wakes.idempotencyKey, key));
+  }
+
+  const agentFilterAfterWorkKeyLookup = sql`${wakes.agentId} is not distinct from ${binding.agentId}::uuid`;
   return and(
-    eq(wakes.companyId, binding.companyId),
-    eq(wakes.agentId, binding.agentId),
-    parts.length === 4 && isCanonicalUuid(parts[3]!.toLowerCase())
-      ? and(
-          sql`(${wakes.idempotencyKey} like 'muse-work:%' or ${wakes.idempotencyKey} like 'dot-work:%')`,
-          sql`lower(${wakes.idempotencyKey}) = ${key.toLowerCase()}`,
-        )
-      : eq(wakes.idempotencyKey, key),
+    company,
+    agentFilterAfterWorkKeyLookup,
+    sql`(${wakes.idempotencyKey} like 'muse-work:%' or ${wakes.idempotencyKey} like 'dot-work:%')`,
+    sql`lower(${wakes.idempotencyKey}) = ${key.toLowerCase()}`,
   );
 }

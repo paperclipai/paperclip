@@ -283,7 +283,7 @@ export async function queuedCommentInteractionDenial(db: Executor, input: {
 
 export async function filterQueuedInteractionComments(db: Executor, input: {
   companyId: string; issueId: string; agentId: string; commentIds: string[];
-  wake?: Wake | null; lock?: boolean;
+  wake?: Wake | null; lock?: boolean; preserveWake?: boolean;
 }): Promise<{ allowedIds: string[]; denials: Record<string, unknown> }> {
   const previous = record(record(input.wake?.payload)[DENIALS_KEY]);
   const denials = { ...previous };
@@ -293,7 +293,7 @@ export async function filterQueuedInteractionComments(db: Executor, input: {
     if (denial) denials[commentId] = denial;
     else allowedIds.push(commentId);
   }
-  if (input.wake && allowedIds.length !== input.commentIds.length) {
+  if (input.wake && !input.preserveWake && allowedIds.length !== input.commentIds.length) {
     const payload = { ...withQueuedCommentIdsInWakePayload(input.wake.payload, allowedIds), [DENIALS_KEY]: denials };
     await db.update(agentWakeupRequests).set({ payload, updatedAt: new Date(),
       ...(allowedIds.length ? {} : { status: "skipped", error: INTERACTION_DELIVERY_DENIED, finishedAt: new Date() }),
@@ -426,7 +426,9 @@ async function assignmentDenial(db: Executor, run: AssignmentDenialRun, wake: Wa
   return unknownOriginDenial(db, run.companyId, run.agentId, "assign", issueId);
 }
 
-export async function recheckQueuedRunInteractions(db: Db, run: Run, mode: "settle" | "preserve_assignment" = "settle"): Promise<{
+export async function recheckQueuedRunInteractions(db: Db, run: Run,
+  mode: "settle" | "preserve_assignment" | { preserveCommentId: string } = "settle",
+): Promise<{
   run: Run; denied: boolean; denials: Record<string, unknown>;
 }> {
   if (run.status !== "queued") return { run, denied: false, denials: {} };
@@ -450,8 +452,10 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run, mode: "sett
     const allIds = [...new Set([...commentIds(current.contextSnapshot), ...wakes.flatMap(wake =>
       [...commentIds(wake.payload), ...commentIds(record(wake.payload)._paperclipWakeContext)])])];
     const denials: Record<string, unknown> = {};
-    if (mode === "preserve_assignment" && (
-      allIds.length || wakes.length !== 1 || wakes[0].id !== run.wakeupRequestId ||
+    if (mode !== "settle" && (
+      (mode === "preserve_assignment" ? allIds.length !== 0 :
+        !issueId || allIds.length !== 1 || allIds[0] !== mode.preserveCommentId) ||
+      wakes.length !== 1 || wakes[0].id !== run.wakeupRequestId ||
       current.wakeupRequestId !== run.wakeupRequestId || current.updatedAt.getTime() !== run.updatedAt.getTime()
     )) return { run: current, denied: true, denials };
     const allowed = new Set(allIds);
@@ -460,7 +464,8 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run, mode: "sett
       for (const wake of wakes) {
         const wakeIds = [...new Set([...commentIds(wake.payload), ...commentIds(record(wake.payload)._paperclipWakeContext)])];
         const checked = await filterQueuedInteractionComments(tx, {
-          companyId: run.companyId, issueId, agentId: run.agentId, commentIds: wakeIds, wake, lock: true,
+          companyId: run.companyId, issueId, agentId: run.agentId, commentIds: wakeIds,
+          wake, lock: true, preserveWake: mode !== "settle",
         });
         Object.assign(denials, checked.denials);
         for (const id of wakeIds) {
@@ -479,7 +484,7 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run, mode: "sett
     }
     const assignment = await recheckAssignmentWakes(tx, current, wakes, issueId, allIds.length > 0, true, mode === "settle");
     if (assignment) denials.assignment = assignment;
-    if (mode === "preserve_assignment") return { run: current, denied: Boolean(assignment), denials };
+    if (mode !== "settle") return { run: current, denied: Boolean(assignment) || allowed.size !== allIds.length, denials };
     if (!Object.keys(denials).length) return { run: current, denied: false, denials };
     if (!denials.assignment && allowed.size === allIds.length) return { run: current, denied: false, denials };
     const denied = Boolean(denials.assignment) || (allIds.length > 0 && allowed.size === 0);

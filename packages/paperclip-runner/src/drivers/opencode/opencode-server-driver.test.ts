@@ -298,6 +298,13 @@ describe("OpenCodeServerDriver", () => {
       for (const [index, body] of bodies.entries()) {
         const spans = body.resourceSpans[0].scopeSpans[0].spans;
         const attrs = (span: any) => Object.fromEntries(span.attributes.map((a: any) => [a.key, a.value.stringValue ?? a.value.boolValue]));
+        const shells = spans.filter((span: any) => span.name === "tool bash");
+        expect(shells.map((span: any) => span.status.code)).toEqual([1, 2, 1]);
+        expect(shells.map((span: any) => attrs(span)["braintrust.input"])).toEqual(capture === "1" ? [
+          JSON.stringify({ command: "git", hasArguments: true }),
+          JSON.stringify({ command: "curl", hasArguments: true }),
+          JSON.stringify({ command: "other", hasArguments: false }),
+        ] : [undefined, undefined, undefined]);
         const tools = spans.filter((span: any) => span.name === "tool paperclip_call_assigned_tool");
         expect(tools).toHaveLength(3);
         const native = spans.filter((span: any) => span.name === "opencode tool paperclip_call_assigned_tool");

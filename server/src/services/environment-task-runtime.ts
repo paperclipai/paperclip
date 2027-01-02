@@ -610,6 +610,46 @@ const warmClearedAuthByContext = new WeakMap<
 >();
 const failedWarmPrepareContexts = new WeakSet<NativeExecutionContext>();
 
+async function callWorkerWithinExecutionContext<T>(
+  context: NativeExecutionContext,
+  timeoutCeilingMs: number | undefined,
+  dispatch: (rpcTimeoutMs: number, settled: () => void) => Promise<T>,
+): Promise<T> {
+  const settled = context.trackWorker();
+  const rpcTimeoutMs = Math.max(
+    1,
+    Math.min(timeoutCeilingMs ?? 15_000, context.stageDeadlineAtMs - Date.now()),
+  );
+  let callPromise: Promise<T> | undefined;
+  let cleanup = () => {};
+  try {
+    callPromise = dispatch(rpcTimeoutMs, settled);
+    void callPromise.catch(() => undefined);
+    const value = await Promise.race([
+      callPromise,
+      new Promise<never>((_resolve, reject) => {
+        const onAbort = () => reject(context.signal.reason);
+        const removeFinish = context.onFinish(() =>
+          reject(new Error("native_execution_startup_completed")),
+        );
+        context.signal.addEventListener("abort", onAbort, { once: true });
+        cleanup = () => {
+          context.signal.removeEventListener("abort", onAbort);
+          removeFinish();
+        };
+        if (context.signal.aborted) onAbort();
+      }),
+    ]);
+    context.assertOpen();
+    return value;
+  } catch (error) {
+    if (!callPromise) settled();
+    throw error;
+  } finally {
+    cleanup();
+  }
+}
+
 export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerManager, "getWorker" | "call">, input: {
   companyId: string;
   leaseId: string;
@@ -894,7 +934,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
               executionContextSupported: 1 as const,
               ...(fastExecutionContext ? { executionContext: fastExecutionContext } : {}),
             };
-            const fastTimeout = fastExecutionContext ? Math.max(1, context!.deadlineAtMs - Date.now()) : 60_000;
+            const fastTimeout = fastExecutionContext ? Math.max(1, context!.stageDeadlineAtMs - Date.now()) : 60_000;
             const callFastWorker = async (
               method: "environmentTask",
               params: HostToWorkerMethods["environmentTask"][0],
@@ -908,23 +948,14 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
                     throw new PluginTaskHostError("transport_unavailable", "Plugin worker call failed", { cause: err });
                   });
                 }
-                const settled = context.trackWorker();
-                const res = await workers
-                  .call(
-                    fast.plugin_id,
-                    method,
-                    params,
-                    Math.max(1, Math.min(timeoutMs ?? 15_000, context.deadlineAtMs - Date.now())),
-                    undefined,
-                    settled,
-                    context.id,
-                  )
-                  .catch((err) => {
-                    if (hasClassifiedPluginTaskFailure(err)) throw err;
-                    throw new PluginTaskHostError("transport_unavailable", "Plugin worker call failed", { cause: err });
-                  });
-                context.assertOpen();
-                return res;
+                return await callWorkerWithinExecutionContext(context, timeoutMs, (rpcTimeoutMs, settled) =>
+                  workers
+                    .call(fast.plugin_id, method, params, rpcTimeoutMs, undefined, settled, context.id)
+                    .catch((err) => {
+                      if (hasClassifiedPluginTaskFailure(err)) throw err;
+                      throw new PluginTaskHostError("transport_unavailable", "Plugin worker call failed", { cause: err });
+                    }),
+                );
               } finally {
                 closeWindow();
               }
@@ -1203,17 +1234,20 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
                   throw new PluginTaskHostError("transport_unavailable", "Plugin worker call failed", { cause: err });
                 });
             } else {
-              const settled = context.trackWorker();
-              const timeoutMs = fastExecutionContext
-                ? Math.max(1, context.deadlineAtMs - Date.now())
-                : Math.max(1, Math.min(60_000, context.deadlineAtMs - Date.now()));
-              rawFastAuthResult = await workers
-                .call(fastAuth.plugin_id, "environmentTask", fastParams, timeoutMs, undefined, settled, context.id)
-                .catch((err) => {
-                  if (hasClassifiedPluginTaskFailure(err)) throw err;
-                  throw new PluginTaskHostError("transport_unavailable", "Plugin worker call failed", { cause: err });
-                });
-              context.assertOpen();
+              const fastAuthCeilingMs = fastExecutionContext
+                ? Math.max(1, context.stageDeadlineAtMs - Date.now())
+                : 60_000;
+              rawFastAuthResult = await callWorkerWithinExecutionContext(
+                context,
+                fastAuthCeilingMs,
+                (rpcTimeoutMs, settled) =>
+                  workers
+                    .call(fastAuth.plugin_id, "environmentTask", fastParams, rpcTimeoutMs, undefined, settled, context.id)
+                    .catch((err) => {
+                      if (hasClassifiedPluginTaskFailure(err)) throw err;
+                      throw new PluginTaskHostError("transport_unavailable", "Plugin worker call failed", { cause: err });
+                    }),
+              );
             }
           } finally {
             closeWindow();
@@ -1647,12 +1681,11 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       }
       return wrapWorkerCall(timeout === undefined ? workers.call(plugin.id, method, params) : workers.call(plugin.id, method, params, timeout));
     }
-    const settled = context.trackWorker();
-    const result = await wrapWorkerCall(
-      workers.call(plugin.id, method, params, Math.max(1, Math.min(timeout ?? 15_000, context.deadlineAtMs - Date.now())), undefined, settled, context.id),
+    return await callWorkerWithinExecutionContext(context, timeout, (rpcTimeoutMs, settled) =>
+      wrapWorkerCall(
+        workers.call(plugin.id, method, params, rpcTimeoutMs, undefined, settled, context.id),
+      ),
     );
-    context.assertOpen();
-    return result;
   };
   if (scopesProjects && lease.issueId && !issue) throw new Error("Plugin-provided Runner execution issue unavailable");
   if (metadata.workspaceProvider !== undefined && !workspaceBinding) throw new Error("Invalid managed workspace binding");
@@ -1980,7 +2013,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       ...(executionContext ? { executionContext } : {}),
     };
     const timeout = operation.kind === "copilot_metadata" ? Math.max(1, Math.min(40_000, Number(probe?.expiresAtMs) - Date.now()))
-      : executionContext ? Math.max(1, context!.deadlineAtMs - Date.now())
+      : executionContext ? Math.max(1, context!.stageDeadlineAtMs - Date.now())
       : driver.sessionHandoffVersion === 1 && (ownership || operation.kind === "describe") ? 90_000
       : operation.kind === "prepare" || operation.kind === "check_project_auth" || operation.kind === "submit" ? 60_000
       : operation.kind === "stop" ? 30_000 : 15_000;

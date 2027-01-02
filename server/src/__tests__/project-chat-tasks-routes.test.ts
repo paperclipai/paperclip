@@ -26,9 +26,12 @@ import { projectChatConversationGuard } from "../middleware/project-chat-convers
 import { issueRoutes } from "../routes/issues.js";
 import { projectRoutes } from "../routes/projects.js";
 import { getConversationByAgentRefWithReadState } from "../services/agent-chat-read-state.js";
+import { issueReadSqlCondition } from "../services/authorization.js";
 import { loadProjectChatRoomContext } from "../services/project-chat.js";
+import { loadTaskGroupFacts, loadTaskGroups } from "../services/task-groups.js";
 import type { StorageService } from "../storage/types.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { captureClientQueries, explainGenericPlan, explainGenericPlanTree, flattenRawPlan } from "./helpers/query-plan.js";
 
 const stubStorage = {} as StorageService;
 
@@ -636,6 +639,303 @@ const support = await getEmbeddedPostgresTestSupport();
       await db.update(projects).set({ archivedAt: at(8) }).where(eq(projects.id, roomId));
       await request(as(dana)).post(`/api/projects/${roomId}/chat-messages`).send({ body: "Late", clientRequestId: "late" }).expect(409);
       expect((await readTimeline(dana)).entries.length).toBeGreaterThan(0);
+    });
+  });
+
+  describe("query plan, TOAST avoidance, and Server-Timing", () => {
+    function makeIncompressibleBlob(words: number): string {
+      return Array.from({ length: words }, (_, index) =>
+        ((index * 2654435761) >>> 0).toString(16).padStart(8, "0"),
+      ).join("");
+    }
+
+    it("emits compact content-free Server-Timing, avoids TOAST detoasts and N-loop scans in loadTaskGroups, and preserves ordered index plans under force_generic_plan", async () => {
+      const [perfProject] = await db
+        .insert(projects)
+        .values({ companyId, name: "Perf Chat Tasks Project", status: "in_progress" })
+        .returning();
+      const [externalProject] = await db
+        .insert(projects)
+        .values({ companyId, name: "External Linked Project", status: "in_progress" })
+        .returning();
+
+      const bigBlob = makeIncompressibleBlob(3000); // ~24KB incompressible JSONB -> TOASTed
+      const baseMs = new Date("2026-12-30T00:00:00.000Z").getTime();
+
+      // Seed 180 historical project tasks (mostly done/cancelled with TOASTed executionPolicy & executionState)
+      // plus active variants (monitored, agent_review, stopped, retrying, cancelled-blocker, private-blocker).
+      const parentIds: string[] = [];
+      const bulkRows: Array<typeof issues.$inferInsert> = [];
+      for (let i = 0; i < 180; i++) {
+        const id = randomUUID();
+        if (i >= 150) parentIds.push(id);
+        const status =
+          i < 130 ? "done" :
+          i < 155 ? "cancelled" :
+          i < 170 ? "todo" :
+          "in_review";
+        bulkRows.push({
+          id,
+          companyId,
+          projectId: perfProject!.id,
+          identifier: `PCT-P${i + 1}`,
+          title: `Perf task ${i + 1}`,
+          status,
+          assigneeAgentId: agentId,
+          executionPolicy: { payload: bigBlob, ...(i === 168 ? { monitor: { intervalSec: 60 } } : {}) },
+          executionState: {
+            payload: bigBlob,
+            ...(i === 175
+              ? { status: "pending", currentParticipant: { type: "agent", agentId } }
+              : { status: "pending", currentParticipant: { type: "user", userId } }),
+          },
+          monitorNextCheckAt: i === 168 ? new Date(baseMs + 3_600_000) : null,
+          createdAt: new Date(baseMs + i * 1_000),
+          updatedAt: new Date(baseMs + i * 1_000),
+        });
+      }
+      await db.insert(issues).values(bulkRows);
+
+      // Seed 150 subtasks under the latest 30 tasks with TOASTed JSONB payloads.
+      const subtaskRows: Array<typeof issues.$inferInsert> = [];
+      for (let i = 0; i < 150; i++) {
+        subtaskRows.push({
+          id: randomUUID(),
+          companyId,
+          projectId: perfProject!.id,
+          parentId: parentIds[i % parentIds.length]!,
+          identifier: `PCT-PS${i + 1}`,
+          title: `Perf subtask ${i + 1}`,
+          status: i < 135 ? "done" : "todo",
+          assigneeAgentId: agentId,
+          executionPolicy: { payload: bigBlob },
+          executionState: { payload: bigBlob },
+          createdAt: new Date(baseMs + i * 500),
+          updatedAt: new Date(baseMs + i * 500),
+        });
+      }
+      await db.insert(issues).values(subtaskRows);
+
+      // Link an external-project task via a project chat lane handoff.
+      const [lane] = await db
+        .insert(issues)
+        .values({
+          companyId,
+          projectId: perfProject!.id,
+          conversationProjectId: perfProject!.id,
+          conversationAgentId: agentId,
+          conversationUserId: userId,
+          conversationState: "waiting",
+          assigneeAgentId: agentId,
+          title: "Chat lane",
+          status: "in_review",
+        })
+        .returning();
+      const [linkedExternalTask] = await db
+        .insert(issues)
+        .values({
+          companyId,
+          projectId: externalProject!.id,
+          identifier: "PCT-EXT-1",
+          title: "Cross-project handoff task",
+          status: "in_progress",
+          assigneeAgentId: agentId,
+          executionPolicy: { payload: bigBlob },
+          executionState: { payload: bigBlob },
+          createdAt: new Date(baseMs + 500_000),
+          updatedAt: new Date(baseMs + 500_000),
+        })
+        .returning();
+      await db.insert(chatTaskHandoffs).values({
+        companyId,
+        taskId: linkedExternalTask!.id,
+        conversationId: lane!.id,
+        agentId,
+        sessionGeneration: 0,
+      });
+
+      // Add stopped, retrying, and cancelled-blocker edges on specific top-30 tasks so parity is exercised.
+      const stoppedId = parentIds[20]!;
+      const retryingId = parentIds[21]!;
+      const cancelledBlockedId = parentIds[22]!;
+      const cancelledBlockerId = bulkRows[140]!.id!;
+      await db.insert(issueRecoveryActions).values([
+        {
+          companyId,
+          sourceIssueId: stoppedId,
+          kind: "active_run_watchdog",
+          status: "active",
+          ownerType: "board",
+          cause: "run_failed",
+          fingerprint: "fp-stopped",
+          nextAction: "Inspect",
+        },
+        {
+          companyId,
+          sourceIssueId: retryingId,
+          kind: "active_run_watchdog",
+          status: "active",
+          ownerType: "agent",
+          ownerAgentId: agentId,
+          cause: "transient",
+          fingerprint: "fp-retry",
+          nextAction: "Retry",
+        },
+      ]);
+      await db.insert(issueRelations).values({
+        companyId,
+        issueId: cancelledBlockerId,
+        relatedIssueId: cancelledBlockedId,
+        type: "blocks",
+      });
+
+      await db.execute(sql`ANALYZE`);
+
+      // 1. Verify route response parity + compact content-free Server-Timing header.
+      const app = createApp();
+      const searchSecret = "Cross-project";
+      const res = await request(app)
+        .get(`/api/projects/${perfProject!.id}/chat-tasks`)
+        .query({ companyId, limit: 30 })
+        .expect(200);
+
+      const serverTiming = String(res.headers["server-timing"] ?? "");
+      expect(serverTiming).toContain("paperclip_project_chat_tasks;dur=");
+      expect(serverTiming).toContain("pct_access;dur=");
+      expect(serverTiming).toContain("pct_linked;dur=");
+      expect(serverTiming).toContain("pct_issues;dur=");
+      expect(serverTiming).toContain("pct_groups;dur=");
+      expect(serverTiming).not.toContain(perfProject!.id);
+      expect(serverTiming).not.toContain(companyId);
+      expect(serverTiming).not.toContain(userId);
+
+      const searchRes = await request(app)
+        .get(`/api/projects/${perfProject!.id}/chat-tasks`)
+        .query({ companyId, limit: 30, q: searchSecret })
+        .expect(200);
+      expect(String(searchRes.headers["server-timing"] ?? "")).not.toContain(searchSecret);
+      expect((searchRes.body as ProjectChatTaskPage).items.map((item) => item.identifier)).toEqual(["PCT-EXT-1"]);
+
+      const page = res.body as ProjectChatTaskPage;
+      expect(page.items).toHaveLength(30);
+      expect(page.items[0]).toMatchObject({
+        identifier: "PCT-EXT-1",
+        otherProjectName: "External Linked Project",
+      });
+
+      const byId = new Map(page.items.map((item) => [item.issueId, item]));
+      expect(byId.get(bulkRows[168]!.id!)?.group).toBe("working");
+      expect(byId.get(bulkRows[168]!.id!)?.groupReason).toBe("Checks again later");
+      expect(byId.get(bulkRows[174]!.id!)?.group).toBe("waiting_on_you");
+      expect(byId.get(bulkRows[174]!.id!)?.groupReason).toBe("Ready for your review");
+      expect(byId.get(bulkRows[175]!.id!)?.group).toBe("working");
+      expect(byId.get(bulkRows[175]!.id!)?.groupReason).toBe("In review by an agent");
+      expect(byId.get(stoppedId)?.group).toBe("waiting_on_you");
+      expect(byId.get(stoppedId)?.groupReason).toBe("Stopped and needs your help");
+      expect(byId.get(retryingId)?.group).toBe("working");
+      expect(byId.get(retryingId)?.groupReason).toBe("Retrying");
+      expect(byId.get(cancelledBlockedId)?.group).toBe("waiting_on_you");
+      expect(byId.get(cancelledBlockedId)?.groupReason).toContain("which was cancelled");
+
+      // Verify loadTaskGroupFacts preserves full facts on monitored & agent-review tasks.
+      const facts = await loadTaskGroupFacts(db, {
+        companyId,
+        viewerUserId: userId,
+        taskIds: [bulkRows[168]!.id!, bulkRows[175]!.id!, stoppedId],
+      });
+      expect(facts.get(bulkRows[168]!.id!)?.nextCheckAt).toBe(new Date(baseMs + 3_600_000).toISOString());
+      expect(facts.get(bulkRows[175]!.id!)?.agentReview).toBe(true);
+      expect(facts.get(stoppedId)?.stopped).toBe(true);
+
+      // 2. Verify loadTaskGroups buffer/plan hygiene under auto and force_generic_plan.
+      const actor = {
+        type: "board" as const,
+        userId,
+        companyIds: [companyId],
+        source: "session" as const,
+        isInstanceAdmin: false,
+      };
+      const readable = await issueReadSqlCondition(db, actor);
+      const capturedGroups = await captureClientQueries(db, () =>
+        loadTaskGroups(db, {
+          companyId,
+          taskIds: parentIds,
+          viewerUserId: userId,
+          readable,
+        }),
+      );
+      expect(capturedGroups.queries).toHaveLength(1);
+      const groupsPlan = await explainGenericPlanTree(db, capturedGroups.queries[0]!);
+      const genericBlocks =
+        Number(groupsPlan["Shared Hit Blocks"] ?? 0) + Number(groupsPlan["Shared Read Blocks"] ?? 0);
+      // Pre-fix loadTaskGroups detoasted 24KB executionPolicy/executionState across all 180 rows + ran 180-loop
+      // correlated scans (~4,600+ blocks). Post-fix stays under 950 blocks with zero high-loop relation scans.
+      expect(genericBlocks).toBeLessThan(950);
+      const rawNodes = flattenRawPlan(groupsPlan);
+      const highLoopRelationScans = rawNodes.filter(
+        (node) =>
+          (node["Relation Name"] === "issue_relations" || node["Relation Name"] === "issue_recovery_actions") &&
+          Number(node["Actual Loops"] ?? 0) > 10,
+      );
+      expect(highLoopRelationScans).toEqual([]);
+
+      // 3. Verify GET /projects/:id/chat-tasks main issue page query uses issues_company_project_visible_updated_idx under force_generic_plan.
+      const singleConnDb = createDb(temp.connectionString, { maxConnections: 1 });
+      try {
+        const singleApp = express();
+        singleApp.use(express.json());
+        singleApp.use((req, _res, next) => {
+          req.actor = actor as Express.Request["actor"];
+          next();
+        });
+        singleApp.use("/api", projectRoutes(singleConnDb, stubStorage));
+        singleApp.use(errorHandler);
+
+        const capturedRoute = await captureClientQueries(singleConnDb, () =>
+          request(singleApp)
+            .get(`/api/projects/${perfProject!.id}/chat-tasks`)
+            .query({ companyId, limit: 15 })
+            .expect(200),
+        );
+        const pageQuery = capturedRoute.queries.find((q) => q.query.includes("other_project_name"));
+        expect(pageQuery).toBeDefined();
+        const pagePlanTree = await explainGenericPlanTree(singleConnDb, pageQuery!);
+        const allPageNodes = flattenRawPlan(pagePlanTree);
+        const projectLimitBranch = allPageNodes.find((node) => {
+          if (node["Node Type"] !== "Limit") return false;
+          const branchNodes = flattenRawPlan(node);
+          return (
+            branchNodes.some((child) => child["Index Name"] === "issues_company_project_visible_updated_idx") &&
+            !branchNodes.some(
+              (child) => child["Node Type"] === "Append" || child["Node Type"] === "Merge Append",
+            )
+          );
+        });
+        expect(projectLimitBranch).toBeDefined();
+        const projectArmNodes = flattenRawPlan(projectLimitBranch!);
+        expect(
+          projectArmNodes.some(
+            (node) =>
+              (node["Node Type"] === "Index Scan" || node["Node Type"] === "Index Only Scan") &&
+              node["Index Name"] === "issues_company_project_visible_updated_idx",
+          ),
+        ).toBe(true);
+        expect(projectArmNodes.filter((node) => node["Node Type"] === "Sort")).toEqual([]);
+        expect(
+          projectArmNodes.filter(
+            (node) => node["Node Type"] === "Bitmap Heap Scan" || node["Node Type"] === "Bitmap Index Scan",
+          ),
+        ).toEqual([]);
+        const indexNode = projectArmNodes.find(
+          (node) => node["Index Name"] === "issues_company_project_visible_updated_idx",
+        )!;
+        expect(Number(indexNode["Actual Rows"] ?? 0)).toBeLessThanOrEqual(16);
+        for (const sortNode of allPageNodes.filter((node) => node["Node Type"] === "Sort")) {
+          expect(Number(sortNode["Actual Rows"] ?? 0)).toBeLessThanOrEqual(32);
+        }
+      } finally {
+        await singleConnDb.$client.end({ timeout: 0 });
+      }
     });
   });
 });

@@ -25,6 +25,7 @@ import { releaseMaterializedNativeRuntimeSkills } from "../runtime-context-mater
 import { openQualifiedAcpxRuntime } from "./acpx-runtime-adapter.js";
 import { acpxSidecarErrorCode } from "../../cli/acpx-sidecar-input.js";
 import { stageManagedCodexCredential } from "./codex-credentials.js";
+import { assertAcpxCredentialFileAdmissible } from "./credential-file.js";
 import type {
   VerifiedAcpxCommandLease,
   VerifiedAcpxInstallation,
@@ -1519,6 +1520,69 @@ describe("ACPX runtime host", () => {
       await expect(readFile(join(home, filename))).rejects.toMatchObject({ code: "ENOENT" });
     }
     expect(fixture.commandClose).toHaveBeenCalledOnce();
+  });
+
+  it("ignores whitespace-only OAuth secret and credential-file placeholders during Grok and Antigravity API-key startup", async () => {
+    const grokFixture = await hostFixture();
+    const openGrok = vi.fn(async (options: Parameters<AcpxRuntimeHostDependencies["openRuntime"]>[0]) => {
+      expect(options.launchEnvironment.XAI_API_KEY).toBe("xai-fixture-key");
+      expect(options.launchEnvironment).not.toHaveProperty("PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET");
+      expect(options.launchEnvironment).not.toHaveProperty("PAPERCLIP_ACPX_AUTH_JSON_FILE");
+      throw new Error("grok api-key admitted");
+    });
+    const grokEnv = {
+      XAI_API_KEY: "xai-fixture-key",
+      PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET: "   ",
+      PAPERCLIP_ACPX_AUTH_JSON_FILE: " \t\n ",
+    };
+    expect(assertAcpxCredentialFileAdmissible(grokEnv, "grok")).toBeUndefined();
+    await expect(
+      AcpxRuntimeHost.open(
+        {
+          ...grokFixture.options,
+          agent: "grok",
+          model: "grok-4.7",
+          permissionMode: "approve-reads",
+          managedCredentialSourcePath: assertAcpxCredentialFileAdmissible(grokEnv, "grok"),
+          environment: grokEnv,
+        },
+        grokFixture.dependencies({ openRuntime: openGrok }),
+      ),
+    ).rejects.toThrow("grok api-key admitted");
+    expect(openGrok).toHaveBeenCalledOnce();
+
+    const agFixture = await hostFixture();
+    const openAg = vi.fn(async (options: Parameters<AcpxRuntimeHostDependencies["openRuntime"]>[0]) => {
+      expect(options.launchEnvironment.GEMINI_API_KEY).toBe("gemini-fixture-key");
+      expect(options.launchEnvironment).not.toHaveProperty("PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET");
+      expect(options.launchEnvironment).not.toHaveProperty("PAPERCLIP_ACPX_AUTH_JSON_FILE");
+      const settings = JSON.parse(
+        await readFile(join(options.launchEnvironment.GEMINI_HOME!, "antigravity-acp", "settings.json"), "utf8"),
+      ) as { auth?: { type?: string } };
+      expect(settings.auth?.type).toBe("gemini-api-key");
+      throw new Error("antigravity api-key admitted");
+    });
+    const agEnv = {
+      GEMINI_API_KEY: "gemini-fixture-key",
+      PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: "   ",
+      PAPERCLIP_ACPX_AUTH_JSON_FILE: "   ",
+    };
+    expect(assertAcpxCredentialFileAdmissible(agEnv, "antigravity")).toBeUndefined();
+    await expect(
+      AcpxRuntimeHost.open(
+        {
+          ...agFixture.options,
+          agent: "antigravity",
+          model: "gemini-3.8-flash-low",
+          permissionMode: "approve-all",
+          providerPolicy: { readOnly: false },
+          managedCredentialSourcePath: assertAcpxCredentialFileAdmissible(agEnv, "antigravity"),
+          environment: agEnv,
+        },
+        agFixture.dependencies({ openRuntime: openAg }),
+      ),
+    ).rejects.toThrow("antigravity api-key admitted");
+    expect(openAg).toHaveBeenCalledOnce();
   });
 
   it("seeds Antigravity from its private host file and keeps both the secret and source path out of the harness environment", async () => {

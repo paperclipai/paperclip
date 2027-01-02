@@ -1762,9 +1762,14 @@ function createSandboxEnvironmentDriver(
 
     if (installed.plugin.status !== "ready") {
       const recovery = pluginWorkerManager?.requestActivationTimeoutRecovery?.(installed.plugin);
-      return recovery === "in_flight" || (input.operation === "acquire" && recovery === "cooldown")
-        ? { state: "worker_unavailable" as const, resolved: installed }
-        : { state: "not_ready" as const, resolved: installed };
+      if (recovery !== "in_flight") {
+        return input.operation === "acquire" && recovery === "cooldown"
+          ? { state: "worker_unavailable" as const, resolved: installed }
+          : { state: "not_ready" as const, resolved: installed };
+      }
+      if (input.operation !== "acquire" || input.pluginId) {
+        return { state: "worker_unavailable" as const, resolved: installed };
+      }
     }
 
     if (input.pluginId) {

@@ -9,6 +9,12 @@ const offerOrder = new Map<string | null, number>([
   ["muse_offer_held", 4],
 ]);
 
+export function musePickupPauseReason(cause: ExecutionProjection["cause"] | undefined) {
+  if (cause === "muse_offer_held") return "held";
+  if (cause === "muse_offer_presented") return "presented";
+  return null;
+}
+
 export function preferMuseExecution(
   active: ExecutionProjection | null | undefined,
   live: ExecutionProjection | null | undefined,

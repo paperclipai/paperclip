@@ -2534,6 +2534,253 @@ describe("verifyPluginRunnerTaskReattachment", () => {
       expect(readSettledPluginRunnerTaskExitState(exitError)).toBeUndefined();
     },
   );
+
+  it("waits past 1500ms for decision-bearing read_state under settledExitPolicy warm_settled and records settled exit state", async () => {
+    vi.useFakeTimers();
+    try {
+      const task = vi.fn(async (operation: any): Promise<unknown> => {
+        if (operation.kind === "status") {
+          return { kind: "status", taskId: "task", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable: true };
+        }
+        if (operation.kind === "read_state") {
+          return await new Promise(resolve => {
+            setTimeout(() => {
+              resolve({
+                kind: "state",
+                taskId: "task",
+                state: {
+                  schema: "paperclip.runner.durable.state.v1",
+                  ...requirements.identity,
+                  lifecycle: "ready",
+                  outbox: [],
+                  pendingTerminalDelivery: null,
+                  pendingProviderCleanup: null,
+                  warmTransition: null,
+                },
+              });
+            }, 2_500);
+          });
+        }
+        throw new Error(`unexpected operation: ${operation.kind}`);
+      });
+
+      const pending = verifyPluginRunnerTaskReattachment(task, requirements.identity, "warm_settled").catch(error => error);
+      await vi.advanceTimersByTimeAsync(2_500);
+      const caught = await pending;
+      expect(caught).toBeInstanceOf(RemoteRunnerRecoveryError);
+      expect(readRemoteRunnerRecoveryError(caught)).toMatchObject({
+        stage: "process_verification",
+        reason: "process_not_running",
+        runnerLifecycle: "ready",
+        runnerSettled: true,
+        runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=1\nsessionStateAvailable=true\ndurableState=read",
+      });
+      expect(readSettledPluginRunnerTaskExitState(caught)).toMatchObject({
+        lifecycle: "ready",
+        runId: requirements.identity.runId,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retries transient retryable pluginTaskError on read_state under settledExitPolicy warm_settled", async () => {
+    vi.useFakeTimers();
+    try {
+      let readStateCalls = 0;
+      const task = vi.fn(async (operation: any): Promise<unknown> => {
+        if (operation.kind === "status") {
+          return { kind: "status", taskId: "task", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable: true };
+        }
+        if (operation.kind === "read_state") {
+          readStateCalls += 1;
+          if (readStateCalls === 1) {
+            throw Object.assign(new Error("transient state read unavailable"), {
+              pluginTaskError: { operation: "read_state", code: "plugin_task_unavailable", retryable: true },
+            });
+          }
+          return {
+            kind: "state",
+            taskId: "task",
+            state: {
+              schema: "paperclip.runner.durable.state.v1",
+              ...requirements.identity,
+              lifecycle: "suspended",
+              outbox: [],
+              pendingTerminalDelivery: null,
+              pendingProviderCleanup: null,
+              warmTransition: null,
+            },
+          };
+        }
+        throw new Error(`unexpected operation: ${operation.kind}`);
+      });
+
+      const pending = verifyPluginRunnerTaskReattachment(task, requirements.identity, "warm_settled").catch(error => error);
+      await vi.advanceTimersByTimeAsync(100);
+      const caught = await pending;
+      expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status", "read_state", "read_state"]);
+      expect(readRemoteRunnerRecoveryError(caught)).toMatchObject({
+        stage: "process_verification",
+        reason: "process_not_running",
+        runnerLifecycle: "suspended",
+        runnerSettled: true,
+        runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=1\nsessionStateAvailable=true\ndurableState=read",
+      });
+      expect(readSettledPluginRunnerTaskExitState(caught)).toMatchObject({
+        lifecycle: "suspended",
+        runId: requirements.identity.runId,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("still bounds hung read_state under settledExitPolicy warm_settled at 15000ms and fails closed", async () => {
+    vi.useFakeTimers();
+    try {
+      const task = vi.fn(async (operation: any): Promise<unknown> => {
+        if (operation.kind === "status") {
+          return { kind: "status", taskId: "task", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable: true };
+        }
+        if (operation.kind === "read_state") {
+          return new Promise(() => {});
+        }
+        throw new Error(`unexpected operation: ${operation.kind}`);
+      });
+
+      const pending = verifyPluginRunnerTaskReattachment(task, requirements.identity, "warm_settled").catch(error => error);
+      await vi.advanceTimersByTimeAsync(15_000);
+      const caught = await pending;
+      expect(caught).toBeInstanceOf(RemoteRunnerRecoveryError);
+      expect(readRemoteRunnerRecoveryError(caught)).toEqual({
+        stage: "process_verification",
+        reason: "process_not_running",
+        runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=1\nsessionStateAvailable=true\ndurableState=read_failed",
+      });
+      expect(readSettledPluginRunnerTaskExitState(caught)).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not retry non-retryable pluginTaskError and fails closed on unsettled slow read_state under warm_settled", async () => {
+    const nonRetryableTask = vi.fn(async (operation: any): Promise<unknown> => {
+      if (operation.kind === "status") {
+        return { kind: "status", taskId: "task", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable: true };
+      }
+      if (operation.kind === "read_state") {
+        throw Object.assign(new Error("invalid identity"), {
+          pluginTaskError: { operation: "read_state", code: "invalid_identity", retryable: false },
+        });
+      }
+      throw new Error(`unexpected operation: ${operation.kind}`);
+    });
+    const nonRetryableCaught = await verifyPluginRunnerTaskReattachment(nonRetryableTask, requirements.identity, "warm_settled").catch(error => error);
+    expect(nonRetryableTask.mock.calls.map(([op]) => op.kind)).toEqual(["status", "read_state"]);
+    expect(readSettledPluginRunnerTaskExitState(nonRetryableCaught)).toBeUndefined();
+
+    vi.useFakeTimers();
+    try {
+      const unsettledTask = vi.fn(async (operation: any): Promise<unknown> => {
+        if (operation.kind === "status") {
+          return { kind: "status", taskId: "task", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable: true };
+        }
+        if (operation.kind === "read_state") {
+          return await new Promise(resolve => {
+            setTimeout(() => {
+              resolve({
+                kind: "state",
+                taskId: "task",
+                state: {
+                  schema: "paperclip.runner.durable.state.v1",
+                  ...requirements.identity,
+                  lifecycle: "turn_active",
+                  outbox: [],
+                  pendingTerminalDelivery: null,
+                  pendingProviderCleanup: null,
+                  warmTransition: null,
+                },
+              });
+            }, 2_500);
+          });
+        }
+        throw new Error(`unexpected operation: ${operation.kind}`);
+      });
+      const pending = verifyPluginRunnerTaskReattachment(unsettledTask, requirements.identity, "warm_settled").catch(error => error);
+      await vi.advanceTimersByTimeAsync(2_500);
+      const caught = await pending;
+      expect(readRemoteRunnerRecoveryError(caught)).toMatchObject({
+        runnerLifecycle: "turn_active",
+        runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=1\nsessionStateAvailable=true\ndurableState=read",
+      });
+      expect(readSettledPluginRunnerTaskExitState(caught)).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("caps persistent retryable read_state failures at three attempts and enforces the shared 15000ms budget across retries", async () => {
+    vi.useFakeTimers();
+    try {
+      const alwaysFailingTask = vi.fn(async (operation: any): Promise<unknown> => {
+        if (operation.kind === "status") {
+          return { kind: "status", taskId: "task", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable: true };
+        }
+        if (operation.kind === "read_state") {
+          throw Object.assign(new Error("transient state read unavailable"), {
+            pluginTaskError: { operation: "read_state", code: "plugin_task_unavailable", retryable: true },
+          });
+        }
+        throw new Error(`unexpected operation: ${operation.kind}`);
+      });
+
+      const exhaustedPending = verifyPluginRunnerTaskReattachment(alwaysFailingTask, requirements.identity, "warm_settled").catch(error => error);
+      await vi.advanceTimersByTimeAsync(400);
+      const exhaustedCaught = await exhaustedPending;
+      expect(alwaysFailingTask.mock.calls.map(([op]) => op.kind)).toEqual(["status", "read_state", "read_state", "read_state"]);
+      expect(readRemoteRunnerRecoveryError(exhaustedCaught)).toEqual({
+        stage: "process_verification",
+        reason: "process_not_running",
+        runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=1\nsessionStateAvailable=true\ndurableState=read_failed",
+      });
+      expect(readSettledPluginRunnerTaskExitState(exhaustedCaught)).toBeUndefined();
+
+      let laterHangCalls = 0;
+      const laterHangTask = vi.fn(async (operation: any): Promise<unknown> => {
+        if (operation.kind === "status") {
+          return { kind: "status", taskId: "task", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable: true };
+        }
+        if (operation.kind === "read_state") {
+          laterHangCalls += 1;
+          if (laterHangCalls === 1) {
+            return await new Promise((_resolve, reject) => {
+              setTimeout(() => {
+                reject(Object.assign(new Error("transient state read unavailable"), {
+                  pluginTaskError: { operation: "read_state", code: "plugin_task_unavailable", retryable: true },
+                }));
+              }, 5_000);
+            });
+          }
+          return new Promise(() => {});
+        }
+        throw new Error(`unexpected operation: ${operation.kind}`);
+      });
+
+      const laterHangPending = verifyPluginRunnerTaskReattachment(laterHangTask, requirements.identity, "warm_settled").catch(error => error);
+      await vi.advanceTimersByTimeAsync(15_000);
+      const laterHangCaught = await laterHangPending;
+      expect(laterHangTask.mock.calls.map(([op]) => op.kind)).toEqual(["status", "read_state", "read_state"]);
+      expect(readRemoteRunnerRecoveryError(laterHangCaught)).toEqual({
+        stage: "process_verification",
+        reason: "process_not_running",
+        runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=1\nsessionStateAvailable=true\ndurableState=read_failed",
+      });
+      expect(readSettledPluginRunnerTaskExitState(laterHangCaught)).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("sendStopOnce retry behavior", () => {

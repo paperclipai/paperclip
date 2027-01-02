@@ -222,7 +222,9 @@ describe("released warm sandbox NativeExecutionContext admission budget", () => 
     suffix: string;
     recoverDurationMs: number;
     attachDurationMs: number;
-    createLeaseRenewal?: () => nativeLeaseRenewal.NativeExecutionLeaseRenewal;
+    createLeaseRenewal?: (
+      input: Parameters<typeof nativeLeaseRenewal.startNativeSessionExecutionLeaseRenewal>[0],
+    ) => nativeLeaseRenewal.NativeExecutionLeaseRenewal;
   }) {
     const root = await mkdtemp(join(tmpdir(), `paperclip-released-${config.suffix}-`));
     tempDirs.push(root);
@@ -243,16 +245,23 @@ describe("released warm sandbox NativeExecutionContext admission budget", () => 
     vi.spyOn(nativeLeaseRenewal, "startNativeSessionExecutionLeaseRenewal").mockImplementation(
       config.createLeaseRenewal ??
         (() => {
+          const listeners = new Set<() => void>();
           let renewedDeadline = Date.now() + 60_000;
           const timer = setInterval(() => {
             renewedDeadline = Date.now() + 60_000;
+            for (const listener of [...listeners]) listener();
           }, 20_000);
           timer.unref?.();
           return {
             stop: async () => {
               clearInterval(timer);
+              listeners.clear();
             },
             remainingMs: () => Math.max(0, renewedDeadline - Date.now()),
+            onRenewed: (listener: () => void) => {
+              listeners.add(listener);
+              return () => listeners.delete(listener);
+            },
           } as unknown as nativeLeaseRenewal.NativeExecutionLeaseRenewal;
         }),
     );
@@ -532,13 +541,133 @@ describe("released warm sandbox NativeExecutionContext admission budget", () => 
       createLeaseRenewal: () =>
         ({
           stop: async () => undefined,
-          // After 35s of recovery without renewal, only 3s of lease remains -> attachRun must clamp to 3s.
           remainingMs: () => 3_000,
+          onRenewed: () => () => {},
         }) as unknown as nativeLeaseRenewal.NativeExecutionLeaseRenewal,
     });
     expect(shortLeaseOutcome.status).toBe("rejected");
     if (shortLeaseOutcome.status === "rejected") {
       expect((shortLeaseOutcome.reason as Error).message).toBe("native_execution_startup_expired");
+    }
+  });
+
+  it("lets a 45s attachRun succeed after a 35s recoverSession when active lease renewal extends past the initial remainingMs snapshot", async () => {
+    const outcome = await runReleasedCodexResumeCase({
+      suffix: "35s-recover-45s-attach",
+      recoverDurationMs: 35_000,
+      attachDurationMs: 45_000,
+      createLeaseRenewal: () => {
+        const listeners = new Set<() => void>();
+        const notify = () => {
+          for (const listener of [...listeners]) listener();
+        };
+        let renewedDeadline = Date.now() + 59_000;
+        const firstTimer = setTimeout(() => {
+          renewedDeadline = Date.now() + 60_000;
+          notify();
+        }, 19_000);
+        firstTimer.unref?.();
+        let interval: ReturnType<typeof setInterval> | undefined;
+        const secondTimer = setTimeout(() => {
+          renewedDeadline = Date.now() + 60_000;
+          notify();
+          interval = setInterval(() => {
+            renewedDeadline = Date.now() + 60_000;
+            notify();
+          }, 20_000);
+          interval.unref?.();
+        }, 39_000);
+        secondTimer.unref?.();
+        return {
+          stop: async () => {
+            clearTimeout(firstTimer);
+            clearTimeout(secondTimer);
+            if (interval) clearInterval(interval);
+            listeners.clear();
+          },
+          remainingMs: () => Math.max(0, renewedDeadline - Date.now()),
+          onRenewed: (listener: () => void) => {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
+        } as unknown as nativeLeaseRenewal.NativeExecutionLeaseRenewal;
+      },
+    });
+    if (outcome.status === "rejected") throw outcome.reason;
+    expect(outcome.value).toMatchObject({ exitCode: 0 });
+  });
+
+  const actualStartLeaseRenewal = nativeLeaseRenewal.startNativeSessionExecutionLeaseRenewal;
+
+  function makeRealLeaseRenewal(
+    input: Parameters<typeof nativeLeaseRenewal.startNativeSessionExecutionLeaseRenewal>[0],
+    maxRenewals: number,
+  ) {
+    let renewals = 0;
+    const returning = vi.fn(async () => {
+      renewals += 1;
+      if (renewals > maxRenewals) {
+        throw Object.assign(new Error("Connection terminated unexpectedly"), { code: "08006" });
+      }
+      return [{ runId: input.runId }];
+    });
+    const coordinator = vi.fn(async () => []);
+    const update = vi.fn(() => ({
+      set: () => ({
+        where: () => ({ returning }),
+      }),
+    }));
+    const select = () => ({ from: () => ({ where: () => ({ limit: coordinator }) }) });
+    const execute = vi.fn(async () => {
+      const rows = await returning();
+      return rows.length ? [{ run_id: input.runId, live: true }] : [];
+    });
+    const renewalDb = {
+      update,
+      transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({ update, select, execute }),
+    } as unknown as Db;
+    return actualStartLeaseRenewal({
+      ...input,
+      db: renewalDb,
+      confirmedDeadline: performance.now() + 60_000,
+    });
+  }
+
+  it("lets a 75s released recoverSession and 45s attachRun succeed under real active lease renewal", async () => {
+    const healthyOutcome = await runReleasedCodexResumeCase({
+      suffix: "75s-recover-real-renewal",
+      recoverDurationMs: 75_000,
+      attachDurationMs: 45_000,
+      createLeaseRenewal: (input) => makeRealLeaseRenewal(input, Infinity),
+    });
+    if (healthyOutcome.status === "rejected") throw healthyOutcome.reason;
+    expect(healthyOutcome.value).toMatchObject({ exitCode: 0 });
+  });
+
+  it("aborts promptly at the lease deadline when real lease renewal fails during a 75s released recoverSession", async () => {
+    const expiredLeaseOutcome = await runReleasedCodexResumeCase({
+      suffix: "75s-recover-failed-renewal",
+      recoverDurationMs: 75_000,
+      attachDurationMs: 5_000,
+      createLeaseRenewal: (input) => makeRealLeaseRenewal(input, 0),
+    });
+    expect(expiredLeaseOutcome.status).toBe("rejected");
+    if (expiredLeaseOutcome.status === "rejected") {
+      expect((expiredLeaseOutcome.reason as Error).message).toMatch(
+        /^(?:native_session_lease_lost|native_session_lease_renewal_deadline|native_execution_startup_expired|native_controller_detached_for_restart)$/,
+      );
+    }
+  });
+
+  it("still enforces the 60s attachRun stage ceiling even when lease renewal continues indefinitely", async () => {
+    const hungAttachOutcome = await runReleasedCodexResumeCase({
+      suffix: "hung-attach-65s",
+      recoverDurationMs: 25_000,
+      attachDurationMs: 65_000,
+    });
+    expect(hungAttachOutcome.status).toBe("rejected");
+    if (hungAttachOutcome.status === "rejected") {
+      expect((hungAttachOutcome.reason as Error).message).toBe("native_execution_startup_expired");
     }
   });
 

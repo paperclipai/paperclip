@@ -1919,11 +1919,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     return acknowledgeNativeStartupCleanup(db, scope);
   }
 
-  async function releaseStartupCleanup(run: typeof heartbeatRuns.$inferSelect, reason: string): Promise<void> {
+  async function releaseCancelledRun(run: typeof heartbeatRuns.$inferSelect, reason: string): Promise<void> {
     await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: run.finishedAt ?? new Date(), error: reason });
     await releaseIssueExecutionAndPromote(run);
     await finalizeAgentStatus(run.agentId, "cancelled", undefined, { wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run) });
-    await startNextQueuedRunForAgent(run.agentId);
   }
 
   async function cancelRun(
@@ -2082,7 +2081,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         abortRunPreparation(run.id, reason);
       }
       if (run.status === "cancelled" && readNativeStartupCleanup(run)?.state === "complete" && await settleStartupCleanup(run)) {
-        await releaseStartupCleanup(run, reason);
+        await releaseCancelledRun(run, reason);
+        await startNextQueuedRunForAgent(run.agentId);
       }
       return run;
     }
@@ -2722,6 +2722,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
 
   return {
     cancelBudgetScopeWork,
+    releaseCancelledRun,
     releaseIssueExecutionAndPromote,
     releaseEnvironmentLeasesForRun,
     acknowledgeRemoteStop,

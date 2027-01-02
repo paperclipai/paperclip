@@ -15,6 +15,8 @@ import { MuseConnectionChecks, MuseSetupScope } from "./new-agent/ExternalAgentI
 import { Input } from "./ui/input";
 import { Button } from "./ui/button";
 
+const museGuide = "https://github.com/paperclipai/paperclip/blob/master/doc/muse-personal-agent.md";
+
 export interface MuseConnectionDetailsProps {
   connection: MuseConnection;
   agentId?: string;
@@ -63,6 +65,7 @@ export function MuseConnectionDetails({ connection, agentId, pairing, busy, erro
   const readReviewOpen = readReviewIdentity !== null && openedReadReview === readReviewIdentity;
   useEffect(() => { setOpenedReadReview(null); }, [readReviewIdentity]);
   const live = !!b && b.status !== "revoked";
+  const taskAccessClient = b?.clientVersion === MUSE_TASK_ACCESS_CLIENT_VERSION;
   const state = useMuseConnectionState(connection, { offline });
   const testing = state.testing;
   const configure = !offline && connection.enabled && connection.canConfigureConnection && !!connection.publicOrigin;
@@ -73,18 +76,33 @@ export function MuseConnectionDetails({ connection, agentId, pairing, busy, erro
     {!connection.publicOrigin && <p className="text-sm text-muted-foreground">An authenticated instance with a public HTTPS URL is required to connect Muse.</p>}
     {b && <>
       <MuseConnectionChecks state={state} />
-      {state.ready && state.receiverContactStale && connection.agentStatus === "idle" && !b.liveAssignments && (
-        b.clientVersion === MUSE_TASK_ACCESS_CLIENT_VERSION
-          ? <p className="text-sm text-muted-foreground">
-              The company owner who connected Muse can open an eligible queued Todo and choose <strong>Offer task in Muse</strong>.
-              Muse still needs to accept it.
-            </p>
-          : b.clientVersion === "10" && <p className="text-sm text-muted-foreground">
-              The default client v10 waits for detector checks to resume. Offering a queued task requires a verified v11 installation.
-              There’s no in-app upgrade. See the{" "}
-              <a className="underline underline-offset-2" target="_blank" rel="noopener noreferrer"
-                href="https://github.com/paperclipai/paperclip/blob/master/doc/muse-personal-agent.md#testing-the-v11-candidate">v11 test guide</a> for prerequisites.
-            </p>
+      {state.ready && state.receiverContactStale && connection.agentStatus === "idle" && !b.liveAssignments &&
+        (taskAccessClient || b.clientVersion === "10") && (
+        <div className="space-y-2 text-sm text-muted-foreground">
+          {taskAccessClient
+            ? <>
+                <p>
+                  On v{b.clientVersion}, only the company owner who connected Muse can choose <strong>Offer task in Muse</strong> on the queued Todo
+                  they still own and assigned to this agent when they created it. Later assignments don’t qualify.
+                </p>
+                <p>
+                  The same owner can choose <strong>Offer message in Muse</strong> for a single original text message they sent directly to this agent.
+                  Edits, attachments, resets and combined requests don’t qualify. Muse still needs to review and accept the offer.
+                </p>
+              </>
+            : <p>
+                The default client v10 waits for detector checks to resume. Manual offers require verified v11.
+                There’s no in-app upgrade. See the{" "}
+                <a className="underline underline-offset-2" target="_blank" rel="noopener noreferrer"
+                  href={`${museGuide}#testing-the-v11-candidate`}>v11 test guide</a> for prerequisites.
+              </p>}
+          <p>
+            {taskAccessClient ? "If the option is missing, keep" : "Keep"} the original request queued
+            while you restore detector checks. Don’t resend it.{" "}
+            <a className="underline underline-offset-2" target="_blank" rel="noopener noreferrer"
+              href={`${museGuide}#when-background-checks-stop`}>Recovery options</a>
+          </p>
+        </div>
       )}
       <dl className="space-y-2 text-xs">
         {[
