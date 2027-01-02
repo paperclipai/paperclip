@@ -7,6 +7,7 @@ import { getIssueContinuationSummaryDocument, ISSUE_CONTINUATION_SUMMARY_DOCUMEN
 import { undoneRunContentCondition } from "../message-undo.js";
 import { fastResponseHistoryBody, isUuidLike } from "@paperclipai/shared";
 import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
+import { instanceSettingsService } from "../instance-settings.js";
 
 export const NATIVE_HANDOFF_MAX_BYTES = 24_000;
 const ENTRY_MAX_CHARS = 4_000;
@@ -16,7 +17,10 @@ export type HandoffEntry = { kind: string; id: string; body: string; truncated?:
 
 export function createNativeSessionHandoffLoader(input: Parameters<typeof buildNativeSessionHandoff>[0]): () => Promise<string | null> {
   let packet: Promise<string | null> | undefined;
-  return () => packet ??= buildNativeSessionHandoff(input);
+  // The block is left out unless the instance setting puts it
+  // back. The wake prompt's continuation sections carry the same history.
+  return () => packet ??= instanceSettingsService(input.db).getExperimental()
+    .then((settings) => settings.enableFreshSessionHandoff ? buildNativeSessionHandoff(input) : null);
 }
 
 function combineSavedReplies(entries: ModelFacingObject[], sources: HandoffEntry[]) {
