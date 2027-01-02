@@ -79,7 +79,7 @@ export function MuseConnectionDetails({ connection, agentId, pairing, busy, erro
     {blockedLifecycle && !offline && <p role="status" className="text-sm text-muted-foreground">{agentConnectionLifecycleGuidance(blockedLifecycle)}</p>}
     {b && <>
       <MuseConnectionChecks state={state} setupBlocked={!!blockedLifecycle} />
-      {state.ready && state.receiverContactStale && connection.agentStatus === "idle" && !b.liveAssignments &&
+      {state.ready && state.receiverContactStale && !state.receiverAsleep && connection.agentStatus === "idle" && !b.liveAssignments &&
         (taskAccessClient || b.clientVersion === "10") && (
         <div className="space-y-2 text-sm text-muted-foreground">
           {taskAccessClient

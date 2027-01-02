@@ -84,6 +84,10 @@ export type AgentConnectionSubject = MuseSubjectIdentity & (
   | { credentialSource: "legacy"; grantId?: never }
 );
 export const MUSE_MAX_BODY_BYTES = 256 * 1024;
+/** Muse shuts its computer down when idle. The paperclip-wake schedule starts
+ * it about every eight minutes, so silence up to two missed runs is normal. */
+export const MUSE_WAKE_INTERVAL_MINUTES = 8 as const;
+export const MUSE_ASLEEP_LIMIT_MS = 20 * 60_000;
 export const MUSE_TICKET_TTL_MS = 10 * 60_000;
 export const MUSE_ACCESS_TTL_MS = 15 * 60_000;
 export const MUSE_REFRESH_INACTIVITY_MS = 30 * 24 * 60 * 60_000;

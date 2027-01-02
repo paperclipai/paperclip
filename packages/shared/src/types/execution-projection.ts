@@ -75,6 +75,8 @@ export interface ExecutionProjection {
   manualPickup?: "claude_duet";
   manualPickupExpiresAt?: string;
   museDetectorOverdue?: true;
+  /** Overdue only by the time Muse normally sleeps between wake runs. */
+  museAsleep?: true;
   /** A terminal assignment expired before this provider accepted it. No action is authorized by this fact. */
   pickupExpiredFor?: "openai_dot" | "grok_bot" | "claude_duet" | "muse";
   /** Set when phase is "queued" because the agent's concurrency limit is full (cause "agent_at_capacity"). */

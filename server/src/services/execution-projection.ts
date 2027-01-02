@@ -30,7 +30,7 @@ import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
 import {
   assignmentStopFieldsSql, assignmentStopRequested, duetPickupStatesForRuns, expiredPickupProvider, type DuetPickupState,
   isTerminalOrStoppingNativePhase,
-  museDetectorCheckOverdue, museOfferGuidance, museOfferStateSql, type MuseOfferState,
+  museDetectorCheckOverdue, museProbablyAsleep, museOfferGuidance, museOfferStateSql, type MuseOfferState,
   museQueueWaitsByAgent, unacceptedExpirySql, type MuseQueueWait,
 } from "../modules/external-agents/index.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
@@ -120,6 +120,7 @@ const externalProviderLabels = {
   claude_duet: "Claude Duet",
 } as const;
 const museSilentLabel = "No recent Muse detector check";
+const museAsleepLabel = "Waiting for Muse to wake";
 type ExternalProviderWait =
   | { provider: "muse"; offeredAt?: Date; reconnecting?: false; state: MuseOfferState | "stopping"; receiverContactAt?: Date | null }
   | { provider: "openai_dot" | "grok_bot"; offeredAt?: Date; reconnecting?: false }
@@ -1018,6 +1019,11 @@ export function projectExecution(
         }
         if (!projection.cause && museDetectorCheckOverdue(receiverContactAt, now.getTime())) {
           projection.cause = "muse_receiver_wait";
+          if (museProbablyAsleep(receiverContactAt, now.getTime())) {
+            projection.museAsleep = true;
+            projection.nextAction = "Muse is probably asleep. It usually checks for work within 10 minutes. You can leave this page.";
+            return set("waiting_for_provider", museAsleepLabel);
+          }
           projection.nextAction = "Muse has not accepted this assignment. Check the connection in Runtime and the detector in Muse.";
           return set("waiting_for_provider", museSilentLabel);
         }
@@ -1090,11 +1096,15 @@ export function projectExecution(
       return set("queued", museWait === "effects" ? "Review unresolved Muse effects" : "Confirm earlier Muse worker stopped");
     }
     projection.cause = "muse_receiver_wait";
-    if (museWait === "silent") projection.museDetectorOverdue = true;
-    projection.nextAction = museWait === "silent"
+    if (museWait === "silent" || museWait === "asleep") projection.museDetectorOverdue = true;
+    if (museWait === "asleep") projection.museAsleep = true;
+    projection.nextAction = museWait === "asleep"
+      ? "Muse is probably asleep. It usually checks for work within 10 minutes. Your request is queued, and you can leave this page."
+      : museWait === "silent"
       ? "Paperclip hasn’t offered this request to Muse. Check the background detector’s last run and errors in Muse."
       : "Check the Muse connection on the agent's Runtime page. Paperclip keeps this run queued.";
-    return set("queued", museWait === "silent" ? museSilentLabel : "Waiting for Muse connection");
+    return set("queued", museWait === "asleep" ? museAsleepLabel
+      : museWait === "silent" ? museSilentLabel : "Waiting for Muse connection");
   }
   if (run.status === "queued" && !run.startedAt && agentQueue) {
     projection.cause = "agent_at_capacity";

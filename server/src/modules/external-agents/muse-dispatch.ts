@@ -1,6 +1,6 @@
 import { agents, externalAgentHolds as holds, heartbeatRuns, museAgentBindings as bindings,
   museMailboxItems, museRunnerAssignments as assignments, type Db } from "@paperclipai/db";
-import { aiConnectionRouterBindingSchema } from "@paperclipai/shared";
+import { aiConnectionRouterBindingSchema, MUSE_ASLEEP_LIMIT_MS } from "@paperclipai/shared";
 import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, notExists, or, sql } from "drizzle-orm";
 import { inUuidArray, isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
 import { notifyQueuedRunDispatch } from "../../services/run-dispatch-notifications.js";
@@ -48,7 +48,13 @@ export function museDetectorCheckOverdue(contact: Date | null | undefined, now: 
   return !!contact && now - contact.getTime() > silenceLimitMs;
 }
 
-export type MuseQueueWait = "receiver" | "silent" | "worker" | "effects";
+/** Overdue by minutes means Muse's computer is probably asleep between wake
+ * runs. Longer silence suggests the detector or its wake schedule is broken. */
+export function museProbablyAsleep(contact: Date | null | undefined, now: number) {
+  return museDetectorCheckOverdue(contact, now) && now - contact!.getTime() <= MUSE_ASLEEP_LIMIT_MS;
+}
+
+export type MuseQueueWait = "receiver" | "asleep" | "silent" | "worker" | "effects";
 
 export async function museQueueWaitsByAgent(
   db: Pick<Db, "select">,
@@ -68,7 +74,7 @@ export async function museQueueWaitsByAgent(
   if (!bindingByAgent.size) return waits;
   const rows = await db.select({
     id: bindings.id, agentId: bindings.agentId, holdId: holds.id, effectsUnknown: holds.nativeEffectsUnknown,
-    status: bindings.status,
+    status: bindings.status, contactAt: bindings.receiverContactAt,
   }).from(bindings).leftJoin(holds, museStopHold()).where(and(
     eq(bindings.companyId, companyId), inUuidArray(bindings.id, [...new Set(bindingByAgent.values())]),
     waitingForMuse(now.getTime()),
@@ -76,7 +82,8 @@ export async function museQueueWaitsByAgent(
   for (const row of rows) {
     if (bindingByAgent.get(row.agentId) !== row.id || waits.get(row.agentId) === "effects") continue;
     waits.set(row.agentId, row.effectsUnknown ? "effects" : row.holdId ? "worker"
-      : row.status === "ready" ? "silent" : "receiver");
+      : row.status !== "ready" ? "receiver"
+      : museProbablyAsleep(row.contactAt, now.getTime()) ? "asleep" : "silent");
   }
   return waits;
 }

@@ -123,18 +123,23 @@ describe("Muse connection settings", () => {
     });
   }
 
-  it("explains original Todo and chat offers on v11 and safe recovery on v10 after 341 seconds without contact", async () => {
+  it("explains original Todo and chat offers on v11 and safe recovery on v10 after 25 minutes without contact", async () => {
     expect(host.textContent).not.toContain("request or safety notice");
     const binding = {
       ...snapshot.binding!, status: "ready", credentialState: "active",
-      lastReceiverContactAt: new Date(Date.now() - 341_000).toISOString(),
+      lastReceiverContactAt: new Date(Date.now() - 25 * 60_000).toISOString(),
       cleanup: { ...snapshot.binding!.cleanup, pending: false, attestationEligible: false },
     } satisfies NonNullable<MuseConnection["binding"]>;
     connection.mockResolvedValue({ ...snapshot, agentStatus: "idle", binding });
-    await act(async () => button("Refresh").click());
-    await vi.waitFor(() => expect(host.textContent).toContain("Queued requests stay in Paperclip"));
-    expect(host.textContent).toContain("last run");
     const recovery = () => host.querySelector<HTMLAnchorElement>('a[href$="#when-background-checks-stop"]');
+    connection.mockResolvedValueOnce({ ...snapshot, agentStatus: "idle",
+      binding: { ...binding, lastReceiverContactAt: new Date(Date.now() - 341_000).toISOString() } });
+    await act(async () => button("Refresh").click());
+    await vi.waitFor(() => expect(host.textContent).toContain("Muse is probably asleep"));
+    expect(recovery()).toBeNull();
+    await act(async () => button("Refresh").click());
+    await vi.waitFor(() => expect(host.textContent).toContain("last run"));
+    expect(host.textContent).toContain("Queued requests stay in Paperclip");
     expect(host.textContent).toContain("company owner who connected Muse");
     expect(host.textContent).toContain("Offer task in Muse on the queued Todo");
     expect(host.textContent).toContain("when they created it");
@@ -178,7 +183,7 @@ describe("Muse connection settings", () => {
     };
     const binding: NonNullable<MuseConnection["binding"]> = {
       ...snapshot.binding!, status: "ready", credentialState: "active",
-      lastReceiverContactAt: new Date(Date.now() - 686_000).toISOString(), liveAssignments: 1,
+      lastReceiverContactAt: new Date(Date.now() - 25 * 60_000).toISOString(), liveAssignments: 1,
       cleanup: { ...snapshot.binding!.cleanup, pending: false, attestationEligible: false },
       stop: { status: "worker_reported", nativeEffectsUnknown: true, boundary, bindingRevision: 2 },
     };

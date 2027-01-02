@@ -3231,6 +3231,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const stoppingTail = !!liveRun && liveRun.id === stoppingRunId;
   const musePickupClosed = waitingForProvider
     && (liveRun?.execution?.cause === "muse_offer_expiring" || liveRun?.execution?.cause === "muse_claimed");
+  const museAsleepHint = "Muse is probably asleep. It usually checks for work within 10 minutes. No need to resend.";
   const delayedExternalPickup = waitingForProvider && !!externalProvider && !musePickupClosed;
   const musePause = musePickupPauseReason(liveRun?.execution?.cause);
   const workingGrok = externalProvider === "grok_bot" && tailStatus === "running" && liveRun?.execution?.phase === "working";
@@ -3260,7 +3261,9 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
         )}
         {queuedMuseConnection && liveRun?.execution?.cause === "muse_receiver_wait" && (
           <span className="text-xs text-muted-foreground">
-            Paperclip hasn’t offered this request to Muse yet. Check the connection for details.
+            {liveRun.execution.museAsleep
+              ? museAsleepHint
+              : "Paperclip hasn’t offered this request to Muse yet. Check the connection for details."}
           </span>
         )}
         {queuedMuseConnection && liveRun?.execution?.cause === "muse_receiver_wait" && liveRun.execution.museDetectorOverdue
@@ -3274,7 +3277,10 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
             agentStatus={tailAgent.status} agentUpdatedAtMs={toMs(tailAgent.updatedAt)}
             issueUpdatedAtMs={toMs(props.issueUpdatedAt)} conversationMode={conversationMode} />
         )}
-        {externalProvider === "muse" && delayedExternalPickup && !stoppingTail && (
+        {externalProvider === "muse" && delayedExternalPickup && !stoppingTail && liveRun?.execution?.museAsleep && (
+          <span className="text-xs text-muted-foreground">{museAsleepHint}</span>
+        )}
+        {externalProvider === "muse" && delayedExternalPickup && !stoppingTail && !liveRun?.execution?.museAsleep && (
           <span className="text-xs text-muted-foreground">
             {musePause === "held" ? "Check the notice in " : musePause === "presented"
               ? "Paperclip can’t confirm delivery. Don’t repeat pickup. Check "

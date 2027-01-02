@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { MUSE_ASSET_VERSION, type MUSE_ASSET_VERSIONS } from "@paperclipai/shared";
+import { MUSE_ASSET_VERSION, MUSE_WAKE_INTERVAL_MINUTES, type MUSE_ASSET_VERSIONS } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { resolveLiveOrigin, type LiveOrigin } from "./live-origin.js";
 import { buildFreshMuseInstallation } from "./muse-fresh-install.js";
@@ -23,6 +23,13 @@ export function musePublicOrigin(value?: LiveOrigin<string | undefined>) {
   catch {throw unprocessable("Configure a stable public HTTPS Paperclip hostname before connecting Muse.");}
 }
 export interface MuseDelegationScope { companyId:string;companyName:string;agentId:string;agentName:string; }
+/** Muse shuts its computer down when idle, which stops the detector hook. A
+ * native scheduled task starts it again. Every detector on the account resumes
+ * with the computer, so one schedule covers all Paperclip connections. */
+const museWakeScheduleStep = `Muse's computer shuts down when idle, and the detector stops with it. One scheduled task named paperclip-wake starts the computer so the detector can check again. List the existing scheduled tasks first. If paperclip-wake already exists and is enabled, keep it unchanged, because one schedule covers every Paperclip connection in this Muse.
+
+Only if it does not exist, tell the user that it runs about ${24 * 60 / MUSE_WAKE_INTERVAL_MINUTES} times a day, that each run uses a short Muse turn, and that runs count toward Muse's daily scheduled-run limit, which is shared with their other scheduled tasks. Ask them to agree. Then create one scheduled task named paperclip-wake, every ${MUSE_WAKE_INTERVAL_MINUTES} minutes, with no chat message and only this instruction: "Start, do nothing, and send no message." It must never run a Paperclip command, read tasks or carry credentials. If Muse refuses that interval, use the shortest one it accepts and tell the user. Never remove or change their other scheduled tasks to make room. List scheduled tasks again and confirm exactly one paperclip-wake. If the user declines or creation fails, continue setup and tell them that work sent while Muse is idle can wait for hours. When disconnecting, remove paperclip-wake only if no other enabled Paperclip detector remains.`;
+
 function museSetupConsent(base: string, ticket: string, bindingId: string, scope: MuseDelegationScope) {
   const hostname = new URL(base).hostname;
   const provider="paperclip-muse-"+bindingId,oauth=base+"/api/muse/v1/oauth";
@@ -64,6 +71,8 @@ Only after that authenticated read succeeds, verify that ~/hooks/scripts/papercl
 Only if none exists, register once with no arguments and five-second checks. Use hooks.add script_path with the exact expanded path when supported. If hooks.add accepts only inline script, supply just the verified two-line public wrapper verbatim, including its trailing newline. Never inline the detector or credentials.
 
 Call hooks.list({include_disabled: true}) again even if the response was lost. Verify a single matching registration, enabled with no arguments and a cadence of exactly five seconds. Require the original path or a numbered managed copy in that directory such as paperclip-muse-${bindingId}-2.sh. Verify the same SHA-256, owner, regular file, one hard link and no symlinks. Leave managed permissions alone. Retain the hook ID and actual absolute registered path including any numeric suffix for cleanup. If any check fails or registration is uncertain, stop and report it without adding another hook. The detector reads only public receiver.json and sends X-Paperclip-Muse-Binding, never a credential. The approved configure helper persists the verified instructions and exact standing delegation at ~/workspace/skills/paperclip-muse-${bindingId}/SKILL.md, discoverable with muse.skill_search in fresh conversations without registration. Verify that skill names the exact company, agent and binding above; never put the pairing ticket, credentials, task text or surrogate headers in the skill. After authenticated status, verify its recorded generation and scoped identity before continuing.
+
+${museWakeScheduleStep}
 
 End the installation turn. A subsequent independent detector wake must read and confirm Paperclip's authenticated readiness challenge; never confirm it inline during setup. On later wakes start with the installed pickup command using --brief. A single current offer can arrive with the mailbox. For a routine text answer to the pairing operator, follow the installed client's top-level directReply guide when present. For all other work, controls, approvals and recovery follow the paired skill. A signal grants no task content or execution authority. Stop uses exact boundaries and independent uncertainty holds. Disconnect globally revokes OAuth access immediately; post-revocation cleanup is unsupported/unconfirmed and requires truthful operator review. Usage and cost remain unavailable.`;
 }

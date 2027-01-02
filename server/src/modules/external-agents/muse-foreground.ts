@@ -191,7 +191,7 @@ async function checkWaiting(db: Db, verified: Verified, run: Run, lock = false) 
       (run.nativeIssueId && run.nativeIssueId !== issueId) || assignmentStopRequested(run.resultJson) ||
       issue.checkoutRunId || parseIssueExecutionState(issue.executionState)?.status === "pending" ||
       (issue.executionRunId !== null && issue.executionRunId !== run.id) || agent.status !== "idle" ||
-      (await museQueueWaitsByAgent(db, companyId, [agent], new Date())).get(agentId) !== "silent") throw unavailable();
+      !["asleep", "silent"].includes((await museQueueWaitsByAgent(db, companyId, [agent], new Date())).get(agentId) ?? "")) throw unavailable();
   const [wake, extra] = await db.select().from(wakes).where(and(eq(wakes.companyId, companyId), eq(wakes.runId, run.id))).limit(2);
   if (!wake || extra || wake.id !== run.wakeupRequestId || wake.agentId !== agentId || wake.status !== "queued" ||
       wake.claimedAt || wake.finishedAt || wake.requestedByActorType !== "user" || wake.requestedByActorId !== operatorId ||
