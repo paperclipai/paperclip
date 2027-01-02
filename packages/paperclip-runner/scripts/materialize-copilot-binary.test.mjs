@@ -15,13 +15,13 @@ async function fixture(version = "1.0.88") {
   return fs.realpathSync(root);
 }
 test("pins every requested platform and rejects unqualified platforms", () => {
-  assert.deepEqual(Object.keys(COPILOT_DISTRIBUTIONS), ["darwin-arm64", "darwin-x64", "linux-x64"]);
+  assert.deepEqual(Object.keys(COPILOT_DISTRIBUTIONS), ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]);
   for (const [key, value] of Object.entries(COPILOT_DISTRIBUTIONS)) {
     assert.match(value.executableDigest, /^[a-f0-9]{64}$/);
     assert.match(value.archiveIntegrity, /^sha512-/);
     assert.equal(resolveCopilotDistribution(...key.split("-")), value);
   }
-  assert.throws(() => resolveCopilotDistribution("linux", "arm64"), /not pinned/);
+  assert.throws(() => resolveCopilotDistribution("win32", "arm64"), /not pinned/);
 });
 test("refuses a different version before opening or executing the binary", async () => {
   const packageRoot = await fixture("1.0.89");

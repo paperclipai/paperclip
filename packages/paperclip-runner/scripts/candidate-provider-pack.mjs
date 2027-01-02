@@ -33,7 +33,7 @@ export function providerPackProviders(platform, architecture, candidates) {
   if (candidates.includes("antigravity") && !antigravitySupported) {
     throw new Error(`Antigravity provider-pack assets are built only for ${ANTIGRAVITY_PACK_TARGETS.join(", ")}`);
   }
-  return [...new Set([...(nativeSupported ? ["pi", "cursor", "copilot"] : []), ...(releasedKimi() && kimiSupported ? ["kimi"] : []),
+  return [...new Set([...(nativeSupported ? ["pi", "cursor", "copilot"] : target === "linux-arm64" ? ["copilot"] : []), ...(releasedKimi() && kimiSupported ? ["kimi"] : []),
     ...(releasedAntigravity() && antigravitySupported ? ["antigravity"] : []), ...candidates])];
 }
 

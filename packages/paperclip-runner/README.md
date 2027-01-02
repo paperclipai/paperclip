@@ -1032,7 +1032,10 @@ Linux provider-pack producers run on the corresponding native Linux target and
 retain `provider-pack.json` with a relocatable `provider-pack.tar.gz`. Release
 assembly binds both identities to the same source as its four daemons. The
 historical `remoteProviderPack` field remains the Linux x64 identity. Linux
-ARM64 packs do not qualify Pi, Cursor or Copilot on that target.
+ARM64 packs include the pinned Copilot distribution. Pi and Cursor remain
+outside the ARM64 pack. Copilot ARM64 package installation and offline ACP
+initialization have been tested; authenticated model and tool-policy
+qualification is still required.
 
 For an installed SSH host, install the same release producer's pack at
 `$HOME/.local/share/paperclip-runner/provider-pack` or

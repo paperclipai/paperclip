@@ -67,11 +67,15 @@ test("a relocated copy of the provider inputs computes the same attestations", a
 });
 
 test("the attestations bind no Paperclip source beyond the Grok launcher", async () => {
-  for (const agent of ["copilot", "pi", "kimi"]) {
+  const expectedPlatforms = {
+    copilot: ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"],
+    pi: ["darwin-arm64", "darwin-x64", "linux-x64"],
+    kimi: ["darwin-arm64", "linux-x64"],
+  };
+  for (const [agent, platforms] of Object.entries(expectedPlatforms)) {
     const { declaration } = await acpxReleaseAttestation(agent, packageRoot);
     assert.deepEqual(Object.keys(declaration).filter(key => /source/iu.test(key)), [], agent);
-    assert.deepEqual(Object.keys(declaration.closure).sort(), agent === "kimi"
-      ? ["darwin-arm64", "linux-x64"] : ["darwin-arm64", "darwin-x64", "linux-x64"]);
+    assert.deepEqual(Object.keys(declaration.closure).sort(), platforms, agent);
   }
 });
 

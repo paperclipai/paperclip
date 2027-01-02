@@ -26,7 +26,7 @@ export function writePortableCopilotShims(packRoot) {
   const nodeModules = realpathSync(join(packRoot, "node_modules"));
   // Optional platform packages expose native .bin entries. Rewrite only the
   // installed entries, and resolve their pinned executable without running it.
-  for (const platform of ["darwin-arm64", "darwin-x64", "linux-x64"]) {
+  for (const platform of ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]) {
     const name = `copilot-${platform}`;
     if (!existsSync(join(packRoot, "node_modules", ".bin", name))) continue;
     const executable = realpathSync(packRequire.resolve(`@github/${name}`));
