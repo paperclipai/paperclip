@@ -1020,6 +1020,12 @@ describe("secret-shaped env var names and tokens", () => {
     expect(out).not.toContain(openaiKey);
   });
 
+  it("redacts a bare github_pat_ fine-grained token from unstructured text", () => {
+    const result = redactSensitiveText(githubPat);
+    expect(result).not.toContain(githubPat);
+    expect(result).toBe(REDACTED_EVENT_VALUE);
+  });
+
   it("redacts thousands of distinct credential-shaped keys in linear time", () => {
     const env: Record<string, unknown> = {};
     const prefix = ["xoxb", "1234567890"].join("-");
