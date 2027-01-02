@@ -4261,13 +4261,23 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #setTaskMonitor(value: Record<string, unknown>, receiptOnly = false): Promise<unknown> {
-    const input = setTaskMonitorSchema.parse(value);
+    const external = !receiptOnly && (this.binding.dotRuntime || this.binding.museRuntime);
+    const invalid = (message: string) => ({ outcome: "failed", code: "invalid_task_monitor", message });
+    const parsed = setTaskMonitorSchema.safeParse(value);
+    if (!parsed.success) {
+      if (!external) throw parsed.error;
+      return invalid(parsed.error.issues.some(({ path }) => path[1] === "nextCheckAt" || path[1] === "timeoutAt")
+        ? "Use UTC timestamps ending in Z for monitor.nextCheckAt and monitor.timeoutAt."
+        : "Check the set_task_monitor schema, including the idempotency key and monitor notes.");
+    }
+    const input = parsed.data;
     if (input.monitor?.externalRef) input.monitor.externalRef = redactIssueMonitorExternalRef(input.monitor.externalRef);
     const targetId = input.taskId ?? this.binding.issueId;
     let publication: Parameters<typeof publishActivity>[0] | null = null;
     let replayed = false;
     let replayStatus: string | null = null;
     let replayMonitor: ReturnType<typeof summarizeIssueMonitor> | null = null;
+    let ineligibleStatusError: HttpError | undefined;
     const authorizeTarget = async (tx: Db, context: { run: typeof heartbeatRuns.$inferSelect; actor: typeof agents.$inferSelect }) => {
       // A second owned task may itself be writing another task: fail on lock
       // contention instead of taking opposite issue/run locks and deadlocking.
@@ -4305,12 +4315,12 @@ export class PaperclipRunnerToolAuthority {
         && (!input.monitor || await issueWithinResolvedLowTrustBoundary({ db: tx, boundary: taskTrust.boundary, issue: target }));
       await assertCanManageIssueMonitor(access, { actor }, target.companyId, target.assigneeAgentId, true,
         wakeKeepsTrust ? { monitor: input.monitor, existing: normalizeIssueExecutionPolicy(target.executionPolicy)?.monitor ?? null } : undefined);
-      if (target.assigneeAgentId !== this.binding.agentId || target.assigneeUserId ||
-          !["in_progress", "in_review"].includes(target.status)) {
+      if (target.assigneeAgentId !== this.binding.agentId || target.assigneeUserId) {
         throw forbidden("Monitors require an in-progress or in-review task assigned to this agent");
       }
       return { target, actor };
     };
+    let scheduleError: HttpError | undefined;
     const result = await this.#withMutationReceipt("set_task_monitor", input.idempotencyKey, input, async (tx, context) => {
       const { target, actor } = await authorizeTarget(tx, context);
       // The task lock also serializes retries after a new run resumes the task.
@@ -4332,8 +4342,18 @@ export class PaperclipRunnerToolAuthority {
         replayMonitor = summarizeIssueMonitor(target, normalizeIssueExecutionPolicy(target.executionPolicy));
         return { taskId: target.id, status: target.status, monitor: replayMonitor };
       }
+      if (!["in_progress", "in_review"].includes(target.status)) {
+        ineligibleStatusError = forbidden("Monitors require an in-progress or in-review task assigned to this agent");
+        throw ineligibleStatusError;
+      }
+      let patch;
+      try {
+        patch = prepareIssueMonitorUpdate(target, input.monitor, actor);
+      } catch (error) {
+        if (error instanceof HttpError && error.status === 422) scheduleError = error;
+        throw error;
+      }
       await notifyIssueAttentionRetentionWork(tx, { companyId: this.binding.companyId, issueId: target.id });
-      const patch = prepareIssueMonitorUpdate(target, input.monitor, actor);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       const [updated] = await tx.update(issues).set({ ...patch, updatedAt: new Date() })
         .where(and(eq(issues.id, target.id), eq(issues.companyId, this.binding.companyId))).returning();
@@ -4355,7 +4375,13 @@ export class PaperclipRunnerToolAuthority {
       replayed = true;
       replayStatus = target.status;
       replayMonitor = summarizeIssueMonitor(target, normalizeIssueExecutionPolicy(target.executionPolicy));
-    } });
+    } }).catch((error: unknown) => {
+      if (external && ineligibleStatusError && error === ineligibleStatusError) {
+        return { outcome: "failed", code: "task_monitor_target_ineligible", retryable: false, message: ineligibleStatusError.message };
+      }
+      if (!external || !scheduleError || error !== scheduleError) throw error;
+      return invalid(scheduleError.message);
+    });
     if (result === undefined) return undefined;
     if (publication) publishActivity(publication);
     return { ...record(result), ...(replayed ? { status: replayStatus, monitor: replayMonitor } : {}), replayed };
