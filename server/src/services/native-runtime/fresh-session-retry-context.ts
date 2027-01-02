@@ -3,7 +3,7 @@ import { extractWakeCommentIds } from "../../modules/run-dispatch/index.js";
 import { boundExternalChatProvider } from "./external-chat-provider.js";
 
 const CONSUMED_WAKE_INPUT_KEYS = [
-  "explicitUserContinuation", "wakeCommentId", "wakeCommentIds", "commentId",
+  "chatFailedRunRetry", "explicitUserContinuation", "wakeCommentId", "wakeCommentIds", "commentId",
   "commentIds", "latestCommentId", "resumeIntent", "followUpRequested",
   "paperclipWake", "paperclipWakeComment", ...RENDERED_TASK_MARKDOWN_KEYS, "paperclipTurnContext",
 ] as const;

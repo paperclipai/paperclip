@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import type { Db } from "@paperclipai/db";
+import { authorizeFailedChatRunRetryWake, FailedChatRunRetryAuthorizationError } from "../durable-chat-wakeup.js";
 import { freshSessionRetryContext } from "./fresh-session-retry-context.js";
 
 const consumed = {
@@ -8,6 +10,21 @@ const consumed = {
 };
 
 describe("freshSessionRetryContext", () => {
+  it("does not pass the user retry selector to a new system wake", async () => {
+    const original = {
+      chatFailedRunRetry: { version: 1, actionId: "action", failedRunId: "failed" },
+      taskRetryRequestId: "request", source: "chat:github", chatConversationId: "conversation", ...consumed,
+    };
+    const next = freshSessionRetryContext(original);
+    expect(next).not.toHaveProperty("chatFailedRunRetry");
+    expect(next).toMatchObject({ taskRetryRequestId: "request", wakeCommentIds: ["c1", "c2"] });
+    const db = {} as Db;
+    const wake = { phase: "execution", companyId: "company", agentId: "agent", issueId: "issue", wakeupRequestId: null } as const;
+    await expect(authorizeFailedChatRunRetryWake(db, db, { ...wake, contextSnapshot: next })).resolves.toBe(false);
+    await expect(authorizeFailedChatRunRetryWake(db, db, { ...wake, contextSnapshot: original }))
+      .rejects.toBeInstanceOf(FailedChatRunRetryAuthorizationError);
+  });
+
   it("drops consumed wake input from an ordinary task run", () => {
     const context = freshSessionRetryContext({ issueId: "issue", source: "issue.comment", paperclipHarnessCheckedOut: true, ...consumed });
     expect(context).toEqual({ issueId: "issue", source: "issue.comment", paperclipHarnessCheckedOut: true });
