@@ -297,6 +297,55 @@ and cached expiry timestamps are advanced explicitly, so no real-time wait is
 needed. The standalone controls prove that omitting offline scope or consent
 creates an access-only grant that loses MCP access after expiry.
 
+## Response size limit
+
+The tool gateway rejects a response from a remote MCP server that is larger
+than the remote MCP response size limit. The call fails with
+`mcp_remote_response_too_large`, and the error names the limit in bytes. The
+gateway does not cut the response short. The limit is 1,000,000 bytes by
+default.
+
+An instance admin can change the limit in **Instance settings > General >
+Remote MCP response size limit** or with
+`PATCH /api/instance/settings/general` and `maxRemoteMcpResponseBytes`. The
+value is a whole number of bytes from 262,144 (256 KiB) to 10,000,000. The
+setting applies to all companies on the instance. Companies cannot change it
+for their own connections. A hosting operator can set a default or hide the
+setting; see
+[Operator setting defaults](../../docs/deploy/environment-variables.md#operator-setting-defaults).
+
+The limit applies to:
+
+- `tools/call` responses, as JSON or as one event-stream message;
+- results that the gateway collects for a long-running MCP task;
+- Google Workspace results over REST, which use the limit less the JSON-RPC
+  and event-stream framing, so that REST and MCP deliver the same results;
+- Cognee Cloud responses.
+
+HTTP error bodies and other MCP methods, such as `resources/read` and
+`prompts/get`, keep their own limits.
+
+Before you raise the limit, try a smaller page size, a narrower query or fewer
+fields. Raise the limit only for a tool that cannot page or filter its
+results, for example a view that returns every ticket in one response. A
+higher limit has these costs:
+
+- **Memory and CPU.** The gateway reads the whole response into memory, then
+  parses, redacts and screens it. One call can use 10 to 20 times the limit
+  for a short time, and each concurrent call adds to that.
+- **Tokens and cost.** 1,000,000 bytes of JSON is roughly 250,000 tokens. The
+  agent runner saves a large result as an artifact that the agent reads in
+  parts, and each part that the agent reads uses tokens.
+- **Timeouts.** One deadline covers the request and the full response. A large
+  response reaches `tool_timeout` sooner.
+- **Prompt injection screening.** The model-based check is skipped when its
+  complete request exceeds 256 KiB. Only the built-in patterns check those
+  results.
+
+Recommended values: keep the default of 1 MB. Use 2 to 5 MB for a known tool
+without paging. Use 10 MB only for a short time, on a server with enough
+memory.
+
 ## Curated definitions remain optional
 
 A curated definition matching a pasted endpoint is offered as a branded

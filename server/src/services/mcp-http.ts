@@ -793,8 +793,47 @@ export async function readMcpHttpResponse(
     }), requestId, options);
   }
   const decoder = new TextDecoder();
-  let buffer = "";
+  let body = "";
   let bytes = 0;
+  const pending: string[] = [];
+  let pendingBytes = 0;
+  let pendingEndsWithNewline = false;
+  let carriedReturn = false;
+  const append = (text: string) => {
+    if (!text) return;
+    pending.push(text);
+    pendingBytes += Buffer.byteLength(text, "utf8");
+    pendingEndsWithNewline = text.endsWith("\n");
+  };
+  const takePending = () => {
+    const text = pending.join("");
+    pending.length = 0;
+    pendingBytes = 0;
+    pendingEndsWithNewline = false;
+    return text;
+  };
+  const normalizeLineEnds = (chunk: string, final: boolean) => {
+    let text = carriedReturn ? `\r${chunk}` : chunk;
+    carriedReturn = !final && text.endsWith("\r");
+    if (carriedReturn) text = text.slice(0, -1);
+    return text.replace(/\r\n/g, "\n");
+  };
+  const completeEvents = (text: string): string[] => {
+    const events: string[] = [];
+    let from = 0;
+    if (pendingEndsWithNewline && text.startsWith("\n")) {
+      events.push(takePending().slice(0, -1));
+      from = 1;
+    }
+    let boundary: number;
+    while ((boundary = text.indexOf("\n\n", from)) >= 0) {
+      append(text.slice(from, boundary));
+      events.push(takePending());
+      from = boundary + 2;
+    }
+    append(text.slice(from));
+    return events;
+  };
   const parse = (text: string): unknown => {
     try { return JSON.parse(text); }
     catch { throw new McpHttpResponseError("invalid_json", "MCP response contained invalid JSON"); }
@@ -830,22 +869,20 @@ export async function readMcpHttpResponse(
       // caller asks for a per-message bound (see limitPerMessage).
       const perMessage = isStream && options.limitPerMessage === true;
       if (!perMessage && bytes > maxBytes) throw new McpHttpResponseError("too_large", "MCP response exceeded the size limit");
-      buffer += decoder.decode(value, { stream: !done });
+      const text = decoder.decode(value, { stream: !done });
       if (isStream) {
-        // Normalize CRLF after concatenating chunks, including split CR/LF pairs.
-        buffer = buffer.replace(/\r\n/g, "\n");
-        let boundary: number;
-        while ((boundary = buffer.indexOf("\n\n")) >= 0) {
-          if (perMessage && Buffer.byteLength(buffer.slice(0, boundary), "utf8") > maxBytes) throw new McpHttpResponseError("too_large", "MCP response exceeded the size limit");
-          const result = await event(buffer.slice(0, boundary));
-          buffer = buffer.slice(boundary + 2);
+        for (const message of completeEvents(normalizeLineEnds(text, done))) {
+          if (perMessage && Buffer.byteLength(message, "utf8") > maxBytes) throw new McpHttpResponseError("too_large", "MCP response exceeded the size limit");
+          const result = await event(message);
           if (result !== undefined) return result;
         }
-        if (perMessage && Buffer.byteLength(buffer, "utf8") > maxBytes) throw new McpHttpResponseError("too_large", "MCP response exceeded the size limit");
+        if (perMessage && pendingBytes > maxBytes) throw new McpHttpResponseError("too_large", "MCP response exceeded the size limit");
+      } else {
+        body += text;
       }
       if (done) break;
     }
-    const result = isStream ? await event(buffer) : await inspect(parse(buffer));
+    const result = isStream ? await event(takePending()) : await inspect(parse(body));
     if (result !== undefined) return result;
     throw new McpHttpResponseError("malformed_response", "MCP response did not contain the requested message ID");
   } finally {

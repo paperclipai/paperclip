@@ -314,11 +314,11 @@ limit, since larger content could never fit.
 caller passes no limit (tests, or `createGoogleWorkspaceRestServer` without the
 option). This folder does not know Paperclip's limits.
 
-The gateway passes `GOOGLE_WORKSPACE_REST_MAX_RESULT_BYTES` from
+The gateway passes `googleWorkspaceRestMaxResultBytes()` from
 `server/src/services/tool-gateway.ts`: the gateway's limit on a response from a
-remote MCP server (`MAX_REMOTE_MCP_RESPONSE_BYTES`, 1,000,000 bytes) less the
-JSON-RPC and event-stream framing around the result, so 999,885 bytes. A
-result Google's own MCP server could deliver through the gateway is also
+remote MCP server (the `maxRemoteMcpResponseBytes` instance setting, 1,000,000
+bytes by default) less the JSON-RPC and event-stream framing around the
+result, so 999,885 bytes by default. A result Google's own MCP server could deliver through the gateway is also
 delivered over REST, and the reverse. The gateway wraps the result for the
 agent and repeats the payload, so the delivered result is up to twice as large
 (measured 1.50 times for a plain-text email). The agent runner saves a
@@ -1301,7 +1301,7 @@ only on a new decision.
 3. Delete `server/src/services/google-workspace-rest-dispatch.ts` and its
    test, and the two call sites: the `paperclip_rest` branch in
    `executeRemoteHttpTool` (`server/src/services/tool-gateway.ts`), with
-   `GOOGLE_WORKSPACE_REST_MAX_RESULT_BYTES` there, and
+   `googleWorkspaceRestMaxResultBytes` there, and
    `googleWorkspaceRestTools` in
    `server/src/services/tool-access/catalog/discovery.ts`. Delete
    `server/src/__tests__/google-workspace-rest-transport.test.ts`.

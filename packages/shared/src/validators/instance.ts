@@ -5,6 +5,9 @@ import {
   WEEKLY_RETENTION_PRESETS,
   MONTHLY_RETENTION_PRESETS,
   DEFAULT_BACKUP_RETENTION,
+  DEFAULT_REMOTE_MCP_RESPONSE_MAX_BYTES,
+  MIN_REMOTE_MCP_RESPONSE_MAX_BYTES,
+  MAX_REMOTE_MCP_RESPONSE_MAX_BYTES,
 } from "../types/instance.js";
 import { feedbackDataSharingPreferenceSchema } from "./feedback.js";
 import { shapeWithoutDefaults } from "./partial.js";
@@ -22,12 +25,19 @@ export const backupRetentionPolicySchema = z.object({
   monthlyMonths: presetSchema(MONTHLY_RETENTION_PRESETS, "monthlyMonths").default(DEFAULT_BACKUP_RETENTION.monthlyMonths),
 });
 
+export const remoteMcpResponseMaxBytesSchema = z
+  .number()
+  .int()
+  .min(MIN_REMOTE_MCP_RESPONSE_MAX_BYTES)
+  .max(MAX_REMOTE_MCP_RESPONSE_MAX_BYTES);
+
 export const instanceGeneralSettingsSchema = z.object({
   censorUsernameInLogs: z.boolean().default(false),
   feedbackDataSharingPreference: feedbackDataSharingPreferenceSchema.default(
     DEFAULT_FEEDBACK_DATA_SHARING_PREFERENCE,
   ),
   backupRetention: backupRetentionPolicySchema.default(DEFAULT_BACKUP_RETENTION),
+  maxRemoteMcpResponseBytes: remoteMcpResponseMaxBytesSchema.default(DEFAULT_REMOTE_MCP_RESPONSE_MAX_BYTES),
   // Execution policy. Absent/"any" = unrestricted; "kubernetes" forces the
   // Kubernetes sandbox provider and denies local/ssh execution (cloud_tenant).
   executionMode: z.enum(["kubernetes", "any"]).optional(),

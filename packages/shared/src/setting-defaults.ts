@@ -1,4 +1,7 @@
-import { instanceGeneralSettingsSchema } from "./validators/instance.js";
+import {
+  instanceGeneralSettingsSchema,
+  patchInstanceGeneralSettingsSchema,
+} from "./validators/instance.js";
 import type { InstanceGeneralSettings } from "./types/instance.js";
 
 /**
@@ -30,6 +33,7 @@ export const SETTING_DEFAULTS_ENV_KEY = "PAPERCLIP_SETTING_DEFAULTS";
 /** Instance → General fields whose schema default an operator may replace. */
 export const DEFAULTABLE_GENERAL_SETTINGS = [
   "feedbackDataSharingPreference",
+  "maxRemoteMcpResponseBytes",
 ] as const;
 
 export type DefaultableGeneralSetting = (typeof DEFAULTABLE_GENERAL_SETTINGS)[number];
@@ -45,13 +49,12 @@ export interface ParsedSettingDefaults {
   unknown: string[];
 }
 
-const defaultableFieldsSchema = instanceGeneralSettingsSchema
+const defaultableFieldsSchema = patchInstanceGeneralSettingsSchema
   .pick(
     Object.fromEntries(DEFAULTABLE_GENERAL_SETTINGS.map((key) => [key, true])) as {
       [K in DefaultableGeneralSetting]: true;
     },
-  )
-  .partial();
+  );
 
 /** The all-schema-defaults view used to decide whether a value was chosen. */
 const schemaDefaults: InstanceGeneralSettings = instanceGeneralSettingsSchema.parse({});
@@ -114,8 +117,7 @@ export function applyOperatorGeneralDefaults(
     const value = defaults[key];
     if (value === undefined) continue;
     if (general[key] === schemaDefaults[key] && general[key] !== value) {
-      next ??= { ...general };
-      next[key] = value;
+      next = { ...(next ?? general), [key]: value };
     }
   }
   return next ?? general;
@@ -155,8 +157,7 @@ export function stripOperatorGeneralEchoes(
       next[key] === value &&
       next[key] !== schemaDefaults[key]
     ) {
-      result ??= { ...next };
-      result[key] = schemaDefaults[key];
+      result = { ...(result ?? next), [key]: schemaDefaults[key] };
     }
   }
   return result ?? next;
