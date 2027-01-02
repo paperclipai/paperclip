@@ -90,13 +90,18 @@ type InboundEnvelopeOptions = {
   githubManualMessages: WeakMap<object, { policy: GitHubReviewPolicy; revision: number; event: "mention" | "comment" }>;
   githubAutomaticMessages: WeakMap<object, { context: GitHubReviewEventContext; revision: number; policy: GitHubReviewPolicy }>;
   githubIssueMessages: WeakMap<object, { context: GitHubIssueEventContext; revision: number; policy: GitHubReviewPolicy }>;
+  githubCommentMentionsOnlyInCode: (message: Message, botUsername: string | null) => boolean;
 };
 export function createInboundEnvelope(db: Db, options: InboundEnvelopeOptions) {
-  const { runtimeFor, sanitizeFilename, githubManualMessages, githubAutomaticMessages, githubIssueMessages } = options;
+  const { runtimeFor, sanitizeFilename, githubManualMessages, githubAutomaticMessages, githubIssueMessages, githubCommentMentionsOnlyInCode } = options;
   async function prepareInboundEnvelope(input: InboundEnvelopeInput) {
     const { endpoint, thread, message, trigger, receiptReactionSupported, recoveredProviderUrl, runtimeContext, providerUpdateId, admittedDeliveryId, suppressSetupDestinationActivation, slackSlashControl } = input;
     const githubAutomatic = endpoint.provider === "github" ? githubAutomaticMessages.get(message) : undefined;
     const githubIssue = endpoint.provider === "github" ? githubIssueMessages.get(message) : undefined;
+    const githubCodeSpanOnlyMention =
+      endpoint.provider === "github" && !githubAutomatic && !githubIssue && message.isMention === true
+        && githubCommentMentionsOnlyInCode(message, endpoint.botUsername);
+    if (githubCodeSpanOnlyMention) message.isMention = false;
     let githubManual = githubManualMessages.get(message);
     if (endpoint.provider === "github" && !githubAutomatic && !githubIssue && !githubManual) {
       const [config] = await db.select().from(chatGitHubConfigurations).where(eq(chatGitHubConfigurations.endpointId, endpoint.id));
@@ -104,7 +109,7 @@ export function createInboundEnvelope(db: Db, options: InboundEnvelopeOptions) {
         const repository = thread.channelId.replace(/^github:/, "").toLowerCase();
         const [repo] = await db.select().from(chatEndpointResources).where(and(eq(chatEndpointResources.endpointId, endpoint.id), eq(chatEndpointResources.providerResourceId, repository)));
         const repositoryId = String(repo?.metadata?.providerRepositoryId ?? "");
-        githubManual = { policy: { ...config.configuration.defaults, ...config.configuration.repositories[repositoryId] }, revision: config.revision, event: trigger === "mention" || message.isMention ? "mention" : "comment" };
+        githubManual = { policy: { ...config.configuration.defaults, ...config.configuration.repositories[repositoryId] }, revision: config.revision, event: (trigger === "mention" || message.isMention) && !githubCodeSpanOnlyMention ? "mention" : "comment" };
       }
     }
     const providerEventId = `${durableExternalThreadIdentity(thread.id)}:${message.id}`;
@@ -135,7 +140,9 @@ export function createInboundEnvelope(db: Db, options: InboundEnvelopeOptions) {
         ? "unaddressed_message"
         : telegramMentionedBot === true && trigger !== "direct_message"
           ? "mention"
-          : trigger;
+          : githubCodeSpanOnlyMention && trigger === "mention"
+            ? "unaddressed_message"
+            : trigger;
     const addressed =
       endpoint.provider === "imessage-photon" ||
       effectiveTrigger === "mention" ||
