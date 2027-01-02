@@ -1717,11 +1717,30 @@ fn starts_a_distinct_acpx_provider_turn_for_same_run_recovery() {
         .unwrap();
     assert_eq!(first.result["providerTurnId"], "provider-turn-first");
 
-    let first_events = executor.poll_events().unwrap();
+    let wait_for_completion = |executor: &mut NativeProviderCommandExecutor, turn_id: &str| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut observed = Vec::new();
+        loop {
+            let events = executor.poll_events().unwrap();
+            let count = events.len();
+            observed.extend(events);
+            // ACK each retained prefix so polling can advance to the terminal frame.
+            executor.acknowledge_events(count).unwrap();
+            if observed.iter().any(|event| {
+                event.event_type == "turn.completed"
+                    && event.payload["providerTurnId"] == turn_id
+            }) || std::time::Instant::now() >= deadline
+            {
+                return observed;
+            }
+            // Provider replies and asynchronous terminal events are separate frames.
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let first_events = wait_for_completion(&mut executor, "provider-turn-first");
     assert!(first_events
         .iter()
         .any(|event| event.event_type == "turn.completed"));
-    executor.acknowledge_events(first_events.len()).unwrap();
 
     let recovered = executor
         .execute(&command(
@@ -1737,12 +1756,11 @@ fn starts_a_distinct_acpx_provider_turn_for_same_run_recovery() {
     assert!(recovered.events.iter().any(|(event_type, _, payload)| {
         event_type == "turn.started" && payload["providerTurnId"] == "provider-turn-recovery"
     }));
-    let recovered_events = executor.poll_events().unwrap();
+    let recovered_events = wait_for_completion(&mut executor, "provider-turn-recovery");
     assert!(recovered_events.iter().any(|event| {
         event.event_type == "turn.completed"
             && event.payload["providerTurnId"] == "provider-turn-recovery"
     }));
-    executor.acknowledge_events(recovered_events.len()).unwrap();
 
     executor.shutdown().unwrap();
     fs::remove_dir_all(directory).unwrap();

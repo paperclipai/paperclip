@@ -34,7 +34,12 @@ async function fixture(agent: "codex" | "claude" = "codex", nativeSource = false
   const binary = defaultCapabilityRunnerdBinary(), sidecar = resolve(import.meta.dirname, "../../runner/target/debug/fake-acpx-sidecar");
   await mkdir(join(root, "acpx"), { mode: 0o700 }); await mkdir(join(root, "diagnostics"), { mode: 0o700 });
   await writeFile(script, "qualified fixture entry");
-  await writeFile(wrapper, `#!/bin/sh\nexec ${quote(sidecar)} --mode source-reconcile --profile-digest ${quote(QUALIFIED_ACPX_PROFILES[agent].commandDigest)} --journal ${quote(journal)} --source-fault ${quote(fault)} --spawn-owned-child${nativeSource ? " --wait-completion-feedback" : ""}\n`, { mode: 0o700 });
+  // The exact launch count below exercises run authority rotation. Declare
+  // the native fixture quiet so a valid turn-end generation restart cannot
+  // race that count after the last completed turn.
+  const backgroundTasks = join(root, "background-tasks");
+  if (nativeSource) await writeFile(backgroundTasks, "quiet snapshot-quiet");
+  await writeFile(wrapper, `#!/bin/sh\nexec ${quote(sidecar)} --mode source-reconcile --profile-digest ${quote(QUALIFIED_ACPX_PROFILES[agent].commandDigest)} --journal ${quote(journal)} --source-fault ${quote(fault)} --spawn-owned-child${nativeSource ? ` --wait-completion-feedback --background-tasks ${quote(backgroundTasks)}` : ""}\n`, { mode: 0o700 });
   let authority: DurablePrpControlPlane | null = null;
   let registrationGeneration = 0;
   const server = createServer();
