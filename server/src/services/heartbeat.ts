@@ -120,7 +120,7 @@ import {
 } from "./heartbeat/runtime-execution.js";
 import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-workspace-recovery.js";
 import { startOverdueWorkspaceRecovery } from "./workspace-recovery.js";
-import { nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
+import { hasRequiredWorkspaceRecovery, nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
 import {
   prepareAndSelectHeartbeatRuntime,
   prestartHeartbeatNativeRuntimeSelectionReads,
@@ -2355,6 +2355,7 @@ export function heartbeatService(
     // Set once the dispatch gate enters the adapter or native executor. Unlike
     // nativeDispatchStarted it also covers a gate that fails after entering.
     let dispatchGateEntered = false;
+    const preparingNativeResume = () => !!runOptions.nativeResumeClaim && !dispatchGateEntered && !nativeDispatchStarted;
     const nativeDispatchMayHaveStarted = () => nativeDispatchStarted || dispatchGateEntered || nativeOwnershipHeld
       || Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner);
     const preparationHandedOff = () => shutdownHandedOff() && !legacyAdapterEntered && !nativeDispatchStarted;
@@ -5397,6 +5398,7 @@ export function heartbeatService(
           nativeRestartRecovery: runOptions.nativeRestartRecovery,
           nativeLeaseOwner: runOptions.nativeLeaseOwner,
           nativeResumeClaim: runOptions.nativeResumeClaim,
+          preparingNativeResume: preparingNativeResume(),
           goalCheckpointSession, previousSessionDisplayId, taskSession, predecessorRetirementFallback,
         });
         // The failed run's workspace could not be proven unchanged: keep it as today.
@@ -5511,6 +5513,7 @@ export function heartbeatService(
             await runCompletion.failRunSetup({
               run, runId, outerErr, signal: executionControl.controller.signal,
               providerDispatchStarted: legacyAdapterEntered || nativeDispatchStarted,
+              preparingNativeResume: preparingNativeResume(),
               nativeDispatchMayHaveStarted: nativeDispatchMayHaveStarted(),
               identityRedactor, readFailureReportSecrets,
             });
@@ -5603,7 +5606,10 @@ export function heartbeatService(
           !nativeWorkspaceFinalizeScheduled &&
           !nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError
         ) {
-          latestRun = await terminalizeRunOnLeaseRelease(latestRun).catch(
+          latestRun = await terminalizeRunOnLeaseRelease(
+            latestRun,
+            preparingNativeResume() ? runControl.releaseCancelledRun : undefined,
+          ).catch(
             (terminalizeErr) => {
               logger.error(
                 { err: terminalizeErr, runId: run.id },
@@ -5612,6 +5618,9 @@ export function heartbeatService(
               return latestRun;
             },
           );
+          if (preparingNativeResume() && latestRun?.status === "cancelled" && !hasRequiredWorkspaceRecovery(latestRun.resultJson)) {
+            await preserveNativeWorkspaceOnFailure();
+          }
         }
         // Warm retention is earned only by a fully successful turn. A failed,
         // cancelled, or timed-out run stops the reusable sandbox so the next

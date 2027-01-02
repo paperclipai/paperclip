@@ -43,6 +43,7 @@ import {
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE } from "./run-preparation.js";
 import { WORKSPACE_VALIDATION_FAILURE_CODE } from "./workspaces.js";
 import { boundHeartbeatRunEventPayloadForStorage } from "./run-log.js";
+import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace-restore-recovery.js";
 import { preserveWorkspaceRestoreRecoveryMetadata } from "../workspace-restore-recovery-state.js";
 import { pendingNativeWorkspaceFinalizationCondition } from "../native-runtime/native-workspace-finalization-state.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
@@ -1196,7 +1197,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     status: string,
     patch?: Partial<typeof heartbeatRuns.$inferInsert>,
     failureReport?: RunFailureReportOptions,
-    options?: { setupFailure?: true; deferLiveStatusBroadcast?: true },
+    options?: { setupFailure?: true; deferLiveStatusBroadcast?: true; preparingNativeResume?: boolean },
   ) {
     return setRunStatusFromLive(runId, status, ["running"], patch, failureReport, undefined, options);
   }
@@ -1215,6 +1216,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     cancellationCondition?: ReturnType<typeof nativeRetryCancellationCommitCondition>,
     options?: {
       setupFailure?: true;
+      preparingNativeResume?: boolean;
       deferLiveStatusBroadcast?: true;
       /**
        * Write only while no native executor lease on the run is live. Locks the
@@ -1338,6 +1340,10 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
               status,
               ...patch,
               ...(status === "failed" && patch?.resultJson !== undefined ? { resultJson: preserveNativeExecutionObligationsSql(patch.resultJson, options?.setupFailure) } : {}),
+              ...(status === "cancelled" && previousStatus?.runtimeMode === "native" && patch?.resultJson
+                ? { resultJson: options?.preparingNativeResume
+                  ? preserveNativeExecutionObligationsSql(patch.resultJson)
+                  : preserveWorkspaceRestoreRecoveryMetadataSql(patch.resultJson) } : {}),
               ...(patch?.usageJson ? { usageJson: preserveAcceptedRunUsageProjectionSql(patch.usageJson) } : {}),
               executionStatusDeliveryId: randomUUID(),
               updatedAt: new Date(),
@@ -1359,6 +1365,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
                     sql`${heartbeatRuns}.xmin::text = ${previous?.rowVersion ?? null}`,
                   ]
                   : []),
+                ...(status === "failed" && options?.preparingNativeResume ? [sql`${recordedUserStopRequestSql()} is not true`] : []),
                 ...(cancellationCondition ? [cancellationCondition] : []),
                 ...(unstartedCancelCondition ? [unstartedCancelCondition] : []),
                 ...(isHeartbeatRunTerminalStatus(status)
@@ -1421,6 +1428,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
   // terminal.
   async function terminalizeRunOnLeaseRelease(
     staleRun: typeof heartbeatRuns.$inferSelect,
+    releaseStoppedResume?: (run: typeof heartbeatRuns.$inferSelect, reason: string) => Promise<void>,
   ): Promise<typeof heartbeatRuns.$inferSelect> {
     if (isNativeRunnerOwnershipHeld(staleRun)) return staleRun;
     if (isHeartbeatRunTerminalStatus(staleRun.status)) return staleRun;
@@ -1483,6 +1491,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         terminalStatus === "cancelled"
           ? undefined
           : and(not(recordedUserStopRequestSql()), not(acknowledgedNativeGitHubSupersessionStopSql())),
+        releaseStoppedResume ? { preparingNativeResume: true } : undefined,
       );
       if (write.updated) break;
       if (!write.run || isHeartbeatRunTerminalStatus(write.run.status)) break;
@@ -1513,6 +1522,9 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
           "failed to append run event for lease-release terminalization",
         );
       });
+      if (releaseStoppedResume && terminalRun.status === "cancelled" && hasRecordedUserStopRequest(terminalRun)) {
+        await releaseStoppedResume(terminalRun, terminalRun.error ?? "Cancelled by a user");
+      }
     }
     return terminalRun ?? run;
   }
