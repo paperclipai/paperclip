@@ -147,6 +147,12 @@ remove Paperclip-managed local files, archive the company and allow its runs to
 finish before requesting cleanup. A company that fails these checks returns
 `409 Conflict` before agent termination begins.
 
+Once irreversible cleanup starts, the organization has status `deleting`.
+If cleanup or the final database transaction fails, the API returns
+`409 Conflict` with code `company_deletion_pending`. Keep the organization
+offline and retry this endpoint with the intended `deleteFiles` option to
+finish deletion. A status update or Emergency Resume cannot reopen it.
+
 A successful deletion returns `ok: true` with `fileCleanup` set to
 `not_requested`, `succeeded`, or `failed`. If activity is detected during
 agent termination and cannot be safely drained, Paperclip keeps the files and

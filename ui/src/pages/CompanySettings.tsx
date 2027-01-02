@@ -602,7 +602,8 @@ export function CompanySettings() {
               disabled={
                 !canArchive ||
                 archiveMutation.isPending ||
-                selectedCompany.status === "archived"
+                selectedCompany.status === "archived" ||
+                selectedCompany.status === "deleting"
               }
               onClick={() => {
                 if (!selectedCompanyId) return;
@@ -615,6 +616,8 @@ export function CompanySettings() {
             >
               {archiveMutation.isPending
                 ? "Archiving..."
+                : selectedCompany.status === "deleting"
+                ? "Deletion pending"
                 : selectedCompany.status === "archived"
                 ? "Already archived"
                 : "Archive organization"}

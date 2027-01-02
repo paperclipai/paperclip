@@ -38,7 +38,7 @@ export const updateCompanySchema = objectWithoutDefaults(
   createCompanySchema
     .partial()
     .extend({
-      status: z.enum(COMPANY_STATUSES).optional(),
+      status: z.enum(COMPANY_STATUSES).exclude(["deleting"]).optional(),
       spentMonthlyCents: z.number().int().nonnegative().optional(),
       // PAP-749 task 1d-lite: the default decision owner (a user). `null` clears
       // it, sending ownerless cards back to Unassigned.

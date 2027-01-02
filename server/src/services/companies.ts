@@ -13,7 +13,7 @@ import { notifyCompanyRetentionWork } from "./retention-work-notifications.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { isRunnerApiResponseAsset } from "./asset-content-access.js";
-import { deleteCompany, lockCompanyLifecycle } from "./company-deletion.js";
+import { assertCompanyDeletionNotPending, deleteCompany, lockCompanyLifecycle } from "./company-deletion.js";
 import { fenceActiveCompanyAgentStopsInTransaction } from "./agent-lifecycle.js";
 import { publishAccountingActivities } from "./accounting-transaction.js";
 import { budgetServiceInTransaction, type BudgetServiceHooks } from "./budgets.js";
@@ -182,7 +182,7 @@ export function companyService(
       .for("no key update")
       .then((rows) => rows[0] ?? null);
     if (!company) return null;
-    if (company.status !== "archived") {
+    if (company.status !== "archived" && company.status !== "deleting") {
       throw conflict("Archive the company before deleting managed files");
     }
 
@@ -456,6 +456,7 @@ export function companyService(
           .where(eq(companies.id, id))
           .then((rows) => rows[0] ?? null);
         if (!existing) return null;
+        if (data.status !== undefined) assertCompanyDeletionNotPending(existing.status);
         if (options.refuseStatusChangeIfArchived && data.status !== undefined && existing.status === "archived") {
           throw conflict("This organization was archived. Reload and try again.", { code: "company_archived" });
         }
@@ -652,6 +653,7 @@ export function companyService(
           .then((rows) => rows[0] ?? null);
         if (!existing) return null;
 
+        assertCompanyDeletionNotPending(existing.status);
         const wasAlreadyArchived = existing.status === "archived";
 
         if (!wasAlreadyArchived) {

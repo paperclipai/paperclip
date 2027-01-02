@@ -10,8 +10,8 @@ export function companyHoldMismatch(companyStatus: SQLWrapper = companies.status
   return and(
     inArray(agents.lifecycleState, inheritedHoldStates),
     sql`((coalesce(${agents.lifecycleHolds}, '[]'::jsonb) @> '["company_paused"]'::jsonb) <> (${companyStatus} = 'paused')
-      or (coalesce(${agents.lifecycleHolds}, '[]'::jsonb) @> '["company_archived"]'::jsonb) <> (${companyStatus} = 'archived')
-      or (${companyStatus} in ('paused', 'archived') and ${agents.lifecycleState} in ('preparing', 'verifying', 'ready', 'resuming')))`,
+      or (coalesce(${agents.lifecycleHolds}, '[]'::jsonb) @> '["company_archived"]'::jsonb) <> (${companyStatus} in ('archived', 'deleting'))
+      or (${companyStatus} in ('paused', 'archived', 'deleting') and ${agents.lifecycleState} in ('preparing', 'verifying', 'ready', 'resuming')))`,
   );
 }
 
@@ -36,7 +36,7 @@ export async function projectCompanyHolds(db: Db, effects: LifecycleEffects, com
       eq(agents.companyId, candidate.companyId),
       companyHoldMismatch(sql`${company.status}::text`),
     )).orderBy(asc(agents.id)).limit(100).for("update", { skipLocked: true });
-    const stopping = company.status === "paused" || company.status === "archived";
+    const stopping = company.status === "paused" || company.status === "archived" || company.status === "deleting";
     const running = stopping && rows.length ? await tx.selectDistinct({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, candidate.companyId), inArray(heartbeatRuns.agentId, rows.map(row => row.id)),
       inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),

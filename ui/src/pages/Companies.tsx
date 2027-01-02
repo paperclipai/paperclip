@@ -72,7 +72,7 @@ export function Companies() {
   const [deleteFiles, setDeleteFiles] = useState(false);
 
   useEffect(() => {
-    if (!companies.some((company) => company.id === confirmDeleteId && company.status === "archived")) {
+    if (!companies.some((company) => company.id === confirmDeleteId && (company.status === "archived" || company.status === "deleting"))) {
       setDeleteFiles(false);
     }
   }, [companies, confirmDeleteId]);
@@ -103,6 +103,7 @@ export function Companies() {
       }
     },
     onError: (error) => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
       pushToast({
         tone: "error",
         title: "Could not delete organization",
@@ -173,6 +174,7 @@ export function Companies() {
           const selected = company.id === selectedCompanyId;
           const isEditing = editingId === company.id;
           const isConfirmingDelete = confirmDeleteId === company.id;
+          const canDeleteFiles = company.status === "archived" || company.status === "deleting";
           const { canArchive, canDelete } = lifecycleAccess.accessFor(company.id);
           const actionError = deleteMutation.variables?.id === company.id && deleteMutation.error
             ? deleteMutation.error
@@ -247,7 +249,7 @@ export function Companies() {
                               : "bg-muted text-muted-foreground"
                         }`}
                       >
-                        {company.status}
+                        {company.status === "deleting" ? "Deletion pending" : company.status}
                       </Badge>
                       <Button
                         variant="ghost"
@@ -308,7 +310,7 @@ export function Companies() {
                             }}
                           >
                             <Trash2 className="h-3.5 w-3.5" />
-                            Delete Organization
+                            {company.status === "deleting" ? "Retry Deletion" : "Delete Organization"}
                           </DropdownMenuItem>
                         </>
                       )}
@@ -351,6 +353,7 @@ export function Companies() {
                 <div
                   className="mt-4 flex items-start justify-between bg-destructive/5 border border-destructive/20 rounded-md px-4 py-3"
                   onClick={(e) => e.stopPropagation()}
+                  onKeyDown={(e) => e.stopPropagation()}
                 >
                   <div className="space-y-2">
                     <p className="text-sm text-destructive font-medium">
@@ -358,11 +361,11 @@ export function Companies() {
                     </p>
                     <label className="flex items-center gap-2 text-sm text-muted-foreground">
                       <Checkbox
-                        checked={company.status === "archived" && deleteFiles}
+                        checked={canDeleteFiles && deleteFiles}
                         onCheckedChange={(checked) => setDeleteFiles(checked === true)}
-                        disabled={deleteMutation.isPending || company.status !== "archived"}
+                        disabled={deleteMutation.isPending || !canDeleteFiles}
                       />
-                      {company.status === "archived"
+                      {canDeleteFiles
                         ? "Also delete Paperclip-managed local files"
                         : "Archive the company first to delete managed files"}
                     </label>
@@ -382,7 +385,7 @@ export function Companies() {
                     <Button
                       variant="destructive"
                       size="sm"
-                      onClick={() => deleteMutation.mutate({ id: company.id, deleteFiles: company.status === "archived" && deleteFiles })}
+                      onClick={() => deleteMutation.mutate({ id: company.id, deleteFiles: canDeleteFiles && deleteFiles })}
                       disabled={deleteMutation.isPending}
                     >
                       {deleteMutation.isPending ? "Deleting…" : "Delete"}

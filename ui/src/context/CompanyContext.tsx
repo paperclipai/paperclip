@@ -18,7 +18,7 @@ import {
   useCompanyListQuery,
 } from "../api/companies-query";
 import { queryKeys } from "../lib/queryKeys";
-import type { CompanySelectionSource } from "../lib/company-selection";
+import { isCompanyAvailable, type CompanySelectionSource } from "../lib/company-selection";
 type CompanySelectionOptions = { source?: CompanySelectionSource };
 
 interface CompanyContextValue {
@@ -157,7 +157,7 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
   const companies = companiesResult.companies;
   const companyListUnauthorized = companiesResult.unauthorized;
   const sidebarCompanies = useMemo(
-    () => companies.filter((company) => company.status !== "archived"),
+    () => companies.filter(isCompanyAvailable),
     [companies],
   );
 

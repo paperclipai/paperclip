@@ -2597,6 +2597,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}",
   tags: ["companies"],
   summary: "Delete a company",
+  description: "If irreversible cleanup started but could not finish, the organization stays in deleting status and the request returns a company_deletion_pending conflict. Retry this endpoint to finish deletion.",
   request: {
     params: z.object({ companyId: z.string() }),
     query: z.object({ deleteFiles: z.enum(["true", "false", "1", "0"]).optional() }),

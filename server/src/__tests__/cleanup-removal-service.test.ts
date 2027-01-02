@@ -43,6 +43,7 @@ import { agentService } from "../services/agents.ts";
 import { resolveDefaultAgentWorkspaceDir } from "../home-paths.js";
 import { companyService } from "../services/companies.ts";
 import { deleteCompany } from "../services/company-deletion.js";
+import * as storageDeletion from "../services/company-storage-deletion.js";
 import { createDurableRunLogStore } from "../services/run-log-store.js";
 
 const cleanupWorkers = vi.hoisted(() => ({ enabled: false, active: 0, peak: 0, completed: 0 }));
@@ -442,6 +443,21 @@ describeEmbeddedPostgres("cleanup removal services", () => {
     await expect(db.select().from(agentApiKeys).where(eq(agentApiKeys.agentId, agentId))).resolves.toEqual(keysBefore);
   });
 
+  it("preserves agents and keys when storage preparation cannot be validated", async () => {
+    const { companyId, agentId } = await seedFixture();
+    await db.insert(agentApiKeys).values({ companyId, agentId, keyHash: randomUUID(), name: "Deletion test" });
+    const before = await db.select().from(agents).where(eq(agents.id, agentId));
+    const keysBefore = await db.select().from(agentApiKeys).where(eq(agentApiKeys.agentId, agentId));
+    vi.spyOn(storageDeletion, "retainCompanyStorageBackendForDeletion").mockRejectedValue(
+      new storageDeletion.StalePreparedCompanyStorageDeletionError(),
+    );
+
+    await expect(companyService(db).remove(companyId)).rejects.toThrow("credentials changed");
+    await expect(db.select().from(agents).where(eq(agents.id, agentId))).resolves.toEqual(before);
+    await expect(db.select().from(agentApiKeys).where(eq(agentApiKeys.agentId, agentId))).resolves.toEqual(keysBefore);
+    expect((await companyService(db).getById(companyId))?.status).toBe("active");
+  });
+
   it("preserves files and finishes company deletion when a retry appears during agent termination", async () => {
     const { companyId, agentId } = await seedFixture();
     await db.update(companies).set({ status: "archived" }).where(eq(companies.id, companyId));
@@ -776,12 +792,18 @@ process.chdir = (directory) => {
       expect(await tx.select().from(chatEndpoints).where(eq(chatEndpoints.id, endpoint.id))).toEqual([]);
       throw new Error("agent deletion failed");
     });
-    await expect(companyService(db).remove(f.companyId)).rejects.toThrow("agent deletion failed");
+    await expect(companyService(db).remove(f.companyId)).rejects.toMatchObject({
+      status: 409,
+      details: { code: "company_deletion_pending" },
+    });
     expect(await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, endpoint.id))).toEqual([endpoint]);
     expect(await db.select().from(chatConversations).where(eq(chatConversations.endpointId, endpoint.id))).toHaveLength(1);
     expect(await db.select().from(chatPublications).where(eq(chatPublications.endpointId, endpoint.id))).toHaveLength(1);
     expect(await db.select().from(companies).where(eq(companies.id, f.companyId))).toHaveLength(1);
     expect(await db.select().from(agents).where(eq(agents.id, f.agentId))).toHaveLength(1);
+    expect((await companyService(db).getById(f.companyId))?.status).toBe("deleting");
+    await expect(companyService(db).update(f.companyId, { status: "active" })).rejects.toMatchObject({ status: 409 });
+    await expect(companyService(db).remove(f.companyId)).resolves.toMatchObject({ id: f.companyId });
   });
 
   it("deletes a company when authorized activity commits after its first audit cleanup", async () => {
