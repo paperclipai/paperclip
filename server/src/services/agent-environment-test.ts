@@ -410,7 +410,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
         },
         leaseId: leaseRecord.lease.id,
         leaseMetadata: leaseMetadataForTarget,
-        lease: leaseRecord.lease,
+        lease: leaseMetadataForTarget ? { ...leaseRecord.lease, metadata: leaseMetadataForTarget } : leaseRecord.lease,
         environmentRuntime,
       });
     } catch (err) {
