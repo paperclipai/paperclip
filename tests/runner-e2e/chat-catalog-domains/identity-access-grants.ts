@@ -203,7 +203,7 @@ export const accessGrantIdentityCases: readonly ChatCatalogCase[] = ["access.inv
     } else if (scenarioId.endsWith("manage-membership") && o) {
       // A Members link is optional; when the reply renders one, it must open in this company.
       const href = membersPageLinks(o)[0];
-      if (!href) return;
+      if (!href) { await expect(conversationComposer(ctx.input.page)).toBeVisible(); return; }
       const source = ctx.input.page.url();
       await internalResultLink(ctx, o, href).first().click();
       await ctx.input.page.waitForURL(url => url.pathname.replace(/\/$/, "") === `/${(o.company as { issuePrefix?: string }).issuePrefix}/company/settings/members`);
