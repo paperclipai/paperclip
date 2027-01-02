@@ -1312,10 +1312,11 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
           runId: seeded.runId,
           agentId,
           interactionIds: [liveAttentionInteractionId],
-        }).then(() => ({ code: null })).catch((error) => ({
+        }).then((responses) => ({ code: null, count: responses.length })).catch((error) => ({
           code: error instanceof Error && "code" in error ? String(error.code) : String(error),
+          count: -1,
         }));
-        expect(projection.code, `${fixture.id}:live attention terminal`).toBe("native_interaction_missing");
+        expect(projection, `${fixture.id}:live attention terminal`).toMatchObject({ code: null, count: 0 });
         materializedEffects.add(interactionEffect.kind);
         consumerExecutions.push({ consumer: "native-attention-effect-materializer", observed: projection });
       } else {

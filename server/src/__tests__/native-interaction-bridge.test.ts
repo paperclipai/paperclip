@@ -313,6 +313,58 @@ describe("P6-19 native interaction bridge", () => {
     expect(error).toMatchObject({ code });
   });
 
+  it("starts the run without a response when a waited card expired as superseded or stale", async () => {
+    const canonicalId = randomUUID();
+    const duplicateId = randomUUID();
+    const staleId = randomUUID();
+    await db.insert(issueThreadInteractions).values([
+      {
+        id: canonicalId,
+        companyId,
+        issueId,
+        kind: "request_confirmation",
+        status: "pending",
+        payload: { version: 1, prompt: "Canonical card" },
+      },
+      {
+        id: duplicateId,
+        companyId,
+        issueId,
+        kind: "request_confirmation",
+        status: "expired",
+        resolvedAt: new Date(),
+        payload: { version: 1, prompt: "Duplicate card" },
+        result: { version: 1, outcome: "superseded_by_newer_request", supersededByInteractionId: canonicalId },
+      },
+      {
+        id: staleId,
+        companyId,
+        issueId,
+        kind: "request_confirmation",
+        status: "expired",
+        resolvedAt: new Date(),
+        payload: { version: 1, prompt: "Stale card" },
+        result: { version: 1, outcome: "stale_target" },
+      },
+    ]);
+    await expect(materializeNativeInteractionResponses({
+      db,
+      companyId,
+      issueId,
+      runId,
+      agentId,
+      interactionIds: [duplicateId, staleId],
+    })).resolves.toEqual([]);
+    await expect(materializeNativeInteractionResponses({
+      db,
+      companyId,
+      issueId,
+      runId,
+      agentId,
+      interactionIds: [randomUUID()],
+    })).rejects.toMatchObject({ code: "native_interaction_missing" });
+  });
+
   it("routes accepted package-result attention through live issue and interaction owners", async () => {
     const delegateId = "78000000-0000-4000-8000-000000000020";
     const outsideCompanyId = "78000000-0000-4000-8000-000000000021";
