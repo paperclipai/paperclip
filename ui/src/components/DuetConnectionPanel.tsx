@@ -140,7 +140,6 @@ export function DuetConnectionPanel({ companyId, agentId, userId, invite }: {
   const error = state.error ?? revoke.error ?? (!binding?.connected && pair.error);
   const pendingApproval = data?.agentStatus === "pending_approval";
   const approvalId = pendingApproval && invite?.approvalId;
-  const lifecycleGuidance = data && agentConnectionLifecycleGuidance(data);
   const checkStatus = <Button type="button" variant="outline" disabled={state.isFetching || busy} onClick={() => void refetch()}>Check status</Button>;
   const runtimeCheck = !invite && pending && !error && checkStatus;
   const recovery = invite
@@ -156,7 +155,10 @@ export function DuetConnectionPanel({ companyId, agentId, userId, invite }: {
     {!data ? !state.error && <p role="status">Checking connection…</p>
       : !data.enabled ? <p role="status">Claude Duet is disabled. Ask an administrator to enable Claude Duet in experimental settings.</p>
       : pendingApproval ? <p role="status">Waiting for an administrator to approve this hire. Setup will continue after approval.</p>
-      : lifecycleGuidance ? <p role="status">{lifecycleGuidance}</p>
+      : !data.canConfigureConnection ? <>
+        <p role="status">{agentConnectionLifecycleGuidance(data.agentLifecycleState)}</p>
+        {!invite && checkStatus}
+      </>
       : !data.resourceUrl ? <p role="alert">Ask your administrator to configure a public HTTPS address on port 443, then refresh this page.</p>
       : ready ? <>
         <p role="status" className="font-medium">Connector verified</p>
@@ -195,7 +197,7 @@ export function DuetConnectionPanel({ companyId, agentId, userId, invite }: {
     {!invite && <>
       <p className="text-xs text-muted-foreground">Claude hosts Duet and doesn’t report usage or costs. Stopping a run or revoking access in Paperclip cannot confirm that work stopped in Claude. Check {openDuet} for active work and approvals.</p>
       {data?.canManageBinding && binding && (confirmRevoke === binding.id ? <div className="space-y-2">
-        <p>{pending ? "Revoke this agent’s access and invalidate the pending code?" : "Revoke this agent’s access across your Claude account?"} {!lifecycleGuidance && <>To reconnect, sign in again through {connectors}.</>}</p>
+        <p>{pending ? "Revoke this agent’s access and invalidate the pending code?" : "Revoke this agent’s access across your Claude account?"} {data.canConfigureConnection && <>To reconnect, sign in again through {connectors}.</>}</p>
         <div className="flex items-center justify-between gap-2">
           <Button type="button" variant="ghost" disabled={busy} onClick={() => setConfirmRevoke(null)}>Cancel</Button>
           <Button type="button" variant="destructive" disabled={busy} onClick={() => revoke.mutate(binding.id)}>Confirm revoke</Button>

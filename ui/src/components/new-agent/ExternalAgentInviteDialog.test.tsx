@@ -796,6 +796,25 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     expect(post).not.toHaveBeenCalled();
   });
 
+  it("lets a Duet operator recheck resumption in Runtime without reloading", async () => {
+    const status = vi.spyOn(api, "get").mockResolvedValue({ ...connection, binding: null,
+      agentStatus: "paused", agentLifecycleState: "resuming", canConfigureConnection: false });
+    const post = vi.spyOn(api, "post").mockRejectedValue(Error("Unexpected write"));
+    const client = new QueryClient();
+    root = createRoot(host);
+    flushSync(() => root!.render(<QueryClientProvider client={client}>
+      <DuetRunnerConnection companyId="company-1" agentId="leo" />
+    </QueryClientProvider>));
+    await vi.waitFor(() => expect(host.textContent).toContain("Paperclip is resuming this agent"));
+    expect(button("Reconnect Claude Duet")).toBeUndefined();
+    expect(button("Check status")?.disabled).toBe(false);
+    status.mockResolvedValue({ ...connection, binding: null, agentStatus: "paused" });
+    flushSync(() => button("Check status")!.click());
+    await vi.waitFor(() => expect(button("Reconnect Claude Duet")?.disabled).toBe(false));
+    expect(host.textContent).not.toContain("Paperclip is resuming this agent");
+    expect(post).not.toHaveBeenCalled();
+  });
+
   it("requires explicit revocation in Runtime settings and reconnects the same agent", async () => {
     let status: "ready" | "pairing" | null = "ready";
     const expiresAt = new Date(Date.now() + 60_000).toISOString();

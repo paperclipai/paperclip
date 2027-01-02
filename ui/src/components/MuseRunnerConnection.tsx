@@ -69,16 +69,16 @@ export function MuseConnectionDetails({ connection, agentId, pairing, busy, erro
   const taskAccessClient = b?.clientVersion === MUSE_TASK_ACCESS_CLIENT_VERSION;
   const state = useMuseConnectionState(connection, { offline });
   const testing = state.testing;
-  const lifecycleGuidance = agentConnectionLifecycleGuidance(connection);
+  const lifecycleBlocked = connection.canConfigureConnection === false;
   const configure = !offline && connection.enabled && connection.canConfigureConnection && !!connection.publicOrigin;
   const timestamp = (value: string | null) => value ? formatDateTime(value, { includeSeconds: true }) : "Not observed";
   return <div className="space-y-4">
     <p className="text-sm text-muted-foreground">Muse uses its own tools and permissions. Paperclip coordinates company tasks and questions. Provider usage and cost are unavailable.</p>
     {!connection.enabled && <p className="text-sm text-muted-foreground">Muse is disabled in experimental settings. Connection cleanup and stop evidence remain available.</p>}
     {!connection.publicOrigin && <p className="text-sm text-muted-foreground">An authenticated instance with a public HTTPS URL is required to connect Muse.</p>}
-    {lifecycleGuidance && !offline && <p role="status" className="text-sm text-muted-foreground">{lifecycleGuidance}</p>}
+    {lifecycleBlocked && !offline && <p role="status" className="text-sm text-muted-foreground">{agentConnectionLifecycleGuidance(connection.agentLifecycleState)}</p>}
     {b && <>
-      <MuseConnectionChecks state={state} />
+      <MuseConnectionChecks state={state} setupBlocked={lifecycleBlocked} />
       {state.ready && state.receiverContactStale && connection.agentStatus === "idle" && !b.liveAssignments &&
         (taskAccessClient || b.clientVersion === "10") && (
         <div className="space-y-2 text-sm text-muted-foreground">
@@ -221,7 +221,7 @@ export function MuseConnectionDetails({ connection, agentId, pairing, busy, erro
         <Button type="button" disabled={!confirmed || busy || offline} onClick={() => onAttest(attestation)}>Confirm worker stopped</Button>
       </div>
     </section>}
-    {pairing && !b?.paired && !lifecycleGuidance && <div className="space-y-2">
+    {pairing && !b?.paired && !lifecycleBlocked && <div className="space-y-2">
       <p className="text-sm leading-relaxed text-muted-foreground"><MuseSetupScope /></p>
       <AgentSetupPrompt key={pairing.bindingId + pairing.revision} prompt={pairing.setupInstruction} label="Copy setup prompt" title="Connect your Muse" agent={{ name: "Muse", icon: <Bot className="size-5" /> }} description="Paste into your current Muse conversation. Choose Connect Paperclip if Muse asks." />
       <p className="text-xs text-muted-foreground">One-use setup expires {formatDateTime(pairing.expiresAt)}.</p>
@@ -229,7 +229,7 @@ export function MuseConnectionDetails({ connection, agentId, pairing, busy, erro
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     <div className="flex flex-wrap items-center gap-2">
       {live && <Button type="button" variant="outline" disabled={!configure || b.credentialState !== "active" || !b.paired || !b.receiverDetected || busy || testing} onClick={onTest}>{testing ? "Testing background reply…" : "Test background reply"}</Button>}
-      {!lifecycleGuidance && <Button type="button" variant="outline" disabled={!configure || busy} onClick={onRepair}>{b?.credentialState === "expired" ? "Reconnect Muse" : live ? "Repair connection" : "Connect Muse"}</Button>}
+      {!lifecycleBlocked && <Button type="button" variant="outline" disabled={!configure || busy} onClick={onRepair}>{b?.credentialState === "expired" ? "Reconnect Muse" : live ? "Repair connection" : "Connect Muse"}</Button>}
       {connection.agentStatus !== "paused" && connection.agentStatus !== "terminated" && <Button type="button" variant="outline" disabled={busy} onClick={onPause}>Pause agent</Button>}
       {live && <Button type="button" variant="outline" disabled={busy} onClick={onDisconnect}>Disconnect</Button>}
       <Button type="button" variant="ghost" disabled={busy} onClick={onRefresh}>Refresh</Button>

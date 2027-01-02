@@ -44,10 +44,11 @@ function GrokRuntimeSettings({ companyId, agentId, account }: {
   const [webhookUrl, setWebhookUrl] = useState("");
   const [webhookKey, setWebhookKey] = useState("");
   const [inspected, setInspected] = useState(false);
-  const binding = state.data?.binding, routine = binding?.routine, exchange = routine?.lastExchange;
+  const connection = state.data;
+  const binding = connection?.binding, routine = binding?.routine, exchange = routine?.lastExchange;
   const pairingPending = binding?.status === "pairing" && !binding.connected;
   const canPair = state.isFetchedAfterMount && state.isSuccess && state.data.enabled && state.data.canConfigureConnection && state.data.agentStatus !== "pending_approval";
-  const lifecycleGuidance = state.isSuccess && agentConnectionLifecycleGuidance(state.data);
+  const lifecycleBlocked = connection?.canConfigureConnection === false;
   const accessEnded = binding && !binding.connected && binding.status !== "pairing";
   const refresh = async () => {
     await cache.invalidateQueries({ queryKey: key });
@@ -82,13 +83,13 @@ function GrokRuntimeSettings({ companyId, agentId, account }: {
     {state.isPending && <p role="status">Loading connection…</p>}
     {error && <p role="alert" className="text-destructive">{describeError(error).body}</p>}
     {state.data && !state.data.enabled && <p className="text-muted-foreground">Enable Grok Bot on an authenticated public HTTPS instance.</p>}
-    {lifecycleGuidance && <p role="status" className="text-muted-foreground">{lifecycleGuidance}</p>}
+    {lifecycleBlocked && <p role="status" className="text-muted-foreground">{agentConnectionLifecycleGuidance(connection.agentLifecycleState)}</p>}
     {binding?.connected ? <>
-      <p>Agent access connected. {!lifecycleGuidance && (verify.awaitingVerification ? "Waiting for an authenticated reply to the new check." : routine?.verified && !recovering ? "Routine round trip verified." : "Assignments require a verified routine round trip.")}</p>
+      <p>Agent access connected. {!lifecycleBlocked && (verify.awaitingVerification ? "Waiting for an authenticated reply to the new check." : routine?.verified && !recovering ? "Routine round trip verified." : "Assignments require a verified routine round trip.")}</p>
       <dl className="space-y-2 text-muted-foreground"><div><dt>Bot</dt><dd>{routine?.botName ?? "Not configured"}</dd></div><div><dt>Last verified exchange</dt><dd>{routine?.verifiedAt ? new Date(routine.verifiedAt).toLocaleString() : "Not yet verified"}</dd></div><div><dt>Last authenticated contact</dt><dd>{routine?.lastContactAt ? new Date(routine.lastContactAt).toLocaleString() : "Not yet observed"}</dd></div></dl>
       {!verify.awaitingVerification && exchange && <p>{describeRoutineExchange(exchange)}</p>}
       {!verify.awaitingVerification && exchange?.status === "rejected" && <div className="space-y-2"><p>The routine rejected this delivery. Check the routine in Grok before retrying.</p><Button variant="outline" disabled={busy || recovering} onClick={() => retryDelivery.mutate(exchange.id)}>Retry rejected delivery</Button></div>}
-      {!lifecycleGuidance && <>
+      {!lifecycleBlocked && <>
         {!routine?.configured || replace ? <div className="space-y-3">
           <label className="block space-y-2"><span>Bot name in Grok</span><Input value={botName} onChange={e => setBotName(e.target.value)} maxLength={100} /></label>
           <AgentSetupPrompt prompt={buildGrokRoutinePrompt(binding.id, botName || "your Bot")} label="Copy routine instructions" title="Enable assignments" description="Ask the Bot for a Webhook URL navigation link if clicking its routine does nothing." />
@@ -104,7 +105,7 @@ function GrokRuntimeSettings({ companyId, agentId, account }: {
           <CopyText text={GROK_BOT_REFRESH_TOOLS_PROMPT} className={buttonVariants({ variant: "outline", size: "sm" })}>Copy tool refresh prompt</CopyText>
         </div>
       </>}
-    </> : accessEnded ? <p role="status">Agent access ended. {!lifecycleGuidance && "Disconnect the old connection here, then reconnect agent access and verify the routine."}</p> : !lifecycleGuidance && <>
+    </> : accessEnded ? <p role="status">Agent access ended. {!lifecycleBlocked && "Disconnect the old connection here, then reconnect agent access and verify the routine."}</p> : !lifecycleBlocked && <>
       {pairingPending && <p>Replacing the pairing code invalidates the code in any other tab.</p>}
       <Button disabled={busy || !canPair} onClick={() => pair.mutate()}>{pairingPending ? "Replace pairing code" : "Reconnect agent access"}</Button>
       {canPair && pairingPending && pairing && pairing.bindingId === binding.id && state.data?.resourceUrl && <>

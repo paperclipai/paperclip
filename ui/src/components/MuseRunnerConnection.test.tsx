@@ -81,14 +81,21 @@ describe("Muse connection settings", () => {
     return Array.from(document.querySelectorAll("button")).find(button => button.textContent === text)!;
   }
 
-  it("explains termination while keeping the retained Muse cleanup controls", async () => {
+  it.each([false, true])("explains termination and keeps Muse connection evidence with live=%s", async live => {
     const terminal = { ...snapshot, agentStatus: "terminated", agentLifecycleState: "cleaning_up",
-      canConfigureConnection: false } satisfies MuseConnection;
+      canConfigureConnection: false,
+      binding: live ? { ...snapshot.binding!, status: "ready", credentialState: "active",
+        cleanup: { ...snapshot.binding!.cleanup, pending: false, attestationEligible: false } } : snapshot.binding,
+    } satisfies MuseConnection;
     connection.mockResolvedValue(terminal);
     await act(async () => queryClient.invalidateQueries({ queryKey: ["muse-binding"] }));
     await vi.waitFor(() => expect(host.textContent).toContain("Paperclip is cleaning up this agent"));
+    expect(host.textContent).toContain("Background reply verified");
+    expect(host.textContent).not.toContain("Resolve this agent’s setup or approval blocker");
     expect(button("Connect Muse")).toBeUndefined();
-    expect(button("Record detector removal observation").disabled).toBe(false);
+    expect(button("Repair connection")).toBeUndefined();
+    if (live) expect(button("Disconnect").disabled).toBe(false);
+    else expect(button("Record detector removal observation").disabled).toBe(false);
     expect(button("Refresh").disabled).toBe(false);
     expect(pair).not.toHaveBeenCalled();
   });

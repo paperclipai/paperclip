@@ -117,7 +117,7 @@ export function MuseSetupScope() {
 }
 
 /** Receiver contact is separate from an authenticated, independent worker reply. */
-export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) {
+export function MuseConnectionChecks({ state, setupBlocked = false }: { state: MuseConnectionState; setupBlocked?: boolean }) {
   const milestones = [
     { title: "Paired with Paperclip", done: state.paired, description: "Paperclip authorized the scoped Muse agent connection." },
     { title: "Receiver detected", done: state.receiverDetected, description: "Paperclip received a public check from the detector. The background test verifies the connection." },
@@ -129,8 +129,10 @@ export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) 
     : state.problem === "worker_stop_pending" ? "New assignments are blocked. Verify that the earlier Muse worker stopped before confirming it in Runtime settings. A worker report alone is insufficient."
     : state.problem === "effects_unresolved" ? "New assignments are blocked. Review the previous run and check which changes were saved before continuing."
     : state.problem === "disconnected" ? "Disconnected. These are the last observed connection checks. Detector cleanup and worker stop evidence remain separate."
-    : state.problem === "connection_expired" ? "This Muse connection expired. Reconnect Muse with a fresh setup prompt. Previous checks do not restore access."
     : state.problem === "disabled" ? "Muse is disabled. These are the last observed connection checks; new work cannot start."
+    : state.problem === "connection_expired" ? setupBlocked ? "This Muse connection expired."
+      : "This Muse connection expired. Reconnect Muse with a fresh setup prompt. Previous checks do not restore access."
+    : setupBlocked ? null
     : state.problem === "prompt_unavailable" ? "If you started setup in another tab, continue there. Creating a new prompt invalidates the previous one."
     : state.problem === "agent_unavailable" ? "Connection checks passed. Resolve this agent’s setup or approval blocker before assigning tasks."
     : state.problem === "no_recent_response" ? "No recent response. Open Muse to check the current conversation and site permissions, then test again. Silence does not identify a permission problem."
@@ -163,7 +165,7 @@ export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) 
     <div role="status" aria-live="polite" className="space-y-2 text-sm leading-relaxed">
       {state.receiverContactStale && <p className="text-warning">
         Muse’s background detector hasn’t checked in recently.
-        {!reviewRequired && " In Muse, check that the Paperclip detector is enabled and review its last run for errors. Queued requests stay in Paperclip while automatic pickup is paused."}
+        {!reviewRequired && !setupBlocked && " In Muse, check that the Paperclip detector is enabled and review its last run for errors. Queued requests stay in Paperclip while automatic pickup is paused."}
       </p>}
       {message && <p className="text-muted-foreground">{message}</p>}
     </div>
