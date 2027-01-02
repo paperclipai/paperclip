@@ -272,11 +272,11 @@ export function createHttpLogger(baseLogger: Logger) {
               ? { name: "Error" }
               : redactSensitive(ctx.error),
             reqBody: toolCall ? "[REDACTED]" : redactSensitive(ctx.reqBody),
-            reqParams: redactSensitive(ctx.reqParams),
+            reqParams: redactSensitive(ctx.reqParams), ...httpLogProps(req),
             ...(toolCall && (req as any).route?.path ? { routePath: (req as any).route.path } : {}),
           };
         }
-        const props: Record<string, unknown> = {};
+        const props: Record<string, unknown> = { ...httpLogProps(req) };
         const { body, params } = req as any;
         if (toolCall) {
           props.reqBody = "[REDACTED]";
@@ -301,3 +301,67 @@ export function createHttpLogger(baseLogger: Logger) {
 }
 
 export const httpLogger = createHttpLogger(logger);
+
+
+export type HttpLogActor = {
+  type?: string;
+  agentId?: string;
+  companyId?: string;
+  runId?: string;
+  userId?: string;
+  source?: string;
+  keyId?: string;
+};
+
+export type HttpLogRefusal = {
+  status: number;
+  code?: string;
+  message?: string;
+};
+
+const httpLogActors = new WeakMap<object, HttpLogActor>();
+const httpLogRefusals = new WeakMap<object, HttpLogRefusal>();
+
+function cappedHttpLogString(value: unknown, maxLength = 200): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  return trimmed.slice(0, maxLength);
+}
+
+function projectHttpLogActor(actor: HttpLogActor): HttpLogActor {
+  return Object.fromEntries(
+    Object.entries(actor)
+      .map(([key, value]) => [key, cappedHttpLogString(value)] as const)
+      .filter((entry): entry is readonly [string, string] => entry[1] !== undefined),
+  ) as HttpLogActor;
+}
+
+export function recordVerifiedHttpCaller(req: object, actor: HttpLogActor): void {
+  if (!req || typeof req !== "object") return;
+  const projected = projectHttpLogActor(actor);
+  if (Object.keys(projected).length > 0) httpLogActors.set(req, projected);
+}
+
+export function recordHttpRefusal(req: object, refusal: HttpLogRefusal): void {
+  if (!req || typeof req !== "object") return;
+  const code = cappedHttpLogString(refusal.code);
+  const message = cappedHttpLogString(
+    refusal.message?.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]"),
+    500,
+  );
+  httpLogRefusals.set(req, {
+    status: refusal.status,
+    ...(code ? { code } : {}),
+    ...(message ? { message } : {}),
+  });
+}
+
+function httpLogProps(req: object): { actor?: HttpLogActor; refusal?: HttpLogRefusal } {
+  const actor = httpLogActors.get(req);
+  const refusal = httpLogRefusals.get(req);
+  return {
+    ...(actor ? { actor } : {}),
+    ...(refusal ? { refusal } : {}),
+  };
+}

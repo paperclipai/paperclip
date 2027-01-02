@@ -7,7 +7,7 @@ import { trackErrorHandlerCrash } from "@paperclipai/shared/telemetry";
 import { getTelemetryClient } from "../telemetry.js";
 import { reportServerError } from "../error-reporter.js";
 import { COMPANY_IMPORT_API_PATH } from "../routes/company-import-paths.js";
-import { logger } from "./logger.js";
+import { logger, recordHttpRefusal } from "./logger.js";
 import {
   isSecretSensitiveHttpRequest,
   secretSensitiveRouteFamily,
@@ -238,7 +238,26 @@ export function errorHandler(
       !Array.isArray(responseDetailsValue)
         ? (responseDetailsValue as Record<string, unknown>)
         : null;
-    recordResponsibleUserDenialFromHttpError(req, details);
+    recordResponsibleUserDenialFromHttpError(req, responseDetails);
+    const responseMessage = sanitizeSecretSensitiveResponse(req, err.message);
+    const refusalMessage =
+      typeof responseMessage === "string" ? responseMessage : err.message;
+    // Secret-sensitive routes never log the refusal message: it can echo
+    // submitted secret material even after response sanitization.
+    if (
+      err.status >= 400 &&
+      err.status < 500 &&
+      !isSecretSensitiveHttpRequest(req.method, req.originalUrl)
+    ) {
+      recordHttpRefusal(req, {
+        status: err.status,
+        code:
+          typeof responseDetails?.code === "string"
+            ? responseDetails.code
+            : undefined,
+        message: refusalMessage,
+      });
+    }
     if (err.status >= 500) {
       const reportableError = sanitizeSecretSensitiveError(req, err);
       attachErrorContext(
@@ -274,7 +293,7 @@ export function errorHandler(
       secretSensitiveServerError
         ? { error: "Internal server error" }
         : {
-            error: sanitizeSecretSensitiveResponse(req, err.message),
+            error: responseMessage,
             ...(typeof responseDetails?.code === "string"
               ? { code: responseDetails.code }
               : {}),

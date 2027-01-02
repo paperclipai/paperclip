@@ -30,7 +30,7 @@ import { isHeartbeatRunRuntimeStatusActive } from "../services/heartbeat/termina
 import { loadAgentRunAuthentication } from "./agent-run-authentication.js";
 import { isUuidLike, normalizeAgentApiKeyScope, type DeploymentMode } from "@paperclipai/shared";
 import type { BetterAuthSessionResult } from "../auth/better-auth.js";
-import { logger } from "./logger.js";
+import { logger, recordHttpRefusal, recordVerifiedHttpCaller } from "./logger.js";
 import { localAgentProcessBoundary, type LocalAgentProcessBoundary } from "./local-agent-process-boundary.js";
 import { localOperatorCredential, type LocalOperatorCredential } from "./local-operator-credential.js";
 import { resolveRequestRunIdentity } from "../services/run-identity.js";
@@ -407,6 +407,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
             ...cloudTenantActor,
             runId: runIdHeader ?? undefined,
           };
+          recordVerifiedHttpCaller(req, { type: "board", source: cloudTenantActor.source, userId: cloudTenantActor.userId });
           next();
           return;
         }
@@ -442,6 +443,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
             runId: runIdHeader ?? undefined,
             source: "session",
           };
+          recordVerifiedHttpCaller(req, { type: "board", source: "session", userId });
           next();
           return;
         }
@@ -453,6 +455,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
           || operatorCredential.hasDirectReadCookie(req.method, req.path, req.headers);
         const granted = operatorPresent && (await localBoundary?.grantsImplicitBoard(req.socket)) === true;
         if (!granted) req.actor = { type: "none", source: "none" };
+        else recordVerifiedHttpCaller(req, { type: "board", source: "local_implicit", userId: "local-board" });
       }
       if (runIdHeader) req.actor.runId = runIdHeader;
       next();
@@ -465,7 +468,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       return;
     }
 
-    const verifiedClaims = verifyLocalAgentJwt(token);
+    const verifiedClaims = verifyLocalAgentJwt(token); if (verifiedClaims) recordVerifiedHttpCaller(req, { type: "agent", agentId: verifiedClaims.sub, companyId: verifiedClaims.company_id, runId: verifiedClaims.run_id, userId: verifiedClaims.responsible_user_id ?? undefined, source: "agent_jwt" });
     const authenticatedBoardKey = verifiedClaims ? null : await boardAuth.authenticateBoardApiKey(token);
     if (authenticatedBoardKey) {
       const { key: boardKey, access } = authenticatedBoardKey;
@@ -494,8 +497,9 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         keyScopes: boardKey.scopes ?? null,
         runId: runIdHeader || undefined,
         source: "board_key",
-      };
-      if (isCloudManagedInstance() && (!hasKeyRestriction && access.isInstanceAdmin || scopedCompanyIds.length)) {
+        };
+        recordVerifiedHttpCaller(req, { type: "board", source: "board_key", userId: boardKey.userId, keyId: boardKey.id, companyId: boardKey.companyId ?? undefined });
+        if (isCloudManagedInstance() && (!hasKeyRestriction && access.isInstanceAdmin || scopedCompanyIds.length)) {
         _res.once("finish", () => { if (_res.statusCode >= 200 && _res.statusCode < 400) idleApiActivity.record(); });
       }
       next();
@@ -506,7 +510,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       ? null
       : await agentApiKeyAuthenticationStatement(db)
           .execute({ keyHash: hashToken(token) })
-          .then((rows) => rows.find((row) => !row.expiresAt || row.expiresAt.getTime() > Date.now()) ?? null);
+          .then((rows) => rows.find((row) => !row.expiresAt || row.expiresAt.getTime() > Date.now()) ?? null); if (key) recordVerifiedHttpCaller(req, { type: "agent", agentId: key.agentId, companyId: key.companyId, userId: key.responsibleUserId ?? undefined, source: "agent_key", keyId: key.id });
 
     if (!key) {
       const claims = verifiedClaims;
@@ -576,10 +580,10 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       if (agentRunWritesRevoked(identityRun) && (!isReadMethod || !runIsActiveStatus)) {
         const conversation = identityRun.contextSnapshot?.conversationMode === true;
         if (agentRunSupersededByFreshContinuation(identityRun)) {
-          _res.status(403).json({ error: "A newer run continues this task. End the turn.", code: "agent_run_superseded" });
+          recordHttpRefusal(req, { status: 403, code: "agent_run_superseded", message: "A newer run continues this task. End the turn." }); _res.status(403).json({ error: "A newer run continues this task. End the turn.", code: "agent_run_superseded" });
           return;
         }
-        _res.status(403).json({ error: conversation ? "This conversation turn was cancelled" : "This run was cancelled",
+        recordHttpRefusal(req, { status: 403, code: conversation ? "conversation_turn_cancelled" : "agent_run_cancelled", message: conversation ? "This conversation turn was cancelled. End the turn." : "This run was cancelled. End the turn." }); _res.status(403).json({ error: conversation ? "This conversation turn was cancelled" : "This run was cancelled",
           code: conversation ? "conversation_turn_cancelled" : "agent_run_cancelled" });
         return;
       }
@@ -608,7 +612,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
           }
           await museRunnerBroker(db).assertRunAuthority(execution);
         } catch {
-          _res.status(403).json({ error: "Muse native tool authority is unavailable" });
+          recordHttpRefusal(req, { status: 403, message: "Muse native tool authority is unavailable" }); _res.status(403).json({ error: "Muse native tool authority is unavailable" });
           return;
         }
       }
@@ -637,6 +641,16 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         onBehalfOfMemberships,
         source: "agent_jwt",
       };
+      // Refresh after resolveRequestRunIdentity so the log line carries the
+      // final responsible user, not the pre-resolution claim.
+      recordVerifiedHttpCaller(req, {
+        type: "agent",
+        source: "agent_jwt",
+        agentId: claims.sub,
+        companyId: claims.company_id,
+        runId: claims.run_id,
+        userId: onBehalfOfUserId ?? undefined,
+      });
       if (
         typeof agentRecord.id === "string"
         && typeof agentRecord.role === "string"
@@ -718,7 +732,15 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       }),
       runId: runIdHeader || undefined,
       source: "agent_key",
-    };
+      };
+      recordVerifiedHttpCaller(req, {
+        type: "agent",
+        source: "agent_key",
+        agentId: key.agentId,
+        keyId: key.id,
+        companyId: key.companyId,
+        userId: responsibleUserId,
+      });
     if (isCloudManagedInstance() && req.actor.onBehalfOfMemberships?.length) {
       _res.once("finish", () => { if (_res.statusCode >= 200 && _res.statusCode < 400) idleApiActivity.record(); });
     }
