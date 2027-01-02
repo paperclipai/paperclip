@@ -11,7 +11,7 @@ const {
   runSshCommand,
   syncDirectoryToSsh,
 } = vi.hoisted(() => ({
-  prepareWorkspaceForSshExecution: vi.fn(async () => ({ gitBacked: false })),
+  prepareWorkspaceForSshExecution: vi.fn(async () => ({ gitBacked: false, buildOutputExclude: [], repositoryBuildOutputExcludes: {} })),
   restoreWorkspaceFromSshExecution: vi.fn(async () => undefined),
   runSshCommand: vi.fn(async (_spec?: unknown, _command?: string, _options?: unknown) => ({
     stdout: Buffer.from('{"token":"remote"}\n').toString("base64"),
@@ -51,13 +51,35 @@ describe("remote managed runtime", () => {
     }));
     await prepared.restoreWorkspace();
     expect(restoreWorkspaceFromSshExecution).toHaveBeenCalledWith(expect.objectContaining({
-      restoreGitHistory: false, baselineSnapshot: expect.objectContaining({
+      restoreGitHistory: false, skipBuildOutput: false, baselineSnapshot: expect.objectContaining({
         exclude: [".paperclip-runtime", "explicitly-excluded"],
         entries: expect.any(Map),
       }),
     }));
     const args = vi.mocked(restoreWorkspaceFromSshExecution).mock.calls[0] as unknown as [{ baselineSnapshot: { entries: Map<string, unknown> } }];
     expect(args[0].baselineSnapshot.entries.has("node_modules/personal.bin")).toBe(true);
+  });
+
+  it("leaves skipped build output out of the baselines and skips it on restore", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-ssh-build-output-"));
+    cleanupDirs.push(root);
+    await mkdir(path.join(root, "repo"));
+    const input = {
+      spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/app", remoteCwd: "/app",
+        privateKey: "PRIVATE KEY", knownHosts: "KNOWN HOSTS", strictHostKeyChecking: true },
+      runId: "build-output", adapterKey: "test", workspaceLocalDir: root, workspaceExclude: ["only-with-all"],
+    };
+    prepareWorkspaceForSshExecution.mockResolvedValueOnce({ gitBacked: false, buildOutputExclude: ["/target"], repositoryBuildOutputExcludes: {} } as never);
+    await (await prepareRemoteManagedRuntime(input)).restoreWorkspace();
+    expect(restoreWorkspaceFromSshExecution).toHaveBeenLastCalledWith(expect.objectContaining({
+      skipBuildOutput: true, baselineSnapshot: expect.objectContaining({ exclude: [".paperclip-runtime", "/target"] }),
+    }));
+    prepareWorkspaceForSshExecution.mockResolvedValueOnce({
+      gitBacked: true, repositories: ["repo"], buildOutputExclude: [], repositoryBuildOutputExcludes: { repo: ["/dist"] },
+    } as never);
+    await (await prepareRemoteManagedRuntime(input)).restoreWorkspace();
+    const [call] = vi.mocked(restoreWorkspaceFromSshExecution).mock.lastCall as unknown as [{ repositories: Array<{ baselineSnapshot: { exclude: string[] } }> }];
+    expect(call.repositories[0]!.baselineSnapshot.exclude).toContain("/dist");
   });
 
 

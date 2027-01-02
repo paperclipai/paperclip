@@ -339,7 +339,7 @@ export interface ReferencedSourceGitIgnoreScan {
  * {@link runHardenedReadOnlyGit} does that instead, because command-line
  * config always wins over repository-local config.
  */
-function buildHardenedGitEnv(): NodeJS.ProcessEnv {
+export function buildHardenedGitEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (key.startsWith("GIT_") || value === undefined) continue;
