@@ -1575,7 +1575,7 @@ export function createScheduledBoardPostsWorker(
               }
 
               if (!dotWakeCompanies.has(row.companyId)) {
-                await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `company:${row.companyId}`);
+                await notifyDotIssueCommentWrite(tx, row.companyId);
                 dotWakeCompanies.add(row.companyId);
               }
               const [comment] = await tx
