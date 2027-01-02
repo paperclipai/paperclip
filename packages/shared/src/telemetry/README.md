@@ -85,6 +85,17 @@ provider-supplied error name that may contain a credential. This is a privacy
 boundary, not enum canonicalization. Test the value reaching the telemetry
 helper as well as the separate crash-reporting and local logging sinks.
 
+## Opt-Out
+
+`resolveTelemetryConfig()` turns telemetry off for a process when
+`PAPERCLIP_TELEMETRY_DISABLED=1` or `DO_NOT_TRACK=1` is set, when it detects CI,
+or when `telemetry.enabled` is `false` in the config file.
+
+`paperclipai onboard` saves `telemetry.enabled: false` in the config it writes
+when either opt-out variable is set. A background service usually does not
+inherit those variables, so the saved value keeps the choice in effect. CI
+detection applies only at runtime, and onboarding does not save it.
+
 ## Server Startup Privacy
 
 The startup helper emits the raw Node.js operating system family once when an

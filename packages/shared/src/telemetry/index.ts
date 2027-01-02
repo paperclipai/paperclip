@@ -1,6 +1,6 @@
 export { TelemetryClient } from "./client.js";
 export type { TelemetryOutgoingBatch, TelemetrySendResult, TelemetryTransport } from "./client.js";
-export { resolveTelemetryConfig, resolveCaps, TELEMETRY_DEFAULTS } from "./config.js";
+export { isTelemetryOptOutRequested, resolveTelemetryConfig, resolveCaps, TELEMETRY_DEFAULTS } from "./config.js";
 export type { TelemetryConfigOverrides } from "./config.js";
 export { loadOrCreateState } from "./state.js";
 export {
