@@ -115,6 +115,14 @@ export function collectProjectWorkspaceCommandPaths(
       ),
     );
   }
+  if (isRecord(workspacePatch.metadata) && isRecord(workspacePatch.metadata.runtimeConfig)) {
+    paths.push(
+      ...collectWorkspaceRuntimeCommandPaths(
+        workspacePatch.metadata.runtimeConfig.workspaceRuntime,
+        prefixPath(prefix, "metadata.runtimeConfig.workspaceRuntime"),
+      ),
+    );
+  }
   return paths;
 }
 
