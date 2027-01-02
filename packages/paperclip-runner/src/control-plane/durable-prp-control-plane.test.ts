@@ -8276,12 +8276,6 @@ describe("host-tool callback orphaned by a server restart", () => {
         isError: false,
       };
       const queued = core.queueCommand("semantic_tool.result", rawPayload, "cmd_surrogate_1", true);
-      expect(queued.payload.result).toEqual({
-        slicedLow: "\ufffdtail",
-        slicedHigh: "head\ufffd",
-        validEmoji: "🚀",
-        literalEscape: "\\udee1",
-      });
 
       // Repeating the identical commandId with the raw unpaired-surrogate payload
       // must be treated as an idempotent replay, not a conflict.
@@ -8294,6 +8288,12 @@ describe("host-tool callback orphaned by a server restart", () => {
       expect(JSON.stringify(delivered1)).not.toMatch(/(?<!\\)(?:\\\\)*\\ud[89a-f][0-9a-f]{2}/i);
       const wireCmd1 = delivered1!.payload as { commandId: string; payload: { result: unknown } };
       expect(wireCmd1.commandId).toBe("cmd_surrogate_1");
+      expect(wireCmd1.payload.result).toEqual({
+        slicedLow: "\ufffdtail",
+        slicedHigh: "head\ufffd",
+        validEmoji: "🚀",
+        literalEscape: "\\udee1",
+      });
 
       sendSecure(client, {
         protocol: "paperclip.runner",
@@ -8344,9 +8344,6 @@ describe("host-tool callback orphaned by a server restart", () => {
         expectedRunnerDigest,
       });
       await restored.start();
-      const restoredCmd = restored.getCommand("cmd_surrogate_legacy");
-      expect(restoredCmd?.payload.result).toEqual({ text: "\ufffdlegacy\ufffd" });
-
       const reconnected = (await authenticate(restored, leaseToken))!;
       expect(JSON.stringify(reconnected.welcome)).not.toMatch(/(?<!\\)(?:\\\\)*\\ud[89a-f][0-9a-f]{2}/i);
       const pendingCommands = (reconnected.welcome.payload as {

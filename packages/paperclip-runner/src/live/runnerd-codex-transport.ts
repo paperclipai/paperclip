@@ -10230,9 +10230,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (
         existing.type !== type ||
         durableRecoveryInternals.controllerJson(existing.payload) !==
-          durableRecoveryInternals.controllerJson(
-            durableRecoveryInternals.sanitizeCommandPayload(payload),
-          )
+          durableRecoveryInternals.controllerJson(payload)
       ) {
         throw new Error(
           `PRP steering correlation ${correlationId} was reused with different content`,
