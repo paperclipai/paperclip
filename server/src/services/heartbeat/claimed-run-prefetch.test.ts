@@ -282,6 +282,39 @@ describe("claimed-run-prefetch", () => {
     await expect(wavePromise).rejects.toThrow("workspace_boom");
   });
 
+  it("starts an exempt agent's warm claimed run while a task drain holds other agents", async () => {
+    const cache = createClaimedRunPrefetchCache();
+    cache.capture(makeRun({ id: "run-1", agentId: "agent-exempt" }), makeAgent({ id: "agent-exempt" }), 100);
+    const releaseSuppressedRun = vi.fn(async () => undefined);
+
+    const result = await loadInitialRunAttempt({
+      db: {} as never,
+      runId: "run-1",
+      attemptStartedAtMs: 150,
+      prefetchCache: cache,
+      buildWarmWave1Loaders: () => ({
+        hintedIssueId: null,
+        hintedTaskKey: null,
+        hintedWakeCommentIds: [],
+        hintedCandidateEnvironmentId: null,
+        checkFailedRetry: false,
+        loadIssueContext: async () => null,
+        loadRuntimeState: async () => null,
+        loadTaskSession: async () => null,
+        loadCandidateEnvironment: async () => null,
+        loadWakeComments: async () => [],
+        loadReadByEarlierTurn: async () => [],
+      }) as never,
+      getSchedulingSuppression: async (agentId) => ({ suppressed: agentId !== "agent-exempt" }),
+      releaseSuppressedRun,
+      getRun: async () => makeRun({ id: "run-1", agentId: "agent-exempt" }),
+      timeInitialWave: (work) => work(),
+    });
+
+    expect(result).toMatchObject({ status: "ready", run: { id: "run-1" } });
+    expect(releaseSuppressedRun).not.toHaveBeenCalled();
+  });
+
   it("replays transient EPIPE and CONNECTION_CLOSED reads in loadInitialRunAttempt during restart recovery", async () => {
     const cache = createClaimedRunPrefetchCache();
     let runCalls = 0;

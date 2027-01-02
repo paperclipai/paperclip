@@ -13,6 +13,8 @@ export type ListDueRetriesInput = {
   now: Date;
   cutoff: Date | null;
   limit: number;
+  /** Only these agents' retries; absent for every agent. */
+  agentIds?: string[];
 };
 
 export type EvaluateScheduledRetryGateInput = {
@@ -24,7 +26,7 @@ export type EvaluateScheduledRetryGateInput = {
 
 /** Read-only scheduled-retry operations exposed to application use cases. */
 export interface ScheduledRetryReader {
-  nextScheduledRetryAt(input: { cutoff: Date | null }): Promise<number | null>;
+  nextScheduledRetryAt(input: { cutoff: Date | null; agentIds?: string[] }): Promise<number | null>;
   evaluateScheduledRetryGate(input: EvaluateScheduledRetryGateInput): Promise<GateDecision>;
   listDueRetries(input: ListDueRetriesInput): Promise<DueRetryRun[]>;
 }
