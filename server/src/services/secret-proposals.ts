@@ -11,7 +11,7 @@ import {
   reflectProposalLifecycleOnInteraction,
 } from "./secret-proposal-interactions.js";
 import { withAgentAppearance } from "@paperclipai/shared";
-import { and, count, desc, eq, gte, inArray, lte, or, sql } from "drizzle-orm";
+import { and, count, desc, eq, gte, inArray, isNotNull, lte, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -891,7 +891,7 @@ export function createSecretProposalsService(db: Db) {
       .from(companySecretProposals)
       .where(and(eq(companySecretProposals.status, "pending"), lte(companySecretProposals.expiresAt, now),
         companyId === undefined ? undefined : eq(companySecretProposals.companyId, companyId)))
-      .orderBy(companySecretProposals.expiresAt)
+      .orderBy(companySecretProposals.expiresAt, isNotNull(companySecretProposals.secretProposalId))
       .limit(limit);
     let expiredCount = 0;
     for (const proposal of expired) {

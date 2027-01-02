@@ -42,6 +42,8 @@ tick. Disabled heartbeat scheduling keeps its existing behavior.
 The worker reloads the affected company's saved minimum expiry after a committed
 change. It does not sweep future work. At a due deadline it sweeps at most 100
 expired proposals for that company, then reads that company's next deadline.
+When deadlines match, the worker expires a secret proposal before its dependent
+bindings so the same transaction rejects those still pending.
 Companies rotate fairly between bounded passes. Retained history creates no work.
 No pending proposal, unresolved write, or failed reconciliation means no recurring
 query. Unscoped legacy hints still reconstruct all companies.
