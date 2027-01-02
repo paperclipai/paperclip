@@ -310,15 +310,77 @@ describe("Browse agent-filtered Apps tab", () => {
     expect(connectorList?.textContent).not.toContain("GitHub");
   });
 
-  it("filters a realistic large catalog and connection set in linear time without redundant lookups", async () => {
+  it("includes apps connected through an allowed aggregator gateway", async () => {
+    const aggregatorPayload = {
+      provider: "arcade",
+      apps: [
+        {
+          provider: "arcade",
+          connectionId: "conn-arcade",
+          appSlug: "custom-crm",
+          appName: "Custom CRM",
+          toolkit: "custom-crm",
+          accounts: [{ id: "acct-crm", alias: "Support CRM", status: "active" }],
+        },
+      ],
+      discovery: { availability: "available", message: null },
+      sync: {
+        status: "ready",
+        coverage: "supported_catalog",
+        checked: 10,
+        total: 10,
+        failed: 0,
+        lastCompletedAt: new Date().toISOString(),
+        error: null,
+      },
+    };
+    const arcadeApp = makeApplication("app-arcade", "Arcade", "arcade");
+    const arcadeGateway = makeConnection("conn-arcade", "app-arcade", "Work Arcade", "arcade");
+    vi.mocked(toolsApi.listGallery).mockResolvedValue({
+      apps: [getConnectableAppDefinition("arcade")!, getConnectableAppDefinition("github")!],
+    } as never);
+    vi.mocked(toolsApi.listApplications).mockResolvedValue({
+      applications: [arcadeApp, makeApplication("app-github", "GitHub", "github")],
+    } as never);
+    vi.mocked(toolsApi.listConnections).mockResolvedValue({
+      connections: [arcadeGateway, makeConnection("conn-github", "app-github", "Org GitHub", "github")],
+    } as never);
+    vi.mocked(toolsApi.listAggregatorApps).mockResolvedValue(aggregatorPayload as never);
+    vi.mocked(toolsApi.syncAggregatorApps).mockResolvedValue(aggregatorPayload as never);
+    vi.mocked(toolsApi.getEffectiveProfileConnectionsForAgent).mockResolvedValue({
+      agentId: "agent-plain",
+      profileIds: ["profile-1"],
+      allowedConnectionIds: ["conn-arcade"],
+      installedConnections: [],
+    } as never);
+
+    await renderBrowse("/APP/apps?source=installed&agent=plain-support");
+
+    const connectorList = host.querySelector('[role="list"][aria-label="Connector list"]');
+    expect(connectorList).not.toBeNull();
+    expect(connectorList!.textContent).toContain("Custom CRM");
+    expect(connectorList!.textContent).not.toContain("GitHub");
+  });
+
+  it("filters a realistic large catalog and connection set in linear time with a bounded lookup counter", async () => {
     const shippedApps = APP_STORE_DEFINITIONS.slice(0, 60);
     const applications: ToolApplication[] = [];
     const connections: ToolConnection[] = [];
+    let connectionIdReads = 0;
     for (let i = 0; i < shippedApps.length; i += 1) {
       const def = shippedApps[i]!;
       applications.push(makeApplication(`app-${i}`, def.name, def.slug));
       for (let j = 0; j < 3; j += 1) {
-        connections.push(makeConnection(`conn-${i}-${j}`, `app-${i}`, `${def.name} Account ${j + 1}`, def.slug));
+        const rawId = `conn-${i}-${j}`;
+        const conn = makeConnection(rawId, `app-${i}`, `${def.name} Account ${j + 1}`, def.slug);
+        Object.defineProperty(conn, "id", {
+          enumerable: true,
+          get() {
+            connectionIdReads += 1;
+            return rawId;
+          },
+        });
+        connections.push(conn);
       }
     }
 
@@ -336,6 +398,9 @@ describe("Browse agent-filtered Apps tab", () => {
 
     expect(agentsApi.list).toHaveBeenCalledTimes(1);
     expect(toolsApi.getEffectiveProfileConnectionsForAgent).toHaveBeenCalledTimes(1);
+    // Deterministic O(N) bound across 180 connections: nested scans (O(N^2) = 32,400+) fail immediately.
+    expect(connectionIdReads).toBeGreaterThan(0);
+    expect(connectionIdReads).toBeLessThan(connections.length * 10);
 
     const connectorList = host.querySelector('[role="list"][aria-label="Connector list"]');
     expect(connectorList).not.toBeNull();

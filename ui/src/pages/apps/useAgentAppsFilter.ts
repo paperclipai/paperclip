@@ -8,6 +8,7 @@ import { effectiveAgentConnectionsQuery } from "@/lib/tools-queries";
 export interface AgentFilterableRow {
   connections: readonly Pick<ToolConnection, "id">[];
   chatEndpoints: readonly Pick<ChatEndpoint, "assignedAgentId">[];
+  upstreamApps?: readonly { connectionId: string; accounts: readonly unknown[] }[];
 }
 
 export function resolveAgentByParam(agents: readonly Agent[] | undefined, agentParam: string | null): Agent | null {
@@ -53,7 +54,12 @@ export function useAgentAppsFilter({
       if (!selectedAgent) return false;
       return (
         row.connections.some((connection) => allowedConnectionIds.has(connection.id)) ||
-        row.chatEndpoints.some((endpoint) => endpoint.assignedAgentId === selectedAgent.id)
+        row.chatEndpoints.some((endpoint) => endpoint.assignedAgentId === selectedAgent.id) ||
+        Boolean(
+          row.upstreamApps?.some(
+            (snapshot) => snapshot.accounts.length > 0 && allowedConnectionIds.has(snapshot.connectionId),
+          ),
+        )
       );
     },
     [allowedConnectionIds, selectedAgent],
