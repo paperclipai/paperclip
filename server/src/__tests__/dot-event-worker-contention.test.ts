@@ -1,12 +1,12 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { createDb, dotMailboxItems, dotRunnerAssignments, heartbeatRuns, issueComments, issues, mcpEventDeliveries, mcpEventSubscriptions, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, createDb, dotMailboxItems, dotRunnerAssignments, heartbeatRuns, issueComments, issues, issueThreadInteractions, mcpEventDeliveries, mcpEventSubscriptions, nativeRunFinalizations } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { createDeliveryWorkCoordinator, DEFAULT_DELIVERY_WORK_MAX_CONCURRENT_RUNS } from "../services/delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { createPublicMcpEvents } from "../services/public-mcp/events.js";
-import { fixture, setDotRunnerDb } from "./helpers/dot-runner-harness.js";
+import { fixture, offeredNativeReview, setDotRunnerDb } from "./helpers/dot-runner-harness.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 let local: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -70,7 +70,7 @@ async function offer(f: Awaited<ReturnType<typeof fixture>>) {
   };
 }
 
-it.each(["current", "stopped", "Stop requested", "lost checkout", "hidden", "turn_stopping"] as const)(
+it.each(["current", "stopped", "Stop requested", "lost checkout", "reassigned", "hidden", "expired", "turn_stopping"] as const)(
   "rechecks Dot work before retry after the first callback fails (%s)",
   async state => {
     const f = await fixture({}, db);
@@ -104,8 +104,16 @@ it.each(["current", "stopped", "Stop requested", "lost checkout", "hidden", "tur
         case "lost checkout":
           await db.update(issues).set({ checkoutRunId: null, executionRunId: null }).where(eq(issues.id, work.issueId));
           break;
+        case "reassigned": {
+          const [another] = await db.insert(agents).values({ companyId: f.company.id, name: "New assignee", status: "idle" }).returning();
+          await db.update(issues).set({ assigneeAgentId: another!.id }).where(eq(issues.id, work.issueId));
+          break;
+        }
         case "hidden":
           await db.update(issues).set({ hiddenAt: new Date(now) }).where(eq(issues.id, work.issueId));
+          break;
+        case "expired":
+          await db.update(dotRunnerAssignments).set({ expiresAt: new Date(now + 1_000) }).where(eq(dotRunnerAssignments.runId, work.runId));
           break;
         case "turn_stopping":
           await db.update(heartbeatRuns).set({ nativePhase: "turn_stopping" }).where(eq(heartbeatRuns.id, work.runId));
@@ -229,6 +237,51 @@ it.each([false, true])("only retries a follow-up callback for an unread correcti
     await worker.stop();
   }
 });
+
+it.each(["pending", "lost review checkout", "changed decision", "resolved by this run"] as const)(
+  "checks the current completion review owner before retrying its Dot callback (%s)",
+  async state => {
+    const { f, run, issueId, assignment, interaction, contextSnapshot } = await offeredNativeReview("openai_dot", db);
+    let now = Date.now();
+    const calls: string[] = [];
+    const worker = createPublicMcpEvents(db, f.oauth, async () => { throw new Error("Unexpected personal dispatch"); }, {
+      enableDotRunner: true,
+      now: () => now,
+      fetch: async (_url, init) => {
+        const event = JSON.parse(String(init.body));
+        if (event.data.bindingId !== f.snapshot.bindingId) return new Response(null, { status: 204 });
+        expect(event.data.kind).toBe("assignment");
+        calls.push(event.eventId);
+        return new Response(null, { status: calls.length === 1 ? 503 : 204 });
+      },
+    });
+    try {
+      await worker.tick();
+      expect(calls).toHaveLength(1);
+      if (state === "lost review checkout" || state === "resolved by this run") {
+        await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+      }
+      if (state === "changed decision") {
+        await db.update(heartbeatRuns).set({ contextSnapshot: { ...contextSnapshot, nativeReviewDecisionId: randomUUID() } })
+          .where(eq(heartbeatRuns.id, run.id));
+      }
+      if (state === "resolved by this run") {
+        await db.update(issueThreadInteractions).set({ status: "accepted", resolvedByAgentId: f.agent.id, resolvedByRunId: run.id })
+          .where(eq(issueThreadInteractions.id, interaction!.id));
+      }
+      now += 2_000;
+      await worker.tick();
+      const [delivery] = await db.select({ outcome: mcpEventDeliveries.outcome }).from(mcpEventDeliveries)
+        .innerJoin(dotMailboxItems, eq(mcpEventDeliveries.mailboxItemId, dotMailboxItems.id))
+        .where(eq(dotMailboxItems.assignmentId, assignment.id));
+      const valid = state === "pending" || state === "resolved by this run";
+      expect(delivery?.outcome).toBe(valid ? "delivered_waiting_for_pickup" : "filtered");
+      expect(calls).toEqual(valid ? [calls[0], calls[0]] : [calls[0]]);
+    } finally {
+      await worker.stop();
+    }
+  },
+);
 
 it.each(["already due", "with a later retry", "during pagination"] as const)(
   "delivers an independent Dot offer while preserving same-binding callback order (%s)",

@@ -2,11 +2,10 @@ import { performance } from "node:perf_hooks";
 import { authorizeDotCloudEvent, currentDotEventNamespace } from "./dot-cloud-event-authority.js";
 import {cloudEventAuthoritySchema,cloudEventValidationOrigin,currentTenantEventOrigin,type CloudEventAuthority} from "./cloud-event-authority.js";
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, count, getTableColumns, inArray, eq, gt, gte, isNotNull, isNull, lt, lte, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, count, getTableColumns, inArray, eq, gt, gte, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
-import { companies, activityLog, issueComments, issues, heartbeatRuns, dotMailboxItems, dotAgentBindings, dotRunnerAssignments, mcpEventAdmissions as admissions, mcpEventDeliveries as deliveries, mcpEventSubscriptions as subscriptions, mcpOauthGrants, type Db } from "@paperclipai/db";
-import { assignmentStopFieldsSql, assignmentStopRequested, dotRunnerBroker, noPendingDotAcceptance } from "../../modules/external-agents/index.js";
-import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "../native-runtime/native-review-participant.js";
+import { companies, activityLog, issueComments, heartbeatRuns, dotMailboxItems, dotAgentBindings, dotRunnerAssignments, mcpEventAdmissions as admissions, mcpEventDeliveries as deliveries, mcpEventSubscriptions as subscriptions, mcpOauthGrants, type Db } from "@paperclipai/db";
+import { dotRunnerBroker } from "../../modules/external-agents/index.js";
 import { beforePendingChatResetCondition } from "../current-chat-message.js";
 import { ISSUE_STATUSES } from "@paperclipai/shared";
 import { createLocalEncryptedCipher, localEncryptedProvider } from "../../secrets/local-encrypted-provider.js";
@@ -17,6 +16,7 @@ import type { DeadlineReconciliationSnapshot } from "../deadline-reconciliation.
 import { type ApiDispatch } from "./capabilities.js";
 import { PublicMcpDisabledError, type McpPrincipal, type PublicMcpOAuth } from "./oauth.js";
 import { boundedJson, callbackUrl, eventFetch, McpEventError, postEvent, signingKey, verifyCallback, type EventFetch } from "./event-webhooks.js";
+import { readDotCallbackWork } from "./dot-callback-work.js";
 import { waitingForDotPickup } from "./idle-event-schedule.js";
 import { dotCallbackTracingEnabled, traceDotCallback, type DotCallbackTrace } from "./dot-callback-timing.js";
 
@@ -255,64 +255,8 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
       }, cursor: null };
   }
 
-  type DotWorkEventKind = "assignment" | "follow_up";
-  async function readDotWorkEvent(query: Pick<Db, "select">, s: Subscription, itemId: number, kind: DotWorkEventKind,
-    at: number, offeredOnly = false) {
-    if (!s.bindingId) return undefined;
-    const cutoff = new Date(at);
-    const [work] = await query.select({ assignmentId: dotRunnerAssignments.id, bindingId: dotMailboxItems.bindingId,
-      assignmentStatus: dotRunnerAssignments.status, acceptBy: dotRunnerAssignments.acceptBy, expiresAt: dotRunnerAssignments.expiresAt,
-      canRemind: offeredOnly ? noPendingDotAcceptance(query, s.companyId, dotRunnerAssignments.id) : sql<boolean>`true`,
-      bindingGeneration: dotMailboxItems.bindingGeneration, references: dotMailboxItems.references,
-      subscriptionExpiresAt: subscriptions.expiresAt, stop: assignmentStopFieldsSql,
-      runId: heartbeatRuns.id, agentId: heartbeatRuns.agentId, issueId: issues.id,
-      assigneeAgentId: issues.assigneeAgentId, checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId,
-      reviewContext: sql`jsonb_build_object(
-        'nativeReviewInteractionId', ${heartbeatRuns.contextSnapshot}->'nativeReviewInteractionId',
-        'nativeReviewDecisionId', ${heartbeatRuns.contextSnapshot}->'nativeReviewDecisionId'
-      )`,
-    }).from(dotMailboxItems)
-      .innerJoin(subscriptions, and(eq(subscriptions.id, s.id), eq(subscriptions.companyId, dotMailboxItems.companyId),
-        eq(subscriptions.bindingId, dotMailboxItems.bindingId), eq(subscriptions.grantId, s.grantId),
-        isNull(subscriptions.stoppedAt), gt(subscriptions.expiresAt, cutoff)))
-      .innerJoin(dotAgentBindings, and(eq(dotAgentBindings.id, dotMailboxItems.bindingId), eq(dotAgentBindings.companyId, s.companyId),
-        eq(dotAgentBindings.generation, dotMailboxItems.bindingGeneration), eq(dotAgentBindings.grantId, s.grantId),
-        eq(dotAgentBindings.providerKind, "openai_dot"), isNull(dotAgentBindings.revokedAt)))
-      .innerJoin(mcpOauthGrants, and(eq(mcpOauthGrants.id, dotAgentBindings.grantId), eq(mcpOauthGrants.companyId, s.companyId),
-        eq(mcpOauthGrants.agentId, dotAgentBindings.agentId), eq(mcpOauthGrants.userId, dotAgentBindings.operatorId),
-        eq(mcpOauthGrants.purpose, "agent"), isNull(mcpOauthGrants.revokedAt)))
-      .innerJoin(dotRunnerAssignments, and(eq(dotRunnerAssignments.id, dotMailboxItems.assignmentId), eq(dotRunnerAssignments.companyId, s.companyId),
-        eq(dotRunnerAssignments.agentId, dotAgentBindings.agentId), eq(dotRunnerAssignments.bindingId, dotMailboxItems.bindingId),
-        eq(dotRunnerAssignments.bindingGeneration, dotMailboxItems.bindingGeneration)))
-      .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, dotRunnerAssignments.runId), eq(heartbeatRuns.companyId, s.companyId),
-        eq(heartbeatRuns.agentId, dotRunnerAssignments.agentId), eq(heartbeatRuns.status, "running")))
-      .innerJoin(issues, and(eq(issues.id, heartbeatRuns.nativeIssueId), eq(issues.companyId, s.companyId), isNull(issues.hiddenAt)))
-      .where(and(eq(dotMailboxItems.id, itemId), eq(dotMailboxItems.companyId, s.companyId), eq(dotMailboxItems.bindingId, s.bindingId),
-        eq(dotMailboxItems.kind, kind),
-        kind === "follow_up" ? sql`(${dotMailboxItems.references}->'consumed') is distinct from 'true'::jsonb` : undefined,
-        or(isNull(heartbeatRuns.nativePhase), notInArray(heartbeatRuns.nativePhase, ["terminal_failure", "turn_stopping", "turn_stopped"])),
-        or(offeredOnly ? undefined : eq(dotRunnerAssignments.status, "accepted"),
-          and(eq(dotRunnerAssignments.status, "offered"), gt(dotRunnerAssignments.acceptBy, cutoff))),
-        gt(dotRunnerAssignments.expiresAt, cutoff)));
-    if (!work || assignmentStopRequested(work.stop)) return undefined;
-    const reviewContext = readNativeReviewAssignmentContext(work.reviewContext);
-    if (reviewContext) {
-      const review = await getNativeReviewAssignment(query as Db, {
-        companyId: s.companyId, issueId: work.issueId, agentId: work.agentId,
-        contextSnapshot: reviewContext, actingRunId: work.runId, allowResolvedByRunId: work.runId,
-      });
-      if (!review || (review.interaction.status === "pending" && work.executionRunId !== work.runId)) return undefined;
-    } else if (work.assigneeAgentId !== work.agentId || ![work.checkoutRunId, work.executionRunId].includes(work.runId)) {
-      return undefined;
-    }
-    const deadline = Math.min(work.expiresAt.getTime(), work.subscriptionExpiresAt.getTime(),
-      work.assignmentStatus === "offered" ? work.acceptBy.getTime() : Infinity);
-    const checkedAt = Math.max(at, now());
-    return checkedAt < deadline ? { ...work, deadline, checkedAt } : undefined;
-  }
-
   async function readOpenDotOffer(query: Pick<Db, "select">, s: Subscription, itemId: number, at: number) {
-    const offer = await readDotWorkEvent(query, s, itemId, "assignment", at, true);
+    const offer = await readDotCallbackWork(query, s, itemId, { kind: "assignment", at, now, offeredOnly: true });
     if (!offer) return undefined;
     const deferUntil = offer.canRemind ? null : new Date(Math.min(offer.checkedAt + dotAcceptanceRecheckMs, offer.deadline));
     return { ...offer, deferUntil };
@@ -554,7 +498,7 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     }
     const workKind = eventData?.kind === "assignment" || eventData?.kind === "follow_up" ? eventData.kind : null;
     if (s.bindingId && workKind && claim.mailboxItemId !== null && reminderItemId === null
-      && !await readDotWorkEvent(db, s, claim.mailboxItemId, workKind, now())) {
+      && !await readDotCallbackWork(db, s, claim.mailboxItemId, { kind: workKind, at: now(), now })) {
       await db.update(deliveries).set({ finishedAt: new Date(now()), outcome: "filtered" })
         .where(and(eq(deliveries.id, claim.id), eq(deliveries.attempts, claim.attempts), isNull(deliveries.finishedAt)));
       return true;
