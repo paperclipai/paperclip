@@ -1614,6 +1614,9 @@ describe("openapi routes", () => {
       expect(method["x-paperclip-authorization"]).toEqual({ actor: "board" });
     }
     expect(invitation.post.requestBody.content["application/json"].schema.required).toContain("name");
+    const response = binding.get.responses["200"].content["application/json"].schema;
+    expect(response.properties.binding.properties.pairingOperatorId).toMatchObject({ type: "string" });
+    expect(response.properties.binding.required).not.toContain("pairingOperatorId");
     expect(binding.delete.requestBody.content["application/json"].schema.required).toContain("bindingId");
   });
 

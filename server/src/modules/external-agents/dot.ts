@@ -911,7 +911,8 @@ function createBroker(db: Db) {
         ? Math.min(offered.acceptBy.getTime(), offered.expiresAt.getTime(), expiresAt) - Date.now() : 0;
       return { id: b.id, companyId: b.companyId, agentId: b.agentId, generation: b.generation, status: b.status, providerKind: b.providerKind, dotUrl: b.dotUrl,
         readyAt: b.readyAt, pairingExpiresAt: b.pairingExpiresAt, challengeExpiresAt: b.challengeExpiresAt, connected, subscriptionVerified,
-        ...(b.providerKind === "openai_dot" && b.status === "pairing" && viewer?.operatorId === b.operatorId
+        ...((b.providerKind === "openai_dot" || b.providerKind === "claude_duet")
+          && b.status === "pairing" && viewer?.operatorId === b.operatorId
           ? { pairingOperatorId: b.operatorId } : {}),
         ...(setupVerification && { setupVerification }),
         ...(readyOperator && operatorGrant && subscriptionVerified && !active ? { chatOperatorId: b.operatorId } : {}),

@@ -64,9 +64,11 @@ export function DuetConnectionPanel({ companyId, agentId, userId, invite }: {
   const data = state.isFetchedAfterMount && state.isSuccess ? state.data : undefined;
   const binding = data?.binding;
   const ready = !!data && isReady(data);
-  const acceptsCode = !binding || (!binding.connected && binding.status === "pairing");
-  const canPair = !!data?.enabled && data.canManageBinding && data.canConfigureConnection && !!data.resourceUrl
-    && data.agentStatus !== "pending_approval" && acceptsCode;
+  const pending = binding?.status === "pairing" && !binding.connected ? binding : null;
+  const acceptsCode = !!userId && (!binding || pending?.pairingOperatorId === userId);
+  const canSetUp = !!data?.enabled && data.canManageBinding && data.canConfigureConnection && !!data.resourceUrl
+    && data.agentStatus !== "pending_approval";
+  const canPair = canSetUp && acceptsCode;
   const refresh = () => cache.invalidateQueries({ queryKey: key });
   const pair = useMutation({
     mutationFn: async (replaceBindingId?: string) => {
@@ -100,18 +102,27 @@ export function DuetConnectionPanel({ companyId, agentId, userId, invite }: {
     setCodeRequest(null);
     pair.mutate(codeRequest.replaceBindingId);
   }, [codeRequest, data, binding?.id, acceptsCode, canPair, state.fetchStatus, busy, confirmRevoke, pair.mutate]);
-  const currentCode = canPair && pairing && binding?.id === pairing.bindingId ? pairing : null;
+  const expiresAt = Date.parse(pending?.pairingExpiresAt ?? "");
+  const expired = pending && expiresAt <= Date.now();
+  const localCode = canPair && pairing && pending?.id === pairing.bindingId
+    && Date.parse(pairing.expiresAt) === expiresAt ? pairing : null;
+  const currentCode = expired ? null : localCode;
+  const { refetch } = state;
   useEffect(() => {
-    if (!currentCode) return;
+    if (!pending || !Number.isFinite(expiresAt) || (!localCode && expiresAt <= Date.now())) return;
     const timer = window.setTimeout(() => {
+      if (!localCode) {
+        void refetch();
+        return;
+      }
       setPairing(null);
-      setCodeRequest({ replaceBindingId: currentCode.bindingId });
-    }, Math.max(0, Date.parse(currentCode.expiresAt) - Date.now()));
+      setCodeRequest({ replaceBindingId: pending.id });
+    }, Math.max(0, expiresAt - Date.now()));
     return () => window.clearTimeout(timer);
-  }, [currentCode]);
+  }, [pending, expiresAt, localCode, refetch]);
   useEffect(() => {
-    if (binding?.connected) setPairing(null);
-  }, [binding?.connected]);
+    if (data && !busy && !localCode) setPairing(null);
+  }, [data, busy, localCode]);
   const wasWaiting = useRef(!!invite);
   useEffect(() => {
     if (ready && wasWaiting.current) {
@@ -124,6 +135,7 @@ export function DuetConnectionPanel({ companyId, agentId, userId, invite }: {
   const error = state.error ?? revoke.error ?? (!binding?.connected && pair.error);
   const pendingApproval = data?.agentStatus === "pending_approval";
   const approvalId = pendingApproval && invite?.approvalId;
+  const checkStatus = <Button type="button" variant="outline" disabled={state.isFetching || busy} onClick={() => void refetch()}>Check status</Button>;
   const recovery = invite
     ? <>Open this agent’s <Link className="underline underline-offset-2" to={agentDetailHref(agentId, "runtime")} onClick={invite.onClose}>Runtime settings</Link> to revoke access and reconnect.</>
     : <>Revoke access below, then reconnect.</>;
@@ -159,17 +171,23 @@ export function DuetConnectionPanel({ companyId, agentId, userId, invite }: {
           title="Verify Claude Duet" description="Paste this into Claude Duet to check the connected agent." />
         <p className="text-xs text-muted-foreground">Missing tools? Check that this connector is enabled in {connectors}, then send the prompt again.</p>
         <p className="text-xs text-muted-foreground">If authorization failed or the account or agent is wrong, stop here. {recovery}</p>
-      </> : currentCode ? <DuetPairingFields pairing={currentCode} url={data.resourceUrl} />
+      </> : pending && !acceptsCode ? <p role="status">
+        {expired ? "This code expired. Ask the person who started setup to create a new code."
+          : "Ask the person who started setup to finish connecting Claude Duet. Only they can create a new code."}
+      </p>
+      : currentCode ? <DuetPairingFields pairing={currentCode} url={data.resourceUrl} />
       : canPair && (busy || codeRequest) ? <p role="status">Preparing a one-use code…</p>
       : canPair ? <>
-        <p>{binding ? "If you started setup in another tab, continue there. Creating a new code invalidates any previous code." : "Claude Duet is disconnected."}</p>
+        <p>{expired ? "This code expired. Create a new code to continue setup."
+          : binding ? "If you started setup in another tab, continue there. Creating a new code invalidates any previous code." : "Claude Duet is disconnected."}</p>
         <Button type="button" variant="outline" disabled={busy || state.fetchStatus !== "idle"}
           onClick={() => pair.mutate(binding?.id)}>{binding ? "Create new code" : "Reconnect Claude Duet"}</Button>
       </> : <p role="status">Access ended. {recovery}</p>}
     {!invite && <>
+      {canSetUp && pending && !localCode && !codeRequest && !error && checkStatus}
       <p className="text-xs text-muted-foreground">Claude hosts Duet and doesn’t report usage or costs. Stopping a run or revoking access in Paperclip cannot confirm that work stopped in Claude. Check {openDuet} for active work and approvals.</p>
       {data?.canManageBinding && binding && (confirmRevoke === binding.id ? <div className="space-y-2">
-        <p>Revoke this agent’s access across your Claude account? To reconnect, sign in again through {connectors}.</p>
+        <p>{pending ? "Revoke this agent’s access and invalidate the pending code?" : "Revoke this agent’s access across your Claude account?"} To reconnect, sign in again through {connectors}.</p>
         <div className="flex items-center justify-between gap-2">
           <Button type="button" variant="ghost" disabled={busy} onClick={() => setConfirmRevoke(null)}>Cancel</Button>
           <Button type="button" variant="destructive" disabled={busy} onClick={() => revoke.mutate(binding.id)}>Confirm revoke</Button>
@@ -191,7 +209,7 @@ export function DuetConnectionPanel({ companyId, agentId, userId, invite }: {
       {!ready && <Button variant="ghost" onClick={invite.onClose}>Save &amp; exit</Button>}
       {ready ? <Button className="ml-auto" onClick={invite.onClose}>Done</Button>
         : approvalId ? <Button asChild><Link to={`/approvals/${approvalId}`} onClick={invite.onClose}>Review approval</Link></Button>
-        : <Button variant="outline" disabled={state.isFetching || busy} onClick={() => void state.refetch()}>Check status</Button>}
+        : checkStatus}
     </div>
   </>;
 }

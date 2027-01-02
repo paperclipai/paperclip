@@ -184,6 +184,16 @@ DELETE /api/agents/{agentId}/access-members/{memberId}
 
 Removes an access member. Returns `422` when attempting to remove the privacy owner, or when `visibility` is `"private"` and attempting to remove the target agent itself, the calling user or agent, or any responsible user of the calling agent.
 
+## Check Claude Duet setup
+
+```
+GET /api/companies/{companyId}/agents/{agentId}/duet-binding
+```
+
+During setup, only the operator who created the pending code and can still configure the agent receives `binding.pairingOperatorId`. Compare it with the current user ID before offering a replacement. This read never returns the code. Other editors with `canManageBinding` can still revoke the binding explicitly.
+
+To replace a code, send the current binding ID as `replaceBindingId` in a POST to the same path. Expiry does not transfer ownership. If the binding changed or consent completed, the request returns `409`. Read the current state before trying again.
+
 ## Check Dot setup
 
 ```

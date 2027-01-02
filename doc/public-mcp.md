@@ -46,7 +46,8 @@ code in the connector settings.
    Only reconnect an existing connection if it belongs to this agent.
 3. On Paperclip's consent page, paste the one-use code from the invitation.
    Check the company, agent and permissions before approving. Keep the code
-   out of chat. If it expires, use **Create new code**.
+   out of chat. The original tab renews the code at expiry. If you reopen
+   setup, only the person who started it can choose **Create new code**.
 4. Copy the verification prompt into [Claude Duet](https://claude.ai/duet).
    It checks the company and agent IDs with `paperclip_duet_capabilities`
    before calling `paperclip_duet_connect` with both `companyId` and
