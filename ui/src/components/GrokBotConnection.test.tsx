@@ -220,6 +220,24 @@ describe("Grok invitation pairing", () => {
     vi.clearAllMocks();
   });
 
+  it.each([false, true])("shows the blocked Grok invitation without setup controls, connected=%s", async connected => {
+    connection = { ...endedConnection, agentStatus: "terminated", agentLifecycleState: "cleaning_up", canConfigureConnection: false,
+      binding: connected ? { ...endedConnection.binding!, connected: true, routine: { ...endedConnection.binding!.routine!, configured: false } } : null };
+    const tab = await mountTab();
+    const button = (name: string) => Array.from(tab.container.querySelectorAll("button")).find(el => el.textContent === name);
+    await settle(() => expect(tab.container.textContent).toContain("Paperclip is cleaning up this agent"));
+    expect(tab.container.querySelector('button[aria-label="Copy connection instructions"]')).toBeNull();
+    expect(tab.container.querySelector('button[aria-label="Copy routine instructions"]')).toBeNull();
+    expect(button("Continue")).toBeUndefined();
+    const reads = vi.mocked(grokBotApi.connection).mock.calls.length;
+    await act(async () => button("Check status")!.click());
+    await settle(() => expect(vi.mocked(grokBotApi.connection).mock.calls.length).toBeGreaterThan(reads));
+    await act(async () => button("Save & exit")!.click());
+    expect(grokBotApi.pair).not.toHaveBeenCalled();
+    expect(grokBotApi.configure).not.toHaveBeenCalled();
+    expect(grokBotApi.verify).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["mailbox_updated", "accepted", "offered", "The routine received the mailbox update. Grok Bot hasn’t acknowledged it.", "Waiting for Grok Bot to accept this assignment."],
     ["mailbox_updated", "acknowledged", "offered", "Grok Bot acknowledged the mailbox update.", "Waiting for Grok Bot to accept this assignment."],
