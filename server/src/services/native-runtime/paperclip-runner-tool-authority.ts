@@ -1726,13 +1726,26 @@ export class PaperclipRunnerToolAuthority {
         const query = typeof input.query === "string" ? input.query.toLowerCase() : "";
         const words = searchWords(query);
         const baseReadCondition = await issueReadSqlCondition(this.db, this.#privacyActor(context.run));
-        const resolvedSearch = await resolveRunnerTaskSearchFilters(
-          this.db,
-          this.binding.companyId,
-          channelActor,
-          baseReadCondition,
-          { labelFilter: input.labelFilter, channel: input.channel, query },
-        );
+        let resolvedSearch;
+        try {
+          resolvedSearch = await resolveRunnerTaskSearchFilters(
+            this.db,
+            this.binding.companyId,
+            channelActor,
+            baseReadCondition,
+            { labelFilter: input.labelFilter, channel: input.channel, query },
+          );
+        } catch (error) {
+          if (!(error instanceof HttpError) || error.status !== 400) throw error;
+          const code = record(error.details).code;
+          if (code === "invalid_channel_path") {
+            return { outcome: "failed", code, message: "Use a channel path such as build/auth, a subtree such as build/*, or a channel UUID. Use query for text." };
+          }
+          if (code === "invalid_label_filter") {
+            return { outcome: "failed", code, message: "Use a label key, key=value, or key=value1|value2." };
+          }
+          throw error;
+        }
         if (resolvedSearch.empty) {
           return { tasks: [], limit, returnedCount: 0, hasMore: false, nextCursor: null };
         }

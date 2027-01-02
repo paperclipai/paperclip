@@ -3078,6 +3078,19 @@ describe("PaperclipRunnerToolAuthority", () => {
       });
 
       // 4. search_tasks with labelFilter, channel (exact, subtree build/*, UUID), private channel exclusion, and cursor pagination
+      for (const [code, filters] of [
+        ["invalid_channel_path", { channel: "Display Name" }],
+        ["invalid_label_filter", { labelFilter: "bad key=demo" }],
+      ] as const) {
+        const result = await authority.execute({
+          tool: "search_tasks",
+          callId: `search-${code}`,
+          arguments: filters,
+        });
+        expect(result).toMatchObject({ outcome: "failed", code, message: expect.any(String) });
+        expect(JSON.stringify(result)).not.toContain(Object.values(filters)[0]);
+      }
+
       const byRoleUnion = (await authority.execute({
         tool: "search_tasks",
         callId: "search-label-union",
