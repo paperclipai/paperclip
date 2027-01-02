@@ -415,6 +415,7 @@ export async function validateToolContent(input: {
    * file-upload tool. Defaults to `false`.
    */
   preserveNotionUploadGrant?: boolean;
+  recordFallbackSecretExfiltration?: boolean;
 }) {
   const sensitiveMode = input.sensitiveMode ?? "redact";
   const promptInjectionMode = input.promptInjectionMode ?? (input.direction === "result" ? "block" : "ignore");
@@ -453,6 +454,7 @@ export async function validateToolContent(input: {
   }
 
   let promptFindings: string[] = [];
+  let recordedFindings: string[] = [];
   let detectorMetadata: PromptInjectionDetectorMetadata | undefined;
   if (promptInjectionMode !== "ignore") {
     // Wrapping allows the existing recursive redactor to handle root arrays and
@@ -495,12 +497,17 @@ export async function validateToolContent(input: {
       };
     } else {
       promptFindings = Array.from(new Set([...scanPromptInjection(input.value), ...preservedSpanFindings]));
+      if (input.direction === "result" && input.recordFallbackSecretExfiltration === true) {
+        recordedFindings = promptFindings.filter(
+          (code) => code === "secret_exfiltration" && !preservedSpanFindings.includes(code),
+        );
+      }
       detectorMetadata = { detector: "regex", ...(outcome ? { fallbackReason: outcome.reason, model: outcome.model, invocationId: outcome.invocationId } : {}) };
     }
   }
   if (promptFindings.length > 0) {
     findings.push(...promptFindings);
-    if (promptInjectionMode === "block") {
+    if (promptInjectionMode === "block" && promptFindings.length > recordedFindings.length) {
       throw new ToolContentValidationError(
         "Tool result contained prompt-injection instructions and was blocked",
         "prompt_injection_blocked",
@@ -515,6 +522,7 @@ export async function validateToolContent(input: {
     auditValue,
     summary: redactedSummary,
     findings,
+    recordedFindings,
     detectorMetadata,
   };
 }

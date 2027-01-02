@@ -41,6 +41,18 @@ export const GITHUB_DURABLE_PUBLICATION_TOOLS = [
   "publish_artifact",
 ] as const;
 
+const GITHUB_DIFF_SECTIONS: readonly unknown[] = ["files", "changes_since_review"];
+
+export function isGitHubDiffRead(
+  tool: Pick<ToolGatewayDescriptor, "providerType" | "upstreamToolName">,
+  parameters: unknown,
+) {
+  return tool.providerType === "paperclip_github_chat" &&
+    tool.upstreamToolName === "read_pull_request" &&
+    typeof parameters === "object" && parameters !== null &&
+    "section" in parameters && GITHUB_DIFF_SECTIONS.includes(parameters.section);
+}
+
 export const GITHUB_BOT_TOOLS = [
   {
     name: "read_pull_request",
