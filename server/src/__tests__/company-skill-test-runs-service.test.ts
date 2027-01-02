@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
   assets,
@@ -704,5 +704,195 @@ describeEmbeddedPostgres("companySkillService skill test runs", () => {
       attachments: [],
       workProducts: [],
     });
+  });
+
+  it("returns Skill not found and cleans up the harness issue when the skill is deleted before insert", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Tester",
+      role: "engineer",
+      status: "idle",
+      adapterType: "codex_local",
+      adapterConfig: { model: "gpt-5.4", instructionsFilePath: "/tmp/AGENTS.md" },
+    });
+    const skill = await svc.createLocalSkill(companyId, {
+      name: "Ephemeral Skill",
+      slug: "ephemeral-skill",
+      markdown: "# Ephemeral Skill\n",
+    });
+
+    const cleanedIssueIds: string[] = [];
+    let createdIssueId: string | null = null;
+    let wakeCalls = 0;
+
+    await expect(
+      svc.createTestRun(
+        companyId,
+        skill.id,
+        { content: "run against deleted skill", agentId },
+        { type: "user", userId: "local-board" },
+        {
+          createHarnessIssue: async (issue) => {
+            createdIssueId = issue.id;
+            await db.insert(issues).values({ ...issue, companyId, priority: "medium" });
+            await svc.deleteSkill(companyId, skill.id);
+            return { id: issue.id };
+          },
+          wakeHarnessIssue: async () => {
+            wakeCalls += 1;
+          },
+          cleanupHarnessIssue: async (issueId) => {
+            cleanedIssueIds.push(issueId);
+            await db
+              .update(issues)
+              .set({ status: "cancelled", hiddenAt: new Date() })
+              .where(eq(issues.id, issueId));
+          },
+        },
+      ),
+    ).rejects.toMatchObject({ status: 404, message: "Skill not found" });
+
+    expect(createdIssueId).toBeTruthy();
+    expect(cleanedIssueIds).toEqual([createdIssueId]);
+    expect(wakeCalls).toBe(0);
+  });
+
+  it("blocks a concurrent skill delete behind the run-start lock and enforces the active run guard", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Tester",
+      role: "engineer",
+      status: "idle",
+      adapterType: "codex_local",
+      adapterConfig: { model: "gpt-5.4", instructionsFilePath: "/tmp/AGENTS.md" },
+    });
+    const skill = await svc.createLocalSkill(companyId, {
+      name: "Concurrent Skill",
+      slug: "concurrent-skill",
+      markdown: "# Concurrent Skill\n",
+    });
+    const priorRun = await svc.createTestRun(
+      companyId,
+      skill.id,
+      { content: "completed prior run", agentId },
+      { type: "user", userId: "local-board" },
+      runDeps(companyId),
+    );
+    await db
+      .update(companySkillTestRuns)
+      .set({ status: "succeeded" })
+      .where(eq(companySkillTestRuns.id, priorRun.id));
+
+    let lockedPriorRun!: () => void;
+    const priorRunLocked = new Promise<void>((resolve) => {
+      lockedPriorRun = resolve;
+    });
+    let releasePriorRun!: () => void;
+    const priorRunBarrier = new Promise<void>((resolve) => {
+      releasePriorRun = resolve;
+    });
+
+    const holdPriorRunTx = db.transaction(async (tx) => {
+      await tx
+        .select({ id: companySkillTestRuns.id })
+        .from(companySkillTestRuns)
+        .where(eq(companySkillTestRuns.id, priorRun.id))
+        .for("update");
+      lockedPriorRun();
+      await priorRunBarrier;
+    });
+
+    let deleteSettled = false;
+    let createResult:
+      | Promise<{ ok: true; value: Awaited<ReturnType<typeof svc.createTestRun>> } | { ok: false; error: unknown }>
+      | undefined;
+    let deleteResult: Promise<{ ok: true } | { ok: false; error: unknown }> | undefined;
+
+    try {
+      await priorRunLocked;
+
+      createResult = svc.createTestRun(
+        companyId,
+        skill.id,
+        { content: "active skill test", agentId },
+        { type: "user", userId: "local-board" },
+        runDeps(companyId),
+      ).then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
+
+      await vi.waitFor(async () => {
+        let lockCode: string | undefined;
+        try {
+          await db.transaction(async (tx) => {
+            await tx
+              .select({ id: companySkills.id })
+              .from(companySkills)
+              .where(eq(companySkills.id, skill.id))
+              .for("update", { noWait: true });
+          });
+        } catch (err) {
+          const pgErr = err as { code?: string; cause?: { code?: string } };
+          lockCode = pgErr.code ?? pgErr.cause?.code;
+        }
+        expect(lockCode).toBe("55P03");
+      }, { timeout: 5_000, interval: 20 });
+
+      deleteResult = svc.deleteSkill(companyId, skill.id).then(
+        () => {
+          deleteSettled = true;
+          return { ok: true as const };
+        },
+        (error: unknown) => {
+          deleteSettled = true;
+          return { ok: false as const, error };
+        },
+      );
+
+      await vi.waitFor(async () => {
+        const rows = await db.execute<{ count: number }>(
+          sql`select count(*)::int as count from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and wait_event = 'transactionid'`,
+        );
+        expect(Number(rows[0]?.count ?? 0)).toBeGreaterThanOrEqual(2);
+      }, { timeout: 5_000, interval: 20 });
+      expect(deleteSettled).toBe(false);
+    } finally {
+      releasePriorRun();
+      await Promise.allSettled([holdPriorRunTx, createResult, deleteResult]);
+    }
+
+    const created = await createResult!;
+    expect(created.ok).toBe(true);
+    if (created.ok) {
+      expect(created.value.status).toBe("queued");
+    }
+    const deletion = await deleteResult!;
+    expect(deletion.ok).toBe(false);
+    if (!deletion.ok) {
+      expect(deletion.error).toMatchObject({
+        status: 422,
+        message: 'Cannot delete skill "Concurrent Skill" while an active or recovering run may still need it.',
+      });
+    }
+    expect(await svc.getById(companyId, skill.id)).not.toBeNull();
   });
 });
