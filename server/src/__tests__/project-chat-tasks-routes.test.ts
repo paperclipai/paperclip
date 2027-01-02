@@ -899,8 +899,40 @@ const support = await getEmbeddedPostgresTestSupport();
         );
         const pageQuery = capturedRoute.queries.find((q) => q.query.includes("other_project_name"));
         expect(pageQuery).toBeDefined();
-        const pagePlanNodes = await explainGenericPlan(singleConnDb, pageQuery!, { disableSeqScan: true });
-        expect(pagePlanNodes.some((node) => node.index === "issues_company_project_visible_updated_idx")).toBe(true);
+        const pagePlanTree = await explainGenericPlanTree(singleConnDb, pageQuery!);
+        const allPageNodes = flattenRawPlan(pagePlanTree);
+        const projectLimitBranch = allPageNodes.find((node) => {
+          if (node["Node Type"] !== "Limit") return false;
+          const branchNodes = flattenRawPlan(node);
+          return (
+            branchNodes.some((child) => child["Index Name"] === "issues_company_project_visible_updated_idx") &&
+            !branchNodes.some(
+              (child) => child["Node Type"] === "Append" || child["Node Type"] === "Merge Append",
+            )
+          );
+        });
+        expect(projectLimitBranch).toBeDefined();
+        const projectArmNodes = flattenRawPlan(projectLimitBranch!);
+        expect(
+          projectArmNodes.some(
+            (node) =>
+              (node["Node Type"] === "Index Scan" || node["Node Type"] === "Index Only Scan") &&
+              node["Index Name"] === "issues_company_project_visible_updated_idx",
+          ),
+        ).toBe(true);
+        expect(projectArmNodes.filter((node) => node["Node Type"] === "Sort")).toEqual([]);
+        expect(
+          projectArmNodes.filter(
+            (node) => node["Node Type"] === "Bitmap Heap Scan" || node["Node Type"] === "Bitmap Index Scan",
+          ),
+        ).toEqual([]);
+        const indexNode = projectArmNodes.find(
+          (node) => node["Index Name"] === "issues_company_project_visible_updated_idx",
+        )!;
+        expect(Number(indexNode["Actual Rows"] ?? 0)).toBeLessThanOrEqual(16);
+        for (const sortNode of allPageNodes.filter((node) => node["Node Type"] === "Sort")) {
+          expect(Number(sortNode["Actual Rows"] ?? 0)).toBeLessThanOrEqual(32);
+        }
       } finally {
         await singleConnDb.$client.end({ timeout: 0 });
       }
