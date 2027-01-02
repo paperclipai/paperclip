@@ -40,3 +40,10 @@ it("applies Debian security updates and purges global npm caches in the weekly-r
   expect(upgrade, "the upgrade must run in the layer the weekly epoch refreshes").toBeGreaterThan(epoch);
   expect(production.slice(epoch, Math.max(npmCleanup, upgrade))).not.toMatch(/^RUN /m);
 });
+
+it("installs the bundled agent CLIs by default and skips them only when INSTALL_AGENT_CLIS is not true", () => {
+  const production = stageBody("production");
+  expect(production).toMatch(/^ARG INSTALL_AGENT_CLIS=true$/m);
+  const install = production.match(/^.*npm install --global[^\n]*$/m)?.[0] ?? "";
+  expect(install).toMatch(/if \[ "\$\{INSTALL_AGENT_CLIS\}" = "true" \]; then npm install --global .*@anthropic-ai\/claude-code@latest.*; fi/);
+});
