@@ -2348,17 +2348,24 @@ async function buildRuntime(input: {
   // identifiers are NOT here; they scope the outer session key only (see
   // `keyIdentity`). The fingerprint builder accepts only this identity.
   const managedAiConnection = parseObject(config.managedAiConnection);
+  const managedAiRouting = parseObject(config.managedAiRouting);
   const managedLocalCodexHome = acpxAgent === "codex" && mode === "persistent" &&
-    !executionTargetIsRemote && executionTarget?.kind !== "remote" &&
+    os.platform() !== "win32" && !executionTargetIsRemote && executionTarget?.kind !== "remote" &&
     typeof managedAiConnection.sessionIdentity === "string" && managedAiConnection.sessionIdentity &&
     resolvedAdapterEnv.HOME && path.isAbsolute(resolvedAdapterEnv.HOME) &&
     resolvedAdapterEnv.CODEX_HOME === path.join(resolvedAdapterEnv.HOME, "provider")
       ? resolvedAdapterEnv.HOME : undefined;
   const managedSsh = useRemoteProcessSession && executionTarget?.kind === "remote" && executionTarget.transport === "ssh";
+  const localCodexFingerprintEnv = { ...resolvedAdapterEnv };
+  if (managedLocalCodexHome && managedAiRouting.kind === "microsoft-foundry" &&
+    parseObject(managedAiRouting.foundry).authMode === "entra_service_principal") {
+    delete localCodexFingerprintEnv.PAPERCLIP_AI_PROVIDER_KEY;
+    delete localCodexFingerprintEnv.PAPERCLIP_AI_PROVIDER_URL;
+  }
   const managedLocalCodexIdentity = managedLocalCodexHome ? {
-    ...managedAiSessionFingerprintConfig({ env: resolvedAdapterEnv }, managedLocalCodexHome),
+    ...managedAiSessionFingerprintConfig({ env: localCodexFingerprintEnv }, managedLocalCodexHome),
     connection: managedAiConnection.sessionIdentity,
-    routing: parseObject(config.managedAiRouting),
+    routing: managedAiRouting,
   } : undefined;
   let fingerprintIdentity: SessionFingerprintIdentity = {
     ...(input.ctx.agentIdentity ? { agentIdentityKeyId: input.ctx.agentIdentity.keyId } : {}),
@@ -2435,8 +2442,6 @@ async function buildRuntime(input: {
   };
   const sessionKey = buildSessionKey(keyIdentity, fingerprint);
   if (managedLocalCodexHome) {
-    // Full scope, not the shortened session fingerprint, authorizes access to
-    // transcript files. Keep the actual launch env pointed at this run's home.
     const scope = createHash("sha256")
       .update(stableJson({ keyIdentity, fingerprintIdentity, managedLocalCodexIdentity })).digest("hex");
     await linkManagedCodexSessionHistory(path.join(managedLocalCodexHome, "provider"), stateDir, scope);

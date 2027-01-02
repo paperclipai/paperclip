@@ -1,7 +1,6 @@
 import { lstat, mkdir, readlink, rmdir, symlink } from "node:fs/promises";
 import path from "node:path";
 
-/** Keep only Codex conversation files beyond a managed credential home's lifetime. */
 export async function linkManagedCodexSessionHistory(home: string, stateDir: string, scope: string) {
   const root = path.join(stateDir, "managed-codex-sessions");
   const scoped = path.join(root, scope);
@@ -22,8 +21,6 @@ export async function linkManagedCodexSessionHistory(home: string, stateDir: str
       return null;
     });
     if (existing?.isSymbolicLink() && await readlink(link) === destination) continue;
-    // Observability creates these directories before linking to them. Replace
-    // only empty placeholders, never move or delete an existing transcript.
     if (existing?.isDirectory()) await rmdir(link);
     await symlink(destination, link, "dir");
   }
