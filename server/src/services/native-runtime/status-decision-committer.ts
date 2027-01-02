@@ -2692,6 +2692,7 @@ export async function commitNativeStatusDecision(input: {
         const childCompletionContext =
           isCompletedChildParent && parent
             ? {
+                ...(parent.chatConversationId ? { chatConversationId: parent.chatConversationId } : {}),
                 completedChildIssueId: input.issueId,
                 ...childCompletionDelivery,
                 childIssueIds: parent.childIssueIds,
@@ -2753,6 +2754,7 @@ export async function commitNativeStatusDecision(input: {
           reason: "issue_children_completed",
           idempotencyKey: `issue_children_completed:${parent.id}:${input.issueId}${childCompletionRevision}`,
           payload: {
+            ...(parent.chatConversationId ? { chatConversationId: parent.chatConversationId } : {}),
             completedChildIssueId: input.issueId,
             ...childCompletionDelivery,
             childIssueIds: parent.childIssueIds,
@@ -2761,6 +2763,7 @@ export async function commitNativeStatusDecision(input: {
             childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
           },
           contextSnapshot: {
+            ...(parent.chatConversationId ? { chatConversationId: parent.chatConversationId } : {}),
             completedChildIssueId: input.issueId,
             ...childCompletionDelivery,
             childIssueIds: parent.childIssueIds,
