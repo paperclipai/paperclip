@@ -319,6 +319,9 @@ describe("cli auth routes", () => {
     expect(res.status).toBe(200);
     expect(res.headers["content-type"]).toContain("text/markdown");
     expect(res.text).toContain("# Paperclip Skill");
+    // HTTP installs get one file, so it must hold the sections SKILL.md points to.
+    expect(res.text).toContain("# Paperclip skill: less common workflows");
+    expect(res.text).toContain("## Conversation tasks");
   });
 
   it("marks challenge status as requiring sign-in for anonymous viewers", async () => {
