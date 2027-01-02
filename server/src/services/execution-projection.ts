@@ -122,7 +122,7 @@ const museSilentLabel = "No recent Muse detector check";
 type ExternalProviderWait =
   | { provider: "muse"; offeredAt?: Date; reconnecting?: false; state: MuseOfferState | "stopping"; receiverContactAt?: Date | null }
   | { provider: "openai_dot" | "grok_bot"; offeredAt?: Date; reconnecting?: false }
-  | { provider: "claude_duet"; offeredAt: Date; reconnecting?: false; pickupDeadline: Date }
+  | { provider: "claude_duet"; offeredAt: Date; reconnecting?: false; pickupDeadline: Date; current: boolean }
   | { provider: typeof dotAgentBindings.$inferSelect.providerKind; reconnecting: true };
 type Recovery = Pick<
   typeof issueRecoveryActions.$inferSelect,
@@ -347,8 +347,10 @@ export async function executionProjectionsForRuns(
           recoveryState: nativeRunFinalizations.recoveryState,
           leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt,
           phase: nativeRunFinalizations.phase,
-          lastRecoveryDisposition: sql<string | null>`${nativeRunFinalizations.recoveryHistory} -> -1 ->> 'disposition'`,
-          lastRecoveryAt: sql<string | null>`${nativeRunFinalizations.recoveryHistory} -> -1 ->> 'at'`,
+          lastRecoveryDisposition: sql<string | null>`case when ${nativeRunFinalizations.recoveryState} = 'awaiting_runner_reattach'
+            then ${nativeRunFinalizations.recoveryHistory} -> -1 ->> 'disposition' end`,
+          lastRecoveryAt: sql<string | null>`case when ${nativeRunFinalizations.recoveryState} = 'awaiting_runner_reattach'
+            then ${nativeRunFinalizations.recoveryHistory} -> -1 ->> 'at' end`,
           matchingSession: sql<boolean>`(${and(
             eq(heartbeatRuns.nativeIssueId, nativeRunFinalizations.issueId),
             eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.runtimeMode, "native"),
@@ -379,7 +381,8 @@ export async function executionProjectionsForRuns(
           liveAssignment,
           eq(nativeRunFinalizations.runId, dotRunnerAssignments.runId),
           eq(nativeRunFinalizations.companyId, dotRunnerAssignments.companyId),
-          eq(nativeRunFinalizations.recoveryState, "awaiting_runner_reattach"),
+          or(eq(nativeRunFinalizations.recoveryState, "awaiting_runner_reattach"),
+            and(eq(dotAgentBindings.providerKind, "claude_duet"), dotAssignmentOffered)),
           eq(nativeRunFinalizations.phase, "observed"),
           isNull(nativeRunFinalizations.resultId),
           isNull(nativeRunFinalizations.failureCode),
@@ -525,7 +528,10 @@ export async function executionProjectionsForRuns(
       waitingByRun.set(runId, { provider: "muse", offeredAt, ...offer });
     }
   }
-  const reviewHandoffs: string[] = [];
+  const reviews = new Set(dotJournalAssignments
+    .filter(row => row.controllerGeneration !== null && readNativeReviewAssignmentContext(row))
+    .map(row => row.runId));
+  const activeReviews = reviews.size ? await read(() => activeNativeReviewRunIds(db, companyId, [...reviews])) : new Set<string>();
   for (const assignment of dotJournalAssignments) {
     const { runId, provider, offeredAt, offered, matchingSession, controllerGeneration, assignmentControllerGeneration, phase } = assignment;
     const driver = dotJournalProviderByRun.get(runId);
@@ -535,29 +541,26 @@ export async function executionProjectionsForRuns(
       continue;
     }
     if (!provider || driver !== provider || !assignment.bindingId || !offeredAt || assignmentControllerGeneration === null) continue;
-    if (controllerGeneration !== null && (!matchingSession || assignmentStopRequested(assignment.stopFields))) continue;
+    if (provider !== "claude_duet" && controllerGeneration !== null && (!matchingSession || assignmentStopRequested(assignment.stopFields))) continue;
+    const ownsTask = reviews.has(runId) ? activeReviews.has(runId) : assignment.ownsTask;
     // A replacement controller cannot offer pickup until it has adopted this assignment.
-    if (offered && (controllerGeneration === null || controllerGeneration === assignmentControllerGeneration)) {
+    if (offered) {
       if (provider === "claude_duet") {
-        waitingByRun.set(runId, { provider, offeredAt, pickupDeadline: assignment.pickupDeadline });
-        if (assignment.pickupDeadline > now) duetOffers.set(runId, assignment.bindingId);
-      } else {
+        const current = ownsTask && matchingSession && controllerGeneration === assignmentControllerGeneration;
+        waitingByRun.set(runId, { provider, offeredAt, pickupDeadline: assignment.pickupDeadline, current });
+        if (current && assignment.pickupDeadline > now) duetOffers.set(runId, assignment.bindingId);
+      } else if (controllerGeneration === null || controllerGeneration === assignmentControllerGeneration) {
         waitingByRun.set(runId, { provider, offeredAt });
       }
     }
     const coordinator = coordinatorByRun.get(runId);
-    if (matchingSession && controllerGeneration !== null && phase && coordinator &&
+    if (ownsTask && matchingSession && controllerGeneration !== null && phase && coordinator &&
         !coordinator.resultId && !coordinator.failureCode &&
         isExternalRunnerControllerHandoff({ ...assignment, assignmentControllerGeneration, controllerGeneration, phase, now })) {
       // Recheck the operator and task even when Duet has already accepted the assignment.
       if (provider === "claude_duet") duetOffers.set(runId, assignment.bindingId);
-      if (readNativeReviewAssignmentContext(assignment)) reviewHandoffs.push(runId);
-      else if (assignment.ownsTask) waitingByRun.set(runId, { provider, reconnecting: true });
+      waitingByRun.set(runId, { provider, reconnecting: true });
     }
-  }
-  if (reviewHandoffs.length) {
-    const valid = await read(() => activeNativeReviewRunIds(db, companyId, reviewHandoffs));
-    for (const runId of valid) waitingByRun.set(runId, { provider: dotJournalProviderByRun.get(runId)!, reconnecting: true });
   }
 
   const setupByAgent = new Map(unstartedAgentRows.map((agent) => {
@@ -992,6 +995,11 @@ export function projectExecution(
           projection.cause = "duet_offer_expired";
           projection.nextAction = "The pickup window closed. Wait for this run to end or use Stop.";
           return set("waiting_for_provider", "Claude Duet offer expired");
+        }
+        if (!waitingForProvider.current) {
+          projection.cause = "duet_assignment_unavailable";
+          projection.nextAction = "This assignment is no longer current. Wait for the run to end or use Stop.";
+          return set("waiting_for_provider", "Claude Duet assignment unavailable");
         }
         if (duetState === "unavailable") return duetUnavailable();
         if (duetState === "access") return duetAccess();

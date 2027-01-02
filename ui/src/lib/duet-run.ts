@@ -5,6 +5,7 @@ type PickupState = Pick<ActiveRunForIssue, "status" | "startedAt" | "execution">
 
 export function duetPickupBlocker(run: PickupState) {
   if (run.execution?.cause === "duet_offer_expired") return "Claude Duet offer expired.";
+  if (run.execution?.cause === "duet_assignment_unavailable") return "Claude Duet assignment unavailable.";
   if (run.execution?.cause === "duet_task_access") return "Check task access for Claude Duet.";
   return null;
 }

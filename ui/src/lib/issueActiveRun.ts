@@ -10,6 +10,9 @@ export function issueRunQueueOrder(run: Pick<ActiveRunForIssue, "status" | "exec
 
 function preferActiveExecution(run: ActiveRunForIssue, live: LiveRunForIssue) {
   if (run.id !== live.id || isTerminalRunStatus(live.status)) return false;
+  if (run.execution?.cause === "duet_assignment_unavailable" && live.execution?.manualPickup === "claude_duet") {
+    return live.status === "queued" || run.execution.lastConfirmedActivityAt === live.execution.lastConfirmedActivityAt;
+  }
   return run.execution?.cause === "duet_stopping" || preferMuseExecution(run.execution, live.execution);
 }
 
