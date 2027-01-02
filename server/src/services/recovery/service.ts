@@ -326,6 +326,7 @@ const latestIssueRunForAgentStatement = preparedStatement((db: Db) =>
       resultJson: recoveryRunResultColumn,
       startedAt: heartbeatRuns.startedAt,
       createdAt: heartbeatRuns.createdAt,
+      finishedAt: heartbeatRuns.finishedAt,
     })
     .from(heartbeatRuns)
     .where(
@@ -1006,11 +1007,33 @@ export type AdapterFailureRecoveryClassification =
   | { kind: "configuration_incomplete" }
   | null;
 
+function resolveAdapterFailureObservedAt(
+  latestRun: {
+    finishedAt?: Date | string | null;
+    startedAt?: Date | string | null;
+    createdAt?: Date | string | null;
+  },
+  fallback: Date,
+): Date {
+  for (const raw of [latestRun.finishedAt, latestRun.startedAt, latestRun.createdAt]) {
+    if (raw instanceof Date && !Number.isNaN(raw.getTime())) return raw;
+    if (typeof raw === "string" && raw.trim().length > 0) {
+      const parsed = new Date(raw);
+      if (!Number.isNaN(parsed.getTime())) return parsed;
+    }
+  }
+  return fallback;
+}
+
 export function classifyAdapterFailureForRecovery(
   latestRun: Pick<
     NonNullable<LatestIssueRun>,
     "error" | "errorCode" | "resultJson"
-  >,
+  > & {
+    finishedAt?: Date | string | null;
+    startedAt?: Date | string | null;
+    createdAt?: Date | string | null;
+  },
   now = new Date(),
 ): AdapterFailureRecoveryClassification {
   if (isProviderQuotaActionRequired(latestRun, now)) return null;
@@ -1058,17 +1081,17 @@ export function classifyAdapterFailureForRecovery(
     : null;
   if (
     parsedPersistedRetryAt &&
-    !Number.isNaN(parsedPersistedRetryAt.getTime()) &&
-    parsedPersistedRetryAt > now
+    !Number.isNaN(parsedPersistedRetryAt.getTime())
   ) {
     return {
       kind: "provider_quota",
-      retryAt: parsedPersistedRetryAt,
+      retryAt: parsedPersistedRetryAt > now ? parsedPersistedRetryAt : now,
       parsedResetTime: true,
     };
   }
 
-  const parsedClockReset = parseProviderQuotaClockReset(error, now);
+  const resetObservedAt = resolveAdapterFailureObservedAt(latestRun, now);
+  const parsedClockReset = parseProviderQuotaClockReset(error, resetObservedAt);
   if (parsedClockReset) {
     return {
       kind: "provider_quota",
@@ -1509,6 +1532,7 @@ export function recoveryService(
         resultJson: recoveryRunResultColumn,
         startedAt: heartbeatRuns.startedAt,
         createdAt: heartbeatRuns.createdAt,
+        finishedAt: heartbeatRuns.finishedAt,
       })
       .from(heartbeatRuns)
       .where(
