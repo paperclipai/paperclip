@@ -556,9 +556,14 @@ describe("project env routes", () => {
         const endpoint = `/api/projects/${project.id}`;
         const readProject = async () => (await db.select().from(projects).where(eq(projects.id, project.id)))[0];
 
+        await db.update(projects).set({ deletionClaimExpiresAt: new Date(0) }).where(eq(projects.id, project.id));
         const invalidStatus = await request(app).patch(endpoint).send({ status: "deleting" });
         expect(invalidStatus.status).toBe(400);
-        expect((await readProject()).deletionClaimToken).toBe(project.deletionClaimToken);
+        expect(await readProject()).toMatchObject({
+          status: "deleting", deletionClaimToken: project.deletionClaimToken, deletionClaimExpiresAt: new Date(0),
+        });
+        expect(mockHeartbeatService.waitForRunExecutionDrain).not.toHaveBeenCalled();
+        await db.update(projects).set({ deletionClaimExpiresAt: new Date(Date.now() + 60_000) }).where(eq(projects.id, project.id));
 
         mockAccessService.decide.mockResolvedValueOnce({ allowed: true })
           .mockResolvedValueOnce({ allowed: false, explanation: "Workspace write permission required" });

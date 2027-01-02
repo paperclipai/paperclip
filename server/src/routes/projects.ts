@@ -1201,13 +1201,18 @@ export function projectRoutes(db: Db, storage?: StorageService) {
     if (!existing) return;
     if (!(await assertProjectReadAllowed(req, res, existing))) return;
     await assertAgentCanMutateProjects(req, existing.companyId);
-    if (existing.status === "deleting" && req.body.status !== undefined) {
+    const requestedStatus = req.body.status;
+    if (existing.status === "deleting" && requestedStatus !== undefined) {
       assertBoard(req);
       if (!(await assertProjectWorkspaceWriteAllowed(req, res, existing))) return;
       if (Object.keys(req.body).length !== 1) {
         throw conflict("Change the project status separately to reopen it after interrupted deletion.");
       }
-      await resolveProjectDeletion(req, res, existing, false, req.body.status);
+      // A recovery must leave the fenced state before releasing its claim.
+      if (requestedStatus === "deleting") {
+        throw conflict("Choose a non-deleting status to reopen the project.");
+      }
+      await resolveProjectDeletion(req, res, existing, false, requestedStatus);
       return;
     }
     const body = { ...req.body };
