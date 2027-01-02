@@ -483,6 +483,28 @@ describe("Dot invitation", () => {
     expect(mocks.pairDot).toHaveBeenCalledTimes(2);
   });
 
+  it("reopens a saved Dot in cleanup without creating a new agent or prompt", async () => {
+    mockDotPairing();
+    await renderDialog();
+    dotButton()!.click();
+    await vi.waitFor(() => expect(dotCopyPrompt()).not.toBeNull());
+    flushSync(() => root?.unmount());
+    root = null;
+    mocks.createDotInvite.mockResolvedValue({ agent: { id: "unexpected-new-agent" } });
+    mocks.getDotConnection.mockResolvedValue({ enabled: true, resourceUrl: "https://paperclip.example/mcp/runner",
+      agentStatus: "terminated", agentLifecycleState: "cleaning_up", canConfigureConnection: false, binding: null });
+
+    await renderDialog();
+    dotButton()!.click();
+    await vi.waitFor(() => expect(mocks.getDotConnection).toHaveBeenCalledWith("company-1", "agent-1", undefined, true));
+    await flushReact();
+    expect(mocks.createDotInvite).toHaveBeenCalledOnce();
+    expect(mocks.pairDot).toHaveBeenCalledOnce();
+    expect(Object.values(sessionStorage)).toEqual(["agent-1"]);
+    expect(document.body.textContent).toContain("Paperclip is cleaning up this agent");
+    expect(dotCopyPrompt()).toBeNull();
+  });
+
   it("leaves a saved rejected invitation and uses the current invitation", async () => {
     mockDotPairing();
     const openDot = async () => {

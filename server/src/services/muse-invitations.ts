@@ -1,4 +1,4 @@
-import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { activityLog, agents, companies, museAgentBindings, type Db } from "@paperclipai/db";
 import { agentService } from "./agents.js";
 import { createAgentLifecycle, scheduleAgentLifecycle } from "./agent-lifecycle.js";
@@ -10,6 +10,7 @@ import { loadDefaultAgentInstructionsBundle } from "./default-agent-instructions
 import { logActivity } from "./activity-log.js";
 import { museRunnerBroker } from "./muse-runner-broker.js";
 import { resolveExternalRunnerEnvironmentId } from "./agent-runner-selection.js";
+import { firstReadablePersonalInvitation, invitationCanRecoverHire, invitationCanRemainVisible, isInvitationTeardown } from "./personal-agent-invitation-state.js";
 import { notFound, unprocessable } from "../errors.js";
 
 /** One unfinished invitation per operator/company. Only non-secret references are persisted. */
@@ -17,14 +18,16 @@ export function museInvitationService(db: Db) {
   async function pending(database: Db, companyId: string, operatorId: string, recoverIncomplete = false) {
     const rows = await database.select({ agent: agents, binding: museAgentBindings })
       .from(agents).leftJoin(museAgentBindings, and(eq(museAgentBindings.agentId, agents.id), isNull(museAgentBindings.revokedAt)))
-      .where(and(eq(agents.companyId, companyId), ne(agents.status, "terminated"),
+      .where(and(eq(agents.companyId, companyId), invitationCanRemainVisible,
         eq(agents.adapterType, "paperclip_runner"), sql`${agents.adapterConfig}->>'provider' = 'muse'`,
-        sql`((${recoverIncomplete} and ${agents.metadata}->'museInvitation'->>'operatorId' = ${operatorId}
+        sql`((${recoverIncomplete} and ${invitationCanRecoverHire} and ${agents.metadata}->'museInvitation'->>'operatorId' = ${operatorId}
           and ${agents.lifecycleOperation}->>'responsibleUserId' = ${operatorId}) or exists (select 1 from ${activityLog} where ${activityLog.companyId} = ${agents.companyId}
           and ${activityLog.entityId} = ${agents.id}::text and ${activityLog.entityType} = 'agent'
           and ${activityLog.actorType} = 'user' and ${activityLog.actorId} = ${operatorId}
           and ${activityLog.action} = 'agent.hire_created' and ${activityLog.details}->>'source' = 'muse-invitation'))`)).orderBy(desc(agents.createdAt));
-    return rows.find(row => row.binding?.status !== "ready")?.agent ?? null;
+    const unfinished = rows.filter(row => row.binding?.status !== "ready" || isInvitationTeardown(row.agent.lifecycleState))
+      .map(row => row.agent);
+    return firstReadablePersonalInvitation(database, companyId, operatorId, unfinished);
   }
   async function describe(agent: Pick<typeof agents.$inferSelect, "id" | "name" | "companyId" | "status">, database: Db = db) {
     const approval = await approvalService(database).findOpenHireApprovalForAgent(agent.companyId, agent.id);
@@ -48,6 +51,7 @@ export function museInvitationService(db: Db) {
         if (company.status !== "active") throw unprocessable("Activate this company before inviting Muse.");
         const existing = await pending(database, companyId, operatorId, true);
         if (existing) {
+          if (isInvitationTeardown(existing.lifecycleState)) return describe(existing, database);
           const [completed] = await database.select({ id: activityLog.id }).from(activityLog).where(and(
             eq(activityLog.companyId, companyId), eq(activityLog.entityId, existing.id),
             eq(activityLog.action, "agent.hire_created"), eq(activityLog.actorId, operatorId),
@@ -56,7 +60,7 @@ export function museInvitationService(db: Db) {
         }
         const svc = agentService(database);
         const environmentId = existing ? undefined : await resolveExternalRunnerEnvironmentId(database, companyId, "muse");
-        let created = existing ?? await createAgentLifecycle(database).requestHire(companyId, {
+        const hired = existing ?? await createAgentLifecycle(database).requestHire(companyId, {
           name: input.name, role: input.role, adapterType: "paperclip_runner",
           ...(environmentId ? { defaultEnvironmentId: environmentId } : {}),
           adapterConfig: { provider: "muse", lifecycleMode: "per_turn", allowUnmeteredProvider: true,
@@ -65,9 +69,9 @@ export function museInvitationService(db: Db) {
           status: company.requireBoardApprovalForNewAgents ? "pending_approval" : "idle",
           metadata: { museInvitation: { operatorId } },
         }, { createdByUserId: operatorId });
-        const bundle = await agentInstructionsService(database).materializeManagedBundle(created,
+        const bundle = await agentInstructionsService(database).materializeManagedBundle(hired,
           await loadDefaultAgentInstructionsBundle("default"), { entryFile: "AGENTS.md", replaceExisting: false });
-        created = (await svc.update(created.id, { adapterConfig: bundle.adapterConfig }, { allowPendingApprovalConfigUpdate: true }))!;
+        const created = (await svc.update(hired.id, { adapterConfig: bundle.adapterConfig }, { allowPendingApprovalConfigUpdate: true }))!;
         await database.transaction(async tx => {
           const txDb = tx as unknown as Db;
           const access = accessService(txDb);

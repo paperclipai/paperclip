@@ -1,3 +1,4 @@
+import { connectionLifecycleBlock } from "@/lib/agent-connection-lifecycle";
 import { describeError } from "@/api/errors";
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -68,6 +69,7 @@ function GrokInvitationForm({ companyId, companyName, account, onBack, onClose }
   }, gcTime: 0, onSettled: () => cache.invalidateQueries({ queryKey: key }) });
   const confirmed = account.current && connection.isFetchedAfterMount ? connection.data : undefined;
   const binding = confirmed?.binding;
+  const lifecycleBlocked = !!connectionLifecycleBlock(confirmed);
   const verify = useGrokRoutineVerification(companyId, invitation?.agent.id, binding, connection.refetch);
   const accessEnded = binding != null && !binding.connected && binding.status !== "pairing";
   const allowed = connection.isSuccess && canPair(confirmed);
@@ -104,6 +106,7 @@ function GrokInvitationForm({ companyId, companyName, account, onBack, onClose }
   const pairError = allowed && pair.variables === binding?.id ? pair.error : null;
   const error = resume.error ?? connection.error ?? create.error ?? pairError ?? configure.error ?? verify.error;
   const next = () => {
+    if (lifecycleBlocked) return;
     if (step === 0) { if (invitation) setStep(1); else create.mutate(); }
     else if (step === 1) setStep(2);
     else if (step === 2) { if (routine?.configured && !editingCredentials && !webhookUrl && !webhookKey) setStep(3); else configure.mutate(); }
@@ -125,6 +128,6 @@ function GrokInvitationForm({ companyId, companyName, account, onBack, onClose }
     approvalHref={invitation?.approvalId && (confirmed?.agentStatus ?? invitation.agent.status) === "pending_approval" ? `/approvals/${invitation.approvalId}` : undefined}
     webhookUrl={webhookUrl} webhookKey={webhookKey} editingCredentials={editingCredentials} onEditCredentials={() => setEditingCredentials(true)} onDetails={setDetails} onCredentials={(url, key) => { setWebhookUrl(url); setWebhookKey(key); }}
     onBack={() => step === 0 ? onBack() : setStep((step - 1) as GrokSetupStep)}
-    onExit={() => { if (!invitation && details.name.trim() && details.botName.trim()) create.mutate(undefined, { onSuccess: onClose }); else if (!accessEnded && step === 2 && webhookUrl && webhookKey) configure.mutate(undefined, { onSuccess: onClose }); else onClose(); }}
-    onNext={next} onRetry={() => { if (connection.error) void connection.refetch(); else if (resume.error) void resume.refetch(); else if (pairError) pair.mutate(pair.variables); else next(); }} />;
+    onExit={() => { if (!invitation && details.name.trim() && details.botName.trim()) create.mutate(undefined, { onSuccess: onClose }); else if (confirmed?.canConfigureConnection && !accessEnded && step === 2 && webhookUrl && webhookKey) configure.mutate(undefined, { onSuccess: onClose }); else onClose(); }}
+    onNext={next} onRetry={() => { if (lifecycleBlocked || connection.error) void connection.refetch(); else if (resume.error) void resume.refetch(); else if (pairError) pair.mutate(pair.variables); else next(); }} />;
 }
