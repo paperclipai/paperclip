@@ -938,6 +938,28 @@ describe("plugin worker manager duplex channel route", () => {
     }
   });
 
+  it("refuses duplex opens before route allocation while worker retirement awaits exit", async () => {
+    const slots = createDuplexRouteSlotController(1);
+    const acquire = vi.spyOn(slots, "tryAcquire");
+    const handle = makeDuplexHandle({ duplexRouteSlots: slots });
+    try {
+      await handle.start();
+      const session = await handle.openDuplexChannel(
+        duplexOpenInput({ mode: "normal", closeMode: "bad-ack" }),
+      );
+      await session.close();
+      expect(handle.status).toBe("running");
+      acquire.mockClear();
+
+      await expect(
+        handle.openDuplexChannel(duplexOpenInput({ mode: "normal" })),
+      ).rejects.toThrow('Cannot open a duplex channel — worker for "test.plugin" is retiring');
+      expect(acquire).not.toHaveBeenCalled();
+    } finally {
+      await handle.stop().catch(() => undefined);
+    }
+  });
+
   it("retires the worker on an unconfirmed close acknowledgement", async () => {
     const handle = makeDuplexHandle({
       duplexChannelLimits: { closeTimeoutMs: 200 },
