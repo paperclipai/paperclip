@@ -66,6 +66,8 @@ type InboxScopeFilters = {
   category: InboxCategoryFilter;
   approvalStatus: InboxApprovalFilter;
   showApprovalStatus: boolean;
+  /** Offers the Shared messages category; set only while Chat sharing is on. */
+  showSharedMessagesCategory?: boolean;
   onCategoryChange: (value: InboxCategoryFilter) => void;
   onApprovalStatusChange: (value: InboxApprovalFilter) => void;
   onClear: () => void;
@@ -75,6 +77,7 @@ const INBOX_CATEGORY_OPTIONS: ReadonlyArray<[InboxCategoryFilter, string]> = [
   ["everything", "All categories"],
   ["issues_i_touched", "My recent tasks"],
   ["join_requests", "Join requests"],
+  ["shared_messages", "Shared messages"],
   ["approvals", "Approvals"],
   ["failed_runs", "Failed runs"],
   ["alerts", "Alerts"],
@@ -256,7 +259,9 @@ export function IssueFiltersPopover({
                 <div className="space-y-1" data-filter-options="inbox-category">
                   <span className="text-xs text-muted-foreground">Category</span>
                   <div className="space-y-0.5">
-                    {INBOX_CATEGORY_OPTIONS.map(([value, label]) => {
+                    {INBOX_CATEGORY_OPTIONS.filter(
+                      ([value]) => value !== "shared_messages" || inboxScopeFilters.showSharedMessagesCategory === true,
+                    ).map(([value, label]) => {
                       const selected = inboxScopeFilters.category === value;
                       return (
                         <button

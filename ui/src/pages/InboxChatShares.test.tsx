@@ -1,0 +1,240 @@
+// @vitest-environment jsdom
+
+import { act, type ReactNode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Issue, ReceivedChatShareSummary } from "@paperclipai/shared";
+import { queryKeys } from "@/lib/queryKeys";
+import { Inbox } from "./Inbox";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const api = vi.hoisted(() => ({
+  compact: vi.fn(),
+  inboxMine: vi.fn(),
+  approvals: vi.fn(),
+  joinRequests: vi.fn(),
+  agents: vi.fn(),
+  projects: vi.fn(),
+  directory: vi.fn(),
+  labels: vi.fn(),
+  dismissals: vi.fn(),
+  experimentalSettings: vi.fn(),
+  attentionSummary: vi.fn(),
+  liveRuns: vi.fn(),
+  receivedShares: vi.fn(),
+  markShareRead: vi.fn(),
+}));
+const route = vi.hoisted(() => ({
+  params: new URLSearchParams("view=mine"),
+  pathname: "/issues",
+}));
+
+vi.mock("@/api/issues", () => ({
+  issuesApi: {
+    listCompact: api.compact,
+    inboxMine: api.inboxMine,
+    list: vi.fn(async () => []),
+    listLabels: api.labels,
+    archiveFromInbox: vi.fn(),
+  },
+}));
+vi.mock("@/api/approvals", () => ({ approvalsApi: { list: api.approvals } }));
+vi.mock("@/api/chatShares", () => ({ chatSharesApi: { listReceivedPage: api.receivedShares, markRead: api.markShareRead } }));
+vi.mock("@/api/agents", () => ({ agentsApi: { list: api.agents } }));
+vi.mock("@/api/projects", () => ({ projectsApi: { list: api.projects } }));
+vi.mock("@/api/access", () => ({
+  accessApi: {
+    listUserDirectory: api.directory,
+    listJoinRequests: api.joinRequests,
+  },
+}));
+vi.mock("@/api/inboxDismissals", () => ({ inboxDismissalsApi: { list: api.dismissals } }));
+vi.mock("@/api/instanceSettings", () => ({ instanceSettingsApi: { getExperimental: api.experimentalSettings } }));
+vi.mock("@/api/heartbeats", () => ({ heartbeatsApi: { list: vi.fn(async () => []), liveRunsForCompany: api.liveRuns } }));
+vi.mock("@/api/attention", () => ({ attentionApi: { summary: api.attentionSummary, taskIndex: vi.fn(async () => ({ taskIds: [] })) } }));
+vi.mock("@/context/ToastContext", () => ({
+  useToastActions: () => ({ pushToast: vi.fn() }),
+  useOptionalToastActions: () => ({ pushToast: vi.fn() }),
+}));
+vi.mock("@/context/SidebarContext", () => ({ useSidebar: () => ({ isMobile: false }) }));
+vi.mock("@/hooks/usePreloadTaskChats", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/hooks/usePreloadTaskChats")>(),
+  usePreloadTaskChats: () => {},
+}));
+vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompanyId: "company-1" }) }));
+vi.mock("@/context/BreadcrumbContext", () => ({ useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }) }));
+vi.mock("@/context/DialogContext", () => ({ useDialogActions: () => ({ openNewIssue: () => {} }) }));
+vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({ useCoordinatorWorkspaceEnabled: () => ({ userId: "user-1", loaded: true }) }));
+vi.mock("@/hooks/useStreamlinedUiEnabled", () => ({ useStreamlinedUiEnabled: () => ({ enabled: true }) }));
+vi.mock("@/hooks/useShowAgentCreatedTasks", () => ({ useShowAgentCreatedTasks: () => false }));
+vi.mock("@/hooks/useWarmTaskDetailCode", () => ({ useWarmTaskDetailCode: () => {} }));
+vi.mock("@/hooks/useUpdateIssueMutation", () => ({ useUpdateIssueMutation: () => ({ mutate: vi.fn() }) }));
+vi.mock("@/hooks/useTaskCancellation", () => ({ useTaskCancellation: () => vi.fn(), TaskCancellationDismissedError: class extends Error {} }));
+vi.mock("@/hooks/useIssueRowDetails", () => ({ useIssueRowDetails: () => ({ enrichIssueRow: (issue: Issue) => issue }) }));
+vi.mock("@/hooks/useSharedPolling", () => ({ useSharedPollingQuery: () => ({ enabled: false }), usePublishSharedQueryData: () => {} }));
+vi.mock("@/lib/router", () => ({
+  useSearchParams: () => [route.params, vi.fn()],
+  useNavigate: () => vi.fn(),
+  useLocation: () => ({ pathname: route.pathname, search: `?${route.params}`, hash: "" }),
+  Link: ({ children, to }: { children: ReactNode; to: string }) => <a href={to}>{children}</a>,
+}));
+vi.mock("@/components/TaskList", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/components/TaskList")>(),
+  TaskList: ({ items }: { items: { issue: Issue }[] }) => (
+    <div>{items.map(({ issue }) => <span data-task key={issue.id}>{issue.title}</span>)}</div>
+  ),
+}));
+vi.mock("@/components/TaskListToolbar", () => ({ TaskListToolbar: () => null }));
+vi.mock("@/components/TruncatedText", () => ({ TruncatedTextMarqueeProvider: ({ children }: { children: ReactNode }) => children }));
+vi.mock("@/components/ui/flyout", () => ({ FlyoutAppearanceProvider: ({ children }: { children: ReactNode }) => children }));
+vi.mock("@/components/IssueRow", () => ({
+  IssueRow: ({ issue }: { issue: Issue }) => <span data-task>{issue.title}</span>,
+  InboxArchiveButton: () => null,
+}));
+vi.mock("@/components/QueryView", () => ({
+  useQueryView: (query: { data?: unknown; error?: unknown; refetch: unknown }) => ({
+    kind: query.error ? "error" : query.data ? "ready" : "loading",
+    error: query.error,
+    retry: query.refetch,
+  }),
+}));
+
+function receivedShare(overrides: Partial<ReceivedChatShareSummary> = {}): ReceivedChatShareSummary {
+  return {
+    id: "share-1",
+    companyId: "company-1",
+    issueId: "issue-9",
+    issueIdentifier: "PAP-42",
+    issueTitle: "Quarterly budget",
+    note: "Worth a look before Friday",
+    createdByUserId: "user-2",
+    createdAt: new Date().toISOString(),
+    messageCount: 2,
+    artifactCount: 1,
+    readAt: null,
+    ...overrides,
+  };
+}
+
+describe("Inbox received chat shares", () => {
+  let client: QueryClient;
+  let root: Root;
+  let container: HTMLDivElement;
+  let createIssue: typeof import("../../storybook/fixtures/paperclipData").createIssue;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    localStorage.clear();
+    vi.stubGlobal("IntersectionObserver", class { observe() {} disconnect() {} });
+    ({ createIssue } = await vi.importActual<typeof import("../../storybook/fixtures/paperclipData")>("../../storybook/fixtures/paperclipData"));
+    route.params = new URLSearchParams("view=mine");
+    route.pathname = "/inbox/mine";
+    api.agents.mockResolvedValue([]);
+    api.projects.mockResolvedValue([]);
+    api.directory.mockResolvedValue({
+      users: [{ principalId: "user-2", status: "active", user: { id: "user-2", name: "Dana Sender", email: null, image: null } }],
+    });
+    api.labels.mockResolvedValue([]);
+    api.dismissals.mockResolvedValue([]);
+    api.attentionSummary.mockImplementation(() => new Promise<never>(() => {}));
+    api.liveRuns.mockResolvedValue([]);
+    api.approvals.mockResolvedValue([]);
+    api.joinRequests.mockResolvedValue([]);
+    api.inboxMine.mockResolvedValue({
+      userId: "user-1",
+      issues: [createIssue({ id: "task-1", companyId: "company-1", title: "Mine task", parentId: null })],
+      contextIssues: [],
+      failureRuns: [],
+      failureIssueIds: [],
+    });
+    api.receivedShares.mockResolvedValue({ shares: [receivedShare()], nextBefore: null });
+    api.markShareRead.mockResolvedValue({ readAt: "2026-12-02T00:00:00.000Z" });
+    client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(queryKeys.auth.session, { user: { id: "user-1" }, session: { userId: "user-1" } });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    client.clear();
+    vi.unstubAllGlobals();
+  });
+
+  async function renderInbox(tab: "mine" | "unread" = "mine") {
+    await act(async () => {
+      root.render(<QueryClientProvider client={client}><Inbox tab={tab} surfaceLabel="Inbox" /></QueryClientProvider>);
+    });
+    await vi.waitFor(() => expect(container.querySelectorAll("[data-task]")).toHaveLength(1));
+  }
+
+  it("shows a received share on Mine with its sender, counts, source task and note, and marks it read from the dot", async () => {
+    api.experimentalSettings.mockResolvedValue({ enableChatSharing: true });
+    await renderInbox();
+
+    await vi.waitFor(() => expect(container.querySelector('[data-chat-share-row="share-1"]')).not.toBeNull());
+    const row = container.querySelector<HTMLElement>('[data-chat-share-row="share-1"]')!;
+    // The query's signal goes with the request, so a switch of company cancels it.
+    expect(api.receivedShares).toHaveBeenCalledWith("company-1", null, { signal: expect.any(AbortSignal) });
+    expect(row.textContent).toContain("Dana Sender shared 2 messages and 1 artifact");
+    expect(row.textContent).toContain("PAP-42");
+    expect(row.textContent).toContain("Quarterly budget");
+    expect(row.textContent).toContain("Worth a look before Friday");
+    expect(row.querySelector("a")?.getAttribute("href")).toBe("/shares/share-1");
+
+    const dot = row.querySelector<HTMLButtonElement>('button[aria-label="Mark as read"]');
+    expect(dot).not.toBeNull();
+    api.receivedShares.mockResolvedValue({ shares: [receivedShare({ readAt: "2026-12-02T00:00:00.000Z" })], nextBefore: null });
+    await act(async () => dot!.click());
+    expect(api.markShareRead).toHaveBeenCalledWith("company-1", "share-1");
+    await vi.waitFor(() => expect(
+      container.querySelector('[data-chat-share-row="share-1"] button[aria-label="Mark as read"]'),
+    ).toBeNull());
+    expect(container.querySelector('[data-chat-share-row="share-1"]')).not.toBeNull();
+  });
+
+  it("keeps only unread shares on the Unread tab", async () => {
+    api.experimentalSettings.mockResolvedValue({ enableChatSharing: true });
+    api.receivedShares.mockResolvedValue({ shares: [
+      receivedShare(),
+      receivedShare({ id: "share-2", readAt: "2026-12-02T00:00:00.000Z" }),
+    ], nextBefore: null });
+    api.compact.mockResolvedValue([createIssue({ id: "task-1", companyId: "company-1", title: "Touched task", parentId: null, isUnreadForMe: true })]);
+    await act(async () => {
+      root.render(<QueryClientProvider client={client}><Inbox tab="unread" surfaceLabel="Inbox" /></QueryClientProvider>);
+    });
+    await vi.waitFor(() => expect(container.querySelector('[data-chat-share-row="share-1"]')).not.toBeNull());
+    expect(container.querySelector('[data-chat-share-row="share-2"]')).toBeNull();
+  });
+
+  it("shows the first page at once and loads older shares on demand", async () => {
+    api.experimentalSettings.mockResolvedValue({ enableChatSharing: true });
+    api.receivedShares.mockImplementation(async (_companyId: string, before: string | null) =>
+      before
+        ? { shares: [receivedShare({ id: "share-old" })], nextBefore: null }
+        : { shares: [receivedShare()], nextBefore: "2026-11-01T00:00:00.000Z" });
+    await renderInbox();
+    await vi.waitFor(() => expect(container.querySelector('[data-chat-share-row="share-1"]')).not.toBeNull());
+    expect(container.querySelector('[data-chat-share-row="share-old"]')).toBeNull();
+    const more = [...container.querySelectorAll("button")].find((button) => button.textContent === "Show more shared messages");
+    expect(more).toBeDefined();
+    await act(async () => { more!.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    await vi.waitFor(() => expect(container.querySelector('[data-chat-share-row="share-old"]')).not.toBeNull());
+    expect(api.receivedShares).toHaveBeenLastCalledWith("company-1", "2026-11-01T00:00:00.000Z", { signal: expect.any(AbortSignal) });
+    expect([...container.querySelectorAll("button")].some((button) => button.textContent === "Show more shared messages")).toBe(false);
+  });
+
+  it("requests and shows nothing while Chat sharing is off", async () => {
+    api.experimentalSettings.mockResolvedValue({});
+    await renderInbox();
+    // Give a wrongly enabled query the chance to fire before asserting it did not.
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+    expect(api.experimentalSettings).toHaveBeenCalled();
+    expect(api.receivedShares).not.toHaveBeenCalled();
+    expect(container.querySelector("[data-chat-share-row]")).toBeNull();
+  });
+});

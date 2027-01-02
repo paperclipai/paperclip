@@ -2,6 +2,7 @@ import { ProjectChatActivity } from "@/components/project-chat/ProjectChatEntry"
 import { useProjectChatLaneSlot } from "@/components/project-chat/project-chat-feed";
 import { useProjectChatRecipient } from "@/components/project-chat/project-chat-room";
 import { isReplyResult } from "@/lib/reply-result";
+import { ChatShareDockHost, ChatShareScope } from "./chat-sharing/ChatShareThread";
 import { DuetRunPickup } from "./DuetRunPickup";
 import { ProviderStopGuidance, providerStopCause } from "./ProviderStopGuidance";
 import { grokChatWait } from "./task-chat/grok-chat-wait";
@@ -3816,6 +3817,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
       return (
         <TaskChatBubbleActions
           copyText={replyCopyText(item)}
+          shareItemId={item.id}
           message={item.origin === "fast_response" ? undefined : item}
           fastResponse={item.origin === "fast_response" || Boolean(item.fastReplyText)}
           feedback={
@@ -4487,6 +4489,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
         <TaskChatPresentationProvider
           mode={streamlinedUiEnabled ? "streamlined" : "production"}
         >
+          <ChatShareScope items={initialPaintItems} unsupported={laneSlot !== null}>
           <div
             className={cn(
               "relative flex min-h-0 flex-1 flex-col",
@@ -4738,8 +4741,9 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
               </div>
             </div>
             {!noticeInDock && assigneeNotice}
-            {showComposer ? inFeedShell(
-              <TaskChatComposerDock mobile={isMobile} streamlined={streamlinedUiEnabled} concealed={!historyRevealed}
+            <ChatShareDockHost mobile={isMobile} streamlined={streamlinedUiEnabled} companyId={companyId} issueId={issueId} currentUserId={currentUserId} attachments={attachments}>
+            {(dockHidden) => showComposer ? inFeedShell(
+              <TaskChatComposerDock mobile={isMobile} streamlined={streamlinedUiEnabled} concealed={!historyRevealed} hidden={dockHidden}
                 docked={laneSlot?.docked ?? true} waiting={laneSlot ? !laneSlot.active : false}>
                 {prepareInitialContent ? (
                   <>
@@ -4823,7 +4827,9 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                 ) : null}
               </TaskChatComposerDock>,
             ) : null}
+            </ChatShareDockHost>
           </div>
+          </ChatShareScope>
         </TaskChatPresentationProvider>
       </TaskChatScrollReady.Provider>
     </TaskChatExpansionState.Provider>

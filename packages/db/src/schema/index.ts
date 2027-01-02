@@ -389,6 +389,7 @@ export {
   type TeamMemberRow,
   type NewTeamMemberRow,
 } from "./teams.js";
+export { chatShares, chatShareItems, chatShareRecipients } from "./chat_shares.js";
 export {
   companyStorageBackends,
   type CompanyStorageBackendRow,

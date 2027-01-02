@@ -138,6 +138,7 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableCodeMode: z.boolean().default(false),
   enableDottasRightTask: z.boolean().default(true),
   enableTeams: z.boolean().default(false),
+  enableChatSharing: z.boolean().default(false),
   worktreeRunExecutionActivatedAt: z.string().datetime().nullable().default(null),
   worktreeRunExecutionActivationInstanceId: z.string().min(1).nullable().default(null),
 }).strict();

@@ -835,6 +835,15 @@
   --success-surface: #eaf4ed;
   --warning: #8a500c;
   --warning-surface: #fcf2dc;
+  /* Chat sharing: the stacked cards in the share step stay paper-white in both themes. */
+  --chat-share-paper: #ffffff;
+  --chat-share-ink: color-mix(in srgb, var(--foreground) 38%, transparent);
+  --chat-share-sheet-edge: color-mix(in srgb, var(--foreground) 10%, transparent);
+  --chat-share-sheet-shadow: drop-shadow(0 2px 5px rgba(26, 26, 26, 0.12));
+  --chat-share-check-edge: color-mix(in srgb, var(--foreground) 32%, transparent);
+  --chat-share-row-cols: 2.25rem minmax(0, 1fr);
+  --chat-share-tilt-left: -11deg;
+  --chat-share-tilt-right: 7deg;
   --review: #6841ad;
   --review-surface: #f2edfb;
   --destructive: #b62f38;
@@ -996,6 +1005,9 @@
   --success-surface: #1c392d;
   --warning: #f2c379;
   --warning-surface: #403322;
+  --chat-share-paper: #f4f4f1;
+  --chat-share-ink: rgba(33, 34, 31, 0.45);
+  --chat-share-sheet-shadow: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.4));
   --review: #c7afff;
   --review-surface: #352e47;
   --destructive: #ff9b96;
@@ -1591,6 +1603,27 @@ html[data-fixed-task-viewport] #root {
   transition:
     transform var(--mobile-nav-motion-duration, var(--motion-mobile-nav-exit)) var(--mobile-nav-motion-ease, var(--motion-ease-standard)),
     visibility 0s linear var(--mobile-nav-motion-duration, var(--motion-mobile-nav-exit));
+}
+
+/* The share form is capped to a share of the viewport and, once it has
+   measured it, to the room between the top of its thread and its own bottom
+   edge, less a gap, so its top never goes under the page header. */
+.chat-share-composer {
+  max-height: min(var(--sz-85dvh), calc(var(--chat-share-room, 100dvh) - var(--spacing) * 2));
+}
+
+/* The selection actions stay on screen while messages are picked. With the
+   navigation bar hidden they sit at the bottom edge, and the scroll-to-bottom
+   button stays above them. */
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-composer-dock"][data-dock-pinned="true"] {
+  bottom: var(--sz-safe-bottom);
+  transform: translateY(0);
+  visibility: visible;
+  pointer-events: auto;
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-thread"]:has(> [data-dock-pinned="true"]) [data-testid="task-chat-scroller"] ~ button {
+  bottom: calc(var(--task-composer-dock-height, 0px) + var(--sz-safe-bottom) + var(--spacing) * 3);
 }
 
 .paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-testid="task-chat-scroller"] > .paperclip-mobile-thread,

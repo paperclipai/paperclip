@@ -703,7 +703,7 @@ function TaskChatBubbleContent({
             ) : null}
             <div className="flex items-center gap-0.5">
               <UndoMessageButton messageId={item.id} />
-              <TaskChatBubbleActions copyText={item.text} message={item} />
+              <TaskChatBubbleActions copyText={item.text} shareItemId={item.id} message={item} />
             </div>
           </div>
           <MessageReactions

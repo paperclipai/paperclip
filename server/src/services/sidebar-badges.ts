@@ -1,6 +1,6 @@
 import { and, desc, eq, inArray, isNull, not, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, approvals, heartbeatRuns } from "@paperclipai/db";
+import { agents, approvals, chatShareRecipients, heartbeatRuns } from "@paperclipai/db";
 import type { SidebarBadges } from "@paperclipai/shared";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { getHeartbeatRunReadDecisions } from "./heartbeat-run-privacy.js";
@@ -29,6 +29,73 @@ export function countUndismissedSidebarJoinRequests(
 ): number {
   return rows.filter(
     (row) => !isSidebarBadgeItemDismissed(dismissedAtByKey, `join:${row.id}`, row.updatedAt ?? row.createdAt),
+  ).length;
+}
+
+const UNREAD_CHAT_SHARE_LIMIT = 100;
+
+export type SidebarUnreadChatShare = { shareId: string; createdAt: Date | string };
+
+/**
+ * Unread shares sent to this user, newest first. This reads recipient rows
+ * only: unlike the received-shares list it does not check that the user can
+ * still open each source task, so the badge can briefly count a share the list
+ * hides after the user loses access to its task. That keeps the badge to one
+ * indexed statement.
+ *
+ * `hiddenShareIds` are the shares the user has archived or snoozed, read from
+ * the dismissals the route already holds. They are left out in the statement,
+ * before the limit, so hidden shares never push a live one out of the count.
+ * The ids are compared as UUIDs, bound as one array parameter, so the
+ * recipient index serves the statement and its size does not grow.
+ */
+export function loadUnreadSidebarChatShares(
+  db: Db,
+  companyId: string,
+  userId: string,
+  hiddenShareIds: readonly string[] = [],
+): Promise<SidebarUnreadChatShare[]> {
+  return db
+    .select({ shareId: chatShareRecipients.shareId, createdAt: chatShareRecipients.createdAt })
+    .from(chatShareRecipients)
+    .where(
+      and(
+        eq(chatShareRecipients.companyId, companyId),
+        eq(chatShareRecipients.subjectType, "user"),
+        eq(chatShareRecipients.subjectId, userId),
+        isNull(chatShareRecipients.readAt),
+        // One array parameter, however many shares the user has archived.
+        hiddenShareIds.length
+          ? sql`${chatShareRecipients.shareId} <> all(${sql.param([...hiddenShareIds])}::uuid[])`
+          : undefined,
+      ),
+    )
+    .orderBy(desc(chatShareRecipients.createdAt))
+    .limit(UNREAD_CHAT_SHARE_LIMIT);
+}
+
+const SHARE_KEY_RE = /^share:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+/**
+ * The shares a set of dismissals hides. A share's time never changes after it
+ * arrives, so any dismissal the route holds for it (an archive, or a snooze
+ * that has not ended; ended snoozes are not in the set) hides it.
+ */
+export function hiddenSidebarChatShareIds(dismissedAtByKey: ReadonlyMap<string, number>): string[] {
+  const ids: string[] = [];
+  for (const key of dismissedAtByKey.keys()) {
+    const match = SHARE_KEY_RE.exec(key);
+    if (match) ids.push(match[1]!);
+  }
+  return ids;
+}
+
+export function countUndismissedSidebarChatShares(
+  rows: ReadonlyArray<SidebarUnreadChatShare>,
+  dismissedAtByKey: ReadonlyMap<string, number>,
+): number {
+  return rows.filter(
+    (row) => !isSidebarBadgeItemDismissed(dismissedAtByKey, `share:${row.shareId}`, row.createdAt),
   ).length;
 }
 
@@ -114,6 +181,8 @@ export function sidebarBadgeService(db: Db) {
         dismissals?: ReadonlyMap<string, number>;
         joinRequests?: Array<{ id: string; updatedAt: Date | string | null; createdAt: Date | string }>;
         unreadTouchedIssues?: number;
+        /** Unread received shares; leave undefined when Chat sharing is off. */
+        unreadChatShares?: ReadonlyArray<SidebarUnreadChatShare>;
         approvalReadCondition?: SQL<boolean>;
         actor?: AuthorizationActor;
         verifiedCompanyScopeReadId?: string;
@@ -179,11 +248,16 @@ export function sidebarBadgeService(db: Db) {
 
       const joinRequests = countUndismissedSidebarJoinRequests(joinRequestRows, dismissals);
 
+      const chatShares = extra?.unreadChatShares
+        ? countUndismissedSidebarChatShares(extra.unreadChatShares, dismissals)
+        : undefined;
+
       return {
-        inbox: actionableApprovals + failedRuns + joinRequests + unreadTouchedIssues,
+        inbox: actionableApprovals + failedRuns + joinRequests + unreadTouchedIssues + (chatShares ?? 0),
         approvals: actionableApprovals,
         failedRuns,
         joinRequests,
+        ...(chatShares === undefined ? {} : { chatShares }),
       };
     },
   };

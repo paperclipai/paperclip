@@ -1,5 +1,6 @@
 import { queryWorkPreviewsForRuns, type WorkMark } from "./heartbeat/run-work-preview.js";
 import { dashboardActivityCondition, dashboardAuditConversationCondition, isDashboardActivity } from "./responsibility-privacy.js";
+import { isPrivateChatActivity, privateChatActivityCondition } from "./chat-share-activity.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { skillAccessService } from "./skill-access.js";
 import { executionProjectionsForRuns, type ExecutionProjectionRunInput } from "./execution-projection.js";
@@ -377,6 +378,10 @@ export function activityService(db: Db) {
     const streamConditions: SQL[] = [
       eq(activityLog.companyId, filters.companyId),
       ...(!filters.entityType ? [sql<boolean>`${activityLog.entityType} <> 'case'`] : []),
+      // A share is between its sender and its recipients, whoever asks for the
+      // company's activity. It reads the row's details, which only the stream
+      // has, and it needs no joined row, so it is applied there.
+      ...(!filters.entityType || isPrivateChatActivity(filters.entityType) ? [privateChatActivityCondition(filters.dashboardUserId)] : []),
     ];
     if (filters.agentId) streamConditions.push(eq(activityLog.agentId, filters.agentId));
     if (filters.entityType) streamConditions.push(eq(activityLog.entityType, filters.entityType));

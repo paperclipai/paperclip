@@ -10,6 +10,7 @@ import type { TaskChatMessageItem } from "./task-chat-model";
 import { messageExcerpt } from "@/lib/message-thread";
 import { MessageCopyLinkButton, MessageReactButton, MessageReplyButton } from "./MessageThreadControls";
 import { Check, Copy, X, Info } from "lucide-react";
+import { ChatShareMessageButton } from "../chat-sharing/ChatShareMessageButton";
 
 /** Feedback-vote wiring for an agent bubble, resolved per comment by the host. */
 export interface TaskChatBubbleFeedback {
@@ -34,9 +35,12 @@ export function TaskChatBubbleActions({
   message,
   feedback,
   fastResponse,
+  shareItemId,
 }: {
   copyText: string;
   message?: Pick<TaskChatMessageItem, "id" | "text" | "authorName" | "isCurrentUser" | "reactions">;
+  /** Thread row this cluster belongs to; adds the share icon when Chat sharing is on. */
+  shareItemId?: string;
   fastResponse?: boolean;
   feedback?: TaskChatBubbleFeedback | null;
 }) {
@@ -50,6 +54,7 @@ export function TaskChatBubbleActions({
           excerpt: messageExcerpt(message.text) || "Attachment" }} />
         <MessageReactButton messageId={message.id} reactions={message.reactions ?? []} />
       </> : null}
+      {shareItemId ? <ChatShareMessageButton itemId={shareItemId} /> : null}
       <button
         type="button"
         className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"

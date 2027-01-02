@@ -219,6 +219,7 @@ export function useInboxBadge(companyId: string | null | undefined) {
       approvals: badges?.approvals ?? 0,
       failedRuns: badges?.failedRuns ?? 0,
       joinRequests: badges?.joinRequests ?? 0,
+      chatShares: badges?.chatShares ?? 0,
       mineIssues: unreadIssueIds.length - archivedUnread,
       alerts: 0,
     };

@@ -135,6 +135,7 @@ export {
   evaluateTeamPolicyHook,
 } from "./team-policy-hook.js";
 export { inboxDismissalService } from "./inbox-dismissals.js";
+export { chatShareService } from "./chat-shares.js";
 export { accessService } from "./access.js";
 export {
   backfillPrincipalAccessCompatibility,

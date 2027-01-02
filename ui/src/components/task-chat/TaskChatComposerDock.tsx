@@ -1,6 +1,17 @@
-import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { createContext, useContext, useLayoutEffect, useRef, type ReactNode } from "react";
 import { cn } from "@/lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+
+const DockHiddenContext = createContext(false);
+
+/**
+ * Whether the dock this component sits in is hidden. A composer inside a
+ * hidden dock stops the work that sizes the thread around it, so the dock
+ * shown in its place can report its own height.
+ */
+export function useTaskChatDockHidden(): boolean {
+  return useContext(DockHiddenContext);
+}
 
 interface TaskChatComposerDockProps {
   children: ReactNode;
@@ -8,11 +19,18 @@ interface TaskChatComposerDockProps {
   streamlined: boolean;
   concealed?: boolean;
   placeholder?: boolean;
+  /**
+   * Takes the dock out of the layout while it stays mounted, so its children
+   * keep their state. Chat sharing uses it while its own dock is shown.
+   */
+  hidden?: boolean;
+  /** Keeps the dock on screen on mobile when a scroll hides the navigation bar and the composer. */
+  pinned?: boolean;
   docked?: boolean;
   waiting?: boolean;
 }
 
-export function TaskChatComposerDock({ children, mobile, streamlined, concealed = false, placeholder = false, docked = true, waiting = false }: TaskChatComposerDockProps) {
+export function TaskChatComposerDock({ children, mobile, streamlined, concealed = false, placeholder = false, hidden = false, pinned = false, docked = true, waiting = false }: TaskChatComposerDockProps) {
   const dockRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     if (placeholder || !docked) return;
@@ -43,7 +61,11 @@ export function TaskChatComposerDock({ children, mobile, streamlined, concealed 
     };
     if (coordinator) dock.addEventListener("wheel", forwardGapWheel, { passive: false });
     const measure = () => {
-      if (thread.dataset.takeoverScrollScrub === "true") return;
+      // A hidden dock has no height; the dock shown in its place reports its own.
+      if (dock.dataset.dockHidden === "true") return;
+      // An open question sizes the thread itself. While its dock is hidden
+      // that sizing is suspended, and this dock reports its height.
+      if (thread.dataset.takeoverScrollScrub === "true" && !thread.querySelector('[data-dock-hidden="true"]')) return;
       thread.style.setProperty("--task-composer-dock-height", `${dock.getBoundingClientRect().height}px`);
     };
     measure();
@@ -62,6 +84,8 @@ export function TaskChatComposerDock({ children, mobile, streamlined, concealed 
     ref={dockRef}
     data-testid={placeholder ? "task-chat-loading-composer" : "task-chat-composer-dock"}
     data-conversation-typography=""
+    data-dock-hidden={hidden ? "true" : undefined}
+    data-dock-pinned={pinned ? "true" : undefined}
     inert={concealed || placeholder || !docked || waiting}
     aria-hidden={concealed || placeholder || !docked || undefined}
     className={cn(
@@ -70,7 +94,7 @@ export function TaskChatComposerDock({ children, mobile, streamlined, concealed 
       // session replay. The task chat container itself carries no mask.
       ANALYTICS_MASK_CLASS,
       concealed && "invisible",
-      !docked && "hidden",
+      (hidden || !docked) && "hidden",
       mobile
         ? cn("w-auto px-1 pb-1", streamlined ? "-mx-2" : "mx-2")
         : "mx-auto w-full px-1 pb-1 md:px-4 md:pb-2",
@@ -79,6 +103,6 @@ export function TaskChatComposerDock({ children, mobile, streamlined, concealed 
         "bg-background/80 pt-1 backdrop-blur supports-[backdrop-filter]:bg-background/60 dark:bg-transparent dark:backdrop-blur-none dark:supports-[backdrop-filter]:bg-transparent",
     )}
   >
-    {children}
+    <DockHiddenContext.Provider value={hidden}>{children}</DockHiddenContext.Provider>
   </div>;
 }

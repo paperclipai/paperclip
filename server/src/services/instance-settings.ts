@@ -327,6 +327,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableInteractiveDecisionViews: true,
       enableCodeMode: parsed.data.enableCodeMode ?? false,
       enableTeams: parsed.data.enableTeams ?? false,
+      enableChatSharing: parsed.data.enableChatSharing ?? false,
       worktreeRunExecutionActivatedAt: parsed.data.worktreeRunExecutionActivatedAt ?? null,
       worktreeRunExecutionActivationInstanceId:
         parsed.data.worktreeRunExecutionActivationInstanceId ?? null,
@@ -399,6 +400,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableInteractiveDecisionViews: true,
     enableCodeMode: false,
     enableTeams: false,
+    enableChatSharing: false,
     enableAntigravitySwarm: false,
     enableRunnerPreviewIngress: false,
     enableWorktreeRunExecution: false,

@@ -31,7 +31,8 @@ export function filterInboxWorkItems(
     if (item.kind === "approval" && includeApprovalHistory) return true;
     const activityAt = item.kind === "approval" ? item.approval.updatedAt
       : item.kind === "join_request" ? item.joinRequest.updatedAt ?? item.joinRequest.createdAt
-        : item.run.createdAt;
+        : item.kind === "chat_share" ? item.share.createdAt
+          : item.run.createdAt;
     return !isInboxEntityDismissed(dismissedAtByKey, getInboxWorkItemKey(item), activityAt);
   });
 }

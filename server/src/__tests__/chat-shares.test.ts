@@ -1,0 +1,368 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import express from "express";
+import { eq } from "drizzle-orm";
+import request from "supertest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import {
+  activityLog,
+  agents,
+  authUsers,
+  chatShareItems,
+  chatShareRecipients,
+  chatShares,
+  companies,
+  companyMemberships,
+  createDb,
+  heartbeatRuns,
+  instanceSettings,
+  issueComments,
+  issues,
+  principalPermissionGrants,
+  projects,
+} from "@paperclipai/db";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
+import { chatShareRoutes } from "../routes/chat-shares.js";
+import { chatShareService } from "../services/chat-shares.js";
+import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
+import { activityService } from "../services/activity.js";
+import { agentActionAuditService } from "../services/agent-action-audit.js";
+import type { AuthorizationActor } from "../services/authorization.js";
+import { authorizationReadScope } from "../services/authorization-read-scope.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
+import { issueService } from "../services/issues.js";
+import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
+
+const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
+type Db = ReturnType<typeof createDb>;
+
+function boardActor(companyId: string, userId: string): AuthorizationActor {
+  return {
+    type: "board",
+    userId,
+    companyIds: [companyId],
+    memberships: [{ companyId, membershipRole: "operator", status: "active" }],
+    source: "session",
+    isInstanceAdmin: false,
+  };
+}
+
+function appFor(db: Db, actor: AuthorizationActor) {
+  const app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => {
+    req.actor = actor as typeof req.actor;
+    next();
+  });
+  app.use(authorizationReadScope);
+  app.use("/api", chatShareRoutes(db));
+  app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    res.status(err.status ?? 500).json({ error: err.message ?? "Internal server error", ...(err.details ? { details: err.details } : {}) });
+  });
+  return app;
+}
+
+describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
+  let db!: Db;
+  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+
+  beforeAll(async () => {
+    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-chat-shares-");
+    db = createDb(tempDb.connectionString);
+  }, 120_000);
+
+  afterEach(async () => {
+    await db.delete(activityLog);
+    await db.delete(chatShares);
+    await db.delete(issueComments);
+    await db.delete(heartbeatRuns);
+    await db.delete(issues);
+    await db.delete(projects);
+    await db.delete(principalPermissionGrants);
+    await db.delete(agents);
+    await db.delete(companyMemberships);
+    await db.delete(authUsers);
+    await db.delete(companies);
+    await db.delete(instanceSettings);
+  });
+
+  afterAll(async () => {
+    await tempDb?.cleanup();
+  });
+
+  async function seed(options: { enabled?: boolean } = {}) {
+    if (options.enabled !== false) await instanceSettingsService(db).updateExperimental({ enableChatSharing: true });
+    const [company] = await db
+      .insert(companies)
+      .values({ name: `Share Co ${randomUUID().slice(0, 6)}`, issuePrefix: `SH${randomUUID().slice(0, 4).toUpperCase()}` })
+      .returning();
+    const human = async () => {
+      const userId = `user-${randomUUID()}`;
+      const now = new Date();
+      await db.insert(authUsers).values({ id: userId, name: userId, email: `${userId}@example.test`, emailVerified: true, createdAt: now, updatedAt: now });
+      await db.insert(companyMemberships).values({ companyId: company!.id, principalType: "user", principalId: userId, status: "active", membershipRole: "operator" });
+      await ensureHumanRoleDefaultGrants(db, { companyId: company!.id, principalId: userId, membershipRole: "operator", grantedByUserId: null });
+      return userId;
+    };
+    const sender = await human();
+    const recipient = await human();
+    const task = async (visibility: "open" | "private") => {
+      const issue = await issueService(db).create(company!.id, {
+        title: `${visibility} task`,
+        visibility,
+        createdByUserId: sender,
+        responsibleUserId: sender,
+        status: "todo",
+      });
+      const [comment] = await db
+        .insert(issueComments)
+        .values({ companyId: company!.id, issueId: issue.id, authorUserId: sender, authorType: "user", body: "Approved up to **$2,000**." })
+        .returning();
+      return { issue, comment: comment! };
+    };
+    return {
+      companyId: company!.id,
+      sender,
+      recipient,
+      task,
+      as: (userId: string) => request(appFor(db, boardActor(company!.id, userId))),
+    };
+  }
+
+  it("delivers a snapshot of the picked messages to a recipient who can open the task", async () => {
+    const ctx = await seed();
+    const { issue, comment } = await ctx.task("open");
+    const base = `/api/companies/${ctx.companyId}/chat-shares`;
+
+    const created = await ctx
+      .as(ctx.sender)
+      .post(base)
+      .send({ issueId: issue.id, items: [{ type: "comment", id: comment.id }], recipients: [{ type: "user", id: ctx.recipient }], note: " For Thursday. " });
+    expect(created.status).toBe(201);
+    expect(created.body.note).toBe("For Thursday.");
+    expect(created.body.items).toHaveLength(1);
+    expect(created.body.items[0].snapshot).toMatchObject({ authorType: "user", authorUserId: ctx.sender, body: "Approved up to **$2,000**." });
+
+    await db.update(issueComments).set({ body: "edited later" }).where(eq(issueComments.id, comment.id));
+
+    const received = await ctx.as(ctx.recipient).get(`${base}/received`);
+    expect(received.status).toBe(200);
+    expect(received.body.nextBefore).toBeNull();
+    expect(received.body.shares).toEqual([
+      expect.objectContaining({ id: created.body.id, issueId: issue.id, readAt: null, createdByUserId: ctx.sender, messageCount: 1, artifactCount: 0, note: "For Thursday." }),
+    ]);
+    expect(received.body.shares[0]).not.toHaveProperty("items");
+    const opened = await ctx.as(ctx.recipient).get(`${base}/${created.body.id}`);
+    expect(opened.body.items[0].snapshot.body).toBe("Approved up to **$2,000**.");
+    expect((await ctx.as(ctx.sender).get(`${base}/received`)).body.shares).toEqual([]);
+
+    const read = await ctx.as(ctx.recipient).post(`${base}/${created.body.id}/read`);
+    expect(read.status).toBe(200);
+    expect((await ctx.as(ctx.recipient).get(`${base}/${created.body.id}`)).body.readAt).toBe(read.body.readAt);
+    expect((await ctx.as(ctx.sender).post(`${base}/${created.body.id}/read`)).status).toBe(404);
+    await ctx.as(ctx.recipient).post(`${base}/${created.body.id}/read`);
+    const reads = await db.select().from(activityLog).where(eq(activityLog.action, "chat_share.read"));
+    expect(reads).toHaveLength(1);
+    expect(reads[0]?.details).toEqual({ recipientUserIds: [ctx.recipient] });
+
+    // The company's activity feed returns share entries to its sender and recipients only.
+    const feed = (viewer: string | null, entityType?: string) =>
+      activityService(db).list({ companyId: ctx.companyId, entityType, dashboardUserId: viewer })
+        .then((rows) => rows.filter((row) => row.entityType === "chat_share").length);
+    expect(await feed(ctx.sender, "chat_share")).toBeGreaterThan(0);
+    expect(await feed(ctx.recipient)).toBeGreaterThan(0);
+    expect(await feed("user-bystander", "chat_share")).toBe(0);
+    expect(await feed("user-bystander")).toBe(0);
+    expect(await feed(null, "chat_share")).toBe(0);
+    // The audit feed of every actor follows the same rule.
+    const audit = (viewer: string | null) =>
+      agentActionAuditService(db).list({ companyId: ctx.companyId, actorScope: "all", entityType: "chat_share", limit: 50, dashboardUserId: viewer })
+        .then((page) => page.items.length);
+    expect(await audit(ctx.sender)).toBeGreaterThan(0);
+    expect(await audit("user-bystander")).toBe(0);
+    expect(await audit(null)).toBe(0);
+
+    const [logged] = await db.select().from(activityLog).where(eq(activityLog.action, "chat_share.created"));
+    expect(logged?.entityId).toBe(created.body.id);
+  });
+
+  it("masks a secret registered for the task in what is shared, also one registered after the share", async () => {
+    const previousKey = process.env.PAPERCLIP_SECRETS_MASTER_KEY;
+    process.env.PAPERCLIP_SECRETS_MASTER_KEY = randomBytes(32).toString("base64");
+    try {
+      const ctx = await seed();
+      const { issue } = await ctx.task("open");
+      const early = "early-secret-4f9a1c77d2";
+      const late = "late-secret-8b3e6d05a1";
+      const [comment] = await db
+        .insert(issueComments)
+        .values({ companyId: ctx.companyId, issueId: issue.id, authorUserId: ctx.sender, authorType: "user", body: `Keys: ${early} and ${late}.` })
+        .returning();
+      const [agent] = await db.insert(agents).values({ companyId: ctx.companyId, name: "Runner", adapterType: "process" }).returning();
+      const [run] = await db
+        .insert(heartbeatRuns)
+        .values({ companyId: ctx.companyId, agentId: agent!.id, scopeKind: "issue", issueId: issue.id, contextSnapshot: { issueId: issue.id }, status: "running" })
+        .returning();
+      const registry = createRunSecretRedactionRegistry(db);
+      await registry.register(ctx.companyId, run!.id, early);
+
+      const created = await ctx
+        .as(ctx.sender)
+        .post(`/api/companies/${ctx.companyId}/chat-shares`)
+        .send({ issueId: issue.id, items: [{ type: "comment", id: comment!.id }], recipients: [{ type: "user", id: ctx.recipient }] });
+      expect(created.status).toBe(201);
+      expect(created.body.items[0].snapshot.body).not.toContain(early);
+      // The stored snapshot does not hold the secret either.
+      const [stored] = await db.select().from(chatShareItems).where(eq(chatShareItems.shareId, created.body.id));
+      expect(stored!.snapshot.body).not.toContain(early);
+      expect(stored!.snapshot.body).toContain(late);
+
+      await registry.register(ctx.companyId, run!.id, late);
+      const opened = await ctx.as(ctx.recipient).get(`/api/companies/${ctx.companyId}/chat-shares/${created.body.id}`);
+      expect(opened.status).toBe(200);
+      expect(opened.body.items[0].snapshot.body).not.toContain(early);
+      expect(opened.body.items[0].snapshot.body).not.toContain(late);
+    } finally {
+      if (previousKey === undefined) delete process.env.PAPERCLIP_SECRETS_MASTER_KEY;
+      else process.env.PAPERCLIP_SECRETS_MASTER_KEY = previousKey;
+    }
+  });
+
+  it("names and refuses a recipient who cannot open a private task", async () => {
+    const ctx = await seed();
+    const { issue, comment } = await ctx.task("private");
+    const base = `/api/companies/${ctx.companyId}/chat-shares`;
+    const recipients = [{ type: "user", id: ctx.recipient }];
+
+    const check = await ctx.as(ctx.sender).post(`${base}/check-recipients`).send({ issueId: issue.id, recipients });
+    expect(check.status).toBe(200);
+    expect(check.body.blocked).toEqual([{ ...recipients[0], reason: "no_access" }]);
+
+    const created = await ctx.as(ctx.sender).post(base).send({ issueId: issue.id, items: [{ type: "comment", id: comment.id }], recipients });
+    expect(created.status).toBe(422);
+    expect(created.body.details).toMatchObject({ code: "chat_share_recipients_blocked", blocked: [{ ...recipients[0], reason: "no_access" }] });
+    expect(await db.select().from(chatShares)).toHaveLength(0);
+
+    const outsider = await ctx.as(ctx.recipient).post(`${base}/check-recipients`).send({ issueId: issue.id, recipients });
+    expect(outsider.status).toBe(404);
+  });
+
+  it("hides a received share once its task is no longer readable, and refuses foreign items", async () => {
+    const ctx = await seed();
+    const { issue, comment } = await ctx.task("open");
+    const other = await ctx.task("open");
+    const base = `/api/companies/${ctx.companyId}/chat-shares`;
+    const recipients = [{ type: "user", id: ctx.recipient }];
+
+    const foreign = await ctx.as(ctx.sender).post(base).send({ issueId: issue.id, items: [{ type: "comment", id: other.comment.id }], recipients });
+    expect(foreign.status).toBe(422);
+
+    const created = await ctx.as(ctx.sender).post(base).send({ issueId: issue.id, items: [{ type: "comment", id: comment.id }], recipients });
+    expect(created.status).toBe(201);
+    expect((await ctx.as(ctx.recipient).get(`${base}/received`)).body.shares).toHaveLength(1);
+
+    await db.update(issues).set({ visibility: "private" }).where(eq(issues.id, issue.id));
+    expect((await ctx.as(ctx.recipient).get(`${base}/received`)).body.shares).toEqual([]);
+    expect((await ctx.as(ctx.recipient).get(`${base}/${created.body.id}`)).status).toBe(404);
+  });
+
+  it("pages through received shares so an older one stays reachable", async () => {
+    const ctx = await seed();
+    const { issue, comment } = await ctx.task("open");
+    const base = `/api/companies/${ctx.companyId}/chat-shares`;
+    const ids: string[] = [];
+    for (let index = 0; index < 5; index += 1) {
+      const created = await ctx
+        .as(ctx.sender)
+        .post(base)
+        .send({ issueId: issue.id, items: [{ type: "comment", id: comment.id }], recipients: [{ type: "user", id: ctx.recipient }] });
+      ids.unshift(created.body.id);
+      await db.update(chatShareRecipients).set({ createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, index)) }).where(eq(chatShareRecipients.shareId, created.body.id));
+    }
+    const seen: string[] = [];
+    let before: string | null = null;
+    let pages = 0;
+    do {
+      const page = await ctx.as(ctx.recipient).get(`${base}/received`).query({ limit: 2, ...(before ? { before } : {}) });
+      expect(page.status).toBe(200);
+      for (const share of page.body.shares) if (!seen.includes(share.id)) seen.push(share.id);
+      before = page.body.nextBefore;
+      pages += 1;
+    } while (before && pages < 10);
+    expect(seen).toEqual(ids);
+    expect((await ctx.as(ctx.recipient).get(`${base}/received`).query({ limit: 0 })).status).toBe(400);
+  });
+
+  it("holds an agent back from a task the whole company cannot read", async () => {
+    const ctx = await seed();
+    const [agent] = await db
+      .insert(agents)
+      .values({ companyId: ctx.companyId, name: "Print Buyer", role: "engineer", status: "idle", adapterType: "process", permissions: {} })
+      .returning();
+    const open = await ctx.task("open");
+    const closed = await ctx.task("private");
+    const base = `/api/companies/${ctx.companyId}/chat-shares/check-recipients`;
+    const recipients = [{ type: "agent", id: agent!.id }];
+
+    expect((await ctx.as(ctx.sender).post(base).send({ issueId: open.issue.id, recipients })).body.blocked).toEqual([]);
+    const blocked = (await ctx.as(ctx.sender).post(base).send({ issueId: closed.issue.id, recipients })).body.blocked;
+    expect(blocked).toHaveLength(1);
+    expect(blocked[0]).toMatchObject({ type: "agent", id: agent!.id });
+
+    // A reply whose agent is recorded only as the derived author is shared with that agent as its speaker.
+    const [derived] = await db
+      .insert(issueComments)
+      .values({ companyId: ctx.companyId, issueId: open.issue.id, authorUserId: ctx.sender, authorType: "user", derivedAuthorAgentId: agent!.id, body: "Drafted by the agent." })
+      .returning();
+    const shared = await ctx
+      .as(ctx.sender)
+      .post(`/api/companies/${ctx.companyId}/chat-shares`)
+      .send({ issueId: open.issue.id, items: [{ type: "comment", id: derived!.id }], recipients: [{ type: "user", id: ctx.recipient }] });
+    expect(shared.status).toBe(201);
+    expect(shared.body.items[0].snapshot).toMatchObject({ authorType: "agent", authorAgentId: agent!.id, authorUserId: null });
+  });
+
+  it("reads access for a page of shares in a fixed number of statements, whatever the number of tasks", async () => {
+    const ctx = await seed();
+    const svc = chatShareService(db);
+    const actor = boardActor(ctx.companyId, ctx.sender);
+    const share = async () => {
+      const { issue, comment } = await ctx.task("open");
+      await svc.create(ctx.companyId, actor, ctx.sender, {
+        issueId: issue.id,
+        items: [{ type: "comment", id: comment.id }],
+        recipients: [{ type: "user", id: ctx.recipient }],
+      });
+    };
+    const metered = createDb(tempDb!.connectionString);
+    const meter = meterDatabaseStatements(metered, tempDb!.connectionString);
+    try {
+      const reader = boardActor(ctx.companyId, ctx.recipient);
+      const listed = async () => {
+        await chatShareService(metered).listReceived(ctx.companyId, reader, ctx.recipient);
+        const before = meter.read().statements;
+        const page = await chatShareService(metered).listReceived(ctx.companyId, reader, ctx.recipient);
+        return { statements: meter.read().statements - before, shares: page.shares.length };
+      };
+
+      for (let index = 0; index < 2; index += 1) await share();
+      const few = await listed();
+      for (let index = 0; index < 20; index += 1) await share();
+      const many = await listed();
+
+      expect(few.shares).toBe(2);
+      expect(many.shares).toBe(22);
+      expect(many.statements).toBe(few.statements);
+      expect(many.statements).toBeLessThanOrEqual(8);
+    } finally {
+      meter.uninstall();
+    }
+  });
+
+  it("answers 404 while the experimental setting is off", async () => {
+    const ctx = await seed({ enabled: false });
+    const res = await ctx.as(ctx.sender).get(`/api/companies/${ctx.companyId}/chat-shares/received`);
+    expect(res.status).toBe(404);
+  });
+});

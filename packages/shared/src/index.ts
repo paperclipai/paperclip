@@ -3414,6 +3414,8 @@ export * from "./aws-agentcore.js";
 export * from "./storage-backends.js";
 export * from "./types/teams.js";
 export * from "./validators/teams.js";
+export * from "./types/chat-shares.js";
+export * from "./validators/chat-shares.js";
 export {
   ENVIRONMENT_ACCESS_SUBJECT_TYPES,
   type EnvironmentAccessMember,
