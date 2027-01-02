@@ -1,10 +1,15 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  agentClaudeConfigDir,
   classifyJsonlText,
   classifyRow,
   encodeClaudeCwd,
   jsonlPathFor,
+  readJsonlSafe,
   resolveClaudeConfigDir,
 } from "./clean-poisoned-claude-sessions.js";
 
@@ -105,6 +110,45 @@ describe("resolveClaudeConfigDir", () => {
   });
 });
 
+describe("agentClaudeConfigDir", () => {
+  it.each([
+    [{ env: { CLAUDE_CONFIG_DIR: "/srv/agent-a" } }, "/srv/agent-a"],
+    [{ env: { CLAUDE_CONFIG_DIR: { type: "plain", value: " /srv/agent-b " } } }, "/srv/agent-b"],
+    [{ env: { CLAUDE_CONFIG_DIR: { type: "secret_ref", secretId: "00000000-0000-0000-0000-000000000000" } } }, undefined],
+    [{ env: { CLAUDE_CONFIG_DIR: { type: "user_secret_ref", key: "CLAUDE_DIR" } } }, undefined],
+    [{ env: { CLAUDE_CONFIG_DIR: "  " } }, undefined],
+    [{ env: {} }, undefined],
+    [null, undefined],
+    [{ filesystemScope: "workspace", env: { CLAUDE_CONFIG_DIR: "/srv/agent-a" } }, undefined],
+  ])("reads %j as %s", (adapterConfig, expected) => {
+    expect(agentClaudeConfigDir(adapterConfig)).toBe(expected);
+  });
+});
+
+describe("readJsonlSafe", () => {
+  it.skipIf(process.platform === "win32")("reads a regular file and rejects missing paths, symlinks, and FIFOs", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "clean-poisoned-"));
+    try {
+      const file = path.join(dir, "session.jsonl");
+      fs.writeFileSync(file, "line\n");
+      fs.symlinkSync(file, path.join(dir, "link.jsonl"));
+      execFileSync("mkfifo", [path.join(dir, "fifo.jsonl")]);
+      expect(readJsonlSafe(file)).toBe("line\n");
+      expect(readJsonlSafe(path.join(dir, "missing.jsonl"))).toBeNull();
+      expect(() => readJsonlSafe(path.join(dir, "link.jsonl"))).toThrow();
+      expect(() => readJsonlSafe(path.join(dir, "fifo.jsonl"))).toThrow();
+      const fstatSync = fs.fstatSync;
+      for (const size of [2, 100]) {
+        vi.spyOn(fs, "fstatSync").mockImplementation((fd) => Object.assign(fstatSync(fd), { size }));
+        expect(() => readJsonlSafe(file)).toThrow("changed while reading");
+      }
+    } finally {
+      vi.restoreAllMocks();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("classifyRow", () => {
   const claudeConfigDir = "/tmp/.claude";
   const cwd = "/Users/dj/work";
@@ -136,6 +180,12 @@ describe("classifyRow", () => {
     if (result.kind === "missing_jsonl") {
       expect(result.jsonlPath).toBe(expectedJsonl);
     }
+    expect(
+      classifyRow(
+        { sessionId, cwd, isRemote: false },
+        { claudeConfigDir, agentClaudeConfigDir: "/srv/agent-a", readJsonl: () => null },
+      ),
+    ).toEqual({ kind: "missing_jsonl", jsonlPath: expectedJsonl });
   });
 
   it("flags rows whose JSONL last assistant id is non-msg_", () => {
@@ -162,5 +212,18 @@ describe("classifyRow", () => {
       { claudeConfigDir, readJsonl: () => jsonl },
     );
     expect(result.kind).toBe("healthy");
+    const relativeAgentJsonl = jsonlPathFor({ claudeConfigDir: path.join(cwd, ".claude-profile"), cwd, sessionId });
+    for (const found of [relativeAgentJsonl, expectedJsonl]) {
+      expect(
+        classifyRow(
+          { sessionId, cwd, isRemote: false },
+          {
+            claudeConfigDir,
+            agentClaudeConfigDir: ".claude-profile",
+            readJsonl: (filePath) => (filePath === found ? jsonl : null),
+          },
+        ).kind,
+      ).toBe("healthy");
+    }
   });
 });
