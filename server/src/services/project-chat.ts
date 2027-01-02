@@ -15,17 +15,32 @@ import {
   projects,
   type Db,
 } from "@paperclipai/db";
-import type { ProjectChatLane, ProjectChatTimelineEntry, ProjectChatTimelinePage } from "@paperclipai/shared";
-import { inUuidArray } from "../database-id-filter.js";
+import type {
+  ProjectChatLane,
+  ProjectChatTask,
+  ProjectChatTaskPage,
+  ProjectChatTimelineEntry,
+  ProjectChatTimelinePage,
+} from "@paperclipai/shared";
+import { inUuidArray, uuidArrayParam } from "../database-id-filter.js";
 import { conflict, notFound } from "../errors.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
 import { isConversationReset } from "./agent-conversations.js";
 import { filterReadableAgentsForPrivacy } from "./agent-privacy.js";
-import { authorizationService, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
-import { taskAskedPersonCondition } from "./task-groups.js";
+import {
+  authorizationService,
+  issueReadSqlCondition,
+  projectReadSqlCondition,
+  type AuthorizationActor,
+} from "./authorization.js";
+import { positiveIntSqlLiteral } from "./issue-participation-cutoff.js";
+import type { ProjectChatTasksTiming } from "./project-read-timing.js";
+import { loadTaskGroups, taskAskedPersonCondition, taskAsksPersonCondition } from "./task-groups.js";
 import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
 
 export type ProjectChatCursor = { at: string; id: string };
+
+const ASKING_TASKS_LIMIT = 500;
 
 const EXCERPT_LENGTH = 160;
 const ROOM_MESSAGE_LIMIT = 16;
@@ -102,23 +117,262 @@ async function loadLanes(db: Db, input: {
     .map(({ agentPrivacy: _agentPrivacy, ...lane }) => lane);
 }
 
+async function loadVisibleLaneIds(
+  db: Db,
+  input: {
+    companyId: string;
+    projectId: string;
+    actor: AuthorizationActor;
+    precomputedIssueReadCondition?: SQL;
+  },
+) {
+  const { userId } = input.actor;
+  const readable = input.precomputedIssueReadCondition ?? (await issueReadSqlCondition(db, input.actor));
+  const rows = await db
+    .select({
+      issueId: issues.id,
+      agentId: sql<string>`${issues.conversationAgentId}`,
+      userId: sql<string>`${issues.conversationUserId}`,
+      agentPrivacy: {
+        id: agents.id,
+        companyId: agents.companyId,
+        visibility: agents.visibility,
+        privacyOwnerUserId: agents.privacyOwnerUserId,
+        ownerTeamId: agents.ownerTeamId,
+      },
+    })
+    .from(issues)
+    .innerJoin(agents, and(eq(agents.id, issues.conversationAgentId), eq(agents.companyId, issues.companyId)))
+    .where(
+      and(
+        eq(issues.companyId, input.companyId),
+        eq(issues.conversationProjectId, input.projectId),
+        isNull(issues.hiddenAt),
+        readable,
+      ),
+    );
+  if (rows.length === 0) return [];
+  let visibleAgents = [...new Map(rows.map(({ agentPrivacy }) => [agentPrivacy.id, agentPrivacy])).values()];
+  visibleAgents = await filterReadableAgentsForPrivacy(db, input.companyId, input.actor, visibleAgents);
+  const visibleIds = new Set(visibleAgents.map((agent) => agent.id));
+  return rows
+    .filter((row) => visibleIds.has(row.agentId) || row.userId === userId)
+    .map((row) => row.issueId);
+}
+
 /** Tasks that the visible chats of this project started, reopened or sent work to, whichever project they are in,
  * and their subtasks that asked the reader something here. */
-export async function listProjectChatLinkedTaskIds(db: Db, input: { companyId: string; projectId: string; actor: AuthorizationActor }) {
-  const laneIds = (await loadLanes(db, input)).map((lane) => lane.issueId);
+export async function listProjectChatLinkedTaskIds(
+  db: Db,
+  input: {
+    companyId: string;
+    projectId: string;
+    actor: AuthorizationActor;
+    precomputedIssueReadCondition?: SQL;
+  },
+) {
+  const laneIds = await loadVisibleLaneIds(db, input);
   if (!laneIds.length) return [];
-  const [created, followed] = await Promise.all([chatTaskHandoffs, chatTaskFollows].map((links) =>
-    db.select({ taskId: links.taskId }).from(links)
-      .where(and(eq(links.companyId, input.companyId), inUuidArray(links.conversationId, laneIds)))));
+  const [created, followed] = await Promise.all(
+    [chatTaskHandoffs, chatTaskFollows].map((links) =>
+      db
+        .select({ taskId: links.taskId })
+        .from(links)
+        .where(and(eq(links.companyId, input.companyId), inUuidArray(links.conversationId, laneIds))),
+    ),
+  );
   const linked = [...new Set([...created!, ...followed!].map((link) => link.taskId))];
   if (!linked.length || !input.actor.userId) return linked;
-  const subtasks = await db.select({ id: issues.id }).from(issues).where(and(
-    eq(issues.companyId, input.companyId),
-    inUuidArray(issues.parentId, linked),
-    sql`not exists (select 1 from ${chatTaskHandoffs} where ${chatTaskHandoffs.taskId} = ${issues.id})`,
-    taskAskedPersonCondition(input.companyId, input.actor.userId),
-  ));
+  const subtasks = await db
+    .select({ id: issues.id })
+    .from(issues)
+    .where(
+      and(
+        eq(issues.companyId, input.companyId),
+        inUuidArray(issues.parentId, linked),
+        sql`not exists (select 1 from ${chatTaskHandoffs} where ${chatTaskHandoffs.taskId} = ${issues.id})`,
+        taskAskedPersonCondition(input.companyId, input.actor.userId),
+      ),
+    );
   return [...new Set([...linked, ...subtasks.map((task) => task.id)])];
+}
+
+type RawProjectChatTaskRow = {
+  issue_id: string;
+  identifier: string | null;
+  title: string;
+  status: string;
+  assignee_agent_id: string | null;
+  project_id: string | null;
+  other_project_name: string | null;
+  created_at: Date | string;
+  updated_at: Date | string;
+  updated_at_cursor: string;
+};
+
+export async function listProjectChatTasks(
+  db: Db,
+  input: {
+    companyId: string;
+    projectId: string;
+    actor: AuthorizationActor;
+    userId: string;
+    cursor: ProjectChatCursor | null;
+    limit: number;
+    search: string;
+    timing?: ProjectChatTasksTiming;
+  },
+): Promise<ProjectChatTaskPage> {
+  const runPhase = <T>(
+    phase: "linked" | "issues" | "asking" | "groups",
+    work: () => Promise<T>,
+  ): Promise<T> => (input.timing ? input.timing.time(phase, work) : work());
+
+  const { readable, linkedTaskIds, readableProject } = await runPhase("linked", async () => {
+    const issueRead = await issueReadSqlCondition(db, input.actor);
+    const linked = await listProjectChatLinkedTaskIds(db, {
+      companyId: input.companyId,
+      projectId: input.projectId,
+      actor: input.actor,
+      precomputedIssueReadCondition: issueRead,
+    });
+    const projectRead = linked.length > 0 ? await projectReadSqlCondition(db, input.actor) : sql`true`;
+    return { readable: issueRead, linkedTaskIds: linked, readableProject: projectRead };
+  });
+
+  input.timing?.setAttributes({
+    "paperclip.project_chat_tasks.linked_count": linkedTaskIds.length,
+  });
+
+  const trimmedSearch = input.search.trim();
+  const escapedSearch = trimmedSearch.replace(/[\\%_]/g, "\\$&");
+  const searchClause = trimmedSearch
+    ? sql`AND (${issues.title} ILIKE ${`%${escapedSearch}%`} ESCAPE '\\' OR coalesce(${issues.identifier}, '') ILIKE ${`%${escapedSearch}%`} ESCAPE '\\')`
+    : sql``;
+
+  const readRows = async (extraCondition: SQL | undefined, count: number): Promise<RawProjectChatTaskRow[]> => {
+    const countLiteral = positiveIntSqlLiteral(count);
+    const extraClause = extraCondition ? sql`AND (${extraCondition})` : sql``;
+    const projectArm = sql`
+      SELECT
+        ${issues.id} AS issue_id,
+        ${issues.identifier} AS identifier,
+        ${issues.title} AS title,
+        ${issues.status} AS status,
+        ${issues.assigneeAgentId} AS assignee_agent_id,
+        ${issues.projectId} AS project_id,
+        NULL::text AS other_project_name,
+        ${issues.createdAt} AS created_at,
+        ${issues.updatedAt} AS updated_at,
+        ${issues.updatedAt}::text AS updated_at_cursor
+      FROM ${issues}
+      WHERE ${issues.companyId} = ${input.companyId}
+        AND ${issues.projectId} = ${input.projectId}
+        AND ${issues.projectId} IS NOT NULL
+        AND ${issues.conversationAgentId} IS NULL
+        AND ${issues.hiddenAt} IS NULL
+        AND (${readable})
+        ${searchClause}
+        ${extraClause}
+      ORDER BY ${issues.updatedAt} DESC, ${issues.id} DESC
+      LIMIT ${countLiteral}
+    `;
+    const querySql =
+      linkedTaskIds.length === 0
+        ? projectArm
+        : sql`
+            SELECT *
+            FROM (
+              (${projectArm})
+              UNION ALL
+              (
+                SELECT
+                  ${issues.id} AS issue_id,
+                  ${issues.identifier} AS identifier,
+                  ${issues.title} AS title,
+                  ${issues.status} AS status,
+                  ${issues.assigneeAgentId} AS assignee_agent_id,
+                  ${issues.projectId} AS project_id,
+                  ${projects.name} AS other_project_name,
+                  ${issues.createdAt} AS created_at,
+                  ${issues.updatedAt} AS updated_at,
+                  ${issues.updatedAt}::text AS updated_at_cursor
+                FROM ${issues}
+                LEFT JOIN ${projects}
+                  ON ${projects.id} = ${issues.projectId}
+                  AND ${projects.companyId} = ${issues.companyId}
+                  AND (${readableProject})
+                WHERE ${issues.companyId} = ${input.companyId}
+                  AND ${issues.id} = ANY(${uuidArrayParam(linkedTaskIds)})
+                  AND (${issues.projectId} IS NULL OR ${issues.projectId} <> ${input.projectId})
+                  AND ${issues.conversationAgentId} IS NULL
+                  AND ${issues.hiddenAt} IS NULL
+                  AND (${readable})
+                  ${searchClause}
+                  ${extraClause}
+                ORDER BY ${issues.updatedAt} DESC, ${issues.id} DESC
+                LIMIT ${countLiteral}
+              )
+            ) combined
+            ORDER BY combined.updated_at DESC, combined.issue_id DESC
+            LIMIT ${countLiteral}
+          `;
+    const executed = await db.execute(querySql);
+    return Array.from(executed as unknown as Iterable<RawProjectChatTaskRow>);
+  };
+
+  const rows = await runPhase("issues", () =>
+    readRows(
+      input.cursor
+        ? sql`(${issues.updatedAt}, ${issues.id}) < (${input.cursor.at}::timestamptz, ${input.cursor.id}::uuid)`
+        : undefined,
+      input.limit + 1,
+    ),
+  );
+  const page = rows.slice(0, input.limit);
+  const last = page.at(-1);
+  // A task that waits for an answer is on the first page, however long ago it last changed.
+  if (!input.cursor && rows.length > input.limit) {
+    const listed = new Set(page.map((row) => row.issue_id));
+    const asking = await runPhase("asking", () =>
+      readRows(taskAsksPersonCondition(input.companyId, input.userId), ASKING_TASKS_LIMIT),
+    );
+    page.push(...asking.filter((row) => !listed.has(row.issue_id)));
+  }
+
+  const taskIds = page.map((row) => row.issue_id);
+  const groups = await runPhase("groups", () =>
+    loadTaskGroups(db, {
+      companyId: input.companyId,
+      taskIds,
+      viewerUserId: input.userId,
+      readable,
+    }),
+  );
+
+  input.timing?.setAttributes({
+    "paperclip.project_chat_tasks.count": page.length,
+  });
+
+  return {
+    items: page.map((row) => ({
+      id: row.issue_id,
+      issueId: row.issue_id,
+      identifier: row.identifier ?? null,
+      title: row.title,
+      status: row.status as ProjectChatTask["status"],
+      assigneeAgentId: row.assignee_agent_id ?? null,
+      otherProjectName: row.project_id === input.projectId ? null : row.other_project_name ?? null,
+      group: groups.get(row.issue_id)?.group,
+      groupReason: groups.get(row.issue_id)?.reason,
+      createdAt: new Date(row.created_at).toISOString(),
+      updatedAt: new Date(row.updated_at).toISOString(),
+    })),
+    nextCursor:
+      rows.length > input.limit && last
+        ? Buffer.from(JSON.stringify({ at: last.updated_at_cursor, id: last.issue_id })).toString("base64url")
+        : null,
+  };
 }
 
 async function loadRawEntries(db: Db, input: {

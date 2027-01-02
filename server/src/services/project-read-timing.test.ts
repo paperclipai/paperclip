@@ -4,6 +4,7 @@ import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@open
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   PROJECT_READ_OTEL_TRACER_NAME,
+  createProjectChatTasksTiming,
   createProjectListTiming,
   createProjectReadTiming,
   runObservedProjectReadPhase,
@@ -188,6 +189,71 @@ describe("project read timing and OTel instrumentation", () => {
     expect(listRootSpan.attributes).toEqual({
       "paperclip.project_list.view": "summary",
       "paperclip.project_list.count": 1,
+    });
+  });
+
+  it("keeps createProjectChatTasksTiming a strict OTel no-op when unset and folds project.chat_tasks.<phase> spans under project.chat_tasks when set", async () => {
+    vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "");
+    const noOtelTiming = createProjectChatTasksTiming({ hasCursor: false, hasSearch: true });
+    await noOtelTiming.run(async () => {
+      await noOtelTiming.time("access", async () => undefined);
+      await noOtelTiming.time("linked", async () => ["t1"]);
+      await noOtelTiming.time("issues", async () => ["t1", "t2"]);
+      await noOtelTiming.time("groups", async () => undefined);
+      noOtelTiming.setAttributes({
+        "paperclip.project_chat_tasks.linked_count": 1,
+        "paperclip.project_chat_tasks.count": 2,
+      });
+    });
+
+    expect(exporter.getFinishedSpans()).toHaveLength(0);
+    const noOtelHeader = noOtelTiming.header();
+    expect(noOtelHeader).toMatch(/^paperclip_project_chat_tasks;dur=\d+\.\d+, /);
+    expect(noOtelHeader).toContain("pct_access;dur=");
+    expect(noOtelHeader).toContain("pct_linked;dur=");
+    expect(noOtelHeader).toContain("pct_issues;dur=");
+    expect(noOtelHeader).toContain("pct_groups;dur=");
+
+    vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.test");
+    const rootTracer = trace.getTracer("http.server.test");
+    await rootTracer.startActiveSpan("GET /api/projects/:id/chat-tasks", async (httpSpan) => {
+      const timing = createProjectChatTasksTiming({ hasCursor: true, hasSearch: false });
+      await timing.run(async () => {
+        await timing.time("access", async () => undefined);
+        await timing.time("linked", async () => []);
+        await timing.time("issues", async () => ["t1"]);
+        await timing.time("asking", async () => []);
+        await timing.time("groups", async () => undefined);
+        timing.setAttributes({
+          "paperclip.project_chat_tasks.linked_count": 0,
+          "paperclip.project_chat_tasks.count": 1,
+        });
+      });
+      httpSpan.end();
+    });
+
+    const spans = exporter.getFinishedSpans();
+    const byName = new Map(spans.map((span) => [span.name, span]));
+    const httpSpan = byName.get("GET /api/projects/:id/chat-tasks")!;
+    const rootSpan = byName.get("project.chat_tasks")!;
+    const accessSpan = byName.get("project.chat_tasks.access")!;
+    const linkedSpan = byName.get("project.chat_tasks.linked")!;
+    const issuesSpan = byName.get("project.chat_tasks.issues")!;
+    const askingSpan = byName.get("project.chat_tasks.asking")!;
+    const groupsSpan = byName.get("project.chat_tasks.groups")!;
+
+    expect(rootSpan.instrumentationScope.name).toBe(PROJECT_READ_OTEL_TRACER_NAME);
+    expect(rootSpan.parentSpanContext?.spanId).toBe(httpSpan.spanContext().spanId);
+    expect(accessSpan.parentSpanContext?.spanId).toBe(rootSpan.spanContext().spanId);
+    expect(linkedSpan.parentSpanContext?.spanId).toBe(rootSpan.spanContext().spanId);
+    expect(issuesSpan.parentSpanContext?.spanId).toBe(rootSpan.spanContext().spanId);
+    expect(askingSpan.parentSpanContext?.spanId).toBe(rootSpan.spanContext().spanId);
+    expect(groupsSpan.parentSpanContext?.spanId).toBe(rootSpan.spanContext().spanId);
+    expect(rootSpan.attributes).toEqual({
+      "paperclip.project_chat_tasks.has_cursor": true,
+      "paperclip.project_chat_tasks.has_search": false,
+      "paperclip.project_chat_tasks.linked_count": 0,
+      "paperclip.project_chat_tasks.count": 1,
     });
   });
 });
