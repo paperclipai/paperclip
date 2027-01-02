@@ -39,7 +39,7 @@ export async function nextNativeInterruptionCheckAt(db: Db): Promise<number | nu
       eq(heartbeatRuns.id, canonicalExecutionUuid(sql`${issueRecoveryActions.evidence}->>'runId'`))))
     .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId),
       eq(nativeRunFinalizations.runId, heartbeatRuns.id)))
-    .where(and(inArray(issueRecoveryActions.status, ["active", "escalated"]), eq(issueRecoveryActions.kind, "active_run_watchdog"),
+    .where(and(sql`${issueRecoveryActions.status} in ('active', 'escalated')`, eq(issueRecoveryActions.kind, "active_run_watchdog"),
       sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}' is not null`,
       inArray(heartbeatRuns.status, ["failed", "timed_out", "interrupted", "cancelled"]),
       isNull(nativeRunFinalizations.leaseOwner), isNull(nativeRunFinalizations.resultId), nativeInterruptionHold()));

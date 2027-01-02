@@ -56,7 +56,7 @@ import type { AddressInfo } from "node:net";
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 import { createRequire } from "node:module";
 import { agents, checkpointDb, companies, createDb, heartbeatRuns, issues, livenessDb, nativeRunFinalizations,
-  startEmbeddedPostgresTestDatabase } from "../packages/db/src/index.js";
+  runEventsDb, startEmbeddedPostgresTestDatabase } from "../packages/db/src/index.js";
 import { meterDatabaseStatements } from "../server/src/__tests__/helpers/database-statement-meter.js";
 import { createLocalAgentJwt } from "../server/src/agent-auth-jwt.js";
 import { actorMiddleware } from "../server/src/middleware/auth.js";
@@ -121,8 +121,8 @@ const round = (value: number, digits = 1) => Number(value.toFixed(digits));
 const temporary = await startEmbeddedPostgresTestDatabase("agent-scaling-load-");
 const db = createDb(temporary.connectionString);
 // Checkpoint saves and lease renewals use their own pools; meter all three.
-const POOLS = ["main", "checkpoint", "lease"] as const;
-const meters = [db, checkpointDb(db), livenessDb(db)].map(client => meterDatabaseStatements(client, temporary.connectionString));
+const POOLS = ["main", "checkpoint", "lease", "runEvents"] as const;
+const meters = [db, checkpointDb(db), livenessDb(db), runEventsDb(db)].map(client => meterDatabaseStatements(client, temporary.connectionString));
 const poolStatements = () => meters.map(one => one.read().statements);
 const meter = { read: () => meters.map(one => one.read()).reduce((sum, one) => ({ statements: sum.statements + one.statements,
   transactions: sum.transactions + one.transactions, sqlBytes: sum.sqlBytes + one.sqlBytes }), { statements: 0, transactions: 0, sqlBytes: 0 }) };
@@ -378,7 +378,7 @@ try {
   server?.close();
   // The side pools keep the process alive unless they are ended as well. An
   // end can wait on a connection that is still closing, so it is bounded.
-  await Promise.race([sleep(6_000), Promise.all([db, checkpointDb(db), livenessDb(db)]
+  await Promise.race([sleep(6_000), Promise.all([db, checkpointDb(db), livenessDb(db), runEventsDb(db)]
     .map(client => client.$client.end({ timeout: 5 }).catch(() => undefined)))]);
   await temporary.cleanup();
 }

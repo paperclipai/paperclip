@@ -25,7 +25,7 @@ export interface LifecycleTask {
   labelIds: string[];
   completedAt: string | null;
 }
-export interface LifecycleLabel { id: string; companyId: string; name: string; color: string }
+export interface LifecycleLabel { id: string; companyId: string; name: string; color: string; labelKey?: string | null }
 export interface LifecycleObservation {
   task: LifecycleTask | null;
   runCount: number | null;

@@ -360,6 +360,51 @@ describe("connection management with production default agents", () => {
     } finally { meter.uninstall(); }
   });
 
+  it("loads connection grants for a company-wide install without repeating agent or grant reads per agent", async () => {
+    const f = await server.fixture({ connectionScenario: "fresh" });
+    const userId = f.responsibleUserId!;
+    const cookie = await server.humanSession(userId);
+    await server.db.insert(principalPermissionGrants).values(["tools:manage_connections", "tools:manage_profiles"].map(permissionKey => ({
+      companyId: f.companyId, principalType: "user" as const, principalId: userId, permissionKey,
+    }))).onConflictDoNothing();
+    const peers = await server.db.insert(agents).values(Array.from({ length: 40 }, (_, index) => ({
+      companyId: f.companyId, name: `Grants target ${index}`, adapterType: "process",
+    }))).returning();
+    const allAgentIds = [f.agentId, ...peers.map(peer => peer.id)].sort();
+    const [application] = await server.db.insert(toolApplications).values({ companyId: f.companyId, name: "Grants capability batching", type: "mcp_http" }).returning();
+    const [connection] = await server.db.insert(toolConnections).values({
+      companyId: f.companyId, applicationId: application.id, uid: randomUUID(), name: "Company-wide GitHub",
+      transport: "mcp_remote" as const, authKind: "none" as const, status: "active" as const,
+    }).returning();
+    await server.db.insert(toolConnectionInstalls).values({
+      companyId: f.companyId, connectionId: connection.id, targetType: "company" as const, targetId: f.companyId,
+    });
+    const getGrants = () => fetch(`${server.apiUrl}/api/tool-connections/${connection.id}/grants`, {
+      method: "GET", headers: { cookie, origin: server.apiUrl },
+    });
+    const meter = meterDatabaseStatements(server.db, server.databaseUrl);
+    try {
+      meter.startLog();
+      const response = await getGrants();
+      const body = await response.json();
+      const statements = meter.stopLog();
+      expect(response.status, JSON.stringify(body)).toBe(200);
+      expect(body.capabilities).toMatchObject({ canConfigure: true, canManageAgentInstalls: true });
+      expect([...body.capabilities.editableAgentIds].sort()).toEqual(allAgentIds);
+      for (const table of ["agents", "company_memberships", "principal_permission_grants"]) {
+        expect(statements.filter(entry => entry.sql.includes(`from "${table}"`)).length, table).toBeLessThan(15);
+      }
+      await server.db.delete(principalPermissionGrants).where(and(
+        eq(principalPermissionGrants.companyId, f.companyId),
+        eq(principalPermissionGrants.principalId, userId),
+      ));
+      const afterRevoke = await getGrants();
+      const revokedBody = await afterRevoke.json();
+      expect(afterRevoke.status, JSON.stringify(revokedBody)).toBe(200);
+      expect(revokedBody.capabilities).toMatchObject({ canConfigure: false, canManageAgentInstalls: false, editableAgentIds: [] });
+    } finally { meter.uninstall(); }
+  });
+
   it("checks effective-profile connection access once for hundreds of tools on the same account", async () => {
     const f = await fixture();
     const connection = await f.request("POST", `/companies/${f.companyId}/tools/connections`, { name: "Large catalog", transport: "mcp_remote", authKind: "none", config: { url: "https://1.1.1.1/mcp" } });

@@ -62,7 +62,11 @@ describe("useSignOut", () => {
     ["cloud", "build-one"], ["cloud", null],
   ] as const)("finishes %s sign-out and revokes saved reads on plain HTTP (build=%s)", async (deploymentMode, buildId) => {
     localStorage.clear();
-    queryClient.setQueryData(queryKeys.health, { status: "ok", deploymentMode, cloud: deploymentMode === "cloud" ? { managed: true } : undefined });
+    queryClient.setQueryData(queryKeys.health, {
+      status: "ok",
+      deploymentMode,
+      auth: deploymentMode === "cloud" ? { externalSignOutUrl: "/cloud/logout" } : undefined,
+    });
     queryClient.setQueryData(queryKeys.auth.session, { user: { id: "alice" } });
     queryClient.setQueryData(queryKeys.companies.list("alice"), { companies: [{ id: "company-a" }] });
     const taskKey = [...queryKeys.issues.detail("task-a"), "core"];
@@ -70,7 +74,8 @@ describe("useSignOut", () => {
     const stamped = startPersistedQueryCache(queryClient, { buildId: "build-one", eventTarget: null });
     stamped.flush(); stamped.dispose();
     expect(localStorage.getItem(`${QUERY_CACHE_PREFIX}alice:company-a`)).toContain("Old account task");
-    localStorage.setItem("paperclip:private-draft", "Keep my draft");
+    localStorage.setItem("paperclip:issue-draft", "Old account draft");
+    localStorage.setItem("paperclip:panel-visible", "true");
     const cache = startPersistedQueryCache(queryClient, { buildId, eventTarget: null });
     const account = bindAccount(queryClient);
     const onSignedOut = vi.fn();
@@ -86,7 +91,8 @@ describe("useSignOut", () => {
       }
       expect(account.isCurrentScope()).toBe(false);
       expect(Object.keys(localStorage).filter(key => key.startsWith(QUERY_CACHE_PREFIX))).toEqual([]);
-      expect(localStorage.getItem("paperclip:private-draft")).toBe("Keep my draft");
+      expect(localStorage.getItem("paperclip:issue-draft")).toBeNull();
+      expect(localStorage.getItem("paperclip:panel-visible")).toBe("true");
       if (deploymentMode === "cloud") {
         expect(mockNavigateTopLevel).toHaveBeenCalledWith("/cloud/logout");
         expect(mockAuthApi.signOut).not.toHaveBeenCalled();
@@ -105,11 +111,10 @@ describe("useSignOut", () => {
     const onSignedOut = vi.fn();
     queryClient.setQueryData(queryKeys.health, {
       status: "ok",
-      cloud: {
-        managed: true,
-        managedBy: "paperclip-cloud",
-        stackSlug: "acme",
-        cloudBaseUrl: "https://cloud.example.test",
+      auth: {
+        externalSignInUrl: "https://cloud.example.test/v1/stacks/acme/entry-redirect",
+        externalSignOutUrl: "/cloud/logout",
+        providerLabel: "Paperclip Cloud",
       },
     });
     window.sessionStorage.setItem("paperclip:agent-setup-progress:company-a:aws_connection:conn-1", "{}");
@@ -144,7 +149,8 @@ describe("useSignOut", () => {
     queryClient.setQueryData(queryKeys.issues.list("company-a"), [{ id: "issue-a" }]);
     // An agent setup token from this account, plus something unrelated in the tab.
     window.sessionStorage.setItem("paperclip:agent-setup-progress:company-a:aws_connection:conn-1", "{\"token\":\"pcsp_account_a\"}");
-    window.sessionStorage.setItem("unrelated:key", "kept");
+    window.sessionStorage.setItem("unrelated:key", "account data");
+    window.sessionStorage.setItem("paperclip.cloud-sign-in-attempt", "kept");
     const onSignedOut = vi.fn();
     const root = renderHarness(onSignedOut);
 
@@ -170,7 +176,9 @@ describe("useSignOut", () => {
     expect(queryClient.getQueryData(queryKeys.issues.list("company-a"))).toBeUndefined();
     // The next account in this tab never inherits the previous account's agent setup token.
     expect(window.sessionStorage.getItem("paperclip:agent-setup-progress:company-a:aws_connection:conn-1")).toBeNull();
-    expect(window.sessionStorage.getItem("unrelated:key")).toBe("kept");
+    // Storage is account data unless it is listed as a device setting.
+    expect(window.sessionStorage.getItem("unrelated:key")).toBeNull();
+    expect(window.sessionStorage.getItem("paperclip.cloud-sign-in-attempt")).toBe("kept");
 
     // Health describes the instance, not the account, and several observers
     // read it with `enabled: false`. It is refreshed in place.
@@ -286,11 +294,10 @@ describe("useSignOut", () => {
     // the frames before that navigation commits.
     queryClient.setQueryData(queryKeys.health, {
       status: "ok",
-      cloud: {
-        managed: true,
-        managedBy: "paperclip-cloud",
-        stackSlug: "acme",
-        cloudBaseUrl: "https://cloud.example.test",
+      auth: {
+        externalSignInUrl: "https://cloud.example.test/v1/stacks/acme/entry-redirect",
+        externalSignOutUrl: "/cloud/logout",
+        providerLabel: "Paperclip Cloud",
       },
     });
     queryClient.setQueryData(queryKeys.companies.all, {
@@ -306,6 +313,22 @@ describe("useSignOut", () => {
       companies: [{ id: "company-a", name: "Account A Co" }],
       unauthorized: false,
     });
+
+    flushSync(() => root.unmount());
+  });
+
+  it("honors a same-origin redirectTo returned by authApi.signOut when externalSignOutUrl is absent", async () => {
+    const onSignedOut = vi.fn();
+    mockAuthApi.signOut.mockResolvedValue({ success: true, redirectTo: "/cloud/logout" });
+    queryClient.setQueryData(queryKeys.health, { status: "ok", deploymentMode: "authenticated" });
+    const root = renderHarness(onSignedOut);
+
+    flushSync(() => captured?.mutate());
+
+    await vi.waitFor(() => expect(mockNavigateTopLevel).toHaveBeenCalledOnce());
+    expect(mockAuthApi.signOut).toHaveBeenCalledOnce();
+    expect(mockNavigateTopLevel).toHaveBeenCalledWith("/cloud/logout");
+    expect(onSignedOut).toHaveBeenCalledOnce();
 
     flushSync(() => root.unmount());
   });

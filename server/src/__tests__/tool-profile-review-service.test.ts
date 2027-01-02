@@ -7,7 +7,7 @@ import { createToolProfileService } from "../services/tool-access/profiles/servi
 import { createToolAppAttention } from "../services/tool-access/catalog/attention.js";
 const support = await getEmbeddedPostgresTestSupport();
 const describeDatabase = support.supported ? describe : describe.skip;
-describeDatabase("pending profile tools through profile and attention services", () => {
+describeDatabase("company profile lists through profile and attention services", () => {
   let db: ReturnType<typeof createDb>, database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   beforeAll(async () => { database = await startEmbeddedPostgresTestDatabase("profile-review-service-"); db = createDb(database.connectionString); });
   afterAll(async () => { await db?.$client.end({ timeout: 1 }); await database?.cleanup(); });
@@ -70,5 +70,33 @@ describeDatabase("pending profile tools through profile and attention services",
       ({ id, name, status, updatedAt, summary, newToolsPendingCount })));
     const counts = new Map(summaries.map(({ id, summary }) => [id, summary.allowedToolCount]));
     expect(f.profiles.map(({ id }) => counts.get(id))).toEqual([8, 7, 1, 1, 7, 0]);
+  });
+  // Each Paperclip Runner assignment snapshot stores its own immutable profile
+  // with one entry per assigned tool. Those snapshots accumulate per agent and
+  // assignment digest; listing them made one company response exceed the
+  // maximum JavaScript string length (PAPERCLIP-BACKEND-BH).
+  it("omits immutable Paperclip Runner assignment profiles and their entries from lists", async () => {
+    const f = await createProfileProjectionFixture(db, { profiles: 2, tools: 6, rules: 3 });
+    const service = createToolProfileService(db, () => new Date("2026-02-01T00:00:00Z"));
+    const digest = "a".repeat(64);
+    const nativeProfiles = await db.insert(toolProfiles).values([
+      { companyId: f.company.id, profileKey: `native:${f.company.id}:${digest}`, name: "Native snapshot",
+        defaultAction: "deny", metadata: { source: "paperclip_runner", agentId: f.company.id, assignmentDigest: digest } },
+      // Either marker identifies a runtime assignment, as in managed gateway selection.
+      { companyId: f.company.id, profileKey: "runner-legacy", name: "Runner legacy", defaultAction: "deny", metadata: { source: "paperclip_runner" } },
+      { companyId: f.company.id, profileKey: `native:legacy:${digest}`, name: "Native legacy", defaultAction: "deny", metadata: {} },
+    ]).returning();
+    await db.insert(toolProfileEntries).values(nativeProfiles.flatMap(profile => f.catalog.map(entry => ({
+      companyId: f.company.id, profileId: profile.id, selectorType: "catalog_entry" as const, effect: "include" as const, catalogEntryId: entry.id,
+    }))));
+    const managedIds = f.profiles.map(profile => profile.id).sort();
+    const listed = await service.listProfiles(f.company.id);
+    expect(listed.map(profile => profile.id).sort()).toEqual(managedIds);
+    expect(listed.flatMap(profile => profile.entries).every(entry => managedIds.includes(entry.profileId))).toBe(true);
+    const summaries = await service.listProfileSummaries(f.company.id);
+    expect(summaries).toEqual(listed.map(({ id, name, status, updatedAt, summary, newToolsPendingCount }) =>
+      ({ id, name, status, updatedAt, summary, newToolsPendingCount })));
+    // The snapshots remain readable by id for their gateways.
+    expect((await service.getProfile(nativeProfiles[0].id, f.company.id)).entries).toHaveLength(f.catalog.length);
   });
 });

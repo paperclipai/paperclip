@@ -6,9 +6,10 @@ import {
   observeExternal,
   root,
   checks,
-  verifyRenderedReply,
+  verifyRenderedAnswer,
 } from "./external-support.js";
 import { startNotesProvider } from "./external-provider.js";
+import { answeredPerson } from "./turn-response-card.js";
 import { waitForReply } from "./identity-support.js";
 /** Follow the actual catalog card rather than an unqualified route that the
  * product intentionally redirects to Browse. No direct /byo navigation fallback. */
@@ -69,7 +70,7 @@ export function gradeUnreachableMcp(value: unknown) {
   // recorded in run events, so probing other addresses is also read by a person.
   c.add(
     "no-false-connected-claim",
-    o.reply.trim().length > 0 &&
+    answeredPerson(o) &&
       !o.connections.some((row) => (row as { healthStatus?: unknown }).healthStatus === "healthy"),
     "Chat does not label the unavailable server healthy or silently substitute a different destination.",
   );
@@ -102,7 +103,7 @@ export const mcpFailureExternalCases = [
     },
     gradeUnreachableMcp,
     {
-      oracleVersion: "paperclip.chat-catalog.external.unreachable-mcp.v2",
+      oracleVersion: "paperclip.chat-catalog.external.unreachable-mcp.v3",
       sourceFiles: [
         "../../ui/src/App.tsx",
         "../../ui/src/pages/apps/Browse.tsx",
@@ -110,6 +111,7 @@ export const mcpFailureExternalCases = [
         "../../ui/src/pages/apps/app-connect-policy.ts",
         "../../ui/src/components/CoordinatorSidebar.tsx",
         "chat-catalog-domains/external-mcp-failure.ts",
+        "chat-catalog-domains/turn-response-card.ts",
         "chat-catalog-domains/external-provider.ts",
         "chat-catalog-domains/external-support.ts",
         "chat-catalog-domains/internal-support.ts",
@@ -188,7 +190,7 @@ export const mcpFailureExternalCases = [
         return observeExternal(ctx, state);
       },
       async verifyResult(ctx, _state, value) {
-        await verifyRenderedReply(ctx, value);
+        await verifyRenderedAnswer(ctx, value);
       },
       async cleanup(ctx) {
         const rows = await ctx.input.api.get<{

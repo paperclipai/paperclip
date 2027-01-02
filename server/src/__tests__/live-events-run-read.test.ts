@@ -1,4 +1,5 @@
-import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
+import { readIssuePluginChatEmbeds, readTaskPanelActivations } from "../services/plugin-task-panels.js";
+import { secretSafeTaskTitle } from "../services/task-title-secrets.js";
 import { plugins, heartbeatRunEvents } from "@paperclipai/db";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -26,6 +27,21 @@ import { publishLiveEvent } from "../services/live-events.js";
 import { authorizationService, type AuthorizationActor } from "../services/authorization.js";
 import { getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
 import { startRecoveryPostgres } from "./helpers/recovery-postgres.js";
+
+// Lets one test mark a run as having used Google Workspace; every other
+// lookup is the real one.
+const googleRunIds = vi.hoisted(() => new Set<string>());
+vi.mock("../services/tool-access/connections/google-content-retention.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/tool-access/connections/google-content-retention.js")>();
+  return {
+    ...actual,
+    runsThatUsedGoogleWorkspace: async (...args: Parameters<typeof actual.runsThatUsedGoogleWorkspace>) => {
+      const found = await actual.runsThatUsedGoogleWorkspace(...args);
+      for (const id of args[2]) if (googleRunIds.has(id)) found.add(id);
+      return found;
+    },
+  };
+});
 
 describe("live-event run read boundaries", () => {
   let temporary: Awaited<ReturnType<typeof startRecoveryPostgres>>;
@@ -68,6 +84,77 @@ describe("live-event run read boundaries", () => {
     expect(await readTaskPanelActivations(db, randomUUID(), run.id)).toEqual([]);
     await db.update(plugins).set({ status: "uninstalled" }).where(eq(plugins.pluginKey, pluginKey));
     expect(await readTaskPanelActivations(db, companyId, run.id)).toEqual([]);
+  });
+
+  it("lists issue-scoped runner-authenticated plugin chat embeds across multiple runs and agents", async () => {
+    const companyId = randomUUID(), pluginKey = "example.chat-embed-live";
+    await db.insert(companies).values({ id: companyId, name: "Chat embeds", issuePrefix: "CHTEMB" });
+    const [agentA] = await db.insert(agents).values({ companyId, name: "Agent A", adapterType: "process" }).returning();
+    const [agentB] = await db.insert(agents).values({ companyId, name: "Agent B", adapterType: "process" }).returning();
+    const issueId = randomUUID(), otherIssueId = randomUUID();
+    await db.insert(issues).values([
+      { id: issueId, companyId, title: "Target task" },
+      { id: otherIssueId, companyId, title: "Other task" },
+    ]);
+    const [run1] = await db.insert(heartbeatRuns).values({ companyId, agentId: agentA.id, scopeKind: "issue", issueId, status: "succeeded" }).returning();
+    const [run2] = await db.insert(heartbeatRuns).values({ companyId, agentId: agentB.id, scopeKind: "issue", contextSnapshot: { issueId }, status: "running" }).returning();
+    const [otherRun] = await db.insert(heartbeatRuns).values({ companyId, agentId: agentA.id, scopeKind: "issue", issueId: otherIssueId, status: "succeeded" }).returning();
+    await db.insert(plugins).values({
+      pluginKey,
+      packageName: pluginKey,
+      version: "1.0.0",
+      status: "ready",
+      manifestJson: {
+        ui: {
+          slots: [
+            { type: "detailTab", id: "desktop", entityTypes: ["agent"], chatEmbed: { availabilityPath: "/agents/:entityId/desktop/availability", activation: { namespace: "example.computer", activityKey: "desktop.used" }, preferInline: true } },
+            { type: "detailTab", id: "browser", entityTypes: ["agent"], chatEmbed: { availabilityPath: "/agents/:entityId/browser/availability", activation: { namespace: "example.computer", activityKey: "view.opened" }, preferInline: true } },
+          ],
+        },
+      } as never,
+    });
+    const record = (runId: string, agentId: string, seq: number, activityKey: string, sourceKind = "runner") =>
+      db.insert(heartbeatRunEvents).values({
+        companyId,
+        agentId,
+        runId,
+        seq,
+        eventType: "runtime.activity.recorded",
+        payload: { prpEvent: { sourceKind, eventType: "runtime.activity.recorded", payload: { namespace: "example.computer", activityKey } } },
+      });
+    await record(run1.id, agentA.id, 1, "desktop.used");
+    await record(run1.id, agentA.id, 4, "view.opened");
+    await record(run1.id, agentA.id, 7, "view.opened");
+    await record(run2.id, agentB.id, 2, "desktop.used");
+    await record(run2.id, agentB.id, 3, "view.opened", "control_plane");
+    await record(otherRun.id, agentA.id, 1, "view.opened");
+    // Unrelated activities across multiple runs must be filtered before LIMIT 256 so older embeds never disappear.
+    await db.insert(heartbeatRunEvents).values(
+      Array.from({ length: 260 }, (_, idx) => ({
+        companyId,
+        agentId: idx % 2 === 0 ? agentA.id : agentB.id,
+        runId: idx % 2 === 0 ? run1.id : run2.id,
+        seq: 100 + idx,
+        eventType: "runtime.activity.recorded",
+        payload: {
+          prpEvent: {
+            sourceKind: "runner",
+            eventType: "runtime.activity.recorded",
+            payload: { namespace: "example.unrelated", activityKey: `noise.${idx}` },
+          },
+        },
+      })),
+    );
+
+    const embeds = await readIssuePluginChatEmbeds(db, companyId, issueId);
+    expect(embeds.map(({ runId, agentId, pluginKey: pk, slotId, lastSeq }) => ({ runId, agentId, pluginKey: pk, slotId, lastSeq }))).toEqual([
+      { runId: run1.id, agentId: agentA.id, pluginKey, slotId: "desktop", lastSeq: 1 },
+      { runId: run1.id, agentId: agentA.id, pluginKey, slotId: "browser", lastSeq: 7 },
+      { runId: run2.id, agentId: agentB.id, pluginKey, slotId: "desktop", lastSeq: 2 },
+    ]);
+    expect(await readIssuePluginChatEmbeds(db, randomUUID(), issueId)).toEqual([]);
+    await db.update(plugins).set({ status: "uninstalled" }).where(eq(plugins.pluginKey, pluginKey));
+    expect(await readIssuePluginChatEmbeds(db, companyId, issueId)).toEqual([]);
   });
 
   it("reads only run bindings and reauthorizes every delivery after revocation or deletion", async () => {
@@ -227,9 +314,86 @@ describe("live-event run read boundaries", () => {
         .toEqual(Array.from({ length: 100 }, (_, index) => index + 1));
       expect(first.delivered.filter(message => message.type === "heartbeat.run.event")).toHaveLength(100);
       expect(first.queries.length).toBeLessThanOrEqual(40);
+      expect(first.queries.filter((query) => /from "heartbeat_runs"\s+left join "issues"/i.test(query)).length).toBe(0);
+      expect(first.queries.filter((query) => query.includes('from "projects" where "projects"."id"')).length).toBe(0);
       await db.update(issueAccessGrants).set({ revokedAt: new Date() }).where(eq(issueAccessGrants.id, grant.id));
       expect((await burst(20)).delivered).toEqual([]);
     } finally {
+      socket.terminate();
+      await Promise.all([...wss.clients].map(client => { const closed = new Promise<void>(resolve => client.on("close", resolve)); client.terminate(); return closed; }));
+      await new Promise<void>((resolve, reject) => (wss as typeof wss & { close(callback: (error?: Error) => void): void }).close(error => error ? reject(error) : resolve()));
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  });
+
+  it("caches full membership rows on WS delivery so viewer write denials remain enforced", async () => {
+    const companyId = randomUUID(), viewer = randomUUID(), issueId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Viewer WS", issuePrefix: `VW${companyId.slice(0, 6)}` });
+    await db.insert(authUsers).values({ id: viewer, name: "Viewer", email: `${viewer}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: viewer, membershipRole: "viewer", status: "active" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Open task", visibility: "open" });
+    const server = createServer();
+    const wss = setupLiveEventsWebSocketServer(server, db, {
+      deploymentMode: "authenticated",
+      resolveCloudActor: async () => ({ userId: viewer, companyIds: [companyId] }),
+    });
+    server.listen(0, "127.0.0.1"); await once(server, "listening");
+    const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/companies/${companyId}/events/ws`);
+    const messages: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    socket.on("message", bytes => messages.push(JSON.parse(bytes.toString())));
+    try {
+      await once(socket, "open");
+      const marker = randomUUID();
+      publishLiveEvent({ companyId, type: "agent.status", payload: { agentId: marker, status: "idle" } });
+      await expect.poll(() => messages.some(message => message.payload.agentId === marker), { timeout: 10_000 }).toBe(true);
+      const decision = await authorizationService(db).decide({
+        actor: { type: "board", userId: viewer, source: "session", companyIds: [companyId] },
+        action: "tasks:assign",
+        resource: { type: "issue", companyId, issueId },
+      });
+      expect(decision.allowed).toBe(false);
+    } finally {
+      socket.terminate();
+      await Promise.all([...wss.clients].map(client => { const closed = new Promise<void>(resolve => client.on("close", resolve)); client.terminate(); return closed; }));
+      await new Promise<void>((resolve, reject) => (wss as typeof wss & { close(callback: (error?: Error) => void): void }).close(error => error ? reject(error) : resolve()));
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  });
+
+  it.each([false, true])("withholds Google-using run output from a Paperclip support session (support=%s)", async supportSession => {
+    const companyId = randomUUID(), owner = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Support reads", issuePrefix: `SR${companyId.slice(0, 6)}` });
+    await db.insert(authUsers).values({ id: owner, name: "Owner", email: `${owner}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: owner, membershipRole: "owner", status: "active" });
+    const [agent] = await db.insert(agents).values({ companyId, name: "Mail agent", adapterType: "process" }).returning();
+    const [googleRun] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "running" }).returning({ id: heartbeatRuns.id });
+    const [plainRun] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "running" }).returning({ id: heartbeatRuns.id });
+    googleRunIds.add(googleRun.id);
+    const server = createServer();
+    const wss = setupLiveEventsWebSocketServer(server, db, { deploymentMode: "authenticated",
+      resolveCloudActor: async () => ({ userId: owner, companyIds: [companyId], ...(supportSession ? { supportSession: true } : {}) }) });
+    server.listen(0, "127.0.0.1"); await once(server, "listening");
+    const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/companies/${companyId}/events/ws`);
+    const messages: Array<{ type: string; payload?: Record<string, unknown> }> = [];
+    socket.on("message", bytes => messages.push(JSON.parse(bytes.toString())));
+    try {
+      await once(socket, "open");
+      const barrier = randomUUID();
+      for (const runId of [googleRun.id, plainRun.id]) {
+        publishLiveEvent({ companyId, type: "heartbeat.run.log", payload: { runId, chunk: `log-${runId}` } });
+        publishLiveEvent({ companyId, type: "heartbeat.run.event", payload: { runId, seq: 1,
+          payload: { prpEvent: { eventType: "item.delta", payload: { text: `text-${runId}` } } } } });
+        publishLiveEvent({ companyId, type: "heartbeat.run.status", payload: { runId, status: "running" } });
+      }
+      publishLiveEvent({ companyId, type: "agent.status", payload: { agentId: barrier, status: "idle" } });
+      await expect.poll(() => messages.some(message => message.payload?.agentId === barrier), { timeout: 20_000 }).toBe(true);
+      const output = (runId: string) => messages.filter(message =>
+        ["heartbeat.run.event", "heartbeat.run.log"].includes(message.type) && message.payload?.runId === runId);
+      expect(output(googleRun.id)).toHaveLength(supportSession ? 0 : 2);
+      expect(output(plainRun.id)).toHaveLength(2);
+      expect(messages.filter(message => message.type === "heartbeat.run.status")).toHaveLength(2);
+    } finally {
+      googleRunIds.clear();
       socket.terminate();
       await Promise.all([...wss.clients].map(client => { const closed = new Promise<void>(resolve => client.on("close", resolve)); client.terminate(); return closed; }));
       await new Promise<void>((resolve, reject) => (wss as typeof wss & { close(callback: (error?: Error) => void): void }).close(error => error ? reject(error) : resolve()));
@@ -340,7 +504,8 @@ describe("live-event run read boundaries", () => {
         expect(JSON.stringify(payload)).not.toContain(registered.slice(0, 9));
       }
       const titleWithPath = `${homedir()}/notify-task ${registered}`;
-      await db.update(issues).set({ title: titleWithPath }).where(eq(issues.id, issueId));
+      // Titles reach storage only through the secret check on write.
+      await db.update(issues).set({ title: await secretSafeTaskTitle(db, { companyId, issueId, title: titleWithPath }) }).where(eq(issues.id, issueId));
       const deliverTitle = async (action: string) => {
         const message = once(socket, "message");
         publishLiveEvent({ companyId, type: "activity.logged", payload: { action, entityType: "issue", entityId: issueId,
@@ -367,7 +532,8 @@ describe("live-event run read boundaries", () => {
       const [comment] = await db.insert(issueComments).values({ companyId, issueId, body: registered }).returning();
       failRedaction = true;
       const refused = await deliver(comment.id, registered);
-      expect(refused.issueTitle).toBeNull();
+      // A failed comment check drops only the preview; the stored title is already secret-free.
+      expect(refused.issueTitle).toBe(maskedTitle?.issueTitle);
       expect(refused.notificationDetails).not.toHaveProperty("bodySnippet");
       expect(JSON.stringify(refused)).not.toContain(registered);
     } finally {
@@ -413,14 +579,16 @@ describe("live-event run read boundaries", () => {
       for (let event = 0; event < 3; event += 1) {
         for (const message of await deliver()) expect(message.payload.issueTitle).toBe("Review ***REDACTED***");
       }
-      expect(registryQueries).toHaveLength(6);
-      expect(resolve).toHaveBeenCalledTimes(3);
+      // Titles are secret-free at rest, so alerts read no run history for them.
+      expect(registryQueries).toHaveLength(0);
+      expect(resolve).not.toHaveBeenCalled();
+      // A secret registered after the title was saved is removed from the stored title.
       const nextSecret = "newly-registered-fanout-value";
-      await registry.register(companyId, run.id, nextSecret);
       await db.update(issues).set({ title: `Review ${nextSecret}` }).where(eq(issues.id, issueId));
+      await registry.register(companyId, run.id, nextSecret);
       for (const message of await deliver()) expect(message.payload.issueTitle).toBe("Review ***REDACTED***");
-      expect(registryQueries).toHaveLength(8);
-      expect(resolve).toHaveBeenCalledTimes(5);
+      expect(registryQueries).toHaveLength(0);
+      expect(resolve).not.toHaveBeenCalled();
     } finally {
       resolve.mockRestore();
       sockets.forEach(socket => socket.terminate());
@@ -454,13 +622,15 @@ describe("live-event run read boundaries", () => {
     const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/companies/${companyId}/events/ws`);
     try {
       await once(socket, "open");
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId, body: "Bounded comment body" }).returning();
       const received = once(socket, "message");
-      publishLiveEvent({ companyId, type: "activity.logged", payload: { action: "issue.updated", entityType: "issue", entityId: issueId,
-        actorType: "system", details: { status: "blocked" } } });
+      publishLiveEvent({ companyId, type: "activity.logged", payload: { action: "issue.comment_added", entityType: "issue", entityId: issueId,
+        actorType: "system", details: { commentId: comment.id, status: "blocked" } } });
       const [bytes] = await received;
       const event = JSON.parse(bytes.toString());
-      expect(event.payload.issueTitle).toBeNull();
-      expect(event.payload.notificationDetails).toEqual({ status: "blocked" });
+      // Over budget, the comment preview is hidden but the task keeps its name.
+      expect(event.payload.issueTitle).toBe("Bounded title");
+      expect(event.payload.notificationDetails).not.toHaveProperty("bodySnippet");
       expect(registryQueries).toHaveLength(2);
       expect(resolve).not.toHaveBeenCalled();
       await db.$client.unsafe('ANALYZE heartbeat_runs');
@@ -486,7 +656,8 @@ describe("live-event run read boundaries", () => {
       publishLiveEvent({ companyId, type: "activity.logged", payload: { action: "issue.updated", entityType: "issue", entityId: oversizedIssue,
         actorType: "system", details: { status: "blocked" } } });
       const [oversizedBytes] = await oversizedMessage;
-      expect(JSON.parse(oversizedBytes.toString()).payload.issueTitle).toBeNull();
+      // Registration removed the secret from the stored title.
+      expect(JSON.parse(oversizedBytes.toString()).payload.issueTitle).toBe("***REDACTED***");
       expect(resolve).not.toHaveBeenCalled();
     } finally {
       resolve.mockRestore();
@@ -554,6 +725,102 @@ describe("live-event run read boundaries", () => {
       await Promise.all([...wss.clients].map(client => { const closed = new Promise<void>(resolve => client.on("close", resolve)); client.terminate(); return closed; }));
       await new Promise<void>((resolve, reject) => (wss as typeof wss & { close(callback: (error?: Error) => void): void }).close(error => error ? reject(error) : resolve()));
       await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  });
+
+  it("delivers only sourceIssueId for signed-in record activity events and withholds them from unauthorized issue viewers", async () => {
+    const companyId = randomUUID();
+    const allowedViewer = randomUUID();
+    const deniedViewer = randomUUID();
+    const issueId = randomUUID();
+    const recordId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Record Live Refresh Co",
+      issuePrefix: `RL${companyId.slice(0, 6).toUpperCase()}`,
+    });
+    await db.insert(authUsers).values([
+      { id: allowedViewer, name: "Allowed Viewer", email: `${allowedViewer}@example.test`, createdAt: new Date(), updatedAt: new Date() },
+      { id: deniedViewer, name: "Denied Viewer", email: `${deniedViewer}@example.test`, createdAt: new Date(), updatedAt: new Date() },
+    ]);
+    await db.insert(companyMemberships).values([
+      { companyId, principalType: "user", principalId: allowedViewer, membershipRole: "owner", status: "active" },
+      { companyId, principalType: "user", principalId: deniedViewer, membershipRole: "member", status: "active" },
+    ]);
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Private task with record mutation",
+      status: "in_progress",
+      visibility: "private",
+      createdByUserId: allowedViewer,
+      responsibleUserId: allowedViewer,
+    });
+
+    const server = createServer();
+    const wss = setupLiveEventsWebSocketServer(server, db, {
+      deploymentMode: "authenticated",
+      resolveCloudActor: async (req) => {
+        const who = req.headers["x-test-viewer"];
+        const userId = who === "denied" ? deniedViewer : allowedViewer;
+        return { userId, companyIds: [companyId] };
+      },
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const url = `ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/companies/${companyId}/events/ws`;
+    const allowedSocket = new WebSocket(url, { headers: { "x-test-viewer": "allowed" } });
+    const deniedSocket = new WebSocket(url, { headers: { "x-test-viewer": "denied" } });
+    const allowedMessages: Array<{ type: string; payload?: Record<string, unknown> }> = [];
+    const deniedMessages: Array<{ type: string; payload?: Record<string, unknown> }> = [];
+    allowedSocket.on("message", (bytes) => allowedMessages.push(JSON.parse(bytes.toString())));
+    deniedSocket.on("message", (bytes) => deniedMessages.push(JSON.parse(bytes.toString())));
+
+    try {
+      await Promise.all([once(allowedSocket, "open"), once(deniedSocket, "open")]);
+      publishLiveEvent({
+        companyId,
+        type: "activity.logged",
+        payload: {
+          action: "record.attachment_uploaded",
+          entityType: "record",
+          entityId: recordId,
+          details: {
+            sourceIssueId: issueId,
+            databaseId: randomUUID(),
+            databasePath: "finance/secret-budgets",
+            filename: "executive-salaries.pdf",
+          },
+        },
+      });
+      const barrierId = randomUUID();
+      publishLiveEvent({ companyId, type: "agent.status", payload: { agentId: barrierId, status: "idle" } });
+      await expect.poll(() => allowedMessages.some((m) => m.payload?.agentId === barrierId)).toBe(true);
+      await expect.poll(() => deniedMessages.some((m) => m.payload?.agentId === barrierId)).toBe(true);
+
+      const delivered = allowedMessages.find((m) => m.type === "activity.logged" && m.payload?.entityId === recordId);
+      expect(delivered?.payload).toMatchObject({
+        action: "record.attachment_uploaded",
+        entityType: "record",
+        entityId: recordId,
+        sourceIssueId: issueId,
+      });
+      expect(delivered?.payload).not.toHaveProperty("details");
+      expect(JSON.stringify(delivered)).not.toContain("finance/secret-budgets");
+      expect(JSON.stringify(delivered)).not.toContain("executive-salaries.pdf");
+
+      expect(deniedMessages.some((m) => m.type === "activity.logged" && m.payload?.entityId === recordId)).toBe(false);
+    } finally {
+      allowedSocket.terminate();
+      deniedSocket.terminate();
+      await Promise.all([...wss.clients].map((client) => {
+        const closed = new Promise<void>((resolve) => client.on("close", resolve));
+        client.terminate();
+        return closed;
+      }));
+      await new Promise<void>((resolve, reject) => (wss as typeof wss & { close(callback: (error?: Error) => void): void }).close((error) => error ? reject(error) : resolve()));
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     }
   });
 

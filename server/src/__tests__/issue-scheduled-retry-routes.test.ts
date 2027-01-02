@@ -1067,8 +1067,17 @@ describeEmbeddedPostgres("issue scheduled retry routes", () => {
         await db.update(heartbeatRuns).set({ createdAt: new Date("2026-05-06T18:00:01.000Z") })
           .where(eq(heartbeatRuns.id, f.retryRunId));
         await grant(f, "board-user");
+        const callerRunId = randomUUID();
+        await db.insert(heartbeatRuns).values({
+          id: callerRunId,
+          companyId: f.companyId,
+          agentId: f.agentId,
+          invocationSource: "on_demand",
+          status: "running",
+          startedAt: now,
+        });
 
-        const token = createLocalAgentJwt(f.agentId, f.companyId, "codex_local", f.sourceRunId, "board-user");
+        const token = createLocalAgentJwt(f.agentId, f.companyId, "codex_local", callerRunId, "board-user");
         expect(token).not.toBeNull();
         const app = express();
         app.use(express.json());

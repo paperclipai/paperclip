@@ -224,7 +224,7 @@ describePostgres("Google Antigravity connection refusal at agent save", () => {
     expect(allocate).not.toHaveBeenCalled(); expect(probe).not.toHaveBeenCalled();
   });
 
-  it("saves an agent on a warm cloud task environment that then runs every turn per-turn", async () => {
+  it("saves an agent on a warm cloud task environment and runs warm with managed credentials", async () => {
     release.pending = false;
     const [warmTasks] = await db.insert(environments).values({ name: `Warm tasks ${agent.companyId}`, driver: "plugin",
       config: { pluginKey: "fixture", driverKey: "tasks", driverConfig: {}, runnerLifecycleMode: "warm" } }).returning();
@@ -236,11 +236,12 @@ describePostgres("Google Antigravity connection refusal at agent save", () => {
     expect(saved.defaultEnvironmentId).toBe(warmTasks.id);
 
     const runEnvironment = resolveRunnerEnvironmentForRun({ ...warmTasks, driver: "plugin" as const }, saved.adapterType, saved.adapterConfig, undefined, "google:api-key:1");
-    expect(runEnvironment.config.runnerLifecycleMode).toBe("per_turn");
+    expect(runEnvironment.config.runnerLifecycleMode).toBe("warm");
     const session = resolveHeartbeatNativeLifecyclePolicy({ adapterType: saved.adapterType, backend: "acpx_runtime", acpxAgent: "antigravity",
-      agentMode: saved.adapterConfig.lifecycleMode, agentIdleTimeoutMs: undefined, managedAiSelected: true, taskOwned: true,
+      agentMode: saved.adapterConfig.lifecycleMode, agentIdleTimeoutMs: undefined, managedAiSelected: true,
+      managedAiAttribution: { provider: "google", method: "api_key" }, taskOwned: true,
       environmentPolicy: runEnvironment.config.runnerLifecycleMode === "warm" ? { mode: "warm", idleTimeoutMs: 300_000 } : { mode: "per_turn", idleTimeoutMs: null } });
-    expect(session.mode).toBe("per_turn");
+    expect(session.mode).toBe("warm");
     for (const lifecycleMode of [runEnvironment.config.runnerLifecycleMode as "warm" | "per_turn", session.mode]) {
       await expect(prepareAntigravityRunnerCredentials({ environment: { GEMINI_API_KEY: "fixture-gemini-key" }, remote: true, lifecycleMode }))
         .resolves.toMatchObject({ home: null });

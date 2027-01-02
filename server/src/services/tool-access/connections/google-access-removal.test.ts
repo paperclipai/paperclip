@@ -2,19 +2,36 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
 
 const resolveConnectionGrantSecret = vi.hoisted(() => vi.fn());
+const guardedRemoteHttpFetch = vi.hoisted(() => vi.fn());
 vi.mock("../../connection-credentials.js", () => ({ resolveConnectionGrantSecret, connectionSecretsUsedByOtherConsumers: async () => new Set<string>() }));
+vi.mock("../../remote-http-fetch.js", () => ({ guardedRemoteHttpFetch }));
 
 import { createManagedGoogleAccessRemoval, summarizeManagedGoogleAccess } from "./google-access-removal.js";
-import type { PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import { decodeCloudConnectorBrokerId } from "../oauth/relay-state.js";
+import { PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../../oauth-broker-types.js";
+import { LEGACY_OAUTH_BROKER_ID, pluginOAuthBrokerId } from "../../oauth-broker-plugin.js";
 import { logger } from "../../../middleware/logger.js";
 
 const companyId = "company-1";
 
-function fakeDb(rows: { grants?: unknown[]; connections?: unknown[] } = {}) {
-  const answer = (columns: Record<string, unknown>) => ("secretRefs" in columns ? rows.connections ?? []
-    : "refs" in columns ? rows.grants ?? []
-      : "latestVersion" in columns ? [{ latestVersion: 1 }]
-        : "status" in columns ? [{ status: "revoked" }] : []);
+let createdGrants: Array<{ providerTenant: unknown; credentialSecretRefs: unknown }> = [];
+
+function fakeDb(rows: {
+  grants?: unknown[];
+  connections?: unknown[];
+  lockedGrants?: Array<{ providerTenant: unknown; credentialSecretRefs: unknown }>;
+} = {}) {
+  const lockedQueue = rows.lockedGrants ? [...rows.lockedGrants] : null;
+  let createdCursor = 0;
+  const answer = (columns: Record<string, unknown>) => ("providerTenant" in columns
+    ? (() => {
+        const next = lockedQueue ? lockedQueue.shift() : createdGrants[createdCursor++];
+        return next ? [next] : [];
+      })()
+    : "secretRefs" in columns ? rows.connections ?? []
+      : "refs" in columns ? rows.grants ?? []
+        : "latestVersion" in columns ? [{ latestVersion: 1 }]
+          : "status" in columns ? [{ status: "revoked" }] : []);
   const db: Record<string, unknown> = {
     insert: vi.fn(() => ({ values: vi.fn(async () => undefined) })),
     update: vi.fn(() => ({ set: () => ({ where: async () => undefined }) })),
@@ -45,7 +62,7 @@ function grant(
   subject: { subjectUserId?: string; subjectAgentId?: string; consentSubject?: string },
   refreshSecretId = `${id}-refresh`,
 ) {
-  return {
+  const row = {
     id, companyId, connectionId: "connection-1", kind,
     subjectUserId: subject.subjectUserId ?? null,
     subjectAgentId: subject.subjectAgentId ?? null,
@@ -54,7 +71,12 @@ function grant(
       { configPath: "oauth.access_token", secretId: `${id}-access` },
       { configPath: "oauth.refresh_token", secretId: refreshSecretId },
     ],
-  } as never;
+  };
+  createdGrants.push({
+    providerTenant: row.providerTenant,
+    credentialSecretRefs: row.credentialSecretRefs,
+  });
+  return row as never;
 }
 
 type RevokeValues = Parameters<PaperclipCloudConnector["revoke"]>[0];
@@ -76,8 +98,11 @@ async function run(
 describe("managed Google access removal", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    createdGrants = [];
     resolveConnectionGrantSecret.mockReset();
     resolveConnectionGrantSecret.mockImplementation(async (_db, _connection, _grant, ref: { secretId: string }) => ({ value: `token-for-${ref.secretId}`, latestVersion: 1 }));
+    guardedRemoteHttpFetch.mockReset();
+    guardedRemoteHttpFetch.mockResolvedValue(new Response("", { status: 200 }));
   });
 
   it("revokes per-user, per-agent and organization grants each under the subject that consented", async () => {
@@ -142,15 +167,80 @@ describe("managed Google access removal", () => {
   });
 
   it.each([
-    ["a customer-owned Google client", { strategy: "authorization_code", provider: "google" }, "oauth"],
     ["a managed GitHub connection", { strategy: "paperclip_cloud_connector", connectorProfile: "github.code" }, "oauth"],
+    ["a customer-owned non-Google connection", { strategy: "direct_oauth", provider: "github", tokenUrl: "https://github.com/login/oauth/access_token" }, "oauth"],
     ["a non-OAuth connection", managedGoogle, "api_key"],
-  ])("makes no broker call for %s", async (_label, oauth, authKind) => {
+  ])("makes no broker or Google revoke call for %s", async (_label, oauth, authKind) => {
     const connector = connectorWith(async () => ({ outcome: "revoked" }));
     const removal = createManagedGoogleAccessRemoval(fakeDb(), { currentCloudConnector: () => connector });
     await expect(run(removal, oauth, [grant("user-grant", "user", { subjectUserId: "user-1" })], authKind)).resolves.toBeNull();
     expect(connector.revoke).not.toHaveBeenCalled();
+    expect(guardedRemoteHttpFetch).not.toHaveBeenCalled();
     expect(resolveConnectionGrantSecret).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["provider=google", { strategy: "authorization_code", provider: "google" }, {}],
+    ["Google tokenUrl", { strategy: "direct_oauth", tokenUrl: "https://oauth2.googleapis.com/token" }, {}],
+    ["Google authorizationUrl", { strategy: "direct_oauth", authorizationUrl: "https://accounts.google.com/o/oauth2/v2/auth" }, {}],
+    ["Google sourceTemplateKey", { strategy: "direct_oauth" }, { sourceTemplateKey: "gmail" }],
+  ])("revokes a customer-owned Google OAuth token directly at Google (%s) without calling the Cloud broker", async (_label, oauth, extraConfig) => {
+    const connector = connectorWith(async () => ({ outcome: "revoked" }));
+    const removal = createManagedGoogleAccessRemoval(fakeDb(), { currentCloudConnector: () => null });
+    const targetConnection = { id: "connection-1", companyId, authKind: "oauth", config: { ...extraConfig, oauth } } as never;
+    const prepared = await removal.prepare(targetConnection, [grant("user-grant", "user", { subjectUserId: "user-1" })], undefined, scope());
+    await expect(prepared?.send()).resolves.toEqual({ provider: "google", result: "ended", outcomes: ["revoked"] });
+    expect(connector.revoke).not.toHaveBeenCalled();
+    expect(guardedRemoteHttpFetch).toHaveBeenCalledTimes(1);
+    const [url, init] = guardedRemoteHttpFetch.mock.calls[0]!;
+    expect(String(url)).toBe("https://oauth2.googleapis.com/revoke");
+    expect(init).toMatchObject({
+      method: "POST",
+      headers: expect.objectContaining({ "content-type": "application/x-www-form-urlencoded" }),
+      body: "token=token-for-user-grant-refresh",
+    });
+  });
+
+  it("treats HTTP 400 invalid_token from Google's revoke endpoint as terminal ended and retries 5xx failures", async () => {
+    const directOauth = { strategy: "direct_oauth", tokenUrl: "https://oauth2.googleapis.com/token" };
+    guardedRemoteHttpFetch.mockResolvedValueOnce(new Response(JSON.stringify({ error: "invalid_token" }), { status: 400 }));
+    const removal = createManagedGoogleAccessRemoval(fakeDb(), { currentCloudConnector: () => null });
+    await expect(run(removal, directOauth, [grant("user-grant", "user", { subjectUserId: "user-1" })]))
+      .resolves.toEqual({ provider: "google", result: "ended", outcomes: ["revoked"] });
+
+    guardedRemoteHttpFetch.mockResolvedValueOnce(new Response("unavailable", { status: 503 }));
+    await expect(run(removal, directOauth, [grant("user-grant", "user", { subjectUserId: "user-1" })]))
+      .resolves.toEqual({ provider: "google", result: "not_ended", outcomes: ["provider_revocation_failed"] });
+  });
+
+  it("falls back to revoking the access token when a customer-owned Google OAuth grant has no refresh token", async () => {
+    const directOauth = { strategy: "direct_oauth", tokenUrl: "https://oauth2.googleapis.com/token" };
+    const accessOnlyGrant = {
+      id: "access-only",
+      companyId,
+      connectionId: "connection-1",
+      kind: "organization",
+      subjectUserId: null,
+      subjectAgentId: null,
+      providerTenant: null,
+      credentialSecretRefs: [{ configPath: "oauth.access_token", secretId: "access-only-secret" }],
+    };
+    const removal = createManagedGoogleAccessRemoval(
+      fakeDb({
+        lockedGrants: [{
+          providerTenant: accessOnlyGrant.providerTenant,
+          credentialSecretRefs: accessOnlyGrant.credentialSecretRefs,
+        }],
+      }),
+      { currentCloudConnector: () => null },
+    );
+    await expect(run(removal, directOauth, [accessOnlyGrant as never]))
+      .resolves.toEqual({ provider: "google", result: "ended", outcomes: ["revoked"] });
+    expect(guardedRemoteHttpFetch).toHaveBeenCalledWith(
+      "https://oauth2.googleapis.com/revoke",
+      expect.objectContaining({ body: "token=token-for-access-only-secret" }),
+      expect.any(Object),
+    );
   });
 
   it("reports access not ended when Paperclip Cloud is not configured or the token is unreadable", async () => {
@@ -256,5 +346,129 @@ describe("managed Google access removal", () => {
       .resolves.toBeNull();
     expect(connector.revoke).not.toHaveBeenCalled();
     expect(removeSecret).not.toHaveBeenCalled();
+  });
+
+  it("recalculates remaining revocation budget after an async broker lookup", async () => {
+    let clock = 1_000;
+    const connector = connectorWith(async () => ({ outcome: "revoked" }));
+    const removal = createManagedGoogleAccessRemoval(fakeDb(), {
+      currentCloudConnector: async () => {
+        clock += 2_000;
+        return connector;
+      },
+      timeoutMs: 5_000,
+      now: () => clock,
+    });
+    await expect(run(removal, managedGoogle, [
+      grant("a", "user", { consentSubject: "user-1" }),
+    ])).resolves.toEqual({ provider: "google", result: "ended", outcomes: ["revoked"] });
+    expect(connector.revoke).toHaveBeenCalledTimes(1);
+    expect(connector.revoke).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: 3_000 }));
+  });
+
+  it("skips broker revocation when the async broker lookup consumes the entire removal deadline", async () => {
+    let clock = 1_000;
+    const connector = connectorWith(async () => ({ outcome: "revoked" }));
+    const removal = createManagedGoogleAccessRemoval(fakeDb(), {
+      currentCloudConnector: async () => {
+        clock += 6_000;
+        return connector;
+      },
+      timeoutMs: 5_000,
+      now: () => clock,
+    });
+    await expect(run(removal, managedGoogle, [
+      grant("a", "user", { consentSubject: "user-1" }),
+    ])).resolves.toEqual({ provider: "google", result: "not_ended", outcomes: ["broker_unavailable"] });
+    expect(connector.revoke).not.toHaveBeenCalled();
+  });
+
+  it("bounds a hanging async broker lookup by the shared removal timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const connector = connectorWith(async () => ({ outcome: "revoked" }));
+      const removal = createManagedGoogleAccessRemoval(fakeDb(), {
+        currentCloudConnector: () => new Promise(() => undefined),
+        timeoutMs: 5_000,
+      });
+      const prepared = await removal.prepare(
+        connection(managedGoogle),
+        [grant("a", "user", { consentSubject: "user-1" })],
+        undefined,
+        scope(),
+      );
+      const pending = prepared!.send();
+      await vi.advanceTimersByTimeAsync(5_000);
+      await expect(pending).resolves.toEqual({
+        provider: "google",
+        result: "not_ended",
+        outcomes: ["broker_unavailable"],
+      });
+      expect(connector.revoke).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("pins legacy pre-upgrade cloud connector state verifiers to legacy", () => {
+    expect(decodeCloudConnectorBrokerId("paperclip-cloud-connector")).toBe("legacy");
+  });
+
+  it("pins pre-existing legacy managed Google grants without oauth.brokerId to legacy on revoke and never leaks tokens to an active broker plugin", async () => {
+    const pluginConnector = connectorWith(async () => ({ outcome: "revoked" }));
+    const currentCloudConnector = vi.fn(async (_companyId?: string, pinnedBrokerId?: string) => {
+      if (pinnedBrokerId === LEGACY_OAUTH_BROKER_ID) {
+        throw new PaperclipCloudConnectorError("Pinned legacy OAuth broker is unavailable", "CONNECTOR_UNAVAILABLE");
+      }
+      return Object.assign(pluginConnector, { brokerId: pluginOAuthBrokerId("acme.oauth-broker") });
+    });
+    const removal = createManagedGoogleAccessRemoval(fakeDb(), { currentCloudConnector });
+
+    await expect(
+      run(removal, managedGoogle, [
+        grant("legacy-grant", "user", { subjectUserId: "user-1", consentSubject: "user-1" }),
+      ]),
+    ).resolves.toEqual({
+      provider: "google",
+      result: "not_ended",
+      outcomes: ["broker_unavailable"],
+    });
+
+    expect(currentCloudConnector).toHaveBeenCalledWith(companyId, LEGACY_OAUTH_BROKER_ID);
+    expect(pluginConnector.revoke).not.toHaveBeenCalled();
+  });
+
+  it("pairs the resolved refresh token with the locked grant row's brokerId when concurrent reauthorization switches brokers", async () => {
+    const pluginBrokerId = pluginOAuthBrokerId("acme.oauth-broker");
+    const legacyConnector = connectorWith(async () => ({ outcome: "revoked" }));
+    const pluginConnector = connectorWith(async () => ({ outcome: "revoked" }));
+    const currentCloudConnector = vi.fn(async (_companyId?: string, pinnedBrokerId?: string) => {
+      if (pinnedBrokerId === pluginBrokerId) return Object.assign(pluginConnector, { brokerId: pluginBrokerId });
+      return Object.assign(legacyConnector, { brokerId: LEGACY_OAUTH_BROKER_ID });
+    });
+    const staleGrant = grant("reauth-grant", "user", { subjectUserId: "user-1", consentSubject: "user-1" });
+    resolveConnectionGrantSecret.mockResolvedValueOnce({ value: "new-plugin-refresh-token", latestVersion: 2 });
+    const db = fakeDb({
+      lockedGrants: [{
+        providerTenant: { externalId: "user-1", oauth: { brokerId: pluginBrokerId } },
+        credentialSecretRefs: [
+          { configPath: "oauth.access_token", secretId: "reauth-grant-access" },
+          { configPath: "oauth.refresh_token", secretId: "reauth-grant-refresh" },
+        ],
+      }],
+    });
+    const removal = createManagedGoogleAccessRemoval(db, { currentCloudConnector });
+
+    await expect(run(removal, managedGoogle, [staleGrant])).resolves.toEqual({
+      provider: "google",
+      result: "ended",
+      outcomes: ["revoked"],
+    });
+
+    expect(currentCloudConnector).toHaveBeenCalledWith(companyId, pluginBrokerId);
+    expect(legacyConnector.revoke).not.toHaveBeenCalled();
+    expect(pluginConnector.revoke).toHaveBeenCalledWith(
+      expect.objectContaining({ token: "new-plugin-refresh-token", subject: "user-1" }),
+    );
   });
 });

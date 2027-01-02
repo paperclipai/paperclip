@@ -1,19 +1,25 @@
+import type { IssueAttachment } from "@paperclipai/shared";
+import { TaskChatRunnerTimeline } from "./TaskChatRunnerTimeline";
 import { groupImageResources } from "./image-resources";
 import { useState, type ReactNode } from "react";
 import { cn } from "@/lib/utils";
 import { TaskChatRunHealthBanner } from "./TaskChatRunHealthBanner";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { Check, ChevronRight, X } from "lucide-react";
-import { MarkdownBody } from "@/components/MarkdownBody";
 import type {
+  TaskChatLinkedTask,
+  TaskChatReplyTarget,
   TaskChatTurnItem,
   TaskChatTurnChildItem,
 } from "./task-chat-model";
 import { TaskChatStatusPill } from "./TaskChatStatusPill";
-import { TaskChatAgentIdentity } from "./TaskChatBubble";
+import { runnerTerminalLabel, TaskChatRunnerHeader, TaskChatRunnerReply } from "./TaskChatRunnerTurn";
 
 interface TaskChatTurnProps {
   item: TaskChatTurnItem;
+  hideHeader?: boolean;
+  reportedTasks?: readonly TaskChatLinkedTask[];
+  replyTo?: TaskChatReplyTarget;
   renderChild: (child: TaskChatTurnChildItem) => ReactNode;
   /**
    * When the settled turn is attached to its reply bubble (round 9), the
@@ -27,6 +33,9 @@ interface TaskChatTurnProps {
    * stable right edge, outside the expandable fold.
    */
   leading?: ReactNode;
+  /** Emoji reactions rendered inline on the summary row so they never shift the turn vertically. */
+  reactions?: ReactNode;
+  attachments?: IssueAttachment[];
 }
 
 /** Metric segments after the label: "38s · 3 tools · +34 −3 · 12.3k tokens". */
@@ -75,73 +84,48 @@ export function TaskChatTurn({
   item,
   renderChild,
   timestampPrefix,
+  hideHeader,
+  reportedTasks,
+  replyTo,
   leading,
+  reactions,
+  attachments,
 }: TaskChatTurnProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
   const parentRow = !item.settled && item.liveStatus != null;
-  // The new Paperclip Runner task surface owns one durable chronological
-  // timeline. The Worked/Stopped row is its stable header, so it stays directly
-  // below the preceding human bubble and above commentary, activity phases,
-  // request receipts, and plan artifacts. The classic task interface continues
-  // to use the run-wide fold below.
   if (item.standaloneHeader) {
+    const status = item.runStatus ?? (item.summary.failed ? "cancelled" : "succeeded");
+    const continuation = Boolean(item.finalResponse?.fastReplyText);
+    const completed = Boolean(item.finalResponse || item.hasSavedReply) && !item.summary.failed;
+    const timeline = <TaskChatRunnerTimeline key={item.id} turnId={item.id} rows={item.items} completed={completed} keepText={item.continuedAfterSteering}
+      history={item.workHistory} renderChild={renderChild} />;
     return (
       <div
         data-testid="task-chat-turn"
         data-settled={item.settled ? "true" : "false"}
       >
-        {item.agentName || !item.historical ? <div
-          className="flex min-h-8 w-full min-w-0 items-center gap-2 pb-1 pt-1.5 text-sm text-muted-foreground"
+        {!hideHeader && !continuation && (item.agentName || !item.historical) ? <div
           data-testid="task-chat-turn-summary"
           data-turn-position="identity"
         >
-          {item.agentName ? (
-            <TaskChatAgentIdentity
-              agentName={item.agentName}
-              agentIcon={item.agentIcon} agent={item.agent}
-            />
-          ) : null}
-          {!item.historical ? <span className="min-w-0 truncate">
-            {item.continuedAfterSteering ? "Continued after steering · " : ""}
-            {item.summary.durationLabel
-              ? `${item.summary.failed ? "Stopped" : "Worked"} for ${item.summary.durationLabel}`
-              : item.summary.failed
-                ? "Stopped"
-                : "Worked"}
-          </span> : null}
+          <TaskChatRunnerHeader
+            agentName={item.agentName}
+            agentIcon={item.agentIcon}
+            agent={item.agent}
+            reportedTasks={reportedTasks ?? item.finalResponse?.reportedTasks}
+            replyTo={replyTo ?? item.finalResponse?.replyTo}
+            status={status}
+            startedAtMs={null}
+            statusContent={!item.historical && !item.runActive && <span className="min-w-0 truncate text-sm text-muted-foreground">
+              {item.continuedAfterSteering && (completed ? "Continued after steering" : "Continued after steering · ")}
+              {!completed && runnerTerminalLabel(status)}
+              {!completed && item.summary.durationLabel && ` ${item.summary.failed ? "after" : "for"} ${item.summary.durationLabel}`}
+            </span>}
+          />
         </div> : null}
         <TaskChatRunHealthBanner failures={item.mcpStartupFailures ?? []} />
-        {item.items.length > 0 ? (
-          <div
-            className="flex min-w-0 flex-col gap-2 py-1"
-            data-testid="task-chat-turn-timeline"
-          >
-            {groupImageResources(item.items).map((child) => (
-              <div
-                className="min-w-0"
-                key={child.id}
-                data-testid="task-chat-turn-timeline-row"
-                data-timeline-row-id={child.id}
-                data-thread-anchor={child.id}
-              >
-                {renderChild(child)}
-              </div>
-            ))}
-          </div>
-        ) : null}
-        {item.finalResponse ? (
-          <div className="w-full" data-testid="task-chat-final-response">
-            <div
-              className="break-words px-1 py-2 text-sm text-foreground"
-              data-reply-run={item.finalResponse.sourceRunId}
-              data-testid="task-chat-agent-bubble"
-            >
-              <MarkdownBody softBreaks linkIssueReferences>
-                {item.finalResponse.text}
-              </MarkdownBody>
-            </div>
-          </div>
-        ) : null}
+        {!continuation && timeline}
+        {item.finalResponse && <TaskChatRunnerReply item={item.finalResponse} attachments={attachments} afterBody={continuation ? timeline : undefined} />}
       </div>
     );
   }
@@ -190,11 +174,10 @@ export function TaskChatTurn({
       onClick={() => setOpen((o) => !o)}
       aria-expanded={open}
       className={cn(
-        "group flex w-full items-center gap-2 px-1 text-muted-foreground transition-colors hover:text-foreground",
+        "group flex min-w-0 items-center gap-2 px-1 text-muted-foreground transition-colors hover:text-foreground",
         item.standaloneHeader
-          ? "border-b border-border/70 py-2 text-sm"
+          ? "w-full border-b border-border/70 py-2 text-sm"
           : "py-0.5 text-xs",
-        streamlined && "min-w-0",
       )}
       data-testid="task-chat-turn-summary"
     >
@@ -256,16 +239,20 @@ export function TaskChatTurn({
       data-testid="task-chat-turn"
       data-settled={item.settled ? "true" : "false"}
     >
-      {leading ? (
+      {showSettledHeader || leading || reactions ? (
         streamlined ? (
-          <div className="flex w-full items-center justify-between gap-2">
-            <div className="min-w-0">{header}</div>
-            <div className="shrink-0">{leading}</div>
+          <div className="flex min-h-7 w-full items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              {header ? <div className="min-w-0">{header}</div> : null}
+              {reactions}
+            </div>
+            {leading ? <div className="shrink-0">{leading}</div> : null}
           </div>
         ) : (
-          <div className="flex items-center gap-1">
-            {leading}
-            {header}
+          <div className="flex min-h-7 w-full items-center gap-1.5">
+            {leading ? <div className="shrink-0">{leading}</div> : null}
+            {header ? <div className="min-w-0">{header}</div> : null}
+            {reactions}
           </div>
         )
       ) : (

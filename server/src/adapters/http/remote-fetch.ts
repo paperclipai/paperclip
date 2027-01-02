@@ -1,5 +1,7 @@
+import type { Socket } from "node:net";
 import {
   guardedRemoteHttpFetch,
+  openGuardedRemoteSocket,
   type GuardedRemoteHttpFetchOptions,
 } from "../../services/remote-http-fetch.js";
 import { parseRemoteHttpEndpoint } from "../../services/remote-http-endpoint-guard.js";
@@ -68,10 +70,23 @@ export async function guardedHttpAdapterFetch(
   options: HttpAdapterFetchOptions = {},
 ): Promise<Response> {
   const endpoint = parseRemoteHttpEndpoint(url.toString(), endpointError);
+  return guardedRemoteHttpFetch(endpoint, init, guardOptions(endpoint, options));
+}
+
+export async function openGuardedHttpAdapterSocket(
+  url: string | URL,
+  signal: AbortSignal | null,
+  options: HttpAdapterFetchOptions = {},
+): Promise<Socket> {
+  const endpoint = parseRemoteHttpEndpoint(url.toString(), endpointError);
+  return openGuardedRemoteSocket(endpoint, signal, guardOptions(endpoint, options));
+}
+
+function guardOptions(endpoint: URL, options: HttpAdapterFetchOptions): GuardedRemoteHttpFetchOptions {
   const allowlist = options.privateEndpointAllowlist ?? httpAdapterPrivateEndpointAllowlist();
-  return guardedRemoteHttpFetch(endpoint, init, {
+  return {
     ...options,
     allowPrivateNetwork: allowlist.has(endpoint.origin.toLowerCase()),
     error: endpointError,
-  });
+  };
 }

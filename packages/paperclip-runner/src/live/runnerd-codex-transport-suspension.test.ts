@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { expect, it, vi } from "vitest";
 import type { ControlPlanePort } from "../contracts/control-plane-port.js";
 import type { NativeExecutionInputV1 } from "../contracts/native-execution.js";
-import type { NativeSession, NativeSessionBackend } from "../contracts/native-session-backend.js";
+import type { NativeSession, NativeSessionBackend, NativeSessionCloseUnrecoverableError } from "../contracts/native-session-backend.js";
 import type { PrpEvent, PrpStructuredRunResult, PrpTerminalState } from "../protocol/replay-contract.js";
 import { executeNativeSession } from "../native-session-runtime.js";
 import { createCodexTaskEnvelope } from "../contracts/codex.js";
@@ -707,19 +707,36 @@ it("still fails closed when a real close grace period cannot fit a durable suspe
     success: true,
     contentItems: [],
   }));
+  let resumed: ReturnType<typeof createCapabilityRunnerdCodexTransport> | undefined;
   try {
-    await bundle.transport.request("thread/start", {
+    const opened = await bundle.transport.request("thread/start", {
       cwd: tmpdir(),
       dynamicTools: [],
     });
+    const { id, sessionId } = opened.thread as { id: string; sessionId: string };
     const closed = bundle.transport.close();
     await expect(closed).rejects.toMatchObject({
       code: "native_session_close_unrecoverable",
       semanticToolsSettled: true,
+      settlement: { runnerSuspended: false, localRunnerReaped: true },
     });
     // Retirement preserves the original rejected promise and its proof.
     expect(bundle.transport.close()).toBe(closed);
+    const failure = await closed.then(() => null, (error: NativeSessionCloseUnrecoverableError) => error);
+    await expect(failure!.recheckLocalRunnerStopped!()).resolves.toBe(true);
+    await rm(join(stateDirectory, "runner", "process-lineage", "reaped.json"));
+    await expect(failure!.recheckLocalRunnerStopped!()).resolves.toBe(false);
+    resumed = createCapabilityRunnerdCodexTransport({
+      runnerBinary: defaultCapabilityRunnerdBinary(),
+      codexCommand: fakeCodex,
+      codexArgs: fakeCodexArgs(stateDirectory),
+      stateDirectory,
+      prpIdentity: identity,
+      resumeProviderSession: { driverSessionId: id, providerSessionId: sessionId },
+    });
+    expect((await resumed.transport.request("thread/read", {})).thread).toMatchObject({ id, sessionId });
   } finally {
+    await resumed?.transport.close().catch(() => undefined);
     await rm(stateDirectory, { recursive: true, force: true });
   }
 }, 30_000);

@@ -574,7 +574,7 @@ export function ResponsibilityOneScreenV2({
               <SectionTableRow
                 key={run.id}
                 rowData={{ "data-run-id": run.id, "data-run-status": run.status }}
-                to={`/agents/${run.agentId}/runs/${run.id}`}
+                to={issueUrl(run.issue)}
                 label={`${agentsById.get(run.agentId)?.name ?? "An agent"} on ${run.issue.title}: ${stat}`}
                 title={run.issue.title}
                 stat={stat}

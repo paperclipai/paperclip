@@ -1,10 +1,10 @@
+import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 import { resolveExternalTestDatabaseUrl } from './helpers/external-test-database.js';
 import { applyPendingMigrations } from '@paperclipai/db';
 import { reserveInitialSkillWork } from '../services/skill-source-import-budget.js';
 import { admitDeferredSkillImports, lockSkillImportQueue, MAX_COMPANY_PENDING_SKILL_IMPORTS, MAX_PROJECT_PENDING_SKILL_IMPORTS, SKILL_IMPORT_CAPACITY_WAIT } from '../services/skill-source-import-queue.js';
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { and, eq, sql } from 'drizzle-orm';
@@ -16,7 +16,7 @@ import { enqueueProjectSkillSource, detachProjectSkillSource, projectSkillSetupI
 import { adoptProjectSkillRepository, projectSkillRepositories, skillSourceSyncService } from '../services/skill-source-sync.js';
 import { skillSourceService, type SkillSourceContext } from '../services/skill-sources.js';
 import { companySkillService } from '../services/company-skills.js';
-import { skillPackagePaths } from '../services/skill-package-store.js';
+import { skillPackageStore } from '../services/skill-package-store.js';
 import { projectService } from '../services/projects.js';
 import { skillAccessService, withSkillActor } from '../services/skill-access.js';
 import type { AuthorizationActor } from '../services/authorization.js';
@@ -27,6 +27,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
 describe.skipIf(!support.supported)('automatic project skill sources', () => {
   let testDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
+  let cleanupHome: (() => void) | undefined;
   let home: string;
   const oldHome = process.env.PAPERCLIP_HOME;
   const companyId = randomUUID();
@@ -44,7 +45,7 @@ describe.skipIf(!support.supported)('automatic project skill sources', () => {
     if (externalUrl) await applyPendingMigrations(externalUrl);
     else testDb = await startEmbeddedPostgresTestDatabase('paperclip-project-skills-');
     db = createDb(externalUrl ?? testDb.connectionString, { maxConnections: 4 });
-    home = await fs.mkdtemp(path.join(os.tmpdir(), 'paperclip-project-skills-home-'));
+    ({ home, cleanup: cleanupHome } = createIsolatedTestHome());
     process.env.PAPERCLIP_HOME = home;
     await db.insert(companies).values({ id: companyId, name: 'Project skills', issuePrefix: 'PSK' });
   }, 30000);
@@ -100,7 +101,7 @@ describe.skipIf(!support.supported)('automatic project skill sources', () => {
     if (oldHome === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = oldHome;
     await db?.$client.end({ timeout: 1 });
     await testDb?.cleanup();
-    if (home) await fs.rm(home, { recursive: true, force: true });
+    cleanupHome?.();
   });
   async function workspace(ref: string, visibility = 'open') {
     const [project] = await db.insert(projects).values({ companyId, name: ref, visibility }).returning();
@@ -496,13 +497,14 @@ describe.skipIf(!support.supported)('automatic project skill sources', () => {
       const skill = (await companySkillService(db).getById(companyId, skillId))!;
       const [runtime] = await companySkillService(db).listRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]) });
       privateSnapshotPath = runtime!.source;
-      await expect(companySkillService(db).importFromSource(companyId, runtime!.source)).rejects.toThrow(/Project-derived skill/);
       const [version] = await db.select({ packageId: companySkillVersions.packageSnapshotId })
         .from(companySkillVersions).where(eq(companySkillVersions.id, skill.currentVersionId!));
       expect(version?.packageId).toBeTruthy();
-      privatePackagePath = skillPackagePaths(companyId, version!.packageId!).directory;
+      // Repository projections can bypass the extracted package cache.
+      // Materialize the private directory explicitly to exercise its import boundary.
+      privatePackagePath = await skillPackageStore(db).withPackage(companyId, version!.packageId!, async root => root);
       expect((await fs.stat(privatePackagePath)).isDirectory()).toBe(true);
-      for (const candidate of [privatePackagePath, path.join(privatePackagePath, 'private'), path.dirname(privatePackagePath)]) {
+      for (const candidate of [privateSnapshotPath, privatePackagePath, path.join(privatePackagePath, 'private'), path.dirname(privatePackagePath)]) {
         await expect(companySkillService(db).importFromSource(companyId, candidate)).rejects.toMatchObject({
           status: 422, details: { code: 'skill_package_cache_import_denied' },
         });
@@ -522,10 +524,12 @@ describe.skipIf(!support.supported)('automatic project skill sources', () => {
       const branchRead = vi.fn(context.read(null));
       await expect(skillSourceService(db).branches(companyId, source.id, {}, { ...context, read: () => branchRead })).rejects.toThrow(/not found/);
       expect(branchRead).not.toHaveBeenCalled();
-      await expect(companySkillService(db).importFromSource(companyId, privateSnapshotPath)).rejects.toThrow(/not found/);
-      await expect(companySkillService(db).importFromSource(companyId, privatePackagePath)).rejects.toMatchObject({
-        status: 422, details: { code: 'skill_package_cache_import_denied' },
-      });
+      // Reject either shared cache path without disclosing the original project.
+      for (const candidate of [privateSnapshotPath, privatePackagePath]) {
+        await expect(companySkillService(db).importFromSource(companyId, candidate)).rejects.toMatchObject({
+          status: 422, details: { code: 'skill_package_cache_import_denied' },
+        });
+      }
       expect(await companySkillService(db).getById(companyId, skillId)).toBeNull();
       expect(await companySkillService(db).readFile(companyId, skillId, 'SKILL.md')).toBeNull();
       expect((await skillSourceService(db).list(companyId)).some(item => item.id === source.id)).toBe(false);

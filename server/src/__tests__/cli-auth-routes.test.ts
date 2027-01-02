@@ -504,6 +504,28 @@ describe("cli auth routes", () => {
     expect(mockLogActivity).not.toHaveBeenCalled();
   });
 
+  it("refuses a Paperclip support session board API keys and CLI access", async () => {
+    const app = await createApp({
+      type: "board",
+      userId: "user-1",
+      source: "cloud_tenant",
+      supportSession: true,
+      isInstanceAdmin: false,
+      companyIds: ["11111111-1111-4111-8111-111111111111"],
+    });
+    const key = await request(app).post("/api/board-api-keys").send({
+      name: "support", requestedCompanyId: "11111111-1111-4111-8111-111111111111", expiresAt: "2026-06-23T12:00:00.000Z",
+    });
+    expect(key.status).toBe(403);
+    expect(key.body.code).toBe("support_session_credentials_restricted");
+    expect(mockBoardAuthService.createNamedBoardApiKey).not.toHaveBeenCalled();
+    const cli = await request(app).post("/api/cli-auth/challenges/12345678-1234-4123-8123-123456789abc/approve")
+      .send({ token: "pcp_cli_auth_secret" });
+    expect(cli.status).toBe(403);
+    expect(cli.body.code).toBe("support_session_credentials_restricted");
+    expect(mockBoardAuthService.approveCliAuthChallenge).not.toHaveBeenCalled();
+  });
+
   it("creates a named board API key and logs audit activity", async () => {
     mockBoardAuthService.createNamedBoardApiKey.mockResolvedValue({
       id: "board-key-4",

@@ -8,7 +8,7 @@ import { retainSlackFormOpeningProof } from "../services/chat-channels/slack/for
 import { readSlackFormRetainedConsumer } from "../services/chat-channels/slack/cloud-consumer.js";
 import { parseSlackFormAckWork, transferSlackFormAckReceipt } from "../services/chat-channels/slack/form-ack-work.js";
 import { parseSlackFormFinalizedReceipt, slackFormFinalizedReceiptDigest } from "../services/chat-channels/slack/ack-receipt.js";
-import { createPaperclipCloudConnector } from "../services/paperclip-cloud-connector.js";
+import type { WebhookBrokerConnector } from "../services/webhook-broker-plugin.js";
 import { githubConnectionEventService } from "../services/github-connection-events.js";
 import { createHash, createHmac, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
@@ -429,12 +429,14 @@ if (process.env.SLACK_GATE_EXPECT_PRELOAD === "1" && !external) throw new Error(
       result: { phase: "not_opened", terminalIntent,
         cloudProofAcceptance: { version: 1, binding, operationId, appReceiptId: sessionId, outcome: "no_effect", terminalDigest: receipt.terminalDigest, acceptedAt: now },
         formAck: { version: 1, phase: "gc_pending", leaseId: "exact-session-lease", deliveryId, receiptJws, receipt }, nextAttemptAt: now } });
-    const signing = generateKeyPairSync("ed25519"), sealing = generateKeyPairSync("x25519");
-    const signPrivateKey = signing.privateKey.export({ format: "jwk" }).d, sealPrivateKey = sealing.privateKey.export({ format: "jwk" }).d;
-    if (!signPrivateKey || !sealPrivateKey) throw new Error("normal controlled connector private keys absent");
-    const connector = createPaperclipCloudConnector({ config: { baseUrl: "https://broker.example.test", instanceId: identity.instanceId,
-      environment: identity.environment, signPrivateKey, sealPrivateKey }, request: async () => { throw new Error("Unexpected external connector request"); } });
-    const lease = vi.spyOn(connector, "leaseEvents").mockResolvedValue(null);
+    const lease = vi.fn(async () => null);
+    const connector = {
+      instanceIdentity: () => identity,
+      leaseEvents: lease,
+      acknowledgeEvents: vi.fn(async () => 0),
+      acknowledgeEventsWithReceipts: vi.fn(async () => ({ acknowledged: 0, receipts: {} })),
+      eventWakeVersion: () => null,
+    } as unknown as WebhookBrokerConnector;
     expect((await readSlackFormRetainedConsumer(db, connector)).owner).toMatchObject({ companyId, requiresDelivery: false });
     const pendingWorker = githubConnectionEventService(db, { connector, env: { PAPERCLIP_GITHUB_EVENT_POLLING: "1" } });
     await pendingWorker.pollOnce(); expect(lease).toHaveBeenCalledTimes(1); expect(pendingWorker.nextPollAt()).not.toBeNull();

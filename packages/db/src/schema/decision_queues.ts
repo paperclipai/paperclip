@@ -19,6 +19,7 @@ import { agentApiKeys } from "./agent_api_keys.js";
 import { agents } from "./agents.js";
 import { companies } from "./companies.js";
 import { heartbeatRuns } from "./heartbeat_runs.js";
+import { teams } from "./teams.js";
 
 export const decisionQueues = pgTable(
   "decision_queues",
@@ -28,6 +29,8 @@ export const decisionQueues = pgTable(
     key: text("key").notNull(),
     title: text("title").notNull(),
     description: text("description"),
+    ownerTeamId: uuid("owner_team_id").references(() => teams.id, { onDelete: "set null" }),
+    visibility: text("visibility").notNull().default("open"),
     createdByType: text("created_by_type").notNull(),
     createdByAgentId: uuid("created_by_agent_id").references(() => agents.id),
     createdByUserId: text("created_by_user_id"),
@@ -42,6 +45,10 @@ export const decisionQueues = pgTable(
   (table) => ({
     companyKeyUq: uniqueIndex("decision_queues_company_key_uq").on(table.companyId, table.key),
     companyUpdatedIdx: index("decision_queues_company_updated_idx").on(table.companyId, table.updatedAt),
+    companyOwnerTeamIdx: index("decision_queues_company_owner_team_idx")
+      .on(table.companyId, table.ownerTeamId)
+      .concurrently(),
+    visibilityCheck: check("decision_queues_visibility_check", sql`${table.visibility} in ('open', 'private')`),
     idCompanyUq: unique("decision_queues_id_company_uq").on(table.id, table.companyId),
     creatorCheck: check(
       "decision_queues_creator_check",

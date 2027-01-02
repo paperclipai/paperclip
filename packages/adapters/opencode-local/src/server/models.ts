@@ -144,6 +144,7 @@ export async function discoverOpenCodeModels(
     refresh?: boolean;
   } = {},
 ): Promise<AdapterModel[]> {
+  const paperclipOwnedCommand = input.command === undefined && input.cwd === undefined && input.env === undefined;
   const command = resolveOpenCodeCommand(input.command);
   const cwd = asString(input.cwd, process.cwd());
   const env = normalizeEnv(input.env);
@@ -189,6 +190,7 @@ export async function discoverOpenCodeModels(
         timeoutSec: MODELS_DISCOVERY_TIMEOUT_MS / 1000,
         graceSec: 3,
         onLog: async () => {},
+        paperclipOwnedCommand,
       },
     );
 
@@ -232,7 +234,7 @@ export async function discoverOpenCodeModelsCached(
   const cached = discoveryCache.get(key);
   if (cached && cached.expiresAt > now) return cached.models;
 
-  const models = await discoverOpenCodeModels({ command, cwd, env });
+  const models = await discoverOpenCodeModels(input);
   discoveryCache.set(key, { expiresAt: now + MODELS_CACHE_TTL_MS, models });
   return models;
 }

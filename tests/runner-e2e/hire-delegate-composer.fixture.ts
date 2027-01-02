@@ -28,7 +28,16 @@ const agents=[{id:q.get("variant")==="wrong-agent"?"44444444-4444-4444-8444-4444
 if(q.get("variant")==="duplicate")agents.push({...agents[0],id:"55555555-5555-4555-8555-555555555555"});
 const projects=q.get("variant")==="missing-project"?[]:[{id:r.projectId,name:"Journey QA hire-delegate-reuse "+r.campaignId,color:"#336699"}];
 const mentions=buildMarkdownMentionOptions({agents,projects});
-createRoot(document.getElementById("root")).render(React.createElement(TaskChatPresentationProvider,{mode:q.get("mode")||"production"},React.createElement(TaskChatComposer,{workMode:"standard",conversationMode:true,mentions,onAdd:async body=>{const response=await fetch("/__saved/"+encodeURIComponent(q.get("case")),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({body})});if(!response.ok)throw Error("fixture_save_failed");}})));`;
+const root=createRoot(document.getElementById("root"));
+const render=(mentions)=>root.render(React.createElement(TaskChatPresentationProvider,{mode:q.get("mode")||"production"},React.createElement(TaskChatComposer,{workMode:"standard",conversationMode:true,mentions,onAdd:async body=>{const response=await fetch("/__saved/"+encodeURIComponent(q.get("case")),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({body})});if(!response.ok)throw Error("fixture_save_failed");}})));
+if(q.get("variant")==="late-options"){
+  render([]);
+  document.addEventListener("input",function ready(event){
+    if(!event.target.textContent.includes(r.campaignId))return;
+    document.removeEventListener("input",ready,true);
+    requestAnimationFrame(()=>requestAnimationFrame(()=>render(mentions)));
+  },true);
+}else render(mentions);`;
   const server = await createServer({
     configFile: false, root: ui, cacheDir, logLevel: "error",
     plugins: [react(), {

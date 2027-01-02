@@ -213,3 +213,20 @@ export function visibleBeforeModelScaffolding(content: string): string {
   const starts = [toolCallMarkupStart(content, { streaming: true }), controlTokenStart(content, { streaming: true })].filter(start => start >= 0);
   return starts.length ? content.slice(0, Math.min(...starts)) : content;
 }
+
+// Some models narrate an attempted invocation without emitting any markup.
+// Require both a tool reference and self-directed retry or formatting talk.
+// Leave ordinary tool errors and quoted code examples intact.
+export function isToolCallDeliberation(text: string): boolean {
+  const prose = text
+    .replace(/```[\s\S]*?```/g, "")
+    .replace(/^[ \t]*>.*$/gm, "")
+    .replace(/`[^`\n]*`/g, "")
+    .replace(/\s+/g, " ");
+  const toolContext = /\b(?:tool calls?|finish tool|paperclip_(?:paperclip_)?(?:finish|block)|call (?:didn't|did not) return)\b/i;
+  if (!toolContext.test(prose)) return false;
+  const selfInstruction = /\b(?:i keep narrating tool calls|(?:emit|invoke|send) the tool call now|i (?:must|need to) actually (?:invoke|emit|send) the tool)\b/i;
+  const retryQuestion = /\b(?:let me|should i|maybe i should) (?:try calling|call|invoke|send)(?: (?:it|the tool))? again\s*\?/i;
+  const formatQuestion = /\bwait[, ]+i (?:placed|put) it (?:before|after)[^?]{0,80}\?/i;
+  return selfInstruction.test(prose) || retryQuestion.test(prose) || formatQuestion.test(prose);
+}

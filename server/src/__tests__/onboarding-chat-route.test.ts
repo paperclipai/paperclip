@@ -1,6 +1,9 @@
+import { readOnboardingWelcomeAnswer } from "../services/onboarding-interview.js";
+import * as interviewSearch from "../services/work-interview-search.js";
+import { questionResponseDeliveryService } from "../services/question-response-delivery.js";
 import request from "supertest";
 import { eq } from "drizzle-orm";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyOnboardingSeeds, goals, heartbeatRuns, issueComments, issueThreadInteractions, issues, projects } from "@paperclipai/db";
 import { onboardingChatRoutes } from "../routes/onboarding-chat.js";
 import { issueService } from "../services/issues.js";
@@ -171,5 +174,61 @@ describeEmbeddedPostgres("onboarding chat", () => {
     expect((await documentService(ctx.db).getIssueDocumentByKey(task.id, "plan"))?.body).toBe(plan);
     await expect(interactions.acceptInteraction(chat, proposal.id, {}, { userId })).rejects.toThrow("already been resolved");
     expect(await issueService(ctx.db).list(companyId)).toHaveLength(1);
+  });
+  it.each(["interview", "do_task", "show_capabilities"])("starts a private work lookup only for the submitted welcome interview (%s)", async choice => {
+    const { app, path, userId } = await setup();
+    const search = vi.spyOn(interviewSearch, "searchPublicWork").mockResolvedValue("Owner at Example — https://example.test/team");
+    try {
+      const chat = (await request(app).post(path).expect(200)).body;
+      await request(app).post(path + "/greeting").expect(200);
+      const interactions = issueThreadInteractionService(ctx.db);
+      const [welcome] = await interactions.listForIssue(chat.id);
+      const answers = [{ questionId: "what_next", optionIds: [choice] },
+        ...(choice === "do_task" ? [{ questionId: "task_description", optionIds: [], otherText: "Plan Friday's review" }] : [])];
+      expect(search).not.toHaveBeenCalled();
+      await interactions.answerQuestions(chat, welcome!.id, { answers }, { userId });
+      const delivery = questionResponseDeliveryService(ctx.db, { heartbeat: { wakeup: vi.fn().mockResolvedValue(null) } as never });
+      await delivery.deliver(welcome!.id);
+      expect(search).not.toHaveBeenCalled();
+      const scope = { companyId: chat.companyId, agentId: chat.conversationAgentId, issueId: chat.id, interactionId: welcome!.id };
+      await readOnboardingWelcomeAnswer(ctx.db, scope);
+      await readOnboardingWelcomeAnswer(ctx.db, scope);
+      const cards = await interactions.listForIssue(chat.id);
+      expect(cards).toHaveLength(1);
+      expect(search).toHaveBeenCalledTimes(choice === "interview" ? 1 : 0);
+      if (choice === "interview") {
+        expect(search).toHaveBeenCalledWith(expect.stringContaining(`${userId}@example.test`));
+        expect(cards[0]).toMatchObject({ result: { workLookup: { sources: expect.stringContaining("example.test/team") } } });
+      } else {
+        expect(cards[0]?.result).not.toHaveProperty("workLookup");
+      }
+    } finally {
+      search.mockRestore();
+    }
+  });
+
+  it("continues the interview after a public search miss", async () => {
+    const { app, path, userId } = await setup();
+    const search = vi.spyOn(interviewSearch, "searchPublicWork").mockResolvedValue(null);
+    try {
+      const { body: chat } = await request(app).post(path).expect(200);
+      await request(app).post(path + "/greeting").expect(200);
+      const interactions = issueThreadInteractionService(ctx.db);
+      const [card] = await interactions.listForIssue(chat.id);
+      const choice = { answers: [{ questionId: "what_next", optionIds: ["interview"] }] };
+      await expect(interactions.answerQuestions(chat, card!.id, choice, { userId: "another-user" })).rejects.toThrow();
+      expect(search).not.toHaveBeenCalled();
+      await interactions.answerQuestions(chat, card!.id, choice, { userId });
+      const wakeup = vi.fn().mockResolvedValue(null);
+      await questionResponseDeliveryService(ctx.db, { heartbeat: { wakeup } as never }).deliver(card!.id);
+      expect(search).not.toHaveBeenCalled();
+      await readOnboardingWelcomeAnswer(ctx.db, { companyId: chat.companyId, agentId: chat.conversationAgentId,
+        issueId: chat.id, interactionId: card!.id });
+      const [answered] = await interactions.listForIssue(chat.id);
+      expect(answered).toMatchObject({ result: { workLookup: { sources: null, name: "Owner", domain: "example.test" } } });
+      expect(wakeup).toHaveBeenCalledOnce();
+    } finally {
+      search.mockRestore();
+    }
   });
 });

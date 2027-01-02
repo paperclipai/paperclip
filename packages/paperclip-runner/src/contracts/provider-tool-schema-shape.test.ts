@@ -3,8 +3,10 @@ import { PAPERCLIP_SEMANTIC_ACTION_CATALOG } from "../catalog/semantic-action-ca
 import { codexSemanticToolSpecs } from "../drivers/codex/codex-driver-values.js";
 import { CAPABILITY_SEMANTIC_TOOL_CATALOG } from "../semantic-tools/catalog.js";
 import {
+  PRP_BLOCK_RESULT_ADVERTISED_INPUT_SCHEMA,
   PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA,
   PRP_BLOCK_TOOL_NAME,
+  PRP_COMPLETION_RESULT_ADVERTISED_INPUT_SCHEMA,
   PRP_COMPLETION_RESULT_BRIDGE_INPUT_SCHEMA,
   PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA,
   PRP_COMPLETION_TOOL_NAME,
@@ -24,8 +26,10 @@ test("every agent-facing runner tool advertises a plain object root with named p
     ...PAPERCLIP_SEMANTIC_ACTION_CATALOG.map(tool => ({ name: `catalog:${tool.operationId}`, schema: tool.inputSchema })),
     ...codexSemanticToolSpecs().map(tool => ({ name: `codex:${String(tool.name)}`, schema: tool.inputSchema })),
     { name: PRP_COMPLETION_TOOL_NAME, schema: PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA },
+    { name: `${PRP_COMPLETION_TOOL_NAME}:advertised`, schema: PRP_COMPLETION_RESULT_ADVERTISED_INPUT_SCHEMA },
     { name: `${PRP_COMPLETION_TOOL_NAME}:bridge`, schema: PRP_COMPLETION_RESULT_BRIDGE_INPUT_SCHEMA },
     { name: PRP_BLOCK_TOOL_NAME, schema: PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA },
+    { name: `${PRP_BLOCK_TOOL_NAME}:advertised`, schema: PRP_BLOCK_RESULT_ADVERTISED_INPUT_SCHEMA },
   ];
   expect(tools.length).toBeGreaterThan(50);
   expect(offenders(tools)).toEqual([]);

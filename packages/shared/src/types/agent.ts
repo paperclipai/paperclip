@@ -22,9 +22,27 @@ import type { AgentInteractionPermissions } from "../agent-interaction-permissio
 export interface AgentPermissions extends Record<string, unknown> {
   canCreateAgents: boolean;
   canCreateSkills?: boolean;
+  canAssignTasks?: boolean;
+  canManageRecordDatabases?: boolean;
   trustPreset?: TrustPreset;
   authorizationPolicy?: TrustAuthorizationPolicy;
   interactions?: AgentInteractionPermissions;
+}
+
+export const AGENT_VISIBILITIES = ["open", "private"] as const;
+export type AgentVisibility = (typeof AGENT_VISIBILITIES)[number];
+
+export const AGENT_ACCESS_SUBJECT_TYPES = ["user", "agent", "team"] as const;
+export type AgentAccessSubjectType = (typeof AGENT_ACCESS_SUBJECT_TYPES)[number];
+
+export interface AgentAccessMember {
+  id: string;
+  companyId: string;
+  agentId: string;
+  subjectType: AgentAccessSubjectType;
+  subjectId: string;
+  createdAt: Date;
+  label?: string;
 }
 
 export interface AgentProjectAccess {
@@ -102,6 +120,7 @@ export interface Agent {
   avatarUrl?: string;
   status: AgentStatus;
   lifecycleState?: AgentLifecycleState;
+  lifecycleHolds?: string[];
   lifecycleVersion?: number;
   lifecycleError?: string | null;
   reportsTo: string | null;
@@ -112,6 +131,9 @@ export interface Agent {
   configurationWarnings?: import("../runner-configuration-warnings.js").AgentConfigurationWarning[];
   runtimeConfig: AgentRuntimeConfig;
   defaultEnvironmentId?: string | null;
+  ownerTeamId?: string | null;
+  visibility?: AgentVisibility;
+  privacyOwnerUserId?: string | null;
   budgetMonthlyCents: number;
   spentMonthlyCents: number;
   pauseReason: PauseReason | null;

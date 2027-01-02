@@ -42,7 +42,7 @@ Agent authoring has additional guardrails:
 - an agent can manage, refresh, recompile, archive, or delete only cards it authored
 - an agent can author at most 20 cards; deleting a card frees a slot
 - an agent interest prompt is limited to 4,000 characters
-- board-authored prompts retain the general 20,000-character API limit
+- user-authored prompts retain the general 20,000-character API limit
 - all routes remain company-scoped and behind `enableStatusCards`
 
 Creating a card immediately queues the Summarizer compile run. Agents should not call the query or summary write-back endpoints themselves; those endpoints accept only the assigned Summarizer generation issue and run.
@@ -56,7 +56,7 @@ The debug tab exposes the interest prompt, compiled query JSON, and a dry-run re
 Remove the dedicated debug view when all of these are true:
 
 1. compilation failures and effective watched-task counts are diagnosable from the normal card drawer and update history
-2. support can inspect the stored query and dry-run through the API without requiring board users to interpret raw JSON
+2. support can inspect the stored query and dry-run through the API without requiring users to interpret raw JSON
 3. status-card QA has no open acceptance or regression case that depends on the debug-only UI
 
 The underlying API may remain available for support tooling even after the temporary tab is removed.

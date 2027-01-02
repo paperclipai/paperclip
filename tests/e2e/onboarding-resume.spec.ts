@@ -10,6 +10,11 @@ import { mockOnboardingLocalAiConnection } from "./helpers/onboarding-ai-connect
 const COMPANY_NAME = `E2E-Test-${Date.now()}`;
 
 test.describe("Onboarding wizard", () => {
+  test.afterEach(async ({ page }) => {
+    await page.unrouteAll({ behavior: "wait" }).catch(() => {});
+    await page.context().unrouteAll({ behavior: "wait" }).catch(() => {});
+  });
+
   test("a reload during a login resumes the same session", async ({ page }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(err.message));
@@ -23,11 +28,6 @@ test.describe("Onboarding wizard", () => {
       hireCalls += 1;
       return route.fulfill({ status: 400, json: { error: "Unexpected hire while login is pending." } });
     });
-
-    const flagRes = await page.request.patch("/api/instance/settings/experimental", {
-      data: { enableConferenceRoomChat: true },
-    });
-    expect(flagRes.ok()).toBe(true);
 
     const FAKE_SANDBOX_ENVIRONMENT_ID = "a6d2e530-1e8b-4f0b-9c94-42f1d23e8750";
     const FAKE_SANDBOX_PROVIDER = "e2e-fake-provider-reload";
@@ -196,7 +196,7 @@ test.describe("Onboarding wizard", () => {
     await source.click();
 
     const cardInstruction = page.getByText("Return to this window and enter the authorization code.");
-    const signInButton = page.getByRole("button", { name: "Sign in", exact: true });
+    const signInButton = page.getByRole("link", { name: "Sign in", exact: true });
 
     await expect(cardInstruction).toBeVisible({ timeout: 30_000 });
     await expect(signInButton).toBeVisible({ timeout: 15_000 });
@@ -218,7 +218,6 @@ test.describe("Onboarding wizard", () => {
       adapterType: "claude_local",
       runner: "auto",
       credentialMode: "subscription",
-      credentialModeChoice: null,
       createdCompanyId: company.id,
       createdCompanyPrefix: company.issuePrefix,
       createdAgentId: null,
@@ -236,7 +235,7 @@ test.describe("Onboarding wizard", () => {
     const assertResumedLogin = async () => {
       await expect(page.getByRole("heading", { name: "Connect a model", exact: true })).toBeVisible({ timeout: 15_000 });
       await expect(page.getByTestId("onboarding-wizard").getByText("Ada", { exact: true })).toBeVisible();
-      await expect(page.getByRole("radio", { name: "Claude Subscription", exact: true })).toBeChecked();
+      await expect(page.getByRole("radio", { name: "Claude", exact: true })).toBeChecked();
       await expect(cardInstruction).toBeVisible({ timeout: 15_000 });
       await expect(signInButton).toBeVisible({ timeout: 15_000 });
       await expect(signInButton).toBeEnabled();
@@ -277,11 +276,6 @@ test.describe("Onboarding wizard", () => {
     await mockOnboardingLocalAiConnection(page);
     const pageErrors: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(err.message));
-
-    const flagRes = await page.request.patch("/api/instance/settings/experimental", {
-      data: { enableConferenceRoomChat: true },
-    });
-    expect(flagRes.ok()).toBe(true);
 
     await page.route("**/test-environment", (route) =>
       route.fulfill({
@@ -365,8 +359,8 @@ test.describe("Onboarding wizard", () => {
     await expect(page.getByText("How should Echo 2 work?", { exact: true })).toBeVisible();
     await page.locator("label").filter({ has: page.locator('input[name="new-agent-adapter"][value="copilot_runtime"]') }).click();
     await page.getByRole("button", { name: "Configure agent", exact: true }).click();
-    await expect(page.getByRole("heading", { name: "Configure your agent", exact: true })).toBeVisible();
-    expect(new URL(page.url()).searchParams.get("setupAgentId")).toBe(duplicate!.id);
+    await expect(page).toHaveURL(/\/agents\/[^/]+\/runtime$/);
+    await expect(page.getByRole("button", { name: "Finish setup", exact: true }).first()).toBeVisible();
     const saved = await (await page.request.get(`/api/agents/${duplicate!.id}?companyId=${company.id}`)).json();
     expect(saved).toMatchObject({ id: duplicate!.id, name: "Echo 2", pauseReason: "setup", adapterConfig: { provider: "acpx", acpxAgent: "copilot" } });
     expect(saved.runtimeConfig.aiConnection).toBeUndefined();

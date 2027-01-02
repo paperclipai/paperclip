@@ -12,11 +12,17 @@ import { dashboardConversationReadable } from "../services/responsibility-privac
 import { assertBoard, assertCompanyAccess, getActorInfo, hasCompanyAccess } from "./authz.js";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CLIENT_MUTATION_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
+
+function readClientMutationId(req: Request): string | undefined {
+  const raw = typeof req.query.clientMutationId === "string" ? req.query.clientMutationId.trim() : "";
+  return CLIENT_MUTATION_ID_PATTERN.test(raw) ? raw : undefined;
+}
 
 function requireBoardUserId(req: Request, res: Response): string | null {
   assertBoard(req);
   if (!req.actor.userId) {
-    res.status(403).json({ error: "Board user context required" });
+    res.status(403).json({ error: "User context required" });
     return null;
   }
   return req.actor.userId;
@@ -123,6 +129,7 @@ export function recentTaskRoutes(db: Db) {
     details: Record<string, unknown>,
   ) {
     const actor = getActorInfo(req);
+    const clientMutationId = readClientMutationId(req);
     // A company entry keeps these personal navigation receipts out of task
     // activity. It never names a task, so the company activity feed cannot
     // reveal which (possibly private) task someone opened. The live event
@@ -137,7 +144,7 @@ export function recentTaskRoutes(db: Db) {
       action,
       entityType: "company",
       entityId: companyId,
-      details,
+      details: clientMutationId ? { ...details, clientMutationId } : details,
     });
   }
 

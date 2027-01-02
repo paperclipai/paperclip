@@ -5,6 +5,7 @@ const reasons = [
   "ai_connection_incompatible",
   "ai_connection_unavailable",
   "ai_connection_credential_not_shared",
+  "ai_billing_policy_subscription_only",
 ] as const;
 export type AiConnectionConfigurationReason = typeof reasons[number];
 const failures = new WeakMap<Error, AiConnectionConfigurationReason>();

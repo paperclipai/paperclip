@@ -34,7 +34,7 @@ export function AgentQueueWait({
       <span>{limit}</span>
       <span aria-hidden="true">·</span>
       <span>{line}</span>
-      {showConfigure ? (
+      {showConfigure && queue.concurrencyConfigurable !== false ? (
         <>
           <span aria-hidden="true">·</span>
           <Link

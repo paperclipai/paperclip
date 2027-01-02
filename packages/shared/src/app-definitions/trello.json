@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 1,
+  "slug": "trello",
+  "name": "Trello",
+  "description": "Read and organize Trello boards, lists, cards, and comments from your Paperclip agents.",
+  "categories": [
+    "productivity"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/trello.svg"
+  },
+  "urlPatterns": [
+    "https://trello.com/*",
+    "https://api.trello.com/*"
+  ],
+  "docsUrl": "https://developer.atlassian.com/cloud/trello/rest/",
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Trello",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Trello boards, lists, and cards with a Trello Power-Up API key and member API token.",
+      "defaults": {
+        "serverUrl": "https://api.trello.com/1"
+      },
+      "guidanceMd": "Create or open a Trello Power-Up in the Power-Up Admin Portal to get your 32-character API key, then click the manual Token link on that page to authorize a member API token. Paperclip stores the token in its encrypted vault and authenticates via the Trello OAuth header.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Trello API token",
+          "type": "password",
+          "required": true,
+          "placeholder": "ATTA...",
+          "secret": true,
+          "helperMd": "Provide a Trello Power-Up 32-character API key and a member API token authorized for read/write board access."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "tenantFields": [
+        {
+          "key": "consumerKey",
+          "label": "Trello Power-Up API key",
+          "type": "text",
+          "required": true,
+          "placeholder": "32-character hexadecimal key",
+          "helperMd": "Copy the 32-character API key from https://trello.com/power-ups/admin.",
+          "validation": {
+            "pattern": "^[a-fA-F0-9]{32}$",
+            "maxLength": 64
+          }
+        }
+      ],
+      "consoleLinks": {
+        "keys": "https://trello.com/power-ups/admin",
+        "docs": "https://developer.atlassian.com/cloud/trello/rest/"
+      }
+    }
+  ]
+}

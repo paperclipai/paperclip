@@ -15,6 +15,7 @@ import {
   removeRecentTask,
   resetRecentTasksForTests,
 } from "@/lib/recent-tasks";
+import { applyOptimisticIssueUpdate, rollbackOptimisticIssueUpdate } from "./useUpdateIssueMutation";
 import { RECENT_TASK_SUMMARY_CONCURRENCY, useRecentTasks } from "./useRecentTasks";
 
 const { getIssue, summaries, server } = vi.hoisted(() => {
@@ -78,12 +79,34 @@ describe("recent task synchronization", () => {
   let clients: QueryClient[];
   let renders: number;
 
-  function RecentTasks({ name, companyId = "company-1", userId = "user-1", pinnedTaskIds }: { name: string; companyId?: string; userId?: string; pinnedTaskIds?: string[] }) {
-    const { entries, pinnedTasks } = useRecentTasks({ companyId, userId, pinnedTaskIds });
+  function RecentTasks({
+    name,
+    companyId = "company-1",
+    userId = "user-1",
+    pinnedTaskIds,
+    maxHydratedIds,
+  }: {
+    name: string;
+    companyId?: string;
+    userId?: string;
+    pinnedTaskIds?: string[];
+    maxHydratedIds?: number;
+  }) {
+    const { entries, pinnedTasks } = useRecentTasks({ companyId, userId, pinnedTaskIds, maxHydratedIds });
     renders += 1;
     // Fail promptly if a regression restores the cross-cache render loop.
     if (renders > 100) throw new Error("Recent Tasks did not settle");
-    return <div data-tab={name} data-pins={pinnedTasks.map(task => task.title).join(",")}>{entries.map((entry) => `${entry.title}:${entry.status}`).join(",")}</div>;
+    return (
+      <div
+        data-tab={name}
+        data-pin-status={pinnedTasks.map(task => task.status).join(",")}
+        data-display={entries[0]?.displayStatus}
+        data-attention={entries[0]?.blockerAttention?.state}
+        data-pins={pinnedTasks.map(task => task.title).join(",")}
+      >
+        {entries.map((entry) => `${entry.title}:${entry.status}`).join(",")}
+      </div>
+    );
   }
 
   function client(snapshot?: ReturnType<typeof task>) {
@@ -196,6 +219,80 @@ describe("recent task synchronization", () => {
     expect(getIssue).not.toHaveBeenCalled();
   });
 
+  it("follows the live core task in Recents and pins without adding detail requests", async () => {
+    const opened = task(10, "Live task");
+    recordRecentTask(opened, "user-1", 10);
+    summaries.mockResolvedValue([opened]);
+    const cache = client();
+    await act(async () => root.render(
+      <QueryClientProvider client={cache}>
+        <RecentTasks name="live" pinnedTaskIds={[opened.id]} />
+      </QueryClientProvider>,
+    ));
+    await flush();
+    const key = [...queryKeys.issues.detail(opened.identifier), "core"];
+    const running = { ...opened, status: "in_progress", displayStatus: "monitoring", updatedAt: new Date(20) };
+    await act(async () => { cache.setQueryData(key, running); });
+    await flush();
+    expect(container.textContent).toBe("Live task:in_progress");
+    expect(container.firstElementChild?.getAttribute("data-pin-status")).toBe("in_progress");
+    expect(container.firstElementChild?.getAttribute("data-display")).toBe("monitoring");
+    await act(async () => { cache.setQueryData(key, { ...running, displayStatus: "in_progress" }); });
+    await flush();
+    expect(container.firstElementChild?.getAttribute("data-display")).toBe("in_progress");
+    for (const invalid of [
+      opened,
+      { ...opened, companyId: "company-2", updatedAt: new Date(30) },
+      { ...opened, hiddenAt: new Date(30), updatedAt: new Date(30) },
+    ]) {
+      await act(async () => { cache.setQueryData(queryKeys.issues.detail(opened.id), invalid); });
+    }
+    await flush();
+    expect(container.textContent).toBe("Live task:in_progress");
+    expect(getIssue).not.toHaveBeenCalled();
+    expect(summaries).toHaveBeenCalledOnce();
+  });
+
+  it("keeps blocker coverage on a core prefetch until a full detail response clears it", async () => {
+    const opened = task(10, "Covered task");
+    const blocked = { ...opened, status: "blocked" };
+    recordRecentTask(opened, "user-1", 10);
+    summaries.mockResolvedValue([{ ...blocked, blockerAttention: { state: "covered", reason: "active_child" } }]);
+    const cache = client();
+    await act(async () => root.render(
+      <QueryClientProvider client={cache}><RecentTasks name="blocked" /></QueryClientProvider>,
+    ));
+    await flush();
+    const attention = () => container.firstElementChild?.getAttribute("data-attention");
+    expect(attention()).toBe("covered");
+    const key = queryKeys.issues.detail(opened.identifier);
+    await act(async () => { cache.setQueryData([...key, "core"], blocked); });
+    await flush();
+    expect(attention()).toBe("covered");
+    await act(async () => { cache.setQueryData(key, blocked); });
+    await flush();
+    expect(attention()).toBeNull();
+  });
+
+  it("shows and rolls back an optimistic status at the same task version", async () => {
+    const opened = task(10, "Status");
+    recordRecentTask(opened, "user-1", 10);
+    const cache = client(opened);
+    await act(async () => root.render(
+      <QueryClientProvider client={cache}>
+        <RecentTasks name="edit" />
+      </QueryClientProvider>,
+    ));
+    await flush();
+    const refs = new Set([opened.id]);
+    const rollback = await act(async () => applyOptimisticIssueUpdate(cache, opened.companyId, refs, { status: "done" }));
+    await flush();
+    expect(container.textContent).toBe("Status:done");
+    await act(async () => rollbackOptimisticIssueUpdate(cache, refs, rollback));
+    await flush();
+    expect(container.textContent).toBe("Status:todo");
+  });
+
   it("fetches five tasks once without activating detail queries", async () => {
     const tasks = Array.from({ length: 5 }, (_, i) => ({ ...task(i + 1, `Task ${i}`), id: `issue-${i}` }));
     tasks.forEach(issue => recordRecentTask(issue, "user-1"));
@@ -235,7 +332,7 @@ describe("recent task synchronization", () => {
     await act(async () => removeRecentTask("company-1", opened.id, "user-1"));
     await flush();
     expect(ids()).toEqual([]);
-    expect(server.api.remove).toHaveBeenCalledWith("company-1", opened.id);
+    expect(server.api.remove).toHaveBeenCalledWith("company-1", opened.id, { clientMutationId: expect.any(String) });
     expect(server.rows.get("company-1")?.has(opened.id)).toBe(false);
   });
 
@@ -385,7 +482,7 @@ describe("recent task synchronization", () => {
       .toEqual([["older", "Older", 200], ["existing", "Existing", 60]]);
     await flush();
     // The server confirms the order with its own time.
-    expect(server.api.record).toHaveBeenLastCalledWith("company-1", { issueId: "older", touch: true });
+    expect(server.api.record).toHaveBeenLastCalledWith("company-1", { issueId: "older", touch: true }, { clientMutationId: expect.any(String) });
     expect(ids()).toEqual(["older", "existing"]);
   });
 
@@ -429,7 +526,7 @@ describe("recent task synchronization", () => {
       if (fails && call === 2) throw new ApiError("Unavailable", 500, null);
       return tasks.filter(issue => ids.includes(issue.id)).map(issue => ({ ...issue, title: `Refreshed ${issue.title}`, updatedAt: new Date(10_000) }));
     });
-    await act(async () => root.render(<QueryClientProvider client={client()}><RecentTasks name="long-history" /></QueryClientProvider>));
+    await act(async () => root.render(<QueryClientProvider client={client()}><RecentTasks name="long-history" maxHydratedIds={Infinity} /></QueryClientProvider>));
     await flush();
     expect(summaries).toHaveBeenCalledTimes(3);
     expect(pending).toHaveLength(3);
@@ -451,7 +548,7 @@ describe("recent task synchronization", () => {
       await new Promise<void>(resolve => pending.push(resolve));
       return tasks.filter(issue => ids.includes(issue.id));
     });
-    await act(async () => root.render(<QueryClientProvider client={client()}><RecentTasks name="many" /></QueryClientProvider>));
+    await act(async () => root.render(<QueryClientProvider client={client()}><RecentTasks name="many" maxHydratedIds={Infinity} /></QueryClientProvider>));
     await flush();
     expect(summaries).toHaveBeenCalledTimes(RECENT_TASK_SUMMARY_CONCURRENCY);
     while (pending.length) {
@@ -495,6 +592,7 @@ describe("recent task synchronization", () => {
       .mockResolvedValue([{ ...task(20, "New account task"), id: "issue-2" }]);
     const cache = client();
     await act(async () => root.render(<QueryClientProvider client={cache}><RecentTasks name="account" /></QueryClientProvider>));
+    await flush();
     await act(async () => root.render(<QueryClientProvider client={cache}><RecentTasks name="account" userId="user-2" /></QueryClientProvider>));
     await act(async () => { resolveOld([task(30, "Old response")]); });
     await flush();
@@ -549,5 +647,100 @@ describe("recent task synchronization", () => {
     await act(async () => root.render(<QueryClientProvider client={client()}><RecentTasks name="import-failed" /></QueryClientProvider>));
     await flush();
     expect(localStorage.getItem(legacyKey)).toBe(value);
+  });
+
+  it("waits for the initial server recent-tasks list before fetching summaries so localStorage drift causes a single wave with zero aborts", async () => {
+    const localOnly = { ...task(10, "Local only"), id: "issue-local-1" };
+    const shared = { ...task(20, "Shared task"), id: "issue-shared-1" };
+    const serverOnly = { ...task(30, "Server task"), id: "issue-server-1" };
+    recordRecentTask(localOnly, "user-1", 10);
+    recordRecentTask(shared, "user-1", 20);
+
+    let resolveList!: (value: { entries: Array<{ issueId: string; recordedAt: string }> }) => void;
+    server.api.list.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveList = resolve; }),
+    );
+    const abortedSignals: boolean[] = [];
+    summaries.mockImplementation(async (_companyId: string, requestedIds: string[], options?: { signal?: AbortSignal }) => {
+      options?.signal?.addEventListener("abort", () => { abortedSignals.push(true); }, { once: true });
+      return [shared, serverOnly].filter((item) => requestedIds.includes(item.id));
+    });
+
+    await act(async () => root.render(<QueryClientProvider client={client()}><RecentTasks name="single-wave" /></QueryClientProvider>));
+    await flush();
+
+    // Must not start a speculative batch from localStorage while the server list is still in flight.
+    expect(summaries).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveList({
+        entries: [
+          { issueId: serverOnly.id, recordedAt: new Date(30).toISOString() },
+          { issueId: shared.id, recordedAt: new Date(20).toISOString() },
+        ],
+      });
+    });
+    await flush();
+
+    expect(summaries).toHaveBeenCalledTimes(1);
+    expect(summaries.mock.calls[0]?.[1]).toEqual([serverOnly.id, shared.id].sort());
+    expect(abortedSignals).toEqual([]);
+    expect(container.textContent).toBe("Server task:todo,Shared task:todo");
+  });
+
+  it("still fetches summaries from localStorage entries if the initial server list request fails", async () => {
+    const cached = { ...task(10, "Cached task"), id: "issue-cached-1" };
+    recordRecentTask(cached, "user-1", 10);
+    server.api.list.mockRejectedValueOnce(new ApiError("Unavailable", 503, null));
+    summaries.mockResolvedValue([cached]);
+
+    await act(async () => root.render(<QueryClientProvider client={client()}><RecentTasks name="list-error-fallback" /></QueryClientProvider>));
+    await flush();
+
+    expect(summaries).toHaveBeenCalledTimes(1);
+    expect(summaries.mock.calls[0]?.[1]).toEqual([cached.id]);
+    expect(container.textContent).toBe("Cached task:todo");
+  });
+
+  it("caps initial summary hydration to one batch of pinned tasks plus newest recents and loads overflow on demand", async () => {
+    const count = ISSUE_SUMMARIES_MAX_IDS * 4;
+    const tasks = Array.from({ length: count }, (_, i) => ({
+      ...task(i + 1, `Task ${i}`),
+      id: `issue-${String(i).padStart(3, "0")}`,
+    }));
+    tasks.forEach((issue, index) => recordRecentTask(issue, "user-1", index + 1));
+    const pinnedTaskIds = ["pinned-external-1", "issue-000"];
+    const pinnedExternal = { ...task(500, "Pinned external"), id: "pinned-external-1", isParticipantForMe: false };
+    const byId = new Map([...tasks, pinnedExternal].map((issue) => [issue.id, issue]));
+    summaries.mockImplementation(async (_companyId: string, requestedIds: string[]) =>
+      requestedIds.flatMap((id) => {
+        const match = byId.get(id);
+        return match ? [match] : [];
+      }),
+    );
+
+    let state!: ReturnType<typeof useRecentTasks>;
+    function Harness() {
+      state = useRecentTasks({ companyId: "company-1", userId: "user-1", pinnedTaskIds });
+      return null;
+    }
+
+    await act(async () => root.render(<QueryClientProvider client={client()}><Harness /></QueryClientProvider>));
+    await flush();
+
+    expect(summaries).toHaveBeenCalledTimes(1);
+    const initialIds = summaries.mock.calls[0]?.[1] as string[];
+    expect(initialIds).toHaveLength(ISSUE_SUMMARIES_MAX_IDS);
+    expect(initialIds).toContain("pinned-external-1");
+    expect(initialIds).toContain("issue-000");
+    expect(initialIds).toContain(`issue-${String(count - 1).padStart(3, "0")}`);
+    expect(state.pinnedTasks.map((issue) => issue.id)).toEqual(pinnedTaskIds);
+    expect(state.hasMore).toBe(true);
+
+    await act(async () => {
+      state.loadMore();
+    });
+    await flush();
+    expect(state.entries.length).toBeGreaterThan(ISSUE_SUMMARIES_MAX_IDS);
   });
 });

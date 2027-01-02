@@ -411,21 +411,17 @@ Without a matching successful merge-group
 run, or on any mismatch or error, the push builds from source. The PID 1 probe,
 exact-source gate and signing apply on both paths.
 
-The `master` ruleset requires `ci / verify` and `ci / e2e`, which `pr.yml`
-reports only for pull requests.
-[`merge-queue-checks.yml`](../.github/workflows/merge-queue-checks.yml) reports
-both names on each merge-group commit so the queue does not stall. It runs no
-tests: a pull request enters the queue only after both checks pass on it, and
-the exact-source gate still tests every `master` commit before publication.
-The queue can therefore land a commit while its image is still building. The
+For merge-group qualification and the queue's activation, configuration,
+repair, and rollback procedure, follow the
+[CI workflow runbook](ci-workflows.md#enable-the-queue-after-the-workflow-change-lands).
+Complete its readiness checks before adding the queue rule.
+
+The queue can land a commit while its image is still building. The
 `master` push waits up to 15 minutes for that build before it builds from
 source. Publication waits for the exact-source gate in any case.
 
-To turn the queue on, add **Require merge queue** to the `master` ruleset with
-merge method Squash, build concurrency 5, group size 1 to 5 and a 60 minute
-status check timeout. After the first queued merge, confirm that the `master`
-commit SHA equals the SHA of its merge-group runs; promotion depends on it.
-To turn it off, remove the rule. `master` then builds from source again.
+For image promotion, confirm that the `master` commit SHA equals the SHA of
+its merge-group runs; promotion depends on it.
 
 Canary dispatches first look up the full-SHA master image. Reuse requires a
 valid multi-platform index with both `linux/amd64` and `linux/arm64`, a matching
@@ -443,17 +439,20 @@ continue to consume the signed full-SHA master image independently of npm
 canary publication.
 
 The Docker build matrix and the release preview image builder configure
-BuildKit to check `mirror.gcr.io` for Docker Hub images first. This covers
-both the Dockerfile frontend and base images. BuildKit keeps Docker Hub as
-the fallback when the cache has no usable copy. The image references,
-build arguments, GHCR publication, and release gates stay the same.
+BuildKit to check `mirror.gcr.io` for Docker Hub images first, and bootstrap
+the `docker-container` builder from `mirror.gcr.io/moby/buildkit:buildx-stable-1`
+via `driver-opts` so builder startup does not depend on Docker Hub rate limits
+or auth availability. Registry-only manifest-merge jobs (`merge-and-push` in
+`docker.yml` and `publish` in `runner-image.yml`) skip `setup-buildx-action`
+because `docker buildx imagetools create` does not use a BuildKit container.
+This covers both the Dockerfile frontend and base images. BuildKit keeps
+Docker Hub as the fallback when the cache has no usable copy. The image
+references, build arguments, GHCR publication, and release gates stay the same.
 
 This is an availability improvement, not an outage guarantee. Google can
 evict cached images, and mutable tags can lag upstream changes or deletions.
 Matching manifests at one point does not guarantee later tag freshness or
-blob availability. The initial `moby/buildkit` bootstrap still uses the host
-Docker daemon and can fail on Docker Hub before this configuration takes
-effect. See the [BuildKit mirror configuration](https://docs.docker.com/build/ci/github-actions/configure-builder/#registry-mirror)
+blob availability. See the [BuildKit mirror configuration](https://docs.docker.com/build/ci/github-actions/configure-builder/#registry-mirror)
 and [Google cache limits](https://docs.cloud.google.com/artifact-registry/docs/pull-cached-dockerhub-images).
 
 ## Local Commands

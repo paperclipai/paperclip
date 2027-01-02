@@ -270,7 +270,7 @@ export async function probeManagedWorkspaceHandoffSubjects(input: {
       ok: false,
       reason: "not_ready",
       readiness: null,
-      detail: "no active board user is eligible for workspace login handoff",
+      detail: "no active user is eligible for workspace login handoff",
     };
   }
   const results = await Promise.all(subjects.map((handoffSubject) => probeManagedWorkspaceReadiness({

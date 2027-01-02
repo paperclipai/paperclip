@@ -76,8 +76,19 @@ export async function listIssueStatusBlockerAttention(
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
       }).from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, blockedIds)));
+  if (nodes.length === 0) return new Map();
+
   const attention = await issueService(db).listBlockerAttention(companyId, nodes);
-  const sampledIds = [...new Set([...attention.values()].flatMap((item) => item.terminalBlocker ? [item.terminalBlocker.id] : []))];
+  const sampledIds = [
+    ...new Set(
+      [...attention.values()].flatMap((item) =>
+        item.terminalBlocker &&
+        (item.sampleBlockerIdentifier !== null || item.sampleStalledBlockerIdentifier !== null)
+          ? [item.terminalBlocker.id]
+          : [],
+      ),
+    ),
+  ];
   const readable = readableIssueIds && sampledIds.length > 0 ? await readableIssueIds(sampledIds) : new Set<string>();
 
   const result = new Map<string, IssueBlockerAttention>();

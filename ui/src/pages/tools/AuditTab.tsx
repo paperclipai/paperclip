@@ -1,3 +1,5 @@
+import { ToolbarSearch } from "@/components/ToolbarSearch";
+import { uiRefresh } from "@/lib/ui-refresh";
 import { useEffect, useMemo, useState } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { ChevronDown, ChevronRight, ScrollText } from "lucide-react";
@@ -453,12 +455,16 @@ export function AuditTab({ companyId }: { companyId: string }) {
             ))}
           </SelectContent>
         </Select>
-        <Input
-          placeholder="Search activity…"
-          value={searchInput}
-          onChange={(e) => setSearchInput(e.target.value)}
-          className="max-w-xs"
-        />
+        {uiRefresh ? (
+          <ToolbarSearch query={searchInput} onQueryChange={setSearchInput} label="Search activity" placeholder="Search activity…" />
+        ) : (
+          <Input
+            placeholder="Search activity…"
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
+            className="max-w-xs"
+          />
+        )}
         {hasActiveFilters ? (
           <Button variant="ghost" size="sm" onClick={clearFilters}>
             Clear filters

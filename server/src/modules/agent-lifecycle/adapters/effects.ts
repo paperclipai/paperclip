@@ -28,6 +28,9 @@ export interface LifecycleEffects {
   clearPrimary(db: Db, companyId: string, agentId: string): Promise<unknown>;
   prepareHire(db: Db, companyId: string, data: CreateAgentData, options?: CreateAgentOptions): Promise<CreateAgentData>;
   initializeHire(db: Db, agent: AgentHireRecord, options?: CreateAgentOptions): Promise<void>;
+  /** A headless agent skips the hire path, but still owns the per-agent state
+   * every agent row needs, such as its durable file root. */
+  initializeHeadless(db: Db, agent: { companyId: string; id: string }): Promise<void>;
   prepareHireApproval(db: Db, agent: AgentHireRecord, payload?: Record<string, unknown> | null): Promise<AgentConfigurationPatch>;
   completeHireApproval(db: Db, agent: AgentHireRecord, previous: AgentHireRecord): Promise<void>;
 }

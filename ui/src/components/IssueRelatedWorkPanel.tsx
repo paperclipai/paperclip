@@ -4,7 +4,7 @@ import { ExternalObjectPill } from "./ExternalObjectPill";
 import type { IssueExternalObjectGroup } from "../hooks/useIssueExternalObjects";
 import { externalObjectToneSeverity } from "../lib/external-objects";
 import { Badge } from "@/components/ui/badge";
-import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 
 type GroupedSource = {
@@ -62,7 +62,7 @@ function Section({
               >
                 <IssueReferencePill issue={item.issue} />
                 {showTitle ? (
-                  <span className="min-w-0 flex-1 truncate text-sm text-muted-foreground">
+                  <span className={cn("min-w-0 flex-1 truncate text-sm text-muted-foreground", ANALYTICS_WORK_CONTENT_CLASS)}>
                     {item.issue.title}
                   </span>
                 ) : null}

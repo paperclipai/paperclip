@@ -22,7 +22,9 @@ export const OAUTH_CLIENT_ID_METADATA_DOCUMENT_PATH =
 export async function resolveOAuthClientIdMetadataDocumentUrl(
   redirectUri: string,
   lookup?: RemoteHttpEndpointLookup,
+  explicitMetadataUrl?: string | null,
 ): Promise<string | null> {
+  if (explicitMetadataUrl === null) return null;
   try {
     const parsed = new URL(redirectUri);
     if (parsed.protocol !== "https:") return null;
@@ -33,10 +35,28 @@ export async function resolveOAuthClientIdMetadataDocumentUrl(
       hostname === "::1" ||
       /^127(?:\.\d{1,3}){3}$/.test(hostname);
     if (isLoopback) return null;
-    const metadataUrl = new URL(
-      OAUTH_CLIENT_ID_METADATA_DOCUMENT_PATH,
-      parsed.origin,
-    ).toString();
+    let metadataUrl: string;
+    if (explicitMetadataUrl !== undefined) {
+      const explicit = new URL(explicitMetadataUrl);
+      if (
+        explicit.protocol !== "https:" ||
+        explicit.origin !== parsed.origin ||
+        explicit.username ||
+        explicit.password ||
+        explicit.search ||
+        explicit.hash ||
+        !explicit.pathname ||
+        explicit.pathname === "/"
+      ) {
+        return null;
+      }
+      metadataUrl = explicit.toString();
+    } else {
+      metadataUrl = new URL(
+        OAUTH_CLIENT_ID_METADATA_DOCUMENT_PATH,
+        parsed.origin,
+      ).toString();
+    }
     try {
       await assertPublicRemoteHttpEndpoint(
         new URL(metadataUrl),

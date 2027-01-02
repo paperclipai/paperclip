@@ -1,0 +1,3 @@
+-- paperclip:migration-compat online_compatible: additive non-unique indexes built concurrently with IF NOT EXISTS
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "heartbeat_runs_company_agent_created_id_idx" ON "heartbeat_runs" USING btree ("company_id","agent_id","created_at" DESC NULLS FIRST,"id" DESC NULLS FIRST);--> statement-breakpoint
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "tool_catalog_entries_company_active_tool_name_idx" ON "tool_catalog_entries" USING btree ("company_id","tool_name","connection_id") WHERE "tool_catalog_entries"."status" = 'active';

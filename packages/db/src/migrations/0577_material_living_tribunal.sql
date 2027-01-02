@@ -1,0 +1,7 @@
+-- paperclip:migration-compat online_compatible: Creates partial indexes concurrently to keep table writes available.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "chat_actions_failed_run_retry_created_idx" ON "chat_actions" USING btree ("company_id","created_at","id") WHERE "chat_actions"."kind" = 'failed_run_retry';--> statement-breakpoint
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "chat_actions_delivery_id_idx" ON "chat_actions" USING btree ("delivery_id") WHERE "chat_actions"."delivery_id" IS NOT NULL;--> statement-breakpoint
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "chat_actions_processed_interaction_idx" ON "chat_actions" USING btree ("company_id","kind","status") WHERE "chat_actions"."status" = 'processed' AND "chat_actions"."kind" IN ('question_answer', 'question_form_submit', 'confirmation_response');--> statement-breakpoint
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "cost_events_company_issue_idx" ON "cost_events" USING btree ("company_id","issue_id") WHERE "cost_events"."issue_id" IS NOT NULL;--> statement-breakpoint
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "workspace_operations_active_status_id_idx" ON "workspace_operations" USING btree ("id") WHERE "workspace_operations"."status" IN ('running', 'pending');--> statement-breakpoint
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "workspace_operations_company_migration_succeeded_idx" ON "workspace_operations" USING btree ("company_id","execution_workspace_id") WHERE "workspace_operations"."phase" = 'remote_workspace_migration' AND "workspace_operations"."status" = 'succeeded';

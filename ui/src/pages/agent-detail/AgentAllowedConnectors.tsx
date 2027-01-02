@@ -1,44 +1,77 @@
 import { useMemo } from "react";
 import { ArrowUpRight } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
+import {
+  getAppDefinitionForApplicationKey,
+  getCatalogAppStoreDefinition,
+  getCatalogConnectableAppDefinition,
+} from "@paperclipai/shared";
 import { toolsApi } from "@/api/tools";
 import { AgentPanel } from "@/components/agent-detail/AgentPanels";
 import { Button } from "@/components/ui/button";
 import { Link } from "@/lib/router";
 import { queryKeys } from "@/lib/queryKeys";
+import { effectiveAgentConnectionsQuery, toolApplicationsQuery } from "@/lib/tools-queries";
+import {
+  appApplicationSourceSlug,
+  appConnectionSourceSlug,
+  appDefinitionDarkLogoUrl,
+  appDefinitionLogoUrl,
+} from "../apps/app-definition-display";
 import { AppLogo } from "../apps/AppLogo";
 
 const SHOWN_LOGOS = 3;
 
-export function AgentAllowedConnectors({ agentId, companyId }: { agentId: string; companyId: string }) {
-  const effective = useQuery({
-    queryKey: queryKeys.tools.effectiveProfilesForAgent(companyId, agentId),
-    queryFn: () => toolsApi.getEffectiveProfilesForAgent(companyId, agentId),
-  });
+export function AgentAllowedConnectors({
+  agentId,
+  agentUrlKey,
+  companyId,
+}: {
+  agentId: string;
+  agentUrlKey?: string;
+  companyId: string;
+}) {
+  const effective = useQuery(effectiveAgentConnectionsQuery(companyId, agentId));
   const connections = useQuery({
-    queryKey: queryKeys.tools.connections(companyId),
-    queryFn: () => toolsApi.listConnections(companyId),
+    queryKey: [...queryKeys.tools.connections(companyId), "permissions"],
+    queryFn: ({ signal }) => toolsApi.listConnections(companyId, { view: "permissions", signal }),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
-  const applications = useQuery({
-    queryKey: queryKeys.tools.applications(companyId),
-    queryFn: () => toolsApi.listApplications(companyId),
-  });
+  const applications = useQuery(toolApplicationsQuery(companyId));
 
   const apps = useMemo(() => {
-    const connectionApp = new Map((connections.data?.connections ?? []).map((connection) => [connection.id, connection.applicationId]));
+    const connectionById = new Map((connections.data?.connections ?? []).map((connection) => [connection.id, connection]));
     const appById = new Map((applications.data?.applications ?? []).map((application) => [application.id, application]));
-    const seen = new Map<string, { id: string; name: string; key?: string }>();
-    for (const tool of effective.data?.allowedTools ?? []) {
-      const applicationId = connectionApp.get(tool.connectionId);
-      const application = applicationId ? appById.get(applicationId) : undefined;
+    const seen = new Map<
+      string,
+      { id: string; name: string; brandKey: string; logoUrl?: string; darkLogoUrl?: string }
+    >();
+    for (const connectionId of effective.data?.allowedConnectionIds ?? []) {
+      const connection = connectionById.get(connectionId);
+      const application = connection ? appById.get(connection.applicationId) : undefined;
       if (!application || seen.has(application.id)) continue;
-      seen.set(application.id, { id: application.id, name: application.name, key: application.applicationKey });
+      const connectionSlug = appConnectionSourceSlug(connection);
+      const applicationSlug = appApplicationSourceSlug(application);
+      const definition =
+        getAppDefinitionForApplicationKey(application.applicationKey) ??
+        getCatalogConnectableAppDefinition(connectionSlug ?? applicationSlug) ??
+        getCatalogAppStoreDefinition(connectionSlug ?? applicationSlug);
+      const brandKey = definition?.slug ?? connectionSlug ?? applicationSlug ?? application.name;
+      seen.set(application.id, {
+        id: application.id,
+        name: application.name,
+        brandKey,
+        logoUrl: appDefinitionLogoUrl(definition),
+        darkLogoUrl: appDefinitionDarkLogoUrl(definition),
+      });
     }
     return [...seen.values()];
-  }, [applications.data?.applications, connections.data?.connections, effective.data?.allowedTools]);
+  }, [applications.data?.applications, connections.data?.connections, effective.data?.allowedConnectionIds]);
 
   const loading = effective.isLoading || connections.isLoading || applications.isLoading;
   const failed = effective.error || connections.error || applications.error;
+  const appsHref = `/apps?source=installed&agent=${encodeURIComponent(agentUrlKey ?? agentId)}`;
 
   return (
     <AgentPanel
@@ -46,7 +79,7 @@ export function AgentAllowedConnectors({ agentId, companyId }: { agentId: string
       aria-label="Allowed connectors"
       action={
         <Button variant="ghost" size="icon-xs" asChild>
-          <Link to="/apps?source=installed" aria-label="Manage connectors" title="Manage connectors">
+          <Link to={appsHref} aria-label="Manage connectors" title="Manage connectors">
             <ArrowUpRight className="size-4" />
           </Link>
         </Button>
@@ -63,7 +96,14 @@ export function AgentAllowedConnectors({ agentId, companyId }: { agentId: string
           <ul aria-label="Connectors" className="flex max-h-(--agent-detail-logo-rows-h) flex-wrap gap-3 overflow-hidden">
             {apps.slice(0, SHOWN_LOGOS).map((app) => (
               <li key={app.id} className="flex shrink-0" title={app.name}>
-                <AppLogo name={app.name} brandKey={app.key} size={24} compact />
+                <AppLogo
+                  name={app.name}
+                  brandKey={app.brandKey}
+                  logoUrl={app.logoUrl}
+                  darkLogoUrl={app.darkLogoUrl}
+                  size={24}
+                  compact
+                />
               </li>
             ))}
           </ul>

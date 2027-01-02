@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { AgentAvatar, type AvatarAgent } from "./AgentAvatar";
 import type { ReactNode } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
@@ -51,7 +52,6 @@ export interface DocumentFrameHeaderProps {
   revisionMenu?: DocumentFrameHeaderRevisionMenu;
   updatedAt?: string | Date | null;
   updatedHref?: string;
-  sourceTrustSlot?: ReactNode;
   annotationSlot?: ReactNode;
   titleSlot?: ReactNode;
   actionsSlot?: ReactNode;
@@ -75,7 +75,6 @@ export function DocumentFrameHeader({
   revisionMenu,
   updatedAt,
   updatedHref,
-  sourceTrustSlot,
   annotationSlot,
   titleSlot,
   actionsSlot,
@@ -105,7 +104,6 @@ export function DocumentFrameHeader({
               {documentKey}
             </Badge>
           )}
-          {sourceTrustSlot}
           {revisionMenu ? (
             <DropdownMenu open={revisionMenu.open} onOpenChange={revisionMenu.onOpenChange}>
               <DropdownMenuTrigger asChild>
@@ -114,7 +112,7 @@ export function DocumentFrameHeader({
                   size="sm"
                   className={cn(
                     "h-auto px-1.5 py-0 text-(length:--text-micro) font-normal text-muted-foreground hover:text-foreground",
-                    revisionMenu.historicalPreview && "text-amber-700 hover:text-amber-800 dark:text-amber-300 dark:hover:text-amber-200",
+                    revisionMenu.historicalPreview && uiStyle("text-amber-700 hover:text-amber-800 dark:text-amber-300 dark:hover:text-amber-200", "text-warning hover:text-foreground"),
                   )}
                 >
                   rev {revisionMenu.displayedRevisionNumber}

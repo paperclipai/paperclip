@@ -1,15 +1,15 @@
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { expect, it } from "vitest";
 import { toolInputError } from "./tool-input-error.js";
-import { createCaseAction } from "../protocol-actions/case-data.js";
+import { reassignTaskAction } from "../protocol-actions/reassign-task.js";
 
-it("leaves ordinary validation errors unchanged and excludes guidance from unrelated scopes", () => {
+it("uses the missing nested field's guidance without including guidance from unrelated scopes", () => {
   const validate = new Ajv2020({ allErrors: true }).compile({ type: "object", required: ["id", "child"], properties: {
     id: { type: "string", description: "Root ID guidance" },
     child: { type: "object", required: ["id"], properties: { id: { type: "string", description: "Nested guidance" } } },
   } });
   validate({ id: 9, child: {} });
-  expect(toolInputError(validate)).toBe("Invalid tool input: /id must be string; /child must have required property 'id'");
+  expect(toolInputError(validate)).toBe("Invalid tool input: /id must be string; /child must have required property 'id' Nested guidance");
   expect(toolInputError(undefined)).toBe("Invalid tool input.");
 });
 
@@ -25,14 +25,14 @@ it("bounds and deduplicates direct missing-property descriptions", () => {
   expect(result).not.toContain("a".repeat(1001));
 });
 
-it("names the missing create_case fields, what the call included, and a short example", () => {
-  const validate = new Ajv2020({ allErrors: true, strict: false }).compile(createCaseAction.live.descriptor.inputSchema);
-  const input = { workflow_document_text: "Investigate, then verify." };
+it("names the missing reassign_task fields, what the call included, and a short example", () => {
+  const validate = new Ajv2020({ allErrors: true, strict: false }).compile(reassignTaskAction.live.descriptor.inputSchema);
+  const input = { assigneeUserId: "person-1" };
   expect(validate(input)).toBe(false);
   const result = toolInputError(validate, input);
-  expect(result).toContain("missing required fields: idempotencyKey, caseType, title, kickoff.");
-  expect(result).toContain("This call included only: workflow_document_text.");
-  expect(result).toContain('Missing fields example: {"idempotencyKey":"<idempotencyKey>","caseType":"<caseType>","title":"<title>","kickoff":{"toAgentId":"<toAgentId>","phase":"<phase>","instructions":"<instructions>"}}');
+  expect(result).toContain("missing required fields: idempotencyKey, taskId, assigneeActorId, expectedAssigneeActorId, expectedStatusVersion, reason.");
+  expect(result).toContain("This call included only: assigneeUserId.");
+  expect(result).toContain('Missing fields example: {"idempotencyKey":"<idempotencyKey>","taskId":"<taskId>","assigneeActorId":"<assigneeActorId>","expectedAssigneeActorId":"<expectedAssigneeActorId>","expectedStatusVersion":0,"reason":"<reason>"}');
   expect(result).not.toContain("must have required property");
 });
 
@@ -45,4 +45,13 @@ it("keeps other validation errors after the missing fields", () => {
   expect(toolInputError(validate, input)).toBe(
     'Invalid tool input: missing required fields: id, count. This call included only: child. Send every required field together in one call, alongside the fields you already sent. Missing fields example: {"id":"<id>","count":0} Also: /child must have required property \'id\'',
   );
+});
+
+it("includes field guidance when a caller sends an empty pagination token", () => {
+  const validate = new Ajv2020().compile({ type: "object", properties: {
+    cursor: { type: "string", minLength: 1, description: "Omit cursor on the first page." },
+  } });
+  expect(validate({ cursor: "" })).toBe(false);
+  expect(toolInputError(validate)).toContain("cursor: Omit cursor on the first page.");
+  expect(validate({})).toBe(true);
 });

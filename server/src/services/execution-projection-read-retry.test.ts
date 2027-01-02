@@ -29,6 +29,9 @@ function fixture(options: {
     nativeIssueId: options.noIssue ? null : issueId, contextSnapshot: {},
     finishedAt: now, startedAt: now, createdAt: now, resultJson: null, usageJson: null,
     scheduledRetryAt: null, scheduledRetryAttempt: 0, retryOfRunId: null, nextAction: null,
+    _nativeIssueId: options.noIssue ? null : issueId, _driverKind: null,
+    _executionControlDeadlineAt: null, _lastOutputAt: null, _processPid: null,
+    _ctxBundle: null, _resultBundle: null,
   };
   const select = vi.fn((fields: Record<string, unknown> = {}) => ({
     from(table: Parameters<typeof getTableName>[0]) {
@@ -148,11 +151,12 @@ describe("execution projection read retries", () => {
     const result = await activityService(test.db).runsForIssue(companyId, issueId);
     expect(result).toMatchObject([{ runId, execution: { phase: "waiting_for_answer" } }]);
     expect(test.count("issue_thread_interactions")).toBe(3);
-    for (const key of ["run_list", "liveness_backfill", "heartbeat_runs", "native_run_finalizations", "environment_leases", "issue_recovery_actions"]) {
+    expect(test.count("heartbeat_runs")).toBe(0);
+    for (const key of ["run_list", "liveness_backfill", "native_run_finalizations", "environment_leases", "issue_recovery_actions"]) {
       expect(test.count(key)).toBe(1);
     }
-    // One retry-exhaustion lookup plus the independent backfill's event count.
-    expect(test.count("heartbeat_run_events")).toBe(2);
+    // Only the independent backfill's event count; succeeded runs skip the retry-exhaustion lookup.
+    expect(test.count("heartbeat_run_events")).toBe(1);
     expect(test.update).toHaveBeenCalledTimes(1);
     expect(test.updateWhere).toHaveBeenCalledTimes(1);
     expect(test.transaction).not.toHaveBeenCalled();

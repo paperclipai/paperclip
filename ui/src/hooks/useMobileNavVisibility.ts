@@ -5,8 +5,9 @@ import { MobileNavScrollTracker } from "../lib/mobile-nav-scroll";
  * Opt-in marker for a nested scroll container that should drive the
  * auto-hiding mobile chrome (bottom nav and pinned composer). The value is the
  * container's resting edge: `"bottom"` for a chat thread that rests at its
- * latest message, so moving away from the bottom hides the chrome and moving
- * back toward it reveals the chrome again.
+ * latest message, so moving away from the bottom hides the chrome and keeping
+ * it hidden until the reader returns to the bottom prevents the overlaid bars
+ * from rising back up over earlier messages.
  */
 export const MOBILE_CHROME_SCROLL_ATTRIBUTE = "data-mobile-chrome-scroll";
 
@@ -52,7 +53,11 @@ export function useMobileNavVisibility(enabled: boolean, pathname: string): bool
         .closest<HTMLElement>('[data-testid="task-chat-thread"]')
         ?.querySelector<HTMLElement>('[data-testid="task-chat-composer-dock"]');
       const main = scroller.closest<HTMLElement>("#main-content");
-      const dockHeight = dock?.getBoundingClientRect().height ?? 0;
+      // Overlaid docks (e.g. during takeover scroll-scrub) do not shrink the
+      // scroller viewport, so hiding them adds no dock-height growth.
+      const dockHeight = dock && getComputedStyle(dock).position !== "absolute"
+        ? dock.getBoundingClientRect().height
+        : 0;
       const padding = main ? Number.parseFloat(getComputedStyle(main).paddingBottom) || 0 : 0;
       return dockHeight + padding;
     };
@@ -97,11 +102,17 @@ export function useMobileNavVisibility(enabled: boolean, pathname: string): bool
         const target = pendingThread;
         pendingThread = null;
         if (!target?.isConnected) return;
+        if (target.closest<HTMLElement>('[data-testid="task-chat-thread"]')?.dataset.takeoverScrollScrub === "true") {
+          apply(true);
+          return;
+        }
         const { top, max } = threadBounds(target);
         let tracker = threadTrackers.get(target);
         if (!tracker) {
           // The first event only establishes a baseline; it is never a swipe.
-          tracker = new MobileNavScrollTracker(options, top, max);
+          // Bottom-anchored chat threads never reveal on mid-thread reverse
+          // scrolls so the overlaid composer and nav never rise over text.
+          tracker = new MobileNavScrollTracker({ ...options, revealOnReverse: false }, top, max);
           threadTrackers.set(target, tracker);
           return;
         }

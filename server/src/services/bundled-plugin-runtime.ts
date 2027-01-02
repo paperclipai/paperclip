@@ -20,7 +20,9 @@ export function resolveBundledPluginRuntimeLoader(
     directory = parent;
   }
   if (!imageRoot) throw new Error("Managed plugin server package is missing from the current image");
-  const declared = path.join(imageRoot, "cli/node_modules/tsx/dist/loader.mjs");
+  // tsx is a runtime dependency of the server package, so the production-only
+  // install keeps this link (see the prod-deps stage in the Dockerfile).
+  const declared = path.join(imageRoot, "server/node_modules/tsx/dist/loader.mjs");
   let loader: string;
   try {
     loader = fs.realpathSync(declared);
@@ -28,7 +30,7 @@ export function resolveBundledPluginRuntimeLoader(
   } catch {
     throw new Error("Managed plugin runtime loader is missing from the current image");
   }
-  const roots = [path.join(imageRoot, "cli"), path.join(imageRoot, "node_modules")];
+  const roots = [path.join(imageRoot, "server"), path.join(imageRoot, "node_modules")];
   if (!roots.some((root) => {
     const relative = path.relative(root, loader);
     return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);

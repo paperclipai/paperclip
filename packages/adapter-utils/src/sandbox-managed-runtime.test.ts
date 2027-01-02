@@ -1,6 +1,8 @@
+import { readGitWorkspaceSnapshot } from "./git-workspace-sync.js";
+import * as restoredRepositories from "./restored-repositories.js";
 import { randomBytes } from "node:crypto";
 import { promises as fsPromises } from "node:fs";
-import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { execFile as execFileCallback, spawn } from "node:child_process";
@@ -19,10 +21,13 @@ import {
 import {
   assertSyncOperationsConfined,
   escapeTarExcludeLiteral,
+  MAX_SANDBOX_SYNC_TIMEOUT_MS,
   mirrorDirectory,
   prepareSandboxManagedRuntime,
   REFERENCED_SOURCE_IGNORE_FAILURE_REASONS,
   resolveReferencedSourceIgnore,
+  resolveSandboxSyncOptions,
+  sandboxSyncTimeoutMsForBytes,
   type PreparedSandboxManagedRuntime,
   type ReferencedSourceIgnoreResolution,
   type SandboxManagedRuntimeAsset,
@@ -526,6 +531,273 @@ describe("sandbox managed runtime", () => {
       await rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }
   });
+
+  it.each(["", "fixtures/sample"])("restores loose repository files in folder '%s' without settings that name a program", async (folder) => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-sandbox-repository-"));
+    cleanupDirs.push(rootDir);
+    const [local, remote, seed, marker] = ["local", "remote", "seed", "marker"].map((name) => path.join(rootDir, name)) as [string, string, string, string];
+    await mkdir(local);
+    await writeFile(path.join(local, "notes.txt"), "notes");
+    const lines: string[] = [];
+    const input = { ...sandboxRuntimeInput(sandboxSpec("sandbox-repository", remote), "test-adapter", makeFilesystemClient(), local), onProgress: (line: string) => { lines.push(line); } };
+    const prepared = await prepareSandboxManagedRuntime(input);
+    await mkdir(seed);
+    await git(seed, ["init", "-q"]);
+    await writeFile(path.join(seed, "notes.txt"), "notes");
+    await writeFile(path.join(seed, ".gitattributes"), "* filter=example\n");
+    await git(seed, ["add", "."]);
+    await git(seed, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "first"]);
+    const target = path.join(remote, folder);
+    await cp(path.join(seed, ".git"), target, { recursive: true });
+    for (const [key, value] of [["core.bare", "false"], ["core.worktree", "."], ["core.fsmonitor", `echo ran >> ${marker}`], ["filter.example.clean", `echo ran >> ${marker}; cat`]] as const) {
+      await git(rootDir, ["config", "-f", path.join(target, "config"), key, value]);
+    }
+    await writeFile(path.join(target, ".gitattributes"), "* filter=example\n");
+    await writeFile(path.join(target, "notes.txt"), "changed");
+    await prepared.restoreWorkspace();
+
+    expect(await readFile(path.join(local, folder, "notes.txt"), "utf8")).toBe("changed");
+    expect(await readFile(path.join(local, folder, "HEAD"), "utf8")).toContain("refs/heads/");
+    await readGitWorkspaceSnapshot(path.join(local, folder));
+    await prepareSandboxManagedRuntime({ ...input, spec: sandboxSpec("sandbox-repository-2", path.join(rootDir, "remote-2")) });
+    await expect(stat(marker)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(path.join(local, folder, "config"), "utf8")).not.toContain(marker);
+    expect(lines.filter((line) => line.includes("did not copy back some Git settings"))).toHaveLength(1);
+  }, 30_000);
+
+  const makeCheckpointClient = () => {
+    const client = makeFilesystemClient();
+    const sync = async (operations: SandboxSyncOperation[]) => {
+      for (const operation of operations) {
+        for (const file of operation.files) {
+          await mkdir(path.dirname(file.targetPath), { recursive: true });
+          await cp(file.sourcePath, file.targetPath, { recursive: true, verbatimSymlinks: true });
+        }
+        for (const command of operation.postUploadCommands ?? []) await client.run(command.command, { timeoutMs: 30_000 });
+      }
+      return { operations: operations.map(({ operationId }) => ({ operationId, filesTransferred: 0, bytesTransferred: 0 })) };
+    };
+    return Object.assign(client, { syncIn: sync, syncOut: sync });
+  };
+
+  it.each([
+    ["sparse", "a shared repository"], ["sparse", "a HEAD file that another run completed"],
+    ["full", "a shared repository"], ["full", "a HEAD file that another run completed"],
+  ] as const)("leaves out unknown settings in a %s restore of %s", async (mode, layout) => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-checkpoint-repository-"));
+    cleanupDirs.push(rootDir);
+    const local = path.join(rootDir, "local"), remote = path.join(rootDir, "remote");
+    const head = "ref: refs/heads/main\n", settings = "[core]\n\tbare = false\n";
+    const files = layout === "a shared repository"
+      ? { "work/HEAD": head, "work/commondir": "../common\n" } : { "common/HEAD": "not yet\n" };
+    for (const [name, text] of Object.entries({ ...files, "common/config": settings, "common/objects/example": "1", "common/refs/example": "1" })) {
+      await mkdir(path.dirname(path.join(local, name)), { recursive: true });
+      await writeFile(path.join(local, name), text);
+    }
+    const lines: string[] = [], modes: string[] = [];
+    const client = makeCheckpointClient();
+    const prepared = await prepareSandboxManagedRuntime({
+      ...sandboxRuntimeInput(sandboxSpec("checkpoint-repository", remote), "test-adapter", client, local),
+      workspaceCheckpoint: mode === "sparse", onWorkspaceCheckpoint: async (metrics) => { modes.push(metrics.mode); },
+      onProgress: (line: string) => { lines.push(line); },
+    });
+    await writeFile(path.join(remote, "common/config"), `${settings}[example]\n\tunknown = 1\n`);
+    await writeFile(path.join(remote, "added.txt"), "added");
+    if (layout !== "a shared repository") await writeFile(path.join(local, "common/HEAD"), head);
+    await prepared.restoreWorkspace();
+
+    expect(modes).toEqual(mode === "sparse" ? ["sparse"] : []);
+    expect(await readFile(path.join(local, "common/config"), "utf8")).toBe(settings);
+    expect(await readFile(path.join(local, "added.txt"), "utf8")).toBe("added");
+    expect(lines.filter((line) => line.includes('"common/config"'))).toHaveLength(1);
+  }, 30_000);
+
+  it.each([["sparse", true], ["sparse", false], ["full", true], ["full", false]] as const)("restores changes in a folder that is read-only in the workspace, in a %s restore (in Git: %s)", async (mode, inGit) => {
+    const rootDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "paperclip-read-only-")));
+    cleanupDirs.push(rootDir);
+    const local = path.join(rootDir, "local"), remote = path.join(rootDir, "remote"), locked = path.join(local, "library/locked");
+    await mkdir(locked, { recursive: true });
+    for (const name of ["changed", "deleted"]) await writeFile(path.join(locked, name), "before");
+    if (inGit) for (const args of [["init", "-q"], ["add", "."], ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "first"]]) await git(local, args);
+    await chmod(locked, 0o555);
+    for (const text of ["first", "second"]) {
+      const prepared = await prepareSandboxManagedRuntime({
+        ...sandboxRuntimeInput(sandboxSpec("read-only", remote), "test-adapter", makeCheckpointClient(), local), workspaceCheckpoint: mode === "sparse",
+      });
+      const directory = path.join(remote, "library/locked");
+      await chmod(directory, 0o755);
+      await writeFile(path.join(directory, "changed"), text);
+      await writeFile(path.join(directory, `added-${text}`), text);
+      await rm(path.join(directory, "deleted"), { force: true });
+      await chmod(directory, 0o555);
+      await writeFile(path.join(remote, "zebra.txt"), text);
+      if (inGit) for (const args of [["add", "."], ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", text]]) await git(remote, args);
+      await prepared.restoreWorkspace();
+      if (inGit) expect((await git(local, ["log", "-1", "--format=%s"])).trim()).toBe(text);
+      for (const file of [path.join(locked, "changed"), path.join(locked, `added-${text}`), path.join(local, "zebra.txt")]) expect(await readFile(file, "utf8")).toBe(text);
+      await expect(stat(path.join(locked, "deleted"))).rejects.toMatchObject({ code: "ENOENT" });
+      expect((await stat(locked)).mode & 0o777).toBe(0o555);
+      await chmod(directory, 0o755);
+    }
+    await chmod(locked, 0o755);
+  }, 30_000);
+
+  it.each([
+    ["sparse", "deletes"], ["sparse", "changes"], ["full", "deletes"], ["full", "changes"],
+  ] as const)("keeps the workspace in step in a %s restore when a later run in the same sandbox %s what an earlier run made", async (mode, action) => {
+    const rootDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "paperclip-same-sandbox-")));
+    cleanupDirs.push(rootDir);
+    const local = path.join(rootDir, "local"), remote = path.join(rootDir, "remote");
+    const commit = ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "--allow-empty", "-m"];
+    await mkdir(local);
+    await writeFile(path.join(local, "notes.txt"), "notes");
+    const lines: string[] = [];
+    const prepare = (adopt: boolean) => prepareSandboxManagedRuntime({
+      ...sandboxRuntimeInput(sandboxSpec("same-sandbox", remote), "test-adapter", makeCheckpointClient(), local),
+      workspaceFileMode: "all", workspaceCheckpoint: mode === "sparse", workspaceInboundMode: adopt ? "adopt_remote" : "host_current",
+      onProgress: (line: string) => { lines.push(line); },
+    });
+    const first = await prepare(false);
+    await git(remote, ["init", "-q", "-b", "main", "project"]);
+    await git(path.join(remote, "project"), [...commit, "first"]);
+    await git(remote, ["clone", "-q", "--shared", path.join(remote, "project"), path.join(remote, "clone")]);
+    await git(path.join(remote, "project"), ["worktree", "add", "-q", "-b", "other", path.join(remote, "tree")]);
+    for (const name of ["clone", "tree"]) await git(path.join(remote, name), [...commit, `first in ${name}`]);
+    await git(path.join(remote, "project"), ["config", "core.abbrev", "20"]);
+    await git(path.join(remote, "project"), ["config", "example.unknown", "1"]);
+    await first.restoreWorkspace();
+    expect(lines.filter((line) => line.includes("did not copy back"))).toHaveLength(1);
+    const pointer = path.join(local, "tree/.git"), settings = path.join(local, "project/.git/config");
+    expect(await readFile(pointer, "utf8")).toBe("gitdir: ../project/.git/worktrees/tree\n");
+    expect(await readFile(path.join(remote, "tree/.git"), "utf8")).toContain(remote);
+    for (const name of ["clone", "tree"]) expect(await git(path.join(local, name), ["log", "-1", "--format=%s"])).toBe(`first in ${name}`);
+
+    const elsewhere = path.join(rootDir, "elsewhere");
+    const onServer = async (check: () => Promise<void>) => {
+      await rename(remote, elsewhere);
+      await check().finally(() => rename(elsewhere, remote));
+    };
+    const worktrees = () => git(path.join(local, "project"), ["worktree", "list", "--porcelain"]);
+    await onServer(async () => {
+      await git(path.join(local, "project"), ["worktree", "prune"]);
+      expect(await worktrees()).toContain(`worktree ${path.join(local, "tree")}`);
+      expect(await worktrees()).not.toContain("prunable");
+      expect(await git(path.join(local, "tree"), ["log", "-1", "--format=%s"])).toBe("first in tree");
+    });
+    const kept = { clone: await git(path.join(local, "clone"), ["rev-parse", "HEAD"]), tree: await git(path.join(local, "tree"), ["rev-parse", "HEAD"]) };
+    const server = path.join(rootDir, "server"), previous = path.join(rootDir, "previous");
+    await rename(remote, previous);
+    const fresh = await prepare(false);
+    await rename(local, server);
+    await git(path.join(remote, "project"), ["worktree", "prune"]);
+    expect(await git(path.join(remote, "project"), ["worktree", "list", "--porcelain"])).toContain(`worktree ${path.join(remote, "tree")}`);
+    await git(path.join(remote, "tree"), ["log", "-1"]);
+    await rename(server, local);
+    await fresh.restoreWorkspace();
+    await onServer(async () => {
+      for (const name of ["clone", "tree"] as const) expect(await git(path.join(local, name), ["rev-parse", "HEAD"])).toBe(kept[name]);
+      expect(await worktrees()).not.toContain("prunable");
+    });
+    await rm(remote, { recursive: true });
+    await rename(previous, remote);
+    const unchanged = await prepare(true);
+    await unchanged.restoreWorkspace();
+    expect(await readFile(settings, "utf8")).toContain("abbrev = \"20\"");
+    expect(await readFile(settings, "utf8")).not.toContain("unknown");
+    expect(await readFile(pointer, "utf8")).toBe("gitdir: ../project/.git/worktrees/tree\n");
+    expect(await readFile(path.join(local, "project/.git/worktrees/tree/gitdir"), "utf8")).toBe(`${path.join(local, "tree/.git")}\n`);
+    expect(await readFile(path.join(local, "clone/.git/objects/info/alternates"), "utf8")).toBe("../../../project/.git/objects\n");
+
+    const second = await prepare(true);
+    const project = path.join(remote, "project");
+    if (action === "deletes") {
+      for (const name of ["clone", "tree", "project"]) await rm(path.join(remote, name), { recursive: true });
+    } else {
+      await git(project, ["worktree", "move", path.join(remote, "tree"), path.join(remote, "moved")]);
+      for (const name of ["clone", "moved"]) await git(path.join(remote, name), [...commit, `second in ${name}`]);
+      await git(project, ["config", "core.abbrev", "30"]);
+      await git(project, ["config", "--unset", "example.unknown"]);
+    }
+    await second.restoreWorkspace();
+    const expected = action === "deletes" ? ["notes.txt"] : ["clone", "moved", "notes.txt", "project"];
+    const check = async () => {
+      expect((await readdir(local)).sort()).toEqual(expected);
+      if (action === "deletes") return;
+      expect(await readFile(settings, "utf8")).toContain("abbrev = 30");
+      await git(path.join(local, "project"), ["worktree", "prune"]);
+      expect(await worktrees()).toContain(`worktree ${path.join(local, "moved")}`);
+      for (const name of ["clone", "moved"]) expect(await git(path.join(local, name), ["log", "-1", "--format=%s"])).toBe(`second in ${name}`);
+    };
+    await onServer(check);
+    await (await prepare(true)).restoreWorkspace();
+    await onServer(check);
+  }, 30_000);
+
+  it.each(["sparse", "full"])("keeps the local link in a %s restore when the new link leads to unknown settings", async (mode) => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-checkpoint-link-"));
+    cleanupDirs.push(rootDir);
+    const local = path.join(rootDir, "local"), remote = path.join(rootDir, "remote");
+    const settings = "[core]\n\tbare = false\n", parts = (name: string) => ({ [`${name}/objects/example`]: "1", [`${name}/refs/example`]: "1" });
+    for (const [name, text] of Object.entries({ "work/HEAD": "ref: refs/heads/main\n", "work/commondir": "../link\n", ...parts("common"), "common/config": settings,
+      ...parts("second"), "second/config": `${settings}[example]\n\tunknown = 1\n` })) {
+      await mkdir(path.dirname(path.join(local, name)), { recursive: true });
+      await writeFile(path.join(local, name), text);
+    }
+    await symlink("common", path.join(local, "link"));
+    const lines: string[] = [], modes: string[] = [];
+    const prepared = await prepareSandboxManagedRuntime({
+      ...sandboxRuntimeInput(sandboxSpec("checkpoint-link", remote), "test-adapter", makeCheckpointClient(), local),
+      workspaceCheckpoint: mode === "sparse", onWorkspaceCheckpoint: async (metrics) => { modes.push(metrics.mode); },
+      onProgress: (line: string) => { lines.push(line); },
+    });
+    await rm(path.join(remote, "link"));
+    await symlink("second", path.join(remote, "link"));
+    await writeFile(path.join(remote, "added.txt"), "added");
+    await prepared.restoreWorkspace();
+
+    expect(modes).toEqual(mode === "sparse" ? ["sparse"] : []);
+    expect(await readlink(path.join(local, "link"))).toBe("common");
+    expect(await readFile(path.join(local, "added.txt"), "utf8")).toBe("added");
+    expect(lines.filter((line) => line.includes('"link"'))).toHaveLength(1);
+  }, 30_000);
+
+  it.each([1, 3])("changes nothing when the check of Git data stops a restore %s times, and the next run works", async (failures) => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-stopped-restore-"));
+    cleanupDirs.push(rootDir);
+    const local = path.join(rootDir, "local"), remote = path.join(rootDir, "remote");
+    await mkdir(local);
+    await git(local, ["init", "-q", "-b", "main"]);
+    for (const [key, value] of [["user.name", "Test"], ["user.email", "test@example.com"]] as const) await git(local, ["config", key, value]);
+    await writeFile(path.join(local, "notes.txt"), "before");
+    await git(local, ["add", "."]);
+    await git(local, ["commit", "-qm", "first"]);
+    const state = async () => [await git(local, ["rev-parse", "HEAD"]), await git(local, ["status", "--porcelain"]), await git(local, ["for-each-ref"]), await readFile(path.join(local, "notes.txt"), "utf8")];
+    const before = await state();
+    const input = { ...sandboxRuntimeInput(sandboxSpec("stopped-restore", remote), "test-adapter", makeFilesystemClient(), local), workspaceRestoreRetryDelaysMs: [0, 0] };
+    const prepared = await prepareSandboxManagedRuntime(input);
+    await writeFile(path.join(remote, "notes.txt"), "after");
+    await git(remote, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qam", "second"]);
+    const check = vi.spyOn(restoredRepositories, "planRestoredRepositories");
+    for (let count = 0; count < failures; count += 1) check.mockImplementationOnce(async () => {
+      expect(await state()).toEqual(before.map((value, index) => index === 2 ? expect.stringContaining(value) : value));
+      throw new Error("stopped");
+    });
+    if (failures === 3) {
+      await expect(prepared.restoreWorkspace()).rejects.toThrow("stopped");
+      expect(await state()).toEqual(before);
+      expect(await readFile(path.join(remote, "notes.txt"), "utf8")).toBe("after");
+      const next = path.join(rootDir, "next");
+      const second = await prepareSandboxManagedRuntime({ ...input, spec: sandboxSpec("next-run", next) });
+      expect(await readFile(path.join(next, "notes.txt"), "utf8")).toBe("before");
+      await writeFile(path.join(next, "notes.txt"), "after");
+      await git(next, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qam", "second"]);
+      await second.restoreWorkspace();
+    } else await prepared.restoreWorkspace();
+    check.mockRestore();
+    expect(await readFile(path.join(local, "notes.txt"), "utf8")).toBe("after");
+    expect(await git(local, ["log", "-1", "--format=%s"])).toContain("second");
+    expect(await git(local, ["status", "--porcelain"])).toBe("");
+  }, 30_000);
 
   it("adopts a warm remote workspace without inbound overwrite and still merges outbound changes", async () => {
     const rootDir = await mkdtemp(
@@ -4417,5 +4689,19 @@ describe("sandbox git-bundle export transport", () => {
     expect(restoreLines.length).toBeGreaterThan(0);
     expect(restoreLines.some((line) => /\(\d+\.\d\/\d+\.\d MB\)/.test(line))).toBe(true);
     expect(restoreLines.some((line) => line.includes("(0.0/0.0 MB)"))).toBe(false);
+  });
+});
+
+describe("resolveSandboxSyncOptions", () => {
+  it("keeps the 300s default for small payloads and scales large transfers up to the max cap", () => {
+    expect(resolveSandboxSyncOptions(null)).toBeUndefined();
+    expect(resolveSandboxSyncOptions(0)).toBeUndefined();
+    expect(resolveSandboxSyncOptions(100 * 1024 * 1024, 1_000)).toBeUndefined();
+    expect(resolveSandboxSyncOptions(150 * 1024 * 1024, 2_000)).toEqual({
+      minimumTimeoutMs: 360_000,
+    });
+    expect(sandboxSyncTimeoutMsForBytes(10 * 1024 * 1024 * 1024, 2_000)).toBe(
+      MAX_SANDBOX_SYNC_TIMEOUT_MS,
+    );
   });
 });

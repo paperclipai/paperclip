@@ -1,12 +1,11 @@
-import { and, asc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { executionWorkspaces, heartbeatRuns, issueRecoveryActions, issues, statusDecisions, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { persistActivity, publishActivity } from "../activity-log.js";
 import { issueService } from "../issues.js";
 import { readRemoteWorkspaceWriterHold, releaseSupersededRemoteWorkspaceWriter, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE } from "../remote-workspace-writer-hold.js";
-import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
-import { deliverPendingRecoveryWakes, type PendingRecoveryWake, type RehomeWakeup } from "./legacy-workspace-rehome.js";
+import { deliverPendingRecoveryWakes, invalidatePendingRecoveryWakeCache, type PendingRecoveryWake, type RehomeWakeup } from "./legacy-workspace-rehome.js";
 
 export const RELEASED_WORKSPACE_WRITER_SCHEMA = "paperclip.released-workspace-writer.v1";
 export const RELEASED_WORKSPACE_WRITER_OUTCOME = "workspace_writer_released_continued";
@@ -15,7 +14,8 @@ const BOARD_ESCALATION_POLICY = "board_escalation_no_takeover_v1";
 const PAGE_SIZE = 25;
 // A block set by the stranded escalation lands right after its failed run.
 const BLOCK_OWNERSHIP_SLACK_MS = 60_000;
-const WAKE: PendingRecoveryWake = { key: "releasedWorkspaceWriter", actorId: "released-workspace-writer", forceFreshSession: false };
+export const RELEASED_WRITER_RECOVERY_WAKE: PendingRecoveryWake = { key: "releasedWorkspaceWriter", actorId: "released-workspace-writer", forceFreshSession: false };
+const WAKE = RELEASED_WRITER_RECOVERY_WAKE;
 
 export const RELEASED_WORKSPACE_WRITER_NOTE = "This task could not start while an earlier run still held its workspace. "
   + "That workspace is free again, so Paperclip continues the task.";
@@ -37,8 +37,10 @@ export const RELEASED_WORKSPACE_WRITER_NOTE = "This task could not start while a
  * and idempotent: a resolved escalation is never revisited, and a failed guard
  * leaves the task as it is.
  */
+const UUID_PATTERN = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+
 export async function continueTasksAfterWorkspaceWriterReleased(db: Db, wake: RehomeWakeup | null,
-  scope: { companyId?: string; issueId?: string } = {}) {
+  scope: { companyId?: string; issueId?: string; skipPendingWakes?: boolean } = {}) {
   const continued: string[] = [];
   let cursor: string | null = null;
   for (;;) {
@@ -46,15 +48,28 @@ export async function continueTasksAfterWorkspaceWriterReleased(db: Db, wake: Re
       actionId: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId, issueId: issueRecoveryActions.sourceIssueId,
     }).from(issueRecoveryActions)
       .innerJoin(issues, and(eq(issues.companyId, issueRecoveryActions.companyId), eq(issues.id, issueRecoveryActions.sourceIssueId)))
+      .innerJoin(heartbeatRuns, and(
+        eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
+        eq(heartbeatRuns.id, sql`(case when (${issueRecoveryActions.evidence}->>'latestRunId') ~* ${UUID_PATTERN} then (${issueRecoveryActions.evidence}->>'latestRunId')::uuid end)`),
+      ))
       .where(and(
         scope.companyId ? eq(issueRecoveryActions.companyId, scope.companyId) : undefined,
         scope.issueId ? eq(issueRecoveryActions.sourceIssueId, scope.issueId) : undefined,
         cursor ? gt(issueRecoveryActions.id, cursor) : undefined,
-        eq(issueRecoveryActions.kind, STRANDED_KIND), inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        eq(issueRecoveryActions.kind, STRANDED_KIND), sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
+        eq(issueRecoveryActions.ownerType, "board"),
         sql`${issueRecoveryActions.evidence}->>'routingPolicy' = ${BOARD_ESCALATION_POLICY}`,
         sql`${issueRecoveryActions.evidence}->>'latestRunErrorCode' = 'setup_failed'`,
         eq(issues.status, "blocked"), isNull(issues.hiddenAt), isNull(issues.assigneeUserId),
-        sql`${issues.assigneeAgentId} is not null`, sql`${issues.executionWorkspaceId} is not null`,
+        isNotNull(issues.assigneeAgentId), isNotNull(issues.executionWorkspaceId),
+        isNotNull(issues.blockedTransitionAt),
+        eq(heartbeatRuns.agentId, issues.assigneeAgentId),
+        eq(heartbeatRuns.status, "failed"),
+        eq(heartbeatRuns.errorCode, "setup_failed"),
+        eq(heartbeatRuns.error, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE),
+        isNotNull(heartbeatRuns.finishedAt),
+        sql`${heartbeatRuns.resultJson}->'executionRecovery'->>'kind' = 'bootstrap'`,
+        sql`(${heartbeatRuns.resultJson}->'executionRecovery'->'providerWorkStarted') = 'false'::jsonb`,
       )).orderBy(asc(issueRecoveryActions.id)).limit(PAGE_SIZE);
     for (const candidate of candidates) {
       let settled: Awaited<ReturnType<typeof continueOne>>;
@@ -71,7 +86,7 @@ export async function continueTasksAfterWorkspaceWriterReleased(db: Db, wake: Re
     if (candidates.length < PAGE_SIZE) break;
     cursor = candidates.at(-1)!.actionId;
   }
-  const nextWakeRetryAt = wake ? await deliverPendingRecoveryWakes(db, wake, scope, WAKE) : null;
+  const nextWakeRetryAt = wake && !scope.skipPendingWakes ? await deliverPendingRecoveryWakes(db, wake, scope, WAKE) : null;
   return { continued, nextWakeRetryAt };
 }
 
@@ -127,6 +142,7 @@ async function continueOne(tx: Db, input: { actionId: string; companyId: string;
   }
   if (!authority || (await readRemoteWorkspaceWriterHold(tx, { companyId: input.companyId, authority })).kind !== "free") return null;
   const now = new Date();
+  invalidatePendingRecoveryWakeCache(input.companyId);
   await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: now, updatedAt: now,
     ownerType: "system", ownerAgentId: null, ownerUserId: null, returnOwnerAgentId: issue.assigneeAgentId,
     resolutionNote: RELEASED_WORKSPACE_WRITER_OUTCOME, nextAction: RELEASED_WORKSPACE_WRITER_NOTE, wakePolicy: null, monitorPolicy: null,
@@ -135,7 +151,6 @@ async function continueOne(tx: Db, input: { actionId: string; companyId: string;
   }).where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, action.id)));
   await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
     blockedOwnerNotifiedAt: null, updatedAt: now }).where(and(eq(issues.companyId, input.companyId), eq(issues.id, issue.id)));
-  await notifyStatusCardIssueChange(tx, input.companyId);
   const activity = await persistActivity(tx, { companyId: input.companyId, actorType: "system", actorId: WAKE.actorId,
     action: "issue.workspace_writer_released_continued", entityType: "issue", entityId: issue.id, runId: run.id,
     details: { recoveryActionId: action.id, status: "todo", note: RELEASED_WORKSPACE_WRITER_NOTE, _previous: { status: "blocked" } } });

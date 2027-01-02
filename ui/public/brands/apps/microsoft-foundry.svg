@@ -1,0 +1,18 @@
+<svg height="1em" style="flex:none;line-height:1" viewBox="0 0 24 24" width="1em" xmlns="http://www.w3.org/2000/svg">
+  <title>Microsoft Foundry</title>
+  <defs>
+    <linearGradient id="ms-foundry-grad-a" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0078D4" />
+      <stop offset="55%" stop-color="#28A8EA" />
+      <stop offset="100%" stop-color="#50E6FF" />
+    </linearGradient>
+    <linearGradient id="ms-foundry-grad-b" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#005BA1" />
+      <stop offset="100%" stop-color="#0078D4" />
+    </linearGradient>
+  </defs>
+  <path d="M12 2L3 7.1V16.9L12 22L21 16.9V7.1L12 2Z" fill="url(#ms-foundry-grad-b)" opacity="0.16" />
+  <path d="M12 2.6L4.2 7.05V16.95L12 21.4L19.8 16.95V7.05L12 2.6ZM12 5L17.6 8.2V15.8L12 19L6.4 15.8V8.2L12 5Z" fill="url(#ms-foundry-grad-a)" />
+  <path d="M12 7.2L15.8 9.4V14.6L12 16.8L8.2 14.6V9.4L12 7.2Z" fill="url(#ms-foundry-grad-b)" />
+  <path d="M12 7.2L15.8 9.4L12 11.6L8.2 9.4L12 7.2Z" fill="#50E6FF" />
+</svg>

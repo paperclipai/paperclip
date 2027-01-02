@@ -39,7 +39,8 @@ import { and, eq, gt, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-o
 import type { Db } from "@paperclipai/db";
 import { environmentService } from "./environments.js";
 import { adapterAuthSessions } from "@paperclipai/db";
-import type { AgentAdapterType } from "@paperclipai/shared";
+import { aiProviderForAdapterType, type AgentAdapterType } from "@paperclipai/shared";
+import { classifyServerConnectionError, emitConnectionError } from "./connector-telemetry.js";
 
 // The setup-token login flow supports only the `claude_local` adapter. The
 // unified `adapter_auth_sessions` table also holds the Codex device-login rows,
@@ -912,6 +913,18 @@ export class SetupTokenSessionService {
   async start(scope: SetupTokenSessionScope): Promise<{ sessionId: string; state: SetupTokenSessionState }> {
     const rate = this.rateLimiter.consume(`${scope.companyId}:${scope.ownerUserId}`);
     if (!rate.allowed) {
+      emitConnectionError({
+        companyId: scope.companyId,
+        userId: scope.ownerUserId,
+        connectorKind: "ai_model",
+        connectorKey: aiProviderForAdapterType(scope.adapterType),
+        adapterType: scope.adapterType,
+        authMethod: "setup_token",
+        stage: "start",
+        flow: "api",
+        errorCode: "rate_limited",
+        httpStatus: 429,
+      });
       throw new SetupTokenSessionError(429, SETUP_TOKEN_RATE_LIMITED);
     }
     // Reserve the capacity synchronously before the first `await`. This closes
@@ -919,7 +932,23 @@ export class SetupTokenSessionService {
     // and the factory creation all run after the reservation, so two concurrent
     // starts for one owner cannot both pass the cap. The service releases the
     // reservation on every early failure below and on the terminal cleanup.
-    const reservation = this.reserveCapacity(scope);
+    let reservation: CapReservation;
+    try {
+      reservation = this.reserveCapacity(scope);
+    } catch (error) {
+      emitConnectionError({
+        companyId: scope.companyId,
+        userId: scope.ownerUserId,
+        connectorKind: "ai_model",
+        connectorKey: aiProviderForAdapterType(scope.adapterType),
+        adapterType: scope.adapterType,
+        authMethod: "setup_token",
+        stage: "start",
+        flow: "api",
+        ...classifyServerConnectionError(error, "capacity_exceeded"),
+      });
+      throw error;
+    }
 
     const sessionId = this.generateSessionId();
     const deadline = this.now() + this.ttlMs;
@@ -931,6 +960,17 @@ export class SetupTokenSessionService {
       // The lease acquire failed before any durable state exists. Roll back the
       // reservation and rethrow the original error.
       this.releaseReservation(reservation);
+      emitConnectionError({
+        companyId: scope.companyId,
+        userId: scope.ownerUserId,
+        connectorKind: "ai_model",
+        connectorKey: aiProviderForAdapterType(scope.adapterType),
+        adapterType: scope.adapterType,
+        authMethod: "setup_token",
+        stage: "start",
+        flow: "api",
+        ...classifyServerConnectionError(error, "lease_acquire_failed"),
+      });
       throw error;
     }
 
@@ -952,6 +992,17 @@ export class SetupTokenSessionService {
       // Release the lease at once, roll back the reservation, and rethrow.
       await this.releaseLeaseSafely(lease);
       this.releaseReservation(reservation);
+      emitConnectionError({
+        companyId: scope.companyId,
+        userId: scope.ownerUserId,
+        connectorKind: "ai_model",
+        connectorKey: aiProviderForAdapterType(scope.adapterType),
+        adapterType: scope.adapterType,
+        authMethod: "setup_token",
+        stage: "start",
+        flow: "api",
+        ...classifyServerConnectionError(error, "session_record_failed"),
+      });
       throw error;
     }
 
@@ -997,6 +1048,18 @@ export class SetupTokenSessionService {
         })
         .catch(() => {});
       this.releaseReservation(reservation);
+      emitConnectionError({
+        companyId: scope.companyId,
+        userId: scope.ownerUserId,
+        connectorKind: "ai_model",
+        connectorKey: aiProviderForAdapterType(scope.adapterType),
+        adapterType: scope.adapterType,
+        authMethod: "setup_token",
+        stage: "start",
+        flow: "api",
+        errorCode: "setup_token_start_failed",
+        httpStatus: 503,
+      });
       throw new SetupTokenSessionError(503, SETUP_TOKEN_START_FAILED);
     }
 
@@ -1074,7 +1137,7 @@ export class SetupTokenSessionService {
         // rejects and rolls back both.
         await this.completeCredential({ scope: session.scope, sessionId: session.id, token });
       } catch {
-        await this.terminateLocked(session, "failed");
+        await this.terminateLocked(session, "failed", "storage_failed", "finalize");
         throw new SetupTokenSessionError(500, SETUP_TOKEN_STORAGE_FAILED);
       }
       // The transaction committed while the service held the lock, so a cancel or
@@ -1173,6 +1236,18 @@ export class SetupTokenSessionService {
   submitCode(sessionId: string, scope: SetupTokenSessionScope, code: string): { state: SetupTokenSessionState } {
     const session = this.resolveOwned(sessionId, scope);
     if (session.state !== "awaiting_code") {
+      emitConnectionError({
+        companyId: scope.companyId,
+        userId: scope.ownerUserId,
+        connectorKind: "ai_model",
+        connectorKey: aiProviderForAdapterType(scope.adapterType),
+        adapterType: scope.adapterType,
+        authMethod: "setup_token",
+        stage: "callback",
+        flow: "api",
+        errorCode: "submit_conflict",
+        httpStatus: 409,
+      });
       throw new SetupTokenSessionError(409, SETUP_TOKEN_SUBMIT_CONFLICT);
     }
     session.state = "submitting";
@@ -1331,11 +1406,29 @@ export class SetupTokenSessionService {
    * terminal API report the completed state after a successful write, rather than
    * erase it.
    */
-  private async terminateLocked(session: StoredSession, state: SetupTokenSessionState): Promise<void> {
+  private async terminateLocked(
+    session: StoredSession,
+    state: SetupTokenSessionState,
+    errorCodeOverride?: string,
+    stageOverride?: "start" | "callback" | "finalize",
+  ): Promise<void> {
     if (isTerminalSessionState(session.state)) return;
     const resolved: SetupTokenSessionState = session.secretStored ? "completed" : state;
     session.state = resolved;
     session.abort.abort();
+    if (resolved === "failed" || resolved === "timed_out") {
+      emitConnectionError({
+        companyId: session.scope.companyId,
+        userId: session.scope.ownerUserId,
+        connectorKind: "ai_model",
+        connectorKey: aiProviderForAdapterType(session.scope.adapterType),
+        adapterType: session.scope.adapterType,
+        authMethod: "setup_token",
+        stage: stageOverride ?? (session.loginUrl ? "callback" : "start"),
+        flow: "api",
+        errorCode: errorCodeOverride ?? (resolved === "timed_out" ? "timeout" : "setup_token_failed"),
+      });
+    }
     try {
       session.process.stop();
     } catch {

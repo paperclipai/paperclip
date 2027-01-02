@@ -78,7 +78,7 @@ export async function prepareApprovedToolReview(db: Db, input: {
         .where(and(eq(approvals.id, request.approvalId), eq(approvals.companyId, request.companyId)));
       if (!formal || formal.status === "rejected" || formal.status === "cancelled") {
         return fail("cancelled", "denied", "formal_approval_unavailable",
-          "Required formal board approval is unavailable or was declined; submit a new action for review.");
+          "Required formal approval is unavailable or was declined; submit a new action for review.");
       }
       // Human input has no deadline. The approval owner publishes a committed
       // resolution/cancellation to this queue; startup also rediscovers the row.

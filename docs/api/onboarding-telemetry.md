@@ -17,7 +17,7 @@ Requires an authenticated board session (`assertBoard`). When `companyId` is inc
 
 ### Request Body
 
-A strict discriminated union keyed by `event` (`onboardingTelemetryEventSchema` in `@paperclipai/shared`). All fields are constrained to enums, booleans, bounded integers, UUIDs (`companyId`), or lowercase safe slugs (`^[a-z0-9_-]{1,48}$`) — free-form text and secrets are rejected.
+A strict discriminated union keyed by `event` (`onboardingTelemetryEventSchema` in `@paperclipai/shared`). All fields are constrained to enums, booleans, bounded integers, UUIDs (`companyId`), optional ISO-8601 UTC timestamps (`occurredAt`, clamped within ±5 minutes of server time to preserve client-side ordering across concurrent requests), or lowercase safe slugs (`^[a-z0-9_-]{1,48}$`) — free-form text and secrets are rejected.
 
 Supported `event` values:
 
@@ -58,7 +58,7 @@ Example:
 
 | Status | Meaning |
 | --- | --- |
-| `204` | Event accepted. Sets header `X-Paperclip-Telemetry-Delivered: 1` when direct server-side PostHog delivery is active, or `0` when direct delivery is inactive (self-hosted installs, `PAPERCLIP_POSTHOG_DIRECT=0`, or missing `PAPERCLIP_POSTHOG_ENVIRONMENT`). |
+| `204` | Event accepted. Sets header `X-Paperclip-Telemetry-Delivered: 1` when an active server-side telemetry plugin subscriber (`telemetry.events.subscribe`) accepts the event, or `0` when server-side delivery is inactive or refused (for example self-hosted installs without a telemetry plugin, sleeping/unavailable plugin workers, or telemetry opted out). |
 | `400` | Validation error (unknown event name, disallowed extra property, or invalid slug/enum). |
 | `403` | Unauthenticated, non-board actor, or caller lacks access to `companyId`. |
 | `429` | Per-actor rate limit exceeded (default 120 events per 60 seconds). |
@@ -84,4 +84,4 @@ The browser events above depend on the wizard and on the browser. So Paperclip C
 | --- | --- | --- |
 | `chat.started` | The chat owner's first turn in a chat with an agent commits: their first message (from the app or the headless API), or their first answer to a question card such as the onboarding welcome card. It fires once per chat. Opening or preparing a chat, cancelled or skipped question cards (including a headless one-line skip), system or agent messages, other people's messages, and rolled-back writes emit nothing. | `surface`: `onboarding_chat` \| `agent_chat`; `agent_id` |
 
-Onboarding prepares the chat before the person clicks Launch, so chat creation is not used as the signal. `task.created` does not fire for chats, so `chat.started` is the server-side "chat started" step for activation funnels. The event goes only through direct PostHog delivery. Self-hosted installs and `PAPERCLIP_POSTHOG_DIRECT=0` emit nothing. The event uses the chat owner's user id as its distinct id, the same as the other server-side Cloud events.
+Onboarding prepares the chat before the person clicks Launch, so chat creation is not used as the signal. `task.created` does not fire for chats, so `chat.started` is the server-side "chat started" step for activation funnels. The event goes only through active server-side telemetry plugin subscribers (`telemetry.events.subscribe`). Installs without an active telemetry plugin emit nothing. The event uses the chat owner's user id as its distinct id, the same as the other server-side telemetry events.

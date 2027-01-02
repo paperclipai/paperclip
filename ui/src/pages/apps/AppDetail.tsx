@@ -12,7 +12,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { EmailConnectionAccess } from "@/components/EmailConnectionAccess";
 import { EmailConnectionInboxes } from "./chat/EmailEndpointSetup";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Check, Loader2, Pencil } from "lucide-react";
+import { ArrowLeft, Check, ExternalLink, Loader2, Pencil } from "lucide-react";
 import type {
   ToolConnection,
   ToolPolicy,
@@ -20,6 +20,7 @@ import type {
 } from "@paperclipai/shared";
 import {
   connectionDisplaySecondaryHint,
+  gitHubAppConfigureUrl,
   humanizeConnectionDisplayName,
   aiSubscriptionNeedsIsolatedLogin,
   isToolConnectionAttentionHealth as isAttentionHealthStatus,
@@ -29,6 +30,7 @@ import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useToast } from "@/context/ToastContext";
 import { queryKeys } from "@/lib/queryKeys";
+import { toolApplicationsQuery, toolCatalogQuery } from "@/lib/tools-queries";
 import { retryTransientOnly } from "@/lib/query-client";
 import { consumeSkillSourceReturn } from "@/lib/skill-source-connect-return";
 import { toolsApi } from "@/api/tools";
@@ -59,6 +61,7 @@ import {
   type AppGalleryDisplayEntry,
 } from "./app-definition-display";
 import { APP_TABS, appTabHref, isAppTabKey, type AppTabKey } from "./app-tabs";
+import { appGalleryPluginKey, appPluginHref } from "./app-plugin-routes";
 import { ConnectionProvenanceChip } from "./ConnectionProvenanceChip";
 import { IdentitiesSection } from "./app-detail/IdentitiesSection";
 import { PermissionsPanel } from "./app-detail/PermissionsPanel";
@@ -66,8 +69,8 @@ import { AgentConnectionAccess } from "./app-detail/AgentConnectionAccess";
 import { ConnectedAggregatorApps } from "./app-detail/ConnectedAggregatorApps";
 import { isAppAggregator } from "@paperclipai/shared/aggregator-apps";
 import { useConnectionPermissionSave } from "./app-detail/useConnectionPermissionSave";
-import { accessFrom, accessIncludingInstalls, askFirstCatalogIds, enabledCatalogIds, formattedExtraApprovalsByCatalogId } from "./app-detail/saved-permissions";
-import { actionPermissionMutation } from "./app-detail/action-permissions";
+import { accessFrom, accessIncludingInstalls, askFirstCatalogIds, connectionRequiresInstall, enabledCatalogIds, formattedExtraApprovalsByCatalogId } from "./app-detail/saved-permissions";
+import { actionPermissionMutation, quarantinedReviewMutation } from "./app-detail/action-permissions";
 import { RailwayAccessPanel } from "./app-detail/RailwayAccessPanel";
 import { ReviewPanel } from "./app-detail/ReviewPanel";
 import { AccessRetryBanner } from "./app-detail/AccessRetryBanner";
@@ -144,7 +147,13 @@ export { connectionAddress, connectionTransportLabel };
 
 export function AppDetail(props: { renderActions?: (connection: ToolConnection) => ReactNode; renderAgentSettings?: (connection: ToolConnection) => ReactNode; renderConnectionSettings?: (connection: ToolConnection) => ReactNode; onReconnect?: (connection: ToolConnection) => void } = {}) {
   const { connectionId = "" } = useParams<{ connectionId: string }>();
-  const connection = useQuery({ queryKey: queryKeys.tools.connection(connectionId), queryFn: ({ signal }) => toolsApi.getConnection(connectionId, { signal, fresh: true }), enabled: !!connectionId });
+  const connection = useQuery({
+    queryKey: queryKeys.tools.connection(connectionId),
+    queryFn: ({ signal }) => toolsApi.getConnection(connectionId, { signal, fresh: true }),
+    enabled: !!connectionId,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+  });
   const view = useQueryView(connection);
   if (connection.isPending || view.kind === "reconnecting") return <p role="status">Loading connection…</p>;
   if (view.kind === "error" && view.errorKind === "not_found") return <AppNotFound />;
@@ -179,46 +188,58 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     queryKey: queryKeys.tools.connection(connectionId),
     queryFn: ({ signal }) => toolsApi.getConnection(connectionId, { signal, fresh: true }),
     enabled: !!connectionId && !!activeTab,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const applicationsQuery = useQuery({
-    queryKey: queryKeys.tools.applications(selectedCompanyId ?? "__none__"),
-    queryFn: () => toolsApi.listApplications(selectedCompanyId!),
+    ...toolApplicationsQuery(selectedCompanyId ?? "__none__"),
     enabled: !!selectedCompanyId && !!activeTab,
   });
   const installsQuery = useQuery({
     queryKey: queryKeys.tools.connectionInstalls(connectionId),
     queryFn: ({ signal }) => toolsApi.getConnectionInstalls(connectionId, { signal, fresh: true }),
     enabled: !!connectionId && activeTab === "permissions",
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const galleryQuery = useQuery({
     queryKey: queryKeys.apps.gallery(selectedCompanyId ?? "__none__"),
     queryFn: () => toolsApi.listGallery(selectedCompanyId!),
     enabled: !!selectedCompanyId && !!activeTab,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const catalogQuery = useQuery({
-    queryKey: queryKeys.tools.catalog(connectionId),
-    queryFn: () => toolsApi.listCatalog(connectionId),
+    ...toolCatalogQuery(connectionId),
     enabled: !!connectionId && needsCatalog,
   });
   const profilesQuery = useQuery({
     queryKey: queryKeys.tools.connectionProfileConfiguration(selectedCompanyId ?? "__none__", connectionId),
     queryFn: ({ signal }) => toolsApi.listConnectionProfileConfiguration(connectionId, { signal, fresh: true }),
     enabled: !!selectedCompanyId && !!connectionId && (activeTab === "review" || activeTab === "permissions"),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const policiesQuery = useQuery({
     queryKey: queryKeys.tools.policies(selectedCompanyId ?? "__none__"),
     queryFn: ({ signal }) => toolsApi.listPolicies(selectedCompanyId!, { signal, fresh: true }),
     enabled: !!selectedCompanyId && (activeTab === "review" || activeTab === "permissions"),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const agentsQuery = useQuery({
     queryKey: queryKeys.agents.list(selectedCompanyId ?? "__none__"),
     queryFn: () => agentsApi.list(selectedCompanyId!),
     enabled: !!selectedCompanyId && activeTab === "permissions",
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const userDirectoryQuery = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(selectedCompanyId ?? "__none__"),
     queryFn: () => accessApi.listUserDirectory(selectedCompanyId!),
     enabled: !!selectedCompanyId && !!activeTab,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   // Identity grants drive reconnect authorization on every tab as well as the
   // Permissions controls. A personal reconnect belongs to one fixed user, so
@@ -228,6 +249,8 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     queryFn: ({ signal }) => toolsApi.listConnectionGrants(connectionId, { signal }),
     retry: retryTransientOnly(1),
     enabled: !!connectionId && !!activeTab,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const connectionView = useQueryView(connectionQuery);
   const installsView = useQueryView(installsQuery);
@@ -314,7 +337,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     ? connectionDisplayNameForOwner(connection, baseAppName, owner)
     : "App";
   // A connection made from the catalog belongs to a plugin page; anything else goes back to the marketplace.
-  const pluginHref = logoEntry ? `/apps/plugin/${encodeURIComponent(appDefinitionSlug(logoEntry))}` : null;
+  const pluginHref = logoEntry ? appPluginHref(appGalleryPluginKey(appDefinitionSlug(logoEntry))) : null;
   const successNoticeShownFor = useRef<string | null>(null);
 
   useEffect(() => {
@@ -378,7 +401,14 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     () => installStateFrom(installsQuery.data?.installs ?? connection?.installs),
     [connection?.installs, installsQuery.data?.installs],
   );
-  const savedAccess = useMemo(() => accessFrom(connection?.connectionPurpose === "ai" ? undefined : profile, install), [connection?.connectionPurpose, profile, install]);
+  const savedAccess = useMemo(
+    () => accessFrom(
+      connection?.connectionPurpose === "ai" ? undefined : profile,
+      install,
+      { requiresInstall: connectionRequiresInstall(connection, install) },
+    ),
+    [connection, profile, install],
+  );
   const enabledIds = permissionDraft?.enabled ?? savedEnabledIds;
   const askFirstIds = permissionDraft?.askFirst ?? savedAskFirstIds;
   const access = permissionDraft?.access ?? savedAccess;
@@ -833,10 +863,16 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   }, [apply, enabledIds, askFirstIds]);
 
   const reviewQuarantined = (allowedIds: string[]) => {
-    const quarantinedIds = new Set(quarantined.map((entry) => entry.id));
-    const nextEnabled = new Set([...enabledIds].filter((id) => !quarantinedIds.has(id)));
-    for (const id of allowedIds) nextEnabled.add(id);
-    apply({ enabled: nextEnabled, reviewed: quarantinedIds });
+    apply(quarantinedReviewMutation({
+      quarantined,
+      allowedIds,
+      enabledIds,
+      askFirstIds,
+      appSlug: brandKey,
+      methodKey: typeof connection?.config?.connectionMethodKey === "string"
+        ? connection.config.connectionMethodKey
+        : null,
+    }));
   };
 
   // Keep old bookmarks and OAuth return URLs working after Setup and Test were
@@ -1008,7 +1044,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
           else setRenaming(false);
         }}
       />
-      <ConnectionTabs connectionId={connectionId} active={activeTab} />
+      <ConnectionTabs connectionId={connectionId} reviewConnectionId={connection.id} active={activeTab} />
       </div>
       <div className={cn("flex flex-col gap-8", ANALYTICS_MASK_CLASS)}>
 
@@ -1314,67 +1350,82 @@ export function AppDetailHeader({
 }) {
   const unverifiedHost = unverifiedRemoteHost(connection);
   const hint = connectionDisplaySecondaryHint(connection);
+  const githubConfigureUrl = gitHubAppConfigureUrl(connection);
   return (
-    <header className="flex flex-wrap items-center gap-4">
-      <AppLogo
-        name={appName}
-        brandKey={brandKey}
-        logoUrl={appDefinitionLogoUrl(logoEntry)}
-        darkLogoUrl={appDefinitionDarkLogoUrl(logoEntry)}
-        allowRemoteFallback={allowRemoteLogo}
-        size={64}
-        className="rounded-2xl"
-      />
-      <div className="flex min-w-0 flex-1 flex-col gap-1">
-        {renaming ? (
-          <form
-            className="flex items-center gap-2"
-            onSubmit={(event) => {
-              event.preventDefault();
-              onRenameSubmit(nameDraft.trim());
-            }}
-          >
-            <Input
-              aria-label="App name"
-              value={nameDraft}
-              onChange={(event) => onNameDraftChange(event.target.value)}
-              className="h-9 w-64 text-lg font-semibold"
-              autoFocus
-            />
-            <Button type="submit" size="sm" disabled={renamePending || !nameDraft.trim()}>
-              {renamePending ? <Loader2 className="size-3.5 animate-spin" /> : "Save"}
-            </Button>
-            <Button type="button" size="sm" variant="ghost" onClick={onRenameCancel} disabled={renamePending}>
-              Cancel
-            </Button>
-          </form>
-        ) : (
-          <div className="flex min-w-0 items-center gap-1.5">
-            <h1 className={cn("truncate text-2xl leading-8 font-semibold tracking-tight text-foreground", ANALYTICS_MASK_CLASS)}>{appName}</h1>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              className="shrink-0 text-muted-foreground"
-              aria-label="Rename app"
-              disabled={!canRename}
-              onClick={onRenameStart}
+    <header className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+      <div className="flex min-w-0 flex-1 items-center gap-4">
+        <AppLogo
+          name={appName}
+          brandKey={brandKey}
+          logoUrl={appDefinitionLogoUrl(logoEntry)}
+          darkLogoUrl={appDefinitionDarkLogoUrl(logoEntry)}
+          allowRemoteFallback={allowRemoteLogo}
+          size={64}
+          className="shrink-0 rounded-2xl"
+        />
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          {renaming ? (
+            <form
+              className="flex items-center gap-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                onRenameSubmit(nameDraft.trim());
+              }}
             >
-              <Pencil aria-hidden />
-            </Button>
-          </div>
-        )}
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
-          <StatusBadge status={status} />
-          {connection.config?.provider !== "agentmail" && actionCount !== null && (
-            <span className="tabular-nums">
-              {actionCount} {actionCount === 1 ? "action" : "actions"} available
-            </span>
+              <Input
+                aria-label="App name"
+                value={nameDraft}
+                onChange={(event) => onNameDraftChange(event.target.value)}
+                className="h-9 w-64 text-lg font-semibold"
+                autoFocus
+              />
+              <Button type="submit" size="sm" disabled={renamePending || !nameDraft.trim()}>
+                {renamePending ? <Loader2 className="size-3.5 animate-spin" /> : "Save"}
+              </Button>
+              <Button type="button" size="sm" variant="ghost" onClick={onRenameCancel} disabled={renamePending}>
+                Cancel
+              </Button>
+            </form>
+          ) : (
+            <div className="flex min-w-0 items-center gap-1.5">
+              <h1 className={cn("truncate text-2xl leading-8 font-semibold tracking-tight text-foreground", ANALYTICS_MASK_CLASS)}>{appName}</h1>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className="shrink-0 text-muted-foreground"
+                aria-label="Rename app"
+                disabled={!canRename}
+                onClick={onRenameStart}
+              >
+                <Pencil aria-hidden />
+              </Button>
+            </div>
           )}
-          {hint ? <span>{hint}</span> : null}
-          {unverifiedHost ? <UnverifiedServerBadge host={unverifiedHost} /> : null}
-          <ConnectionProvenanceChip connection={connection} />
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
+            <StatusBadge status={status} />
+            {connection.config?.provider !== "agentmail" && actionCount !== null && (
+              <span className="tabular-nums">
+                {actionCount} {actionCount === 1 ? "action" : "actions"} available
+              </span>
+            )}
+            {hint ? <span>{hint}</span> : null}
+            {unverifiedHost ? <UnverifiedServerBadge host={unverifiedHost} /> : null}
+            <ConnectionProvenanceChip connection={connection} />
+          </div>
         </div>
       </div>
+      {githubConfigureUrl ? (
+        <Button asChild variant="outline" size="sm" className="shrink-0 self-start sm:self-center">
+          <a
+            href={githubConfigureUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Configure on GitHub
+            <ExternalLink className="size-3.5" aria-hidden="true" />
+          </a>
+        </Button>
+      ) : null}
     </header>
   );
 }
@@ -1392,13 +1443,23 @@ export function ConnectionBackLink({ label, href }: { label: string; href: strin
 }
 
 /** Permissions and Review for one connection, with how many requests and new actions are waiting. */
-function ConnectionTabs({ connectionId, active }: { connectionId: string; active: AppTabKey }) {
+function ConnectionTabs({
+  connectionId,
+  reviewConnectionId,
+  active,
+}: {
+  connectionId: string;
+  reviewConnectionId: string;
+  active: AppTabKey;
+}) {
   const { selectedCompanyId } = useCompany();
   const counts = useQuery({
-    queryKey: queryKeys.apps.connectionReviewCounts(selectedCompanyId ?? "__none__", connectionId),
-    queryFn: () => toolsApi.getConnectionReviewCounts(connectionId),
-    enabled: !!selectedCompanyId && !!connectionId,
+    queryKey: queryKeys.apps.connectionReviewCounts(selectedCompanyId ?? "__none__", reviewConnectionId),
+    queryFn: () => toolsApi.getConnectionReviewCounts(reviewConnectionId),
+    enabled: !!selectedCompanyId && !!reviewConnectionId,
     refetchInterval: 30_000,
+    staleTime: 15_000,
+    refetchOnWindowFocus: false,
   });
   const waiting = (counts.data?.pendingActionRequestCount ?? 0) + ((counts.data?.quarantinedCatalogEntryCount ?? 0) > 0 ? 1 : 0);
   return (

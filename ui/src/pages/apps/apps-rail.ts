@@ -1,3 +1,20 @@
+const CHAT_DETAIL_PATH_RE = /\/apps\/chat\/([^/]+)(?:\/(?:settings|access|conversations|activity)|\/reviews(?:\/[^/]+)?)?\/?$/;
+
+export function isChatConnectPath(pathname: string): boolean {
+  return pathname.replace(/\/+$/, "").endsWith("/apps/chat/connect");
+}
+
+export function appsRouteHasMobileNav(pathname: string, hasDeveloperTabs: boolean): boolean {
+  if (isChatConnectPath(pathname)) return false;
+  if (CHAT_DETAIL_PATH_RE.test(pathname)) return true;
+  return hasDeveloperTabs;
+}
+
+/** Whether any developer tabs are currently switched on for this instance. */
+export function hasAppsDeveloperTabs(): boolean {
+  return false;
+}
+
 /**
  * Whether an Apps-area route keeps a second rail beside the main navigation.
  * The marketplace pages (browse, a plugin, Review) carry their own header and
