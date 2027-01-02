@@ -15,6 +15,7 @@ import { companyUserDirectoryQueryOptions } from "../lib/companyUserDirectoryQue
 import { heartbeatsApi } from "../api/heartbeats";
 import { issuesApi } from "../api/issues";
 import { agentsApi } from "../api/agents";
+import { pluginsApi } from "../api/plugins";
 import { buildCompanyUserProfileMap } from "../lib/company-members";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
@@ -342,6 +343,17 @@ export function Dashboard() {
   const { data: activity, dataUpdatedAt: activityUpdatedAt } = activityQuery;
   const activityView = useQueryView(activityQuery);
   usePublishSharedQueryData(sharedActivity, activity, activityUpdatedAt);
+
+  const { data: plugins, isError: pluginsError } = useQuery({
+    queryKey: queryKeys.plugins.all,
+    queryFn: () => pluginsApi.list(),
+    enabled: !!selectedCompanyId && !!activity?.some((event) => event.actorType === "plugin"),
+  });
+
+  const pluginNameMap = useMemo(
+    () => new Map(pluginsError ? [] : (plugins ?? []).map((plugin) => [plugin.id, plugin.manifestJson.displayName])),
+    [plugins, pluginsError],
+  );
 
   const { data: issues } = useQuery({
     queryKey: queryKeys.issues.listIndex(selectedCompanyId!),
@@ -757,13 +769,14 @@ export function Dashboard() {
                 </Card>
               ) : (
                 <Card className="@container block py-0 divide-y divide-border overflow-hidden">
-                  {designSandbox && !uiRefresh ? <ActivityList events={recentActivity} agentMap={agentMap} userProfileMap={userProfileMap} entityNameMap={entityNameMap} entityTitleMap={entityTitleMap} rowClassName={event => animatedActivityIds.has(event.id) ? "activity-row-enter" : undefined} /> : recentActivity.map((event) => (
+                  {designSandbox && !uiRefresh ? <ActivityList events={recentActivity} agentMap={agentMap} userProfileMap={userProfileMap} pluginNameMap={pluginNameMap} entityNameMap={entityNameMap} entityTitleMap={entityTitleMap} rowClassName={event => animatedActivityIds.has(event.id) ? "activity-row-enter" : undefined} /> : recentActivity.map((event) => (
                     <ActivityRow
                       key={event.id}
                       appearance={uiRefresh ? "dashboard" : "default"}
                       event={event}
                       agentMap={agentMap}
                       userProfileMap={userProfileMap}
+                      pluginNameMap={pluginNameMap}
                       entityNameMap={entityNameMap}
                       entityTitleMap={entityTitleMap}
                       className={animatedActivityIds.has(event.id) ? "activity-row-enter" : undefined}
