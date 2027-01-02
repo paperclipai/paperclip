@@ -45,10 +45,12 @@ import { WORKSPACE_VALIDATION_FAILURE_CODE } from "./workspaces.js";
 import { boundHeartbeatRunEventPayloadForStorage } from "./run-log.js";
 import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace-restore-recovery.js";
 import { preserveWorkspaceRestoreRecoveryMetadata } from "../workspace-restore-recovery-state.js";
+import { sameBudgetEnforcementSql } from "./budget-cancellation.js";
 import { pendingNativeWorkspaceFinalizationCondition } from "../native-runtime/native-workspace-finalization-state.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import {
   nativeRetryCancellationCommitCondition,
+  nativeRunStopIntentSql,
   rethrowNativeCancellationLockConflict,
 } from "../native-runtime/native-cancellation-request.js";
 import { cancellationResultJson, readRunCancellation } from "../run-cancellation.js";
@@ -675,16 +677,6 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
-function nativeRunStopIntentSql() {
-  return sql`(${heartbeatRuns.runtimeMode} = 'native'
-    and ${heartbeatRuns.resultJson}->'nativeCancellation'->>'schema' = 'paperclip.native-cancellation.v1'
-    and ${heartbeatRuns.resultJson}->'nativeCancellation'->>'scope' = 'run'
-    and ${heartbeatRuns.resultJson}->'nativeCancellation'->>'reasonCode' = 'cancellation_run_only'
-    and ${heartbeatRuns.resultJson}->'nativeCancellation'->>'runId' = ${heartbeatRuns.id}::text
-    and ${heartbeatRuns.resultJson}->'nativeCancellation'->>'companyId' = ${heartbeatRuns.companyId}::text
-    and ${heartbeatRuns.resultJson}->'nativeCancellation'->>'issueId' = ${heartbeatRuns.nativeIssueId}::text)`;
-}
-
 function recordedResumeStopSql() {
   const result = heartbeatRuns.resultJson;
   return sql<boolean>`coalesce(${heartbeatRuns.runtimeMode} = 'native' and (
@@ -706,11 +698,9 @@ function currentNativeStopFieldsSql() {
 
 function cancelledNativeResultSql(incoming: Record<string, unknown>) {
   const startup = sql`${heartbeatRuns.resultJson}->'startupCancellation'`;
-  const budget = sql`${startup}->'budgetEnforcement'`;
   const delivery = parseObject(parseObject(incoming.startupCancellation).budgetEnforcement);
   const deliveredAt = readNonEmptyString(delivery.deliveredAt);
-  const currentStartup = deliveredAt ? sql`case when jsonb_typeof(${budget}) = 'object' and ${budget}->>'deliveredAt' is null
-      and (${budget}) - 'lastAttemptAt' = ${JSON.stringify(delivery)}::jsonb - 'lastAttemptAt' - 'deliveredAt'
+  const currentStartup = deliveredAt ? sql`case when ${sameBudgetEnforcementSql(delivery)}
       then jsonb_set(${startup}, '{budgetEnforcement,deliveredAt}', to_jsonb(${deliveredAt}::text))
       else ${startup} end` : startup;
   return sql`${preserveWorkspaceRestoreRecoveryMetadataSql(incoming, true)}
