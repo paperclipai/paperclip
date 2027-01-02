@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { HttpError } from "../errors.js";
+import { findRepositoryCatalogUnavailableError } from "../services/repository-catalog-unavailable-error.js";
 import { loadGitHubGrantMetadata } from "../services/tool-access.js";
 
 function json(value: unknown, next = false): Response {
@@ -169,5 +171,68 @@ describe("GitHub grant metadata", () => {
       details: { code: "github_bad_response" },
     });
     expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["fetch_failed", new TypeError("fetch failed ghu_secret")],
+    ["timeout", new DOMException("timed out ghu_secret", "TimeoutError")],
+    ["ECONNRESET", new TypeError("fetch failed", { cause: Object.assign(new Error("reset ghu_secret"), { code: "ECONNRESET" }) })],
+  ])("classifies no-response %s rejection as catalog unavailable without leaking secrets", async (failureCode, error) => {
+    const request = vi.fn<typeof fetch>().mockRejectedValueOnce(error);
+    const thrown = await loadGitHubGrantMetadata("ghu_secret", request).catch((err) => err);
+    expect(thrown).toMatchObject({
+      status: 422,
+      message: "GitHub could not verify this account's installation access",
+      details: { code: "github_access_check_failed" },
+    });
+    expect(findRepositoryCatalogUnavailableError(thrown)).toMatchObject({
+      code: "repository_catalog_unavailable",
+      failureCode,
+    });
+    expect(String(thrown?.message)).not.toContain("ghu_secret");
+  });
+
+  it("classifies response body timeout as catalog unavailable and malformed JSON as bad response", async () => {
+    const timeoutResponse = {
+      ok: true,
+      headers: new Headers(),
+      json: vi.fn().mockRejectedValueOnce(new DOMException("body timeout ghu_secret", "TimeoutError")),
+    } as unknown as Response;
+    const timeoutError = await loadGitHubGrantMetadata("ghu_secret", vi.fn<typeof fetch>().mockResolvedValueOnce(timeoutResponse)).catch((err) => err);
+    expect(timeoutError).toMatchObject({
+      status: 422,
+      details: { code: "github_access_check_failed" },
+    });
+    expect(findRepositoryCatalogUnavailableError(timeoutError)).toMatchObject({
+      code: "repository_catalog_unavailable",
+      failureCode: "timeout",
+    });
+
+    const malformedResponse = new Response("{not-json", { status: 200, headers: { "content-type": "application/json" } });
+    const badJsonError = await loadGitHubGrantMetadata("ghu_secret", vi.fn<typeof fetch>().mockResolvedValueOnce(malformedResponse)).catch((err) => err);
+    expect(badJsonError).toMatchObject({
+      status: 422,
+      message: "GitHub returned invalid account metadata",
+      details: { code: "github_bad_response" },
+    });
+    expect(findRepositoryCatalogUnavailableError(badJsonError)).toBeNull();
+  });
+
+  it("rejects invalid access token headers without calling fetch, wrapping, or leaking secrets", async () => {
+    const request = vi.fn<typeof fetch>();
+    const thrown = await loadGitHubGrantMetadata(
+      "ghp_secret\r\nX-Injected: 1",
+      request,
+    ).catch((err) => err);
+
+    expect(request).not.toHaveBeenCalled();
+    expect(thrown).toBeInstanceOf(HttpError);
+    expect(thrown).toMatchObject({
+      status: 422,
+      details: { code: "oauth_reauthorization_required" },
+    });
+    expect(findRepositoryCatalogUnavailableError(thrown)).toBeNull();
+    expect(thrown.cause).toBeUndefined();
+    expect(String(thrown.message)).not.toContain("ghp_secret");
   });
 });

@@ -1,7 +1,10 @@
 import { providerRetryAt } from "../provider-retry-after.js";
 import { randomUUID } from "node:crypto";
 import { unprocessable } from "../../errors.js";
-import { readGitHubRepositoryCatalogFailure } from "./github-repository-catalog-failure.js";
+import {
+  createGitHubRepositoryCatalogTransportFailure,
+  readGitHubRepositoryCatalogFailure,
+} from "./github-repository-catalog-failure.js";
 
 const MAX_INSTALLATION_FETCH_CONCURRENCY = 4;
 
@@ -54,19 +57,32 @@ export async function loadGitHubTokenRepositories(
     ownerType?: "personal" | "organization";
     private?: boolean;
   }> = [];
-  for (let page = 1; ; page += 1) {
-    const response = await request(
-      `https://api.github.com/user/repos?per_page=100&page=${page}`,
-      {
-        headers: {
-          ...headers,
-          accept: "application/vnd.github+json",
-          "user-agent": "Paperclip",
-          "x-github-api-version": "2022-11-28",
-        },
-        signal: AbortSignal.timeout(15_000),
-      },
+  const requestHeaders = {
+    ...headers,
+    accept: "application/vnd.github+json",
+    "user-agent": "Paperclip",
+    "x-github-api-version": "2022-11-28",
+  };
+  try {
+    new Headers(requestHeaders);
+  } catch {
+    throw unprocessable(
+      "Could not load GitHub repositories. Reconnect GitHub and try again.",
     );
+  }
+  for (let page = 1; ; page += 1) {
+    let response: Response;
+    try {
+      response = await request(
+        `https://api.github.com/user/repos?per_page=100&page=${page}`,
+        {
+          headers: requestHeaders,
+          signal: AbortSignal.timeout(15_000),
+        },
+      );
+    } catch (error) {
+      throw createGitHubRepositoryCatalogTransportFailure(error);
+    }
     if (!response.ok) {
       const unavailable = readGitHubRepositoryCatalogFailure(response);
       if (unavailable) throw unavailable;
@@ -74,7 +90,15 @@ export async function loadGitHubTokenRepositories(
         "Could not load GitHub repositories. Reconnect GitHub and try again.",
       );
     }
-    const rows: unknown = await response.json();
+    let rows: unknown;
+    try {
+      rows = await response.json();
+    } catch (error) {
+      if (error instanceof SyntaxError) {
+        throw unprocessable("GitHub returned invalid repositories");
+      }
+      throw createGitHubRepositoryCatalogTransportFailure(error);
+    }
     if (!Array.isArray(rows))
       throw unprocessable("GitHub returned invalid repositories");
     for (const row of rows) {
@@ -131,20 +155,40 @@ export async function loadGitHubGrantMetadata(
 }> {
   let resolvedAppSlug = appSlug;
   const accessRefreshStartedAt = new Date().toISOString();
+  const requestHeaders = {
+    accept: "application/vnd.github+json",
+    authorization: `Bearer ${accessToken}`,
+    "user-agent": "Paperclip",
+    "x-github-api-version": "2022-11-28",
+  };
+  try {
+    new Headers(requestHeaders);
+  } catch {
+    throw unprocessable(
+      "GitHub could not verify this account's installation access",
+      { code: "oauth_reauthorization_required" },
+    );
+  }
   const github = async (
     path: string,
     signal?: AbortSignal,
   ): Promise<{ data: Record<string, unknown>; hasNext: boolean }> => {
     const timeoutSignal = AbortSignal.timeout(15_000);
-    const response = await request(`https://api.github.com${path}`, {
-      headers: {
-        accept: "application/vnd.github+json",
-        authorization: `Bearer ${accessToken}`,
-        "user-agent": "Paperclip",
-        "x-github-api-version": "2022-11-28",
-      },
-      signal: signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal,
-    });
+    let response: Response;
+    try {
+      response = await request(`https://api.github.com${path}`, {
+        headers: requestHeaders,
+        signal: signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal,
+      });
+    } catch (error) {
+      if (signal?.aborted && !timeoutSignal.aborted) throw error;
+      const failure = unprocessable(
+        "GitHub could not verify this account's installation access",
+        { code: "github_access_check_failed" },
+      );
+      failure.cause = createGitHubRepositoryCatalogTransportFailure(error);
+      throw failure;
+    }
     if (!response.ok) {
       const unavailable = readGitHubRepositoryCatalogFailure(response);
       const failure = unprocessable(
@@ -160,7 +204,23 @@ export async function loadGitHubGrantMetadata(
       if (unavailable) failure.cause = unavailable;
       throw failure;
     }
-    const value = (await response.json()) as unknown;
+    let value: unknown;
+    try {
+      value = await response.json();
+    } catch (error) {
+      if (signal?.aborted && !timeoutSignal.aborted) throw error;
+      if (error instanceof SyntaxError) {
+        throw unprocessable("GitHub returned invalid account metadata", {
+          code: "github_bad_response",
+        });
+      }
+      const failure = unprocessable(
+        "GitHub could not verify this account's installation access",
+        { code: "github_access_check_failed" },
+      );
+      failure.cause = createGitHubRepositoryCatalogTransportFailure(error);
+      throw failure;
+    }
     if (!recordValue(value))
       throw unprocessable("GitHub returned invalid account metadata", {
         code: "github_bad_response",

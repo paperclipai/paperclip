@@ -8,6 +8,10 @@ describe("task repository acquisition authority", () => {
     expect(resolveTaskRepository({ kind: "catalog", id: "123" }, [repository])).toMatchObject({ catalogRepositoryId: "123" });
     expect(() => resolveTaskRepository({ kind: "catalog", id: "123" }, [])).toThrow(/no longer available/);
     expect(() => resolveTaskRepository({ kind: "catalog", id: "other-company-repo" }, [repository])).toThrow(/no longer available/);
+    expect(() => resolveTaskRepository({ kind: "catalog", id: "123" }, [], { failedConnectionCount: 0 })).toThrow(/no longer available/);
+    expect(() => resolveTaskRepository({ kind: "catalog", id: "123" }, [], { failedConnectionCount: 1 })).toThrow(/Could not load the repository catalog/);
+    expect(() => resolveTaskRepository({ kind: "catalog", id: "123" }, [], { failedConnectionCount: 1 })).not.toThrow(/no longer available/);
+    expect(resolveTaskRepository({ kind: "catalog", id: "123" }, [repository], { failedConnectionCount: 1 })).toMatchObject({ catalogRepositoryId: "123" });
   });
   it("normalizes HTTPS URLs and never accepts credentials, alternate hosts, or shell paths", () => {
     expect(resolveTaskRepository({ kind: "url", url: "https://github.com/team/source.git" }, [repository])).toMatchObject({ catalogRepositoryId: "123", repositoryIdentity: repository.url });
