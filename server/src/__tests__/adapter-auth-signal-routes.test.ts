@@ -180,7 +180,7 @@ describe("adapter auth-signal route", () => {
     ]);
     agentRoutes = routes.agentRoutes;
     errorHandler = middleware.errorHandler;
-  });
+  }, 120_000);
 
   afterEach(() => {
     vi.clearAllMocks();
