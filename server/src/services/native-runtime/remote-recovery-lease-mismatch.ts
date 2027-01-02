@@ -28,6 +28,7 @@ export type RemoteRecoveryLeaseMismatchField =
   | "provider"
   | "provider_lease_id"
   | "remote_cwd"
+  | "workspace_sentinel"
   | "plugin_task"
   | "target"
   | "replacement_sandbox"
