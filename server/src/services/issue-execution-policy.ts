@@ -53,6 +53,7 @@ type TransitionInput = {
   commentBody?: string | null;
   reviewRequest?: IssueExecutionState["reviewRequest"] | null;
   monitorExplicitlyUpdated?: boolean;
+  forbidActorStageReselection?: boolean;
 };
 
 type TransitionResult = {
@@ -502,6 +503,20 @@ function stageHasParticipant(stage: IssueExecutionStage, participant: IssueExecu
   return stage.participants.some((candidate) => principalsEqual(candidate, participant));
 }
 
+export function stagesNewlyNamingAgent(
+  previous: IssueExecutionPolicy | null,
+  next: IssueExecutionPolicy | null,
+  agentId: string,
+): IssueExecutionStage[] {
+  if (!next) return [];
+  const self: IssueExecutionStagePrincipal = { type: "agent", agentId, userId: null };
+  return next.stages.filter((stage) => {
+    if (!stageHasParticipant(stage, self)) return false;
+    const before = previous ? findStageById(previous, stage.id) : null;
+    return !before || !stageHasParticipant(before, self);
+  });
+}
+
 function patchForPrincipal(principal: IssueExecutionStagePrincipal | null) {
   if (!principal) {
     return { assigneeAgentId: null, assigneeUserId: null };
@@ -836,6 +851,12 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           returnAssignee: existingState?.returnAssignee ?? null,
         });
         return { patch };
+      }
+      if (input.forbidActorStageReselection && actor?.type === "agent" && principalsEqual(participant, actor)) {
+        throw unprocessable(
+          `An agent cannot take over a pending ${activeStage.type} stage. ` +
+            "Keep the current participant in the stage, or ask the board to reassign it.",
+        );
       }
 
       buildPendingStagePatch({

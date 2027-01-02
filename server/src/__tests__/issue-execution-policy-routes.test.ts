@@ -1725,6 +1725,120 @@ describe("issue execution policy routes", () => {
     );
   });
 
+  describe("agents that name themselves in an execution stage", () => {
+    const issueId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const stageId = "11111111-1111-4111-8111-111111111111";
+    const requesterId = "33333333-3333-4333-8333-333333333333";
+    const reviewerId = "22222222-2222-4222-8222-222222222222";
+    const authorId = "44444444-4444-4444-8444-444444444444";
+    const otherReviewerId = "66666666-6666-4666-8666-666666666666";
+    const reviewBy = (...agentIds: string[]) => ({
+      stages: [{ id: stageId, type: "review", participants: agentIds.map((agentId) => ({ type: "agent", agentId })) }],
+    });
+
+    const serveIssue = (overrides: Record<string, unknown> = {}) => {
+      const issue = {
+        id: issueId,
+        companyId: "company-1",
+        status: "todo",
+        assigneeAgentId: authorId,
+        assigneeUserId: null,
+        createdByUserId: "local-board",
+        createdByAgentId: null,
+        identifier: "PAP-1011",
+        title: "Stage participants",
+        executionPolicy: null,
+        executionState: null,
+        ...overrides,
+      };
+      mockIssueService.getById.mockResolvedValue(issue);
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+        ...issue,
+        ...patch,
+        updatedAt: new Date(),
+      }));
+    };
+    const servePendingReview = (participants = [reviewerId], overrides: Record<string, unknown> = {}) =>
+      serveIssue({
+        status: "in_review",
+        assigneeAgentId: reviewerId,
+        executionPolicy: normalizeIssueExecutionPolicy(reviewBy(...participants)),
+        executionState: {
+          status: "pending",
+          currentStageId: stageId,
+          currentStageIndex: 0,
+          currentStageType: "review",
+          currentParticipant: { type: "agent", agentId: reviewerId },
+          returnAssignee: { type: "agent", agentId: authorId },
+          completedStageIds: [],
+          lastDecisionId: null,
+          lastDecisionOutcome: null,
+        },
+        ...overrides,
+      });
+    const patchAsRequester = async (body: Record<string, unknown>) =>
+      request(await createApp(assigneeAgentActor)).patch(`/api/issues/${issueId}`).send(body);
+
+    it.each([
+      ["replaces the pending reviewer with itself", () => servePendingReview(), { executionPolicy: reviewBy(requesterId) }],
+      ["adds itself next to the pending reviewer", () => servePendingReview(), { executionPolicy: reviewBy(reviewerId, requesterId) }],
+      ["adds itself to a task without a policy", () => serveIssue(), { executionPolicy: reviewBy(requesterId) }],
+      [
+        "submits a task for its own review",
+        () => serveIssue(),
+        { status: "in_review", executionPolicy: reviewBy(requesterId) },
+      ],
+    ])("refuses an agent that %s", async (_label, serve, body) => {
+      serve();
+      const res = await patchAsRequester(body);
+      expect(res.status).toBe(403);
+      expect(res.body.code).toBe("execution_stage_self_participation");
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["a participant", () => servePendingReview([reviewerId, requesterId])],
+      ["the creator", () => servePendingReview([reviewerId], { createdByUserId: null, createdByAgentId: requesterId })],
+    ])("refuses %s that removes the current reviewer to take over a pending stage", async (_label, serve) => {
+      serve();
+      const res = await patchAsRequester({ executionPolicy: reviewBy(requesterId) });
+      expect(res.status).toBe(422);
+      expect(res.body.error).toContain("cannot take over a pending review stage");
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("lets an agent route a pending stage to a different agent", async () => {
+      servePendingReview();
+      const res = await patchAsRequester({ executionPolicy: reviewBy(otherReviewerId) });
+      expect(res.status).toBe(200);
+      expect(mockIssueService.update.mock.calls[0]?.[1]).toMatchObject({
+        assigneeAgentId: otherReviewerId,
+        executionState: { status: "pending", currentParticipant: { agentId: otherReviewerId } },
+      });
+    });
+
+    it("lets the creator of a task name itself to review the work of another agent", async () => {
+      serveIssue({ createdByUserId: null, createdByAgentId: requesterId });
+      const res = await patchAsRequester({ executionPolicy: reviewBy(requesterId) });
+      expect(res.status).toBe(200);
+    });
+
+    it("lets a participant send its unchanged stage again", async () => {
+      servePendingReview([reviewerId, requesterId]);
+      const res = await patchAsRequester({ executionPolicy: reviewBy(reviewerId, requesterId) });
+      expect(res.status).toBe(200);
+    });
+
+    it("lets a board user name any agent", async () => {
+      servePendingReview();
+      const res = await request(await createApp())
+        .patch(`/api/issues/${issueId}`)
+        .send({ executionPolicy: reviewBy(requesterId) });
+      expect(res.status).toBe(200);
+      expect(mockIssueService.update.mock.calls[0]?.[1]).toMatchObject({ assigneeAgentId: requesterId });
+    });
+  });
+
   describe("expectedExecutionStageId stage fencing on PATCH /issues/:id", () => {
     const stage1Id = "11111111-1111-4111-8111-111111111111";
     const stage2Id = "22222222-2222-4222-8222-222222222222";
