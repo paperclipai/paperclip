@@ -8,7 +8,8 @@ const maxCachedSessions = 32;
 const cacheLifetimeMs = 30 * 60 * 1000;
 const maxEntries = 8192;
 type Rollout = { directories: string[]; name: string };
-type CacheEntry = Rollout & { bytes: Buffer; timer: ReturnType<typeof setTimeout> };
+type CacheEntry = Rollout & { bytes: Buffer; timer: ReturnType<typeof setTimeout>; startupClaim?: symbol };
+export type ManagedCodexRolloutClaim = { consume: () => void; release: () => void };
 
 async function findRollout(home: string, id: string): Promise<Rollout | undefined> {
   let remaining = maxEntries;
@@ -76,21 +77,40 @@ export function createManagedCodexRolloutCache() {
         await handle.close();
       }
     },
-    async takeAndRestore(home: string, scope: string, id: string): Promise<boolean> {
+    async restoreForStartup(home: string, scope: string, id: string): Promise<ManagedCodexRolloutClaim | undefined> {
       const key = `${scope}:${id}`;
       const entry = entries.get(key);
-      if (!entry) return false;
-      remove(key);
-      let destination = home;
-      for (const component of entry.directories) {
-        destination = path.join(destination, component);
-        await mkdir(destination, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
-          if (error.code !== "EEXIST") throw error;
-        });
-        if (!(await lstat(destination)).isDirectory()) return false;
+      if (!entry || entry.startupClaim) return;
+      // Keep the original in the bounded cache with its existing expiry, but
+      // do not let an overlapping run restore the same snapshot.
+      const token = entry.startupClaim = Symbol();
+      const consume = () => {
+        if (entries.get(key)?.startupClaim === token) remove(key);
+      };
+      try {
+        let destination = home;
+        for (const component of entry.directories) {
+          destination = path.join(destination, component);
+          await mkdir(destination, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== "EEXIST") throw error;
+          });
+          if (!(await lstat(destination)).isDirectory()) {
+            consume();
+            return;
+          }
+        }
+        await writeFile(path.join(destination, entry.name), entry.bytes, { flag: "wx", mode: 0o600 });
+      } catch (error) {
+        consume();
+        throw error;
       }
-      await writeFile(path.join(destination, entry.name), entry.bytes, { flag: "wx", mode: 0o600 });
-      return true;
+      return {
+        consume,
+        release: () => {
+          const current = entries.get(key);
+          if (current?.startupClaim === token) delete current.startupClaim;
+        },
+      };
     },
   };
 }

@@ -5,7 +5,7 @@ import { assertHostProcessAllowed, hostProcessesRestricted, serverEnvironmentFor
 import { createWorkspaceRestoreTeardown } from "../workspace-restore-teardown.js";
 import { isOpenRouterUrl, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
 import { prepareAcpxCodexObservabilityHome } from "../codex-observability-home.js";
-import { createManagedCodexRolloutCache } from "./codex-rollout-cache.js";
+import { createManagedCodexRolloutCache, type ManagedCodexRolloutClaim } from "./codex-rollout-cache.js";
 import { codexShellEnvironmentKeys } from "../codex-shell-environment.js";
 import { applyObservabilityEnvironment } from "../agent-observability.js";
 import { cancellableSandboxStartup } from "./startup-cancellation.js";
@@ -4426,6 +4426,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
     // null on the host lane (no staging) and on a build failure (where
     // `buildRuntime` already released its own partial lease).
     let releaseStagingLease: (() => void) | null = null;
+    let managedRolloutClaim: ManagedCodexRolloutClaim | undefined;
     let stopTimer: ReturnType<typeof setTimeout> | undefined;
     let removeStopListener: (() => void) | undefined;
     // Unregisters the sandbox duplex bridge's loss listener (below, in
@@ -4735,8 +4736,11 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         const identityMatches = isCompatibleSession(previousParams, prepared);
         const priorSessionId = identityMatches ? asString(previousParams.acpSessionId, "") || undefined : undefined;
         const managedRollout = prepared.managedCodexRollout;
-        const restored = !managedRollout || Boolean(priorSessionId && await managedCodexRollouts
-          .takeAndRestore(managedRollout.home, managedRollout.scope, priorSessionId).catch(() => false));
+        if (managedRollout && priorSessionId) {
+          managedRolloutClaim = await managedCodexRollouts
+            .restoreForStartup(managedRollout.home, managedRollout.scope, priorSessionId).catch(() => undefined);
+        }
+        const restored = !managedRollout || Boolean(managedRolloutClaim);
         managedCodexRolloutMissing = Boolean(priorSessionId && !restored);
         const canResume = identityMatches && restored;
         const resumeSessionId = canResume ? priorSessionId : undefined;
@@ -5378,6 +5382,8 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         // After entering startTurn, a thrown error cannot prove the provider
         // received no work. Only failures before this boundary are free to settle.
         turnDispatchAttempted = true;
+        managedRolloutClaim?.consume();
+        managedRolloutClaim = undefined;
         // Diagnostics are retained even when an adapter has no recovery
         // classifier. Redact before bounding so partial secrets cannot leak.
         activeTurnFailureHandler = (failure: AcpxTerminalSessionFailure) => {
@@ -6234,7 +6240,11 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           let interruptedSessionPreserved = stopAcknowledged && safeInterruptedSession && !forcedStop && !restoreFailed;
           const rollout = prepared.managedCodexRollout;
           const rolloutSessionId = asString(capturedResult.sessionParams?.acpSessionId, "");
-          if (rollout && rolloutSessionId) {
+          if (managedRolloutClaim) {
+            // No turn was sent. Keep the prior session reference even if
+            // startup tried and failed to establish a replacement session.
+            if (capturedResult.clearSession) capturedResult = { ...capturedResult, clearSession: false };
+          } else if (rollout && rolloutSessionId) {
             const preserve = !forcedStop && !capturedResult.clearSession && (runtimeStopConfirmed || providerExited)
               && !restoreFailed && (interruptedSessionPreserved || (capturedResult.exitCode === 0 && !ctx.signal?.aborted));
             const saved = preserve && await managedCodexRollouts
@@ -6300,6 +6310,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           } }
         : result;
     } finally {
+      managedRolloutClaim?.release();
       // Record the in-memory evidence synchronously, but never let diagnostic
       // persistence hold the staging lease or delay the completed run's return.
       // The emitter catches sink failures, including a later rejection.

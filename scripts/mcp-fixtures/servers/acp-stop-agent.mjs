@@ -44,6 +44,10 @@ async function request(message) {
         appendRollout(message.params.sessionId, 'seed history');
         return { stopReason: 'end_turn' };
       }
+      if (rolloutEnabled && process.env.PAPERCLIP_RUN_ID === 'codex-rollout-retry-startup') {
+        appendRollout(message.params.sessionId, 'retried turn');
+        return { stopReason: 'end_turn' };
+      }
       if (fs.existsSync(`${root}/continued`)) {
         const paused = JSON.stringify(message.params.prompt).includes('tree-hold interaction: yes');
         if (!paused) {

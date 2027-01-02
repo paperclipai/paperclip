@@ -71,16 +71,12 @@ it('does not dispatch a provider when Stop precedes startup', async () => {
   await expect(fs.access(path.join(root, 'prompts'))).rejects.toThrow();
 });
 
-it.skipIf(process.platform === 'win32').each([
-  ['preserved Stop', 'read', false, true],
-  ['unsafe Stop', 'write', false, false],
-  ['missing latest rollout', 'read', true, false],
-] as const)('settles the managed Codex rollout after %s', async (_name, tool, dropRollout, preserved) => {
+async function setupManagedCodex(tool?: string, dropRollout = false) {
   const { root, ctx, abort, started, execute } = await setup(tool);
-  const run = async (runId: string, sessionParams?: Record<string, unknown> | null, signal?: AbortSignal) => {
+  const run = async (runId: string, sessionParams?: Record<string, unknown> | null, signal?: AbortSignal, executor = execute) => {
     const home = await fs.mkdtemp(path.join(root, 'credential-'));
     try {
-      return await execute({
+      return await executor({
         ...ctx, runId, signal, runtime: {
           sessionId: null, sessionDisplayId: null, taskKey: null, sessionParams: sessionParams ?? null,
         },
@@ -98,7 +94,35 @@ it.skipIf(process.platform === 'win32').each([
       await fs.rm(home, { recursive: true, force: true });
     }
   };
+  return { root, abort, started, run };
+}
 
+it.skipIf(process.platform === 'win32')('resumes the unchanged managed Codex rollout after ACP startup fails', async () => {
+  const { root, run } = await setupManagedCodex();
+  const seed = await run('codex-rollout-seed');
+  expect(seed.exitCode).toBe(0);
+  expect(seed.sessionId).toBeTruthy();
+  const failedStartup = createAcpxEngineExecutor({
+    createRuntime: () => { throw new Error('Fixture runtime startup failed'); },
+  });
+  const failed = await run('codex-rollout-failed-startup', seed.sessionParams, undefined, failedStartup);
+  expect(failed).toMatchObject({ exitCode: 1, resultJson: { phase: 'create_runtime' } });
+  expect(failed.clearSession).not.toBe(true);
+  expect((await fs.readFile(path.join(root, 'prompts'), 'utf8')).trim().split('\n')).toHaveLength(1);
+
+  const retry = await run('codex-rollout-retry-startup', seed.sessionParams);
+  expect(retry.exitCode).toBe(0);
+  expect(retry.sessionId).toBe(seed.sessionId);
+  const loads = (await fs.readFile(path.join(root, 'loaded-rollouts'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  expect(loads).toEqual([{ runId: 'codex-rollout-retry-startup', content: 'seed history\n' }]);
+}, 15000);
+
+it.skipIf(process.platform === 'win32').each([
+  ['preserved Stop', 'read', false, true],
+  ['unsafe Stop', 'write', false, false],
+  ['missing latest rollout', 'read', true, false],
+] as const)('settles the managed Codex rollout after %s', async (_name, tool, dropRollout, preserved) => {
+  const { root, abort, started, run } = await setupManagedCodex(tool, dropRollout);
   const seed = await run('codex-rollout-seed');
   expect(seed.exitCode).toBe(0);
   expect(seed.clearSession).not.toBe(true);
