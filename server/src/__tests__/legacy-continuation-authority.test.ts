@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, companies, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues } from "@paperclipai/db";
 import { heartbeatService } from "../services/heartbeat.js";
 import { recoveryService } from "../services/recovery/service.js";
+import { legacyRepairSuppressionResult } from "../services/recovery/legacy-continuation.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { legacyExecutionNeedsReconciliationWithEvidence, terminalizeLegacyExecution } from "../services/legacy-execution-recovery.js";
@@ -312,6 +313,30 @@ describe("legacy continuation persisted authority", () => {
     await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId, kind: "request_confirmation", status: "pending", requestedResolverPolicy: "anyone", effectiveResolverPolicy: "anyone", payload: { version: 1, prompt: "Approve?" } });
     expect(await f.createRecovery().legacyRepairDispatchBlock(repair.id)).toBe("durable_wait");
     expect((await f.actions())[0].attemptCount).toBe(1);
+  });
+  it("does not hold the task after the dispatch gate suppresses a started repair (#16816)", async () => {
+    const f = await fixture();
+    await f.createRecovery().reconcileLegacyContinuation(f.runId);
+    const repair = (await f.runs()).find(r => r.id !== f.runId)!;
+    // The repair is already running when the gate rechecks it: its controller
+    // claimed it, but no adapter was invoked.
+    await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date(), controllerBootId: randomUUID(),
+      controllerLeaseExpiresAt: new Date(Date.now() + 60_000) }).where(eq(heartbeatRuns.id, repair.id));
+    await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId, kind: "request_confirmation", status: "pending", payload: { version: 1, prompt: "Approve?" } });
+    const reason = await f.createRecovery().legacyRepairDispatchBlock(repair.id);
+    expect(reason).toBe("durable_wait");
+    const now = new Date();
+    const suppressed = { status: "cancelled" as const, finishedAt: now, errorCode: "legacy_disposition_repair_suppressed",
+      error: `Disposition repair suppressed: ${reason}`, resultJson: legacyRepairSuppressionResult(reason!, now) };
+    const [run] = await db.update(heartbeatRuns).set(suppressed).where(eq(heartbeatRuns.id, repair.id)).returning();
+    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, run)).toBe(false);
+    await terminalizeLegacyExecution({ db, run, status: "cancelled", fromStatuses: ["cancelled"], reconcileIfNeeded: true });
+    expect((await f.actions()).filter(a => a.cause === "legacy_execution_requires_reconciliation")).toHaveLength(0);
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+    // Without the receipt, the same started row is an unknown outcome and stays held.
+    const unreceipted = { ...run, resultJson: null };
+    await db.update(heartbeatRuns).set({ resultJson: null }).where(eq(heartbeatRuns.id, repair.id));
+    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, unreceipted)).toBe(true);
   });
   it("preserves repair authority and its budget through a typed infrastructure retry", async () => {
     const f = await fixture();
