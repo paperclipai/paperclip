@@ -125,6 +125,8 @@ describe("Grok direct chat tool preview", () => {
         masked.replace(notes.paperclipTaskMarkdownAssignment + "\n\n" + guidance, "Full [REDACTED] note\n\n" + guidance),
         "handoff without a boundary\n" + masked,
         masked.split("\n").slice(1).join("\n"),
+        masked.replace("Bearer [REDACTED]", "Bearer\n[REDACTED]"),
+        masked.replace("Bearer [REDACTED]", "Bearer [REDACTED]\r"),
       ];
       for (const prompt of changed) {
         expect(prompt).not.toBe(masked);

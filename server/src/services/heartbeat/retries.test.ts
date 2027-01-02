@@ -430,6 +430,24 @@ describePostgres("heartbeat retry module database wiring", () => {
       contextSnapshot: { environmentProviderWait: { ...environmentProvider, waitingSince: now.toISOString() } } }]);
   });
 
+  it.each([["grok_bot", true], ["openai_dot", false], ["claude_duet", false], ["muse", false]] as const)(
+    "keeps the stopped-worker wait within its provider rules for %s (waits: %s)", async (provider, waits) => {
+      const { run, agent } = await fixture();
+      const [failed] = await db.update(heartbeatRuns).set({
+        errorCode: "plugin_worker_unavailable", scheduledRetryReason: "transient_failure", scheduledRetryAttempt: 2,
+        resultJson: { ...run.resultJson, environmentProvider: { environmentId: randomUUID(), environmentName: "Daytona" } },
+      }).where(eq(heartbeatRuns.id, run.id)).returning();
+      const { retries } = boundRetries();
+      const result = await retries.scheduleBoundedRetryForRun(failed, { ...agent, adapterType: "paperclip_runner", adapterConfig: { provider } }, { now });
+      const successors = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id));
+      if (waits) expect(successors).toMatchObject([{ status: "scheduled_retry", scheduledRetryReason: "environment_provider_wait" }]);
+      else {
+        expect(result.outcome).not.toBe("scheduled");
+        expect(successors).toEqual([]);
+      }
+    },
+  );
+
   it.each([false, true])("records a workspace wait only for the deferral's workspace (task moved after cancel: %s)", async (moved) => {
     const { run, agent, issue, companyId } = await fixture();
     const [project] = await db.insert(projects).values({ companyId, name: "Shared" }).returning();
