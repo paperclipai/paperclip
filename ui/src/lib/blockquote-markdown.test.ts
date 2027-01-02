@@ -65,6 +65,23 @@ describe("unescapeBlockquoteMarkers", () => {
     expect(unescapeBlockquoteMarkers(input)).toBe("> ```\n> \\> literal\n> ```\n> real quote");
   });
 
+  it.each([
+    ["10. > ", "    > "],
+    ["- - > ", "    > "],
+    ["  10. > ", "         > "],
+    ["> 10. ", ">     "],
+  ])("closes a fenced block inside mixed containers (%s)", (opening, continuation) => {
+    const lines = [opening + "```", continuation + "\\> code", continuation + "```"];
+    expect(unescapeBlockquoteMarkers([...lines, "\\> after"].join("\n")))
+      .toBe([...lines, "> after"].join("\n"));
+  });
+
+  it("ignores an overindented quote marker when looking for the closing fence", () => {
+    const lines = ["10. > ```", "            > ```", "\\> code", "    > ```"];
+    expect(unescapeBlockquoteMarkers([...lines, "\\> after"].join("\n")))
+      .toBe([...lines, "> after"].join("\n"));
+  });
+
   it("handles tilde fences", () => {
     const input = "~~~\n\\> literal\n~~~";
     expect(unescapeBlockquoteMarkers(input)).toBe("~~~\n\\> literal\n~~~");
