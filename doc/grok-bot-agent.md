@@ -247,6 +247,9 @@ For a mailbox wake, set `includeAssignment` to true when the tool supports it
 to request an inline offer. A verified direct message from the pairing operator
 can include a compact offer even when this field is omitted. Set it to false
 to request a receipt without the offer. The webhook carries only references.
+If the run loses the task or starts stopping during the inbox lookup, the
+acknowledgment can succeed with `offerAvailable: false`. Stop without starting
+work, even if an earlier response included the assignment.
 If only the ID is returned, use `paperclip_grok_read`. Accept offered work
 with `paperclip_grok_accept` unless the offer explicitly supports accepting
 and answering together. When the Runner is connected,

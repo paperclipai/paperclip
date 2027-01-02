@@ -587,11 +587,16 @@ function createBroker(db: Db) {
           eq(bindings.id, binding.id), eq(bindings.companyId, binding.companyId),
           eq(bindings.generation, binding.generation), isNull(bindings.revokedAt),
         )).for("update");
-        if (!currentBinding) return undefined;
+        if (!currentBinding) throw fail("Assignment unavailable.");
         const [firstItem] = await tx.select({ id: mailbox.id }).from(mailbox).where(and(
           eq(mailbox.companyId, binding.companyId), eq(mailbox.bindingId, binding.id),
           eq(mailbox.bindingGeneration, binding.generation), eq(mailbox.assignmentId, assignment.id),
         )).orderBy(asc(mailbox.id)).limit(1);
+        const live = await authorizeAssignment(principal, assignmentId, false, tx as unknown as Db, false);
+        assertAssignmentReadDeadline(live.assignment);
+        if (live.assignment.status !== assignment.status || live.assignment.revision !== assignment.revision ||
+            live.assignment.controllerGeneration !== assignment.controllerGeneration || live.run?.id !== run?.id ||
+            live.issue?.id !== issue?.id) throw fail("Assignment changed during inbox lookup.");
         return firstItem?.id;
       })
       : undefined;
