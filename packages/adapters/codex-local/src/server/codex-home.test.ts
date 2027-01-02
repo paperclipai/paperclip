@@ -932,6 +932,35 @@ describe("evaluateCodexCredentialReadiness", () => {
     }
   });
 
+  it("is ready when PAPERCLIP_CODEX_PROVIDERS selects a custom provider whose key is set", async () => {
+    const fx = await makeFixture();
+    const providers = JSON.stringify({
+      providers: { gateway: { name: "Gateway", base_url: "https://llm.example.test/openai/v1", env_key: "GATEWAY_API_KEY", wire_api: "chat" } },
+      model_provider: "gateway",
+    });
+    try {
+      const ready = await evaluateCodexCredentialReadiness({
+        env: fx.env,
+        companyId: "company-1",
+        configuredCodexHome: fx.managedAgentHome,
+        configuredApiKey: null,
+        configuredEnv: { PAPERCLIP_CODEX_PROVIDERS: providers, GATEWAY_API_KEY: "gw-key" },
+      });
+      expect(ready).toMatchObject({ managed: true, authMode: "custom_provider", ready: true });
+
+      const missingKey = await evaluateCodexCredentialReadiness({
+        env: fx.env,
+        companyId: "company-1",
+        configuredCodexHome: fx.managedAgentHome,
+        configuredApiKey: null,
+        configuredEnv: { PAPERCLIP_CODEX_PROVIDERS: providers },
+      });
+      expect(missingKey).toMatchObject({ managed: true, authMode: "subscription", ready: false });
+    } finally {
+      await fs.rm(fx.root, { recursive: true, force: true });
+    }
+  });
+
   it("is ready when the shared source home carries usable subscription auth", async () => {
     const fx = await makeFixture();
     try {
