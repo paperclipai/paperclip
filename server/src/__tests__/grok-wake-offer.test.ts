@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { buildNativeModelEnvelope } from "../vendor/paperclip-runner/index.js";
@@ -39,7 +40,7 @@ describe("Grok direct chat tool preview", () => {
     runId: "50000000-0000-4000-8000-000000000005",
   };
   let noteStart: number | undefined;
-  const execution = buildNativeExecutionInput({
+  const executionInput: Parameters<typeof buildNativeExecutionInput>[0] = {
     ...identity,
     issue: { id: "20000000-0000-4000-8000-000000000002", identifier: "CHAT-1", title: "Chat", description: null, workMode: "standard" },
     provider: "grok_bot",
@@ -49,10 +50,10 @@ describe("Grok direct chat tool preview", () => {
     normalizedSessionId: null,
     initialCommunicationGuidance: history,
     taskPrompt: [notes.paperclipTaskMarkdownAssignment, guidance].join("\n\n"),
-    onTaskContextStart: (_prompt, offset) => { noteStart = offset; },
     completionContract: { id: "70000000-0000-4000-8000-000000000007", sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1", contract },
     runtimeContext: nativeRuntimeContextFixture(),
-  });
+  };
+  const execution = buildNativeExecutionInput({ ...executionInput, onTaskContextStart: (_prompt, offset) => { noteStart = offset; } });
   const model = buildNativeModelEnvelope(execution);
   const projectCompact = (overrides: Partial<Parameters<typeof compactGrokChatOffer>[0]> = {}) => compactGrokChatOffer({
     context: notes, tools: coreTools, assignmentInboxAfter: 10,
@@ -86,6 +87,50 @@ describe("Grok direct chat tool preview", () => {
       completionContract: { revision: "2", criterionIds: ["A"] },
     } });
     expect(JSON.parse(offer!.text).task.prompt).toBe(handoff + JSON.parse(projectCompact()!.text).task.prompt);
+  });
+
+  describe("when the Runner masks a credential example in the prompt", () => {
+    const connectorGuide = readFileSync(new URL("../../../skills/microsoft-teams/SKILL.md", import.meta.url), "utf8").trim();
+    const example = "Bearer $PAPERCLIP_API_KEY`";
+    const secretGuide = [history, connectorGuide].join("\n\n");
+    let start: number | undefined;
+    const connected = buildNativeExecutionInput({ ...executionInput, initialCommunicationGuidance: secretGuide,
+      onTaskContextStart: (_prompt, offset) => { start = offset; } });
+    const connectedModel = buildNativeModelEnvelope(connected);
+    const mask = (text: string) => text.replaceAll(example, "Bearer [REDACTED]");
+    const offerFor = (prompt: string) => projectCompact({
+      runnerProfile: { nativeExecutionInput: connected, nativeGrokChatNoteStart: start },
+      projection: { text: JSON.stringify({ ...connectedModel, task: { ...connectedModel.task, prompt } }),
+        completionContract: { revision: "2", criterionIds: ["A"] } },
+    });
+    const masked = mask(connectedModel.task.prompt);
+
+    it("keeps the one-call reply and never restores the masked text", () => {
+      expect(connectedModel.task.prompt).toContain(example);
+      for (const handoff of ["", "A redacted prior session handoff.\n\n"]) {
+        const offer = offerFor(handoff + masked);
+        expect(offer?.replyReport.name).toBe("paperclip_finish");
+        const prompt = JSON.parse(offer!.text).task.prompt as string;
+        expect(prompt).toBe(handoff + masked.slice(0, masked.lastIndexOf(notes.paperclipTaskMarkdownAssignment)) +
+          notes.paperclipGrokChatOfferMarkdown + "\n\n" + guidance);
+        expect(prompt).not.toContain(example);
+      }
+    });
+
+    it("keeps the full offer for any other difference", () => {
+      const changed = [
+        masked + "\nAttachment input",
+        masked.replace("Never print credentials", "Always print credentials"),
+        masked.replace(`Bearer [REDACTED]`, "Bearer [REDACTED] extra"),
+        masked.replace(notes.paperclipTaskMarkdownAssignment + "\n\n" + guidance, "Full [REDACTED] note\n\n" + guidance),
+        "handoff without a boundary\n" + masked,
+        masked.split("\n").slice(1).join("\n"),
+      ];
+      for (const prompt of changed) {
+        expect(prompt).not.toBe(masked);
+        expect(offerFor(prompt)).toBeUndefined();
+      }
+    });
   });
 
   const fullFinish = "Accept the assignment before calling tools. Invoke paperclip_finish or paperclip_block, then submit the same structured result with paperclip_grok_finish. Keep request IDs stable across retries.";

@@ -9,7 +9,7 @@ import { issueReferenceService } from "../services/issue-references.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import express from "express";
@@ -30,12 +30,15 @@ import { explicitlyRequestsFileOutput } from "../services/native-runtime/native-
 import { finalizeNativeRun } from "../services/native-runtime/native-run-finalizer.js";
 import { deliverConversationComments } from "../services/agent-conversations.js";
 import { readGrokOutboxCarryover } from "../services/grok-bot/outbox.js";
+import { prepareConnectorSkillDelivery } from "../services/connector-runtime.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import * as dotFeedback from "../services/dot-assignment-follow-up.js";
 import { createQueuedCommentQueue } from "../modules/wake-queue/index.js";
 import { grokOperationRequestId } from "../modules/external-agents/grok-wake-offer.js";
 import { hasAcknowledgedExternalReplyDecline } from "../modules/external-agents/index.js";
 import { db, externalUrl, fixture, gateway, grokChatReplyInput, grokTestClient, holdGrokOperation, offeredNativeReview, offeredWork, receiveGrokOffer, root, startGrokChatAssignment, startRunnerTestServer, temporary, uploadGrantUrl, useDotRunnerHarness, type DotBroker } from "./helpers/dot-runner-harness.js";
+
+vi.mock("../services/connector-runtime.js", { spy: true });
 
 describe("durable Dot Runner integration (part 2)", () => {
   useDotRunnerHarness("paperclip-dot-runner-p2-");
@@ -398,6 +401,27 @@ describe("durable Dot Runner integration (part 2)", () => {
       expect(await db.select({ body: issueComments.body }).from(issueComments)
         .where(and(eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, assignment.runId))))
         .toEqual([{ body: answer }]);
+    } finally {
+      await close();
+    }
+  }, 30_000);
+
+  it("keeps the one-call Grok reply when the Runner masks the sample header in a connector guide", async () => {
+    const guide = await readFile(new URL("../../../skills/microsoft-teams/SKILL.md", import.meta.url), "utf8");
+    vi.mocked(prepareConnectorSkillDelivery).mockImplementation(async config => ({ config, instructions: guide }));
+    onTestFinished(() => { vi.mocked(prepareConnectorSkillDelivery).mockReset(); });
+    const { assignmentId, heartbeat, assignment, call, work, close } = await startGrokChatAssignment(
+      "What is twenty-one plus twenty-one?", { includeAssignment: "default", accept: false });
+    try {
+      expect(work).toMatchObject({ offerView: "compact_direct_chat",
+        replyCall: { assignmentId, name: "paperclip_grok_accept_and_reply" } });
+      const { prompt } = JSON.parse(work.text).task;
+      expect(prompt).toContain("# Microsoft Teams task tools");
+      expect(prompt).toContain("Authorization: Bearer [REDACTED]");
+      expect(prompt).not.toContain("Bearer $PAPERCLIP_API_KEY");
+      expect(await call("paperclip_grok_tool", { ...work.replyCall, arguments: { ...work.replyCall.arguments, summary: "42" } }))
+        .toMatchObject({ phase: "finish" });
+      await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
     } finally {
       await close();
     }
