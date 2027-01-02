@@ -30,7 +30,7 @@ export function escapeTaskSearchPattern(value: string) {
 }
 
 export function parseTaskSearch(text: string) {
-  const normalizedQuery = text.slice(0, COMPANY_SEARCH_MAX_QUERY_LENGTH).trim().replace(/\s+/g, " ").toLowerCase();
+  const normalizedQuery = text.slice(0, COMPANY_SEARCH_MAX_QUERY_LENGTH).trim().replace(/\s+/g, " ").replace(/[A-Z]/g, (c) => c.toLowerCase());
   const parsed = Array.from(normalizedQuery.matchAll(/"([^"]+)"|([^\s"]+)/g), (match) => ({
     text: match[1] ?? match[2]!, quoted: match[1] !== undefined,
   }));
@@ -120,7 +120,7 @@ export function taskSearchDirectScoreExpr(search: TaskSearch, tier: "title" | "i
   if (n === 0) return sql`0::double precision`;
   const identExact = taskSearchIdentExact(search);
   const identStarts = taskSearchIdentStarts(search);
-  const titleExact = sql`lower(issues.title) = ${search.phrase}`;
+  const titleExact = sql`lower(issues.title) = lower(${search.phrase})`;
   const titlePhrase = sql`coalesce(issues.title ILIKE ${search.containsPattern}, false)`;
   const titleStarts = sql`issues.title ILIKE ${search.startsWithPattern}`;
   const titleTerms = taskSearchTitleTerms(search);
@@ -663,7 +663,7 @@ export function taskSearchFuzzyCondition(
       SELECT 1 FROM regexp_split_to_table(lower(issues.title), '[^[:alnum:]]+') AS word
       WHERE CASE WHEN char_length(word) BETWEEN 4 AND 255
         AND abs(char_length(word) - ${Array.from(term.text).length}) <= ${edits}
-        THEN levenshtein_less_equal(${term.text}, word, ${edits}) <= ${edits}
+        THEN levenshtein_less_equal(lower(${term.text}), word, ${edits}) <= ${edits}
         ELSE false END
     )`;
     const trgmEligible = useTrgm
@@ -770,8 +770,8 @@ export function taskSearchCtes(
     const identExactExpr = hasIdentMatch ? sql`(${hasIdentMatch} AND ${identExact})` : identExact;
     const identStartsExpr = hasIdentMatch ?? identStarts;
     const titleExactExpr = hasIssueMatch
-      ? sql`(${hasIssueMatch} AND lower(issues.title) = ${search.phrase})`
-      : sql`lower(issues.title) = ${search.phrase}`;
+      ? sql`(${hasIssueMatch} AND lower(issues.title) = lower(${search.phrase}))`
+      : sql`lower(issues.title) = lower(${search.phrase})`;
     const titleStartsExpr = hasIssueMatch
       ? sql`(${hasIssueMatch} AND issues.title ILIKE ${search.startsWithPattern})`
       : sql`issues.title ILIKE ${search.startsWithPattern}`;
