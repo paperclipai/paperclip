@@ -67,7 +67,7 @@ export const Activity: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(await canvas.findByRole("heading", { name: "Audit log" })).toBeVisible();
-    await expect(await canvas.findByText("Routine started")).toBeVisible();
+    await expect(await canvas.findByText("Routine run requested")).toBeVisible();
   },
 };
 
