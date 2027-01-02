@@ -842,6 +842,8 @@ async function stopRun(input: {
     const stopped = await fetchJson(input.request, apiUrl(input.baseUrl, `/v1/runs/${encodeURIComponent(input.runId)}/stop`), {
       method: "POST",
       headers: input.headers,
+      // Paperclip waits 60 seconds for a Stop. Covers the response body too.
+      signal: AbortSignal.timeout(STOP_GRACE_MS),
     });
     await input.ctx.onLog("stdout", `[hermes-gateway] stop requested for run ${input.runId}\n`);
     return asRecord(stopped);
@@ -864,6 +866,7 @@ async function fetchFinalStatus(input: {
       const status = await fetchJson(input.request, apiUrl(input.baseUrl, `/v1/runs/${encodeURIComponent(input.runId)}`), {
         method: "GET",
         headers: input.headers,
+        signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
       });
       const record = asRecord(status);
       const normalized = extractStatus(status);
@@ -874,6 +877,93 @@ async function fetchFinalStatus(input: {
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
   return null;
+}
+
+/** Ask Hermes to stop a run. Returns its final status, or null if unconfirmed. */
+async function stopAndConfirm(input: {
+  ctx: AdapterExecutionContext;
+  request: GatewayFetch;
+  baseUrl: URL;
+  headers: Record<string, string>;
+  runId: string;
+  redactText?: TextRedactor;
+}): Promise<Record<string, unknown> | null> {
+  const stopResponse = await stopRun(input);
+  const stopStatus = extractStatus(stopResponse);
+  return stopStatus && TERMINAL_STATUSES.has(stopStatus)
+    ? stopResponse
+    : await fetchFinalStatus({
+        request: input.request,
+        baseUrl: input.baseUrl,
+        headers: input.headers,
+        runId: input.runId,
+        deadlineMs: STOP_GRACE_MS,
+      });
+}
+
+/** What a stopped run used. Hermes reports it only in the run's final status. */
+function spendingFromStatus(
+  status: Record<string, unknown> | null,
+): Pick<AdapterExecutionResult, "model" | "usage" | "costUsd"> {
+  const model = extractModel(status);
+  const usage = parseUsage(status);
+  const costUsd = parseCostUsd(status);
+  return {
+    ...(model ? { model } : {}),
+    ...(usage ? { usage } : {}),
+    ...(costUsd !== null ? { costUsd } : {}),
+  };
+}
+
+/**
+ * What the server may conclude about a stopped run. An unconfirmed stop is
+ * recorded too: without an entry, a run that may still be working looks like one
+ * from before this adapter reported stops, which a time limit alone can clear.
+ */
+function cancellationRecord(confirmed: boolean) {
+  const at = new Date().toISOString();
+  return {
+    executionCancellation: confirmed
+      ? { state: "acknowledged", acknowledgedAt: at }
+      : { state: "requested", requestedAt: at },
+  };
+}
+
+async function cancelRemoteHermesRun(input: {
+  ctx: AdapterExecutionContext;
+  request: GatewayFetch;
+  baseUrl: URL;
+  headers: Record<string, string>;
+  runId: string;
+  state: ExecutionState;
+  strategy: SessionKeyStrategy;
+  sessionKey: string | null;
+  redactText?: TextRedactor;
+}): Promise<AdapterExecutionResult> {
+  const confirmedStatus = await stopAndConfirm(input);
+  return {
+    exitCode: null,
+    signal: null,
+    timedOut: false,
+    errorCode: "hermes_gateway_cancelled",
+    errorMessage: "Hermes gateway run was cancelled.",
+    provider: "hermes_gateway",
+    ...spendingFromStatus(confirmedStatus),
+    resultJson: {
+      run_id: input.runId,
+      status: extractStatus(confirmedStatus) ?? "cancellation_unconfirmed",
+      last_event: input.state.lastEventName,
+      final_status: redactForLog(confirmedStatus, [], 0, input.redactText),
+      ...cancellationRecord(confirmedStatus !== null),
+    },
+    sessionParams: {
+      hermesRunId: input.runId,
+      strategy: input.strategy,
+    },
+    sessionDisplayId: input.sessionKey
+      ? (input.redactText ?? sanitizeSensitiveText)(input.sessionKey)
+      : null,
+  };
 }
 
 function redactErrorMessage(err: unknown, redactText: TextRedactor = sanitizeSensitiveText): string {
@@ -1033,7 +1123,39 @@ export async function execute(ctx: AdapterExecutionContext, network?: HermesGate
   await ctx.onLog("stdout", `[hermes-gateway] creating run at ${createRunUrl} (timeout=${timeoutSec}s, session=${strategy})\n`);
   await ctx.onLog("stdout", `[hermes-gateway] request headers (redacted): ${stringifyForLog(redactForLog(runHeaders, [], 0, redactText), 3_000)}\n`);
 
+  if (ctx.signal) {
+    // Opt in before dispatching POST /v1/runs so run cancellation waits for
+    // this adapter to request remote stop and verify a terminal Hermes status.
+    await ctx.onCancellationReady?.();
+    if (ctx.signal.aborted) {
+      return {
+        exitCode: null,
+        signal: null,
+        timedOut: false,
+        errorCode: "hermes_gateway_cancelled",
+        errorMessage: "Hermes gateway run was cancelled before dispatch.",
+        provider: "hermes_gateway",
+        resultJson: {
+          executionCancellation: {
+            state: "acknowledged",
+            acknowledgedAt: new Date().toISOString(),
+          },
+        },
+        sessionDisplayId: sessionKey ? redactText(sessionKey) : null,
+      };
+    }
+  }
+
   let runId: string | null = null;
+  // A Stop must not wait on a stalled create request. Hermes gets a short time
+  // to return the run ID, which a remote stop needs. Without an ID the run may
+  // still have started, so the result does not confirm that it stopped.
+  const createController = new AbortController();
+  let createTimer: ReturnType<typeof setTimeout> | null = null;
+  const onAbortDuringCreate = () => {
+    createTimer = setTimeout(() => createController.abort(), STOP_GRACE_MS);
+  };
+  ctx.signal?.addEventListener("abort", onAbortDuringCreate, { once: true });
   try {
     // This adapter has no local child process, so crossing into the first
     // remote create request is its dispatch boundary. Report it before the
@@ -1043,6 +1165,7 @@ export async function execute(ctx: AdapterExecutionContext, network?: HermesGate
       method: "POST",
       headers: runHeaders,
       body: JSON.stringify(body),
+      signal: createController.signal,
     });
     runId = extractRunId(created);
     if (!runId) {
@@ -1056,12 +1179,43 @@ export async function execute(ctx: AdapterExecutionContext, network?: HermesGate
       };
     }
   } catch (err) {
-    return errorResult(err, baseUrl, redactText);
+    if (createController.signal.aborted) {
+      return {
+        exitCode: null,
+        signal: null,
+        timedOut: false,
+        errorCode: "hermes_gateway_cancelled",
+        errorMessage: "Hermes did not return a run ID after Stop, so the run may still have started.",
+        provider: "hermes_gateway",
+        resultJson: { status: "cancellation_unconfirmed", ...cancellationRecord(false) },
+        sessionDisplayId: sessionKey ? redactText(sessionKey) : null,
+      };
+    }
+    const failure = errorResult(err, baseUrl, redactText);
+    return ctx.signal?.aborted
+      ? { ...failure, resultJson: { ...failure.resultJson, ...cancellationRecord(false) } }
+      : failure;
+  } finally {
+    if (createTimer) clearTimeout(createTimer);
+    ctx.signal?.removeEventListener("abort", onAbortDuringCreate);
   }
 
   await ctx.onLog("stdout", `[hermes-gateway] run created: ${runId}\n`);
 
   const state = createExecutionState(runId);
+  if (ctx.signal?.aborted) {
+    return await cancelRemoteHermesRun({
+      ctx,
+      request,
+      baseUrl,
+      headers: eventHeaders,
+      runId,
+      state,
+      strategy,
+      sessionKey,
+      redactText,
+    });
+  }
   const controller = new AbortController();
   void consumeEvents({
     ctx,
@@ -1090,13 +1244,44 @@ export async function execute(ctx: AdapterExecutionContext, network?: HermesGate
     timeoutTimer = setTimeout(() => resolve("timeout"), timeoutMs);
   });
 
-  const outcome = await Promise.race([state.terminalPromise, timeoutPromise]);
-  if (timeoutTimer) clearTimeout(timeoutTimer);
-  controller.abort();
+  let onAbort: (() => void) | null = null;
+  const abortPromise = new Promise<"aborted">((resolve) => {
+    if (!ctx.signal) return;
+    if (ctx.signal.aborted) {
+      resolve("aborted");
+      return;
+    }
+    onAbort = () => resolve("aborted");
+    ctx.signal.addEventListener("abort", onAbort, { once: true });
+  });
+
+  let outcome: TerminalState | "timeout" | "aborted";
+  try {
+    outcome = await Promise.race([state.terminalPromise, timeoutPromise, abortPromise]);
+  } finally {
+    if (timeoutTimer) clearTimeout(timeoutTimer);
+    if (ctx.signal && onAbort) {
+      ctx.signal.removeEventListener("abort", onAbort);
+    }
+    controller.abort();
+  }
+
+  if (outcome === "aborted") {
+    return await cancelRemoteHermesRun({
+      ctx,
+      request,
+      baseUrl,
+      headers: eventHeaders,
+      runId,
+      state,
+      strategy,
+      sessionKey,
+      redactText,
+    });
+  }
 
   if (outcome === "timeout") {
-    await stopRun({ ctx, request, baseUrl, headers: eventHeaders, runId, redactText });
-    const finalStatus = await fetchFinalStatus({ request, baseUrl, headers: eventHeaders, runId, deadlineMs: STOP_GRACE_MS });
+    const finalStatus = await stopAndConfirm({ ctx, request, baseUrl, headers: eventHeaders, runId, redactText });
     return {
       exitCode: 1,
       signal: null,
@@ -1104,11 +1289,14 @@ export async function execute(ctx: AdapterExecutionContext, network?: HermesGate
       errorCode: "hermes_gateway_timeout",
       errorMessage: `Hermes gateway run timed out after ${timeoutSec}s.`,
       provider: "hermes_gateway",
+      ...spendingFromStatus(finalStatus),
       resultJson: {
         run_id: runId,
         status: extractStatus(finalStatus) ?? "timeout",
         last_event: state.lastEventName,
         final_status: redactForLog(finalStatus, [], 0, redactText),
+        // A Stop can arrive while this timeout is being cleaned up.
+        ...(ctx.signal?.aborted ? cancellationRecord(finalStatus !== null) : {}),
       },
       sessionParams: {
         hermesRunId: runId,
@@ -1118,11 +1306,24 @@ export async function execute(ctx: AdapterExecutionContext, network?: HermesGate
     };
   }
 
-  return mapFinalResultForTest({
+  const finalResult = mapFinalResultForTest({
     terminal: outcome,
     outputChunks: state.outputChunks,
     sessionKey,
     strategy,
     redactText,
   });
+  if (ctx.signal?.aborted) {
+    return {
+      ...finalResult,
+      resultJson: {
+        ...finalResult.resultJson,
+        executionCancellation: {
+          state: "acknowledged",
+          acknowledgedAt: new Date().toISOString(),
+        },
+      },
+    };
+  }
+  return finalResult;
 }
