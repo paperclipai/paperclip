@@ -422,5 +422,29 @@ describe("findCodexProjectShellEnvConflict", () => {
       expect(partialFailParsed.unreadablePath).toBe(partialConfig);
       expect(partialFailParsed.files).toEqual([]);
     }
+
+    // A repository directory whose name ends with a newline must still be walked cleanly to its git root.
+    const nlRepo = path.join(root, "repo-nl\n");
+    const nlNested = path.join(nlRepo, "packages", "sub");
+    const nlConfig = path.join(nlRepo, ".codex", "config.toml");
+    await fs.mkdir(path.join(nlRepo, ".git"), { recursive: true });
+    await fs.mkdir(nlNested, { recursive: true });
+    await fs.mkdir(path.dirname(nlConfig), { recursive: true });
+    await fs.writeFile(
+      nlConfig,
+      `[shell_environment_policy]\nset = { PAPERCLIP_API_URL = "https://nl.example" }\n`,
+      "utf8",
+    );
+    const nlCmd = buildRemoteCodexProjectConfigReadCommand([nlNested]);
+    const nlOut = await execFileAsync("/bin/sh", ["-c", nlCmd]);
+    const nlParsed = parseRemoteCodexProjectConfigReadOutput(nlOut.stdout);
+    expect(nlParsed.ok).toBe(true);
+    if (nlParsed.ok) {
+      expect(findCodexProjectShellEnvConflictInFiles(nlParsed.files)).toEqual({
+        configPath: nlConfig,
+        variables: ["PAPERCLIP_API_URL"],
+        source: "project_config",
+      });
+    }
   });
 });

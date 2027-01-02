@@ -727,8 +727,15 @@ function splitRemoteCopyInspectionDirectories(input: {
   };
 }
 
-async function hasGitMarker(directory: string): Promise<boolean> {
-  return fs.lstat(path.join(directory, ".git")).then(() => true, () => false);
+async function hasEnclosingGitMarker(directory: string): Promise<boolean> {
+  let current = path.resolve(directory);
+  while (true) {
+    const found = await fs.lstat(path.join(current, ".git")).then(() => true, () => false);
+    if (found) return true;
+    const parent = path.dirname(current);
+    if (parent === current) return false;
+    current = parent;
+  }
 }
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
@@ -835,7 +842,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       engineSelection.engine === "acp"
       && !checkoutIsRemoteOnly
       && Boolean(remoteBaseCwd)
-      && !(await hasGitMarker(cwd));
+      && !(await hasEnclosingGitMarker(cwd));
     const upfrontRemoteDirs = acpCopyInheritsRemoteAncestors
       ? [...new Set([...remoteInspectionDirs, remoteBaseCwd])]
       : remoteInspectionDirs;

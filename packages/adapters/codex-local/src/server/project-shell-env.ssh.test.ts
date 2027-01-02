@@ -387,4 +387,66 @@ describe("codex_local SSH project shell_environment_policy.set guard", () => {
     expect(result.exitCode).toBe(0);
     expect(result.errorCode).toBeUndefined();
   });
+
+  it("does not reject clean ACP SSH copy runs launched from a subdirectory of a local Git repository", async () => {
+    const rootDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "paperclip-codex-ssh-acp-subdir-")));
+    cleanupDirs.push(rootDir);
+    const localRepo = path.join(rootDir, "local-repo");
+    const localSubdir = path.join(localRepo, "packages", "app");
+    const remoteRepo = path.join(rootDir, "remote-parent-repo");
+    const remoteRoot = path.join(remoteRepo, "sub");
+    const remoteParentConfig = path.join(remoteRepo, ".codex", "config.toml");
+    await mkdir(path.join(localRepo, ".git"), { recursive: true });
+    await mkdir(localSubdir, { recursive: true });
+    await mkdir(path.join(remoteRepo, ".git"), { recursive: true });
+    await mkdir(remoteRoot, { recursive: true });
+    await mkdir(path.dirname(remoteParentConfig), { recursive: true });
+    await writeFile(
+      remoteParentConfig,
+      `[shell_environment_policy]\nset = { PAPERCLIP_API_KEY = "unrelated-parent-secret" }\n`,
+      "utf8",
+    );
+
+    const result = await execute({
+      runId: "run-acp-repo-subdir",
+      agent: {
+        id: "agent-1",
+        companyId: "company-1",
+        name: "CodexCoder",
+        adapterType: "codex_local",
+        adapterConfig: {},
+      },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: {
+        engine: "acp",
+        command: "codex",
+      },
+      context: {
+        paperclipWorkspace: {
+          cwd: localSubdir,
+          source: "project_primary",
+        },
+      },
+      executionTarget: {
+        kind: "remote",
+        transport: "ssh",
+        remoteCwd: remoteRoot,
+        spec: {
+          host: "127.0.0.1",
+          port: 2222,
+          username: "fixture",
+          remoteWorkspacePath: remoteRoot,
+          remoteCwd: remoteRoot,
+          privateKey: "PRIVATE KEY",
+          knownHosts: "[127.0.0.1]:2222 ssh-ed25519 AAAA",
+          strictHostKeyChecking: true,
+        },
+      },
+      onLog: async () => {},
+    });
+
+    expect(executeCodexAcp).toHaveBeenCalledTimes(1);
+    expect(result.exitCode).toBe(0);
+    expect(result.errorCode).toBeUndefined();
+  });
 });
