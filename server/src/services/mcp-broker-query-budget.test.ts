@@ -720,6 +720,25 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
     await quiet();
   });
 
+  it("lets Grok sleep after an early wake ends without work, and holds it until then", async () => {
+    const { dt, held, quiet, chat } = await grokSleepFixture();
+    const { runId, mailbox } = await chat();
+    const early = eq(grokBotDispatches.sourceEventId, `early-chat-run:${runId}`);
+    await db.update(grokBotDispatches).set({ sourceEventId: `early-chat-run:${runId}`, assignmentId: null }).where(mailbox);
+    await quiet();
+    await db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(heartbeatRuns.id, runId));
+    await held("grok_bot_dispatches");
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: dt }).where(eq(heartbeatRuns.id, runId));
+    for (const status of ["sending", "accepted", "unknown"] as const) {
+      await db.update(grokBotDispatches).set({ status, acknowledgedAt: null, expiresAt: new Date("2099-01-01") }).where(early);
+      await held("grok_bot_dispatches");
+      await db.update(grokBotDispatches).set({ expiresAt: new Date(0) }).where(early);
+      await quiet();
+    }
+    await db.update(grokBotDispatches).set({ status: "prepared" }).where(early);
+    await held("grok_bot_dispatches");
+  });
+
   it("holds Grok sleep for workspace recovery and retired routines", async () => {
     const { companyId, agentId, operatorId, secretId, dt, held, quiet, chat } = await grokSleepFixture();
     const { runId } = await chat();

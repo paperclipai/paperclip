@@ -107,6 +107,7 @@ import { runContentDeleted } from "./tool-access/connections/run-session-reset.j
 import { prepareHeartbeatTaskContext } from "./heartbeat/task-context.js";
 import { applyConcurrentWorkspaceNoteToContext, executeParallelTaskAndEnvironmentPreparation, selectHeartbeatEnvironment, resolveSshAuthenticationBeforeRouting } from "./heartbeat/environment-selection.js";
 import { reconcileMuseNativeTerminalRun } from "./native-runtime/muse-terminal-reconciliation.js";
+import { startEarlyGrokChatWake } from "./grok-bot/early-wake.js";
 import { prepareHeartbeatWorkspace, RetryWorkspaceRefused } from "./heartbeat/workspace-preparation.js";
 import { nativeRecoveryClaimRelinquished, ownNativeExecutionLeaseLapsed, releaseLapsedNativeRestartClaim } from "./native-runtime/native-execution-lease.js";
 import {
@@ -2553,6 +2554,9 @@ export function heartbeatService(
         await releaseIssueExecutionAndPromote(resetRun, { suppressImmediateRecovery: true });
         await finalizeAgentStatus(agent.id, "succeeded");
         return;
+      }
+      if (!runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery && !runOptions.nativeResumeClaim) {
+        await startEarlyGrokChatWake(db, run, agent);
       }
       const context = parseObject(run.contextSnapshot);
       const hasChatFailedRunRetryKey = Object.hasOwn(context, "chatFailedRunRetry");
