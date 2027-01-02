@@ -1177,6 +1177,27 @@ describe("testEnvironment", () => {
 });
 
 describe("mapFinalResultForTest", () => {
+  it("marks the complete output of a completed run as the final response", () => {
+    const output = "x".repeat(2_500) + " end of reply";
+    const result = mapFinalResultForTest({
+      terminal: { runId: "run-long", status: "completed", payload: {}, output },
+      outputChunks: [],
+      sessionKey: null,
+      strategy: "none",
+    });
+    expect(result.resultJson?.finalResponse).toEqual({ disposition: "final", text: output });
+  });
+
+  it("does not mark a failed run's output as a final response", () => {
+    const result = mapFinalResultForTest({
+      terminal: { runId: "run-failed", status: "failed", payload: { error: "boom" }, output: "partial" },
+      outputChunks: [],
+      sessionKey: null,
+      strategy: "none",
+    });
+    expect(result.resultJson?.finalResponse).toBeUndefined();
+  });
+
   it("maps failed statuses into adapter errors", () => {
     const result = mapFinalResultForTest({
       terminal: {

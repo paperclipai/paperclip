@@ -826,6 +826,9 @@ export function mapFinalResultForTest(input: {
       output: output ?? "",
       usage: usage ?? null,
       cost_usd: costUsd,
+      // `summary` is a bounded preview. Mark the complete reply as final so chat
+      // and comment presentation post all of it instead of the preview.
+      ...(!effectiveErrorCode && output ? { finalResponse: { disposition: "final", text: output } } : {}),
     },
   };
 }

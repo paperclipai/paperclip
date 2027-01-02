@@ -649,6 +649,11 @@ export async function execute(
     session_id: parsed.sessionId || null,
     usage: parsed.usage || null,
     cost_usd: parsed.costUsd ?? null,
+    // `summary` is a bounded preview. Mark the complete reply as final so chat
+    // and comment presentation post all of it instead of the preview.
+    ...(!executionResult.errorMessage && parsed.response
+      ? { finalResponse: { disposition: "final", text: parsed.response } }
+      : {}),
   };
 
   // Store session ID for next run
