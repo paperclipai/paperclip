@@ -102,6 +102,45 @@ const manifest: PaperclipPluginManifestV1 = {
             description:
               "The adapter type that Jobs in this environment will run (e.g. `claude_local`, `codex_local`). Defaults to `claude_local`. Each environment is bound to one adapter; create multiple environments for different adapters.",
           },
+          adapters: {
+            type: "array",
+            description:
+              "Map Paperclip adapter types to runtime images. When configured, this registry is authoritative; include the default adapter and every adapter used by agent runs.",
+            items: {
+              type: "object",
+              required: ["adapterType", "runtimeImage"],
+              properties: {
+                adapterType: {
+                  type: "string",
+                  description: "Paperclip adapter type, such as `paperclip_runner`.",
+                },
+                runtimeImage: {
+                  type: "string",
+                  description: "Container image used for this adapter's sandbox.",
+                },
+                envKeys: {
+                  type: "array",
+                  items: { type: "string" },
+                  description: "Host environment variables forwarded into the sandbox.",
+                },
+                allowFqdns: {
+                  type: "array",
+                  items: { type: "string" },
+                  description: "Additional destination FQDNs required by this runtime.",
+                },
+                probeCommand: {
+                  type: "array",
+                  items: { type: "string" },
+                  description: "Optional command used to check this runtime image.",
+                },
+                defaultEnv: {
+                  type: "object",
+                  additionalProperties: { type: "string" },
+                  description: "Non-secret environment variables added to the sandbox.",
+                },
+              },
+            },
+          },
           backend: {
             type: "string",
             enum: ["sandbox-cr", "job"],
