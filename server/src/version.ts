@@ -18,6 +18,8 @@ const requirePackage = createRequire(import.meta.url);
 const packageRoot = dirname(requirePackage.resolve("../package.json"));
 const pkg = requirePackage("../package.json") as PackageJson;
 
+const EXACT_TAG_RE = /^v(?<publicVersion>\d+\.\d+\.\d+)$/i;
+
 const GIT_DESCRIBE_RE =
   /^v(?<publicVersion>\d+\.\d+\.\d+)-(?<commitsSinceTag>\d+)-g(?<sha>[0-9a-f]{7,40})(?<dirty>-dirty)?$/i;
 
@@ -143,6 +145,9 @@ function summarizeError(err: unknown): Record<string, unknown> {
 }
 
 export function parseGitDescribeVersion(output: string): string | null {
+  const exactTag = output.trim().match(EXACT_TAG_RE);
+  if (exactTag?.groups) return exactTag.groups.publicVersion;
+
   const match = output.trim().match(GIT_DESCRIBE_RE);
   if (!match?.groups) return null;
 
@@ -174,12 +179,28 @@ export function resolveServerVersion(
   const debugLog = opts.debugLog ?? defaultDebugLog;
   const resolvedPackageRoot = opts.packageRoot ?? packageRoot;
 
+  const stampedBuildVersion = () => {
+    const raw =
+      opts.buildVersion === undefined
+        ? readBuildVersion()
+        : parseBuildVersion(opts.buildVersion);
+    return raw ? (parseGitDescribeVersion(raw) ?? raw) : null;
+  };
+
   if (
     isPackagedInstall(resolvedPackageRoot, {
       pathExists: opts.pathExists,
       realpath: opts.realpath,
     })
   ) {
+    const packagedBuildVersion = stampedBuildVersion();
+    if (packagedBuildVersion) {
+      debugLog(
+        { reason: "packaged_install_build_version" },
+        "using stamped build version for packaged install",
+      );
+      return packagedBuildVersion;
+    }
     debugLog(
       { reason: "packaged_install" },
       "falling back to package version for server version",
@@ -211,16 +232,13 @@ export function resolveServerVersion(
   // runner and bakes it in, carrying the real CalVer instead of the source
   // placeholder. Parsed with the same rules as a live checkout, so both report
   // the same string. Falls through to the coarser build-commit stamp when unset.
-  const buildVersion =
-    opts.buildVersion === undefined
-      ? readBuildVersion()
-      : parseBuildVersion(opts.buildVersion);
+  const buildVersion = stampedBuildVersion();
   if (buildVersion) {
     debugLog(
       { reason: "build_version" },
       "using stamped build version for server version",
     );
-    return parseGitDescribeVersion(buildVersion) ?? buildVersion;
+    return buildVersion;
   }
 
   const buildCommit =

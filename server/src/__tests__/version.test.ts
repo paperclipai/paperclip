@@ -17,6 +17,10 @@ describe("parseGitDescribeVersion", () => {
     );
   });
 
+  it("accepts a bare release tag from an archive describe", () => {
+    expect(parseGitDescribeVersion("v2026.916.1\n")).toBe("2026.916.1");
+  });
+
   it("collapses clean on-tag checkouts to the release version", () => {
     expect(parseGitDescribeVersion("v2026.626.0-0-g012345678\n")).toBe("2026.626.0");
   });
@@ -51,6 +55,28 @@ describe("resolveServerVersion", () => {
       packageVersion: "0.3.1",
     })).toBe("2026.1117.0+5.git.012345678");
     expect(gitDescribeProcess).not.toHaveBeenCalled();
+  });
+
+  it("reports the stamped CalVer for a packaged git install instead of the placeholder package version", () => {
+    vi.stubEnv("GIT_DIR", "");
+    expect(resolveServerVersion({
+      packageRoot: path.resolve("home", ".paperclip", "node_modules", "@paperclipai", "server"),
+      pathExists: () => false,
+      realpath: (value) => value,
+      buildVersion: "v2026.1214.0-1067-g5871f33d69",
+      packageVersion: "0.3.1",
+    })).toBe("2026.1214.0+1067.git.5871f33d69");
+  });
+
+  it("keeps the package version for a packaged install without a build stamp", () => {
+    vi.stubEnv("GIT_DIR", "");
+    expect(resolveServerVersion({
+      packageRoot: path.resolve("home", ".paperclip", "node_modules", "@paperclipai", "server"),
+      pathExists: () => false,
+      realpath: (value) => value,
+      buildVersion: null,
+      packageVersion: "2026.916.1",
+    })).toBe("2026.916.1");
   });
 
   it.each(["checkout metadata", "GIT_DIR"])("uses live git when %s is present", (metadata) => {

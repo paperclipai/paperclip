@@ -55,4 +55,30 @@ describe("readBuildVersion", () => {
       }),
     ).toBeNull();
   });
+
+  it("falls back to the version stamped into build-info.json", () => {
+    expect(
+      readBuildVersion({
+        environmentVersion: null,
+        buildVersionPath: "/missing/.paperclip-build-version",
+        buildInfoPath: "/pkg/dist/build-info.json",
+        readTextFile: (path) => {
+          if (path === "/pkg/dist/build-info.json") return JSON.stringify({ commit: "a".repeat(40), version: "v2026.1214.0-3-gabcdef0" });
+          throw new Error("ENOENT");
+        },
+      }),
+    ).toBe("v2026.1214.0-3-gabcdef0");
+  });
+
+  it("returns null when build-info.json carries no version", () => {
+    expect(
+      readBuildVersion({
+        environmentVersion: null,
+        readTextFile: (path) => {
+          if (path.endsWith("build-info.json")) return JSON.stringify({ commit: "a".repeat(40) });
+          throw new Error("ENOENT");
+        },
+      }),
+    ).toBeNull();
+  });
 });

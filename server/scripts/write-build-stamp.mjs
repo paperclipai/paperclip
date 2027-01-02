@@ -16,7 +16,7 @@
 // no stamp and exit 0.
 
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -63,21 +63,44 @@ function readGitCommit() {
   }
 }
 
+const ARCHIVAL_VERSION_RE = /^v?\d+\.\d+\.\d+(?:-\d+-g[0-9a-f]{7,40})?$/i;
+
+export function resolveBuildVersion(suppliedVersion, archivalText) {
+  const supplied = typeof suppliedVersion === "string" ? suppliedVersion.trim() : "";
+  if (supplied && !/\s/.test(supplied)) return supplied;
+  if (typeof archivalText !== "string") return null;
+  const line = archivalText.split("\n").find((entry) => entry.startsWith("describe:"));
+  const described = line ? line.slice("describe:".length).trim() : "";
+  return ARCHIVAL_VERSION_RE.test(described) ? described : null;
+}
+
+function readArchivalText() {
+  try {
+    return readFileSync(join(serverDir, "..", ".git_archival.txt"), "utf8");
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Resolve the commit and write the build stamp. Write no stamp and return when
  * no commit is available, so the build continues.
  */
 function main() {
   const commit = resolveBuildCommit(readGitCommit(), process.env.PAPERCLIP_BUILD_COMMIT);
+  const version = existsSync(join(serverDir, "..", ".git"))
+    ? null
+    : resolveBuildVersion(process.env.PAPERCLIP_BUILD_VERSION, readArchivalText());
 
-  if (!commit) {
+  if (!commit && !version) {
     console.log("[build-stamp] no commit available; wrote no build stamp");
     return;
   }
 
   mkdirSync(distDir, { recursive: true });
-  writeFileSync(outFile, `${JSON.stringify({ commit }, null, 2)}\n`);
-  console.log(`[build-stamp] wrote ${outFile} commit=${commit}`);
+  const stamp = { ...(commit ? { commit } : {}), ...(version ? { version } : {}) };
+  writeFileSync(outFile, `${JSON.stringify(stamp, null, 2)}\n`);
+  console.log(`[build-stamp] wrote ${outFile} commit=${commit ?? "none"} version=${version ?? "none"}`);
 }
 
 // Run only when node invokes this file directly (the `build` script). A test

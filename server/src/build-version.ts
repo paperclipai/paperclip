@@ -9,6 +9,7 @@ type ReadTextFile = (path: string) => string;
 // raw `git describe` output, e.g. "v2026.722.0-15-g4c55f0d"; version.ts runs it
 // through the same parser used for a live checkout. A resolved version set
 // directly is accepted verbatim.
+const DEFAULT_BUILD_INFO_PATH = fileURLToPath(new URL("./build-info.json", import.meta.url));
 const DEFAULT_BUILD_VERSION_PATH = fileURLToPath(
   new URL("../../.paperclip-build-version", import.meta.url),
 );
@@ -25,6 +26,7 @@ export function readBuildVersion(
   opts: {
     environmentVersion?: string | null;
     buildVersionPath?: string;
+    buildInfoPath?: string;
     readTextFile?: ReadTextFile;
   } = {},
 ): string | null {
@@ -35,10 +37,17 @@ export function readBuildVersion(
   );
   if (environmentVersion) return environmentVersion;
 
+  const readTextFile =
+    opts.readTextFile ?? ((path: string) => readFileSync(path, "utf8"));
   try {
-    const readTextFile =
-      opts.readTextFile ?? ((path: string) => readFileSync(path, "utf8"));
-    return parseBuildVersion(readTextFile(opts.buildVersionPath ?? DEFAULT_BUILD_VERSION_PATH));
+    const markerVersion = parseBuildVersion(
+      readTextFile(opts.buildVersionPath ?? DEFAULT_BUILD_VERSION_PATH),
+    );
+    if (markerVersion) return markerVersion;
+  } catch {}
+  try {
+    const stamp = JSON.parse(readTextFile(opts.buildInfoPath ?? DEFAULT_BUILD_INFO_PATH));
+    return typeof stamp?.version === "string" ? parseBuildVersion(stamp.version) : null;
   } catch {
     return null;
   }
