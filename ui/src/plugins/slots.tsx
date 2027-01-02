@@ -821,7 +821,7 @@ function PluginBridgeScope({
 }: {
   pluginId: string;
   context: PluginSlotContext;
-  children: ReactNode;
+  children: (slotContext: PluginSlotContext) => ReactNode;
 }) {
   const { data: session } = useQuery({
     queryKey: queryKeys.auth.session,
@@ -829,11 +829,12 @@ function PluginBridgeScope({
   });
   const userId = session?.user?.id ?? session?.session?.userId ?? null;
   const hostContext = useMemo(() => slotContextToHostContext(context, userId), [context, userId]);
+  const slotContext = useMemo(() => ({ ...context, userId }), [context, userId]);
   const value = useMemo(() => ({ pluginId, hostContext }), [pluginId, hostContext]);
 
   return (
     <PluginBridgeContext.Provider value={value}>
-      {children}
+      {children(slotContext)}
     </PluginBridgeContext.Provider>
   );
 }
@@ -880,11 +881,13 @@ export function PluginSlotMount({
   }
 
   if (component.kind === "react") {
-    const node = createElement(component.component, { ...componentProps, slot, context });
     return (
       <PluginSlotErrorBoundary key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`} slot={slot} className={className} fallback={fallback} onError={onError}>
         <PluginBridgeScope pluginId={slot.pluginId} context={context}>
-          {className ? <div className={className}>{node}</div> : node}
+          {(slotContext) => {
+            const node = createElement(component.component, { ...componentProps, slot, context: slotContext });
+            return className ? <div className={className}>{node}</div> : node;
+          }}
         </PluginBridgeScope>
       </PluginSlotErrorBoundary>
     );
