@@ -16,9 +16,17 @@ import {
 } from "@paperclipai/adapter-utils/local-process-sandbox";
 import { inferOpenAiCompatibleBiller, resolveManagedOpenAiBilling } from "@paperclipai/adapter-utils";
 import {
+  buildRemoteCodexProjectConfigReadCommand,
+  findCodexProjectShellEnvConflictInFiles,
+  formatCodexProjectShellEnvConflictError,
+  parseRemoteCodexProjectConfigReadOutput,
+  type CodexProjectShellEnvConflict,
+} from "@paperclipai/adapter-utils/codex-shell-environment";
+import {
   ensureAdapterExecutionTargetCommandResolvable,
   readAdapterExecutionTarget,
   resolveAdapterExecutionTargetCwd,
+  runAdapterExecutionTargetShellCommand,
 } from "@paperclipai/adapter-utils/execution-target";
 import {
   DEFAULT_ACP_ENGINE_MODE,
@@ -180,6 +188,133 @@ export function buildCodexAcpConfig(config: Record<string, unknown>): Record<str
  * that is never copied back would spend the host's token. API-key runs skip
  * both auth seams and never touch the shared subscription credential.
  */
+export async function buildCodexProjectShellEnvConflictResult(
+  conflict: CodexProjectShellEnvConflict,
+  onLog: AdapterExecutionContext["onLog"] | undefined,
+): Promise<AdapterExecutionResult> {
+  const errorMessage = formatCodexProjectShellEnvConflictError(conflict);
+  await onLog?.("stderr", `[paperclip] ${errorMessage}\n`);
+  return {
+    exitCode: 1,
+    signal: null,
+    timedOut: false,
+    errorCode: "configuration_incomplete",
+    errorMessage,
+    resultJson: {
+      executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+      configurationIncomplete: {
+        reason: "codex_project_shell_env_override",
+        configPath: conflict.configPath,
+        variables: conflict.variables,
+      },
+    },
+  };
+}
+
+export async function buildCodexProjectShellEnvProbeFailureResult(
+  errorMessage: string,
+  onLog: AdapterExecutionContext["onLog"] | undefined,
+): Promise<AdapterExecutionResult> {
+  await onLog?.("stderr", `[paperclip] ${errorMessage}\n`);
+  return {
+    exitCode: 1,
+    signal: null,
+    timedOut: false,
+    errorCode: "configuration_incomplete",
+    errorMessage,
+    resultJson: {
+      executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+      configurationIncomplete: {
+        reason: "codex_project_shell_env_probe_failed",
+      },
+    },
+  };
+}
+
+export async function inspectRemoteCodexProjectDirectories(input: {
+  runId: string;
+  executionTarget: ReturnType<typeof readAdapterExecutionTarget>;
+  directories: readonly string[];
+  onLog: AdapterExecutionContext["onLog"] | undefined;
+}): Promise<AdapterExecutionResult | null> {
+  if (input.directories.length === 0) return null;
+  let probeResult;
+  try {
+    probeResult = await runAdapterExecutionTargetShellCommand(
+      input.runId,
+      input.executionTarget,
+      buildRemoteCodexProjectConfigReadCommand(input.directories),
+      { cwd: "/", env: {}, timeoutSec: 15, maxBufferBytes: 2 * 1024 * 1024 },
+    );
+  } catch {
+    return buildCodexProjectShellEnvProbeFailureResult(
+      "Failed to inspect remote Codex project config for shell_environment_policy.set overrides before starting codex_local.",
+      input.onLog,
+    );
+  }
+  if (probeResult.timedOut || probeResult.exitCode !== 0) {
+    return buildCodexProjectShellEnvProbeFailureResult(
+      "Failed to inspect remote Codex project config for shell_environment_policy.set overrides before starting codex_local.",
+      input.onLog,
+    );
+  }
+  const parsedProbe = parseRemoteCodexProjectConfigReadOutput(probeResult.stdout);
+  if (!parsedProbe.ok) {
+    return buildCodexProjectShellEnvProbeFailureResult(
+      "Failed to parse remote Codex project config inspection output before starting codex_local.",
+      input.onLog,
+    );
+  }
+  if (parsedProbe.unsafePath) {
+    return buildCodexProjectShellEnvProbeFailureResult(
+      `Remote Codex project config "${parsedProbe.unsafePath}" must be a regular non-symlink file before starting codex_local.`,
+      input.onLog,
+    );
+  }
+  if (parsedProbe.oversizedPath) {
+    return buildCodexProjectShellEnvProbeFailureResult(
+      `Remote Codex project config "${parsedProbe.oversizedPath}" exceeds the inspection size limit before starting codex_local.`,
+      input.onLog,
+    );
+  }
+  if (parsedProbe.unreadablePath) {
+    return buildCodexProjectShellEnvProbeFailureResult(
+      `Remote Codex project config "${parsedProbe.unreadablePath}" could not be read to verify shell_environment_policy.set before starting codex_local.`,
+      input.onLog,
+    );
+  }
+  const remoteConflict = findCodexProjectShellEnvConflictInFiles(parsedProbe.files);
+  if (remoteConflict) {
+    return buildCodexProjectShellEnvConflictResult(remoteConflict, input.onLog);
+  }
+  return null;
+}
+
+class CodexProjectConfigInspectionError extends Error {
+  constructor(readonly result: AdapterExecutionResult) {
+    super(result.errorMessage ?? "Remote Codex project config inspection failed.");
+    this.name = "CodexProjectConfigInspectionError";
+  }
+}
+
+async function assertStagedRemoteCodexWorkspaceSafe(
+  input: AcpxRemoteManagedHomeContext,
+  stagedRuntime: AcpxRemoteManagedHomeResult["stagedRuntime"],
+): Promise<void> {
+  if (!stagedRuntime.workspaceRemoteDir || input.executionTarget.kind !== "remote") {
+    return;
+  }
+  const failure = await inspectRemoteCodexProjectDirectories({
+    runId: input.runId,
+    executionTarget: input.executionTarget,
+    directories: [stagedRuntime.workspaceRemoteDir],
+    onLog: input.onLog,
+  });
+  if (failure) {
+    throw new CodexProjectConfigInspectionError(failure);
+  }
+}
+
 async function prepareCodexRemoteManagedHome(
   input: AcpxRemoteManagedHomeContext,
 ): Promise<AcpxRemoteManagedHomeResult> {
@@ -191,7 +326,9 @@ async function prepareCodexRemoteManagedHome(
   if (!effectiveCodexHome) {
     // No managed home resolved (e.g. custom CODEX_HOME cleared) — stage the
     // workspace with no home asset, identical to the no-seam fallback.
-    return { stagedRuntime: await input.stage([]) };
+    const stagedRuntime = await input.stage([]);
+    await assertStagedRemoteCodexWorkspaceSafe(input, stagedRuntime);
+    return { stagedRuntime };
   }
   // API-key runs do not rotate a subscription refresh token. Keep their
   // sandbox auth out of the shared subscription copy-back path altogether.
@@ -223,6 +360,7 @@ async function prepareCodexRemoteManagedHome(
           })),
       },
     ]);
+    await assertStagedRemoteCodexWorkspaceSafe(input, stagedRuntime);
   } catch (err) {
     await fs.rm(stagedCodexHomeDir, { recursive: true, force: true }).catch(() => {});
     throw err;
@@ -394,11 +532,18 @@ export function createCodexAcpExecutor(options: CodexAcpExecutorOptions = {}): C
       currentExecutor = createAcpxEngineExecutor(withCodexAcpDefaults(options));
       executor = currentExecutor;
     }
-    const result = await currentExecutor({
-      ...ctx,
-      config: buildCodexAcpConfig(ctx.config),
-    });
-    return withCodexAuthRefreshFailureClassification(result);
+    try {
+      const result = await currentExecutor({
+        ...ctx,
+        config: buildCodexAcpConfig(ctx.config),
+      });
+      return withCodexAuthRefreshFailureClassification(result);
+    } catch (error) {
+      if (error instanceof CodexProjectConfigInspectionError) {
+        return error.result;
+      }
+      throw error;
+    }
   };
 }
 

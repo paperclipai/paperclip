@@ -17,6 +17,7 @@ const {
   ensureCommandResolvable,
   resolveCommandForLogs,
   prepareAdapterExecutionTargetRuntime,
+  runAdapterExecutionTargetShellCommand,
   startAdapterExecutionTargetPaperclipBridge,
 } = vi.hoisted(() => ({
   runChildProcess: vi.fn(async () => ({
@@ -31,6 +32,17 @@ const {
   ensureCommandResolvable: vi.fn(async () => undefined),
   resolveCommandForLogs: vi.fn(async () => "/usr/bin/codex"),
   prepareAdapterExecutionTargetRuntime: vi.fn(),
+  runAdapterExecutionTargetShellCommand: vi.fn(async (_runId: string, _target: unknown, command: string) => ({
+    exitCode: 0,
+    signal: null,
+    timedOut: false,
+    stdout: command.includes("__PAPERCLIP_CODEX_PROJECT_CONFIG_START__")
+      ? "__PAPERCLIP_CODEX_PROJECT_CONFIG_START__\n__PAPERCLIP_CODEX_PROJECT_CONFIG_END__\n"
+      : "",
+    stderr: "",
+    pid: null,
+    startedAt: new Date().toISOString(),
+  })),
   startAdapterExecutionTargetPaperclipBridge: vi.fn(async () => null),
 }));
 
@@ -53,6 +65,7 @@ vi.mock("@paperclipai/adapter-utils/execution-target", async () => {
   return {
     ...actual,
     prepareAdapterExecutionTargetRuntime,
+    runAdapterExecutionTargetShellCommand,
     startAdapterExecutionTargetPaperclipBridge,
   };
 });

@@ -348,6 +348,7 @@ export interface AdapterExecutionTargetShellOptions {
   env: Record<string, string>;
   timeoutSec?: number;
   graceSec?: number;
+  maxBufferBytes?: number;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
 }
 
@@ -1083,6 +1084,7 @@ export async function runAdapterExecutionTargetShellCommand(
         const result = await runSshCommand(target.spec, command, {
           env,
           timeoutMs: (options.timeoutSec ?? 15) * 1000,
+          ...(typeof options.maxBufferBytes === "number" ? { maxBuffer: options.maxBufferBytes } : {}),
         });
         if (result.stdout) await onLog("stdout", result.stdout);
         if (result.stderr) await onLog("stderr", result.stderr);

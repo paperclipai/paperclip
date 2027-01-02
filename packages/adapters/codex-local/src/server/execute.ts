@@ -106,7 +106,7 @@ import {
 import { prepareCodexRuntimeConfig } from "./runtime-config.js";
 import { resolveCodexDesiredSkillNames } from "./skills.js";
 import { buildCodexExecArgs } from "./codex-args.js";
-import { SANDBOX_INSTALL_COMMAND } from "../index.js";
+import { resolveCodexLocalCliPolicy, SANDBOX_INSTALL_COMMAND } from "../index.js";
 import {
   CODEX_OUTPUT_INACTIVITY_MONITOR_SIGTERM_GRACE_MS,
   createCodexOutputInactivityMonitor,
@@ -119,10 +119,21 @@ import {
   type CodexProcessActivityMonitorHandle,
 } from "./process-activity-monitor.js";
 import {
+  buildCodexProjectShellEnvConflictResult,
+  buildCodexProjectShellEnvProbeFailureResult,
   createCodexAcpExecutor,
+  inspectRemoteCodexProjectDirectories,
   resolveCodexExecutionEngineForRun,
 } from "./acp.js";
-import { codexShellEnvironmentKeys } from "@paperclipai/adapter-utils/codex-shell-environment";
+import {
+  CodexProjectConfigReadError,
+  codexShellEnvironmentKeys,
+  extractCodexCliDirectoryOverrides,
+  findCodexProjectShellEnvConflictInDirectories,
+  findPaperclipShellEnvOverrideInCodexCliArgs,
+  resolveCodexProjectInspectionDirectories,
+  type CodexProjectShellEnvConflict,
+} from "@paperclipai/adapter-utils/codex-shell-environment";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const executeCodexAcp = createCodexAcpExecutor();
@@ -583,8 +594,124 @@ export async function ensureCodexSkillsInjected(
   );
 }
 
+function splitRemoteCopyInspectionDirectories(input: {
+  localCwd: string;
+  cliExtraArgs: readonly string[];
+}): { localDirs: string[]; remoteAbsoluteDirs: string[]; remoteRelativeOverrides: string[] } {
+  const resolvedLocalCwd = path.resolve(input.localCwd);
+  const localDirs = new Set<string>([resolvedLocalCwd]);
+  const remoteAbsoluteDirs = new Set<string>();
+  const remoteRelativeOverrides: string[] = [];
+  for (const override of extractCodexCliDirectoryOverrides(input.cliExtraArgs)) {
+    if (path.posix.isAbsolute(override) || path.isAbsolute(override)) {
+      remoteAbsoluteDirs.add(path.posix.resolve("/", override));
+      continue;
+    }
+    // Always re-probe every relative override on the prepared remote target too,
+    // because a symlink inside the synced checkout can resolve to a remote-only
+    // or differently targeted path on the target host.
+    remoteRelativeOverrides.push(override);
+    const candidateLocal = path.resolve(resolvedLocalCwd, override);
+    const relative = path.relative(resolvedLocalCwd, candidateLocal);
+    if (relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative))) {
+      localDirs.add(candidateLocal);
+    }
+  }
+  return {
+    localDirs: [...localDirs],
+    remoteAbsoluteDirs: [...remoteAbsoluteDirs],
+    remoteRelativeOverrides,
+  };
+}
+
+async function hasDirectGitMarker(directory: string): Promise<boolean> {
+  return fs.lstat(path.join(path.resolve(directory), ".git")).then(() => true, () => false);
+}
+
+async function hasEnclosingGitMarker(directory: string): Promise<boolean> {
+  let current = path.resolve(directory);
+  while (true) {
+    if (await hasDirectGitMarker(current)) return true;
+    const parent = path.dirname(current);
+    if (parent === current) return false;
+    current = parent;
+  }
+}
+
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
+  const rawConfig = parseObject(ctx.config);
+  const rawContext = parseObject(ctx.context);
+  const workspaceContext = parseObject(rawContext.paperclipWorkspace);
+  const workspaceCwd = asString(workspaceContext.cwd, "");
+  const workspaceSource = asString(workspaceContext.source, "");
+  const executionTarget = readAdapterExecutionTarget({
+    executionTarget: ctx.executionTarget,
+    legacyRemoteExecution: ctx.executionTransport?.remoteExecution,
+  });
+  const targetWorkspaceRealization = executionTarget?.workspaceRealization ?? null;
+  const configuredCwd = asString(rawConfig.cwd, "");
+  const useConfiguredInsteadOfAgentHome = workspaceSource === "agent_home" && configuredCwd.length > 0;
+  const effectiveWorkspaceCwd = targetWorkspaceRealization?.mode === "in_place"
+    ? targetWorkspaceRealization.authoritativeRoot
+    : useConfiguredInsteadOfAgentHome ? "" : workspaceCwd;
+  const cwd = effectiveWorkspaceCwd || configuredCwd || process.cwd();
+  const executionTargetIsRemote = adapterExecutionTargetIsRemote(executionTarget);
+  const cliExtraArgs = resolveCodexLocalCliPolicy(rawConfig).extraArgs;
+
+  const cliConfigConflict = findPaperclipShellEnvOverrideInCodexCliArgs(cliExtraArgs);
+  if (cliConfigConflict) {
+    return buildCodexProjectShellEnvConflictResult(cliConfigConflict, ctx.onLog);
+  }
+
+  let localInspectionDirs: string[] = [];
+  let remoteInspectionDirs: string[] = [];
+  let remoteRelativeOverrides: string[] = [];
+  let remoteBaseCwdMissing = false;
+  let remoteBaseCwd = "";
+  let checkoutIsRemoteOnly = false;
+  if (!executionTargetIsRemote) {
+    localInspectionDirs = resolveCodexProjectInspectionDirectories(cwd, cliExtraArgs, "native");
+  } else {
+    remoteBaseCwd = targetWorkspaceRealization?.mode === "in_place"
+      ? targetWorkspaceRealization.authoritativeRoot
+      : executionTarget?.kind === "remote"
+        ? executionTarget.remoteCwd
+        : "";
+    checkoutIsRemoteOnly =
+      targetWorkspaceRealization?.mode === "in_place" || (!effectiveWorkspaceCwd && !configuredCwd);
+    if (checkoutIsRemoteOnly) {
+      if (remoteBaseCwd) {
+        remoteInspectionDirs = resolveCodexProjectInspectionDirectories(remoteBaseCwd, cliExtraArgs, "posix");
+      } else {
+        remoteBaseCwdMissing = true;
+      }
+    } else {
+      const split = splitRemoteCopyInspectionDirectories({
+        localCwd: cwd,
+        cliExtraArgs,
+      });
+      localInspectionDirs = split.localDirs;
+      remoteInspectionDirs = split.remoteAbsoluteDirs;
+      remoteRelativeOverrides = split.remoteRelativeOverrides;
+    }
+  }
+
+  if (localInspectionDirs.length > 0) {
+    let shellEnvConflict: CodexProjectShellEnvConflict | null;
+    try {
+      shellEnvConflict = await findCodexProjectShellEnvConflictInDirectories(localInspectionDirs);
+    } catch (error) {
+      if (error instanceof CodexProjectConfigReadError) {
+        return buildCodexProjectShellEnvProbeFailureResult(error.message, ctx.onLog);
+      }
+      throw error;
+    }
+    if (shellEnvConflict) {
+      return buildCodexProjectShellEnvConflictResult(shellEnvConflict, ctx.onLog);
+    }
+  }
+
   const engineSelection = await resolveCodexExecutionEngineForRun(ctx);
   if (engineSelection.unavailableReason) {
     return {
@@ -598,6 +725,42 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       },
     };
   }
+
+  if (executionTargetIsRemote) {
+    if (remoteBaseCwdMissing) {
+      return buildCodexProjectShellEnvProbeFailureResult(
+        "Failed to resolve remote Codex workspace directory to verify shell_environment_policy.set before starting codex_local.",
+        ctx.onLog,
+      );
+    }
+    // ACP does not forward CLI `--cd` overrides and stages remote copy runs
+    // under `remoteBaseCwd/.paperclip-runtime/runs/<session-key>/workspace`.
+    // SSH staging creates a `.git` boundary for any subdirectory of a local Git
+    // repository, whereas sandbox staging only creates one when `cwd` itself is
+    // a Git root; otherwise Codex walks up into `remoteBaseCwd` and its ancestors.
+    const localCopyCreatesRemoteGitBoundary =
+      executionTarget?.kind === "remote" && executionTarget.transport === "ssh"
+        ? await hasEnclosingGitMarker(cwd)
+        : await hasDirectGitMarker(cwd);
+    const acpCopyInheritsRemoteAncestors =
+      engineSelection.engine === "acp"
+      && !checkoutIsRemoteOnly
+      && Boolean(remoteBaseCwd)
+      && !localCopyCreatesRemoteGitBoundary;
+    const upfrontRemoteDirs = acpCopyInheritsRemoteAncestors
+      ? [...new Set([...remoteInspectionDirs, remoteBaseCwd])]
+      : remoteInspectionDirs;
+    const upfrontRemoteFailure = await inspectRemoteCodexProjectDirectories({
+      runId: ctx.runId,
+      executionTarget,
+      directories: upfrontRemoteDirs,
+      onLog: ctx.onLog,
+    });
+    if (upfrontRemoteFailure) {
+      return upfrontRemoteFailure;
+    }
+  }
+
   if (engineSelection.engine === "acp") {
     return executeCodexAcp(ctx);
   }
@@ -613,9 +776,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const command = asString(config.command, "codex");
   const model = asString(config.model, "");
 
-  const workspaceContext = parseObject(context.paperclipWorkspace);
-  const workspaceCwd = asString(workspaceContext.cwd, "");
-  const workspaceSource = asString(workspaceContext.source, "");
   const workspaceStrategy = asString(workspaceContext.strategy, "");
   const workspaceId = asString(workspaceContext.workspaceId, "");
   const workspaceRepoUrl = asString(workspaceContext.repoUrl, "");
@@ -639,19 +799,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       )
     : [];
   const runtimePrimaryUrl = asString(context.paperclipRuntimePrimaryUrl, "");
-  const executionTarget = readAdapterExecutionTarget({
-    executionTarget: ctx.executionTarget,
-    legacyRemoteExecution: ctx.executionTransport?.remoteExecution,
-  });
-  const targetWorkspaceRealization = executionTarget?.workspaceRealization ?? null;
-  const configuredCwd = asString(config.cwd, "");
-  const useConfiguredInsteadOfAgentHome = workspaceSource === "agent_home" && configuredCwd.length > 0;
-  const effectiveWorkspaceCwd = targetWorkspaceRealization?.mode === "in_place"
-    ? targetWorkspaceRealization.authoritativeRoot
-    : useConfiguredInsteadOfAgentHome ? "" : workspaceCwd;
-  const cwd = effectiveWorkspaceCwd || configuredCwd || process.cwd();
   const envConfig = parseObject(config.env);
-  const executionTargetIsRemote = adapterExecutionTargetIsRemote(executionTarget);
   const useSshHostAuth = executionTarget?.kind === "remote" && executionTarget.transport === "ssh" && executionTarget.spec.useHostAuth === true;
   let configuredCodexHome =
     !useSshHostAuth && typeof envConfig.CODEX_HOME === "string" && envConfig.CODEX_HOME.trim().length > 0
@@ -981,6 +1129,30 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     let paperclipBridge: Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>> = null;
     let executionError: unknown = null;
     try {
+      const postPrepareRemoteDirs = executionTargetIsRemote
+        ? [
+            ...new Set([
+              // Always inspect the prepared remote launch CWD on copy runs so a
+              // non-Git local checkout copied under a remote Git parent cannot
+              // inherit a poisoned ancestor `.codex/config.toml`.
+              ...(!checkoutIsRemoteOnly ? [effectiveExecutionCwd] : []),
+              ...remoteRelativeOverrides.map((override) =>
+                path.posix.resolve(effectiveExecutionCwd, override),
+              ),
+            ]),
+          ]
+        : [];
+      if (postPrepareRemoteDirs.length > 0) {
+        const postPrepareRemoteFailure = await inspectRemoteCodexProjectDirectories({
+          runId,
+          executionTarget: runtimeExecutionTarget ?? null,
+          directories: postPrepareRemoteDirs,
+          onLog,
+        });
+        if (postPrepareRemoteFailure) {
+          return postPrepareRemoteFailure;
+        }
+      }
       let remoteCodexHome = executionTargetIsRemote && !useSshHostAuth
         ? preparedExecutionTargetRuntime?.assetDirs.home ??
           path.posix.join(effectiveExecutionCwd, ".paperclip-runtime", "codex", "home")
