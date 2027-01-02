@@ -23,7 +23,7 @@ export function assertAcpxCredentialFileAdmissible(
   if (!supportsAcpxCredentialFile(agent)) {
     throw new Error("Managed credential files require a supported ACPX profile");
   }
-  if ((CONFLICTING_CREDENTIAL_SOURCES[agent] ?? []).some(name => Boolean(environment?.[name]))) {
+  if ((CONFLICTING_CREDENTIAL_SOURCES[agent] ?? []).some(name => nonEmpty(environment?.[name]))) {
     throw new Error("Managed credential file source is ambiguous");
   }
   return file;
@@ -31,7 +31,7 @@ export function assertAcpxCredentialFileAdmissible(
 
 export function acpxCredentialFileSourcePath(environment: NodeJS.ProcessEnv | undefined): string | undefined {
   const value = environment?.[ACPX_AUTH_JSON_FILE_ENV];
-  return typeof value === "string" && value.length > 0 ? value : undefined;
+  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
 }
 
 const GROK_IDENTITY_KEY = /^.+::[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
