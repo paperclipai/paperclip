@@ -5,7 +5,7 @@ import { and, asc, eq, gt, inArray } from "drizzle-orm";
 import { agentFileRoots, agents, fileStorageDb, heartbeatRuns, type Db } from "@paperclipai/db";
 import { offlineMigrationExecutionWhere } from "./offline-migration-execution.js";
 import type { StorageProvider, StorageService } from "../storage/types.js";
-import { adoptAgentFiles, inspectAgentDirectory } from "./agent-file-store.js";
+import { adoptAgentFiles, inspectAgentDirectory, isAgentFilesMigrationRequired } from "./agent-file-store.js";
 import { agentInstructionsBundleMode, deriveBundleState, resolveManagedInstructionsRoot } from "./agent-instructions.js";
 import { durableAgentFilesEnabled } from "./agent-file-durability.js";
 import { hasUnsettledLocalInstructionCopies } from "./agent-instruction-copy-preservation.js";
@@ -47,7 +47,12 @@ export async function migrateAgentFiles(db: Db, input: {
       if (await hasUnsettledLocalInstructionCopies(tx, { companyId: agent.companyId, agentId: agent.id }))
         return "working_copy_unsettled";
       if (input.apply) {
-        await adoptAgentFiles(tx, agent);
+        try {
+          await adoptAgentFiles(tx, agent);
+        } catch (error) {
+          if (isAgentFilesMigrationRequired(error)) return "legacy_files_missing";
+          throw error;
+        }
         return "durable";
       }
       const root = resolveManagedInstructionsRoot(agent);
