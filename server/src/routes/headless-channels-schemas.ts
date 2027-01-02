@@ -822,6 +822,7 @@ export function headlessChannelsSchemasRoutes(
         if (inserted?.xid) {
           primeDatabaseWorkTransactionId(tx, inserted.xid);
         }
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `company:${targetIssue.companyId}`);
 
         await tx
           .update(issues)

@@ -37,6 +37,7 @@ import {
   workspaceOperations,
   type Db,
 } from "@paperclipai/db";
+import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import {
   type BoardEventView,
   type HeadlessIssueView,
@@ -230,6 +231,47 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
     }
     return issue!;
   }
+
+  it("signals the Dot mailbox after headless issue comments commit", async () => {
+    const { company, channel } = await seedCompanyAndChannel();
+    const issue = await seedTask(company.id, company.issuePrefix, { channelId: channel.id });
+    const required = await seedTask(company.id, company.issuePrefix, { channelId: channel.id });
+    const confirm = await seedTask(company.id, company.issuePrefix, { channelId: channel.id });
+    const commits: Array<Promise<{ hints: string[]; comments: number }>> = [];
+    const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.dotEvents, (event, hints) => {
+      if (event !== "settled" || !hints) return;
+      commits.push(db.select({ id: issueComments.id }).from(issueComments).where(eq(issueComments.companyId, company.id))
+        .then(rows => ({ hints: [...hints], comments: rows.length })));
+    });
+    const post = async (path: string, body: Record<string, unknown>, status: number) => {
+      const start = commits.length;
+      const response = await fetch(`${baseUrl}/api${path}`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+      });
+      const payload = await response.json();
+      expect(response.status, JSON.stringify(payload)).toBe(status);
+      return Promise.all(commits.slice(start));
+    };
+    try {
+      const comments = `/issues/${issue.id}/comments`;
+      const explicit = { text: "One idempotent note", idempotencyKey: "explicit-headless-note" };
+      const results = {
+        ordinary: await post(comments, { text: "A task note" }, 201),
+        serialized: await post(comments, explicit, 201),
+        replay: await post(comments, explicit, 200),
+        channel: await post(`/companies/${company.id}/channels/posts`, { channel: channel.path, text: "A channel-only note" }, 201),
+        ask: await post(`/issues/${issue.id}/ask`, { question: "Which path?", choices: ["A", "B"] }, 200),
+        answer: await post(`/issues/${issue.id}/approve`, { note: "A" }, 200),
+        confirm: await post(`/issues/${confirm.id}/confirm`, { prompt: "Confirm the synthetic action?" }, 200),
+        dependency: await post(`/issues/${issue.id}/dependencies`, { add: [required.identifier], comment: "A dependency note" }, 200),
+      };
+      const companyWake = (comments: number) => [{ hints: [`company:${company.id}`], comments }];
+      expect(results).toEqual({ ordinary: companyWake(1), serialized: companyWake(2), replay: [], channel: [],
+        ask: companyWake(3), answer: companyWake(4), confirm: companyWake(5), dependency: companyWake(6) });
+    } finally {
+      unsubscribe();
+    }
+  });
 
   it("1. atomically pops distinct tasks under concurrent FOR UPDATE SKIP LOCKED claims", async () => {
     const { company, channel } = await seedCompanyAndChannel("workers");

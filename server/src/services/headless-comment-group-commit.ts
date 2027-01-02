@@ -28,6 +28,7 @@ import {
   createAdaptiveCompanyBatcher,
   type PendingEntry,
 } from "./adaptive-company-batcher.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { forEachPostCommitSafely } from "./headless-board-events-write.js";
 import {
   appendBoardEvents,
@@ -248,6 +249,7 @@ async function runCoalescedCommentsBatch(
       if (firstXid) {
         primeDatabaseWorkTransactionId(tx, firstXid);
       }
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `company:${companyId}`);
 
       await touchChannelsLastActivity(
         tx,

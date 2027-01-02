@@ -468,6 +468,7 @@ export async function mutateTaskDependencies(
     }
 
     if (input.comment?.trim()) {
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `company:${issue.companyId}`);
       await tx.insert(issueComments).values({
         companyId: issue.companyId,
         issueId: issue.id,

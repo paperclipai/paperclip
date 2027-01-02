@@ -325,6 +325,7 @@ export async function askOnIssue(
       ],
     };
 
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `company:${issue.companyId}`);
     const [comment] = await tx
       .insert(issueComments)
       .values({
@@ -553,6 +554,7 @@ export async function confirmOnIssue(
       allowDeclineReason: true,
     };
 
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `company:${issue.companyId}`);
     const [comment] = await tx
       .insert(issueComments)
       .values({
@@ -877,6 +879,7 @@ async function resolveInteractionOnIssue(
           ? `Rejected: ${resolutionText}`
           : "Rejected";
 
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `company:${issue.companyId}`);
     const [comment] = await tx
       .insert(issueComments)
       .values({
