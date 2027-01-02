@@ -15,6 +15,14 @@ export function agentJwtSecretCheck(configPath?: string): CheckResult {
     };
   }
 
+  if (process.env.BETTER_AUTH_SECRET?.trim()) {
+    return {
+      name: "Agent JWT secret",
+      status: "pass",
+      message: "Server signing fallback BETTER_AUTH_SECRET is set in this environment",
+    };
+  }
+
   const envPath = resolveAgentJwtEnvFile(configPath);
   const fileSecret = readAgentJwtSecretFromEnvFile(envPath);
 
