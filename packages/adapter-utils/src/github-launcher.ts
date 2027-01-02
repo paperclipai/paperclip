@@ -15,7 +15,7 @@ export function githubLauncherSource(options: { brokerFile?: boolean; interprete
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 // A local git command runs with this launcher as GIT_ASKPASS. Git asks it only
 // when no credential helper answers a request, for example when it fetches a
 // blob that a blobless clone left at a private origin. Git passes one prompt.
@@ -59,6 +59,76 @@ function isLocalCommand(args) {
     return arg === '--version' || arg === '--help' || localGitCommands.has(arg);
   }
   return false;
+}
+const remoteGitCommands = new Set(['clone', 'fetch', 'push', 'ls-remote']);
+function mentionsGithub(value) {
+  if (/github/i.test(value)) return true;
+  try { return /github/i.test(decodeURIComponent(value)); } catch { return true; }
+}
+function remoteHost(value) {
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
+    try { return { host: new URL(value).hostname.toLowerCase() }; } catch { return { unknown: true }; }
+  }
+  const scp = /^(?:([^@\/:]+)@)?([^\/:]+):(?!\/\/)/.exec(value);
+  if (scp && !value.startsWith('.') && (scp[1] || scp[2].includes('.'))) return { host: scp[2].toLowerCase() };
+  return null;
+}
+function targetsOnlyOtherHosts(args, env) {
+  if (program !== 'git') return false;
+  const location = [];
+  let index = 0;
+  for (; index < args.length; index++) {
+    const arg = args[index];
+    if (gitValueOptions.includes(arg)) { location.push(arg, args[index + 1]); index += 1; continue; }
+    if (gitValueOptions.some(option => arg.startsWith(option + '='))) { location.push(arg); continue; }
+    if (gitFlagOptions.includes(arg)) continue;
+    break;
+  }
+  const command = args[index];
+  if (!remoteGitCommands.has(command) || location.some(value => value === undefined)) return false;
+  const rest = args.slice(index + 1);
+  const keepsBroker = arg => mentionsGithub(arg) || arg === '-c' || arg.startsWith('--config') || arg.startsWith('--recurse-submodules')
+    || arg === '--recursive' || arg.startsWith('--recursive=') || arg === '--mirror' || arg.startsWith('--repo');
+  if (rest.some(keepsBroker)) return false;
+  const probeEnv = { ...env, PATH: originalPath.join(path.delimiter), GIT_TERMINAL_PROMPT: '0' };
+  const run = probeArgs => {
+    const result = spawnSync(executable, [...location, ...probeArgs], { env: probeEnv, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
+    return result.status === 0 && typeof result.stdout === 'string' ? result.stdout : null;
+  };
+  const candidates = rest.filter(arg => !arg.startsWith('-'));
+  if (command === 'push') {
+    const rewrites = run(['config', '--get-regexp', 'pushinsteadof$']);
+    if (rewrites && /github/i.test(rewrites)) return false;
+  }
+  const urls = [];
+  if (command !== 'clone') {
+    const top = run(['rev-parse', '--show-toplevel']);
+    if (top === null || fs.existsSync(path.join(top.trim(), '.gitmodules'))) return false;
+    const remotes = run(['remote']);
+    if (remotes === null) return false;
+    for (const name of remotes.split('\n').map(line => line.trim()).filter(Boolean)) {
+      candidates.push(name);
+      const pushUrls = run(['remote', 'get-url', '--push', '--all', name]);
+      if (pushUrls === null) return false;
+      urls.push(...pushUrls.split('\n').map(line => line.trim()).filter(Boolean));
+      const rawPushUrls = run(['config', '--get-all', 'remote.' + name + '.pushurl']);
+      if (rawPushUrls) urls.push(...rawPushUrls.split('\n').map(line => line.trim()).filter(Boolean));
+    }
+  }
+  for (const candidate of candidates) {
+    const resolved = run(['ls-remote', '--get-url', candidate]);
+    if (resolved === null) return false;
+    urls.push(resolved.trim(), candidate);
+  }
+  let hosts = 0;
+  for (const url of urls) {
+    if (mentionsGithub(url)) return false;
+    const target = remoteHost(url);
+    if (!target) continue;
+    if (target.unknown || mentionsGithub(target.host)) return false;
+    hosts += 1;
+  }
+  return hosts > 0;
 }
 // With a Paperclip GitHub connection, repositories are created and forked
 // through its tools so access rules, approvals, owner defaults and audit apply.
@@ -158,7 +228,7 @@ ${options.brokerFile ? String.raw`
     const base = env.PAPERCLIP_GITHUB_BROKER_URL || env.PAPERCLIP_API_URL;
     const brokerAllowed = !anonymousLauncher && !brokerAnonymous;
     localOperation = !askpassPrompt && isLocalCommand(process.argv.slice(2));
-    const askBroker = brokerAllowed && !localOperation;
+    const askBroker = brokerAllowed && !localOperation && !targetsOnlyOtherHosts(process.argv.slice(2), env);
     // A local command asks no broker. It can still need GitHub when it reads an
     // object that a partial clone did not download, so Git can ask the broker
     // through this launcher then. Git runs GIT_ASKPASS directly, without a shell.
