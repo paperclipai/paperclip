@@ -425,14 +425,22 @@ test('retention annotations preserve an already-failed controller result and its
 });
 
 test('campaign collection retains and audits private archives, while public projection omits them', async t => {
-  const f = await fixture(t, { count: 2, requests: 1 }); await f.run();
+  const f = await fixture(t, { count: 2, requests: 1 });
+  f.manifest.attempts[0].timeoutMs = 15_000;
+  f.manifest.models[0].timeoutMs = f.manifest.attempts[0].timeoutMs;
+  await f.save();
+  const { code, report } = await f.run();
+  assert.equal(code, 0, report.child?.stopped ?? report.failure);
+  const originalArtifact = JSON.parse(await readFile(f.requests[0].outputPath, 'utf8'));
+  assert.deepEqual(originalArtifact.statuses, [200]);
+
   const bundle = await packControlledAttempt({ manifest: f.manifest, attemptId: 'attempt-0' });
   const download = join(f.root, 'downloads', 'cell'), attempt = join(download, 'runs', 'attempt-0');
   await mkdir(attempt, { recursive: true });
   const evalCase = { id: 'case-0', checks: [] }, config = { model: 'fixture', provider: 'codex', driver: 'codex_app_server' };
   for (const [name, value] of Object.entries({
     'request.json': f.requests[0].request,
-    'artifact.json': JSON.parse(await readFile(f.requests[0].outputPath, 'utf8')),
+    'artifact.json': originalArtifact,
     'score.json': { attemptId: 'attempt-0', caseId: evalCase.id, passed: true, disposition: 'passed', checks: [] },
     'case.json': evalCase, 'config.json': config, 'controller-evidence.json': bundle,
   })) await writeFile(join(attempt, name), JSON.stringify(value));
@@ -482,7 +490,6 @@ test('campaign collection retains and audits private archives, while public proj
   await writeFile(join(attempt, 'request.json'), JSON.stringify(changedRequest));
   await assert.rejects(aggregateProtocolEvalCampaign(input), /Immutable attempt does not match/);
   await writeFile(join(attempt, 'request.json'), JSON.stringify(f.requests[0].request));
-  const originalArtifact = JSON.parse(await readFile(f.requests[0].outputPath, 'utf8'));
   for (const mutate of [
     value => { value.usage = { estimatedCostNanodollars: 0 }; },
     value => { value.turn = { status: 'completed', assistantText: 'changed outcome' }; },
