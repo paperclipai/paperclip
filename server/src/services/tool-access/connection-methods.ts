@@ -15,6 +15,7 @@ import { isPaperclipCloudConnectorStrategy } from "../oauth-broker-types.js";
 import { honchoManagedArguments } from "../honcho-connection.js";
 import { assertGoogleChatToolArgumentsSupported, googleChatToolInputSchema } from "../google-chat-tool-policy.js";
 import { gmailArchiveToolInputSchema } from "../gmail-archive-tool-policy.js";
+import { bufferUploadInputSchema, BUFFER_MCP_ENDPOINT } from "../connectors/buffer-file-upload.js";
 import { githubOwnerToolInputSchema } from "./github-default-owner.js";
 
 type ConnectionSettings = {
@@ -426,6 +427,10 @@ export function projectedConnectionToolInputSchema(
   inputSchema = googleChatToolInputSchema(connection, toolName, inputSchema);
   inputSchema = gmailArchiveToolInputSchema(connection, toolName, inputSchema);
   inputSchema = githubOwnerToolInputSchema(connection, toolName, inputSchema);
+  if (toolName === "upload_asset" && connection.config.sourceTemplateKey === "buffer" &&
+      remoteEndpointValue(connection.config) === BUFFER_MCP_ENDPOINT) {
+    inputSchema = bufferUploadInputSchema(inputSchema);
+  }
   const sourceTemplateKey =
     typeof connection.config.sourceTemplateKey === "string"
       ? connection.config.sourceTemplateKey

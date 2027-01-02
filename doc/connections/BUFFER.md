@@ -177,6 +177,19 @@ plus 7 tag and asset tools discovered live on 2026-12-08):
 | Ideas (read) | `list_ideas`, `list_idea_groups` | read | Allowed |
 | Post templates, tags & assets (read) | `list_post_templates`, `get_post_template`, `list_tags`, `get_tag`, `list_assets` | read | Allowed |
 | Posts, ideas, templates, tags & assets (write) | `create_post`, `edit_post`, `create_idea`, `create_post_template`, `update_post_template`, `create_tag`, `update_tag`, `upload_asset` | write | Allowed |
+
+### Upload media from a Paperclip task
+
+For a local workspace file, use `call_api` with the current task's
+`POST /api/companies/{companyId}/issues/{issueId}/attachments` operation and
+`files: [{ path: "media.png" }]`. Pass the returned attachment ID as
+`taskAttachmentId` to Buffer's `upload_asset` with the Buffer organization ID.
+This uses the existing upload action's connection permissions and approval rules.
+Paperclip checks access to the task, verifies the stored file's size and digest,
+and sends the bytes to Buffer. The temporary upload token stays in Paperclip.
+The managed transfer uses Paperclip's buffered attachment limit (at most 10 MiB).
+Check `list_assets` if Buffer reports that the asset is still processing.
+
 | Deletes | `delete_post`, `delete_post_template`, `delete_tag` | destructive | Allowed |
 
 All 24 tools are declared in `reviewedTools` on `buffer.json` with
