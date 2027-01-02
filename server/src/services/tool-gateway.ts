@@ -1,6 +1,6 @@
 import { hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
 import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
-import { textAsUuid } from "../database-id-filter.js";
+import { inUuidArray, textAsUuid } from "../database-id-filter.js";
 import { getActorTeamIds } from "./authorization-read-scope.js";
 import { runInstallFilter, searchRunPage, type RunSearchInput } from "./run-tool-search.js";
 import { discoveryCodec, operationDigest, readRunToolReference, runToolReference, schemaChunk } from "./run-tool-reference.js";
@@ -3610,9 +3610,10 @@ export function createToolGatewayService(
     tool?: ToolGatewayDescriptor | null;
     errorCode?: string | null;
     errorMessage?: string | null;
+    executor?: Db;
   }) {
     const metadata = input.tool ? toolAuditMetadata(input.tool) : {};
-    await retryTransientLockContention(() => db.insert(toolCallEvents).values({
+    const insertEvent = () => (input.executor ?? db).insert(toolCallEvents).values({
       companyId: input.session.companyId,
       invocationId: input.invocationId ?? null,
       actionRequestId: input.actionRequestId ?? null,
@@ -3657,7 +3658,79 @@ export function createToolGatewayService(
               ...(input.detectorMetadata ? { promptInjection: input.detectorMetadata } : {}),
             }
           : null,
-    }));
+    });
+    if (input.executor) await insertEvent();
+    else await retryTransientLockContention(insertEvent);
+  }
+
+  async function supersedeEarlierToolActionRequests(input: {
+    session: ToolGatewaySession;
+    toolName: string;
+    keepActionRequestId: string;
+  }): Promise<void> {
+    const { issueId, runId, agentId, companyId } = input.session;
+    if (!issueId || !runId || !agentId) return;
+    const notAskedForByLiveRun = sql`not exists (
+      select 1 from ${toolCallEvents} asked
+      join ${heartbeatRuns} asking_run on asking_run.id = asked.run_id
+      where asked.company_id = ${companyId}
+        and asked.action_request_id = ${toolActionRequests.id}
+        and asked.event_type = 'approval_requested'
+        and (asked.run_id = ${runId} or asking_run.status in ('queued', 'running'))
+    )`;
+    const stale = await db
+      .select({ id: toolActionRequests.id, invocationId: toolActionRequests.invocationId })
+      .from(toolActionRequests)
+      .innerJoin(toolInvocations, eq(toolInvocations.id, toolActionRequests.invocationId))
+      .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, toolInvocations.runId))
+      .where(and(
+        eq(toolActionRequests.companyId, companyId),
+        eq(toolActionRequests.issueId, issueId),
+        eq(toolActionRequests.status, "pending"),
+        ne(toolActionRequests.id, input.keepActionRequestId),
+        isNull(toolActionRequests.approvalId),
+        eq(toolInvocations.agentId, agentId),
+        eq(toolInvocations.toolName, input.toolName),
+        ne(toolInvocations.runId, runId),
+        sql`${heartbeatRuns.status} not in ('queued', 'running')`,
+        notAskedForByLiveRun,
+        sql`not exists (
+          select 1 from ${toolActionRequests} sibling
+          join ${toolInvocations} sibling_invocation on sibling_invocation.id = sibling.invocation_id
+          where sibling.company_id = ${companyId}
+            and sibling.issue_id = ${issueId}
+            and sibling.id <> ${toolActionRequests.id}
+            and sibling_invocation.run_id = ${toolInvocations.runId}
+            and sibling_invocation.tool_name = ${input.toolName}
+        )`,
+      ));
+    if (stale.length === 0) return;
+    const staleIds = stale.map(request => request.id);
+    const now = new Date();
+    const withdrawn = await writeToolReviewChange(db, companyId, async tx => {
+      await tx.select({ id: toolActionRequests.id }).from(toolActionRequests)
+        .where(inUuidArray(toolActionRequests.id, staleIds))
+        .orderBy(asc(toolActionRequests.id))
+        .for("update");
+      const cancelled = await tx
+        .update(toolActionRequests)
+        .set({ status: "cancelled", resolvedAt: now, updatedAt: now })
+        .where(and(inUuidArray(toolActionRequests.id, staleIds), eq(toolActionRequests.status, "pending"), notAskedForByLiveRun))
+        .returning({ id: toolActionRequests.id, invocationId: toolActionRequests.invocationId });
+      if (cancelled.length > 0) {
+        await tx
+          .update(toolInvocations)
+          .set({ approvalState: "expired", idempotencyKey: null, updatedAt: now })
+          .where(inUuidArray(toolInvocations.id, cancelled.map(request => request.invocationId)));
+      }
+      return cancelled;
+    });
+    await Promise.all(withdrawn.map(request => reflectToolActionInteractionLifecycle({
+      actionRequestId: request.id,
+      status: "cancelled",
+      errorCode: "superseded_by_newer_request",
+      errorMessage: "Replaced by a newer request for the same action.",
+    })));
   }
 
   async function reflectToolActionInteractionLifecycle(input: {
@@ -4128,6 +4201,12 @@ export function createToolGatewayService(
         },
       );
     }
+
+    await supersedeEarlierToolActionRequests({
+      session: input.session,
+      toolName: input.tool.name,
+      keepActionRequestId: actionRequest.id,
+    });
 
     await db.transaction(async tx => {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.toolAction);
@@ -13750,7 +13829,7 @@ export function createToolGatewayService(
     toolName: string;
     argumentsHash: string;
     parameters: unknown;
-  }) {
+  }): Promise<{ matched: true; result: unknown; invocationId: string } | null> {
     const match = await matchingAgentActionRequest(input);
     if (!match) return null;
     const { actionRequest, invocation } = match;
@@ -13769,6 +13848,31 @@ export function createToolGatewayService(
         });
     }
     if (actionRequest.status === "pending") {
+      const lockedStatus = await db.transaction(async tx => {
+        const [locked] = await tx.select({ status: toolActionRequests.status }).from(toolActionRequests)
+          .where(eq(toolActionRequests.id, actionRequest.id)).for("update");
+        if (locked?.status !== "pending") return locked?.status ?? null;
+        await writeToolCallEvent({
+          invocationId: invocation.id,
+          actionRequestId: actionRequest.id,
+          session: input.session,
+          eventType: "approval_requested",
+          outcome: "pending",
+          toolName: input.toolName,
+          policyDecision: "require_approval",
+          reasonCode: "requires_approval_policy",
+          metadata: { actionRequestId: actionRequest.id, interactionId: actionRequest.interactionId, replay: true },
+          executor: tx as unknown as Db,
+        });
+        return "pending" as const;
+      });
+      if (lockedStatus === null || lockedStatus === "cancelled" || lockedStatus === "expired") return null;
+      if (lockedStatus !== "pending") return replayMatchingAgentAction(input);
+      await supersedeEarlierToolActionRequests({
+        session: input.session,
+        toolName: input.toolName,
+        keepActionRequestId: actionRequest.id,
+      });
       await throwApprovalRequired({
         invocationId: invocation.id,
         actionRequestId: actionRequest.id,

@@ -5,7 +5,7 @@ import { createServer, type IncomingMessage } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import express from "express";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, asc, desc, eq, sql } from "drizzle-orm";
 import type { LiveEvent } from "@paperclipai/shared";
 import { requestConfirmationPayloadSchema } from "@paperclipai/shared";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
@@ -7494,6 +7494,276 @@ rl.on("line", (line) => {
       status: "pending",
       continuationPolicy: "wake_assignee",
     });
+  });
+
+  async function setupNoteApprovals() {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { issue, run: firstRun } = await createIssueAndRun(db, company.id, agent.id);
+    await allowToolsForAgent(db, company.id, agent.id, ["mcp-remote-fixture:update_note"]);
+    await db.insert(toolPolicies).values({
+      companyId: company.id,
+      name: "Review note updates",
+      policyType: "require_approval",
+      selectors: { toolName: "mcp-remote-fixture:update_note" },
+    });
+    const gateway = createTestToolGatewayService(db);
+    const requestFrom = async (runId: string, body: string) => {
+      const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId });
+      await gateway.executeTool({
+        sessionToken: session.token,
+        tool: "mcp-remote-fixture:update_note",
+        parameters: { noteId: "n1", body },
+      }).then(
+        () => { throw new Error("Expected an approval request"); },
+        (error) => expectGatewayError(error, 409, "approval_required"),
+      );
+    };
+    const startRun = async () => {
+      const [run] = await db.insert(heartbeatRuns).values({
+        companyId: company.id,
+        agentId: agent.id,
+        invocationSource: "assignment",
+        status: "running",
+        contextSnapshot: firstRun.contextSnapshot,
+      }).returning();
+      return run!;
+    };
+    const finishRun = (runId: string) =>
+      db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    const requestStatuses = async () =>
+      (await db.select().from(toolActionRequests).orderBy(asc(toolActionRequests.createdAt))).map((request) => request.status);
+    return { issue, firstRun, requestFrom, startRun, finishRun, requestStatuses };
+  }
+
+  it("withdraws an earlier unanswered request when a newer run asks again for the same action", async () => {
+    const { issue, firstRun, requestFrom, startRun, finishRun, requestStatuses } = await setupNoteApprovals();
+
+    await requestFrom(firstRun.id, "Draft A");
+    await finishRun(firstRun.id);
+    const secondRun = await startRun();
+    await requestFrom(secondRun.id, "Draft B");
+
+    expect(await requestStatuses()).toEqual(["cancelled", "pending"]);
+    const cards = await db.select().from(issueThreadInteractions).orderBy(asc(issueThreadInteractions.createdAt));
+    expect(cards.map((card) => card.status)).toEqual(["cancelled", "pending"]);
+    expect(cards[0]!.result).toMatchObject({
+      outcome: "stale_target",
+      toolAction: { status: "expired", errorCode: "superseded_by_newer_request" },
+    });
+    expect(cards.every((card) => card.issueId === issue.id)).toBe(true);
+  });
+
+  it("withdraws the earlier requests of several ended runs at once", async () => {
+    const { firstRun, requestFrom, startRun, finishRun, requestStatuses } = await setupNoteApprovals();
+
+    await requestFrom(firstRun.id, "Draft A");
+    const secondRun = await startRun();
+    await requestFrom(secondRun.id, "Draft B");
+    await finishRun(firstRun.id);
+    await finishRun(secondRun.id);
+    const thirdRun = await startRun();
+    await requestFrom(thirdRun.id, "Draft C");
+
+    expect(await requestStatuses()).toEqual(["cancelled", "cancelled", "pending"]);
+    const cards = await db.select().from(issueThreadInteractions).orderBy(asc(issueThreadInteractions.createdAt));
+    expect(cards.map((card) => card.status)).toEqual(["cancelled", "cancelled", "pending"]);
+  });
+
+  it("keeps an ended run's batch of requests when a newer run asks for the same tool", async () => {
+    const { firstRun, requestFrom, startRun, finishRun, requestStatuses } = await setupNoteApprovals();
+
+    await requestFrom(firstRun.id, "Draft A");
+    await requestFrom(firstRun.id, "Draft B");
+    await finishRun(firstRun.id);
+    const secondRun = await startRun();
+    await requestFrom(secondRun.id, "Draft C");
+
+    expect(await requestStatuses()).toEqual(["pending", "pending", "pending"]);
+  });
+
+  it("keeps an ended run's batch of requests when a newer run repeats one of them", async () => {
+    const { firstRun, requestFrom, startRun, finishRun, requestStatuses } = await setupNoteApprovals();
+
+    await requestFrom(firstRun.id, "Draft A");
+    await requestFrom(firstRun.id, "Draft B");
+    await finishRun(firstRun.id);
+    const secondRun = await startRun();
+    await requestFrom(secondRun.id, "Draft B");
+
+    expect(await requestStatuses()).toEqual(["pending", "pending"]);
+  });
+
+  it("keeps a repeated request when the same run then asks for another action", async () => {
+    const { firstRun, requestFrom, startRun, finishRun, requestStatuses } = await setupNoteApprovals();
+
+    await requestFrom(firstRun.id, "Draft A");
+    await finishRun(firstRun.id);
+    const secondRun = await startRun();
+    await requestFrom(secondRun.id, "Draft A");
+    await requestFrom(secondRun.id, "Draft B");
+
+    expect(await requestStatuses()).toEqual(["pending", "pending"]);
+  });
+
+  it("reuses each request of an ended run's batch when a newer run repeats them all", async () => {
+    const { firstRun, requestFrom, startRun, finishRun, requestStatuses } = await setupNoteApprovals();
+
+    await requestFrom(firstRun.id, "Draft A");
+    await requestFrom(firstRun.id, "Draft B");
+    await finishRun(firstRun.id);
+    const secondRun = await startRun();
+    await requestFrom(secondRun.id, "Draft A");
+    await requestFrom(secondRun.id, "Draft B");
+
+    expect(await requestStatuses()).toEqual(["pending", "pending"]);
+  });
+
+  it("withdraws a repeated request once the run that repeated it has ended", async () => {
+    const { firstRun, requestFrom, startRun, finishRun, requestStatuses } = await setupNoteApprovals();
+
+    await requestFrom(firstRun.id, "Draft A");
+    await finishRun(firstRun.id);
+    const secondRun = await startRun();
+    await requestFrom(secondRun.id, "Draft A");
+    await finishRun(secondRun.id);
+    const thirdRun = await startRun();
+    await requestFrom(thirdRun.id, "Draft B");
+
+    expect(await requestStatuses()).toEqual(["cancelled", "pending"]);
+  });
+
+  async function untilWaitingOnLock(call: Promise<unknown>) {
+    let settled = false;
+    void call.then(() => { settled = true; }, () => { settled = true; });
+    for (let attempt = 0; attempt < 250 && !settled; attempt += 1) {
+      const [{ waiting }] = await db.execute<{ waiting: number }>(sql`
+        select count(*)::int as waiting from pg_stat_activity
+        where datname = current_database() and wait_event_type = 'Lock'`);
+      if (waiting > 0) return;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  }
+
+  function heldTransaction(hold: (tx: typeof db) => Promise<void>) {
+    let commit!: () => void;
+    let ready!: () => void;
+    const released = new Promise<void>(resolve => { commit = resolve; });
+    const holding = new Promise<void>(resolve => { ready = resolve; });
+    const done = db.transaction(async tx => {
+      await hold(tx as unknown as typeof db);
+      ready();
+      await released;
+    });
+    return { holding, commit, done };
+  }
+
+  it("keeps a repeated request when the same run's cleanup for another action runs before the repeat commits", async () => {
+    const { firstRun, requestFrom, startRun, finishRun, requestStatuses } = await setupNoteApprovals();
+
+    await requestFrom(firstRun.id, "Draft A");
+    await finishRun(firstRun.id);
+    const secondRun = await startRun();
+    const [requestA] = await db.select().from(toolActionRequests);
+    const repeat = heldTransaction(async tx => {
+      await tx.select({ id: toolActionRequests.id }).from(toolActionRequests)
+        .where(eq(toolActionRequests.id, requestA!.id)).for("update");
+      await tx.insert(toolCallEvents).values({
+        companyId: requestA!.companyId,
+        invocationId: requestA!.invocationId,
+        actionRequestId: requestA!.id,
+        runId: secondRun.id,
+        eventType: "approval_requested",
+        outcome: "pending",
+        toolName: "mcp-remote-fixture:update_note",
+      });
+    });
+    await repeat.holding;
+    const askForB = requestFrom(secondRun.id, "Draft B");
+    await untilWaitingOnLock(askForB);
+    repeat.commit();
+    await repeat.done;
+    await askForB;
+
+    expect(await requestStatuses()).toEqual(["pending", "pending"]);
+  });
+
+  it("asks afresh when cleanup withdraws the request a repeat matched before the repeat records it", async () => {
+    const { firstRun, requestFrom, startRun, finishRun, requestStatuses } = await setupNoteApprovals();
+
+    await requestFrom(firstRun.id, "Draft A");
+    await finishRun(firstRun.id);
+    const secondRun = await startRun();
+    const [requestA] = await db.select().from(toolActionRequests);
+    const cleanup = heldTransaction(async tx => {
+      await tx.update(toolActionRequests).set({ status: "cancelled", resolvedAt: new Date() })
+        .where(eq(toolActionRequests.id, requestA!.id));
+      await tx.update(toolInvocations).set({ approvalState: "expired", idempotencyKey: null })
+        .where(eq(toolInvocations.id, requestA!.invocationId));
+    });
+    await cleanup.holding;
+    const repeatA = requestFrom(secondRun.id, "Draft A");
+    await untilWaitingOnLock(repeatA);
+    cleanup.commit();
+    await cleanup.done;
+    await repeatA;
+
+    expect(await requestStatuses()).toEqual(["cancelled", "pending"]);
+  });
+
+  it.each([
+    { answer: "rejected" as const, expectedCode: "action_declined" },
+    { answer: "approved" as const, expectedCode: null },
+  ])("does not ask again when the person answers ($answer) the request a repeat matched before the repeat records it", async ({ answer, expectedCode }) => {
+    const { firstRun, startRun, finishRun, requestFrom } = await setupNoteApprovals();
+
+    await requestFrom(firstRun.id, "Draft A");
+    await finishRun(firstRun.id);
+    const secondRun = await startRun();
+    const [requestA] = await db.select().from(toolActionRequests);
+    const decision = heldTransaction(async tx => {
+      await tx.update(toolActionRequests).set({ status: answer, decidedAt: new Date() })
+        .where(eq(toolActionRequests.id, requestA!.id));
+    });
+    await decision.holding;
+    const gateway = createTestToolGatewayService(db);
+    const session = await gateway.createSession({ companyId: requestA!.companyId, agentId: secondRun.agentId, runId: secondRun.id });
+    const repeatA = gateway.executeTool({
+      sessionToken: session.token,
+      tool: "mcp-remote-fixture:update_note",
+      parameters: { noteId: "n1", body: "Draft A" },
+    }).then(() => null, (error: unknown) => error instanceof ToolGatewayHttpError ? error.reasonCode : String(error));
+    await untilWaitingOnLock(repeatA);
+    decision.commit();
+    await decision.done;
+
+    const outcome = await repeatA;
+    expect(outcome).not.toBe("approval_required");
+    if (expectedCode) expect(outcome).toBe(expectedCode);
+    expect(await db.select().from(toolActionRequests)).toHaveLength(1);
+  });
+
+  it("never withdraws a request that was already approved", async () => {
+    const { firstRun, requestFrom, startRun, finishRun, requestStatuses } = await setupNoteApprovals();
+
+    await requestFrom(firstRun.id, "Draft A");
+    await finishRun(firstRun.id);
+    await db.update(toolActionRequests).set({ status: "approved", decidedAt: new Date() });
+    const secondRun = await startRun();
+    await requestFrom(secondRun.id, "Draft B");
+
+    expect(await requestStatuses()).toEqual(["approved", "pending"]);
+  });
+
+  it("keeps earlier requests from runs that are still in progress", async () => {
+    const { firstRun, requestFrom, startRun, requestStatuses } = await setupNoteApprovals();
+
+    await requestFrom(firstRun.id, "Draft A");
+    await requestFrom(firstRun.id, "Draft B");
+    const otherRun = await startRun();
+    await requestFrom(otherRun.id, "Draft C");
+
+    expect(await requestStatuses()).toEqual(["pending", "pending", "pending"]);
   });
 
   it.each([1, 2])("wraps plugin tool discovery and execution behind the same gateway policy (%i copies)", async copies => {
