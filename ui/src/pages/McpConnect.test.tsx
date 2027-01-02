@@ -333,6 +333,7 @@ it.each([
   { providerKind: "grok_bot", offlineAccess: false, requiresSignIn: false },
   { providerKind: "grok_bot", offlineAccess: true, requiresSignIn: false },
   { providerKind: "openai_dot", offlineAccess: false, requiresSignIn: false },
+  { providerKind: "openai_dot", offlineAccess: false, requiresSignIn: true },
 ] as const)("offers the right approval for $providerKind (ongoing access=$offlineAccess, signed out=$requiresSignIn)", async ({ providerKind, offlineAccess, requiresSignIn }) => {
   Object.assign(route, { agentConnection: true, requiresSignIn });
   vi.mocked(api.get).mockResolvedValueOnce({
@@ -370,6 +371,9 @@ it.each([
       expect(button("Connect organization")).toBeUndefined();
       if (requiresSignIn) expect(page.container.textContent).toContain("Close this tab to cancel");
       else expect(button("Cancel")?.disabled).toBe(false);
+    } else if (requiresSignIn) {
+      expect(page.container.textContent).toContain("lets you continue without signing in");
+      expect(page.container.querySelector('a[href*="/auth"]')).toBeNull();
     } else {
       expect(button("Connect Dot agent")?.disabled).toBe(false);
     }

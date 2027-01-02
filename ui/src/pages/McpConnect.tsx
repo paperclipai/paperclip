@@ -117,8 +117,8 @@ function McpConnectRequest({ id, device = false, agentPairingOnly = false, onEdi
       {requestView.kind === "error" && <p className="text-sm text-muted-foreground">Start a new connection from your assistant.</p>}
       {device && requestView.kind === "error" && <Button variant="outline" onClick={onEditCode}>Enter a different code</Button>}
       {data?.agentConnection && !device && <form className="space-y-3" onSubmit={event => { event.preventDefault(); if (canPair) pairDot.mutate(); }}>
-        <p className="text-sm">Enter the one-use code from Paperclip’s agent setup to review this connection’s access. Keep the code out of chat. Access is granted only when you approve the named agent below.</p>
-        {data.requiresSignIn && requirePairing && <p className="text-sm text-muted-foreground">The pairing code lets you continue without signing in. Close this tab to cancel.</p>}
+        <p className="text-sm">Enter the one-use code from Paperclip’s agent setup to review this connection’s access. Access is granted only when you approve the named agent below.</p>
+        {data.requiresSignIn && (requirePairing || agentPairingOnly) && <p className="text-sm text-muted-foreground">The pairing code lets you continue without signing in. Close this tab to cancel.</p>}
         <label htmlFor="dot-pairing-code" className="text-sm">Pairing code</label>
         <Input id="dot-pairing-code" type="password" autoComplete="off" value={pairingCode} onChange={event => setPairingCode(event.target.value)} required maxLength={32} />
         {previewPending && <p role="status" className="text-sm text-muted-foreground">Checking pairing code…</p>}
@@ -140,7 +140,7 @@ function McpConnectRequest({ id, device = false, agentPairingOnly = false, onEdi
         <div className="flex justify-end"><Button type="submit" disabled={!canPair}>{pairDot.isPending ? "Connecting…" : "Allow agent connection"}</Button></div>
       </form>}
       {data && <>
-        {data.requiresSignIn ? !requirePairing && <Button asChild><Link to={`/auth?next=${encodeURIComponent(returnPath)}`}>Sign in / Create account</Link></Button> : <>
+        {data.requiresSignIn ? !requirePairing && !agentPairingOnly && <Button asChild><Link to={`/auth?next=${encodeURIComponent(returnPath)}`}>Sign in / Create account</Link></Button> : <>
           {!requirePairing && <>
             {data.requestedCompanyId ? <div className="flex items-center gap-4 rounded-md border border-border p-4">
               {company && <CompanyPatternIcon companyName={company.name} logoUrl={company.logoUrl} className="size-14 shrink-0 rounded-lg text-xl" />}

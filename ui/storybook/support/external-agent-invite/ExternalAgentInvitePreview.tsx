@@ -89,6 +89,9 @@ export function ExternalAgentInvitePreview({
           onMuseContinue={() => setMuseDraft(undefined)}
           approvalHref={pendingApproval ? "/approvals/example-muse-hire" : undefined}
           connection={connection}
+          dotResourceUrl={preparing || invitationUnavailable ? undefined : "https://paperclip.example/mcp/runner"}
+          dotPairingCode={{ code: "example-pairing-code", validate: async () => true }}
+          dotAgentId="example-dot"
           onSelect={value => { setPreset(value); if (value === "muse") setMuseDraft({ name: "", role: "general" }); setScreen("setup"); }}
           onBack={() => setScreen("picker")}
           onClose={() => setScreen("closed")}
