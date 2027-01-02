@@ -17,10 +17,24 @@ import { automaticFollowUpPacing } from "../services/recovery/automatic-follow-u
 import { requestTaskRetry } from "../services/task-retry.js";
 import { reconcileRetainedWorkspaces } from "../services/workspace-recovery.js";
 import { hasRequiredWorkspaceRecovery } from "../services/workspace-restore-recovery-state.js";
+import { cancellationIntentId } from "../services/native-runtime/native-cancellation-request.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { advanceStoredTime } from "./helpers/advance-stored-time.js";
 import { leasedTaskWorkspace } from "./helpers/leased-task-workspace.js";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "./helpers/native-restart.js";
+
+const stopDelivery = vi.hoisted(() => new Map<string, Promise<void>>());
+vi.mock("../services/native-runtime/index.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/native-runtime/index.js")>();
+  return {
+    ...actual,
+    cancelNativeSession: async (...args: Parameters<typeof actual.cancelNativeSession>) => {
+      const pending = stopDelivery.get(args[0]);
+      if (pending) await pending;
+      return actual.cancelNativeSession(...args);
+    },
+  };
+});
 
 const preparationFault = vi.hoisted(() => ({
   current: null as null | { runId: string; phase: string; act: () => Promise<void> },
@@ -263,7 +277,7 @@ describeEmbeddedPostgres("same-run retry that fails before its provider starts",
   }, 150_000);
 
   it.each(["workspace_selection", "run_output"])("stays stopped when a person stops it while it prepares (%s)", async (phase) => {
-    const f = await interruptedRetry(`SAME-RUN-RETRY-STOP-${phase.replace("_", "-").toUpperCase()}`);
+    const f = await interruptedRetry(`SAME-RUN-RETRY-STOP-${randomUUID()}-${phase.replace("_", "-").toUpperCase()}`);
     const workspace = await leasedWorkspace(f);
     if (phase === "workspace_selection") await workspace.prepare();
     const opened: string[] = [];
@@ -272,23 +286,34 @@ describeEmbeddedPostgres("same-run retry that fails before its provider starts",
       throw new Error("Provider session requested");
     } }) as never });
     let stop: Promise<unknown> | null = null;
+    const requestId = randomUUID();
+    const delivery = Promise.withResolvers<void>();
+    stopDelivery.set(f.runId, delivery.promise);
     try {
       preparationFault.current = { runId: f.runId, phase, act: async () => {
         if (phase === "run_output") await workspace.prepare();
-        stop = heartbeat.cancelRun(f.runId, "Cancelled by a user", { cancellationRequestId: randomUUID(),
+        stop = heartbeat.cancelRun(f.runId, "Cancelled by a user", { cancellationRequestId: requestId,
           cancellationRequestedByUserId: f.userId, resultJson: { cancelledByActorType: "user", cancelledByUserId: f.userId } });
         await vi.waitFor(async () => expect((await readOutcome(f)).run.resultJson?.executionCancellation)
           .toMatchObject({ state: expect.any(String) }), { timeout: 15_000, interval: 20 });
       } };
       await heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
       await heartbeat.drainActiveRunExecutions();
+      const beforeDelivery = await readOutcome(f);
+      delivery.resolve();
       await stop;
+      expect(beforeDelivery.run.resultJson?.executionCancellation).toMatchObject({ state: "requested" });
       await recover(f, heartbeat, workspace.environmentRuntime, 4);
       const stopped = await readOutcome(f);
       expect({ status: stopped.run.status, leaseOwner: stopped.owner.leaseOwner, followUps: stopped.followUps.length })
         .toEqual({ status: "cancelled", leaseOwner: null, followUps: 0 });
+      expect(stopped.run.resultJson?.nativeCancellation).toMatchObject({
+        intentId: cancellationIntentId(requestId), dispatchState: "acknowledged",
+      });
       expect(opened).not.toContain(f.issueId);
     } finally {
+      delivery.resolve();
+      stopDelivery.delete(f.runId);
       preparationFault.current = null;
       await heartbeat.drainActiveRunExecutions();
       await workspace.cleanup();
