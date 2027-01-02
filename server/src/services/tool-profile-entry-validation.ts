@@ -1,7 +1,8 @@
 import { toolApplications, toolCatalogEntries, toolConnections, type Db } from "@paperclipai/db";
-import type { CreateToolProfileEntryForProfile } from "@paperclipai/shared";
+import { GITHUB_ORGANIZATION_ADVISORY_ACTION, type CreateToolProfileEntryForProfile } from "@paperclipai/shared";
 import { and, eq, inArray, or } from "drizzle-orm";
 import { badRequest, notFound, unprocessable } from "../errors.js";
+import { readHostedGitHubConnectionIds } from "./connectors/github/advisory-access.js";
 
 const UUID_IDENTIFIER = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const REFERENCE_BATCH_SIZE = 500;
@@ -39,6 +40,7 @@ export async function assertProfileEntryInputs(
   const connectionIds = new Set<string>();
   const connectionUids = new Set<string>();
   const catalogEntries = new Set<string>();
+  const organizationAdvisories = new Map<string, string>();
   const references = (key: "applicationId" | "connectionId" | "catalogEntryId") =>
     [...new Set(entries.flatMap(entry => entry[key] ? [entry[key]!] : []))];
 
@@ -61,10 +63,15 @@ export async function assertProfileEntryInputs(
     }
   }
   for (const ids of referenceBatches(references("catalogEntryId"))) {
-    const rows = await db.select({ id: toolCatalogEntries.id }).from(toolCatalogEntries)
+    const rows = await db.select({ id: toolCatalogEntries.id, toolName: toolCatalogEntries.toolName, connectionId: toolCatalogEntries.connectionId }).from(toolCatalogEntries)
       .where(and(eq(toolCatalogEntries.companyId, companyId), inArray(toolCatalogEntries.id, ids)));
-    for (const row of rows) catalogEntries.add(row.id.toLowerCase());
+    for (const row of rows) {
+      const id = row.id.toLowerCase();
+      catalogEntries.add(id);
+      if (row.toolName === GITHUB_ORGANIZATION_ADVISORY_ACTION) organizationAdvisories.set(id, row.connectionId);
+    }
   }
+  const blockedAdvisoryConnections = await readHostedGitHubConnectionIds(db, companyId, organizationAdvisories.values());
 
   for (const entry of entries) {
     assertProfileEntryShape(entry);
@@ -77,6 +84,10 @@ export async function assertProfileEntryInputs(
     }
     if (entry.catalogEntryId && !catalogEntries.has(entry.catalogEntryId.toLowerCase())) {
       throw unprocessable("Tool profile catalog entry selector must belong to the same company");
+    }
+    const advisoryConnection = entry.catalogEntryId && organizationAdvisories.get(entry.catalogEntryId.toLowerCase());
+    if (entry.effect !== "exclude" && advisoryConnection && blockedAdvisoryConnections.has(advisoryConnection)) {
+      throw badRequest("Disabled actions cannot be enabled");
     }
   }
 }

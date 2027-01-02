@@ -3,7 +3,7 @@ import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { agents, heartbeatRuns } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
-import { AI_CONNECTION_POOL_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
+import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
 import { aiRuntimeConnectionBindingSchema } from "@paperclipai/shared";
 import {
   agentHasProviderLimitEvidence, agentProviderLimitCooldown, runProviderLimitCredential, runProviderQuotaScope, type ProviderLimitCredential,
@@ -73,6 +73,8 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       resumingAdmittedRun: boolean; conversation: boolean;
       /** Set once dispatch has chosen the run's environment. */
       sshAuthentication?: SshAuthentication;
+      /** Optional preloaded result of agentHasProviderLimitEvidence from an earlier read wave. */
+      preloadedHasLimitEvidence?: boolean;
     },
   ): Promise<boolean> {
     if (options.resumingAdmittedRun || options.conversation) return false;
@@ -83,9 +85,13 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     // use another account, or whose limited account was revoked, is not held.
     // Most agents have no live limit, so resolving the account waits for one.
     let quotaScope: string | null = null;
-    const cooldown = await agentHasProviderLimitEvidence(db, {
-      companyId: run.companyId, agentId: run.agentId, runId: run.id, now,
-    }).then(async limited => {
+    const hasLimitEvidencePromise =
+      options.preloadedHasLimitEvidence !== undefined
+        ? Promise.resolve(options.preloadedHasLimitEvidence)
+        : agentHasProviderLimitEvidence(db, {
+            companyId: run.companyId, agentId: run.agentId, runId: run.id, now,
+          });
+    const cooldown = await hasLimitEvidencePromise.then(async limited => {
       if (!limited) return null;
       quotaScope = deps.providerQuotaScope ? await deps.providerQuotaScope(agent, run) : runProviderQuotaScope(run.contextSnapshot, run.runnerProfileJson);
       const ssh = options.sshAuthentication !== undefined ? options.sshAuthentication
@@ -137,7 +143,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
         try {
           // Each wait is one retry at the reset; evidence expires within a day.
           const retry = await scheduleBoundedRetryForRun(deferred, agent, {
-            now, retryReason: AI_CONNECTION_POOL_WAIT_RETRY_REASON, wakeReason: "provider_limit_retry",
+            now, retryReason: PROVIDER_LIMIT_WAIT_RETRY_REASON, wakeReason: "provider_limit_retry",
             maxAttempts: (run.scheduledRetryAttempt ?? 0) + 1,
             delayMs: Math.max(1000, cooldown.resetAt.getTime() - now.getTime() + 1000),
           });
@@ -190,6 +196,7 @@ async function agentProviderLimitCredential(
     const selection = await aiConnectionService(db).select({
       companyId: agent.companyId, agentId: agent.id, userId: responsibleUserId, adapterType: agent.adapterType,
       model: config.model, runnerProvider: config.provider, acpxAgent: config.acpxAgent, binding,
+      allowPersonalDefaultFallback: true,
     });
     return { kind: "grants", grantIds: [selection.grant.id] };
   } catch {
@@ -241,7 +248,7 @@ export async function releaseProviderLimitWaits(db: Db, input: {
     .where(and(
       eq(heartbeatRuns.companyId, input.companyId),
       eq(heartbeatRuns.status, "scheduled_retry"),
-      eq(heartbeatRuns.scheduledRetryReason, AI_CONNECTION_POOL_WAIT_RETRY_REASON),
+      inArray(heartbeatRuns.scheduledRetryReason, [PROVIDER_LIMIT_WAIT_RETRY_REASON, AI_CONNECTION_POOL_WAIT_RETRY_REASON]),
       gt(heartbeatRuns.scheduledRetryAt, now),
       ...(input.agentId ? [eq(heartbeatRuns.agentId, input.agentId)] : []),
       ...(input.runId ? [eq(heartbeatRuns.id, input.runId)] : []),

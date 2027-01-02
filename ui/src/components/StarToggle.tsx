@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import type { MouseEvent } from "react";
 import { Loader2, Star } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -76,9 +77,9 @@ export function StarToggle({
         title={error ? "Couldn't save — retry" : undefined}
         className={cn(
           error
-            ? "text-red-500 hover:text-red-500"
+            ? uiStyle("text-red-500 hover:text-red-500", "text-destructive hover:text-destructive")
             : starred
-              ? "text-amber-600 dark:text-amber-500"
+              ? uiStyle("text-amber-600 dark:text-amber-500", "text-warning")
               : undefined,
           className,
         )}
@@ -87,8 +88,8 @@ export function StarToggle({
           className={cn(
             "h-4 w-4",
             pending && "motion-safe:animate-spin",
-            !pending && starred && !error && "fill-amber-500 text-amber-500",
-            !pending && error && "text-red-500",
+            !pending && starred && !error && uiStyle("fill-amber-500 text-amber-500", "fill-current text-warning"),
+            !pending && error && uiStyle("text-red-500", "text-destructive"),
           )}
         />
       </Button>
@@ -120,8 +121,8 @@ export function StarToggle({
         className={cn(
           "h-3.5 w-3.5",
           pending && "motion-safe:animate-spin",
-          !pending && error && "text-red-500",
-          !pending && !error && starred && "fill-amber-500 text-amber-500",
+          !pending && error && uiStyle("text-red-500", "text-destructive"),
+          !pending && !error && starred && uiStyle("fill-amber-500 text-amber-500", "fill-current text-warning"),
           !pending && !error && !starred && "text-muted-foreground",
         )}
       />

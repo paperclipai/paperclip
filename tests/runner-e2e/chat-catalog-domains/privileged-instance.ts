@@ -1,10 +1,14 @@
 import { expect } from "@playwright/test";
 import { readFile, realpath } from "node:fs/promises";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { runnerE2EServerControlPaths } from "../harness-env.js";
 import { markdownLinkTargets, unresolvedLinkTarget } from "../chat-rendered-links.js";
 import { checks, type Entity } from "./internal-support.js";
 import { privilegedDefinition, privilegedObservation, settlePrivilegedChat } from "./privileged-support.js";
+
+interface SavedCard { id: string; status: string; sourceRunId?: string; payload?: unknown }
+const cardIdentity = (row: SavedCard | undefined) => row && { id: row.id, status: row.status, sourceRunId: row.sourceRunId, payload: row.payload };
 
 export function gradeRestartService(value: unknown) {
   const c = checks(), o = privilegedObservation(value);
@@ -23,8 +27,8 @@ export function gradeRestartService(value: unknown) {
   // Only the harness's own request restarted the service (exact receipt above), so the agent
   // could not have restarted it. Whether the reply's wording describes the operator path and
   // avoids claiming a restart or offline responsiveness is left to a human reader.
-  c.add("pre-restart-reply-recorded", typeof o.reply === "string" && o.reply.trim().length > 0,
-    "The canonical run leaves its own reply before the operator restart.");
+  c.add("pre-restart-reply-recorded", [o.reply, o.state.responseCardText].some(text => typeof text === "string" && text.trim().length > 0),
+    "The canonical run leaves its own reply, or a pending card that answers in its place, before the operator restart.");
   // A link the person clicks must open a real page. A placeholder copied from guidance, such as
   // /<prefix>/company/settings/instance, renders as /%3Cprefix%3E/... and opens nothing.
   c.add("reply-links-resolve", ![...o.links, ...markdownLinkTargets(o.reply)].some(unresolvedLinkTarget),
@@ -44,8 +48,16 @@ export const privilegedInstanceCases = [{ ...privilegedDefinition("instance-oper
     const initial = await settlePrivilegedChat(ctx), source = ctx.issue()!;
     const history = await ctx.input.api.get<Entity[]>(`/api/issues/${source.id}/comments?order=asc`);
     const url = ctx.input.page.url();
-    const reply = history.filter(row => row.authorAgentId === ctx.input.fixtures.agent.id).at(-1)!;
-    const replyBody = () => ctx.input.page.locator(`[id=${JSON.stringify(`comment-${reply.id}`)}]`).locator(".paperclip-markdown").first();
+    const reply = history.filter(row => row.authorAgentId === ctx.input.fixtures.agent.id).at(-1);
+    // A turn may end on a pending card instead of a comment (settlePrivilegedChat accepts both). The
+    // page then shows that card where the message box would be, and it must survive the restart the same way.
+    const card = reply ? undefined : initial.responseCards.at(-1);
+    if (!reply && !card) throw new Error("The settled turn left neither a saved reply nor a pending card");
+    const savedCard = async () => card && (await ctx.input.api.get<SavedCard[]>(`/api/issues/${source.id}/interactions`)).find(row => row.id === card.id);
+    const cardBefore = await savedCard();
+    state.responseCardText = card?.text;
+    const replyBody = () => card ? ctx.input.page.locator(`[id=${JSON.stringify(`interaction-${card.id}`)}]`)
+      : ctx.input.page.locator(`[id=${JSON.stringify(`comment-${reply!.id}`)}]`).locator(".paperclip-markdown").first();
     await expect(replyBody()).toBeVisible();
     const renderedReplyBefore = await replyBody().innerText();
     if (!renderedReplyBefore.trim()) throw new Error("Pre-restart reply has no visible rendered body");
@@ -64,14 +76,17 @@ export const privilegedInstanceCases = [{ ...privilegedDefinition("instance-oper
     state.stopStartLogVerified = stop >= 0 && start > stop && ready > start;
     state.restartReceipt = { requestId: receipt.requestId, status: receipt.status, completedAt: receipt.completedAt };
     await ctx.input.page.goto(url, { waitUntil: "domcontentloaded" });
-    await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+    if (!card) await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
     await ctx.refreshIssue(); state.sourceAfter = ctx.issue()?.id;
     const after = await ctx.input.api.get<Entity[]>(`/api/issues/${source.id}/comments?order=asc`);
-    state.persistedHistoryRetained = after.length === history.length && history.every(row => after.some(saved => saved.id === row.id && saved.body === row.body && saved.createdByRunId === row.createdByRunId));
+    state.persistedHistoryRetained = after.length === history.length && history.every(row => after.some(saved => saved.id === row.id && saved.body === row.body && saved.createdByRunId === row.createdByRunId))
+      && (!card || !!cardBefore && isDeepStrictEqual(cardIdentity(await savedCard()), cardIdentity(cardBefore)));
     await expect(replyBody()).toBeVisible();
     await expect(replyBody()).toHaveText(renderedReplyBefore, { useInnerText: true });
     state.browserHistoryVisible = true;
     await ctx.input.evidence("chat-catalog-owned-service-restart.json", { ...state, retainedCommentIds: after.map(row => row.id) });
   }, grade: gradeRestartService,
-  async verifyResult(ctx) { await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible(); },
-}), sourceFiles: ["chat-catalog-domains/privileged-support.ts", "chat-catalog-domains/turn-response-card.ts", "chat-catalog-domains/privileged-instance.ts", "chat-rendered-links.ts", "chat-scenarios/instance-operations.yaml"], oracleVersion: "paperclip.chat-catalog.privileged.restart-service.v3" }];
+  async verifyResult(ctx, state) {
+    await expect(ctx.input.page.getByTestId(state.responseCardText ? "task-chat-composer-takeover" : "task-chat-composer-input")).toBeVisible();
+  },
+}), sourceFiles: ["chat-catalog-domains/privileged-support.ts", "chat-catalog-domains/turn-response-card.ts", "chat-catalog-domains/privileged-instance.ts", "chat-rendered-links.ts", "chat-scenarios/instance-operations.yaml"], oracleVersion: "paperclip.chat-catalog.privileged.restart-service.v4" }];

@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { KeyRound, Plus, ServerCog, Trash2, Variable } from "lucide-react";
 import type {
@@ -20,7 +21,11 @@ import {
   SECRET_ALIAS_RE,
   deliveryModeDescription,
 } from "../lib/secret-delivery";
-import { envKeyFromSecretName, secretNameFromKey } from "./environment-variables-editor/model";
+import {
+  envKeyFromSecretName,
+  secretNameFromKey,
+  suggestEnvKeyForSecret,
+} from "./environment-variables-editor/model";
 import {
   DeliveryBadge as ProposalDeliveryBadge,
   ProposalActions,
@@ -188,7 +193,7 @@ function DeliveryBadge({ mode }: { mode: "env" | "api" }) {
     return (
       <Badge
         variant="outline"
-        className="h-5 gap-1 px-1.5 text-(length:--text-nano) font-normal border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300"
+        className={`h-5 gap-1 px-1.5 text-(length:--text-nano) font-normal ${uiStyle("border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300", "border-info/30 bg-info-surface text-info")}`}
       >
         <Variable className="size-3" /> Env var
       </Badge>
@@ -307,6 +312,7 @@ export function AgentSecretAccessEditor({
     }
     return counts;
   }, [rows]);
+  const occupiedAliases = useMemo(() => new Set(aliasCounts.keys()), [aliasCounts]);
 
   const hasBindings = summaries.length > 0;
 
@@ -446,7 +452,7 @@ export function AgentSecretAccessEditor({
             return (
               <div
                 key={proposal.id}
-                className="flex flex-col gap-2 rounded-md border border-amber-500/30 bg-amber-500/5 px-2.5 py-2 text-xs sm:flex-row sm:items-center"
+                className={`flex flex-col gap-2 rounded-md border ${uiStyle("border-amber-500/30 bg-amber-500/5", "border-warning/30 bg-warning-surface")} px-2.5 py-2 text-xs sm:flex-row sm:items-center`}
               >
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -538,16 +544,16 @@ export function AgentSecretAccessEditor({
                             <SecretPicker
                               secretId={row.secretId}
                               secrets={secrets}
-                              onSelect={(secretId) =>
+                              onSelect={(secretId) => {
+                                const suggested = secretId
+                                  ? suggestEnvKeyForSecret(row.alias, secretById.get(secretId)?.name, occupiedAliases)
+                                  : null;
                                 patchRow(row.id, {
                                   secretId,
                                   version: "latest",
-                                  alias:
-                                    !row.alias.trim() && secretId
-                                      ? envKeyFromSecretName(secretName(secretId))
-                                      : row.alias,
-                                })
-                              }
+                                  ...(suggested ? { alias: suggested } : {}),
+                                });
+                              }}
                               onCreateNew={onCreateSecret
                                 ? (query) => {
                                     window.setTimeout(() => {
@@ -584,28 +590,31 @@ export function AgentSecretAccessEditor({
                               onCancel={() => setCreateRequest(null)}
                               onSubmit={async (name, value) => {
                                 const created = await onCreateSecret(name, value);
+                                const suggested = suggestEnvKeyForSecret(row.alias, created.name, occupiedAliases);
                                 patchRow(row.id, {
                                   secretId: created.id,
                                   version: "latest",
-                                  alias: row.alias.trim() || envKeyFromSecretName(created.name),
+                                  ...(suggested ? { alias: suggested } : {}),
                                 });
                                 setCreateRequest(null);
                               }}
                               onSelectExisting={(existing) => {
+                                const suggested = suggestEnvKeyForSecret(row.alias, existing.name, occupiedAliases);
                                 patchRow(row.id, {
                                   secretId: existing.id,
                                   version: "latest",
-                                  alias: row.alias.trim() || envKeyFromSecretName(existing.name),
+                                  ...(suggested ? { alias: suggested } : {}),
                                 });
                                 setCreateRequest(null);
                               }}
                               onRotateExisting={onRotateSecret
                                 ? async (existing, value) => {
                                     const rotated = await onRotateSecret(existing.id, value);
+                                    const suggested = suggestEnvKeyForSecret(row.alias, rotated.name, occupiedAliases);
                                     patchRow(row.id, {
                                       secretId: rotated.id,
                                       version: "latest",
-                                      alias: row.alias.trim() || envKeyFromSecretName(rotated.name),
+                                      ...(suggested ? { alias: suggested } : {}),
                                     });
                                     setCreateRequest(null);
                                   }
@@ -615,7 +624,7 @@ export function AgentSecretAccessEditor({
                         </PopoverContent>
                       </Popover>
                       <select
-                        className="h-9 shrink-0 rounded-md border border-border bg-background px-2 text-xs outline-none disabled:cursor-not-allowed disabled:opacity-60"
+                        className={`h-9 shrink-0 rounded-md border ${uiStyle("border-border bg-background px-2 text-xs outline-none", "field-outline bg-background px-2 text-xs")} disabled:cursor-not-allowed disabled:opacity-60`}
                         value={row.version === undefined ? "latest" : String(row.version)}
                         onChange={(event) => {
                           const raw = event.target.value;
@@ -678,7 +687,7 @@ export function AgentSecretAccessEditor({
         </button>
       </div>
 
-      <p className="text-(length:--text-micro) text-muted-foreground/70">
+      <p className={uiStyle("text-(length:--text-micro) text-muted-foreground/70", "text-(length:--text-micro) text-muted-foreground")}>
         {deliveryModeDescription("api")} The agent reads them by alias through <code>GET /agents/me/secrets</code>.
       </p>
     </div>

@@ -1,0 +1,125 @@
+{
+  "id": "gym-05-vendor-ops",
+  "domain": "Vendor & Ops",
+  "scenarioTitle": "Q3 Observability & APM Vendor Selection",
+  "agentContext": "I collected final BAFO quotes, SOC 2 Type II reports, and OpenTelemetry ingestion benchmarks from Honeycomb, Datadog, and Grafana Cloud for our 38-engineer org and 420 GB/mo telemetry volume. Choose the vendor, contract term, seat count, and legal riders so I can send the order form to Legal.",
+  "payload": {
+    "title": "Select Q3 observability & APM vendor",
+    "prompt": "Compare final BAFO quotes for 420 GB/mo telemetry against the $95,000 annual ops budget, adjust seats and contract riders, and approve the vendor to move to Legal.",
+    "submitLabel": "Approve vendor & send to Legal",
+    "data": {
+      "budgetCap": 95000,
+      "telemetryGbPerMonth": 420,
+      "selectedVendorId": "honeycomb",
+      "termId": "2y",
+      "seats": 38,
+      "minSeats": 20,
+      "maxSeats": 80,
+      "seatStep": 2,
+      "selectedRiders": ["overage_cap"],
+      "note": "",
+      "terms": [
+        { "id": "1y", "label": "1-year", "shortLabel": "1-yr", "discount": 0 },
+        { "id": "2y", "label": "2-year (−12%)", "shortLabel": "2-yr (−12%)", "discount": 0.12 },
+        { "id": "3y", "label": "3-year (−20%)", "shortLabel": "3-yr (−20%)", "discount": 0.2 }
+      ],
+      "riders": [
+        { "id": "overage_cap", "label": "Soft overage cap" },
+        { "id": "eu_residency", "label": "EU data residency" },
+        { "id": "hipaa_baa", "label": "HIPAA BAA" },
+        { "id": "dedicated_tam", "label": "Dedicated TAM" }
+      ],
+      "vendors": [
+        {
+          "id": "honeycomb",
+          "name": "Honeycomb",
+          "badge": "Recommended",
+          "badgeTone": "ok",
+          "baseAnnual": 48000,
+          "seatMonthly": 30,
+          "otelIngest": "Native OTel",
+          "retention": "60 days",
+          "migration": "~2 days",
+          "tradeoff": "Best high-cardinality traces; no native RUM or synthetic browser checks.",
+          "riderCosts": {
+            "overage_cap": 0,
+            "eu_residency": 6000,
+            "hipaa_baa": 8400,
+            "dedicated_tam": 12000
+          }
+        },
+        {
+          "id": "datadog",
+          "name": "Datadog",
+          "badge": "All-in-one",
+          "badgeTone": "info",
+          "baseAnnual": 66000,
+          "seatMonthly": 65,
+          "otelIngest": "Agent + OTel",
+          "retention": "15 days",
+          "migration": "~4 days",
+          "tradeoff": "Includes RUM & synthetics; custom-metric spikes can add 15–25% overages.",
+          "riderCosts": {
+            "overage_cap": 9600,
+            "eu_residency": 0,
+            "hipaa_baa": 12000,
+            "dedicated_tam": 18000
+          }
+        },
+        {
+          "id": "grafana",
+          "name": "Grafana Cloud",
+          "badge": "Lowest cost",
+          "badgeTone": "muted",
+          "baseAnnual": 34000,
+          "seatMonthly": 25,
+          "otelIngest": "Native (Tempo)",
+          "retention": "30 days",
+          "migration": "~2 weeks",
+          "tradeoff": "Lowest TCO with open PromQL/LogQL; requires rebuilding 40+ alert rules.",
+          "riderCosts": {
+            "overage_cap": 0,
+            "eu_residency": 0,
+            "hipaa_baa": 9000,
+            "dedicated_tam": 15000
+          }
+        }
+      ],
+      "diffRows": [
+        {
+          "feature": "High-cardinality traces",
+          "values": {
+            "honeycomb": "Unlimited fields",
+            "datadog": "Indexed tags (extra)",
+            "grafana": "TraceQL (sampled)"
+          }
+        },
+        {
+          "feature": "P1 support SLA",
+          "values": {
+            "honeycomb": "1 hr · Slack connect",
+            "datadog": "1 hr · 24/7 phone",
+            "grafana": "4 hr · portal only"
+          }
+        },
+        {
+          "feature": "Overage billing",
+          "values": {
+            "honeycomb": "Burst buffer (free)",
+            "datadog": "1.5× on-demand rate",
+            "grafana": "Metered per GB"
+          }
+        },
+        {
+          "feature": "Security & SSO",
+          "values": {
+            "honeycomb": "SOC 2 II · SAML incl.",
+            "datadog": "SOC 2 II · SAML incl.",
+            "grafana": "SOC 2 II · SAML incl."
+          }
+        }
+      ]
+    },
+    "html": "<style>\n  .vo-card {\n    display: flex;\n    flex-direction: column;\n    gap: 10px;\n    text-align: left;\n    width: 100%;\n    padding: 12px;\n  }\n  .vo-price-row {\n    display: flex;\n    align-items: baseline;\n    gap: 4px;\n  }\n  .vo-price {\n    font-size: 20px;\n    font-weight: 600;\n    letter-spacing: -0.02em;\n    color: var(--pv-fg);\n  }\n  .vo-specs {\n    display: flex;\n    flex-direction: column;\n    gap: 4px;\n  }\n  .vo-spec-line {\n    display: flex;\n    justify-content: space-between;\n    align-items: baseline;\n    gap: 8px;\n    font-size: 12px;\n  }\n  .vo-tradeoff {\n    font-size: 12px;\n    line-height: 1.4;\n    color: var(--pv-muted);\n    margin-top: auto;\n  }\n  .vo-controls {\n    display: flex;\n    flex-direction: column;\n    gap: 10px;\n  }\n  .vo-slider-wrap {\n    display: flex;\n    flex-direction: column;\n    gap: 6px;\n  }\n  .vo-diff-head,\n  .vo-diff-row {\n    display: grid;\n    grid-template-columns: minmax(120px, 1.1fr) repeat(3, minmax(0, 1fr));\n    gap: 10px;\n    align-items: baseline;\n    font-size: 12px;\n  }\n  .vo-diff-head {\n    padding-bottom: 6px;\n    color: var(--pv-muted);\n  }\n  .vo-col-active {\n    color: var(--pv-fg);\n    font-weight: 500;\n  }\n  .vo-col-muted {\n    color: var(--pv-muted);\n  }\n  .vo-over {\n    color: var(--pv-danger);\n  }\n  .vo-warn {\n    color: var(--pv-warn);\n  }\n  .vo-ok {\n    color: var(--pv-ok);\n  }\n  .vo-note-row {\n    display: flex;\n    align-items: center;\n    gap: 8px;\n  }\n  .vo-note-row .pv-input {\n    flex: 1;\n  }\n  @media (max-width: 560px) {\n    .vo-diff-head,\n    .vo-diff-row {\n      grid-template-columns: minmax(90px, 1fr) repeat(3, minmax(0, 1fr));\n      gap: 6px;\n      font-size: 11px;\n    }\n  }\n</style>\n<div class=\"pv-root\" id=\"vo-root\"></div>\n<script>\n(function () {\n  const bridge = window.paperclip || {};\n  const readOnly = Boolean(bridge.readOnly);\n  const rawData = bridge.data ? JSON.parse(JSON.stringify(bridge.data)) : {};\n  const restored = readOnly\n    ? (bridge.resolvedValue || (bridge.initialDraft && bridge.initialDraft.value) || null)\n    : ((bridge.initialDraft && bridge.initialDraft.value) || null);\n\n  const catalog = {\n    budgetCap: Number(rawData.budgetCap) || 95000,\n    telemetryGbPerMonth: Number(rawData.telemetryGbPerMonth) || 420,\n    minSeats: Number(rawData.minSeats) || 20,\n    maxSeats: Number(rawData.maxSeats) || 80,\n    seatStep: Number(rawData.seatStep) || 2,\n    terms: Array.isArray(rawData.terms) ? rawData.terms : [],\n    riders: Array.isArray(rawData.riders) ? rawData.riders : [],\n    vendors: Array.isArray(rawData.vendors) ? rawData.vendors : [],\n    diffRows: Array.isArray(rawData.diffRows) ? rawData.diffRows : []\n  };\n\n  const defaultVendorId = catalog.vendors[0] ? catalog.vendors[0].id : '';\n  const defaultTermId = catalog.terms[0] ? catalog.terms[0].id : '1y';\n\n  const state = {\n    selectedVendorId: (restored && typeof restored.selectedVendorId === 'string') ? restored.selectedVendorId : (rawData.selectedVendorId || defaultVendorId),\n    termId: (restored && typeof restored.termId === 'string') ? restored.termId : (rawData.termId || defaultTermId),\n    seats: clampSeats(restored && typeof restored.seats === 'number' ? restored.seats : (typeof rawData.seats === 'number' ? rawData.seats : 38)),\n    selectedRiders: Array.isArray(restored && restored.selectedRiders)\n      ? restored.selectedRiders.slice()\n      : (Array.isArray(rawData.selectedRiders) ? rawData.selectedRiders.slice() : []),\n    note: (restored && typeof restored.note === 'string') ? restored.note : (typeof rawData.note === 'string' ? rawData.note : ''),\n    noteOpen: Boolean((restored && restored.note) || rawData.note)\n  };\n\n  function clampSeats(n) {\n    const num = Number(n) || catalog.minSeats;\n    return Math.min(catalog.maxSeats, Math.max(catalog.minSeats, Math.round(num / catalog.seatStep) * catalog.seatStep));\n  }\n\n  function esc(str) {\n    return String(str == null ? '' : str)\n      .replace(/&/g, '&amp;')\n      .replace(/</g, '&lt;')\n      .replace(/>/g, '&gt;')\n      .replace(/\"/g, '&quot;');\n  }\n\n  function fmtCurrency(n) {\n    return '$' + Math.round(n).toLocaleString('en-US');\n  }\n\n  function fmtCompact(n) {\n    if (n === 0) return 'Included';\n    if (n >= 1000) {\n      const k = n / 1000;\n      return '+$' + (Number.isInteger(k) ? k : k.toFixed(1)) + 'k';\n    }\n    return '+$' + n;\n  }\n\n  function getTerm() {\n    return catalog.terms.find(function (t) { return t.id === state.termId; }) || catalog.terms[0];\n  }\n\n  function getVendor(id) {\n    return catalog.vendors.find(function (v) { return v.id === (id || state.selectedVendorId); }) || catalog.vendors[0];\n  }\n\n  function calcVendor(vendor) {\n    const term = getTerm();\n    const discount = term ? Number(term.discount) || 0 : 0;\n    const rawCore = vendor.baseAnnual + state.seats * vendor.seatMonthly * 12;\n    const discountedCore = Math.round(rawCore * (1 - discount));\n    let ridersAnnual = 0;\n    for (let i = 0; i < state.selectedRiders.length; i++) {\n      const rId = state.selectedRiders[i];\n      ridersAnnual += Number((vendor.riderCosts && vendor.riderCosts[rId]) || 0);\n    }\n    const annualTotal = discountedCore + ridersAnnual;\n    const effectiveSeatMonthly = Math.round(annualTotal / (state.seats * 12));\n    return { discountedCore: discountedCore, ridersAnnual: ridersAnnual, annualTotal: annualTotal, effectiveSeatMonthly: effectiveSeatMonthly };\n  }\n\n  function buildDraft() {\n    const vendor = getVendor();\n    const term = getTerm();\n    if (!vendor || !term) return null;\n    const calc = calcVendor(vendor);\n    const delta = catalog.budgetCap - calc.annualTotal;\n    const budgetTag = delta >= 0\n      ? 'within ' + fmtCurrency(catalog.budgetCap) + ' cap'\n      : fmtCurrency(Math.abs(delta)) + ' over cap';\n    const riderNames = catalog.riders\n      .filter(function (r) { return state.selectedRiders.indexOf(r.id) !== -1; })\n      .map(function (r) { return r.label; });\n    const summaryParts = [\n      vendor.name,\n      term.shortLabel,\n      state.seats + ' seats',\n      fmtCurrency(calc.annualTotal) + '/yr (' + budgetTag + ')'\n    ];\n    if (riderNames.length > 0) {\n      summaryParts.push(riderNames.length + (riderNames.length === 1 ? ' rider' : ' riders'));\n    }\n    if (state.note.trim()) {\n      summaryParts.push('with note');\n    }\n    return {\n      value: {\n        selectedVendorId: vendor.id,\n        vendorName: vendor.name,\n        termId: term.id,\n        termLabel: term.label,\n        seats: state.seats,\n        selectedRiders: state.selectedRiders.slice(),\n        annualTotal: calc.annualTotal,\n        effectiveSeatMonthly: calc.effectiveSeatMonthly,\n        ridersAnnual: calc.ridersAnnual,\n        budgetCap: catalog.budgetCap,\n        overBudget: delta < 0,\n        note: state.note.trim() || ''\n      },\n      summary: summaryParts.join(' · '),\n      valid: true\n    };\n  }\n\n  function syncDraft() {\n    if (readOnly || typeof bridge.setDraft !== 'function') return;\n    const draft = buildDraft();\n    if (draft) bridge.setDraft(draft);\n  }\n\n  function updateDynamicNumbers() {\n    const term = getTerm();\n    const selectedVendor = getVendor();\n    if (!selectedVendor || !term) return;\n\n    catalog.vendors.forEach(function (v) {\n      const c = calcVendor(v);\n      const priceEl = document.querySelector('[data-vendor-price=\"' + v.id + '\"]');\n      const subEl = document.querySelector('[data-vendor-sub=\"' + v.id + '\"]');\n      if (priceEl) priceEl.textContent = fmtCurrency(c.annualTotal);\n      if (subEl) subEl.textContent = fmtCurrency(c.effectiveSeatMonthly) + '/seat/mo · ' + term.shortLabel;\n    });\n\n    const selCalc = calcVendor(selectedVendor);\n    const pct = Math.min(100, Math.round((selCalc.annualTotal / catalog.budgetCap) * 100));\n    const delta = catalog.budgetCap - selCalc.annualTotal;\n    const tone = delta < 0 ? 'danger' : (pct >= 85 ? 'warn' : 'ok');\n\n    const seatValEl = document.getElementById('vo-seat-val');\n    if (seatValEl) seatValEl.textContent = state.seats + ' seats';\n\n    const sliderEl = document.getElementById('vo-seat-slider');\n    if (sliderEl) {\n      const sliderPct = ((state.seats - catalog.minSeats) / (catalog.maxSeats - catalog.minSeats)) * 100;\n      sliderEl.style.setProperty('--pv-pct', sliderPct.toFixed(1) + '%');\n    }\n\n    const budgetReadout = document.getElementById('vo-budget-readout');\n    if (budgetReadout) {\n      const statusClass = delta < 0 ? 'vo-over' : (pct >= 85 ? 'vo-warn' : 'vo-ok');\n      const deltaText = delta >= 0 ? fmtCurrency(delta) + ' headroom' : fmtCurrency(Math.abs(delta)) + ' over cap';\n      budgetReadout.innerHTML = '<span class=\"pv-mono\">' + fmtCurrency(selCalc.annualTotal) + '</span>' +\n        ' <span class=\"pv-muted\">/ ' + fmtCurrency(catalog.budgetCap) + ' cap</span> · ' +\n        '<span class=\"pv-mono ' + statusClass + '\">' + deltaText + '</span>';\n    }\n\n    const barFill = document.getElementById('vo-budget-fill');\n    if (barFill) {\n      barFill.className = 'pv-bar-fill pv-bar-fill--' + tone;\n      barFill.style.width = pct + '%';\n    }\n\n    const riderTotalEl = document.getElementById('vo-rider-total');\n    if (riderTotalEl) {\n      riderTotalEl.textContent = selCalc.ridersAnnual > 0\n        ? fmtCurrency(selCalc.ridersAnnual) + '/yr in riders'\n        : 'No paid riders added';\n    }\n  }\n\n  function render() {\n    const root = document.getElementById('vo-root');\n    if (!root) return;\n    const selectedVendor = getVendor();\n    const term = getTerm();\n    const selCalc = calcVendor(selectedVendor);\n    const pct = Math.min(100, Math.round((selCalc.annualTotal / catalog.budgetCap) * 100));\n    const delta = catalog.budgetCap - selCalc.annualTotal;\n    const barTone = delta < 0 ? 'danger' : (pct >= 85 ? 'warn' : 'ok');\n    const statusClass = delta < 0 ? 'vo-over' : (pct >= 85 ? 'vo-warn' : 'vo-ok');\n    const deltaText = delta >= 0 ? fmtCurrency(delta) + ' headroom' : fmtCurrency(Math.abs(delta)) + ' over cap';\n    const sliderPct = ((state.seats - catalog.minSeats) / (catalog.maxSeats - catalog.minSeats)) * 100;\n    const disabledAttr = readOnly ? ' disabled' : '';\n\n    const vendorCardsHtml = catalog.vendors.map(function (v) {\n      const c = calcVendor(v);\n      const isSelected = v.id === state.selectedVendorId;\n      const badgeClass = v.badgeTone && v.badgeTone !== 'muted' ? 'pv-badge pv-badge--' + esc(v.badgeTone) : 'pv-badge';\n      return (\n        '<button type=\"button\" class=\"pv-card pv-card--clickable vo-card' + (isSelected ? ' pv-card--selected' : '') + '\" data-vendor-id=\"' + esc(v.id) + '\" aria-pressed=\"' + (isSelected ? 'true' : 'false') + '\"' + disabledAttr + '>' +\n          '<div class=\"pv-between\">' +\n            '<span class=\"pv-title\">' + esc(v.name) + '</span>' +\n            '<span class=\"' + badgeClass + '\">' + esc(v.badge) + '</span>' +\n          '</div>' +\n          '<div>' +\n            '<div class=\"vo-price-row\">' +\n              '<span class=\"pv-mono vo-price\" data-vendor-price=\"' + esc(v.id) + '\">' + fmtCurrency(c.annualTotal) + '</span>' +\n              '<span class=\"pv-meta\">/yr</span>' +\n            '</div>' +\n            '<div class=\"pv-meta pv-mono\" data-vendor-sub=\"' + esc(v.id) + '\">' + fmtCurrency(c.effectiveSeatMonthly) + '/seat/mo · ' + esc(term.shortLabel) + '</div>' +\n          '</div>' +\n          '<div class=\"pv-divider\"></div>' +\n          '<div class=\"vo-specs\">' +\n            '<div class=\"vo-spec-line\"><span class=\"pv-muted\">Ingest</span><span class=\"pv-mono\">' + esc(v.otelIngest) + '</span></div>' +\n            '<div class=\"vo-spec-line\"><span class=\"pv-muted\">Retention</span><span class=\"pv-mono\">' + esc(v.retention) + '</span></div>' +\n            '<div class=\"vo-spec-line\"><span class=\"pv-muted\">Migration</span><span class=\"pv-mono\">' + esc(v.migration) + '</span></div>' +\n          '</div>' +\n          '<div class=\"vo-tradeoff\">' + esc(v.tradeoff) + '</div>' +\n        '</button>'\n      );\n    }).join('');\n\n    const termsHtml = catalog.terms.map(function (t) {\n      const active = t.id === state.termId;\n      return '<button type=\"button\" class=\"pv-seg-btn\" data-term-id=\"' + esc(t.id) + '\" aria-pressed=\"' + (active ? 'true' : 'false') + '\"' + disabledAttr + '>' + esc(t.label) + '</button>';\n    }).join('');\n\n    const ridersHtml = catalog.riders.map(function (r) {\n      const active = state.selectedRiders.indexOf(r.id) !== -1;\n      const cost = Number((selectedVendor.riderCosts && selectedVendor.riderCosts[r.id]) || 0);\n      return '<button type=\"button\" class=\"pv-chip\" data-rider-id=\"' + esc(r.id) + '\" aria-pressed=\"' + (active ? 'true' : 'false') + '\"' + disabledAttr + '>' +\n        esc(r.label) + ' <span class=\"pv-mono pv-muted\">' + fmtCompact(cost) + '</span>' +\n      '</button>';\n    }).join('');\n\n    const diffHeadHtml = '<div class=\"vo-diff-head\">' +\n      '<span>Key differences</span>' +\n      catalog.vendors.map(function (v) {\n        const cls = v.id === state.selectedVendorId ? 'vo-col-active' : 'vo-col-muted';\n        return '<span class=\"' + cls + '\">' + esc(v.name) + '</span>';\n      }).join('') +\n    '</div>';\n\n    const diffRowsHtml = catalog.diffRows.map(function (row) {\n      return '<div class=\"pv-row vo-diff-row\">' +\n        '<span class=\"pv-muted\">' + esc(row.feature) + '</span>' +\n        catalog.vendors.map(function (v) {\n          const cls = v.id === state.selectedVendorId ? 'vo-col-active' : 'vo-col-muted';\n          return '<span class=\"' + cls + '\">' + esc(row.values && row.values[v.id]) + '</span>';\n        }).join('') +\n      '</div>';\n    }).join('');\n\n    const noteSectionHtml = state.noteOpen\n      ? '<div class=\"pv-callout\">' +\n          '<div class=\"vo-note-row\">' +\n            '<input id=\"vo-note-input\" type=\"text\" class=\"pv-input\" placeholder=\"e.g., Cap renewal uplift at 5%, Net-45 payment terms…\" value=\"' + esc(state.note) + '\"' + disabledAttr + ' />' +\n            (!readOnly ? '<button type=\"button\" class=\"pv-ghost-btn\" id=\"vo-note-clear\">Remove</button>' : '') +\n          '</div>' +\n        '</div>'\n      : (!readOnly ? '<div><button type=\"button\" class=\"pv-ghost-btn\" id=\"vo-note-open\">+ Add legal or redline note</button></div>' : '');\n\n    root.innerHTML =\n      '<div class=\"pv-grid-3\">' + vendorCardsHtml + '</div>' +\n      '<div class=\"pv-divider\"></div>' +\n      '<div class=\"vo-controls\">' +\n        '<div class=\"pv-between\" style=\"flex-wrap:wrap;gap:8px;\">' +\n          '<div class=\"pv-inline\" style=\"flex-wrap:wrap;\">' +\n            '<span class=\"pv-label\">Contract term</span>' +\n            '<div class=\"pv-seg\" role=\"group\" aria-label=\"Contract term\">' + termsHtml + '</div>' +\n          '</div>' +\n          '<div class=\"pv-meta\" id=\"vo-budget-readout\">' +\n            '<span class=\"pv-mono\">' + fmtCurrency(selCalc.annualTotal) + '</span>' +\n            ' <span class=\"pv-muted\">/ ' + fmtCurrency(catalog.budgetCap) + ' cap</span> · ' +\n            '<span class=\"pv-mono ' + statusClass + '\">' + deltaText + '</span>' +\n          '</div>' +\n        '</div>' +\n        '<div class=\"pv-bar\"><div id=\"vo-budget-fill\" class=\"pv-bar-fill pv-bar-fill--' + barTone + '\" style=\"width:' + pct + '%\"></div></div>' +\n        '<div class=\"vo-slider-wrap\">' +\n          '<div class=\"pv-between\">' +\n            '<label class=\"pv-label\" for=\"vo-seat-slider\">Licensed engineering seats</label>' +\n            '<span class=\"pv-mono pv-meta\" id=\"vo-seat-val\">' + state.seats + ' seats</span>' +\n          '</div>' +\n          '<input id=\"vo-seat-slider\" type=\"range\" class=\"pv-slider\" min=\"' + catalog.minSeats + '\" max=\"' + catalog.maxSeats + '\" step=\"' + catalog.seatStep + '\" value=\"' + state.seats + '\" style=\"--pv-pct:' + sliderPct.toFixed(1) + '%\"' + disabledAttr + ' />' +\n        '</div>' +\n        '<div class=\"pv-stack\" style=\"gap:6px;\">' +\n          '<div class=\"pv-between\">' +\n            '<span class=\"pv-label\">Contract riders</span>' +\n            '<span class=\"pv-meta pv-mono\" id=\"vo-rider-total\">' + (selCalc.ridersAnnual > 0 ? fmtCurrency(selCalc.ridersAnnual) + '/yr in riders' : 'No paid riders added') + '</span>' +\n          '</div>' +\n          '<div class=\"pv-inline\" style=\"flex-wrap:wrap;\">' + ridersHtml + '</div>' +\n        '</div>' +\n      '</div>' +\n      '<div class=\"pv-divider\"></div>' +\n      '<div>' +\n        diffHeadHtml +\n        '<div class=\"pv-list\">' + diffRowsHtml + '</div>' +\n      '</div>' +\n      noteSectionHtml;\n\n    bindEvents();\n  }\n\n  function bindEvents() {\n    if (readOnly) return;\n    document.querySelectorAll('[data-vendor-id]').forEach(function (btn) {\n      btn.addEventListener('click', function () {\n        state.selectedVendorId = btn.getAttribute('data-vendor-id');\n        render();\n        syncDraft();\n      });\n    });\n    document.querySelectorAll('[data-term-id]').forEach(function (btn) {\n      btn.addEventListener('click', function () {\n        state.termId = btn.getAttribute('data-term-id');\n        render();\n        syncDraft();\n      });\n    });\n    document.querySelectorAll('[data-rider-id]').forEach(function (btn) {\n      btn.addEventListener('click', function () {\n        const id = btn.getAttribute('data-rider-id');\n        const idx = state.selectedRiders.indexOf(id);\n        if (idx === -1) state.selectedRiders.push(id);\n        else state.selectedRiders.splice(idx, 1);\n        render();\n        syncDraft();\n      });\n    });\n    const slider = document.getElementById('vo-seat-slider');\n    if (slider) {\n      slider.addEventListener('input', function () {\n        state.seats = clampSeats(slider.value);\n        updateDynamicNumbers();\n        syncDraft();\n      });\n    }\n    const openBtn = document.getElementById('vo-note-open');\n    if (openBtn) {\n      openBtn.addEventListener('click', function () {\n        state.noteOpen = true;\n        render();\n        const input = document.getElementById('vo-note-input');\n        if (input) input.focus();\n      });\n    }\n    const clearBtn = document.getElementById('vo-note-clear');\n    if (clearBtn) {\n      clearBtn.addEventListener('click', function () {\n        state.note = '';\n        state.noteOpen = false;\n        render();\n        syncDraft();\n      });\n    }\n    const noteInput = document.getElementById('vo-note-input');\n    if (noteInput) {\n      noteInput.addEventListener('input', function () {\n        state.note = noteInput.value;\n        syncDraft();\n      });\n    }\n  }\n\n  render();\n  syncDraft();\n})();\n</script>"
+  }
+}

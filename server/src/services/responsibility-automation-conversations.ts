@@ -27,7 +27,7 @@ import { issueService } from "./issues.js";
 import { responsibilityService } from "./responsibilities.js";
 import { agentWakesOnItsOwn } from "./routine-standing-checks.js";
 import { routineSuggestionService, type AutomationFromTask } from "./routine-suggestions.js";
-import { routineService } from "./routines.js";
+import { routineService, type RoutineActor } from "./routines.js";
 
 type IssueRow = typeof issues.$inferSelect;
 
@@ -391,7 +391,7 @@ export function automationConversationService(
       issueRef: { id: string; companyId: string },
       interactionId: string,
       input: AcceptAutomationProposal,
-      actor: { userId: string; runId: string | null },
+      actor: Pick<RoutineActor, "requester"> & { userId: string; runId: string | null },
     ): Promise<AcceptedAutomation> {
       await assertEnabled();
       const issue = await loadConversationIssue(issueRef);
@@ -432,7 +432,7 @@ export function automationConversationService(
             : trigger.kind === "webhook"
               ? { kind: "webhook", label: clip(`Webhook: ${trigger.caller}`, 120) }
               : { kind: "heartbeat", label: "Standing check on each wake-up" },
-        }, { userId: actor.userId, runId: actor.runId }, suggestions.noteRoutineFor(issue, interactionId, claim.claimId));
+        }, { userId: actor.userId, runId: actor.runId, requester: actor.requester }, suggestions.noteRoutineFor(issue, interactionId, claim.claimId));
       } catch (error) {
         await interactions.releaseAutomationProposalClaim(issue, interactionId, claim.claimId).catch((releaseError) => {
           logger.warn({ err: releaseError, interactionId }, "Could not reopen an automation proposal whose automation failed");

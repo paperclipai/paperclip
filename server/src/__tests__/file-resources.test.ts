@@ -27,6 +27,7 @@ import {
   type WorkspaceFileResourceService,
 } from "../routes/file-resources.js";
 import {
+  WORKSPACE_FILE_HTML_MAX_BYTES,
   WORKSPACE_FILE_TEXT_MAX_BYTES,
   workspaceFileResourceService,
   type PreparedWorkspaceFileDownload,
@@ -1416,6 +1417,66 @@ describeEmbeddedPostgres("workspace file resources", () => {
       .query({ workspace: "project", path: "index.html", download: "1" });
     expect(downloaded.status).toBe(200);
     expect(downloaded.headers["content-disposition"]).toBe('attachment; filename="index.html"');
+  });
+
+  it("allows HTML workspace previews up to WORKSPACE_FILE_HTML_MAX_BYTES while capping plain text at 512 KiB", async () => {
+    const { projectRoot, executionRoot } = await makeWorkspace();
+    const graph = await seedGraph(db, { projectRoot, executionRoot });
+    const largeHtml = `<!doctype html><body>${"a".repeat(WORKSPACE_FILE_TEXT_MAX_BYTES + 1024)}</body>`;
+    await fs.writeFile(path.join(projectRoot, "gallery.html"), largeHtml, "utf8");
+    await fs.writeFile(
+      path.join(projectRoot, "oversized.html"),
+      Buffer.alloc(WORKSPACE_FILE_HTML_MAX_BYTES + 1, "a"),
+    );
+
+    const app = createApp(db, {
+      type: "board",
+      userId: "board-user",
+      companyIds: [graph.companyId],
+      source: "session",
+      isInstanceAdmin: false,
+    });
+
+    const listRes = await request(app)
+      .get(`/api/issues/${graph.issueId}/file-resources/list`)
+      .query({ workspace: "project" });
+    expect(listRes.status).toBe(200);
+    const items = listRes.body.items as Array<{ relativePath: string; capabilities: { preview: boolean } }>;
+    expect(items.find((item) => item.relativePath === "gallery.html")?.capabilities.preview).toBe(true);
+    expect(items.find((item) => item.relativePath === "oversized.html")?.capabilities.preview).toBe(false);
+
+    const resolvedLarge = await request(app)
+      .get(`/api/issues/${graph.issueId}/file-resources/resolve`)
+      .query({ workspace: "project", path: "gallery.html" });
+    expect(resolvedLarge.status).toBe(200);
+    expect(resolvedLarge.body).toMatchObject({
+      contentType: "text/html",
+      previewKind: "text",
+      denialReason: null,
+      capabilities: { preview: true },
+    });
+
+    const contentLarge = await request(app)
+      .get(`/api/issues/${graph.issueId}/file-resources/content`)
+      .query({ workspace: "project", path: "gallery.html" });
+    expect(contentLarge.status).toBe(200);
+    expect(contentLarge.body.content.encoding).toBe("utf8");
+    expect(contentLarge.body.content.data.length).toBe(largeHtml.length);
+
+    const resolvedOversized = await request(app)
+      .get(`/api/issues/${graph.issueId}/file-resources/resolve`)
+      .query({ workspace: "project", path: "oversized.html" });
+    expect(resolvedOversized.status).toBe(200);
+    expect(resolvedOversized.body).toMatchObject({
+      denialReason: "too_large",
+      capabilities: { preview: false },
+    });
+
+    const contentOversized = await request(app)
+      .get(`/api/issues/${graph.issueId}/file-resources/content`)
+      .query({ workspace: "project", path: "oversized.html" });
+    expect(contentOversized.status).toBe(422);
+    expect(contentOversized.body.code).toBe("too_large");
   });
 
   it("rejects remote workspaces without fetching provider resources", async () => {

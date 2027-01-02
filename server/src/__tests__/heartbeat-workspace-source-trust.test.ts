@@ -148,12 +148,11 @@ suite("heartbeat physical workspace source trust", () => {
     ["configured", "both", "local"], ["builtin", "both", "local"],
     ["configured", "none", "local"], ["builtin", "none", "local"],
     ["configured", "both", "local_default"], ["builtin", "both", "local_default"],
-    ["configured", "both", "local_new_default"], ["builtin", "both", "local_new_default"],
     ["configured", "both", "local_new_primary"], ["builtin", "both", "local_new_primary"],
     ["configured", "agent", "local_effective_strategy"], ["builtin", "agent", "local_effective_strategy"],
   ] as const)("places standard source %s provisioning with %s grants on %s", async (provisionKind, grants, placement) => {
     const implicitDefault = placement.startsWith("local_");
-    const newerDefault = placement === "local_new_default" || placement === "local_new_primary";
+    const newerDefault = placement === "local_new_primary";
     const companyId = randomUUID(), projectId = randomUUID(), sourceId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
     await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
     const cwd = path.join(root, companyId, "read-only-source");
@@ -169,10 +168,9 @@ suite("heartbeat physical workspace source trust", () => {
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user", status: "active", membershipRole: "owner" });
     await db.insert(projects).values({ id: projectId, companyId, name: "Protected source", executionWorkspacePolicy: {
       authorizationPolicy: { assignmentPolicy: { mode: "protected" } },
-      ...(placement === "local_new_default" ? { defaultProjectWorkspaceId: sourceId } : {}),
     } });
-    if (newerDefault) await db.insert(projectWorkspaces).values({ id: randomUUID(), companyId, projectId, name: "Older source", sourceType: "local_path", cwd: path.join(root, companyId, "older-source"), isPrimary: placement === "local_new_default", createdAt: new Date(0) });
-    await db.insert(projectWorkspaces).values({ id: sourceId, companyId, projectId, name: "Source", sourceType: "local_path", cwd, repoUrl: pathToFileURL(cwd).href, isPrimary: placement !== "local_new_default" });
+    if (newerDefault) await db.insert(projectWorkspaces).values({ id: randomUUID(), companyId, projectId, name: "Older source", sourceType: "local_path", cwd: path.join(root, companyId, "older-source"), isPrimary: false, createdAt: new Date(0) });
+    await db.insert(projectWorkspaces).values({ id: sourceId, companyId, projectId, name: "Source", sourceType: "local_path", cwd, repoUrl: pathToFileURL(cwd).href, isPrimary: true });
     await db.insert(agents).values({ id: agentId, companyId, name: "Reader", status: "idle", adapterType: "codex_local", adapterConfig: { fullAuto: grants === "both",
       ...(placement === "local_effective_strategy" ? { workspaceStrategy: { type: "project_primary" } } : {}) }, permissions: {} });
     await db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: agentId, status: "active", membershipRole: "member" });

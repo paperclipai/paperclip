@@ -31,7 +31,13 @@ export async function authorizeSlackChannel(
         String(object(error.details).code),
       )
     ) {
-      throw forbidden("This Slack channel is no longer accessible to the bot");
+      const slackCode = String(object(error.details).code);
+      throw forbidden("This Slack channel is no longer accessible to the bot", {
+        code:
+          slackCode === "slack_not_in_channel"
+            ? "slack_bot_not_in_channel"
+            : "slack_channel_not_accessible",
+      });
     }
     throw error;
   }
@@ -39,7 +45,9 @@ export async function authorizeSlackChannel(
     channel.id !== channelId ||
     (channel.is_member !== true && channel.is_im !== true)
   )
-    throw forbidden("Invite this bot to the channel before reading it");
+    throw forbidden("Invite this bot to the channel before reading it", {
+      code: "slack_bot_not_in_channel",
+    });
   const user = object(
     (await api("users.info", { user: authority.slackUserId })).user,
   );
@@ -51,10 +59,13 @@ export async function authorizeSlackChannel(
   )
     throw forbidden(
       "The linked Slack user is no longer an active workspace member",
+      { code: "slack_user_inactive" },
     );
   if (channel.is_im === true) {
     if (channel.user !== authority.slackUserId)
-      throw forbidden("Other people's bot DMs are not accessible");
+      throw forbidden("Other people's bot DMs are not accessible", {
+        code: "slack_other_user_dm_forbidden",
+      });
     return channel;
   }
   // Public channels follow workspace rules. Guests and Slack Connect users need
@@ -89,11 +100,13 @@ export async function authorizeSlackChannel(
       if (seen.size >= 100 && cursor)
         throw forbidden(
           "Channel membership could not be verified within the lookup limit",
+          { code: "slack_membership_lookup_limit" },
         );
     } while (cursor);
     if (!found)
       throw forbidden(
         "The linked user must belong to this private or restricted channel",
+        { code: "slack_user_not_in_channel" },
       );
   }
   return channel;
@@ -107,10 +120,14 @@ export async function authorizeSlackWrite(
 ) {
   const channel = await authorizeSlackChannel(authority, api, channelId);
   if (channel.is_archived === true)
-    throw forbidden("This Slack channel is archived");
+    throw forbidden("This Slack channel is archived", {
+      code: "slack_channel_archived",
+    });
   if (channel.is_im === true) {
     if (!authority.endpoint.allowDirectMessages)
-      throw forbidden("Direct messages are disabled");
+      throw forbidden("Direct messages are disabled", {
+        code: "slack_dm_disabled",
+      });
   } else {
     const [resource] = await db
       .select()
@@ -124,10 +141,18 @@ export async function authorizeSlackWrite(
           eq(chatEndpointResources.enabled, true),
         ),
       );
-    if (!resource)
+    if (!resource) {
+      if (channel.is_ext_shared === true) {
+        throw forbidden(
+          "Externally shared (Slack Connect) channels are not enabled for bot writes.",
+          { code: "slack_external_channel_not_allowed" },
+        );
+      }
       throw forbidden(
         "Responses are disabled in this channel. Enable it in connection Settings first.",
+        { code: "slack_channel_responses_disabled" },
       );
+    }
   }
   if (
     !(await slackPublicationAllowed(
@@ -141,22 +166,25 @@ export async function authorizeSlackWrite(
   )
     throw forbidden(
       "Private research may only be delivered in its source channel or a DM with the requester",
+      { code: "slack_private_research_boundary" },
     );
   return channel;
 }
 
-/** Persist only source identity, never retrieved message text. Commit before returning private data. */
-export async function recordSlackReadBoundary(
-  db: Db,
-  authority: SlackTaskAuthority,
+type SlackBoundaryDb =
+  | Db
+  | Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+export function assertSlackReadBoundaryAllowed(
+  authority: Pick<SlackTaskAuthority, "conversation">,
   channel: SlackObject,
-) {
+): boolean {
   if (
     channel.is_private !== true &&
     channel.is_im !== true &&
     channel.is_mpim !== true
   )
-    return;
+    return false;
   if (
     authority.conversation &&
     !authority.conversation.isDirectMessage &&
@@ -166,26 +194,161 @@ export async function recordSlackReadBoundary(
     throw forbidden(
       "Ask for cross-channel private research in a DM with the bot",
     );
-  await db
-    .insert(chatActions)
-    .values({
-      companyId: authority.endpoint.companyId,
-      endpointId: authority.endpoint.id,
-      conversationId: authority.conversation?.id ?? null,
-      principalId: authority.principalId,
-      kind: "slack_private_source",
-      status: "processed",
-      providerActionId: `slack-private:${authority.issueId}:${channel.id}:${authority.slackUserId}`,
-      payload: {
-        issueId: authority.issueId,
-        channelId: channel.id,
-        requesterId: authority.slackUserId,
-        allowedDmChannel: authority.conversation?.isDirectMessage
-          ? authority.conversation.externalConversationId.replace(/^slack:/, "")
-          : null,
-      },
-    })
-    .onConflictDoNothing();
+  return true;
+}
+
+function slackReadBoundaryRow(
+  authority: Pick<
+    SlackTaskAuthority,
+    "endpoint" | "issueId" | "conversation" | "principalId" | "slackUserId"
+  >,
+  channel: SlackObject,
+) {
+  return {
+    companyId: authority.endpoint.companyId,
+    endpointId: authority.endpoint.id,
+    conversationId: authority.conversation?.id ?? null,
+    principalId: authority.principalId,
+    kind: "slack_private_source" as const,
+    status: "processed" as const,
+    providerActionId: `slack-private:${authority.issueId}:${channel.id}:${authority.slackUserId}`,
+    payload: {
+      issueId: authority.issueId,
+      channelId: channel.id,
+      requesterId: authority.slackUserId,
+      allowedDmChannel: authority.conversation?.isDirectMessage
+        ? authority.conversation.externalConversationId.replace(/^slack:/, "")
+        : null,
+    },
+  };
+}
+
+/** Persist only source identity, never retrieved message text. Commit before returning private data. */
+export async function recordSlackReadBoundaries(
+  db: SlackBoundaryDb,
+  authority: Pick<
+    SlackTaskAuthority,
+    "endpoint" | "issueId" | "conversation" | "principalId" | "slackUserId"
+  >,
+  channels: readonly SlackObject[],
+) {
+  const rows: ReturnType<typeof slackReadBoundaryRow>[] = [];
+  const seen = new Set<string>();
+  for (const channel of channels) {
+    if (!assertSlackReadBoundaryAllowed(authority, channel)) continue;
+    const id = String(channel.id);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    rows.push(slackReadBoundaryRow(authority, channel));
+  }
+  if (rows.length === 0) return;
+  if (rows.length === 1) {
+    await db.insert(chatActions).values(rows[0]!).onConflictDoNothing();
+    return;
+  }
+  await db.insert(chatActions).values(rows).onConflictDoNothing();
+}
+
+/** Persist only source identity, never retrieved message text. Commit before returning private data. */
+export async function recordSlackReadBoundary(
+  db: SlackBoundaryDb,
+  authority: Pick<
+    SlackTaskAuthority,
+    "endpoint" | "issueId" | "conversation" | "principalId" | "slackUserId"
+  >,
+  channel: SlackObject,
+) {
+  await recordSlackReadBoundaries(db, authority, [channel]);
+}
+
+export const SLACK_CHANNEL_LIST_CONCURRENCY = 8;
+
+function isForbiddenSlackError(error: unknown): boolean {
+  return Boolean(
+    error &&
+      typeof error === "object" &&
+      "status" in error &&
+      error.status === 403,
+  );
+}
+
+export async function listAuthorizedSlackChannels(
+  db: SlackBoundaryDb,
+  authority: Pick<
+    SlackTaskAuthority,
+    "endpoint" | "issueId" | "conversation" | "principalId" | "slackUserId"
+  >,
+  api: Api,
+  rawChannels: readonly SlackObject[],
+  concurrency = SLACK_CHANNEL_LIST_CONCURRENCY,
+): Promise<SlackObject[]> {
+  const candidates = rawChannels.filter(
+    (channel) => channel.is_member === true || channel.is_im === true,
+  );
+  if (candidates.length === 0) return [];
+
+  const originChannelId =
+    authority.conversation && !authority.conversation.isDirectMessage
+      ? authority.conversation.externalConversationId.replace(/^slack:/, "")
+      : null;
+
+  const authorizedByIndex = new Array<SlackObject | null>(
+    candidates.length,
+  ).fill(null);
+  let nextIndex = 0;
+  let fatalError: { index: number; error: unknown } | null = null;
+  const recordFatalError = (index: number, error: unknown) => {
+    if (!fatalError || index < fatalError.index) {
+      fatalError = { index, error };
+    }
+  };
+  const hasFatalError = () => fatalError !== null;
+
+  const workerCount = Math.min(Math.max(1, Math.floor(concurrency)), candidates.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (!hasFatalError()) {
+      const index = nextIndex++;
+      if (index >= candidates.length) break;
+      const channel = candidates[index]!;
+      try {
+        const authorized = await authorizeSlackChannel(
+          authority,
+          api,
+          String(channel.id),
+        );
+        if (
+          (authorized.is_private === true ||
+            authorized.is_mpim === true ||
+            authorized.is_im === true) &&
+          originChannelId !== null &&
+          authorized.id !== originChannelId
+        ) {
+          continue;
+        }
+        authorizedByIndex[index] = authorized;
+      } catch (error) {
+        // Access denials omit inaccessible channels; provider outages/rate limits
+        // must remain visible rather than masquerading as an empty directory.
+        if (isForbiddenSlackError(error)) continue;
+        recordFatalError(index, error);
+        break;
+      }
+    }
+  });
+
+  await Promise.all(workers);
+  if (fatalError) throw (fatalError as { index: number; error: unknown }).error;
+
+  const authorizedChannels = authorizedByIndex.filter(
+    (channel): channel is SlackObject => channel !== null,
+  );
+  await recordSlackReadBoundaries(db, authority, authorizedChannels);
+  return authorizedChannels.map((authorized) => ({
+    id: authorized.id,
+    name: authorized.name,
+    private: authorized.is_private,
+    direct: authorized.is_im,
+  }));
 }
 export async function slackPublicationAllowed(
   db: Pick<Db, "select">,

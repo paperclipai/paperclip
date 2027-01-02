@@ -4,7 +4,7 @@ import { aiConnectionsApi } from "@/api/ai-connections";
 import { describeError } from "@/api/errors";
 import { retryTransientOnly } from "@/lib/query-client";
 import { Button } from "@/components/ui/button";
-import { AI_PROVIDERS, aiMethodLabel } from "./model";
+import { aiConnectionProviderName, aiMethodLabel } from "./model";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 
@@ -29,7 +29,7 @@ export function AiConnectionAccountDetails({ account, grant }: {
     <section className="space-y-3" aria-label="Connected account">
       <h3 className="text-sm font-semibold">Connected account</h3>
       <dl className="grid grid-cols-2 gap-3 text-sm">
-        <dt className="text-muted-foreground">{AI_PROVIDERS[account.provider].name} account</dt>
+        <dt className="text-muted-foreground">{aiConnectionProviderName(account)} account</dt>
         <dd className={cn("break-words", ANALYTICS_MASK_CLASS)}>{accountLabel ?? "Not available"}</dd>
         {(isChatGpt || identity.data?.organizationLabel) && <>
           <dt className="text-muted-foreground">{isChatGpt ? "ChatGPT workspace" : "Organization"}</dt>

@@ -52,15 +52,23 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await pendingNativeGovernance({ db, ...f, executionState: null })).toBeNull();
     expect((await readCard(f.card.id)).status).toBe("pending");
     await db.update(issueThreadInteractions).set({ sourceRunId: f.runId }).where(eq(issueThreadInteractions.id, f.card.id));
-    // A later human message makes ordinary questions historical even when
-    // they came from the current run; confirmations still require a decision.
+    // A later human message makes all deferrable conversational interactions
+    // (ordinary questions and plain confirmations) historical even when they
+    // came from the current run; without a later human message they still gate.
+    expect(await pendingNativeGovernance({ db, ...f, executionState: null })).toBeNull();
+    await db.delete(issueComments).where(eq(issueComments.id, f.comment.id));
     expect(await pendingNativeGovernance({ db, ...f, executionState: null }))
-      .toEqual(kind === "ask_user_questions" ? null : { kind: "interaction", id: f.card.id });
+      .toEqual({ kind: "interaction", id: f.card.id });
   });
 
-  it.each(["ordinary-task", "human_only", "toolAction", "secretProposal", "connectionAuthorization"])("preserves the existing %s completion gate", async kind => {
+  it.each(["ordinary-task", "human_only", "policy_clamped", "toolAction", "secretProposal", "connectionAuthorization"])("preserves the existing %s completion gate", async kind => {
     const f = await seed(false, kind !== "ordinary-task");
+    if (kind === "ordinary-task" || kind === "human_only") {
+      // Unanswered plain confirmations gate completion until the user replies.
+      await db.delete(issueComments).where(eq(issueComments.id, f.comment.id));
+    }
     if (kind === "human_only") await db.update(issueThreadInteractions).set({ effectiveResolverPolicy: "human_only" }).where(eq(issueThreadInteractions.id, f.card.id));
+    else if (kind === "policy_clamped") await db.update(issueThreadInteractions).set({ effectiveResolverPolicy: "human_only", effectiveResolverPolicySource: "company_cap" }).where(eq(issueThreadInteractions.id, f.card.id));
     else if (kind !== "ordinary-task") await db.update(issueThreadInteractions).set({ payload: { ...f.card.payload, [kind]: {} } }).where(eq(issueThreadInteractions.id, f.card.id));
     expect(await pendingNativeGovernance({ db, ...f, executionState: null })).toEqual({ kind: "interaction", id: f.card.id });
     expect(await pendingNativeGovernance({ db, ...f, executionState: { status: "pending" } })).toEqual({ kind: "execution_stage", id: f.runId });
@@ -120,6 +128,31 @@ const support = await getEmbeddedPostgresTestSupport();
       kind: "request_confirmation", effectiveResolverPolicy: "human_only", payload: { version: 1, prompt: "Current proposal" },
       createdAt: new Date(boundaryAt.getTime() + 1000) }).returning();
     expect(await getConversationConfirmationContext({ db, ...f })).toMatchObject({ cards: [{ id: current.id, resolverPolicy: "human_only" }] });
+  });
+  it.each(["prior", "current", "unstamped prior"])("checks the source of a late confirmation after a reset (%s)", async source => {
+    const f = await seed(false, true);
+    const boundaryAt = new Date(new Date(f.card.createdAt).getTime() - 1000);
+    const [boundary] = await db.insert(issueComments).values({
+      companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: "operator",
+      body: "/new", createdAt: boundaryAt, conversationSessionGeneration: 1,
+    }).returning();
+    await db.update(issues).set({ conversationBoundaryCommentId: boundary.id }).where(eq(issues.id, f.issueId));
+    const [origin] = await db.insert(heartbeatRuns).values({
+      companyId: f.companyId, agentId: f.agentId, nativeIssueId: f.issueId, status: "succeeded",
+      createdAt: new Date(boundaryAt.getTime() - 1000),
+      contextSnapshot: source === "unstamped prior" ? {} : { conversationSessionGeneration: source === "prior" ? 0 : 1 },
+    }).returning();
+    await db.update(issueThreadInteractions).set({ sourceRunId: origin.id }).where(eq(issueThreadInteractions.id, f.card.id));
+    const snapshot = await getConversationConfirmationContext({ db, ...f });
+    if (source === "current") {
+      expect(snapshot?.cards.map(card => card.id)).toEqual([f.card.id]);
+      await expect(resolveConfirmationFromComment(db, f.args)).resolves.toMatchObject({ interaction: { status: "accepted" } });
+    } else {
+      expect.soft(snapshot?.cards).toEqual([]);
+      await expect(resolveConfirmationFromComment(db, f.args)).rejects.toThrow(/previous session/);
+      expect((await readCard(f.card.id)).status).toBe("pending");
+      expect(await audit(f.issueId)).toEqual([]);
+    }
   });
   it("bounds card and proposal data and declares truncation instead of hiding it", async () => {
     const f = await seed(false, true);

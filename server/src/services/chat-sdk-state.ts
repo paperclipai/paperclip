@@ -602,6 +602,22 @@ export class PaperclipChatSdkStateAdapter implements StateAdapter {
   }
 }
 
+export function chatSdkCacheStorageKey(logicalKey: string): string {
+  return storageKey("cache", logicalKey);
+}
+
+export function encodeChatSdkCacheEnvelope(value: unknown): unknown {
+  return {
+    kind: "cache",
+    schemaVersion: STATE_SCHEMA_VERSION,
+    value,
+  } satisfies StateEnvelope;
+}
+
+export function decodeChatSdkCacheValue(record: ChatSdkStateRecord): unknown {
+  return decodeEnvelope(record, "cache");
+}
+
 export function createPaperclipChatSdkState(
   options: PaperclipChatSdkStateOptions,
 ): PaperclipChatSdkStateAdapter {

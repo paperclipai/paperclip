@@ -22,12 +22,13 @@ import { runAgentSettings } from "./agent-settings-flow.js";
 const directories: string[] = [];
 afterEach(async () => { await Promise.all(directories.splice(0).map(dir => rm(dir, { recursive: true, force: true }))); });
 
-async function fixture(nativeFailure = false, unscopedActivity = false, delayedRestore = false, original?: string, entryFile = "AGENTS.md") {
+async function fixture(nativeFailure = false, unscopedActivity = false, delayedRestore = false, original?: string, entryFile = "AGENTS.md", board: "source" | "legacy" = "source") {
   let f = settingsEvidenceFixture(undefined, original, entryFile), content = f.original, rendered = content, draft = content, dirty = false, dispatched = false;
   const originalContent = f.original;
   const availablePaths = new Set(f.evidence.original!.bundle.files.map((file: any) => file.path));
   const neighbor = "# AGENTS.md sibling must remain unchanged\n";
   let selectedFile = "AGENTS.md";
+  let editing = false;
   const expandedDirs = new Set<string>(), selectedPaths: string[] = [], savedPaths: string[] = [];
   let pendingContent: string | undefined;
   const saves: string[] = [], owns: any[] = [], apiWrites: string[] = [], activityReads: string[] = [];
@@ -36,9 +37,22 @@ async function fixture(nativeFailure = false, unscopedActivity = false, delayedR
   const current = () => content === f.original
     ? dispatched ? f.evidence.restored! : f.evidence.original!
     : dispatched ? f.evidence.afterWork! : f.evidence.saved!;
-  const editor = { visible: true, value: () => draft, async inputValue() { return draft; }, async fill(value: string) { draft = value; dirty = true; } };
-  const raw = { get visible() { return Boolean(rendered.trim()); }, async textContent() { return rendered; } };
-  const edit = { get visible() { return selectedFile === entryFile; }, async click() { draft = content; } };
+  const editor = { get visible() { return editing; }, value: () => draft, async inputValue() { expect(editing).toBe(true); return draft; }, async fill(value: string) { expect(editing).toBe(true); draft = value; dirty = true; } };
+  const raw = { get visible() { return board === "legacy" && !editing && Boolean(rendered.trim()); }, async textContent() { expect(this.visible).toBe(true); return rendered; } };
+  const edit = { async click() { expect(board).toBe("legacy"); editing = true; draft = content; } };
+  const source = {
+    get visible() { return board === "source" && selectedFile === entryFile; },
+    async isVisible() { return this.visible; },
+    or(other: { visible: boolean }) {
+      const source = this;
+      return { first: () => ({ get visible() { return source.visible || other.visible; } }) };
+    },
+    async click() {
+      expect(await this.isVisible()).toBe(true);
+      editing = !editing;
+      if (editing) draft = content;
+    },
+  };
   const save = { enabled: () => dirty, async click() {
     expect(selectedFile).toBe(entryFile); savedPaths.push(selectedFile);
     saves.push(draft); dirty = false;
@@ -50,12 +64,17 @@ async function fixture(nativeFailure = false, unscopedActivity = false, delayedR
   const document = { visible: true, async textContent() { return f.evidence.task!.document.body; } };
   const page = { async goto() {
     if (pendingContent !== undefined) throw new Error("navigation_before_save_committed");
-    selectedFile = "AGENTS.md"; expandedDirs.clear(); rendered = entryFile === "AGENTS.md" ? content : neighbor;
-  }, async reload() { selectedFile = "AGENTS.md"; expandedDirs.clear(); rendered = entryFile === "AGENTS.md" ? content : neighbor; },
+    editing = false; selectedFile = "AGENTS.md"; expandedDirs.clear(); rendered = entryFile === "AGENTS.md" ? content : neighbor;
+  }, async reload() { await this.goto(); },
     getByTestId(id: string) { expect(id).toBe("instructions-raw-source"); return raw; },
+    getByText(text: string) {
+      expect(text).toBe("This instruction file is empty.");
+      return { get visible() { return !editing && !rendered.trim(); } };
+    },
     getByRole(role: string, options: { name: string }) {
       if (role === "button" && options.name === `Edit ${entryFile}`) return edit;
-      if (role === "button" && options.name === `Stop editing ${entryFile}`) return { async click() {} };
+      if (role === "button" && options.name === `Edit source for ${entryFile}`) return source;
+      if (role === "button" && options.name === `Stop editing ${entryFile}`) return { async click() { expect(editing).toBe(true); editing = false; } };
       if (role === "button" && options.name === "Save changes") return save;
       if (role === "textbox" && options.name === "Instruction file editor") return editor;
       throw new Error("unexpected_locator");
@@ -114,7 +133,7 @@ async function fixture(nativeFailure = false, unscopedActivity = false, delayedR
   const session = { async own(resource: any) { owns.push(resource); } } as TargetSession;
   const evidence: JourneyEvidence = { outcome: "passed", startingState: "recipe", phases: [], checks: [], resourceDisposition: "retained", privacy: "private" };
   const directory = await mkdtemp(path.join(os.tmpdir(), "qa-settings-flow-")); directories.push(directory);
-  return { context, session, evidence, directory, api, saves, savedPaths, selectedPaths, availablePaths, owns, apiWrites, activityReads, unrelatedActivity, original: f.original,
+  return { context, session, evidence, directory, api, save, saves, savedPaths, selectedPaths, availablePaths, owns, apiWrites, activityReads, unrelatedActivity, original: f.original,
     currentContent: () => content, options: { directory, deadlineAt: Date.now() + 30000 } };
 }
 
@@ -131,8 +150,14 @@ describe("agent settings production-surface orchestration", () => {
       const receipt = JSON.parse(await readFile(path.join(f.directory, "agent-settings-observations.json"), "utf8"));
       expect(receipt.saveAudits.saved.path).toBe(entryFile); expect(receipt.saveAudits.restored.path).toBe(entryFile);
     });
-  it.each(["", " \n\t\n"])("reads and restores the exact empty-file editor value %j", async original => {
-    const f = await fixture(false, false, false, original);
+  it.each([
+    ["source", ""],
+    ["source", " \n\t\n"],
+    ["legacy", ""],
+    ["legacy", " \n\t\n"],
+    ["legacy", "# Legacy instructions\n"],
+  ] as const)("reads and restores the exact %s editor value %j", async (board, original) => {
+    const f = await fixture(false, false, false, original, "AGENTS.md", board);
     await runAgentSettings(f.context, f.session, "campaign-1", f.evidence, f.options);
     expect(f.saves).toHaveLength(2); expect(f.saves[1]).toBe(original); expect(f.currentContent()).toBe(original);
     expect(f.evidence.checks.every(row => row.passed)).toBe(true);
@@ -147,6 +172,7 @@ describe("agent settings production-surface orchestration", () => {
     expect(artifact).not.toContain(f.original); expect(artifact).not.toContain("adapterConfig");
     expect(artifact).not.toContain("must-not-be-retained");
     const saved = JSON.parse(artifact); expect(saved.checks.every((row: any) => row.passed)).toBe(true);
+    expect(saved.restoreStep).toBe("verified");
     expect(saved.taskObservation).toEqual({ issueId: "task", runIds: ["run"],
       runs: [{ id: "run", status: "succeeded", nativePhase: "committed" }] });
     expect(saved.checkpoints.original.contentHash).toBe(saved.checkpoints.restored.contentHash);
@@ -162,6 +188,19 @@ describe("agent settings production-surface orchestration", () => {
     await expect(runAgentSettings(f.context, f.session, "campaign-1", f.evidence, f.options)).rejects.toThrow("agent_settings_read_coverage_unavailable");
     expect(f.saves).toEqual([]); expect(f.owns).toEqual([]);
   });
+  it("retains the failed restore step and propagates the original save error", async () => {
+    const f = await fixture();
+    const failure = new Error("private restore failure");
+    const click = f.save.click;
+    vi.spyOn(f.save, "click").mockImplementationOnce(click).mockRejectedValueOnce(failure);
+
+    await expect(runAgentSettings(f.context, f.session, "campaign-1", f.evidence, f.options)).rejects.toBe(failure);
+    const artifact = await readFile(path.join(f.directory, "agent-settings-observations.json"), "utf8");
+    expect(artifact).not.toContain(failure.message);
+    expect(JSON.parse(artifact)).toMatchObject({ restoreStep: "save", checkpoints: { restored: null } });
+    expect(f.saves).toHaveLength(1);
+  });
+
   it("confirms a delayed restore audit and bytes before navigating away from the editor", async () => {
     const f = await fixture(false, false, true);
     await runAgentSettings(f.context, f.session, "campaign-1", f.evidence, f.options);

@@ -4,12 +4,14 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ConnectionGrantsResponse, ToolConnection } from "@paperclipai/shared";
+import { GITHUB_REPOSITORY_ADVISORY_ACTION, getConnectableAppDefinition, type Agent, type ConnectionGrantsResponse, type ToolCatalogEntry, type ToolConnection } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
 import { toolsApi } from "@/api/tools";
 import { agentsApi } from "@/api/agents";
 import { accessApi } from "@/api/access";
 import { AppDetail } from "./AppDetail";
+import { AppNotConnected } from "./AppNotConnected";
+import { DangerZone } from "./app-detail/AdvancedPanel";
 
 vi.mock("@/lib/router", async () => {
   const actual = await vi.importActual<typeof import("react-router-dom")>("react-router-dom");
@@ -26,8 +28,9 @@ vi.mock("@/context/CompanyContext", () => ({
   useCompany: () => ({ selectedCompanyId: "company-1" }),
 }));
 
+const setBreadcrumbsMock = vi.fn();
 vi.mock("@/context/BreadcrumbContext", () => ({
-  useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }),
+  useBreadcrumbs: () => ({ setBreadcrumbs: setBreadcrumbsMock }),
 }));
 
 const pushToastMock = vi.fn();
@@ -177,6 +180,7 @@ async function renderAppDetail(initialEntry: string) {
       <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={[initialEntry]}>
           <Routes>
+            <Route path="/apps/app/:applicationId/:tab" element={<AppNotConnected />} />
             <Route path="/apps/:connectionId/:tab" element={<AppDetail />} />
           </Routes>
         </MemoryRouter>
@@ -190,6 +194,7 @@ async function renderAppDetail(initialEntry: string) {
 function setupDefaultMocks(connection: ToolConnection, options: {
   catalogError?: Error;
   grants?: ConnectionGrantsResponse;
+  galleryApps?: ReturnType<typeof getConnectableAppDefinition>[];
 } = {}) {
   vi.spyOn(toolsApi, "getConnection").mockResolvedValue(connection);
   vi.spyOn(toolsApi, "listApplications").mockResolvedValue({
@@ -197,7 +202,7 @@ function setupDefaultMocks(connection: ToolConnection, options: {
   } as never);
   vi.spyOn(toolsApi, "getConnectionInstalls").mockResolvedValue({ connectionId: connection.id, installs: [] });
   vi.spyOn(toolsApi, "listGallery").mockResolvedValue({
-    apps: [],
+    apps: (options.galleryApps ?? []).filter(Boolean),
     capabilities: { canCreateOrganizationGrant: true, organizationGrantReason: null, canSetCompanyInstall: true, companyInstallReason: null },
     credentialSources: { vercelConnect: { available: false, enabled: false, authentication: null, manageUrl: "", reason: null } },
   } as never);
@@ -222,6 +227,62 @@ function setupDefaultMocks(connection: ToolConnection, options: {
 describe("AppDetail custom MCP draft setup and error recovery", () => {
   beforeEach(() => {
     pushToastMock.mockReset();
+    setBreadcrumbsMock.mockReset();
+  });
+
+  it.each([
+    ["PostHog", "posthog", "/apps/plugin/gallery%3Aposthog"],
+    ["SpreadJam", null, "/apps/plugin/application%3Aapp-1"],
+  ])("links a disconnected %s application to its plugin page", async (name, slug, href) => {
+    setupDefaultMocks(makeCustomMcpConnection());
+    vi.spyOn(toolsApi, "listConnections").mockResolvedValue({ connections: [] } as never);
+    vi.mocked(toolsApi.listApplications).mockResolvedValue({
+      applications: [{ id: "app-1", companyId: "company-1", name, type: "mcp_remote", status: "active" }],
+    } as never);
+    vi.mocked(toolsApi.listGallery).mockResolvedValue({
+      apps: slug ? [getConnectableAppDefinition(slug)!] : [],
+    } as never);
+
+    await renderAppDetail("/apps/app/app-1/permissions");
+
+    expect(setBreadcrumbsMock).toHaveBeenLastCalledWith([
+      { label: "Plugins", href: "/apps" },
+      { label: name, href },
+      { label: "Permissions" },
+    ]);
+  });
+
+  it("links connected PostHog permissions to the PostHog plugin", async () => {
+    const connection = makeCustomMcpConnection({ name: "PostHog", status: "active", firstSignInPending: false });
+    setupDefaultMocks(connection);
+    vi.mocked(toolsApi.listGallery).mockResolvedValue({
+      apps: [getConnectableAppDefinition("posthog")!],
+    } as never);
+
+    await renderAppDetail(`/apps/${connection.id}/permissions`);
+
+    expect(setBreadcrumbsMock).toHaveBeenLastCalledWith([
+      { label: "Plugins", href: "/apps" },
+      { label: "PostHog", href: "/apps/plugin/gallery%3Aposthog" },
+      { label: "Dotta’s PostHog" },
+    ]);
+  });
+
+  it("identifies an archived custom app when it has no plugin page", async () => {
+    setupDefaultMocks(makeCustomMcpConnection());
+    vi.spyOn(toolsApi, "listConnections").mockResolvedValue({ connections: [] } as never);
+    vi.mocked(toolsApi.listApplications).mockResolvedValue({
+      applications: [{
+        id: "app-1", companyId: "company-1", name: "SpreadJam", type: "mcp_remote", status: "archived",
+      }],
+    } as never);
+
+    await renderAppDetail("/apps/app/app-1/review");
+
+    expect(setBreadcrumbsMock).toHaveBeenLastCalledWith([
+      { label: "Plugins", href: "/apps" },
+      { label: "SpreadJam Review" },
+    ]);
   });
 
   afterEach(async () => {
@@ -232,6 +293,100 @@ describe("AppDetail custom MCP draft setup and error recovery", () => {
     container = null;
     root = null;
     vi.restoreAllMocks();
+  });
+
+  it("bounds the GitHub advisory agent picker and keeps an existing grant selectable in a large roster", async () => {
+    const { storybookAgents } = await vi.importActual<typeof import("../../../storybook/fixtures/paperclipData")>("../../../storybook/fixtures/paperclipData");
+    const agentCount = 600;
+    const agents: Agent[] = Array.from({ length: agentCount }, (_, index) => ({
+      ...storybookAgents[0]!,
+      id: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+      companyId: "company-1",
+      name: index === agentCount - 1 ? "Plain Support" : index < 4 ? `Restricted agent ${index}` : `Agent ${index}`,
+      urlKey: `agent-${index}`,
+      status: index === 1 ? "terminated" : index === 2 ? "pending_approval" : "idle",
+      permissions: { canCreateAgents: false, trustPreset: index === 3 || index === agentCount - 1 ? "low_trust_review" : "standard" },
+    }));
+    let editableIdReads = 0;
+    const editableIdReadLimit = agentCount * 12;
+    const editableAgentIds = new Proxy(agents.slice(1).map(({ id }) => id), {
+      get(target, key, receiver) {
+        if (typeof key === "string" && /^\d+$/.test(key) && ++editableIdReads > editableIdReadLimit) {
+          throw new Error("The advisory picker exceeded the editable agent lookup budget");
+        }
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const plainSupport = agents.at(-1)!;
+    const config = { sourceTemplateKey: "github", connectionMethodKey: "github-app", url: "https://api.githubcopilot.com/mcp/" };
+    const connection = makeCustomMcpConnection({
+      id: "github-connection", name: "GitHub", status: "active", enabled: true, firstSignInPending: false,
+      healthStatus: "ok", healthMessage: null, config,
+    });
+    const entry: ToolCatalogEntry = {
+      id: "github-advisory", companyId: connection.companyId, applicationId: connection.applicationId, connectionId: connection.id,
+      entryKind: "tool", toolName: GITHUB_REPOSITORY_ADVISORY_ACTION, title: "List repository security advisories",
+      description: null, inputSchema: null, outputSchema: null, annotations: null, riskLevel: "read", isReadOnly: true,
+      isWrite: false, isDestructive: false, status: "active", addedAt: connection.createdAt, version: null, schemaHash: null,
+      firstSeenAt: connection.createdAt, lastSeenAt: connection.updatedAt, reviewedAt: connection.updatedAt,
+      reviewedByAgentId: null, reviewedByUserId: "user-1", createdAt: connection.createdAt, updatedAt: connection.updatedAt,
+    };
+    const grants = makeGrantsResponse();
+    setupDefaultMocks(connection, { grants: { ...grants, capabilities: { ...grants.capabilities, editableAgentIds } } });
+    vi.mocked(agentsApi.list).mockResolvedValue(agents);
+    vi.mocked(toolsApi.listCatalog).mockResolvedValue({ catalog: [entry] });
+    const install = {
+      companyId: connection.companyId, connectionId: connection.id,
+      createdByAgentId: null, createdByUserId: "user-1", createdAt: connection.createdAt,
+    };
+    vi.mocked(toolsApi.getConnectionInstalls).mockResolvedValue({
+      connectionId: connection.id,
+      installs: [
+        { ...install, id: "install-company", targetType: "company", targetId: connection.companyId },
+        { ...install, id: "install-plain", targetType: "agent", targetId: plainSupport.id },
+      ],
+    });
+    vi.spyOn(toolsApi, "listActionRequests").mockResolvedValue({ actionRequests: [] });
+    const grant = { mode: "allowed" as const, agentId: plainSupport.id, repository: "paperclipai/paperclip" };
+    vi.spyOn(toolsApi, "getGitHubAdvisoryAccess").mockResolvedValue({ grant });
+    const save = vi.spyOn(toolsApi, "saveGitHubAdvisoryAccess").mockImplementation(async (_connectionId, _entryId, updated) => ({ grant: updated }));
+
+    const el = await renderAppDetail(`/apps/${connection.id}/review`);
+    const configure = [...el.querySelectorAll("button")].find((button) => button.textContent === "Configure access");
+    expect(configure).toBeDefined();
+    await act(() => configure!.click());
+    const dialog = document.body.querySelector<HTMLDivElement>('[role="dialog"]')!;
+    const options = () => [...dialog.querySelectorAll<HTMLButtonElement>('[role="radiogroup"][aria-label="Agent"] [role="radio"]')];
+    expect(options()).toHaveLength(13);
+    expect(options()[0]?.getAttribute("aria-label")).toBe("Plain Support");
+    expect(options()[0]?.getAttribute("aria-checked")).toBe("true");
+    expect(options()[0]?.textContent).toContain("Low Trust");
+    const saveButton = [...dialog.querySelectorAll("button")].find((button) => button.textContent === "Save access")!;
+    expect(saveButton.disabled).toBe(false);
+    const readsAtOpen = editableIdReads;
+    expect(readsAtOpen).toBeGreaterThanOrEqual(editableAgentIds.length);
+    expect(readsAtOpen).toBeLessThanOrEqual(editableIdReadLimit);
+
+    await act(() => dialog.querySelector<HTMLButtonElement>('button[aria-label="Next agents"]')!.click());
+    expect(options()).toHaveLength(13);
+    expect(options().map((option) => option.getAttribute("aria-label"))).toContain("Agent 16");
+
+    const search = dialog.querySelector<HTMLInputElement>('input[aria-label="Search agents"]')!;
+    const searchFor = (value: string) => act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, value);
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await searchFor("Restricted agent");
+    expect(options()).toHaveLength(0);
+    expect(dialog.textContent).toContain("No agents match.");
+    await searchFor("AGENT 450");
+    expect(options()).toHaveLength(1);
+    expect(options()[0]?.getAttribute("aria-label")).toBe("Agent 450");
+    expect(editableIdReads).toBe(readsAtOpen);
+    await act(() => options()[0]!.click());
+    await act(() => saveButton.click());
+    await flush();
+    expect(save).toHaveBeenCalledWith(connection.id, entry.id, { ...grant, agentId: agents[450]!.id });
   });
 
   it("renders Setup incomplete with Sign in, Change sign-in method, and Remove for a shared custom MCP OAuth draft", async () => {
@@ -567,5 +722,269 @@ describe("AppDetail custom MCP draft setup and error recovery", () => {
     expect(el.textContent).toContain("Reconnect required");
     expect(el.textContent).not.toContain("Finish connecting SpreadJam");
     expect(el.textContent).toContain("Danger zone");
+  });
+
+  it("keeps saved Buffer mcp-oauth connections reconnectable while marking retired managed Buffer connections unsupported", async () => {
+    const bufferEntry = getConnectableAppDefinition("buffer");
+    expect(bufferEntry).toBeTruthy();
+
+    const savedLocalOAuth = makeCustomMcpConnection({
+      id: "conn-buffer-oauth",
+      name: "Buffer",
+      status: "active",
+      enabled: true,
+      firstSignInPending: false,
+      healthStatus: "failed",
+      healthMessage: "OAuth credentials have expired and need to be reconnected.",
+      config: {
+        sourceTemplateKey: "buffer",
+        connectionMethodKey: "mcp-oauth",
+        url: "https://mcp.buffer.com/mcp",
+      },
+      transportConfig: {
+        sourceTemplateKey: "buffer",
+        connectionMethodKey: "mcp-oauth",
+        url: "https://mcp.buffer.com/mcp",
+      },
+    });
+    setupDefaultMocks(savedLocalOAuth, { galleryApps: [bufferEntry] });
+
+    const oauthEl = await renderAppDetail(`/apps/${savedLocalOAuth.id}/permissions`);
+    expect(oauthEl.textContent).toContain("Reconnect required");
+    expect(oauthEl.textContent).not.toContain("Connection no longer supported");
+    const oauthCardReconnectButtons = Array.from(oauthEl.querySelectorAll("button")).filter((button) =>
+      /Reconnect/i.test(button.textContent ?? ""),
+    );
+    expect(oauthCardReconnectButtons.length).toBeGreaterThan(0);
+
+    await act(async () => {
+      root?.unmount();
+    });
+    container?.remove();
+    root = null;
+    container = null;
+
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <DangerZone
+          appName="Buffer"
+          connection={savedLocalOAuth}
+          galleryEntry={bufferEntry}
+          removing={false}
+          onRemove={() => undefined}
+          onReconnectIdentity={() => undefined}
+        />,
+      );
+    });
+    const dangerZoneButton = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Danger zone"),
+    );
+    expect(dangerZoneButton).toBeTruthy();
+    await act(async () => {
+      dangerZoneButton!.click();
+    });
+    const oauthSettingsReconnectButtons = Array.from(container.querySelectorAll("button")).filter((button) =>
+      /^Reconnect$/i.test((button.textContent ?? "").trim()),
+    );
+    expect(oauthSettingsReconnectButtons).toHaveLength(1);
+
+    await act(async () => {
+      root?.unmount();
+    });
+    container?.remove();
+    root = null;
+    container = null;
+    vi.clearAllMocks();
+
+    const savedManaged = makeCustomMcpConnection({
+      id: "conn-buffer-managed",
+      name: "Buffer",
+      status: "active",
+      enabled: true,
+      firstSignInPending: false,
+      healthStatus: "failed",
+      healthMessage: "OAuth credentials have expired and need to be reconnected.",
+      config: {
+        sourceTemplateKey: "buffer",
+        connectionMethodKey: "managed",
+        url: "https://mcp.buffer.com/mcp",
+      },
+      transportConfig: {
+        sourceTemplateKey: "buffer",
+        connectionMethodKey: "managed",
+        url: "https://mcp.buffer.com/mcp",
+      },
+    });
+    setupDefaultMocks(savedManaged, { galleryApps: [bufferEntry] });
+
+    const managedEl = await renderAppDetail(`/apps/${savedManaged.id}/permissions`);
+    expect(managedEl.textContent).toContain("Connection no longer supported");
+    const addSupportedLink = Array.from(managedEl.querySelectorAll("a")).find((link) =>
+      /Add supported connection/i.test(link.textContent ?? ""),
+    );
+    expect(addSupportedLink?.getAttribute("href")).toBe("/apps/connect?source=buffer");
+
+    await act(async () => {
+      root?.unmount();
+    });
+    managedEl.remove();
+    root = null;
+    container = null;
+
+    const managedDangerContainer = document.createElement("div");
+    document.body.appendChild(managedDangerContainer);
+    container = managedDangerContainer;
+    root = createRoot(managedDangerContainer);
+    await act(async () => {
+      root!.render(
+        <DangerZone
+          appName="Buffer"
+          connection={savedManaged}
+          galleryEntry={bufferEntry}
+          removing={false}
+          onRemove={() => undefined}
+          onReconnectIdentity={() => undefined}
+        />,
+      );
+    });
+    const managedDangerZoneButton = Array.from(managedDangerContainer.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Danger zone"),
+    );
+    expect(managedDangerZoneButton).toBeTruthy();
+    await act(async () => {
+      managedDangerZoneButton!.click();
+    });
+    const managedSettingsReconnectButtons = Array.from(managedDangerContainer.querySelectorAll("button")).filter((button) =>
+      /^Reconnect$/i.test((button.textContent ?? "").trim()),
+    );
+    expect(managedSettingsReconnectButtons).toHaveLength(0);
+  });
+
+  it("renders a Configure on GitHub header link on dedicated GitHub App bot pages across tabs and omits it for non-GitHub-App connections", async () => {
+    const githubEntry = getConnectableAppDefinition("github")!;
+    const botWithMetadata = makeCustomMcpConnection({
+      id: "conn-gh-bot-1",
+      name: "Paperclip Support Bot",
+      authKind: "api_key",
+      credentialPolicy: "per_agent",
+      status: "active",
+      enabled: true,
+      firstSignInPending: false,
+      healthStatus: "ok",
+      healthMessage: "Remote MCP server responded to tools/list.",
+      lastError: null,
+      config: {
+        sourceTemplateKey: "github",
+        connectionMethodKey: "github-app",
+        methodConfig: { appId: "6343789", installationId: "196060544" },
+        githubApp: {
+          appSlug: "paperclip-support-bot",
+          appOwnerLogin: "paperclipai",
+          appOwnerType: "organization",
+          appSettingsUrl: "https://github.com/organizations/paperclipai/settings/apps/paperclip-support-bot",
+          installationId: "196060544",
+          installationAccountLogin: "paperclipai",
+          installationAccountType: "organization",
+          installationSettingsUrl: "https://github.com/organizations/paperclipai/settings/installations/196060544",
+        },
+      },
+      transportConfig: { sourceTemplateKey: "github" },
+    });
+    setupDefaultMocks(botWithMetadata, { galleryApps: [githubEntry] });
+
+    const permissionsEl = await renderAppDetail(`/apps/${botWithMetadata.id}/permissions`);
+    const headerLink = Array.from(permissionsEl.querySelectorAll("header a")).find((link) =>
+      /Configure on GitHub/i.test(link.textContent ?? ""),
+    );
+    expect(headerLink?.getAttribute("href")).toBe(
+      "https://github.com/organizations/paperclipai/settings/installations/196060544",
+    );
+    expect(headerLink?.getAttribute("target")).toBe("_blank");
+    expect(headerLink?.getAttribute("rel")).toBe("noopener noreferrer");
+
+    await act(async () => {
+      root?.unmount();
+    });
+    permissionsEl.remove();
+    root = null;
+    container = null;
+
+    // Also renders on sibling Review tab sharing AppDetailHeader
+    const reviewEl = await renderAppDetail(`/apps/${botWithMetadata.id}/review`);
+    const reviewHeaderLink = Array.from(reviewEl.querySelectorAll("header a")).find((link) =>
+      /Configure on GitHub/i.test(link.textContent ?? ""),
+    );
+    expect(reviewHeaderLink?.getAttribute("href")).toBe(
+      "https://github.com/organizations/paperclipai/settings/installations/196060544",
+    );
+
+    await act(async () => {
+      root?.unmount();
+    });
+    reviewEl.remove();
+    root = null;
+    container = null;
+
+    // Fallback when only methodConfig.installationId is stored (no cached githubApp metadata)
+    const botFallback = makeCustomMcpConnection({
+      id: "conn-gh-bot-2",
+      name: "Paperclip Support Bot",
+      authKind: "api_key",
+      credentialPolicy: "per_agent",
+      status: "active",
+      enabled: true,
+      firstSignInPending: false,
+      healthStatus: "ok",
+      lastError: null,
+      config: {
+        sourceTemplateKey: "github",
+        connectionMethodKey: "github-app",
+        methodConfig: { appId: "6343789", installationId: "196060544" },
+      },
+      transportConfig: { sourceTemplateKey: "github" },
+    });
+    setupDefaultMocks(botFallback, { galleryApps: [githubEntry] });
+
+    const fallbackEl = await renderAppDetail(`/apps/${botFallback.id}/permissions`);
+    const fallbackLink = Array.from(fallbackEl.querySelectorAll("header a")).find((link) =>
+      /Configure on GitHub/i.test(link.textContent ?? ""),
+    );
+    expect(fallbackLink?.getAttribute("href")).toBe(
+      "https://github.com/settings/installations/196060544",
+    );
+
+    await act(async () => {
+      root?.unmount();
+    });
+    fallbackEl.remove();
+    root = null;
+    container = null;
+
+    // Omitted for non-GitHub-App connections (e.g. managed GitHub OAuth)
+    const managedGitHub = makeCustomMcpConnection({
+      id: "conn-gh-managed-1",
+      name: "GitHub",
+      authKind: "oauth",
+      status: "active",
+      enabled: true,
+      firstSignInPending: false,
+      healthStatus: "ok",
+      lastError: null,
+      config: {
+        sourceTemplateKey: "github",
+        connectionMethodKey: "managed",
+      },
+      transportConfig: { sourceTemplateKey: "github" },
+    });
+    setupDefaultMocks(managedGitHub, { galleryApps: [githubEntry] });
+
+    const managedEl = await renderAppDetail(`/apps/${managedGitHub.id}/permissions`);
+    const omittedLink = Array.from(managedEl.querySelectorAll("header a")).find((link) =>
+      /Configure on GitHub/i.test(link.textContent ?? ""),
+    );
+    expect(omittedLink).toBeUndefined();
   });
 });

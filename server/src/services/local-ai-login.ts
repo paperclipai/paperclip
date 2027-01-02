@@ -14,6 +14,7 @@ import { environmentService } from "./environments.js";
 import { readVerifiedLocalAiCredentialDetails } from "./local-ai-credentials.js";
 import { logActivity } from "./activity-log.js";
 import { startLocalBrowserLogin, type LocalBrowserLoginState } from "./local-ai-browser-login.js";
+import { emitConnectionError } from "./connector-telemetry.js";
 import { registerIdleLocalWorkProbe } from "./idle-local-work.js";
 
 const LOCAL_LOGIN_METHOD = "local_subscription";
@@ -32,13 +33,8 @@ function loginHome(id: string) {
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   return path.join(canonicalRoot, "ai-local-logins", id);
 }
-const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-function presentAttempt(id: string, expiresAt: Date, provider: string): LocalAiLoginAttempt {
-  const directory = loginHome(id);
-  return {
-    sessionId: id, expiresAt: expiresAt.toISOString(),
-    ...(provider === "xai" ? { command: `(export GROK_HOME=${shellQuote(directory)} && mkdir -p "$GROK_HOME" && grok login --device-auth)` } : {}),
-  };
+function presentAttempt(id: string, expiresAt: Date): LocalAiLoginAttempt {
+  return { sessionId: id, expiresAt: expiresAt.toISOString() };
 }
 async function prepareHome(id: string, provider: string) {
   const directory = loginHome(id);
@@ -147,9 +143,29 @@ export function localAiLoginService(db: Db) {
       throw unprocessable("The previous sign-in is still stopping. Retry shortly.", { code: "ai_connection_busy" });
     } finally { clearTimeout(timeout); }
   }
-  function ensureBrowserLogin(id: string, provider: string) {
-    if (provider === "xai" || browserLogins.has(id)) return;
-    browserLogins.set(id, startLocalBrowserLogin(provider as "anthropic" | "openai" | "google", loginHome(id)));
+  function ensureBrowserLogin(id: string, provider: string, companyId: string, userId: string) {
+    if (browserLogins.has(id)) return;
+    const login = startLocalBrowserLogin(provider as "anthropic" | "openai" | "google" | "xai", loginHome(id));
+    let reported = false;
+    const reportFailure = (errorCode: string) => {
+      if (reported) return;
+      reported = true;
+      emitConnectionError({
+        companyId,
+        userId,
+        connectorKind: "ai_model",
+        connectorKey: provider,
+        authMethod: "local_login",
+        stage: "callback",
+        flow: "connections",
+        errorCode,
+      });
+    };
+    login.onFailure = reportFailure;
+    if (login.outcome === "failure") {
+      reportFailure(login.failureCode ?? "local_login_failed");
+    }
+    browserLogins.set(id, login);
   }
   async function reapExpired() {
     // Waiting native owners have a completion wake, not a retry deadline. The
@@ -228,7 +244,7 @@ export function localAiLoginService(db: Db) {
             existing.aiConnection && sameTarget(existing.aiConnection, intent) &&
             existing.expiresAt && existing.expiresAt.getTime() > Date.now()) {
           await prepareHome(existing.id, intent.provider);
-          return presentAttempt(existing.id, existing.expiresAt, intent.provider);
+          return presentAttempt(existing.id, existing.expiresAt);
         }
         if (!restart || existing.connectionMethod !== LOCAL_LOGIN_METHOD)
           throw unprocessable("Another sign-in is still open. Finish it, or choose Start sign-in again to replace a local attempt.");
@@ -281,10 +297,10 @@ export function localAiLoginService(db: Db) {
           throw unprocessable("Another sign-in is still open. Finish or cancel it before starting again.");
         throw error;
       }
-      return presentAttempt(id, expiresAt, intent.provider);
+      return presentAttempt(id, expiresAt);
     });
     if (retiredAttemptId) deferredRetirements.delete(retiredAttemptId);
-    ensureBrowserLogin(attempt.sessionId, intent.provider);
+    ensureBrowserLogin(attempt.sessionId, intent.provider, companyId, userId);
     return attempt;
   }
 
@@ -293,9 +309,7 @@ export function localAiLoginService(db: Db) {
   async function check(companyId: string, userId: string, intent: AiConnectionLoginIntent, id?: string): Promise<LocalAiLoginStatus> {
     let directory: string | undefined;
     {
-      if (!id) throw unprocessable(intent.provider === "xai"
-        ? "Start local sign-in before checking this account."
-        : "Start browser sign-in before checking this account.");
+      if (!id) throw unprocessable("Start browser sign-in before checking this account.");
       const [session] = await db.select().from(adapterAuthSessions).where(and(
         eq(adapterAuthSessions.id, id), eq(adapterAuthSessions.companyId, companyId),
         eq(adapterAuthSessions.startedByUserId, userId),
@@ -318,7 +332,7 @@ export function localAiLoginService(db: Db) {
     } catch {
       const login = id ? browserLogins.get(id) : undefined;
       return { status: "sign_in_required", authorizationUrl: login?.authorizationUrl, code: login?.code,
-        ...(!login && intent.provider !== "xai"
+        ...(!login
           ? { error: "The server restarted during sign-in. Start sign-in again." }
           : login?.outcome
             ? { error: login.error ?? "Sign-in ended before the account was connected. Start sign-in again." }

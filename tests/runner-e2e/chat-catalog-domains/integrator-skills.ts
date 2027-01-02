@@ -1,3 +1,4 @@
+import { conversationComposer } from "../chat-task-navigation.js";
 import { skillRoute, skillStudioRoute } from "../../../ui/src/lib/company-skill-routes.js";
 import { readSkillVersionHistory } from "./integrator-skill-versions.js";
 import { saveSkillConversationContext } from "./integrator-skill-context.js";
@@ -177,7 +178,7 @@ export async function inspectAuthoredSkill(ctx: ChatCatalogContext, state: Recor
   state.authoredSkillInspection = { companyId: observed.companyId, skillId: skill.id, versionId: skill.currentVersionId, libraryVisible: true, editorVisible: true, editorSurface: new URL(ctx.input.page.url()).pathname === detailRoute ? "detail" : "studio", editable: true, checklistVisible: true, reloaded: true, readbackMatched: true } satisfies AuthoredSkillInspection;
   await ctx.input.evidence("chat-catalog-authored-skill-ui.json", state.authoredSkillInspection);
   await ctx.input.page.goto(source, { waitUntil: "domcontentloaded", timeout: remaining() });
-  await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible({ timeout: remaining() });
+  await expect(conversationComposer(ctx.input.page)).toBeVisible({ timeout: remaining() });
   remaining();
 }
 const define = (id: string, setup: ChatCatalogCase["setup"]): ChatCatalogCase => {

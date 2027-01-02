@@ -1248,4 +1248,190 @@ describeEmbeddedPostgres("question response delivery", () => {
       ].join("\n"),
     );
   });
+
+  it("keeps externalChatContinuation false for a non-chat source run even when an external chat run is active on the issue", async () => {
+    const seeded = await seed({
+      runtimeMode: "native",
+      sourceStatus: "succeeded",
+      successorStatus: "running",
+      sourceCommentBody: "Board comment asking for release confirmation.",
+    });
+    await db
+      .update(heartbeatRuns)
+      .set({
+        contextSnapshot: {
+          issueId: seeded.issueId,
+          source: "issue.comment",
+          commentId: seeded.sourceCommentId,
+          wakeCommentId: seeded.sourceCommentId,
+          wakeCommentIds: [seeded.sourceCommentId],
+          paperclipHarnessCheckedOut: true,
+          paperclipWake: {
+            externalChatProvider: null,
+            checkedOutByHarness: true,
+            commentIds: [seeded.sourceCommentId],
+          },
+        },
+      })
+      .where(eq(heartbeatRuns.id, seeded.sourceRunId));
+    await db
+      .update(heartbeatRuns)
+      .set({
+        contextSnapshot: {
+          issueId: seeded.issueId,
+          source: "chat:slack",
+          wakeCommentId: randomUUID(),
+        },
+      })
+      .where(eq(heartbeatRuns.id, seeded.successorRunId!));
+
+    const dedicatedRunId = randomUUID();
+    const wakeup = vi.fn().mockImplementation(async () =>
+      db
+        .insert(heartbeatRuns)
+        .values({
+          id: dedicatedRunId,
+          companyId: seeded.companyId,
+          agentId: seeded.agentId,
+          invocationSource: "automation",
+          status: "queued",
+          runtimeMode: "native",
+          driverKind: "codex",
+          contextSnapshot: {
+            issueId: seeded.issueId,
+            interactionId: seeded.interaction.id,
+            sourceRunId: seeded.sourceRunId,
+            source: "issue.interaction.respond",
+          },
+        })
+        .returning()
+        .then((rows) => rows[0]!),
+    );
+    const resolveNativeQuestion = vi.fn().mockResolvedValue("queued" as const);
+    const outcome = await questionResponseDeliveryService(db, {
+      heartbeat: { wakeup } as never,
+      resolveNativeQuestion,
+    }).deliver(seeded.interaction.id);
+
+    expect(resolveNativeQuestion).not.toHaveBeenCalled();
+    expect(outcome).toMatchObject({
+      status: "fallback_queued",
+      mode: "wake_fallback",
+      targetRunId: dedicatedRunId,
+    });
+    expect(wakeup).toHaveBeenCalledWith(
+      seeded.agentId,
+      expect.objectContaining({
+        allowRunCoalescing: false,
+        payload: expect.objectContaining({
+          externalChatContinuation: false,
+        }),
+        contextSnapshot: expect.objectContaining({
+          externalChatContinuation: false,
+          source: "issue.interaction.respond",
+        }),
+      }),
+    );
+  });
+
+  it.each([
+    {
+      label: "chat:slack with null externalChatProvider",
+      contextSnapshot: {
+        source: "chat:slack",
+        paperclipWake: { externalChatProvider: null },
+      },
+      expectedExternalChatContinuation: false,
+      expectedAllowRunCoalescing: false,
+    },
+    {
+      label: "chat:slack with matching externalChatProvider",
+      contextSnapshot: {
+        source: "chat:slack",
+        paperclipWake: { externalChatProvider: "slack" },
+      },
+      expectedExternalChatContinuation: true,
+      expectedAllowRunCoalescing: false,
+    },
+    {
+      label: "chained issue.interaction.respond without externalChatContinuation",
+      contextSnapshot: {
+        source: "issue.interaction.respond",
+        externalChatContinuation: false,
+      },
+      expectedExternalChatContinuation: false,
+      expectedAllowRunCoalescing: true,
+    },
+    {
+      label: "chained issue.interaction.respond with externalChatContinuation",
+      contextSnapshot: {
+        source: "issue.interaction.respond",
+        externalChatContinuation: true,
+      },
+      expectedExternalChatContinuation: true,
+      expectedAllowRunCoalescing: false,
+    },
+  ])(
+    "sets externalChatContinuation=$expectedExternalChatContinuation for $label",
+    async ({ contextSnapshot, expectedExternalChatContinuation, expectedAllowRunCoalescing }) => {
+      const seeded = await seed({
+        runtimeMode: "native",
+        sourceStatus: "succeeded",
+        sourceCommentBody: "Follow-up question.",
+      });
+      await db
+        .update(heartbeatRuns)
+        .set({
+          contextSnapshot: {
+            issueId: seeded.issueId,
+            ...contextSnapshot,
+          },
+        })
+        .where(eq(heartbeatRuns.id, seeded.sourceRunId));
+
+      const dedicatedRunId = randomUUID();
+      const wakeup = vi.fn().mockImplementation(async () =>
+        db
+          .insert(heartbeatRuns)
+          .values({
+            id: dedicatedRunId,
+            companyId: seeded.companyId,
+            agentId: seeded.agentId,
+            invocationSource: "automation",
+            status: "queued",
+            runtimeMode: "native",
+            driverKind: "codex",
+            contextSnapshot: {
+              issueId: seeded.issueId,
+              interactionId: seeded.interaction.id,
+              sourceRunId: seeded.sourceRunId,
+              source: "issue.interaction.respond",
+            },
+          })
+          .returning()
+          .then((rows) => rows[0]!),
+      );
+      const outcome = await questionResponseDeliveryService(db, {
+        heartbeat: { wakeup } as never,
+      }).deliver(seeded.interaction.id);
+
+      expect(outcome).toMatchObject({
+        status: "fallback_queued",
+        mode: "wake_fallback",
+        targetRunId: dedicatedRunId,
+      });
+      expect(wakeup).toHaveBeenCalledWith(
+        seeded.agentId,
+        expect.objectContaining({
+          allowRunCoalescing: expectedAllowRunCoalescing,
+          payload: expect.objectContaining({
+            externalChatContinuation: expectedExternalChatContinuation,
+          }),
+          contextSnapshot: expect.objectContaining({
+            externalChatContinuation: expectedExternalChatContinuation,
+          }),
+        }),
+      );
+    },
+  );
 });

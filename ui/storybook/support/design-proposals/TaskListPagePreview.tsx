@@ -4,7 +4,7 @@ import { CommandPalette } from "@/components/CommandPalette";
 import { DesignSidebar } from "@/components/DesignSidebar";
 import { DesignProposalAccess } from "./DesignProposalAccess";
 import { initialItems, recentTasks } from "./task-page-data";
-import { DesignPageShell } from "@/components/DesignPageShell";
+import { DesignPageShell } from "../DesignPageShell";
 import { EmptyState } from "@/components/EmptyState";
 import { KanbanBoard } from "@/components/KanbanBoard";
 import { NewIssueDialog } from "@/components/NewIssueDialog";

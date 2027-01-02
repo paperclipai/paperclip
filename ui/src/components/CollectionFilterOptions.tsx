@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useId, type ReactNode } from "react";
 import { Filter, Search } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -11,6 +12,7 @@ import { TruncatedText } from "./TruncatedText";
 export function ToolbarFilterPopover({
   activeCount,
   onClear,
+  onOpenChange,
   label = "Filter",
   contentLabel = "Filters",
   align = "end",
@@ -20,6 +22,7 @@ export function ToolbarFilterPopover({
 }: {
   activeCount: number;
   onClear?: () => void;
+  onOpenChange?: (open: boolean) => void;
   label?: string;
   contentLabel?: string;
   align?: "start" | "center" | "end";
@@ -30,7 +33,7 @@ export function ToolbarFilterPopover({
   const active = activeCount > 0;
   return (
     <FlyoutAppearanceProvider appearance="refreshed">
-      <Popover>
+      <Popover onOpenChange={onOpenChange}>
         <PopoverTrigger asChild>
           <Button
             type="button"
@@ -46,7 +49,7 @@ export function ToolbarFilterPopover({
             {active ? (
               <span
                 aria-hidden="true"
-                className="absolute -right-1 -top-1 flex size-3.5 items-center justify-center rounded-full bg-primary text-(length:--text-nano) font-semibold text-primary-foreground"
+                className={`absolute -right-1 -top-1 ${uiStyle("flex size-3.5 items-center justify-center rounded-full bg-primary text-(length:--text-nano) font-semibold text-primary-foreground", "count-badge count-compact count-filter")}`}
               >
                 {activeCount}
               </span>

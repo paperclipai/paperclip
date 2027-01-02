@@ -1,0 +1,144 @@
+{
+  "id": "gym-02-eng-infra",
+  "domain": "Engineering & Infra",
+  "scenarioTitle": "Postgres Backfill & Index Rollout Plan",
+  "agentContext": "Benchmarked the heartbeat_run_events (48.2M rows, 31.4 GB) composite index and company_id backfill on a Neon production branch. Dry-run completed with 0 lock waits at 2,500 rows/batch; ready to confirm which steps execute, backfill throttle, and safety guardrails.",
+  "payload": {
+    "title": "Approve heartbeat_run_events migration & backfill plan",
+    "prompt": "Confirm which steps run in production, tune the backfill throttle against the 40 MB/s Neon WAL ceiling, and verify the generated SQL before scheduling.",
+    "submitLabel": "Approve rollout plan",
+    "html": "<style>\n.mig-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;padding-bottom:2px}\n@media(max-width:520px){.mig-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}\n.mig-stat-val{font-size:15px;font-weight:600;line-height:1.25;color:var(--pv-fg);display:flex;align-items:center;gap:6px}\n.mig-stat-lbl{font-size:11px;color:var(--pv-muted);margin-top:2px}\n.mig-step-num{width:24px;flex:0 0 24px;color:var(--pv-muted);font-size:12px;padding-top:1px}\n.mig-step-main{flex:1;min-width:0}\n.mig-step-title{font-size:13px;font-weight:500;color:var(--pv-fg);display:flex;align-items:center;gap:6px;flex-wrap:wrap}\n.mig-step-detail{font-size:12px;color:var(--pv-muted);margin-top:2px;line-height:1.4}\n.mig-step-right{display:flex;align-items:center;gap:10px;flex-shrink:0}\n.mig-step-est{font-size:12px;color:var(--pv-muted);min-width:42px;text-align:right}\n.mig-sliders{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}\n@media(max-width:560px){.mig-sliders{grid-template-columns:1fr}}\n.mig-slider-group{display:flex;flex-direction:column;gap:6px}\n.mig-wal-wrap{display:flex;flex-direction:column;gap:5px}\n.mig-controls-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}\n.mig-chips{display:flex;flex-wrap:wrap;gap:6px}\n.mig-diff-num{display:inline-block;width:28px;color:var(--pv-muted);user-select:none;text-align:right;margin-right:10px;opacity:.7}\n.mig-hunk-dim{opacity:.42}\n.mig-disabled-block{opacity:.45;pointer-events:none}\n</style>\n<div class=\"pv-root\" id=\"app\"></div>\n<script>\n(function(){\n  var api = window.paperclip || {};\n  var data = api.data || {};\n  var readOnly = Boolean(api.readOnly);\n  var steps = Array.isArray(data.steps) ? data.steps : [];\n  var defaults = data.defaults || {};\n  var guardrailDefs = Array.isArray(data.guardrailDefs) ? data.guardrailDefs : [];\n  var windowOptions = Array.isArray(data.windowOptions) ? data.windowOptions : [];\n\n  var saved = (readOnly && api.resolvedValue) ? api.resolvedValue : (api.initialDraft && api.initialDraft.value ? api.initialDraft.value : null);\n\n  var enabledMap = {};\n  steps.forEach(function(s){ enabledMap[s.id] = Boolean(s.defaultEnabled); });\n  if (saved && Array.isArray(saved.enabledStepIds)) {\n    steps.forEach(function(s){ enabledMap[s.id] = saved.enabledStepIds.indexOf(s.id) !== -1; });\n  }\n\n  var guardrails = {};\n  guardrailDefs.forEach(function(g){\n    var defVal = defaults.guardrails && typeof defaults.guardrails[g.id] === 'boolean' ? defaults.guardrails[g.id] : true;\n    guardrails[g.id] = (saved && saved.guardrails && typeof saved.guardrails[g.id] === 'boolean') ? saved.guardrails[g.id] : defVal;\n  });\n\n  var state = {\n    activeTab: 'plan',\n    enabledMap: enabledMap,\n    batchSize: (saved && typeof saved.batchSize === 'number') ? saved.batchSize : (defaults.batchSize || 2500),\n    pauseMs: (saved && typeof saved.pauseMs === 'number') ? saved.pauseMs : (defaults.pauseMs || 200),\n    maxLagMs: (saved && typeof saved.maxLagMs === 'number') ? saved.maxLagMs : (defaults.maxLagMs || 500),\n    windowMode: (saved && typeof saved.windowMode === 'string') ? saved.windowMode : (defaults.windowMode || 'off_peak'),\n    guardrails: guardrails,\n    note: (saved && typeof saved.note === 'string') ? saved.note : (defaults.note || ''),\n    noteOpen: Boolean(saved && typeof saved.note === 'string' && saved.note.trim().length > 0)\n  };\n\n  function esc(str){\n    return String(str == null ? '' : str)\n      .replace(/&/g,'&amp;')\n      .replace(/</g,'&lt;')\n      .replace(/>/g,'&gt;')\n      .replace(/\"/g,'&quot;');\n  }\n\n  function fmtNum(n){\n    return Number(n).toLocaleString('en-US');\n  }\n\n  function fmtDur(mins){\n    if (mins < 1) return '<1m';\n    if (mins < 60) return '~' + Math.round(mins) + 'm';\n    var h = Math.floor(mins / 60);\n    var m = Math.round(mins % 60);\n    return '~' + h + 'h ' + (m > 0 ? m + 'm' : '');\n  }\n\n  function pct(val, min, max){\n    var p = ((val - min) / (max - min)) * 100;\n    return Math.max(0, Math.min(100, Math.round(p))) + '%';\n  }\n\n  function computeMetrics(){\n    var nullRows = data.nullRows || 14600000;\n    var walCeiling = data.walCeilingMbSec || 40;\n    var dbMs = 45 + (state.batchSize / 1000) * 32;\n    var cycleMs = dbMs + state.pauseMs;\n    var batches = Math.ceil(nullRows / state.batchSize);\n    var backfillMin = (batches * cycleMs) / 60000;\n    var rowsPerSec = state.batchSize / (cycleMs / 1000);\n    var walMbSec = state.enabledMap.backfill_company_id ? ((rowsPerSec * 2400) / (1024 * 1024)) : 1.2;\n    var walPct = Math.min(100, Math.round((walMbSec / walCeiling) * 100));\n    var walTone = walPct >= 85 ? 'danger' : (walPct >= 65 ? 'warn' : 'ok');\n\n    var totalMinutes = 0;\n    var enabledIds = [];\n    var hasBriefExclusive = false;\n    steps.forEach(function(s){\n      if (!state.enabledMap[s.id]) return;\n      enabledIds.push(s.id);\n      if (s.id === 'backfill_company_id') totalMinutes += backfillMin;\n      else totalMinutes += (s.estMinutes || 0);\n      if (s.lockLevel && s.lockLevel.indexOf('AccessExclusive') !== -1) hasBriefExclusive = true;\n    });\n\n    var missingDep = Boolean(state.enabledMap.validate_not_null && !state.enabledMap.add_not_null);\n    var lockSummary = enabledIds.length === 0 ? 'None' : (hasBriefExclusive ? '<15ms metadata lock' : 'Zero write locks');\n\n    return {\n      enabledIds: enabledIds,\n      backfillMin: backfillMin,\n      totalMinutes: totalMinutes,\n      walMbSec: walMbSec,\n      walCeiling: walCeiling,\n      walPct: walPct,\n      walTone: walTone,\n      missingDep: missingDep,\n      lockSummary: lockSummary\n    };\n  }\n\n  function windowLabel(id){\n    for (var i = 0; i < windowOptions.length; i++) {\n      if (windowOptions[i].id === id) return windowOptions[i].label;\n    }\n    return id;\n  }\n\n  function emitDraft(){\n    if (typeof api.setDraft !== 'function') return;\n    var m = computeMetrics();\n    var valid = m.enabledIds.length > 0 && !m.missingDep;\n    var summary;\n    if (m.enabledIds.length === 0) {\n      summary = 'Select at least 1 migration step to run';\n    } else if (m.missingDep) {\n      summary = 'Step 04 requires step 03 (Add NOT NULL constraint)';\n    } else {\n      var parts = [m.enabledIds.length + '/' + steps.length + ' steps'];\n      if (state.enabledMap.backfill_company_id) {\n        parts.push(fmtNum(state.batchSize) + ' rows/batch');\n        parts.push(state.pauseMs + 'ms pause');\n      }\n      parts.push(windowLabel(state.windowMode));\n      parts.push(fmtDur(m.totalMinutes));\n      summary = parts.join(' · ');\n    }\n    api.setDraft({\n      value: {\n        table: data.table || 'heartbeat_run_events',\n        enabledStepIds: m.enabledIds,\n        batchSize: state.batchSize,\n        pauseMs: state.pauseMs,\n        maxLagMs: state.maxLagMs,\n        windowMode: state.windowMode,\n        guardrails: Object.assign({}, state.guardrails),\n        estimatedMinutes: Math.round(m.totalMinutes),\n        estimatedWalMbSec: Number(m.walMbSec.toFixed(1)),\n        note: state.note.trim()\n      },\n      summary: summary,\n      valid: valid\n    });\n  }\n\n  function updateLiveMetricsDOM(){\n    var m = computeMetrics();\n    var elSteps = document.getElementById('stat-steps');\n    var elDur = document.getElementById('stat-dur');\n    var elWal = document.getElementById('stat-wal');\n    var elLock = document.getElementById('stat-lock');\n    var elWalText = document.getElementById('wal-readout');\n    var elWalFill = document.getElementById('wal-fill');\n    var elBackfillEst = document.getElementById('est-backfill_company_id');\n    if (elSteps) elSteps.textContent = m.enabledIds.length + ' / ' + steps.length;\n    if (elDur) elDur.textContent = m.enabledIds.length ? fmtDur(m.totalMinutes) : '—';\n    if (elWal) {\n      elWal.innerHTML = '<span class=\"pv-dot pv-dot--' + m.walTone + '\"></span>' + m.walMbSec.toFixed(1) + ' MB/s';\n    }\n    if (elLock) elLock.textContent = m.lockSummary;\n    if (elWalText) {\n      elWalText.textContent = m.walMbSec.toFixed(1) + ' / ' + m.walCeiling + ' MB/s (' + m.walPct + '%)';\n    }\n    if (elWalFill) {\n      elWalFill.style.width = m.walPct + '%';\n      elWalFill.className = 'pv-bar-fill pv-bar-fill--' + m.walTone;\n    }\n    if (elBackfillEst) {\n      elBackfillEst.textContent = fmtDur(m.backfillMin);\n    }\n  }\n\n  function interpolateSql(line){\n    return line\n      .replace(/\\{batchSize\\}/g, fmtNum(state.batchSize))\n      .replace(/\\{pauseMs\\}/g, String(state.pauseMs))\n      .replace(/\\{maxLagMs\\}/g, String(state.maxLagMs));\n  }\n\n  function renderPlanTab(m){\n    var rowsHtml = steps.map(function(s){\n      var on = Boolean(state.enabledMap[s.id]);\n      var est = s.id === 'backfill_company_id' ? fmtDur(m.backfillMin) : fmtDur(s.estMinutes || 0);\n      var badges = '';\n      if (s.caution) {\n        badges += '<span class=\"pv-badge pv-badge--warn\">' + esc(s.caution) + '</span>';\n      }\n      if (on && s.warnsWithout && !state.enabledMap[s.warnsWithout]) {\n        badges += '<span class=\"pv-badge pv-badge--warn\">Needs backfill first</span>';\n      }\n      if (on && s.requires && !state.enabledMap[s.requires]) {\n        badges += '<span class=\"pv-badge pv-badge--danger\">Requires step 03</span>';\n      }\n      return '' +\n        '<div class=\"pv-row' + (on ? '' : ' pv-row--dimmed') + '\">' +\n          '<span class=\"pv-mono mig-step-num\">' + esc(s.num) + '</span>' +\n          '<div class=\"mig-step-main\">' +\n            '<div class=\"mig-step-title\">' +\n              '<span class=\"' + (on ? '' : 'pv-strike') + '\">' + esc(s.title) + '</span>' +\n              badges +\n            '</div>' +\n            '<div class=\"mig-step-detail\">' + esc(s.detail) + '</div>' +\n          '</div>' +\n          '<div class=\"mig-step-right\">' +\n            '<span class=\"pv-mono mig-step-est\" id=\"est-' + esc(s.id) + '\">' + esc(est) + '</span>' +\n            '<button type=\"button\" class=\"pv-switch\" role=\"switch\" aria-checked=\"' + (on ? 'true' : 'false') + '\" aria-label=\"Toggle ' + esc(s.title) + '\" data-step=\"' + esc(s.id) + '\"' + (readOnly ? ' disabled' : '') + '></button>' +\n          '</div>' +\n        '</div>';\n    }).join('');\n\n    var backfillOn = Boolean(state.enabledMap.backfill_company_id);\n    var sliderColor = m.walTone === 'danger' ? 'var(--pv-danger)' : (m.walTone === 'warn' ? 'var(--pv-warn)' : 'var(--pv-interactive)');\n\n    var throttleHtml = '' +\n      '<div class=\"pv-stack' + (backfillOn ? '' : ' mig-disabled-block') + '\">' +\n        '<div class=\"mig-sliders\">' +\n          '<div class=\"mig-slider-group\">' +\n            '<div class=\"pv-between\">' +\n              '<span class=\"pv-label\">Batch size</span>' +\n              '<span class=\"pv-mono pv-meta\" id=\"val-batch\">' + fmtNum(state.batchSize) + ' rows</span>' +\n            '</div>' +\n            '<input id=\"sl-batch\" type=\"range\" class=\"pv-slider\" min=\"500\" max=\"10000\" step=\"500\" value=\"' + state.batchSize + '\" style=\"--pv-pct:' + pct(state.batchSize,500,10000) + ';--pv-slider-color:' + sliderColor + '\"' + (readOnly || !backfillOn ? ' disabled' : '') + '>' +\n          '</div>' +\n          '<div class=\"mig-slider-group\">' +\n            '<div class=\"pv-between\">' +\n              '<span class=\"pv-label\">Pause between batches</span>' +\n              '<span class=\"pv-mono pv-meta\" id=\"val-pause\">' + state.pauseMs + ' ms</span>' +\n            '</div>' +\n            '<input id=\"sl-pause\" type=\"range\" class=\"pv-slider\" min=\"50\" max=\"1000\" step=\"50\" value=\"' + state.pauseMs + '\" style=\"--pv-pct:' + pct(state.pauseMs,50,1000) + '\"' + (readOnly || !backfillOn ? ' disabled' : '') + '>' +\n          '</div>' +\n          '<div class=\"mig-slider-group\">' +\n            '<div class=\"pv-between\">' +\n              '<span class=\"pv-label\">Replication lag abort</span>' +\n              '<span class=\"pv-mono pv-meta\" id=\"val-lag\">' + state.maxLagMs + ' ms</span>' +\n            '</div>' +\n            '<input id=\"sl-lag\" type=\"range\" class=\"pv-slider\" min=\"100\" max=\"2000\" step=\"100\" value=\"' + state.maxLagMs + '\" style=\"--pv-pct:' + pct(state.maxLagMs,100,2000) + '\"' + (readOnly || !backfillOn ? ' disabled' : '') + '>' +\n          '</div>' +\n        '</div>' +\n        '<div class=\"mig-wal-wrap\">' +\n          '<div class=\"pv-between\">' +\n            '<span class=\"pv-muted\" style=\"font-size:12px\">Estimated WAL write load (Neon ceiling ' + m.walCeiling + ' MB/s)</span>' +\n            '<span class=\"pv-mono pv-meta\" id=\"wal-readout\">' + m.walMbSec.toFixed(1) + ' / ' + m.walCeiling + ' MB/s (' + m.walPct + '%)</span>' +\n          '</div>' +\n          '<div class=\"pv-bar\"><div id=\"wal-fill\" class=\"pv-bar-fill pv-bar-fill--' + m.walTone + '\" style=\"width:' + m.walPct + '%\"></div></div>' +\n        '</div>' +\n      '</div>';\n\n    var winBtns = windowOptions.map(function(w){\n      var active = state.windowMode === w.id;\n      return '<button type=\"button\" class=\"pv-seg-btn\" aria-pressed=\"' + (active ? 'true' : 'false') + '\" data-tone=\"' + esc(w.tone || 'ok') + '\" data-win=\"' + esc(w.id) + '\"' + (readOnly ? ' disabled' : '') + '>' + esc(w.label) + '</button>';\n    }).join('');\n\n    var chipsHtml = guardrailDefs.map(function(g){\n      var active = Boolean(state.guardrails[g.id]);\n      return '<button type=\"button\" class=\"pv-chip\" aria-pressed=\"' + (active ? 'true' : 'false') + '\" data-guard=\"' + esc(g.id) + '\"' + (readOnly ? ' disabled' : '') + '>' + esc(g.label) + '</button>';\n    }).join('');\n\n    var noteHtml = '';\n    if (state.noteOpen) {\n      noteHtml = '<div class=\"pv-callout\"><input id=\"inp-note\" type=\"text\" class=\"pv-input\" value=\"' + esc(state.note) + '\" placeholder=\"Optional runbook note for on-call (e.g. page @db-oncall if aborted)…\"' + (readOnly ? ' disabled' : '') + '></div>';\n    } else if (!readOnly) {\n      noteHtml = '<div><button type=\"button\" class=\"pv-ghost-btn\" id=\"btn-open-note\">+ Add runbook note</button></div>';\n    }\n\n    return '' +\n      '<div class=\"pv-list\">' + rowsHtml + '</div>' +\n      '<div class=\"pv-divider\"></div>' +\n      throttleHtml +\n      '<div class=\"pv-divider\"></div>' +\n      '<div class=\"pv-stack\">' +\n        '<div class=\"mig-controls-row\">' +\n          '<span class=\"pv-label\">Execution window</span>' +\n          '<div class=\"pv-seg\">' + winBtns + '</div>' +\n        '</div>' +\n        '<div class=\"mig-controls-row\">' +\n          '<span class=\"pv-label\">Safety guardrails</span>' +\n          '<div class=\"mig-chips\">' + chipsHtml + '</div>' +\n        '</div>' +\n      '</div>' +\n      noteHtml;\n  }\n\n  function renderSqlTab(){\n    var lineNo = 1;\n    var activeGuards = guardrailDefs.filter(function(g){ return state.guardrails[g.id]; });\n    var guardLines = activeGuards.map(function(g){\n      var n = lineNo++;\n      return '<div class=\"pv-diff-line\"><span class=\"mig-diff-num pv-mono\">' + n + '</span>' + esc(g.sql) + '</div>';\n    }).join('');\n\n    var hunksHtml = '';\n    if (guardLines) {\n      hunksHtml += '<div class=\"pv-diff-hunk\">@@ Session guardrails (' + activeGuards.length + ' active) @@</div>' + guardLines;\n    }\n\n    steps.forEach(function(s){\n      var on = Boolean(state.enabledMap[s.id]);\n      var hunkTitle = '@@ ' + s.num + ' · ' + s.title + (on ? '' : ' (skipped)') + ' @@';\n      var lines = (s.sql || []).map(function(raw){\n        var n = lineNo++;\n        var cls = on ? 'pv-diff-line pv-diff-add' : 'pv-diff-line mig-hunk-dim';\n        var prefix = on ? '+ ' : '  ';\n        return '<div class=\"' + cls + '\"><span class=\"mig-diff-num pv-mono\">' + n + '</span>' + esc(prefix + interpolateSql(raw)) + '</div>';\n      }).join('');\n      hunksHtml += '<div class=\"pv-diff-hunk' + (on ? '' : ' mig-hunk-dim') + '\">' + esc(hunkTitle) + '</div>' + lines;\n    });\n\n    return '<div class=\"pv-diff\">' + hunksHtml + '</div>';\n  }\n\n  function render(){\n    var root = document.getElementById('app');\n    if (!root) return;\n    var m = computeMetrics();\n\n    var statsHtml = '' +\n      '<div class=\"mig-stats\">' +\n        '<div class=\"pv-stat\">' +\n          '<div class=\"mig-stat-val pv-mono\" id=\"stat-steps\">' + m.enabledIds.length + ' / ' + steps.length + '</div>' +\n          '<div class=\"mig-stat-lbl\">Steps enabled</div>' +\n        '</div>' +\n        '<div class=\"pv-stat\">' +\n          '<div class=\"mig-stat-val pv-mono\" id=\"stat-dur\">' + (m.enabledIds.length ? fmtDur(m.totalMinutes) : '—') + '</div>' +\n          '<div class=\"mig-stat-lbl\">Est. duration</div>' +\n        '</div>' +\n        '<div class=\"pv-stat\">' +\n          '<div class=\"mig-stat-val pv-mono\" id=\"stat-wal\"><span class=\"pv-dot pv-dot--' + m.walTone + '\"></span>' + m.walMbSec.toFixed(1) + ' MB/s</div>' +\n          '<div class=\"mig-stat-lbl\">Peak WAL rate</div>' +\n        '</div>' +\n        '<div class=\"pv-stat\">' +\n          '<div class=\"mig-stat-val\" id=\"stat-lock\" style=\"font-size:13px\">' + esc(m.lockSummary) + '</div>' +\n          '<div class=\"mig-stat-lbl\">Lock profile</div>' +\n        '</div>' +\n      '</div>';\n\n    var tabsHtml = '' +\n      '<div class=\"pv-tabs\" role=\"tablist\">' +\n        '<button type=\"button\" class=\"pv-tab\" role=\"tab\" aria-selected=\"' + (state.activeTab === 'plan' ? 'true' : 'false') + '\" data-tab=\"plan\">Rollout steps &amp; throttle</button>' +\n        '<button type=\"button\" class=\"pv-tab\" role=\"tab\" aria-selected=\"' + (state.activeTab === 'sql' ? 'true' : 'false') + '\" data-tab=\"sql\">SQL preview <span class=\"pv-mono pv-muted\" style=\"margin-left:4px\">' + m.enabledIds.length + '</span></button>' +\n      '</div>';\n\n    root.innerHTML = statsHtml + tabsHtml + (state.activeTab === 'plan' ? renderPlanTab(m) : renderSqlTab());\n    bindEvents();\n  }\n\n  function bindEvents(){\n    var root = document.getElementById('app');\n    if (!root) return;\n\n    root.querySelectorAll('[data-tab]').forEach(function(btn){\n      btn.addEventListener('click', function(){\n        state.activeTab = btn.getAttribute('data-tab');\n        render();\n      });\n    });\n\n    if (readOnly) return;\n\n    root.querySelectorAll('[data-step]').forEach(function(btn){\n      btn.addEventListener('click', function(){\n        var id = btn.getAttribute('data-step');\n        var next = !state.enabledMap[id];\n        state.enabledMap[id] = next;\n        if (id === 'add_not_null' && !next) state.enabledMap.validate_not_null = false;\n        if (id === 'validate_not_null' && next) state.enabledMap.add_not_null = true;\n        render();\n        emitDraft();\n      });\n    });\n\n    root.querySelectorAll('[data-win]').forEach(function(btn){\n      btn.addEventListener('click', function(){\n        state.windowMode = btn.getAttribute('data-win');\n        render();\n        emitDraft();\n      });\n    });\n\n    root.querySelectorAll('[data-guard]').forEach(function(btn){\n      btn.addEventListener('click', function(){\n        var id = btn.getAttribute('data-guard');\n        state.guardrails[id] = !state.guardrails[id];\n        render();\n        emitDraft();\n      });\n    });\n\n    var slBatch = document.getElementById('sl-batch');\n    if (slBatch) {\n      slBatch.addEventListener('input', function(){\n        state.batchSize = Number(slBatch.value);\n        var valEl = document.getElementById('val-batch');\n        if (valEl) valEl.textContent = fmtNum(state.batchSize) + ' rows';\n        var m = computeMetrics();\n        var sc = m.walTone === 'danger' ? 'var(--pv-danger)' : (m.walTone === 'warn' ? 'var(--pv-warn)' : 'var(--pv-interactive)');\n        slBatch.style.setProperty('--pv-pct', pct(state.batchSize, 500, 10000));\n        slBatch.style.setProperty('--pv-slider-color', sc);\n        updateLiveMetricsDOM();\n        emitDraft();\n      });\n    }\n\n    var slPause = document.getElementById('sl-pause');\n    if (slPause) {\n      slPause.addEventListener('input', function(){\n        state.pauseMs = Number(slPause.value);\n        var valEl = document.getElementById('val-pause');\n        if (valEl) valEl.textContent = state.pauseMs + ' ms';\n        slPause.style.setProperty('--pv-pct', pct(state.pauseMs, 50, 1000));\n        var m = computeMetrics();\n        if (slBatch) {\n          var sc = m.walTone === 'danger' ? 'var(--pv-danger)' : (m.walTone === 'warn' ? 'var(--pv-warn)' : 'var(--pv-interactive)');\n          slBatch.style.setProperty('--pv-slider-color', sc);\n        }\n        updateLiveMetricsDOM();\n        emitDraft();\n      });\n    }\n\n    var slLag = document.getElementById('sl-lag');\n    if (slLag) {\n      slLag.addEventListener('input', function(){\n        state.maxLagMs = Number(slLag.value);\n        var valEl = document.getElementById('val-lag');\n        if (valEl) valEl.textContent = state.maxLagMs + ' ms';\n        slLag.style.setProperty('--pv-pct', pct(state.maxLagMs, 100, 2000));\n        emitDraft();\n      });\n    }\n\n    var btnNote = document.getElementById('btn-open-note');\n    if (btnNote) {\n      btnNote.addEventListener('click', function(){\n        state.noteOpen = true;\n        render();\n        var inp = document.getElementById('inp-note');\n        if (inp) inp.focus();\n      });\n    }\n\n    var inpNote = document.getElementById('inp-note');\n    if (inpNote) {\n      inpNote.addEventListener('input', function(){\n        state.note = inpNote.value;\n        emitDraft();\n      });\n    }\n  }\n\n  render();\n  emitDraft();\n})();\n</script>",
+    "data": {
+      "table": "heartbeat_run_events",
+      "rowCount": 48200000,
+      "nullRows": 14600000,
+      "tableSizeGb": 31.4,
+      "walCeilingMbSec": 40,
+      "steps": [
+        {
+          "id": "create_index",
+          "num": "01",
+          "title": "Create concurrent composite index",
+          "detail": "idx_hre_company_run_seq (company_id, run_id, seq) · zero write lock",
+          "lockLevel": "ShareUpdateExclusive",
+          "estMinutes": 9,
+          "defaultEnabled": true,
+          "sql": [
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_hre_company_run_seq",
+            "  ON heartbeat_run_events (company_id, run_id, seq);"
+          ]
+        },
+        {
+          "id": "backfill_company_id",
+          "num": "02",
+          "title": "Backfill company_id on historical rows",
+          "detail": "14.6M null rows via keyset-paginated UPDATE from heartbeat_runs",
+          "lockLevel": "RowExclusive",
+          "estMinutes": null,
+          "defaultEnabled": true,
+          "sql": [
+            "-- Keyset loop: {batchSize} rows/tx, {pauseMs}ms pause, abort if lag > {maxLagMs}ms",
+            "UPDATE heartbeat_run_events e",
+            "  SET company_id = r.company_id",
+            "  FROM heartbeat_runs r",
+            "  WHERE e.id IN (SELECT id FROM heartbeat_run_events WHERE id > $cursor AND company_id IS NULL ORDER BY id LIMIT {batchSize})",
+            "    AND r.id = e.run_id;"
+          ]
+        },
+        {
+          "id": "add_not_null",
+          "num": "03",
+          "title": "Add NOT NULL check constraint (NOT VALID)",
+          "detail": "Metadata-only check (<15ms lock); enforces constraint for new writes",
+          "lockLevel": "AccessExclusive (<15ms)",
+          "estMinutes": 0.1,
+          "defaultEnabled": true,
+          "sql": [
+            "ALTER TABLE heartbeat_run_events",
+            "  ADD CONSTRAINT hre_company_id_not_null CHECK (company_id IS NOT NULL) NOT VALID;"
+          ]
+        },
+        {
+          "id": "validate_not_null",
+          "num": "04",
+          "title": "Validate NOT NULL constraint",
+          "detail": "Full table scan without blocking reads or writes; requires step 03",
+          "lockLevel": "ShareUpdateExclusive",
+          "estMinutes": 4,
+          "requires": "add_not_null",
+          "warnsWithout": "backfill_company_id",
+          "defaultEnabled": true,
+          "sql": [
+            "ALTER TABLE heartbeat_run_events",
+            "  VALIDATE CONSTRAINT hre_company_id_not_null;"
+          ]
+        },
+        {
+          "id": "drop_legacy_index",
+          "num": "05",
+          "title": "Drop legacy single-column index",
+          "detail": "idx_hre_run_id_old · reclaims 6.8 GB (recommended to defer 24h after deploy)",
+          "lockLevel": "ShareUpdateExclusive",
+          "estMinutes": 0.1,
+          "caution": "Irreversible without rebuild",
+          "defaultEnabled": false,
+          "sql": [
+            "DROP INDEX CONCURRENTLY IF EXISTS idx_hre_run_id_old;"
+          ]
+        }
+      ],
+      "defaults": {
+        "batchSize": 2500,
+        "pauseMs": 200,
+        "maxLagMs": 500,
+        "windowMode": "off_peak",
+        "guardrails": {
+          "lockTimeout": true,
+          "statementTimeout": true,
+          "p95AutoPause": true,
+          "slackAlerts": true
+        },
+        "note": ""
+      },
+      "guardrailDefs": [
+        {
+          "id": "lockTimeout",
+          "label": "lock_timeout = 2s",
+          "sql": "SET lock_timeout = '2s';"
+        },
+        {
+          "id": "statementTimeout",
+          "label": "statement_timeout = 30s",
+          "sql": "SET statement_timeout = '30s';"
+        },
+        {
+          "id": "p95AutoPause",
+          "label": "Auto-pause on p95 > 250ms",
+          "sql": "-- Guard: pause worker if API p95 latency > 250ms for 30s"
+        },
+        {
+          "id": "slackAlerts",
+          "label": "Post progress to #infra-ops",
+          "sql": "-- Notify #infra-ops every 10% progress and on abort"
+        }
+      ],
+      "windowOptions": [
+        {
+          "id": "now",
+          "label": "Run now",
+          "tone": "warn"
+        },
+        {
+          "id": "off_peak",
+          "label": "Off-peak (02:00 UTC)",
+          "tone": "ok"
+        },
+        {
+          "id": "dry_run",
+          "label": "Dry-run on branch",
+          "tone": "info"
+        }
+      ]
+    }
+  }
+}

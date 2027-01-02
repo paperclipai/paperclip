@@ -1,17 +1,20 @@
 import { parseRemoteHttpEndpoint } from "../remote-http-endpoint-guard.js";
-import type { AppDefinition, ConnectionMethodDef, ToolConnectionTransport } from "@paperclipai/shared";
+import type { AppDefinition, ConnectionMethodDef, GitHubToolsetSelection, ToolConnectionTransport } from "@paperclipai/shared";
 import {
   credentialConfigPath,
   getAvailableConnectionMethod,
   getAvailableConnectionMethods,
   getConnectableAppDefinition,
+  gitHubToolsetHeader,
+  isHostedGitHubToolsetConnection,
+  readGitHubToolsetSelection,
   resolveConnectionMethodServerUrl,
   checkMcpRemoteHeaderName,
   checkMcpRemoteHeaderValue,
   mcpRemoteHeaderRejectionMessage,
 } from "@paperclipai/shared";
 import { badRequest, unprocessable } from "../../errors.js";
-import { isPaperclipCloudConnectorStrategy } from "../paperclip-cloud-connector.js";
+import { isPaperclipCloudConnectorStrategy } from "../oauth-broker-types.js";
 import { honchoManagedArguments } from "../honcho-connection.js";
 import { assertGoogleChatToolArgumentsSupported, googleChatToolInputSchema } from "../google-chat-tool-policy.js";
 import { gmailArchiveToolInputSchema } from "../gmail-archive-tool-policy.js";
@@ -56,6 +59,76 @@ export function connectionMethodFor(app: AppDefinition, methodKey?: string | nul
   return method;
 }
 
+const RETIRED_PERSISTED_CONNECTION_METHODS: Readonly<
+  Record<string, Readonly<Record<string, ConnectionMethodDef>>>
+> = {
+  buffer: {
+    managed: {
+      key: "managed",
+      label: "Sign in with Buffer",
+      transport: "mcp_remote",
+      auth: "oauth",
+      oauthStrategy: "paperclip_cloud_connector",
+      connectorProfile: "buffer.mcp",
+      ownershipModes: ["platform_shared"],
+      whenToUse: "Retired Paperclip Cloud managed Buffer OAuth profile.",
+      guidanceMd: "Retired Paperclip Cloud managed Buffer OAuth profile.",
+      defaults: {
+        serverUrl: "https://mcp.buffer.com/mcp",
+        scopesHint: [
+          "account:read",
+          "posts:read",
+          "posts:write",
+          "ideas:read",
+          "ideas:write",
+          "offline_access",
+        ],
+        oauthAuthorizationParams: {
+          prompt: "consent",
+        },
+      },
+      riskTier: "S4",
+      capabilityProfile: {
+        key: "write",
+        label: "Read, draft, and schedule",
+        description:
+          "Inspect channels, queue, drafts, ideas, and templates, and create, edit, or delete posts, ideas, and templates.",
+      },
+    },
+    "mcp-oauth": {
+      key: "mcp-oauth",
+      label: "Sign in with Buffer (local OAuth)",
+      transport: "mcp_remote",
+      auth: "oauth",
+      ownershipModes: ["dcr"],
+      whenToUse: "Retired local Buffer DCR OAuth profile.",
+      guidanceMd: "Retired local Buffer DCR OAuth profile.",
+      defaults: {
+        serverUrl: "https://mcp.buffer.com/mcp",
+        scopesHint: [
+          "account:read",
+          "posts:read",
+          "posts:write",
+          "ideas:read",
+          "ideas:write",
+          "insights:read",
+          "offline_access",
+        ],
+        oauthAuthorizationParams: {
+          prompt: "consent",
+        },
+      },
+      riskTier: "S4",
+      capabilityProfile: {
+        key: "write",
+        label: "Read, draft, and schedule",
+        description:
+          "Inspect channels, queue, drafts, ideas, templates, and aggregated metrics, and create, edit, or delete posts, ideas, and templates.",
+      },
+    },
+  },
+};
+
 export function connectionMethodForConnection(
   app: AppDefinition,
   connection: ConnectionSettings,
@@ -64,11 +137,16 @@ export function connectionMethodForConnection(
     typeof connection.config.connectionMethodKey === "string"
       ? connection.config.connectionMethodKey
       : null;
+  if (methodKey) {
+    const retiredMethod = RETIRED_PERSISTED_CONNECTION_METHODS[app.slug]?.[methodKey];
+    if (retiredMethod && !app.methods.some((candidate) => candidate.key === methodKey)) {
+      return retiredMethod;
+    }
+  }
   return connectionMethodFor(app, methodKey);
 }
 
-export function credentialFieldsFor(app: AppDefinition, methodKey?: string | null) {
-  const method = connectionMethodFor(app, methodKey);
+export function credentialFieldsForMethod(method: ConnectionMethodDef) {
   return (method.credentialFields ?? []).map((field) => ({
     label: field.label,
     configPath: credentialConfigPath(field, method),
@@ -81,6 +159,10 @@ export function credentialFieldsFor(app: AppDefinition, methodKey?: string | nul
     key: method.keyPlacement?.name,
     prefix: method.keyPlacement?.prefix,
   }));
+}
+
+export function credentialFieldsFor(app: AppDefinition, methodKey?: string | null) {
+  return credentialFieldsForMethod(connectionMethodFor(app, methodKey));
 }
 
 
@@ -207,6 +289,7 @@ export function normalizeConnectionMethodConfig(
 
 export function projectedConnectionHeaders(
   connection: ConnectionSettings,
+  githubToolsets?: GitHubToolsetSelection,
 ): Record<string, string> {
   const sourceTemplateKey =
     typeof connection.config.sourceTemplateKey === "string"
@@ -233,7 +316,10 @@ export function projectedConnectionHeaders(
   ) {
     // GitHub excludes Actions from its default catalog. Project this on every
     // discovery and invocation so existing connections gain the toolset too.
-    headers["X-MCP-Toolsets"] = "default,actions";
+    const selection = isHostedGitHubToolsetConnection(connection)
+      ? githubToolsets ?? readGitHubToolsetSelection(connection.config.githubToolsets)
+      : readGitHubToolsetSelection(undefined);
+    headers["X-MCP-Toolsets"] = gitHubToolsetHeader(selection);
   }
   return headers;
 }

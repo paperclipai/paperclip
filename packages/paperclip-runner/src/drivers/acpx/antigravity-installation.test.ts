@@ -96,4 +96,27 @@ describe("Antigravity runtime resolution", () => {
       .rejects.toThrow("fixture closure absent");
     expect(resolved).toEqual([packed(target), packed(target), packed(target)]);
   });
+
+  it.runIf(pinned)("forwards lazy extraArguments to verifyNativeAcpxInstallation in a single verification pass", async () => {
+    const calls: Array<{ fixedArguments: readonly string[]; hasResolver: boolean; resolved?: readonly string[] }> = [];
+    setup.verify.mockImplementation(async (spec: { fixedArguments: readonly string[] }, opts?: { resolveExtraArguments?: () => readonly string[] }) => {
+      calls.push({
+        fixedArguments: spec.fixedArguments,
+        hasResolver: typeof opts?.resolveExtraArguments === "function",
+        resolved: opts?.resolveExtraArguments?.(),
+      });
+      return {
+        commandDigest: "sha256:fixture",
+        agentServerPackageJsonPath: null,
+        agentRuntimePackageJsonPath: null,
+        openCommand: async () => { throw new Error("unused"); },
+      };
+    });
+    const profile = { ...QUALIFIED_ACPX_PROFILES.antigravity, qualificationModel: "fixture-model", reportedModelId: "fixture-model" };
+    const result = await verifyAntigravityInstallation(profile, undefined, () => ["--gemini-dir", "/private/state"]);
+    expect(result.commandDigest).toBe(QUALIFIED_ACPX_PROFILES.antigravity.commandDigest);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.hasResolver).toBe(true);
+    expect(calls[0]!.resolved).toEqual(["--gemini-dir", "/private/state"]);
+  });
 });

@@ -466,7 +466,10 @@ describe("Codex app-server Codex driver", () => {
     });
     expect(
       transport.calls.find((call) => call.method === "turn/steer")?.params,
-    ).toMatchObject({ correlationId: "queued-comment-1" });
+    ).toMatchObject({ correlationId: "queued-comment-1", input: [
+      { type: "text", text: "Stay concise." },
+      { type: "text", text: expect.stringContaining("write one short message to the user") },
+    ] });
     expect(
       transport.calls.filter((call) => call.method === "turn/steer"),
     ).toHaveLength(1);
@@ -745,7 +748,7 @@ describe("Codex app-server Codex driver", () => {
       expect(session.turnControlCapabilities?.()).toEqual(controls);
       const input = { turnId, correlationId: "queued-1", mode: "follow_up" as const, message: { role: "user" as const, text: "Then validate" } };
       await session.steer?.(input);
-      expect(transport.calls.find(call => call.method === "turn/steer")?.params).toMatchObject({ expectedTurnId: turnId, mode: "follow_up", correlationId: "queued-1" });
+      expect(transport.calls.find(call => call.method === "turn/steer")?.params).toMatchObject({ expectedTurnId: turnId, mode: "follow_up", correlationId: "queued-1", input: [{ type: "text" }] });
       await expect(session.steer?.(input)).rejects.toThrow("already acknowledged");
       expect(transport.calls.filter(call => call.method === "turn/steer")).toHaveLength(1);
     } finally { await session.close({ reason: "verified" }); }

@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, isNull, lte, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, lte, sql, type SQL } from "drizzle-orm";
 import { companies, decisionRetention, invites, joinRequests, type Db } from "@paperclipai/db";
 import { DEFAULT_DECISION_ARCHIVE_DAYS } from "./decision-retention.js";
 import { createDecisionRetentionSweep } from "./decision-retention-sweep.js";
@@ -14,10 +14,12 @@ export function joinRequestRetentionService(db: Db) {
       at: joinRequests.updatedAt, cursorAt: sql<string>`${joinRequests.updatedAt}::text`, deadlineAt: sql<number>`ceil(extract(epoch from ${joinRequests.updatedAt}) * 1000 + ${archiveDelay})`.mapWith(Number) }).from(joinRequests)
       .innerJoin(companies, eq(companies.id, joinRequests.companyId))
       .innerJoin(invites, and(eq(invites.id, joinRequests.inviteId), eq(invites.companyId, joinRequests.companyId)))
-      .leftJoin(decisionRetention, and(eq(decisionRetention.companyId, joinRequests.companyId),
-        eq(decisionRetention.sourceKind, "join_request"), sql`${decisionRetention.sourceId} = ${joinRequests.id}::text`))
       .where(and(sql`${joinRequests.status} = 'pending_approval'`, eq(companies.status, "active"),
-        or(isNull(decisionRetention.id), eq(decisionRetention.keep, false)), isNull(decisionRetention.archivedAt), condition))
+        sql`not exists (select 1 from ${decisionRetention} retention
+          where retention.company_id = ${joinRequests.companyId}
+            and retention.source_kind = 'join_request'
+            and retention.source_id = ${joinRequests.id}::text
+            and (retention.keep = true or retention.archived_at is not null))`, condition))
       .orderBy(order(joinRequests.updatedAt), order(joinRequests.id));
   }
   return createDecisionRetentionSweep(db, {

@@ -1,4 +1,4 @@
-import { isRetryableEnvironmentErrorCode, isRetryableEnvironmentHttpStatus, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readEnvironmentAcquireErrorDiagnostic, readEnvironmentAcquisitionDiagnostic } from "@paperclipai/plugin-sdk";
+import { isRetryableEnvironmentErrorCode, isRetryableEnvironmentHttpStatus, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readEnvironmentAcquireErrorDiagnostic, readEnvironmentAcquisitionDiagnostic, readWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
 import type { ProviderFailure } from "@paperclipai/shared";
 import { getEnvironmentAcquisitionDiagnostic } from "./environment-acquisition-diagnostics.js";
 
@@ -16,10 +16,12 @@ export const ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE = "environment_provider_unava
 
 /**
  * `reason` names evidence that has neither a provider status nor a deadline:
- * the provider reported a provisional creation that did not finish, or a
- * control-plane database query failed while the lease was taken.
+ * the provider reported a provisional creation that did not finish, a
+ * control-plane database query failed while the lease was taken, or Paperclip
+ * archived the managed environment until its provider plugin runs again.
  */
-type TransientLeaseFailureReason = "acquisition_incomplete" | "provider_start_failed" | "database_error";
+type TransientLeaseFailureReason = "acquisition_incomplete" | "provider_start_failed" | "database_error"
+  | "provider_unavailable_archived";
 type TransientProviderEvidence = { httpStatus?: number; errorCode?: string; acquisitionTimedOut?: true; reason?: TransientLeaseFailureReason };
 
 function own(value: unknown, key: string): unknown {
@@ -55,7 +57,7 @@ export function readTransientEnvironmentProviderFailure(error: unknown): Transie
 
 /**
  * A sandbox creation that a request started directly (an interactive setup or
- * a login sandbox), refused by the provider with a transient status. Only the
+ * a login sandbox), refused by the provider with a transient status or for lack of capacity. Only the
  * worker's validated RPC envelope on the error itself counts: a wrapper means
  * that Paperclip failed afterwards, for example while recording cleanup, and
  * must still be reported. Ownership of a provisional allocation stays with its
@@ -63,6 +65,9 @@ export function readTransientEnvironmentProviderFailure(error: unknown): Transie
  */
 export function readTransientSandboxCreationRefusal(error: unknown): { message: string } | null {
   if (!(error instanceof JsonRpcCallError)) return null;
+  if (readWorkspaceOperationFailureReason(error) === "capacity_unavailable") {
+    return { message: "The sandbox provider has no free capacity right now. Try again in a few minutes." };
+  }
   const acquisition = readEnvironmentAcquisitionDiagnostic(error);
   const envelope = readEnvironmentAcquireErrorDiagnostic(error);
   const timedOut = acquisition !== null && acquisition.elapsedMs >= acquisition.budgetMs;
@@ -138,6 +143,7 @@ const REASON_LABELS: Record<TransientLeaseFailureReason, string> = {
   acquisition_incomplete: "sandbox creation did not finish",
   provider_start_failed: "the provider could not start the sandbox",
   database_error: "a database query failed while recording the lease",
+  provider_unavailable_archived: "its provider plugin is not running",
 };
 
 function category(evidence: TransientProviderEvidence): ProviderFailure["category"] {
@@ -189,6 +195,65 @@ export class EnvironmentProviderUnavailableError extends Error {
 export function findEnvironmentProviderUnavailableError(error: unknown): EnvironmentProviderUnavailableError | null {
   for (let cause = error, depth = 0; cause && depth < 4; cause = (cause as { cause?: unknown }).cause, depth++) {
     if (cause instanceof EnvironmentProviderUnavailableError) return cause;
+  }
+  return null;
+}
+
+const UPSTREAM_TRANSIENT_HTTP_MESSAGE_RE = /^Request failed with status code (50[234])\b/i;
+const UPSTREAM_TRANSIENT_TIMEOUT_MESSAGE_RE = /^(?:timeout of \d+ms exceeded|request timed? ?out)\b|\b(?:ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT)\b/i;
+
+/**
+ * Find a plugin/sandbox JsonRpcCallError carrying a transient upstream HTTP
+ * status (structured `data.httpStatus`/`statusCode`/`status`, validated acquire
+ * envelope, or an upstream HTTP client 502/503/504 status message), retryable
+ * structured error code, or RPC/upstream timeout outside of `acquireLease`.
+ */
+export function findTransientEnvironmentRpcUnavailableError(error: unknown): EnvironmentProviderUnavailableError | null {
+  for (let cause = error, depth = 0; cause && depth < 4; cause = own(cause, "cause"), depth++) {
+    if (!(cause instanceof JsonRpcCallError)) continue;
+    const envelope = readEnvironmentAcquireErrorDiagnostic(cause);
+    const data = cause.data && typeof cause.data === "object" && !Array.isArray(cause.data)
+      ? cause.data as Record<string, unknown>
+      : null;
+    const structuredStatus = envelope?.httpStatus
+      ?? [data?.httpStatus, data?.statusCode, data?.status].find((v): v is number => typeof v === "number" && Number.isInteger(v));
+    if (structuredStatus !== undefined) {
+      if (!isRetryableEnvironmentHttpStatus(structuredStatus)) return null;
+      return new EnvironmentProviderUnavailableError({
+        environmentName: "environment",
+        driver: "environment",
+        evidence: { httpStatus: structuredStatus },
+        cause,
+      });
+    }
+    const structuredErrorCode = envelope?.errorCode
+      ?? (typeof data?.errorCode === "string" ? data.errorCode : undefined);
+    if (structuredErrorCode !== undefined && isRetryableEnvironmentErrorCode(structuredErrorCode)) {
+      return new EnvironmentProviderUnavailableError({
+        environmentName: "environment",
+        driver: "environment",
+        evidence: { errorCode: structuredErrorCode },
+        cause,
+      });
+    }
+    if (cause.code === PLUGIN_RPC_ERROR_CODES.TIMEOUT || UPSTREAM_TRANSIENT_TIMEOUT_MESSAGE_RE.test(cause.message)) {
+      return new EnvironmentProviderUnavailableError({
+        environmentName: "environment",
+        driver: "environment",
+        evidence: { acquisitionTimedOut: true },
+        cause,
+      });
+    }
+    const match = UPSTREAM_TRANSIENT_HTTP_MESSAGE_RE.exec(cause.message);
+    if (match) {
+      const httpStatus = Number(match[1]);
+      return new EnvironmentProviderUnavailableError({
+        environmentName: "environment",
+        driver: "environment",
+        evidence: { httpStatus },
+        cause,
+      });
+    }
   }
   return null;
 }

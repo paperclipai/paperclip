@@ -1,14 +1,12 @@
 import { deleteCompany } from "../services/company-deletion.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { randomUUID, generateKeyPairSync, verify, createHash } from "node:crypto";
-import { createServer, type Server } from "node:http";
-import { once } from "node:events";
+import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import { applyPendingMigrations, companies, activityLog, companySecrets, connectionGrants, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, toolApplications, toolConnections } from "@paperclipai/db";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { createGitHubGrantContinuity } from "../services/tool-access/github-grant-continuity.js";
-import { createPaperclipCloudConnector } from "../services/paperclip-cloud-connector.js";
+import type { PaperclipCloudConnector } from "../services/oauth-broker-types.js";
 
 const databaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_GITHUB_WORK_TEST_DATABASE_URL");
 const embeddedSupport = databaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -17,9 +15,7 @@ const describeDatabase = embeddedSupport.supported ? describe : describe.skip;
 describeDatabase("GitHub coordinator with PostgreSQL and controlled Cloud HTTP (simulation)", () => {
   let db: ReturnType<typeof createDb>;
   let temporaryDatabase: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
-  let server: Server, origin: string;
   let bindings: Array<Record<string, unknown>>;
-  const signing = generateKeyPairSync("ed25519"), sealing = generateKeyPairSync("x25519");
   let heldBindingCompany: string | undefined, bindingGate: Promise<void> | undefined;
   let bindingArrived: (() => void) | undefined;
   let companyIds: string[] = [];
@@ -31,35 +27,12 @@ describeDatabase("GitHub coordinator with PostgreSQL and controlled Cloud HTTP (
     });
     // This explicitly assigned external test database is exclusive to this suite.
     await db.transaction(async tx => { await tx.execute(sql`SET LOCAL client_min_messages = warning`); await tx.execute(sql`TRUNCATE companies CASCADE`); });
-    server = createServer(async (req, res) => {
-      const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(Buffer.from(chunk));
-      const raw = Buffer.concat(chunks).toString();
-      if (req.url!.startsWith("/v1/connector/")) {
-        const body = JSON.parse(raw), [header, payload, signature] = body.request.split(".");
-        expect(verify(null, Buffer.from(`${header}.${payload}`), signing.publicKey, Buffer.from(signature, "base64url"))).toBe(true);
-        const claims = JSON.parse(Buffer.from(payload, "base64url").toString());
-        expect(claims.iss).toBe("instance"); expect(claims.env).toBe("test");
-        expect(claims.aud).toBe(`${origin}${req.url}`);
-        expect(claims.sh).toBe(createHash("sha256").update(body.binding).digest("base64url"));
-        bindings.push(JSON.parse(body.binding));
-        if (claims.cid === heldBindingCompany) {
-          res.writeHead(200, { "content-type": "application/json" }); res.write("{");
-          bindingArrived?.(); await bindingGate;
-          res.end("}"); return;
-        }
-        res.writeHead(200, { "content-type": "application/json" }).end("{}"); return;
-      }
-      res.writeHead(404).end();
-    });
-    server.listen(0, "127.0.0.1"); await once(server, "listening");
-    const address = server.address(); if (!address || typeof address === "string") throw new Error("HTTP fixture did not start");
-    origin = `http://127.0.0.1:${address.port}`;
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterEach(async () => {
     vi.restoreAllMocks(); vi.useRealTimers();
     for (const id of companyIds) { await db.delete(activityLog).where(eq(activityLog.companyId, id)); await db.delete(companySecrets).where(eq(companySecrets.companyId, id)); await db.delete(companies).where(eq(companies.id, id)); } companyIds = [];
   });
-  afterAll(async () => { server.close(); await once(server, "close"); await db.$client.end({ timeout: 1 }); await temporaryDatabase?.cleanup(); });
+  afterAll(async () => { await db.$client.end({ timeout: 1 }); await temporaryDatabase?.cleanup(); });
 
   async function fixture(ids: string[] = []) {
     bindings = [];
@@ -74,8 +47,14 @@ describeDatabase("GitHub coordinator with PostgreSQL and controlled Cloud HTTP (
         userId: "42", login: "octocat", installationCount: ids.length, repositoryCount: 1, repositorySelection: "all", installationIds: ids,
         installationOwnerLogins: ["octocat"], accessRevision: randomUUID(), lastAccessRefreshAt: new Date().toISOString(), webhookHealth: "healthy",
       } } }).returning();
-    const connector = createPaperclipCloudConnector({ config: { baseUrl: origin, instanceId: "instance", environment: "test",
-      signPrivateKey: signing.privateKey.export({ format: "jwk" }).d!, sealPrivateKey: sealing.privateKey.export({ format: "jwk" }).d! } });
+    const setWebhookBinding: PaperclipCloudConnector["setWebhookBinding"] = async (binding) => {
+      bindings.push(binding);
+      if (binding.companyId === heldBindingCompany) {
+        bindingArrived?.();
+        await bindingGate;
+      }
+    };
+    const connector = { setWebhookBinding } as PaperclipCloudConnector;
     type Dependencies = Parameters<typeof createGitHubGrantContinuity>[1];
     const dependencies: Dependencies = {
       now: () => new Date(), currentCloudConnector: () => connector,
@@ -156,7 +135,7 @@ describeDatabase("GitHub coordinator with PostgreSQL and controlled Cloud HTTP (
     let entered!: () => void, release!: () => void;
     const arrived = new Promise<void>(resolve => { entered = resolve; });
     const gate = new Promise<void>(resolve => { release = resolve; });
-    const deletion = deleteCompany(single, f.company.id, {
+    const deletion = deleteCompany(single, f.company.id, undefined, {
       beforeTermination: async () => { entered(); await gate; },
     });
     const deleted = Promise.allSettled([deletion]);

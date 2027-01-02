@@ -1,11 +1,11 @@
 import { readFileSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { SLACK_MANAGER_SCOPES } from "@paperclipai/shared";
-import type { PaperclipCloudConnector, SealedConnectorCredentials } from "../../../paperclip-cloud-connector.js";
+import type { PaperclipCloudConnector, SealedConnectorCredentials } from "../../../oauth-broker-types.js";
 import { createSlackSetupClient, object, providerFailure } from "./provider-client.js";
 
 export type SlackManagerClient = Pick<PaperclipCloudConnector,
-  "getSlackManagerAppId" | "startAuthorization" | "claim" | "refresh" | "revoke"
+  "brokerId" | "getSlackManagerAppId" | "startAuthorization" | "claim" | "refresh" | "revoke"
 > & { authorizationMode?: "code" };
 
 // Explicit local qualification only. Production continues using the sealed Cloud

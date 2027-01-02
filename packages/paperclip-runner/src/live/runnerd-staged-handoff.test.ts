@@ -310,3 +310,160 @@ it.each([["connect", "owned"], ["listen", "owned"], ["external", "owned"], ["con
     }
   } finally { http.closeAllConnections(); await new Promise<void>(done => http.close(() => done())); await rm(root, { recursive: true, force: true }); }
 }, 90_000);
+
+it("overlaps physical_proof and registration_activate on listen-mode warm attachRun and fails fast on proof error", async () => {
+  const root = await mkdtemp(join(tmpdir(), "runnerd-listen-proof-overlap-"));
+  const callLog = join(root, "fake.log");
+  const guestPort = await new Promise<number>(done => {
+    const probe = createServer();
+    probe.listen(0, "127.0.0.1", () => {
+      const port = (probe.address() as { port: number }).port;
+      probe.close(() => done(port));
+    });
+  });
+  const source = {
+    runnerInstanceId: "listen-overlap-runner",
+    environmentLeaseId: "listen-overlap-lease",
+    runId: "run-1",
+    normalizedSessionId: "listen-overlap-session",
+    turnId: "turn-1",
+    itemId: "item-1",
+  };
+  const target = { ...source, runId: "run-2", turnId: "turn-2", itemId: "item-2" };
+  let proofInFlight = false;
+  let sawProofAndActivateOverlap = false;
+  let releaseProof!: () => void;
+  const proofGate = new Promise<void>(done => { releaseProof = done; });
+  let releaseDelayedProof!: () => void;
+  const delayedProofGate = new Promise<void>(done => { releaseDelayedProof = done; });
+  let delayProofUntilActivated = false;
+  let failProof = false;
+  const targetReleases: Array<ReturnType<typeof vi.fn>> = [];
+  const cores = new Set<DurablePrpControlPlane>();
+  let currentCore: DurablePrpControlPlane | undefined;
+
+  const registration = async (core: DurablePrpControlPlane, identity = core.store.state.identity) => {
+    currentCore = core;
+    cores.add(core);
+    const path = `/api/runner/v1/connect/${identity.runId}`;
+    const connection: RunnerProcessConnection = {
+      mode: "listen",
+      listenAddress: "0.0.0.0",
+      listenPort: guestPort,
+      listenPath: path,
+    };
+    let stopped = false;
+    let socket: { close(): void } | undefined;
+    let readyResolve!: () => void;
+    let readyReject!: (error: Error) => void;
+    const ready = new Promise<void>((done, reject) => {
+      readyResolve = done;
+      readyReject = reject;
+    });
+    void ready.catch(() => undefined);
+    const connect = async () => {
+      const deadline = Date.now() + 8_000;
+      while (!stopped && Date.now() < deadline) {
+        try {
+          const peer = await openOwnedWire(`ws://127.0.0.1:${guestPort}${path}`);
+          socket = peer;
+          if (stopped) { peer.close(); return; }
+          core.attachWireConnection(peer.wire);
+          readyResolve();
+          await peer.closed;
+        } catch {
+          // Wait for runnerd to expose the new listen path.
+        }
+        if (!stopped) await new Promise<void>(done => setTimeout(done, 50));
+      }
+      if (!stopped) readyReject(new Error("Owned listener did not become available"));
+    };
+    const release = vi.fn(() => {
+      stopped = true;
+      socket?.close();
+    });
+    if (identity.runId !== source.runId) targetReleases.push(release);
+    return {
+      connection,
+      activate: async () => {
+        if (identity.runId === target.runId) {
+          if (proofInFlight) sawProofAndActivateOverlap = true;
+          releaseProof();
+        }
+        if (identity.runId === "run-4") {
+          // Hang ready() until release() to prove physical_proof failure fails fast.
+          return;
+        }
+        void connect();
+      },
+      ready: async () => {
+        if (identity.runId === "run-4") return new Promise<void>(() => undefined);
+        await ready;
+        if (identity.runId === "run-3") {
+          await vi.waitFor(() => {
+            expect(core.store.state.warmTransition).toBeUndefined();
+            expect(core.activeRunnerConnectionCount()).toBeGreaterThan(0);
+          });
+          releaseDelayedProof();
+        }
+      },
+      release,
+    };
+  };
+
+  const first = createCapabilityRunnerdCodexTransport({
+    runnerBinary: defaultCapabilityRunnerdBinary(),
+    codexCommand: resolve(import.meta.dirname, "../../runner/target/debug/fake-codex-app-server"),
+    codexArgs: ["--call-log", callLog, "--record-process-start", "--state-file", join(root, "fake.json")],
+    stateDirectory: root,
+    readRunnerState: async () => {
+      if (failProof) throw new Error("physical_proof_read_failed");
+      if (delayProofUntilActivated) {
+        await delayedProofGate;
+        const physical = JSON.parse(await readFile(join(root, "runner/runner-state.json"), "utf8")) as Record<string, unknown>;
+        delete physical.warmTransition;
+        return physical;
+      }
+      proofInFlight = true;
+      try {
+        await proofGate;
+        return JSON.parse(await readFile(join(root, "runner/runner-state.json"), "utf8"));
+      } finally {
+        proofInFlight = false;
+      }
+    },
+    lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
+    runnerReconnectGraceMs: 5_000,
+    prpIdentity: source,
+    controlPlaneRegistration: registration,
+    onStagedRunAttachment: async () => undefined,
+  });
+
+  try {
+    await first.transport.request("thread/start", { cwd: root, dynamicTools: [] });
+    await first.transport.attachRun!({ runId: target.runId, turnId: target.turnId, itemId: target.itemId });
+    expect(sawProofAndActivateOverlap).toBe(true);
+    expect(currentCore?.markStagedTargetCheckpointPublished(target)).toBe(true);
+    await currentCore?.flushCheckpoint();
+
+    // Hold readRunnerState until activation completes and clears warm_transition.
+    delayProofUntilActivated = true;
+    const third = { ...source, runId: "run-3", turnId: "turn-3", itemId: "item-3" };
+    await first.transport.attachRun!({ runId: third.runId, turnId: third.turnId, itemId: third.itemId });
+    expect(currentCore?.markStagedTargetCheckpointPublished(third)).toBe(true);
+    await currentCore?.flushCheckpoint();
+
+    delayProofUntilActivated = false;
+    failProof = true;
+    await expect(
+      first.transport.attachRun!({ runId: "run-4", turnId: "turn-4", itemId: "item-4" }),
+    ).rejects.toThrow("physical_proof_read_failed");
+    expect(targetReleases.at(-1)).toHaveBeenCalledTimes(1);
+  } finally {
+    releaseProof();
+    releaseDelayedProof();
+    await first.transport.close().catch(() => undefined);
+    for (const core of cores) await core.stop().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  }
+}, 45_000);

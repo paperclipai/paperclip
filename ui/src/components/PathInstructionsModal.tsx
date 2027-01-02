@@ -25,7 +25,7 @@ const instructions: Record<Platform, { steps: string[]; tip?: string }> = {
       "Hold the Option (⌥) key — \"Copy\" changes to \"Copy as Pathname\".",
       "Click \"Copy as Pathname\", then paste here.",
     ],
-    tip: "You can also open Terminal, type cd, drag the folder into the terminal window, and press Enter. Then type pwd to see the full path.",
+    tip: "You can also open Terminal, type cd, drag the folder into the terminal window, and press Return. Then type pwd to see the full path.",
   },
   windows: {
     steps: [

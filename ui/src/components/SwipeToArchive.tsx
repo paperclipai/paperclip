@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Archive } from "lucide-react";
 import { cn } from "../lib/utils";
@@ -195,7 +196,7 @@ export function SwipeToArchive({
         // Visible only while actually swiping: the selected row surface is
         // translucent (matching the task-list hover), so a resting opacity
         // floor would tint the whole row green and ghost the label through.
-        className="pointer-events-none absolute inset-0 flex items-center justify-end rounded-lg bg-emerald-600 px-4 text-white"
+        className={`pointer-events-none absolute inset-0 flex items-center justify-end rounded-lg ${uiStyle("bg-emerald-600 px-4 text-white", "bg-success px-4 text-background")}`}
         style={{ opacity: archiveReveal }}
       >
         <span className="inline-flex items-center gap-2 text-sm font-medium">

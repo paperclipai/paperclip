@@ -16,7 +16,7 @@ import { captureInterruptionQuery, seedInterruptionFixture } from "./helpers/tas
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_TASK_INTERRUPTION_TEST_DATABASE_URL");
 const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
 const captureTaskInterruptionFailure = vi.hoisted(() => vi.fn());
-vi.mock("../sentry.js", () => ({ captureTaskInterruptionFailure }));
+vi.mock("../error-reporter.js", () => ({ reportTaskInterruptionFailure: captureTaskInterruptionFailure }));
 
 describe.skipIf(!support.supported)("task interruption latest run query", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -249,7 +249,8 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     expect(held?.retryWait).toMatchObject({ reason: "accounting.unpriced_usage", message: expect.stringContaining("has no price") });
     expect(held?.retryWait?.message).not.toContain("budget to allow");
     const waiting = (await taskInterruptionPresentations(db, companyId, [todo])).get(todo.id);
-    expect(waiting?.retryWait).toMatchObject({ reason: "accounting.unpriced_usage", message: expect.stringContaining("has no price") });
+    expect(waiting).toMatchObject({ state: "waiting_for_user", responsibility: "user", userAction: "budget",
+      retryWait: { reason: "accounting.unpriced_usage", message: expect.stringContaining("has no price") } });
     // A budget hard stop keeps its budget label.
     await db.update(agentWakeupRequests).set({ payload: { issueId: task.id, taskRetry: { sourceRunId: runId },
       executionWait: { reason: "budget.blocked", message: "Company is paused because its budget hard-stop was reached." } } })
@@ -373,6 +374,17 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     list.forEach((issue, index) => expect(result.get(issue.id)).toMatchObject(index % 2
       ? { state: "failed", canRetry: true }
       : { state: "retry_scheduled", canRetry: false, nextRetryAt: resumeAt.toISOString() }));
+  });
+
+  it.each([["git_cache_restoration_failed", true], ["ECONNRESET", false]])("names saved commits that could not be restored on task detail and list reads (%s)", async (failureCause, isNamed) => {
+    const f = await seedInterruptionFixture(db, { selected: 1, history: 1, unrelated: 0, payloadBytes: 0 });
+    await db.update(heartbeatRuns).set({ errorCode: "setup_failed", error: "made-up private text", resultJson: { failureCause } }).where(eq(heartbeatRuns.companyId, f.companyId));
+    const list = await taskInterruptionPresentations(db, f.companyId, f.input);
+    for (const presentation of [list.get(f.input[0]!.id), await taskInterruptionPresentation(db, f.input[0]!)]) {
+      expect(presentation).toMatchObject({ state: "failed" });
+      expect(presentation?.workspaceFailure?.message ?? "").toBe(isNamed ? "Paperclip could not restore the saved commits of this task, so the agent did not start. Paperclip keeps the save." : "");
+      expect(JSON.stringify(presentation)).not.toContain("made-up private text");
+    }
   });
 
   it("redacts workspace preparation errors on task detail and list reads", async () => {
@@ -583,31 +595,38 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     const companyId = randomUUID(), otherId = randomUUID(), agentId = randomUUID();
     await db.insert(companies).values([companyId, otherId].map(id => ({ id, name: "Selectors", issuePrefix: `S${id.slice(0, 7)}` })));
     await db.insert(agents).values({ id: agentId, companyId, name: "Selector agent", adapterType: "process" });
-    const input = await db.insert(issues).values(Array.from({ length: 10 }, (_, n) => ({ companyId, title: `Selector ${n}`, status: "in_progress", assigneeAgentId: agentId }))).returning();
+    const input = await db.insert(issues).values(Array.from({ length: 10 }, (_, n) => ({
+      id: n === 3 || n === 4 ? `a${randomUUID().slice(1)}` : undefined,
+      companyId, title: `Selector ${n}`, status: "in_progress", assigneeAgentId: agentId,
+    }))).returning();
     const base = { companyId, agentId, status: "failed", createdAt: new Date("2026-10-27T00:00:00Z") };
     const winnerIds = Array.from({ length: 7 }, () => randomUUID());
-    await db.$client.unsafe("alter table heartbeat_runs disable trigger heartbeat_runs_set_scope_kind");
-    await db.insert(heartbeatRuns).values([
-      { ...base, id: winnerIds[0], nativeIssueId: input[0]!.id, issueId: input[1]!.id, scopeKind: "issue", contextSnapshot: { issueId: input[2]!.id } },
-      { ...base, id: winnerIds[1], issueId: input[1]!.id, scopeKind: "issue", contextSnapshot: { issueId: input[2]!.id } },
-      { ...base, id: winnerIds[2], contextSnapshot: { issueId: input[2]!.id } },
-      { ...base, nativeIssueId: randomUUID(), contextSnapshot: { issueId: input[3]!.id } },
-      { ...base, nativeIssueId: null, issueId: input[9]!.id, scopeKind: "issue", contextSnapshot: { issueId: input[3]!.id } },
-      { ...base, contextSnapshot: { issueId: input[3]!.id.toUpperCase() } },
-      ...[null, "", [], 5, { issueId: "" }, { issueId: {} }, { issueId: [] }].map(contextSnapshot => ({ ...base, contextSnapshot: contextSnapshot as never })),
-      { ...base, id: winnerIds[3], nativeIssueId: input[4]!.id, contextSnapshot: null },
-      { ...base, id: winnerIds[4], issueId: input[5]!.id, scopeKind: "issue", contextSnapshot: [input[3]!.id] as never },
-      { ...base, id: "00000000-0000-0000-0000-000000000001", contextSnapshot: { issueId: input[6]!.id } },
-      { ...base, id: "ffffffff-ffff-ffff-ffff-ffffffffffff", nativeIssueId: input[6]!.id, contextSnapshot: { issueId: "" } },
-      { ...base, companyId: otherId, nativeIssueId: input[3]!.id, createdAt: new Date("2026-10-28T00:00:00Z") },
-    ]);
-    await db.$client.unsafe("alter table heartbeat_runs enable trigger heartbeat_runs_set_scope_kind");
+    const tieRunIdPrefix = randomUUID().slice(0, -1);
+    const earlierTieRunId = `${tieRunIdPrefix}0`, laterTieRunId = `${tieRunIdPrefix}1`;
+    await db.transaction(async tx => {
+      await tx.execute(sql`alter table heartbeat_runs disable trigger heartbeat_runs_set_scope_kind`);
+      await tx.insert(heartbeatRuns).values([
+        { ...base, id: winnerIds[0], nativeIssueId: input[0]!.id, issueId: input[1]!.id, scopeKind: "issue", contextSnapshot: { issueId: input[2]!.id } },
+        { ...base, id: winnerIds[1], issueId: input[1]!.id, scopeKind: "issue", contextSnapshot: { issueId: input[2]!.id } },
+        { ...base, id: winnerIds[2], contextSnapshot: { issueId: input[2]!.id } },
+        { ...base, nativeIssueId: randomUUID(), contextSnapshot: { issueId: input[3]!.id } },
+        { ...base, nativeIssueId: null, issueId: input[9]!.id, scopeKind: "issue", contextSnapshot: { issueId: input[3]!.id } },
+        { ...base, contextSnapshot: { issueId: input[3]!.id.toUpperCase() } },
+        ...[null, "", [], 5, { issueId: "" }, { issueId: {} }, { issueId: [] }].map(contextSnapshot => ({ ...base, contextSnapshot: contextSnapshot as never })),
+        { ...base, id: winnerIds[3], nativeIssueId: input[4]!.id, contextSnapshot: null },
+        { ...base, id: winnerIds[4], issueId: input[5]!.id, scopeKind: "issue", contextSnapshot: [input[3]!.id] as never },
+        { ...base, id: earlierTieRunId, contextSnapshot: { issueId: input[6]!.id } },
+        { ...base, id: laterTieRunId, nativeIssueId: input[6]!.id, contextSnapshot: { issueId: "" } },
+        { ...base, companyId: otherId, nativeIssueId: input[3]!.id, createdAt: new Date("2026-10-28T00:00:00Z") },
+      ]);
+      await tx.execute(sql`alter table heartbeat_runs enable trigger heartbeat_runs_set_scope_kind`);
+    });
     const result = await taskInterruptionPresentations(db, companyId, [...input, input[0]!, { ...input[0]!, companyId: otherId }]);
     for (let n = 0; n < 3; n++) expect(result.get(input[n]!.id)?.observedRunId).toBe(winnerIds[n]);
     expect(result.get(input[3]!.id)).toBeNull();
     expect(result.get(input[4]!.id)?.observedRunId).toBe(winnerIds[3]);
     expect(result.get(input[5]!.id)?.observedRunId).toBe(winnerIds[4]);
-    expect(result.get(input[6]!.id)?.observedRunId).toBe("ffffffff-ffff-ffff-ffff-ffffffffffff");
+    expect(result.get(input[6]!.id)?.observedRunId).toBe(laterTieRunId);
     expect(result.get(input[7]!.id)).toBeNull();
     expect(result.get(input[8]!.id)).toBeNull();
     const upper = { ...input[4]!, id: input[4]!.id.toUpperCase() };
@@ -650,6 +669,30 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     expect(result.get(input[3]!.id)?.state).toBe("retry_scheduled");
     for (const n of [4, 5]) expect(result.get(input[n]!.id)?.state).toBe("resolved");
     for (const n of [6, 8]) expect(result.get(input[n]!.id)?.responsibility).toBe("user");
+  });
+
+  it("reports a failed promoted retry but leaves a confirmed operator Stop resolved despite the old deadline", async () => {
+    const companyId = randomUUID(), agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Stopped retry", issuePrefix: `R${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "process" });
+    const input = await db.insert(issues).values(["Stopped", "Failed"].map(title => ({
+      companyId, title, status: "in_progress", assigneeAgentId: agentId,
+    }))).returning();
+    const now = new Date();
+    const attempts = await db.insert(heartbeatRuns).values(input.map((issue, n) => ({
+      companyId, agentId, issueId: issue.id, runtimeMode: "legacy", status: n ? "failed" : "cancelled",
+      scheduledRetryReason: "transient_failure", scheduledRetryAt: new Date(now.getTime() + 30_000),
+      startedAt: n ? now : null, finishedAt: now, errorCode: n ? "setup_failed" : "cancelled",
+      resultJson: n ? null : {
+        cancellation: { source: "operator", expected: true, initiator: { type: "user" }, reason: "Stop", recordedAt: now.toISOString() },
+        executionCancellation: { state: "acknowledged", proof: "cancelled_before_start" },
+      },
+    }))).returning();
+    captureTaskInterruptionFailure.mockClear();
+    const result = await taskInterruptionPresentations(db, companyId, input);
+    expect(result.get(input[0]!.id)).toMatchObject({ state: "resolved", retryStoppedBeforeStart: true, nextRetryAt: null });
+    expect(result.get(input[1]!.id)).toMatchObject({ state: "failed", nextRetryAt: null });
+    expect(captureTaskInterruptionFailure).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ runId: attempts[1]!.id }));
   });
 
   it("reports a retained failure once at its state change, not on every later process's read", async () => {
@@ -883,5 +926,136 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     });
     const held = (await taskInterruptionPresentations(db, companyId, [issue!])).get(issue!.id);
     expect(held).toMatchObject({ state: "failed", canRetry: false });
+  });
+
+  it("loads bounded error text for historical and current skill/configuration limit failures through PostgreSQL", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Limit fixture", issuePrefix: `L${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Limit agent", adapterType: "paperclip_runner" });
+    const [historicalIssue, currentIssue] = await db.insert(issues).values([
+      { companyId, title: "Historical limit", status: "blocked", assigneeAgentId: agentId },
+      { companyId, title: "Current limit", status: "blocked", assigneeAgentId: agentId },
+    ]).returning();
+    await db.insert(heartbeatRuns).values([
+      {
+        companyId,
+        agentId,
+        nativeIssueId: historicalIssue!.id,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "failed",
+        errorCode: "native_session_interrupted",
+        error: "PRP command run.prepare failed (/Users/secret/path): AgentCore context exceeds the Harness skill-source limit",
+        finishedAt: new Date(Date.now() - 60_000),
+      },
+      {
+        companyId,
+        agentId,
+        nativeIssueId: currentIssue!.id,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "failed",
+        errorCode: "native_run_payload_too_large",
+        error: "PRP command run.prepare failed: Codex arguments exceed the bounded launch contract",
+        finishedAt: new Date(Date.now() - 60_000),
+      },
+    ]);
+
+    const presentations = await taskInterruptionPresentations(db, companyId, [historicalIssue!, currentIssue!]);
+    const historical = presentations.get(historicalIssue!.id);
+    expect(historical).toMatchObject({ state: "failed", canRetry: true, configurationLimitFailure: { manageSkills: true } });
+    expect(historical?.configurationLimitFailure?.message).toContain("AWS AgentCore");
+    expect(historical?.configurationLimitFailure?.message).not.toContain("/Users/secret/path");
+
+    const current = presentations.get(currentIssue!.id);
+    expect(current).toMatchObject({ state: "failed", canRetry: true, configurationLimitFailure: { manageSkills: true } });
+    expect(current?.configurationLimitFailure?.message).toContain("Codex");
+  });
+
+  it("loads preDispatchTaskWait and zero-provider-work receipts through PostgreSQL so waiting tasks hide the failure banner", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Task wait fixture", issuePrefix: `W${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Wait agent", adapterType: "paperclip_runner" });
+    const [fallbackIssue, transientIssue, unprovenIssue] = await db.insert(issues).values([
+      { companyId, title: "Predecessor fallback waiting", status: "in_review", assigneeAgentId: agentId },
+      { companyId, title: "Transient pre-dispatch waiting", status: "in_review", assigneeAgentId: agentId },
+      { companyId, title: "Unproven task wait", status: "in_review", assigneeAgentId: agentId },
+    ]).returning();
+    const wait = { version: 1, providerWorkStarted: false, errorCode: "issue_waiting_for_response" };
+    await db.insert(heartbeatRuns).values([
+      {
+        companyId,
+        agentId,
+        nativeIssueId: fallbackIssue!.id,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "failed",
+        errorCode: "native_predecessor_retirement_unproven",
+        finishedAt: new Date(Date.now() - 60_000),
+        resultJson: {
+          predecessorRetirementFallback: { version: 1, providerWorkStarted: false, predecessorRunId: randomUUID(), replacedProviderLeaseIds: ["sandbox-1"] },
+          continuationScheduling: "refused",
+          preDispatchTaskWait: wait,
+        },
+      },
+      {
+        companyId,
+        agentId,
+        nativeIssueId: transientIssue!.id,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "failed",
+        errorCode: "adapter_failed",
+        finishedAt: new Date(Date.now() - 60_000),
+        resultJson: {
+          failureCause: "40001",
+          nativePreDispatchFailure: { version: 1, providerWorkStarted: false },
+          preDispatchTaskWait: wait,
+        },
+      },
+      {
+        companyId,
+        agentId,
+        nativeIssueId: unprovenIssue!.id,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "failed",
+        errorCode: "native_session_interrupted",
+        finishedAt: new Date(Date.now() - 60_000),
+        resultJson: {
+          preDispatchTaskWait: wait,
+        },
+      },
+    ]);
+
+    const presentations = await taskInterruptionPresentations(db, companyId, [fallbackIssue!, transientIssue!, unprovenIssue!]);
+    expect(presentations.get(fallbackIssue!.id)).toMatchObject({ state: "resolved", canRetry: false });
+    expect(presentations.get(transientIssue!.id)).toMatchObject({ state: "resolved", canRetry: false });
+    expect(presentations.get(unprovenIssue!.id)).toMatchObject({ state: "failed", canRetry: true });
+
+    // A saved Retry hold on the same run must stay visible ahead of preDispatchTaskWait suppression.
+    const [fallbackRun] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, fallbackIssue!.id))).limit(1);
+    await db.insert(agentWakeupRequests).values({
+      companyId,
+      agentId,
+      source: "on_demand",
+      reason: "task_retry",
+      status: "deferred_issue_execution",
+      requestedByActorType: "user",
+      requestedAt: new Date(Date.now() - 30_000),
+      payload: {
+        issueId: fallbackIssue!.id,
+        taskRetry: { sourceRunId: fallbackRun!.id },
+        executionWait: { reason: "budget.blocked", message: "Company cannot start work because recorded usage has no reliable price." },
+      },
+    });
+    const heldRetry = (await taskInterruptionPresentations(db, companyId, [fallbackIssue!])).get(fallbackIssue!.id);
+    expect(heldRetry).toMatchObject({
+      state: "failed",
+      retryWait: { reason: "accounting.unpriced_usage", message: expect.stringContaining("has no price") },
+    });
   });
 });

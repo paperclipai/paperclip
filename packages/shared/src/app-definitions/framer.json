@@ -1,0 +1,71 @@
+{
+  "schemaVersion": 1,
+  "slug": "framer",
+  "name": "Framer",
+  "description": "Inspect and edit Framer workspaces, projects, pages, CMS collections, and deployments via Framer's hosted MCP server.",
+  "categories": [
+    "content"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/framer.svg",
+    "darkLogoUrl": "/brands/apps/framer-dark.svg"
+  },
+  "urlPatterns": [
+    "https://framer.com/*",
+    "https://*.framer.com/*",
+    "https://mcp.framer.com/*"
+  ],
+  "docsUrl": "https://www.framer.com/developers/mcp",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "framer-default-v1",
+    "version": 1,
+    "summary": "Guide agents on listing Framer workspaces/projects, opening a session, reading docs, and safely executing project programs.",
+    "text": "Use Framer to inspect and edit connected Framer web projects, pages, CMS collections, and deployments.\n\n- Start with `list_workspaces` and `list_projects` to discover accessible workspace and project IDs verbatim, then call `open_project` to obtain a session handle and project README.\n- Use `read_docs` and `view_image` to inspect project APIs and visual assets before running project mutations via `exec`.\n- If an `exec` or `create_project` call fails or times out, re-inspect the project state (`list_projects` / `open_project`) before retrying to avoid duplicate mutations."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-12",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "list_projects",
+      "list_workspaces",
+      "open_project",
+      "read_docs",
+      "view_image"
+    ],
+    "write": [
+      "create_project",
+      "create_upload_url",
+      "submit_feedback"
+    ],
+    "destructive": [
+      "exec"
+    ]
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with Framer",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "oauthClientRegistration": "dcr",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "whenToUse": "Sign in with your Framer account to connect to Framer's hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://mcp.framer.com/mcp",
+        "scopesHint": [
+          "mcp:project"
+        ]
+      },
+      "guidanceMd": "Connect Framer in your browser via OAuth 2.0 and approve project access for Paperclip.",
+      "riskTier": "S3",
+      "consoleLinks": {
+        "docs": "https://www.framer.com/developers/mcp"
+      }
+    }
+  ]
+}

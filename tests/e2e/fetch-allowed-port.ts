@@ -12,7 +12,7 @@ const FETCH_BLOCKED_PORTS = new Set([
   6697, 10080,
 ]);
 
-export async function listenOnFetchAllowedPort(server: Server): Promise<number> {
+export async function listenOnFetchAllowedPort(server: Server, requestedPort = 0): Promise<number> {
   for (let attempt = 0; attempt < 20; attempt += 1) {
     await new Promise<void>((resolve, reject) => {
       const onError = (error: Error) => {
@@ -20,7 +20,7 @@ export async function listenOnFetchAllowedPort(server: Server): Promise<number> 
         reject(error);
       };
       server.once("error", onError);
-      server.listen(0, "127.0.0.1", () => {
+      server.listen(requestedPort, "127.0.0.1", () => {
         server.off("error", onError);
         resolve();
       });

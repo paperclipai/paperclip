@@ -48,7 +48,11 @@ export function defaultHostedLabel(now = new Date()): string {
   return `rc-hosted-${now.toISOString().slice(0, 16).replace(/[-:T]/g, "").toLowerCase()}`;
 }
 
-export function parseHostedCommand(argv: readonly string[], now = new Date()): HostedOptions {
+export function parseHostedCommand(
+  argv: readonly string[],
+  now = new Date(),
+  env: NodeJS.ProcessEnv = process.env,
+): HostedOptions {
   const { values } = parseArgs({
     args: argv[0] === "--" ? argv.slice(1) : [...argv],
     strict: true,
@@ -77,7 +81,7 @@ export function parseHostedCommand(argv: readonly string[], now = new Date()): H
       seed: { type: "string" },
     },
   });
-  const target = hostedTarget(values["hosted-base-url"], values["hosted-allow"]);
+  const target = hostedTarget(values["hosted-base-url"], values["hosted-allow"], env);
   if (values["hosted-cleanup-only"] && values["hosted-observe-only"]) throw new Error("--hosted-cleanup-only and --hosted-observe-only exclude each other");
   const mode: HostedMode = values["hosted-cleanup-only"] ? "cleanup" : values["hosted-observe-only"] ? "observe" : "run";
   if (mode === "cleanup" && !values["hosted-label"]) throw new Error("--hosted-cleanup-only needs --hosted-label <the run's label>");

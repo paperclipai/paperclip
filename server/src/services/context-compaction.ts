@@ -119,17 +119,19 @@ export function contextCompactionService(db: Db, deps: { wakeup?: WakeupFn } = {
     if (!issue.assigneeAgentId) {
       return { status: "unavailable", reasonCode: "no_assignee", reason: "Assign an agent to compact its context." };
     }
-    const agent = await db
-      .select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig })
-      .from(agents)
-      .where(and(eq(agents.id, issue.assigneeAgentId), eq(agents.companyId, companyId)))
-      .then((rows) => rows[0] ?? null);
+    const [agent, run] = await Promise.all([
+      db
+        .select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig })
+        .from(agents)
+        .where(and(eq(agents.id, issue.assigneeAgentId), eq(agents.companyId, companyId)))
+        .then((rows) => rows[0] ?? null),
+      activeRun(companyId, issue.id, issue.assigneeAgentId),
+    ]);
     if (!agent) {
       return { status: "unavailable", reasonCode: "no_assignee", reason: "Assign an agent to compact its context." };
     }
     const support = contextCompactionSupport(agent);
     if (!support.supported) return { status: "unavailable", reasonCode: "unsupported", reason: support.reason };
-    const run = await activeRun(companyId, issue.id, issue.assigneeAgentId);
     if (run && isContextCompactionRun(run.contextSnapshot)) {
       return { status: "pending", reasonCode: null, reason: null, runId: run.id };
     }

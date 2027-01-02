@@ -43,9 +43,6 @@ vi.mock("@/api/agents", () => ({
 vi.mock("@/api/projects", () => ({
   projectsApi: { repositoryOptions: mocks.repositoryOptions },
 }));
-vi.mock("@/api/tools", () => ({
-  toolsApi: { startCloudConnectorEnrollment: vi.fn() },
-}));
 vi.mock("@/context/CompanyContext", () => ({
   useCompany: () => ({ selectedCompanyId: "company-1" }),
 }));

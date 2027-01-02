@@ -1,3 +1,5 @@
+import { ToolbarSearch } from "@/components/ToolbarSearch";
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -56,9 +58,10 @@ import type {
   UserSecretCoverageSummary,
   UserSecretDefinition,
 } from "@paperclipai/shared";
-import { hidesCompanySection } from "@paperclipai/shared";
+import { hidesCompanySection, secretRuntimeBindingPath } from "@paperclipai/shared";
 import { useCompany } from "../context/CompanyContext";
 import { useHiddenSettings } from "../hooks/useHiddenSettings";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useToastActions } from "../context/ToastContext";
 import {
@@ -67,6 +70,7 @@ import {
   type CreateSecretProviderConfigInput,
   type SecretProviderHealthResponse,
   type UpdateSecretProviderConfigInput,
+  type UserSecretDefinitionWithCoverage,
 } from "../api/secrets";
 import { ApiError } from "../api/client";
 import { accessApi, type CompanyUserDirectoryEntry } from "../api/access";
@@ -80,6 +84,11 @@ import {
   deliveryModeLabel,
 } from "../lib/secret-delivery";
 import { queryKeys } from "../lib/queryKeys";
+import {
+  companySecretsQueryOptions,
+  SECRETS_READ_QUERY_OPTIONS,
+  userSecretDefinitionsWithCoverageQueryOptions,
+} from "../lib/secrets-queries";
 import { EmptyState } from "../components/EmptyState";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
@@ -116,18 +125,16 @@ import { cn } from "../lib/utils";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { useCopyAction } from "../lib/use-copy-action";
 import { PageTabBar } from "../components/PageTabBar";
-import { AgentMultiSelect, AgentSelect } from "../components/AgentMultiSelect";
+import { AgentMultiSelect } from "../components/AgentMultiSelect";
 import { AgentAvatar } from "../components/AgentAvatar";
 import { RadioCardGroup } from "@/components/ui/radio-card";
 import {
   ENV_KEY_PATTERN,
-  apiAliasesReferencingSecret,
   buildSecretAgentUsage,
-  envKeysReferencingSecret,
   grantAgentSecretAccess,
-  revokeAgentSecretAccess,
   type AgentAccessReference,
 } from "./secrets/agent-secret-access";
+import { AgentAccessSection } from "./secrets/AgentAccessSection";
 import {
   SECRET_ORIGIN_GROUPS,
   classifySecretOrigin,
@@ -138,13 +145,14 @@ import { HowSecretsWork, ManagedSecretGroup, SecretProvidedBy, SecretUsedBy } fr
 import { ImportFromVaultDialog } from "./secrets/ImportFromVaultDialog";
 import { MyUserSecretsTab } from "./secrets/MyUserSecretsTab";
 import { ProposalsTab } from "./secrets/ProposalsTab";
+import { CompanySuggestedSecretsCard } from "@/components/task-chat/SuggestedSecretsApprovalCard";
 import { SecretPathName } from "./secrets/SecretPathName";
 import {
   buildSecretPathBreadcrumbs,
   buildSecretPathListing,
   getSecretPathRowName,
   normalizeSecretPath,
-  splitSecretPath,
+  secretLeafName,
   validateSecretFolderSegment,
   type SecretPathFolder,
 } from "./secrets/secret-path";
@@ -167,11 +175,6 @@ type SecretsTab = "secrets" | "my-secrets" | "vaults" | "proposals";
 /** "current" is everything still in play: active and disabled, not archived. */
 type SecretStatusFilter = "current" | "disabled" | "archived";
 
-/** The last segment of a slash-delimited secret name: what the secret is called inside its folder. */
-function secretLeafName(name: string): string {
-  return splitSecretPath(name).at(-1) ?? name;
-}
-
 /** "12 secrets · 3 folders" — folder part omitted when there are no subfolders. */
 function formatSecretPathCounts(secretCount: number, folderCount: number): string {
   const parts = [`${secretCount} ${secretCount === 1 ? "secret" : "secrets"}`];
@@ -183,7 +186,7 @@ function formatSecretPathCounts(secretCount: number, folderCount: number): strin
 
 type UnifiedSecretRow =
   | { id: string; kind: "company"; secret: CompanySecret }
-  | { id: string; kind: "user"; definition: UserSecretDefinition };
+  | { id: string; kind: "user"; definition: UserSecretDefinitionWithCoverage };
 
 type ProviderVaultForm = {
   provider: SecretProvider;
@@ -219,7 +222,7 @@ type SafeProviderErrorDetails = {
 
 const EMPTY_SECRETS: CompanySecret[] = [];
 const EMPTY_AGENTS: Agent[] = [];
-const EMPTY_USER_SECRET_DEFINITIONS: UserSecretDefinition[] = [];
+const EMPTY_USER_SECRET_DEFINITIONS: UserSecretDefinitionWithCoverage[] = [];
 const EMPTY_MY_USER_SECRETS: MyUserSecretEntry[] = [];
 const EMPTY_SECRET_PROVIDERS: SecretProviderDescriptor[] = [];
 const EMPTY_PROVIDER_CONFIGS: CompanySecretProviderConfig[] = [];
@@ -330,9 +333,9 @@ function formatRelative(value: Date | string | null | undefined): string {
 function statusTextTone(status: SecretStatus) {
   switch (status) {
     case "active":
-      return "text-emerald-700 dark:text-emerald-300";
+      return uiStyle("text-emerald-700 dark:text-emerald-300", "text-success");
     case "disabled":
-      return "text-amber-700 dark:text-amber-300";
+      return uiStyle("text-amber-700 dark:text-amber-300", "text-warning");
     case "archived":
       return "text-muted-foreground";
     case "deleted":
@@ -390,9 +393,9 @@ function statusLabel(status: SecretStatus) {
 function statusDotTone(status: SecretStatus) {
   switch (status) {
     case "active":
-      return "bg-emerald-500";
+      return uiStyle("bg-emerald-500", "bg-success");
     case "disabled":
-      return "bg-amber-500";
+      return uiStyle("bg-amber-500", "bg-warning");
     case "archived":
       return "bg-muted-foreground";
     case "deleted":
@@ -726,26 +729,67 @@ export function getAwsManagedPathPreview(input: {
 
 export function Secrets() {
   const queryClient = useQueryClient();
-  const { selectedCompanyId } = useCompany();
+  const { selectedCompanyId, selectedCompany } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { pushToast } = useToastActions();
-  const [activeTab, setActiveTab] = useState<SecretsTab>("secrets");
+  const [searchParams, setSearchParams] = useSearchParams();
   // Operator-hidden sub-tabs (UI-only; the secrets APIs stay live for agents).
   const { hidden: hiddenSettings } = useHiddenSettings();
   const hideVaultsTab = hidesCompanySection(hiddenSettings, "company.secrets.vaults");
   const hideProposalsTab = hidesCompanySection(hiddenSettings, "company.secrets.proposals");
+  const tabParam = searchParams.get("tab");
+  const initialTab: SecretsTab =
+    tabParam === "my-secrets"
+      ? "my-secrets"
+      : tabParam === "vaults" && !hideVaultsTab
+        ? "vaults"
+        : tabParam === "proposals" && !hideProposalsTab
+          ? "proposals"
+          : "secrets";
+  const [activeTab, setActiveTabState] = useState<SecretsTab>(initialTab);
+  const setActiveTab = useCallback(
+    (nextTab: SecretsTab) => {
+      setActiveTabState(nextTab);
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          if (nextTab === "secrets") next.delete("tab");
+          else next.set("tab", nextTab);
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
   useEffect(() => {
-    if ((activeTab === "vaults" && hideVaultsTab) || (activeTab === "proposals" && hideProposalsTab)) {
-      setActiveTab("secrets");
+    if (
+      tabParam === "my-secrets" ||
+      (tabParam === "vaults" && !hideVaultsTab) ||
+      (tabParam === "proposals" && !hideProposalsTab)
+    ) {
+      setActiveTabState(tabParam);
+    } else {
+      setActiveTabState("secrets");
+      if (tabParam !== null) {
+        setSearchParams(
+          (prev) => {
+            if (!prev.has("tab")) return prev;
+            const next = new URLSearchParams(prev);
+            next.delete("tab");
+            return next;
+          },
+          { replace: true },
+        );
+      }
     }
-  }, [activeTab, hideVaultsTab, hideProposalsTab]);
+  }, [tabParam, hideVaultsTab, hideProposalsTab, setSearchParams]);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<SecretStatusFilter>("current");
   const [managedOpen, setManagedOpen] = useState(false);
   const [openManagedGroups, setOpenManagedGroups] = useState<ReadonlySet<string>>(() => new Set());
   const [providerFilter, setProviderFilter] = useState<SecretProvider | "all">("all");
   const [providedByFilter, setProvidedByFilter] = useState<ProvidedByFilter>("all");
-  const [searchParams, setSearchParams] = useSearchParams();
   // The detail sheet is deep-linkable: `?secret=<id>` /
   // `?definition=<id>` are the source of truth for the current selection, so
   // every open secret has a shareable URL and Back closes the sheet.
@@ -814,21 +858,9 @@ export function Secrets() {
     setBreadcrumbs([{ label: "Secrets" }]);
   }, [setBreadcrumbs]);
 
-  const secretsQuery = useQuery({
-    queryKey: selectedCompanyId
-      ? queryKeys.secrets.list(selectedCompanyId)
-      : ["secrets", "__disabled__"],
-    queryFn: () => secretsApi.list(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId),
-  });
+  const secretsQuery = useQuery(companySecretsQueryOptions(selectedCompanyId));
 
-  const userDefinitionsQuery = useQuery({
-    queryKey: selectedCompanyId
-      ? queryKeys.secrets.userDefinitions(selectedCompanyId)
-      : ["user-secret-definitions", "__disabled__"],
-    queryFn: () => secretsApi.listUserSecretDefinitions(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId),
-  });
+  const userDefinitionsQuery = useQuery(userSecretDefinitionsWithCoverageQueryOptions(selectedCompanyId));
 
   const myUserSecretsQuery = useQuery({
     queryKey: selectedCompanyId
@@ -836,6 +868,7 @@ export function Secrets() {
       : ["my-user-secrets", "__disabled__"],
     queryFn: () => secretsApi.listMyUserSecrets(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
+    ...SECRETS_READ_QUERY_OPTIONS,
   });
 
   const providersQuery = useQuery({
@@ -844,6 +877,7 @@ export function Secrets() {
       : ["secret-providers", "__disabled__"],
     queryFn: () => secretsApi.providers(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
+    ...SECRETS_READ_QUERY_OPTIONS,
     staleTime: 5 * 60_000,
   });
 
@@ -853,6 +887,7 @@ export function Secrets() {
       : ["secret-provider-health", "__disabled__"],
     queryFn: () => secretsApi.providerHealth(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
+    ...SECRETS_READ_QUERY_OPTIONS,
     refetchInterval: 60_000,
   });
 
@@ -862,6 +897,7 @@ export function Secrets() {
       : ["secret-provider-configs", "__disabled__"],
     queryFn: () => secretsApi.providerConfigs(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
+    ...SECRETS_READ_QUERY_OPTIONS,
   });
 
   const proposalsQuery = useQuery({
@@ -869,7 +905,8 @@ export function Secrets() {
       ? queryKeys.secrets.proposals(selectedCompanyId, "pending")
       : ["secret-proposals", "__disabled__"],
     queryFn: () => secretsApi.listProposals(selectedCompanyId!, "pending"),
-    enabled: Boolean(selectedCompanyId) && !hideProposalsTab,
+    enabled: Boolean(selectedCompanyId),
+    ...SECRETS_READ_QUERY_OPTIONS,
   });
 
   // One agents read answers "who uses this?" for every row and for the
@@ -878,7 +915,7 @@ export function Secrets() {
     queryKey: selectedCompanyId ? queryKeys.agents.list(selectedCompanyId) : ["agents", "__disabled__"],
     queryFn: () => agentsApi.list(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
-    staleTime: 30_000,
+    ...SECRETS_READ_QUERY_OPTIONS,
   });
   const agentUsage = useMemo(() => buildSecretAgentUsage(agentsQuery.data ?? EMPTY_AGENTS), [agentsQuery.data]);
 
@@ -890,6 +927,7 @@ export function Secrets() {
     userDefinitionsQuery.isPending ||
     secretsView.kind === "reconnecting" ||
     userDefinitionsView.kind === "reconnecting";
+  usePageContentReady(!selectedCompanyId || !secretsListLoading);
 
   const secrets = secretsQuery.data ?? EMPTY_SECRETS;
   const userDefinitions = userDefinitionsQuery.data ?? EMPTY_USER_SECRET_DEFINITIONS;
@@ -1173,6 +1211,11 @@ export function Secrets() {
     queryFn: () => secretsApi.usage(selectedSecret!.id),
     enabled: Boolean(selectedSecret),
   });
+  const deleteUsageQuery = useQuery({
+    queryKey: deleteConfirm ? queryKeys.secrets.usage(deleteConfirm.id) : ["secrets", "usage", "__disabled__"],
+    queryFn: () => secretsApi.usage(deleteConfirm!.id),
+    enabled: Boolean(deleteConfirm),
+  });
   const eventsQuery = useQuery({
     queryKey: selectedSecret
       ? queryKeys.secrets.accessEvents(selectedSecret.id)
@@ -1430,6 +1473,17 @@ export function Secrets() {
       setDeleteConfirm(null);
       if (selectedSecretId === id) setDetailSelection(null);
       invalidateAll([id]);
+      if (selectedCompanyId) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(selectedCompanyId) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.projects.all(selectedCompanyId) });
+        void queryClient.invalidateQueries({ queryKey: ["routines", selectedCompanyId] });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.environments.list(selectedCompanyId) });
+      }
+      for (const { target } of deleteUsageQuery.data?.bindings ?? []) {
+        if (target.type === "agent") void queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(target.id) });
+        if (target.type === "project") void queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(target.id) });
+        if (target.type === "routine") void queryClient.invalidateQueries({ queryKey: queryKeys.routines.detail(target.id) });
+      }
     },
     onError: (error) => {
       pushToast({
@@ -2107,7 +2161,7 @@ export function Secrets() {
         perUser={row.kind === "user"}
         coverage={
           row.kind === "user" ? (
-            <CoverageInline companyId={selectedCompanyId!} definitionId={row.definition.id} compact />
+            <CoverageInline companyId={selectedCompanyId!} definitionId={row.definition.id} coverage={row.definition.coverage} compact />
           ) : undefined
         }
       />
@@ -2243,73 +2297,89 @@ export function Secrets() {
         onValueChange={(value) => setActiveTab(value as SecretsTab)}
         className="flex flex-1 flex-col gap-4"
       >
-        <PageTabBar
-          items={[
-            { value: "secrets", label: "Secrets" },
-            { value: "my-secrets", label: "My secrets" },
-            ...(hideVaultsTab ? [] : [{ value: "vaults", label: "Vaults" }]),
-            ...(hideProposalsTab
-              ? []
-              : [
-                  {
-                    value: "proposals",
-                    label: (
-                      <span className="inline-flex items-center gap-1.5">
-                        Proposals
-                        {pendingProposalCount > 0 ? (
-                          <Badge
-                            variant="outline"
-                            className="h-4 min-w-4 justify-center rounded-full border-amber-500/40 bg-amber-500/10 px-1 text-(length:--text-nano) font-medium text-amber-700 dark:text-amber-300"
-                          >
-                            {pendingProposalCount}
-                          </Badge>
-                        ) : null}
-                      </span>
-                    ),
-                  },
-                ]),
-          ]}
-          align="start"
-          value={activeTab}
-          onValueChange={(value) => setActiveTab(value as SecretsTab)}
-        />
-
-        <TabsContent value="secrets" className="flex flex-col gap-3">
-          <div data-canonical-toolbar="secrets" role="toolbar" aria-label="Secrets controls" className="flex flex-wrap items-center gap-2">
-            <div className="relative w-full sm:w-64 md:w-80">
-              <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
+        <div
+          data-canonical-toolbar="secrets"
+          role="toolbar"
+          aria-label="Secrets controls"
+          className="flex flex-wrap items-center justify-between gap-2"
+        >
+          <PageTabBar
+            items={[
+              { value: "secrets", label: "Secrets" },
+              { value: "my-secrets", label: "My secrets" },
+              ...(hideVaultsTab ? [] : [{ value: "vaults", label: "Vaults" }]),
+              ...(hideProposalsTab
+                ? []
+                : [
+                    {
+                      value: "proposals",
+                      label: (
+                        <span className="inline-flex items-center gap-1.5">
+                          Proposals
+                          {pendingProposalCount > 0 ? (
+                            <Badge
+                              variant="outline"
+                              className={`h-4 min-w-4 justify-center rounded-full ${uiStyle("border-amber-500/40 bg-amber-500/10 px-1 text-(length:--text-nano) font-medium text-amber-700 dark:text-amber-300", "border-warning/30 bg-warning-surface px-1 text-(length:--text-nano) font-medium text-warning")}`}
+                            >
+                              {pendingProposalCount}
+                            </Badge>
+                          ) : null}
+                        </span>
+                      ),
+                    },
+                  ]),
+            ]}
+            align="start"
+            value={activeTab}
+            onValueChange={(value) => setActiveTab(value as SecretsTab)}
+          />
+          {activeTab === "secrets" ? (
+            <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+              <ToolbarSearch
+                expandable
+                query={search}
+                onQueryChange={setSearch}
+                label="Search secrets"
                 placeholder="Search all secrets"
-                className="pl-7 text-xs sm:text-sm"
-                aria-label="Search secrets"
-                data-page-search-target="true"
+                pageSearchTarget
+              />
+              <SecretsFiltersPopover
+                statusFilter={statusFilter}
+                providerFilter={providerFilter}
+                providedByFilter={providedByFilter}
+                providers={providers}
+                onStatusChange={setStatusFilter}
+                onProviderChange={setProviderFilter}
+                onProvidedByChange={setProvidedByFilter}
               />
             </div>
-            <SecretsFiltersPopover
-              statusFilter={statusFilter}
-              providerFilter={providerFilter}
-              providedByFilter={providedByFilter}
-              providers={providers}
-              onStatusChange={setStatusFilter}
-              onProviderChange={setProviderFilter}
-              onProvidedByChange={setProvidedByFilter}
+          ) : null}
+        </div>
+
+        <TabsContent value="secrets" className="flex flex-col gap-3">
+          {filterChips.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {filterChips.map((chip) => (
+                <span key={chip.label} className="inline-flex h-8 items-center gap-1 rounded-md bg-accent pl-2.5 pr-1 text-sm">
+                  {chip.label}
+                  <button
+                    type="button"
+                    className="rounded-sm p-0.5 text-muted-foreground hover:text-foreground"
+                    aria-label={`Remove filter ${chip.label}`}
+                    onClick={chip.clear}
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          ) : null}
+          {selectedCompanyId ? (
+            <CompanySuggestedSecretsCard
+              companyId={selectedCompanyId}
+              companyPrefix={selectedCompany?.issuePrefix ?? null}
             />
-            {filterChips.map((chip) => (
-              <span key={chip.label} className="inline-flex h-8 items-center gap-1 rounded-md bg-accent pl-2.5 pr-1 text-sm">
-                {chip.label}
-                <button
-                  type="button"
-                  className="rounded-sm p-0.5 text-muted-foreground hover:text-foreground"
-                  aria-label={`Remove filter ${chip.label}`}
-                  onClick={chip.clear}
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </span>
-            ))}
-          </div>
+          ) : null}
           {newFolderOpen && showFolderView ? (
             <div className="flex flex-wrap items-start gap-2" role="group" aria-label="Create folder">
               <div className="min-w-48 flex-1 sm:max-w-80">
@@ -2452,7 +2522,7 @@ export function Secrets() {
                         aria-hidden
                       />
                       <span className="shrink-0 text-sm font-medium">Managed by Paperclip</span>
-                      <span className="shrink-0 text-sm tabular-nums text-muted-foreground">{managedCount}</span>
+                      <span className="count-badge shrink-0 text-sm tabular-nums text-muted-foreground">{managedCount}</span>
                       <span className="hidden min-w-0 truncate text-sm text-muted-foreground @min-[40rem]:inline">
                         · Saved by your connections and sign-ins, and kept up to date for you
                       </span>
@@ -2781,6 +2851,7 @@ export function Secrets() {
                   <UserSecretCoverageTab
                     companyId={selectedCompanyId}
                     definitionId={selectedDefinition.id}
+                    coverage={selectedDefinition.coverage}
                   />
                 </DetailSection>
                 <DetailSection title="Details">
@@ -3053,7 +3124,7 @@ export function Secrets() {
                 <label className="text-sm font-medium" htmlFor="new-secret-vault">Stored in</label>
                 <select
                   id="new-secret-vault"
-                  className="h-9 w-full rounded-md border border-border bg-background px-2 text-sm outline-none aria-invalid:border-destructive"
+                  className={`h-9 w-full rounded-md border ${uiStyle("border-border bg-background px-2 text-sm outline-none aria-invalid:border-destructive", "field-outline bg-background px-2 text-sm")}`}
                   value={createVaultValue}
                   aria-invalid={Boolean(createProviderBlockReason)}
                   aria-describedby={createProviderBlockReason ? "new-secret-vault-hint" : undefined}
@@ -3426,7 +3497,7 @@ export function Secrets() {
             <label className="text-sm font-medium" htmlFor="rotate-secret-vault">Stored in</label>
             <select
               id="rotate-secret-vault"
-              className="h-9 w-full rounded-md border border-border bg-background px-2 text-sm outline-none"
+              className={`h-9 w-full rounded-md border ${uiStyle("border-border bg-background px-2 text-sm outline-none", "field-outline bg-background px-2 text-sm")}`}
               value={rotateProviderConfigId}
               onChange={(event) => setRotateProviderConfigId(event.target.value)}
             >
@@ -3514,15 +3585,22 @@ export function Secrets() {
           <DialogHeader>
             <DialogTitle>Delete secret</DialogTitle>
             <DialogDescription>
-              Permanently removes <strong>{deleteConfirm?.name}</strong>. Agents and projects that use it will fail until you give them another secret.
+              Permanently delete <strong>{deleteConfirm?.name}</strong>? New runs start without the deleted credential.
             </DialogDescription>
           </DialogHeader>
+          {deleteUsageQuery.data && <SecretDeleteUsage bindings={deleteUsageQuery.data.bindings} />}
+          {deleteUsageQuery.error ? (
+            <QueryErrorState error={deleteUsageQuery.error} action="check where this secret is used"
+              onRetry={() => void deleteUsageQuery.refetch()} retrying={deleteUsageQuery.isFetching} />
+          ) : deleteUsageQuery.isFetching || deleteUsageQuery.isPending ? (
+            <p role="status" className="text-sm text-muted-foreground">Checking where this secret is used…</p>
+          ) : null}
           <DialogFooter>
             <Button variant="ghost" className="sm:mr-auto" onClick={() => setDeleteConfirm(null)}>Cancel</Button>
             <Button
               variant="destructive"
               onClick={() => deleteConfirm && deleteMutation.mutate(deleteConfirm.id)}
-              disabled={deleteMutation.isPending}
+              disabled={deleteMutation.isPending || deleteUsageQuery.fetchStatus !== "idle" || !deleteUsageQuery.isSuccess}
             >
               {deleteMutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-1" /> : null}
               Delete secret
@@ -3646,11 +3724,32 @@ function SecretsFiltersPopover({
   onProviderChange: (value: SecretProvider | "all") => void;
   onProvidedByChange: (value: ProvidedByFilter) => void;
 }) {
+  const activeFilterCount =
+    (statusFilter !== "current" ? 1 : 0) +
+    (providerFilter !== "all" ? 1 : 0) +
+    (providedByFilter !== "all" ? 1 : 0);
+
   return (
     <Popover>
       <PopoverTrigger asChild>
-        <Button variant="outline" size="sm">
-          <Filter className="mr-1 h-3.5 w-3.5" /> Filter
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="relative shrink-0"
+          title={activeFilterCount > 0 ? `Filters: ${activeFilterCount}` : "Filter"}
+          aria-label={activeFilterCount > 0 ? `Filter secrets (${activeFilterCount})` : "Filter secrets"}
+          data-active={activeFilterCount > 0 || undefined}
+        >
+          <Filter className="h-3.5 w-3.5" aria-hidden="true" />
+          {activeFilterCount > 0 ? (
+            <span
+              aria-hidden="true"
+              className={`absolute -right-1 -top-1 ${uiStyle("flex size-3.5 items-center justify-center rounded-full bg-primary text-(length:--text-nano) font-semibold text-primary-foreground", "count-badge count-compact count-filter")}`}
+            >
+              {activeFilterCount}
+            </span>
+          ) : null}
         </Button>
       </PopoverTrigger>
       <PopoverContent align="start" className="flex w-64 flex-col gap-4 p-3">
@@ -3696,11 +3795,11 @@ function SecretsFiltersPopover({
 function providerConfigStatusTone(status: SecretProviderConfigStatus) {
   switch (status) {
     case "ready":
-      return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+      return uiStyle("border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300", "border-success/30 bg-success-surface text-success");
     case "warning":
-      return "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300";
+      return uiStyle("border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300", "border-warning/30 bg-warning-surface text-warning");
     case "coming_soon":
-      return "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300";
+      return uiStyle("border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300", "border-info/30 bg-info-surface text-info");
     case "disabled":
       return "border-muted bg-muted text-muted-foreground";
     default:
@@ -3735,7 +3834,7 @@ function ProviderVaultInlineWarning({ config }: { config: CompanySecretProviderC
   }
   const warning = config.status === "warning" || config.healthStatus === "warning";
   return (
-    <p className={cn("mt-1 flex items-center gap-1 text-(length:--text-micro)", warning ? "text-amber-600 dark:text-amber-400" : "text-destructive")}>
+    <p className={cn("mt-1 flex items-center gap-1 text-(length:--text-micro)", warning ? uiStyle("text-amber-600 dark:text-amber-400", "text-warning") : "text-destructive")}>
       {warning ? <AlertTriangle className="h-3 w-3" /> : <AlertCircle className="h-3 w-3" />}
       {message}
     </p>
@@ -4148,7 +4247,7 @@ function AwsProviderVaultDiscoveryPanel({
       ) : null}
 
       {warnings.length > 0 ? (
-        <div className="space-y-1 rounded-md border border-amber-500/30 bg-amber-500/5 p-3 text-xs text-amber-700 dark:text-amber-300">
+        <div className={`space-y-1 rounded-md border ${uiStyle("border-amber-500/30 bg-amber-500/5 p-3 text-xs text-amber-700 dark:text-amber-300", "border-warning/30 bg-warning-surface p-3 text-xs text-warning")}`}>
           {warnings.map((warning) => (
             <div key={warning} className="flex gap-2">
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -4415,7 +4514,7 @@ function AwsProviderVaultDiscoveryCandidateRow({
         </Button>
       </div>
       {candidate.warnings.length > 0 ? (
-        <div className="mt-2 space-y-1 text-xs text-amber-700 dark:text-amber-300">
+        <div className={uiStyle("mt-2 space-y-1 text-xs text-amber-700 dark:text-amber-300", "mt-2 space-y-1 text-xs text-warning")}>
           {candidate.warnings.map((warning) => (
             <div key={warning} className="flex gap-2">
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -4456,23 +4555,26 @@ function TextField({
 function CoverageInline({
   companyId,
   definitionId,
+  coverage,
   compact = false,
 }: {
   companyId: string;
   definitionId: string;
+  coverage?: UserSecretCoverageSummary;
   compact?: boolean;
 }) {
   const coverageQuery = useQuery({
     queryKey: queryKeys.secrets.userDefinitionCoverage(companyId, definitionId),
     queryFn: () => secretsApi.userSecretDefinitionCoverage(companyId, definitionId),
-    staleTime: 30_000,
+    enabled: coverage === undefined,
+    ...SECRETS_READ_QUERY_OPTIONS,
   });
   const coverageView = useQueryView(coverageQuery);
-  const summary = coverageQuery.data;
-  if (coverageQuery.isPending || coverageView.kind === "reconnecting") {
+  const summary = coverage ?? coverageQuery.data;
+  if (!summary && (coverageQuery.isPending || coverageView.kind === "reconnecting")) {
     return compact ? null : <span className="text-muted-foreground">Loading…</span>;
   }
-  if (coverageView.kind === "error") return compact ? null : <span className="text-destructive">Coverage unavailable</span>;
+  if (!summary && coverageView.kind === "error") return compact ? null : <span className="text-destructive">Coverage unavailable</span>;
   if (compact) {
     if (!summary) return null;
     const total = summary.configuredCount + summary.missingCount + summary.inactiveCount;
@@ -4523,23 +4625,26 @@ function UserSecretDetailsTab({ definition }: { definition: UserSecretDefinition
 function UserSecretCoverageTab({
   companyId,
   definitionId,
+  coverage,
 }: {
   companyId: string;
   definitionId: string;
+  coverage?: UserSecretCoverageSummary;
 }) {
   const coverageQuery = useQuery({
     queryKey: queryKeys.secrets.userDefinitionCoverage(companyId, definitionId),
     queryFn: () => secretsApi.userSecretDefinitionCoverage(companyId, definitionId),
-    staleTime: 30_000,
+    enabled: coverage === undefined,
+    ...SECRETS_READ_QUERY_OPTIONS,
   });
   const coverageView = useQueryView(coverageQuery);
-  if (coverageQuery.isPending || coverageView.kind === "reconnecting") {
+  const summary = coverage ?? coverageQuery.data;
+  if (!summary && (coverageQuery.isPending || coverageView.kind === "reconnecting")) {
     return <p className="text-sm text-muted-foreground">Loading…</p>;
   }
-  if (coverageView.kind === "error" || !coverageQuery.data) {
+  if (!summary || (coverage === undefined && coverageView.kind === "error")) {
     return <p className="text-sm text-muted-foreground">Member counts are unavailable right now.</p>;
   }
-  const summary: UserSecretCoverageSummary = coverageQuery.data;
   const total = summary.configuredCount + summary.missingCount + summary.inactiveCount;
   return (
     <div className="flex flex-col gap-1 text-sm">
@@ -4556,214 +4661,6 @@ function UserSecretCoverageTab({
         under My secrets.
       </p>
     </div>
-  );
-}
-
-function AgentAccessSection({
-  companyId,
-  reference,
-}: {
-  companyId: string;
-  reference: AgentAccessReference;
-}) {
-  const queryClient = useQueryClient();
-  const { pushToast } = useToastActions();
-  const [addOpen, setAddOpen] = useState(false);
-  const [selectedAgentId, setSelectedAgentId] = useState("");
-  const [envKey, setEnvKey] = useState("");
-  const [envKeyDirty, setEnvKeyDirty] = useState(false);
-  const [accessError, setAccessError] = useState<string | null>(null);
-  const referenceId = reference.kind === "company" ? reference.secret.id : reference.definition.id;
-  const referenceName = reference.kind === "company" ? reference.secret.name : reference.definition.name;
-
-  const agentsQuery = useQuery({
-    queryKey: queryKeys.agents.list(companyId),
-    queryFn: () => agentsApi.list(companyId),
-    staleTime: 30_000,
-  });
-  const agentsView = useQueryView(agentsQuery);
-  const agents = useMemo(
-    () => (agentsQuery.data ?? []).filter((agent) => agent.status !== "terminated"),
-    [agentsQuery.data],
-  );
-  const agentAccess = useMemo(
-    () =>
-      agents
-        .map((agent) => {
-          const adapterConfig = (agent.adapterConfig as Record<string, unknown> | null) ?? null;
-          return {
-            agent,
-            envKeys: envKeysReferencingSecret(adapterConfig?.env, reference),
-            apiAliases: apiAliasesReferencingSecret(adapterConfig, reference),
-          };
-        })
-        .filter((entry) => entry.envKeys.length > 0 || entry.apiAliases.length > 0),
-    [agents, reference],
-  );
-  const grantableAgents = useMemo(
-    () => agents.filter((agent) => !agentAccess.some((entry) => entry.agent.id === agent.id)),
-    [agents, agentAccess],
-  );
-
-  const effectiveEnvKey = envKeyDirty
-    ? envKey
-    : reference.kind === "user"
-      ? reference.definition.key
-      : envKeyFromSecretName(secretLeafName(referenceName));
-
-  useEffect(() => {
-    setAddOpen(false);
-    setSelectedAgentId("");
-    setEnvKey("");
-    setEnvKeyDirty(false);
-    setAccessError(null);
-  }, [referenceId]);
-
-  function invalidateAfterChange(agentId: string) {
-    queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
-    queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agentId) });
-    if (reference.kind === "company") {
-      queryClient.invalidateQueries({ queryKey: queryKeys.secrets.usage(reference.secret.id) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.secrets.list(companyId) });
-    }
-  }
-
-  const grantMutation = useMutation({
-    mutationFn: ({ agentId, key }: { agentId: string; key: string }) =>
-      grantAgentSecretAccess({ companyId, agentId, envKey: key, reference }),
-    onSuccess: (agent, variables) => {
-      setAddOpen(false);
-      setSelectedAgentId("");
-      setEnvKey("");
-      setEnvKeyDirty(false);
-      setAccessError(null);
-      invalidateAfterChange(variables.agentId);
-      pushToast({ title: "Access granted", body: `${agent.name} now receives ${variables.key}`, tone: "success" });
-    },
-    onError: (error) => setAccessError(readableErrorMessage(error)),
-  });
-
-  const revokeMutation = useMutation({
-    mutationFn: ({ agentId }: { agentId: string }) => revokeAgentSecretAccess({ companyId, agentId, reference }),
-    onSuccess: (agent, variables) => {
-      setAccessError(null);
-      invalidateAfterChange(variables.agentId);
-      pushToast({ title: "Access removed", body: agent.name, tone: "info" });
-    },
-    onError: (error) => setAccessError(readableErrorMessage(error)),
-  });
-
-  const envKeyValid = ENV_KEY_PATTERN.test(effectiveEnvKey);
-  const canGrant = Boolean(selectedAgentId) && envKeyValid && !grantMutation.isPending;
-  const loading = agentsQuery.isPending || agentsView.kind === "reconnecting";
-  const unavailable = agentsView.kind === "error";
-
-  return (
-    <section className="flex flex-col gap-2" aria-label="Agents that can use it">
-      <div className="flex min-h-7 items-center justify-between gap-2">
-        <h3 className={detailSectionTitle}>Agents that can use it</h3>
-        {!loading && !unavailable ? (
-          <Popover open={addOpen} onOpenChange={setAddOpen}>
-            <PopoverTrigger asChild>
-              <Button type="button" variant="ghost" size="xs">
-                <Plus /> Add agent
-              </Button>
-            </PopoverTrigger>
-            <PopoverContent align="end" className="flex w-72 flex-col gap-3 p-3">
-              <div className="flex flex-col gap-1.5">
-                <label className="text-xs font-medium" htmlFor="agent-access-agent">
-                  Agent
-                </label>
-                <AgentSelect
-                  id="agent-access-agent"
-                  agents={grantableAgents}
-                  value={selectedAgentId}
-                  onChange={setSelectedAgentId}
-                  emptyMessage="Every agent already has access."
-                />
-              </div>
-              <div className="flex flex-col gap-1.5">
-                <label className="text-xs font-medium" htmlFor="agent-access-env-key">
-                  Environment variable
-                </label>
-                <Input
-                  id="agent-access-env-key"
-                  value={effectiveEnvKey}
-                  onChange={(event) => {
-                    setEnvKeyDirty(true);
-                    setEnvKey(event.target.value.toUpperCase());
-                  }}
-                  className="font-mono"
-                  placeholder="MY_SECRET"
-                />
-                {effectiveEnvKey && !envKeyValid ? (
-                  <p className="text-xs text-destructive">
-                    Use letters, digits and underscores, and don&apos;t start with a digit.
-                  </p>
-                ) : (
-                  <p className="text-xs text-muted-foreground">The name the agent reads it under.</p>
-                )}
-              </div>
-              <div className="flex justify-end">
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={!canGrant}
-                  onClick={() => grantMutation.mutate({ agentId: selectedAgentId, key: effectiveEnvKey })}
-                >
-                  {grantMutation.isPending ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : null}
-                  Give access
-                </Button>
-              </div>
-            </PopoverContent>
-          </Popover>
-        ) : null}
-      </div>
-      {loading ? (
-        <p className="text-sm text-muted-foreground">Loading agents…</p>
-      ) : unavailable ? (
-        <p className="text-sm text-muted-foreground">
-          The agent list is unavailable. Manage access from each agent&apos;s settings instead.
-        </p>
-      ) : agentAccess.length > 0 ? (
-        <ul className="flex flex-col">
-          {agentAccess.map(({ agent, envKeys, apiAliases }) => (
-            <li key={agent.id} className="flex items-center gap-2.5 py-1.5">
-              <AgentAvatar agent={agent} size={24} />
-              <span className="min-w-0 flex-1 truncate text-sm">{agent.name}</span>
-              <span className="min-w-0 shrink truncate font-mono text-xs text-muted-foreground">
-                {[...envKeys, ...apiAliases.map((alias) => `API · ${alias}`)].join(", ")}
-              </span>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                className="shrink-0 text-muted-foreground"
-                aria-label={`Remove access for ${agent.name}`}
-                disabled={revokeMutation.isPending}
-                onClick={() => revokeMutation.mutate({ agentId: agent.id })}
-              >
-                <X />
-              </Button>
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <p className="text-sm text-muted-foreground">No agent can use this secret yet.</p>
-      )}
-      {accessError ? (
-        <p className="text-xs text-destructive" role="alert">
-          {accessError}
-        </p>
-      ) : null}
-      {!loading && !unavailable ? (
-        <p className="text-xs text-muted-foreground">
-          {reference.kind === "company"
-            ? "An agent gets it as an environment variable when its run starts."
-            : "An agent gets the value of the person it is working for when its run starts."}
-        </p>
-      ) : null}
-    </section>
   );
 }
 
@@ -4836,6 +4733,34 @@ function DetailRow({ label, children }: { label: string; children: React.ReactNo
     <div className="grid grid-cols-(--gtc-55) gap-3 py-1.5">
       <dt className="text-muted-foreground">{label}</dt>
       <dd className="min-w-0 text-foreground">{children}</dd>
+    </div>
+  );
+}
+
+function SecretDeleteUsage({ bindings }: { bindings: CompanySecretUsageBinding[] }) {
+  if (bindings.length === 0) return <p className="text-sm text-muted-foreground">This secret is not used by any settings.</p>;
+  const runtimeBindings = bindings.filter(({ target, configPath }) =>
+    secretRuntimeBindingPath(target.type, configPath));
+  const runtimeBindingIds = new Set(runtimeBindings.map((binding) => binding.id));
+  const otherBindings = bindings.filter((binding) => !runtimeBindingIds.has(binding.id));
+  return (
+    <div className="max-h-64 space-y-3 overflow-y-auto">
+      {runtimeBindings.length > 0 && (
+        <section>
+          <h3 className="text-sm font-medium">
+            {runtimeBindings.some(({ configPath }) => !configPath.startsWith("env."))
+              ? "Runtime settings that will be cleared"
+              : "Environment variables that will be removed"}
+          </h3>
+          <SecretUsageTab loading={false} bindings={runtimeBindings} />
+        </section>
+      )}
+      {otherBindings.length > 0 && (
+        <section>
+          <h3 className="text-sm font-medium">Other uses of this secret</h3>
+          <SecretUsageTab loading={false} bindings={otherBindings} />
+        </section>
+      )}
     </div>
   );
 }

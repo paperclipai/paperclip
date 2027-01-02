@@ -19,7 +19,7 @@ POST /api/tool-gateway/gateways/{gatewayId}/tokens
 
 The caller needs `tools:admin` in the company.
 
-A person (board session) receives the value once, in the `token` field of the `201` response. Copy it then: Paperclip cannot show it again.
+A person (user session) receives the value once, in the `token` field of the `201` response. Copy it then: Paperclip cannot show it again.
 
 An agent with delegated connection management can create a token for its responsible person. The agent never receives a value. The `201` response contains:
 

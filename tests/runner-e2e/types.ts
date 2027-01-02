@@ -20,7 +20,6 @@ export type RunnerGeneration = "legacy" | "native";
 export type RunnerEnvironmentId = "local" | "daytona";
 export type RunnerTaskWorkMode = "standard" | "planning" | "ask";
 export type RunnerTaskFlow =
-  | "case_handoff"
   | "task_workspaces"
   | "automatic_repository"
   | "repository_verification"

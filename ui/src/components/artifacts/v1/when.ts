@@ -22,7 +22,7 @@ export function panelDateLabel(iso: string, now: Date = new Date()): string {
   return date.toLocaleDateString("en-US", { month: "long", day: "numeric" });
 }
 
-export const countLabel = (count: number) => `${count} ${count === 1 ? "Artifact" : "Artifacts"}`;
+export const countLabel = (count: number) => `${count} ${count === 1 ? "item" : "items"}`;
 
 export function sizeLabel(bytes: number | null | undefined): string | null {
   if (bytes == null) return null;

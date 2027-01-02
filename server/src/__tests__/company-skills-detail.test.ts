@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { promises as fs } from "node:fs";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, companies, companySkills, createDb } from "@paperclipai/db";
+import { agents, companies, companySkills, createDb, projects, projectWorkspaces } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -47,6 +47,8 @@ describeEmbeddedPostgres("companySkillService.detail", () => {
     mockListSkills.mockClear();
     await db.delete(agents);
     await db.delete(companySkills);
+    await db.delete(projectWorkspaces);
+    await db.delete(projects);
     await db.delete(companies);
     await Promise.all(Array.from(cleanupDirs, (dir) => fs.rm(dir, { recursive: true, force: true })));
     cleanupDirs.clear();
@@ -153,10 +155,16 @@ describeEmbeddedPostgres("companySkillService.detail", () => {
         actualState: null,
       }),
     ]);
+    const [project] = await db.insert(projects).values({ companyId, name: "Linked files" }).returning();
+    await db.insert(projectWorkspaces).values({ companyId, projectId: project!.id, name: "Workspace", cwd: skillDir, isPrimary: true });
     await fs.writeFile(path.join(skillDir, "new-reference.md"), "# New reference\n");
+    expect((await svc.detail(companyId, skillId))?.fileInventory)
+      .not.toContainEqual(expect.objectContaining({ path: "new-reference.md" }));
+    await svc.refreshLocalSkills(companyId);
     expect((await svc.detail(companyId, skillId))?.fileInventory)
       .toContainEqual({ path: "new-reference.md", kind: "markdown" });
     await fs.rm(path.join(skillDir, "new-reference.md"));
+    await svc.refreshLocalSkills(companyId);
     expect((await svc.detail(companyId, skillId))?.fileInventory)
       .not.toContainEqual(expect.objectContaining({ path: "new-reference.md" }));
   });

@@ -23,6 +23,7 @@ impl Fixture {
             revision: 0,
             armed: false,
             pending: None,
+            notify_after_ack: false,
             host_file: None,
             write_intent: None,
             silent: false,
@@ -643,33 +644,55 @@ fn antigravity_reports_only_refresh_rotation_for_both_native_formats() {
             serde_json::from_slice::<Value>(&fs::read(&host).unwrap()).unwrap(),
             json!({"refresh_token":"rotated-token","client_id":"selected-client"})
         );
-        let mut resumed = CredentialObserver::new(&state_dir, "session");
-        resumed
-            .restore_with_host_file(|| Ok(Some(host.clone())))
-            .unwrap();
-        resumed.acknowledge(1).unwrap();
-        let mut interrupted = resumed.state.clone().unwrap();
+        // Shutdown can poll the sidecar's final handoff before Core acknowledges revision 1.
+        let acp = observer
+            .state
+            .as_ref()
+            .unwrap()
+            .path
+            .parent()
+            .unwrap()
+            .to_owned();
+        fs::create_dir_all(&acp).unwrap();
+        let final_file = acp.join("auth-refresh.json");
+        write("second-token", "next-access");
+        observer.poll(true).unwrap();
+        assert_eq!(observer.pending(), Some(update_event("antigravity", 1)));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&host).unwrap()).unwrap(),
+            json!({"refresh_token":"second-token","client_id":"selected-client"})
+        );
+        // A restart between the host rename and the observer journal commit must
+        // recover that rotation and still read a newer final file in the same poll.
+        let mut interrupted = observer.state.clone().unwrap();
         interrupted.write_intent = Some(antigravity_snapshot("intermediate").fingerprint);
-        resumed.save(&interrupted).unwrap();
+        observer.save(&interrupted).unwrap();
         f.write(
             "host.json",
             &json!({"client_id":"selected-client","refresh_token":"intermediate"}),
         );
+        fs::remove_file(&path).unwrap();
+        fs::write(&final_file, bytes(&json!({"refresh_token":"last-token"}))).unwrap();
+        fs::set_permissions(&final_file, fs::Permissions::from_mode(0o600)).unwrap();
         let mut resumed = CredentialObserver::new(&state_dir, "session");
         resumed
             .restore_with_host_file(|| Ok(Some(host.clone())))
             .unwrap();
-        write("rotated-again", "other-access");
         resumed.poll(true).unwrap();
+        assert_eq!(resumed.pending(), Some(update_event("antigravity", 1)));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&host).unwrap()).unwrap(),
+            json!({"refresh_token":"last-token","client_id":"selected-client"})
+        );
+        fs::remove_file(&final_file).unwrap();
+        let mut resumed = CredentialObserver::new(&state_dir, "session");
+        resumed
+            .restore_with_host_file(|| Ok(Some(host.clone())))
+            .unwrap();
+        resumed.acknowledge(1).unwrap();
         assert_eq!(resumed.pending(), Some(update_event("antigravity", 2)));
         resumed.acknowledge(1).unwrap();
-        resumed.poll(true).unwrap();
-        assert_eq!(resumed.pending(), Some(update_event("antigravity", 3)));
-        assert_eq!(
-            serde_json::from_slice::<Value>(&fs::read(&host).unwrap()).unwrap()["refresh_token"],
-            "rotated-again"
-        );
-        resumed.acknowledge(1).unwrap();
+        assert!(resumed.pending().is_none());
         f.write("host.json", &json!({"refresh_token":"reconnected"}));
         write("stale-run", "access");
         resumed.poll(true).unwrap();
@@ -677,6 +700,129 @@ fn antigravity_reports_only_refresh_rotation_for_both_native_formats() {
         assert_eq!(
             serde_json::from_slice::<Value>(&fs::read(&host).unwrap()).unwrap()["refresh_token"],
             "reconnected"
+        );
+    }
+}
+
+#[test]
+fn empty_or_whitespace_env_seed_skips_oauth_seed_while_non_empty_malformed_seed_fails_closed() {
+    for empty_placeholder in ["", "   ", " \t\r\n "] {
+        let f = Fixture::new("codex", &codex("unused"));
+
+        // Antigravity with empty/whitespace placeholder uses the API-key fast path (`state == None`).
+        let ag_dir = f.root.join("ag-empty");
+        fs::create_dir(&ag_dir).unwrap();
+        fs::set_permissions(&ag_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut ag_observer = CredentialObserver::new(&ag_dir, "session");
+        ag_observer.loaded = true;
+        ag_observer
+            .configure_with_host_file_and_env(
+                &json!({
+                    "observeCredentials": true,
+                    "provider": {
+                        "kind": "acpx",
+                        "agent": "antigravity",
+                        "runtimeDirectory": f.root.join("ag-runtime"),
+                        "normalizedSessionId": "session"
+                    }
+                }),
+                None,
+                |name| {
+                    (name == "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET")
+                        .then(|| empty_placeholder.to_owned())
+                },
+            )
+            .expect("empty/whitespace Antigravity auth secret should take API-key fast path");
+        assert!(ag_observer.state.is_none());
+
+        // Grok with empty/whitespace placeholder configures without an initial snapshot.
+        let grok_dir = f.root.join("grok-empty");
+        fs::create_dir(&grok_dir).unwrap();
+        fs::set_permissions(&grok_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut grok_observer = CredentialObserver::new(&grok_dir, "session");
+        grok_observer.loaded = true;
+        grok_observer
+            .configure_with_host_file_and_env(
+                &json!({
+                    "observeCredentials": true,
+                    "provider": {
+                        "kind": "acpx",
+                        "agent": "grok",
+                        "runtimeDirectory": f.root.join("grok-runtime"),
+                        "normalizedSessionId": "session"
+                    }
+                }),
+                None,
+                |name| {
+                    (name == "PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET")
+                        .then(|| empty_placeholder.to_owned())
+                },
+            )
+            .expect("empty/whitespace Grok auth secret should configure cleanly");
+        assert!(grok_observer.state.as_ref().unwrap().snapshot.is_none());
+    }
+
+    // Non-empty malformed seeds still fail closed for both Antigravity and Grok.
+    for malformed in ["not-json", "{}"] {
+        let f = Fixture::new("codex", &codex("unused"));
+
+        let ag_dir = f.root.join("ag-malformed");
+        fs::create_dir(&ag_dir).unwrap();
+        fs::set_permissions(&ag_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut ag_observer = CredentialObserver::new(&ag_dir, "session");
+        ag_observer.loaded = true;
+        let ag_err = ag_observer
+            .configure_with_host_file_and_env(
+                &json!({
+                    "observeCredentials": true,
+                    "provider": {
+                        "kind": "acpx",
+                        "agent": "antigravity",
+                        "runtimeDirectory": f.root.join("ag-malformed-runtime"),
+                        "normalizedSessionId": "session"
+                    }
+                }),
+                None,
+                |name| {
+                    (name == "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET")
+                        .then(|| malformed.to_owned())
+                },
+            )
+            .expect_err("non-empty malformed Antigravity seed must fail closed");
+        assert!(
+            ag_err
+                .to_string()
+                .contains("invalid Google credential seed"),
+            "{ag_err}"
+        );
+
+        let grok_dir = f.root.join("grok-malformed");
+        fs::create_dir(&grok_dir).unwrap();
+        fs::set_permissions(&grok_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut grok_observer = CredentialObserver::new(&grok_dir, "session");
+        grok_observer.loaded = true;
+        let grok_err = grok_observer
+            .configure_with_host_file_and_env(
+                &json!({
+                    "observeCredentials": true,
+                    "provider": {
+                        "kind": "acpx",
+                        "agent": "grok",
+                        "runtimeDirectory": f.root.join("grok-malformed-runtime"),
+                        "normalizedSessionId": "session"
+                    }
+                }),
+                None,
+                |name| {
+                    (name == "PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET").then(|| malformed.to_owned())
+                },
+            )
+            .expect_err("non-empty malformed Grok seed must fail closed");
+        assert!(
+            grok_err
+                .to_string()
+                .contains("invalid Grok credential seed"),
+            "{grok_err}"
         );
     }
 }

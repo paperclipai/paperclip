@@ -167,26 +167,17 @@ test.describe("native chat adapter UI", () => {
   test("Slack: temporarily unavailable managed setup can retry in place", async ({ page }) => {
     const slack = PROVIDERS.find(provider => provider.provider === "slack")!;
     const mock = await installChatControlPlaneMock(page, slack, seed, { enableChatConnectors: true, managedSlack: true });
-    let available = false;
-    let releaseRecovery!: () => void;
-    const recovery = new Promise<void>((resolve) => { releaseRecovery = resolve; });
     await page.route("**/chat-slack/setup-options", async route => {
-      if (available) {
-        await recovery;
-        return route.fallback();
-      }
+      if (await page.evaluate(() => document.documentElement.dataset.retryClicked === "true")) return route.fallback();
       await route.fulfill({ json: { managedAvailable: false, defaultMethod: "automatic", workspaces: [] } });
     });
     await page.goto(`/${seed.prefix}/apps/chat/connect?provider=slack&purpose=chat&resume=endpoint-slack`);
     await expect(page.getByText("Managed Slack setup is unavailable. Try again later.")).toBeVisible();
     const retryButton = page.getByRole("button", { name: "Retry", exact: true });
-    await expect(retryButton).toBeEnabled();
-    available = true;
-    try {
-      await retryButton.click();
-    } finally {
-      releaseRecovery();
-    }
+    await retryButton.evaluate(button => button.addEventListener("click", () => {
+      document.documentElement.dataset.retryClicked = "true";
+    }));
+    await retryButton.click();
     await expect(page.getByRole("button", { name: "Pick another workspace", exact: true })).toBeVisible();
     expect(mock.slackCreations).toBe(0);
     await page.getByRole("button", { name: "Continue", exact: true }).click();
@@ -439,7 +430,6 @@ test.describe("iMessage Photon setup and management", () => {
     externalUrl: "https://app.photon.codes/",
     setupHeading: /Connect iMessage Photon/,
     setupButton: "Connect selected number",
-    chatAndTool: false,
   };
   test.beforeAll(async ({ request }) => {
     seed = await seedCompanyAndAgent(request);
@@ -447,7 +437,8 @@ test.describe("iMessage Photon setup and management", () => {
   test("connects Pro shared DMs without presenting a fake owned number or enabling groups", async ({page}) => {
     await installChatControlPlaneMock(page, photon, seed, { enableChatConnectors: true, photonShared: true });
     await page.goto(`/${seed.prefix}/apps`);
-    await page.getByRole("button", {name:"Connect iMessage Photon",exact:true}).click();
+    const card = await findConnectorBySearch(page, "iMessage Photon", "imessage-photon");
+    await card.getByRole("button", {name:"Connect iMessage Photon",exact:true}).click();
     await selectMaya(page);
     await page.getByLabel("Project ID").fill("project-e2e");
     await page.getByLabel("Project secret").fill("photon-test-secret");

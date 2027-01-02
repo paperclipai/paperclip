@@ -48,6 +48,30 @@ describe("optimistic issue comments", () => {
     expect(comment.clientStatus).toBe("pending");
     expect(comment.authorUserId).toBe("board-1");
     expect(comment.authorAgentId).toBeNull();
+    expect(comment.metadata).toBeNull();
+  });
+
+  it("attaches pageContext metadata to optimistic comments when provided", () => {
+    const pageContext = {
+      kind: "project" as const,
+      kindLabel: "Project",
+      entityTitle: "Paperclip Core",
+      entityId: "project-1",
+      pageUrl: "/projects/paperclip-core",
+      params: [{ label: "Project", value: "Paperclip Core" }],
+    };
+    const comment = createOptimisticIssueComment({
+      companyId: "company-1",
+      issueId: "issue-1",
+      body: "Ship this for the project",
+      authorUserId: "board-1",
+      pageContext,
+    });
+    expect(comment.metadata).toEqual({
+      version: 1,
+      pageContext,
+      sections: [],
+    });
   });
 
   it("falls back when crypto.randomUUID is unavailable", () => {
@@ -138,6 +162,19 @@ describe("optimistic issue comments", () => {
 
     expect(merged.map((comment) => comment.id)).toEqual(["comment-1"]);
     expect(merged[0]).toMatchObject({ clientId: optimistic.clientId });
+  });
+
+  it("keeps a second pending /new distinct from an identical saved command until its own acknowledgement", () => {
+    const request = { companyId: "company-1", issueId: "issue-1", body: "/new", authorUserId: "board-1", clientRequestId: "second" };
+    const pending = createOptimisticIssueComment(request);
+    const createdAt = new Date(pending.createdAt.getTime() - 300);
+    const first = { ...request, id: "comment-1", authorType: "user" as const, authorAgentId: null,
+      clientRequestId: "first", presentation: null, metadata: null, createdAt, updatedAt: createdAt };
+    const second = { ...first, id: "comment-2", clientRequestId: "second", createdAt: pending.createdAt };
+
+    const waiting = mergeIssueComments([first], [pending]);
+    expect(waiting).toEqual([first, pending]);
+    expect(mergeIssueComments([first, second], [pending])).toEqual([first, { ...second, clientId: pending.clientId }]);
   });
 
   it("reconciles repeated identical comments one-for-one", () => {

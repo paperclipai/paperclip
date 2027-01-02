@@ -5,6 +5,7 @@ import { companies } from './companies.js';
 import { companySkills } from './company_skills.js';
 import { projects } from './projects.js';
 import { projectWorkspaces } from './project_workspaces.js';
+import { teams } from './teams.js';
 
 export const companySkillSources = pgTable('company_skill_sources', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -23,7 +24,7 @@ export const companySkillSources = pgTable('company_skill_sources', {
   removedAt: timestamp('removed_at', { withTimezone: true }),
   automaticUpdates: boolean('automatic_updates').notNull().default(true),
   importNewSkills: boolean('import_new_skills').notNull().default(false),
-  accessScope: text('access_scope').$type<'company' | 'projects'>().notNull().default('company'),
+  accessScope: text('access_scope').$type<'company' | 'projects' | 'teams'>().notNull().default('company'),
   refreshUserId: text('refresh_user_id'),
   refreshAgentId: uuid('refresh_agent_id'),
   refreshLocalTrusted: boolean('refresh_local_trusted').notNull().default(false),
@@ -96,3 +97,18 @@ export const companySkillImportBudgets = pgTable('company_skill_import_budgets',
   availableBytes: integer('available_bytes').notNull().default(512 * 1024 * 1024),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
+
+export const teamSkillSources = pgTable(
+  'team_skill_sources',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    companyId: uuid('company_id').notNull().references(() => companies.id, { onDelete: 'cascade' }),
+    teamId: uuid('team_id').notNull().references(() => teams.id, { onDelete: 'cascade' }),
+    skillSourceId: uuid('skill_source_id').notNull().references(() => companySkillSources.id, { onDelete: 'cascade' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    teamSkillSourceUq: uniqueIndex('team_skill_sources_team_source_uq').on(table.teamId, table.skillSourceId),
+    companySourceIdx: index('team_skill_sources_company_source_idx').on(table.companyId, table.skillSourceId),
+  }),
+);

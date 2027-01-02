@@ -77,9 +77,9 @@ describe("ACPX installation integrity", () => {
       const runtime = join(bridge, "node_modules/@anthropic-ai/claude-agent-sdk");
       const name = `@anthropic-ai/claude-agent-sdk-${os}-${cpu}`;
       const platformRoot = join(parent, "node_modules", name);
-      const optionalDependencies = { [name]: "0.3.328" };
-      const runtimeMetadata = { name: "@anthropic-ai/claude-agent-sdk", version: "0.3.328" };
-      const platformMetadata = { name, version: "0.3.328", os: [os], cpu: [cpu] };
+      const optionalDependencies = { [name]: "0.3.354" };
+      const runtimeMetadata = { name: "@anthropic-ai/claude-agent-sdk", version: "0.3.354" };
+      const platformMetadata = { name, version: "0.3.354", os: [os], cpu: [cpu] };
       await Promise.all([mkdir(runtime, { recursive: true }), mkdir(platformRoot, { recursive: true })]);
       const command = 'process.stdout.write("unexecuted fixture");';
       const reset = () => Promise.all([
@@ -146,10 +146,10 @@ describe("ACPX installation integrity", () => {
     const runtime = join(root, "node_modules/@openai/codex/package.json");
     const platformRoot = join(parent, "node_modules/@openai/codex-linux-x64");
     const platform = join(platformRoot, "package.json");
-    const alias = "npm:@openai/codex@0.170.0-linux-x64";
+    const alias = "npm:@openai/codex@0.177.4-linux-x64";
     const selected = { name: "@paperclipai/server", optionalDependencies: { "@openai/codex-linux-x64": alias } };
-    const runtimeMetadata = { name: "@openai/codex", version: "0.170.0", ...(!publishedDeclaration && { optionalDependencies: selected.optionalDependencies }) };
-    const platformMetadata = { name: "@openai/codex", version: "0.170.0-linux-x64", os: ["linux"], cpu: ["x64"] };
+    const runtimeMetadata = { name: "@openai/codex", version: "0.177.4", ...(!publishedDeclaration && { optionalDependencies: selected.optionalDependencies }) };
+    const platformMetadata = { name: "@openai/codex", version: "0.177.4-linux-x64", os: ["linux"], cpu: ["x64"] };
     await mkdir(dirname(runtime), { recursive: true });
     await mkdir(platformRoot, { recursive: true });
     const reset = async () => Promise.all([
@@ -193,14 +193,14 @@ describe("ACPX installation integrity", () => {
     const runtime = join(bridge, "node_modules/@openai/codex");
     const platformRoot = join(parent, "node_modules/@openai/codex-linux-x64");
     const native = join(platformRoot, "vendor/x86_64-unknown-linux-musl/bin/codex");
-    const optionalDependencies = { "@openai/codex-linux-x64": "npm:@openai/codex@0.170.0-linux-x64" };
+    const optionalDependencies = { "@openai/codex-linux-x64": "npm:@openai/codex@0.177.4-linux-x64" };
     await Promise.all([mkdir(runtime, { recursive: true }), mkdir(dirname(native), { recursive: true })]);
     const command = 'process.stdout.write("unexecuted fixture");';
     await Promise.all([
       writeFile(join(root, "package.json"), JSON.stringify({ name: "@paperclipai/server", optionalDependencies })),
       writeFile(join(bridge, "package.json"), JSON.stringify({ name: "@agentclientprotocol/codex-acp", version: "1.6.2", bin: "server.js" })),
       writeFile(join(bridge, "server.js"), command),
-      writeFile(join(runtime, "package.json"), JSON.stringify({ name: "@openai/codex", version: "0.170.0" })),
+      writeFile(join(runtime, "package.json"), JSON.stringify({ name: "@openai/codex", version: "0.177.4" })),
       writeFile(native, "unqualified native bytes", { mode: 0o755 }),
     ]);
     const profile = { ...resolveQualifiedAcpxProfile("codex", "gpt-5.6-sol"), commandDigest: `sha256:${createHash("sha256").update(command).digest("hex")}` };
@@ -208,7 +208,7 @@ describe("ACPX installation integrity", () => {
     const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("linux");
     const archSpy = vi.spyOn(process, "arch", "get").mockReturnValue("x64");
     try {
-      const metadata = { name: "@openai/codex", version: "0.170.0-linux-x64", os: ["linux"], cpu: ["x64"] };
+      const metadata = { name: "@openai/codex", version: "0.177.4-linux-x64", os: ["linux"], cpu: ["x64"] };
       await writeFile(join(platformRoot, "package.json"), JSON.stringify(metadata));
       // A stale in-bundle package shadows the correct declared npm slot and
       // must fail rather than falling through to the hoisted installation.
@@ -632,12 +632,12 @@ describe("ACPX installation integrity", () => {
       },
       {
         name: "@anthropic-ai/claude-agent-sdk",
-        version: "0.3.328",
+        version: "0.3.354",
         directory: join(dependencyRoot, "claude-agent-sdk"),
       },
       {
         name: "zod",
-        version: "4.4.3",
+        version: "4.6.7",
         directory: join(dependencyRoot, "zod"),
       },
     ] as const;
@@ -2091,6 +2091,94 @@ describe("ACPX installation integrity", () => {
       }
     },
   );
+
+  it.runIf(process.platform === "linux")(
+    "keeps inline bootstrap source out of guardian and provider cmdlines so routine pkill -f patterns do not kill them",
+    async () => {
+      const fixture = await installationFixture();
+      const pidFile = join(fixture.root, "cmdline-provider.pid");
+      const envFile = join(fixture.root, "cmdline-provider.env.json");
+      const command = [
+        "#!/usr/bin/env node",
+        'const fs = require("node:fs");',
+        "fs.writeFileSync(process.env.PAPERCLIP_PROVIDER_PID_FILE, String(process.pid));",
+        "fs.writeFileSync(process.env.PAPERCLIP_PROVIDER_ENV_FILE, JSON.stringify(Object.keys(process.env).filter((key) => key.toUpperCase().startsWith('_PC_ACPX_'))));",
+        "setInterval(() => undefined, 1_000);",
+      ].join("\n");
+      await writeFile(fixture.commandPath, command);
+      const profile = {
+        ...fixture.profile,
+        commandDigest: `sha256:${createHash("sha256").update(command).digest("hex")}`,
+      };
+      const fences = await Promise.all([
+        listenOnLoopback(),
+        listenOnLoopback(),
+      ]);
+      const fenceFds = fences.map(
+        (fence) =>
+          (fence as Server & { _handle?: { fd?: number } })._handle?.fd,
+      );
+      expect(fenceFds.every(Number.isSafeInteger)).toBe(true);
+      const installation = await verifyQualifiedAcpxInstallation(
+        profile,
+        fixture.resolve,
+      );
+      const guardian = (await installation.openCommand()).spawn(
+        [],
+        {
+          env: {
+            ...process.env,
+            PAPERCLIP_PROVIDER_PID_FILE: pidFile,
+            PAPERCLIP_PROVIDER_ENV_FILE: envFile,
+          },
+        },
+        {
+          credentialFenceFds: [fenceFds[0]!, fenceFds[1]!],
+          activateCredentialFenceOwner: async () => undefined,
+        },
+      );
+      try {
+        await awaitVerifiedAcpxProviderOwnership(guardian);
+        const providerPid = Number.parseInt(await waitForFile(pidFile), 10);
+        const leakedBootstrapEnvKeys = JSON.parse(await waitForFile(envFile));
+        const guardianCmdline = (
+          await readFile(`/proc/${guardian.pid!}/cmdline`, "utf8")
+        ).replaceAll("\0", " ");
+        const providerCmdline = (
+          await readFile(`/proc/${providerPid}/cmdline`, "utf8")
+        ).replaceAll("\0", " ");
+
+        for (const cmdline of [guardianCmdline, providerCmdline]) {
+          expect(cmdline).not.toContain("verify");
+          expect(cmdline).not.toContain("verifySnapshotBytes");
+          expect(cmdline).not.toContain("WATCHDOG_SOURCE");
+          expect(cmdline).not.toContain("serverPackageFormat");
+          expect(cmdline).not.toContain("CLAUDE_CODE_EXECUTABLE");
+          expect(cmdline).not.toContain("CODEX_PATH");
+          expect(cmdline).not.toContain("privateSnapshot");
+          expect(cmdline.length).toBeLessThan(1_000);
+        }
+        expect(leakedBootstrapEnvKeys).toEqual([]);
+      } finally {
+        guardian.kill("SIGTERM");
+        await once(guardian, "exit").catch(() => undefined);
+        await Promise.all(fences.map(closeServer));
+      }
+    },
+  );
+
+  it("strips internal ACPX bootstrap env keys in sanitizedNodeEnvironment", () => {
+    const sanitized = sanitizedNodeEnvironment({
+      PATH: "/usr/bin",
+      _PC_ACPX_B: "injected-provider",
+      _pc_acpx_g: "injected-guardian",
+      _Pc_Acpx_W: "injected-watchdog",
+    });
+    expect(sanitized.PATH).toBe("/usr/bin");
+    expect(sanitized._PC_ACPX_B).toBeUndefined();
+    expect(sanitized._pc_acpx_g).toBeUndefined();
+    expect(sanitized._Pc_Acpx_W).toBeUndefined();
+  });
 });
 
 async function expectOutput(

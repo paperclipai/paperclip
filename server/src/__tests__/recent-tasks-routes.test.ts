@@ -160,8 +160,8 @@ describeEmbeddedPostgres("server-side Recents", () => {
     const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
     const unsubscribe = subscribeCompanyLiveEvents(f.companyId, (event) => events.push(event as never));
     try {
-      await request(app(f.actor)).post(url(f.companyId)).send({ issueId: one!.id });
-      const removed = await request(app(f.actor)).delete(`${url(f.companyId)}/${one!.id}`);
+      await request(app(f.actor)).post(`${url(f.companyId)}?clientMutationId=mut-record-01`).send({ issueId: one!.id });
+      const removed = await request(app(f.actor)).delete(`${url(f.companyId)}/${one!.id}?clientMutationId=bad!`);
       expect(removed.status).toBe(204);
       expect((await request(app(f.actor)).get(url(f.companyId))).body.entries).toEqual([]);
       // Removing again changes nothing and logs nothing.
@@ -173,6 +173,8 @@ describeEmbeddedPostgres("server-side Recents", () => {
     const logged = await ctx.db.select({ action: activityLog.action, entityType: activityLog.entityType, details: activityLog.details })
       .from(activityLog).where(eq(activityLog.companyId, f.companyId));
     expect(logged.map((row) => row.action).sort()).toEqual(["recent_tasks.recorded", "recent_tasks.removed"]);
+    expect((logged.find((row) => row.action === "recent_tasks.recorded")?.details as { clientMutationId?: string })?.clientMutationId).toBe("mut-record-01");
+    expect((logged.find((row) => row.action === "recent_tasks.removed")?.details as { clientMutationId?: string })?.clientMutationId).toBeUndefined();
     // The company feed never names the task someone opened.
     expect(logged.every((row) => row.entityType === "company" && (row.details as { userId?: string }).userId === f.userId)).toBe(true);
     expect(JSON.stringify(logged)).not.toContain(one!.id);

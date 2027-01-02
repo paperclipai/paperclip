@@ -48,6 +48,7 @@ export async function uploadVerifiedProviderPack(input: {
     readProviderPackArchive(source.root, input.expectedDigest, input.signal));
   if (source.archiveOnly) {
     if (!archive) throw Error("runner_remote_provider_source_invalid");
+    if (!input.runner.syncIn) throw Error("runner_remote_provider_archive_transport_unavailable");
     if ("kind" in archive && providerPackLayersArgument(archive, input.targetPath, input.reuseRoots, input.provider, input.manifest) === null) {
       throw Error("runner_remote_provider_archive_transport_unavailable");
     }
@@ -58,7 +59,7 @@ export async function uploadVerifiedProviderPack(input: {
     if (capability.exitCode !== 0 || capability.timedOut) throw Error("runner_remote_provider_archive_transport_unavailable");
   }
   const requiredAssets = requiredProviderAssetNames(input.provider, input.manifest);
-  if (archive && requiredAssets && requiredAssets.length > 0 && input.verifyStagedCore) {
+  if (archive && input.runner.syncIn && requiredAssets && requiredAssets.length > 0 && input.verifyStagedCore) {
     input.signal?.throwIfAborted();
     if (await input.verifyStagedCore()) {
       const supplemented = await measure("provider_pack.upload", () => stageProviderPackArchive({
@@ -77,7 +78,7 @@ export async function uploadVerifiedProviderPack(input: {
       }
     }
   }
-  if (!archive) await verifyDirectory();
+  if (!archive || !input.runner.syncIn) await verifyDirectory();
   input.signal?.throwIfAborted();
   const cleared = await measure("provider_pack.clear_stale", () => input.runner.execute({
     command: "sh", args: ["-c", `rm -rf ${quote(input.targetPath)}`],
@@ -87,13 +88,13 @@ export async function uploadVerifiedProviderPack(input: {
     throw new Error("runner_remote_provider_artifact_incompatible: stale provider pack could not be replaced");
   }
   await measure("provider_pack.upload", async () => {
-    if (archive && await stageProviderPackArchive({
+    if (archive && input.runner.syncIn && await stageProviderPackArchive({
       archive, runner: input.runner, targetPath: input.targetPath,
       reuseRoots: input.reuseRoots, trace: input.trace,
       provider: input.provider, manifest: input.manifest,
     })) return;
     if (source.archiveOnly) throw Error("runner_remote_provider_archive_transport_unavailable");
-    if (archive) await verifyDirectory();
+    if (archive && input.runner.syncIn) await verifyDirectory();
     // Directory fallback streams via syncIn without buffering the full pack in memory.
     await input.stageDirectory(source.root);
   });

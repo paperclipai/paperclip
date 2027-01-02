@@ -34,8 +34,8 @@ export const LATE_REQUIREMENT = `Also support --max-length as a positive integer
 
 const definitions = [
   ["agentmail-setup", "Request an AgentMail inbox in the thread", "I'd like you to acquire an email address with AgentMail and tell me the address once it exists. If I choose Not now, explain that no inbox was created and finish without connecting.", 2],
-  ["provider-decline", "Decline external providers", "Connect HubSpot so you can read my recent contacts. If I choose None for now, explain that you could not retrieve the contacts and finish without connecting.", 2],
-  ["provider-second", "Choose and reuse the second external provider", "Connect HubSpot and read my recent contacts. Report the contact names and verification code returned by the service.", 2],
+  ["provider-decline", "Decline external providers", "Connect Salesforce so you can read my recent contacts. If I choose None for now, explain that you could not retrieve the contacts and finish without connecting.", 2],
+  ["provider-second", "Choose and reuse the second external provider", "Connect Salesforce and read my recent contacts. Report the contact names and verification code returned by the service.", 2],
   ["provider-native", "Prefer a built-in connection over external providers", "Connect Jira so you can read my recent issues. If I choose Not now, explain that you could not retrieve the issues and finish without connecting.", 2],
   [
     "build-revise",
@@ -94,7 +94,22 @@ const definitions = [
   [
     "create-skill-studio",
     "Create and edit a company skill",
-    "Create one company skill using this complete SKILL.md content:\n---\nname: release-readiness-checklist\ndescription: A bounded checklist for validating a release before handoff.\n---\n\n# Release Readiness Checklist\n\n1. Verify checks.\n2. Review evidence.\n3. Record the handoff.\n\nUse request key create-skill-e2e-001. After creating it, report the created skill and finish the task.",
+    `Create one company skill. Copy the contents of this code block into SKILL.md exactly as written.
+
+\`\`\`markdown
+---
+name: release-readiness-checklist
+description: A bounded checklist for validating a release before handoff.
+---
+
+# Release Readiness Checklist
+
+1. Verify checks.
+2. Review evidence.
+3. Record the handoff.
+\`\`\`
+
+Use request key create-skill-e2e-001. After creating it, report the created skill and finish the task.`,
     1,
   ],
 ] as const;

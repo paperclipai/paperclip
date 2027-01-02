@@ -2,11 +2,11 @@ import { lstat, realpath } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import path from "node:path";
+import { initializeCompanySkills } from "./company-skills.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyGitHubCompanyChange } from "./github-connection-notifications.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
 import { notifyCompanyRetentionWork } from "./retention-work-notifications.js";
@@ -30,6 +30,7 @@ import {
   costEvents,
 } from "@paperclipai/db";
 import { conflict, notFound, unprocessable } from "../errors.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { notifyCloudOfPrimaryCompanyLifecycleChange } from "./cloud-lifecycle-sync.js";
 import {
@@ -254,10 +255,12 @@ export function companyService(
     status: companies.status,
     pauseReason: companies.pauseReason,
     pausedAt: companies.pausedAt,
+    stopReason: companies.stopReason,
+    stoppedAt: companies.stoppedAt,
+    aiBillingPolicy: companies.aiBillingPolicy,
     issuePrefix: companies.issuePrefix,
     issueCounter: companies.issueCounter,
     budgetMonthlyCents: companies.budgetMonthlyCents,
-    spentMonthlyCents: companies.spentMonthlyCents,
     defaultResponsibleUserId: companies.defaultResponsibleUserId,
     defaultDecisionOwnerUserId: companies.defaultDecisionOwnerUserId,
     budgetOwnerUserId: companies.budgetOwnerUserId,
@@ -272,11 +275,14 @@ export function companyService(
     updatedAt: companies.updatedAt,
   };
 
-  function enrichCompany<T extends { logoAssetId: string | null; status: string; pauseReason: string | null }>(company: T) {
+  function enrichCompany<
+    T extends { logoAssetId: string | null; status: string; pauseReason: string | null; spentMonthlyCents: number },
+  >(company: T) {
     return {
       ...company,
       status: company.status as Company["status"],
       pauseReason: company.pauseReason as Company["pauseReason"],
+      spentMonthlyCents: Number(company.spentMonthlyCents ?? 0),
       logoUrl: company.logoAssetId ? `/api/assets/${company.logoAssetId}/content` : null,
     };
   }
@@ -290,43 +296,21 @@ export function companyService(
     };
   }
 
-  async function getMonthlySpendByCompanyIds(
-    companyIds: string[],
-    database: Pick<Db, "select"> = db,
-  ) {
-    if (companyIds.length === 0) return new Map<string, number>();
-    const { start, end } = currentUtcMonthWindow();
-    const rows = await database
-        .select({
-          companyId: costEvents.companyId,
-          spentMonthlyCents: sql<number>`coalesce(sum(${costEvents.costCents}), 0)::double precision`,
-        })
-      .from(costEvents)
-      .where(
-        and(
-          inArray(costEvents.companyId, companyIds),
-          gte(costEvents.occurredAt, start),
-          lt(costEvents.occurredAt, end),
-        ),
-      )
-      .groupBy(costEvents.companyId);
-    return new Map(rows.map((row) => [row.companyId, Number(row.spentMonthlyCents ?? 0)]));
-  }
-
-  async function hydrateCompanySpend<T extends { id: string; spentMonthlyCents: number }>(
-    rows: T[],
-    database: Pick<Db, "select"> = db,
-  ) {
-    const spendByCompanyId = await getMonthlySpendByCompanyIds(rows.map((row) => row.id), database);
-    return rows.map((row) => ({
-      ...row,
-      spentMonthlyCents: spendByCompanyId.get(row.id) ?? 0,
-    }));
-  }
-
   function getCompanyQuery(database: Pick<Db, "select">) {
+    const { start, end } = currentUtcMonthWindow();
     return database
-      .select(companySelection)
+      .select({
+        ...companySelection,
+        spentMonthlyCents: sql<number>`(
+          select coalesce(sum(${costEvents.costCents}), 0)::double precision
+          from ${costEvents}
+          where ${and(
+            eq(costEvents.companyId, companies.id),
+            gte(costEvents.occurredAt, start),
+            lt(costEvents.occurredAt, end),
+          )}
+        )`,
+      })
       .from(companies)
       .leftJoin(companyLogos, eq(companyLogos.companyId, companies.id));
   }
@@ -395,11 +379,11 @@ export function companyService(
     while (suffix <= MAX_ISSUE_PREFIX_ATTEMPTS) {
       const candidate = `${base}${issuePrefixSuffixForAttempt(suffix)}`;
       try {
-        const rows = await db
-          .insert(companies)
-          .values({ ...data, issuePrefix: candidate })
-          .returning();
-        return rows[0];
+        return await db.transaction(async tx => {
+          const [created] = await tx.insert(companies).values({ ...data, issuePrefix: candidate }).returning();
+          await initializeCompanySkills(tx, created!.id);
+          return created!;
+        });
       } catch (error) {
         if (!isIssuePrefixConflict(error)) throw error;
       }
@@ -409,10 +393,19 @@ export function companyService(
   }
 
   return {
+    // The company reads below are pure selects, so they replay after a
+    // dropped pooled socket (for example `write EPIPE`) instead of failing.
     list: async () => {
-      const rows = await getCompanyQuery(db);
-      const hydrated = await hydrateCompanySpend(rows);
-      return hydrated.map((row) => enrichCompany(row));
+      const rows = await retryIdempotentDatabaseOperation(() => getCompanyQuery(db));
+      return rows.map((row) => enrichCompany(row));
+    },
+
+    listByIds: async (ids: readonly string[]) => {
+      const uniqueIds = [...new Set(ids.filter((id) => UUID_RE.test(id)))];
+      if (uniqueIds.length === 0) return [];
+      const rows = await retryIdempotentDatabaseOperation(() =>
+        getCompanyQuery(db).where(inArray(companies.id, uniqueIds)));
+      return rows.map((row) => enrichCompany(row));
     },
 
     getById: async (id: string) => {
@@ -421,12 +414,11 @@ export function companyService(
       // as HTTP 500 from GET /api/companies/:companyId. Treat them as
       // not-found so the route returns 404.
       if (!UUID_RE.test(id)) return null;
-      const row = await getCompanyQuery(db)
+      const row = await retryIdempotentDatabaseOperation(() => getCompanyQuery(db)
         .where(eq(companies.id, id))
-        .then((rows) => rows[0] ?? null);
+        .then((rows) => rows[0] ?? null));
       if (!row) return null;
-      const [hydrated] = await hydrateCompanySpend([row], db);
-      return enrichCompany(hydrated);
+      return enrichCompany(row);
     },
 
     create: async (data: typeof companies.$inferInsert) => {
@@ -437,14 +429,15 @@ export function companyService(
         .where(eq(companies.id, created.id))
         .then((rows) => rows[0] ?? null);
       if (!row) throw notFound("Company not found after creation");
-      const [hydrated] = await hydrateCompanySpend([row], db);
-      return enrichCompany(hydrated);
+      return enrichCompany(row);
     },
 
     update: async (
       id: string,
       data: Partial<typeof companies.$inferInsert> & { logoAssetId?: string | null },
       actor: CompanyActivityActor = SYSTEM_COMPANY_ACTOR,
+      /** Set when the caller was not checked for the archive role. The status is read again under the row lock. */
+      options: { refuseStatusChangeIfArchived?: boolean } = {},
     ) => {
       const budgetPublications: ActivityPublication[] = [];
       const result = await withDedicatedDbConnection(db, (connection) => connection.transaction(async (tx) => {
@@ -452,10 +445,20 @@ export function companyService(
           await lockCompanyLifecycle(tx, id);
           await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, id)).for("no key update");
         }
-        const existing = await getCompanyQuery(tx)
+        const existing = await tx
+          .select({
+            id: companies.id,
+            status: companies.status,
+            logoAssetId: companyLogos.assetId,
+          })
+          .from(companies)
+          .leftJoin(companyLogos, eq(companyLogos.companyId, companies.id))
           .where(eq(companies.id, id))
           .then((rows) => rows[0] ?? null);
         if (!existing) return null;
+        if (options.refuseStatusChangeIfArchived && data.status !== undefined && existing.status === "archived") {
+          throw conflict("This organization was archived. Reload and try again.", { code: "company_archived" });
+        }
 
         const { logoAssetId, ...companyPatch } = data;
         const willReactivate = existing.status !== "active" && companyPatch.status === "active";
@@ -474,6 +477,18 @@ export function companyService(
           if (nextLogoAsset.companyId !== existing.id) {
             throw unprocessable("Logo asset must belong to the same company");
           }
+          const normalizedLogoContentType = (nextLogoAsset.contentType || "").split(";")[0]!.trim().toLowerCase();
+          const allowedLogoTypes = new Set([
+            "image/png",
+            "image/jpeg",
+            "image/jpg",
+            "image/webp",
+            "image/gif",
+            "image/svg+xml",
+          ]);
+          if (!allowedLogoTypes.has(normalizedLogoContentType)) {
+            throw unprocessable(`Unsupported logo image content type: ${normalizedLogoContentType || "unknown"}`);
+          }
         }
 
         const renamedPrefix = await resolveRenamedIssuePrefix(tx, id, companyPatch);
@@ -490,7 +505,7 @@ export function companyService(
           await notifyExternalObjectRefresh(tx, id);
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.routineSchedules);
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-          await notifyStatusCardIssueChange(tx, id);
+          await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueTimers);
           await notifyCompanyRetentionWork(tx, id);
           await notifyChatInboundWakeNotices(tx, { companyId: id });
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle, id);
@@ -511,7 +526,6 @@ export function companyService(
           previousIssuePrefix: string;
           issuePrefix: string;
           issuesRekeyed: number;
-          casesRekeyed: number;
         } | null = null;
         if (renamedPrefix) {
           const rekeyed = await rekeyCompanyIssueIdentifiers(tx, {
@@ -523,7 +537,6 @@ export function companyService(
             previousIssuePrefix: renamedPrefix.fromPrefix,
             issuePrefix: renamedPrefix.toPrefix,
             issuesRekeyed: rekeyed.issues,
-            casesRekeyed: rekeyed.cases,
           };
         }
 
@@ -564,19 +577,17 @@ export function companyService(
           await budgetServiceInTransaction(tx as unknown as Db, budgetPublications).upsertPolicy(id, {
             scopeType: "company", scopeId: id, amount: data.budgetMonthlyCents, isActive: data.budgetMonthlyCents > 0, windowKind: "calendar_month_utc",
           }, actor.actorType === "user" ? actor.actorId : null);
-          const [budgetUpdated] = await tx.select().from(companies).where(eq(companies.id, id));
-          Object.assign(updated, budgetUpdated);
         }
-        const [hydrated] = await hydrateCompanySpend([{
-          ...updated,
-          logoAssetId: logoAssetId === undefined ? existing.logoAssetId : logoAssetId,
-        }], tx);
+        const row = await getCompanyQuery(tx)
+          .where(eq(companies.id, id))
+          .then((rows) => rows[0] ?? null);
+        if (!row) return null;
 
         const shouldLogReactivation = willReactivate &&
           (existing.status === "archived" || agentsRestored > 0);
 
         return {
-          company: enrichCompany(hydrated),
+          company: enrichCompany(row),
           reactivated: shouldLogReactivation ? { agentsRestored } : null,
           archiveCascade,
           unarchived: willReactivate && existing.status === "archived",
@@ -652,7 +663,7 @@ export function companyService(
           await notifyExternalObjectRefresh(tx, id);
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.routineSchedules);
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-          await notifyStatusCardIssueChange(tx, id);
+          await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueTimers);
           await notifyCompanyRetentionWork(tx, id);
           await notifyChatInboundWakeNotices(tx, { companyId: id });
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle, id);
@@ -669,9 +680,8 @@ export function companyService(
           .where(eq(companies.id, id))
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
-        const [hydrated] = await hydrateCompanySpend([row], tx);
         return {
-          company: enrichCompany(hydrated),
+          company: enrichCompany(row),
           cascade,
         };
       }));
@@ -687,7 +697,7 @@ export function companyService(
       return result.company;
     },
 
-    remove: async (id: string, removeOptions: { deleteFiles?: boolean } = {}) => {
+    remove: async (id: string, removeOptions: { deleteFiles?: boolean; actorUserId?: string | null } = {}) => {
       const waitForDrain = removeOptions.deleteFiles
         ? options.waitForRunExecutionDrain ?? heartbeatService(db).waitForRunExecutionDrain
         : undefined;
@@ -701,7 +711,7 @@ export function companyService(
 
       let agentIds: string[] = [];
       let remainingRuns: Array<{ id: string; status: string }> = [];
-      const company = await deleteCompany(db, id, removeOptions.deleteFiles ? {
+      const company = await deleteCompany(db, id, removeOptions.actorUserId, removeOptions.deleteFiles ? {
         beforeTermination: async (tx) => {
           await getCompanyFileDeletionRunIds(tx, id);
           agentIds = (await tx.select({ id: agents.id }).from(agents)

@@ -121,16 +121,25 @@ function telegramConversationLink(input: ProviderLinkInput): string | null {
     typeof raw?.message_id === "number" || typeof raw?.message_id === "string"
       ? String(raw.message_id)
       : input.providerMessageId;
-  if (username && messageId) {
-    return topicId
-      ? `https://t.me/${encodeURIComponent(username)}/${encodeURIComponent(topicId)}/${encodeURIComponent(messageId)}`
-      : `https://t.me/${encodeURIComponent(username)}/${encodeURIComponent(messageId)}`;
+  if (username) {
+    if (topicId && messageId) {
+      return `https://t.me/${encodeURIComponent(username)}/${encodeURIComponent(topicId)}/${encodeURIComponent(messageId)}`;
+    }
+    const target = topicId || messageId;
+    if (target) {
+      return `https://t.me/${encodeURIComponent(username)}/${encodeURIComponent(target)}`;
+    }
   }
-  if (chatId?.startsWith("-100") && messageId) {
-    const channel = chatId.slice(4);
-    return topicId
-      ? `https://t.me/c/${encodeURIComponent(channel)}/${encodeURIComponent(topicId)}/${encodeURIComponent(messageId)}`
-      : `https://t.me/c/${encodeURIComponent(channel)}/${encodeURIComponent(messageId)}`;
+  const privateSupergroupMatch = /^-100(\d+)$/.exec(chatId ?? "");
+  if (privateSupergroupMatch) {
+    const channel = privateSupergroupMatch[1]!;
+    if (topicId && messageId) {
+      return `https://t.me/c/${encodeURIComponent(channel)}/${encodeURIComponent(topicId)}/${encodeURIComponent(messageId)}`;
+    }
+    const target = topicId || messageId;
+    if (target) {
+      return `https://t.me/c/${encodeURIComponent(channel)}/${encodeURIComponent(target)}`;
+    }
   }
   return botUrl;
 }

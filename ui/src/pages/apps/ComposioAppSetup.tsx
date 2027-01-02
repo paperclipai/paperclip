@@ -62,10 +62,10 @@ export function ComposioAppSetup({ name, toolkit, connections, onClose, onBack, 
     </div>
     {error ? <div className="space-y-2">
       <p role="alert" className="text-sm text-destructive">{offerDirectBuffer
-        ? "Buffer requires a custom OAuth app in Composio. To connect directly, create a key in Buffer Settings → API, then choose Key or token in Paperclip."
+        ? "Buffer requires a custom OAuth app in Composio. Connect directly to Buffer in Paperclip with browser sign-in or a personal API key."
         : error.message}</p>
       {offerDirectBuffer ? <Button asChild variant="outline" className="w-full">
-        <Link to={`/apps/byo?${new URLSearchParams({ name: "Buffer", link: "https://mcp.buffer.com/mcp" })}`} onClick={onClose}>Connect directly to Buffer</Link>
+        <Link to="/apps/connect?source=buffer" onClick={onClose}>Connect directly to Buffer</Link>
       </Button> : error.missingSignInLink ? <Button asChild variant="outline" className="w-full">
         <a href={COMPOSIO_APP_MANAGEMENT_URL} target="_blank" rel="noopener noreferrer">Manage apps in Composio<ExternalLink className="size-4" /></a>
       </Button> : null}

@@ -26,11 +26,10 @@ it("omits co-located tests from the build while retaining source typecheck cover
   expect(command).toBeDefined();
   const production = compilerInputs(command.split(/\s+/).slice(2));
   const source = compilerInputs(["-p", "tsconfig.json"]);
-  const isTest = (file) => /\.test\.tsx?$/.test(file);
+  const isTest = (file) => /\.test\.tsx?$/.test(file) || file.split(path.sep).includes("__tests__");
 
   expect(source.filter(isTest).length).toBeGreaterThan(0);
   expect(production.filter(isTest)).toEqual([]);
   const productionFiles = new Set(production);
-  const testTree = path.join(serverRoot, "src", "__tests__", path.sep);
-  expect(source.filter((file) => !isTest(file) && !file.startsWith(testTree) && !productionFiles.has(file))).toEqual([]);
+  expect(source.filter((file) => !isTest(file) && !productionFiles.has(file))).toEqual([]);
 }, 60_000);

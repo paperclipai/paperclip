@@ -1,10 +1,14 @@
-import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { databaseWorkCommitNotification, publishDatabaseWorkSettled } from "@paperclipai/db/work-signals";
+import { DELIVERY_QUEUES, notifyDeliveryWork, type DeliveryQueue } from "./delivery-work-notifications.js";
 
 export type LiveRunRecoveryScope = { companyId: string; runId?: string; issueId?: string; agentId?: string };
 
+function activeRunSilenceHint(scope?: LiveRunRecoveryScope): string {
+  return scope ? JSON.stringify({ companyId: scope.companyId, runId: scope.runId, issueId: scope.issueId }) : "*";
+}
+
 export async function notifyActiveRunSilence(tx: object, scope?: LiveRunRecoveryScope) {
-  await notifyDeliveryWork(tx, DELIVERY_QUEUES.activeRunSilence, scope
-    ? JSON.stringify({ companyId: scope.companyId, runId: scope.runId, issueId: scope.issueId }) : "*");
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.activeRunSilence, activeRunSilenceHint(scope));
 }
 
 export async function notifyActiveExecutionRecovery(tx: object, scope: { companyId: string; runId: string }) {
@@ -12,14 +16,28 @@ export async function notifyActiveExecutionRecovery(tx: object, scope: { company
     JSON.stringify({ companyId: scope.companyId, runId: scope.runId }));
 }
 
+function liveRunRecoveryHints(scope?: LiveRunRecoveryScope): Array<[queue: DeliveryQueue, hint: string]> {
+  const run = scope ? JSON.stringify({ companyId: scope.companyId, runId: scope.runId }) : "*";
+  return [
+    [DELIVERY_QUEUES.nativeProcessSessions, run],
+    [DELIVERY_QUEUES.nativeQuestionCancellations, run],
+    [DELIVERY_QUEUES.activeExecutionRecovery, run],
+    [DELIVERY_QUEUES.settledNativeProcesses, run],
+    [DELIVERY_QUEUES.strandedAgentStatus, scope ? JSON.stringify({ companyId: scope.companyId, agentId: scope.agentId }) : "*"],
+    [DELIVERY_QUEUES.activeRunSilence, activeRunSilenceHint(scope)],
+  ];
+}
+
 export async function notifyLiveRunRecovery(tx: object, scope?: LiveRunRecoveryScope) {
-  const hint = scope ? JSON.stringify({ companyId: scope.companyId, runId: scope.runId }) : "*";
-  for (const queue of [DELIVERY_QUEUES.nativeProcessSessions, DELIVERY_QUEUES.nativeQuestionCancellations,
-    DELIVERY_QUEUES.activeExecutionRecovery, DELIVERY_QUEUES.settledNativeProcesses])
-    await notifyDeliveryWork(tx, queue, hint);
-  await notifyDeliveryWork(tx, DELIVERY_QUEUES.strandedAgentStatus, scope
-    ? JSON.stringify({ companyId: scope.companyId, agentId: scope.agentId }) : "*");
-  await notifyActiveRunSilence(tx, scope);
+  for (const [queue, hint] of liveRunRecoveryHints(scope)) await notifyDeliveryWork(tx, queue, hint);
+}
+
+export function liveRunRecoveryCommitNotifications(owner: object, scope: LiveRunRecoveryScope): string[] {
+  return liveRunRecoveryHints(scope).flatMap(([queue, hint]) => databaseWorkCommitNotification(owner, queue, hint) ?? []);
+}
+
+export function publishLiveRunRecoverySettled(owner: object, scope: LiveRunRecoveryScope): void {
+  for (const [queue, hint] of liveRunRecoveryHints(scope)) publishDatabaseWorkSettled(owner, queue, hint);
 }
 
 export type LiveResourceRecoveryScope = { companyId: string; runId?: string; leaseId?: string };

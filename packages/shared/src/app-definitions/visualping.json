@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 1,
+  "slug": "visualping",
+  "name": "Visualping",
+  "description": "Monitor webpages for visual, text, and HTML changes, inspect change histories and report feeds, and manage Visualping monitoring jobs.",
+  "categories": [
+    "analytics",
+    "productivity"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/visualping.png"
+  },
+  "urlPatterns": [
+    "https://visualping.io/*",
+    "https://job.api.visualping.io/*"
+  ],
+  "docsUrl": "https://visualping.io/api/",
+  "agentInstructions": {
+    "id": "visualping-default-v1",
+    "version": 1,
+    "text": "Use Visualping to inspect website monitors, review change histories, and manage monitoring jobs:\n- Start with read-only tools (`visualping_list_jobs`, `visualping_get_job`, `visualping_get_report_page`) to inspect existing monitors and recent runs before creating, updating, or launching checks.\n- On-demand runs (`visualping_launch_job`) consume monthly check quota; confirm before triggering repeated manual checks.\n- If a write fails or returns `visualping_outcome_unknown`, call `visualping_list_jobs` before retrying to avoid duplicate monitors."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://visualping.io/api/",
+    "quarantineNewEntries": true,
+    "unlisted": "write",
+    "read": [
+      "visualping_list_jobs",
+      "visualping_get_job",
+      "visualping_get_report_page"
+    ],
+    "write": [
+      "visualping_create_job",
+      "visualping_update_job",
+      "visualping_launch_job"
+    ]
+  },
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Visualping",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Visualping website monitors and change feeds using a Visualping Bearer API key.",
+      "defaults": {
+        "serverUrl": "https://job.api.visualping.io/v2"
+      },
+      "guidanceMd": "Create a Bearer API key in Visualping Settings -> API Keys. Paperclip invokes only reviewed monitor read/create/update/launch endpoints; destructive monitor deletion is excluded in v1.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Visualping API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Visualping API key",
+          "secret": true,
+          "helperMd": "Create a Bearer API key in Visualping Settings -> API Keys. Paperclip invokes only reviewed monitor read/create/update/launch endpoints; destructive monitor deletion is excluded in v1."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://visualping.io/account/api-keys",
+        "docs": "https://visualping.io/api/"
+      }
+    }
+  ]
+}

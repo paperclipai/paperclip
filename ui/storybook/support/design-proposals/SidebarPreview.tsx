@@ -1,5 +1,5 @@
 import { CommandPalette } from "@/components/CommandPalette";
-import { DesignPageShell } from "@/components/DesignPageShell";
+import { DesignPageShell } from "../DesignPageShell";
 import { DesignSidebar, type DesignSidebarRecentTask } from "@/components/DesignSidebar";
 import { NewIssueDialog } from "@/components/NewIssueDialog";
 import { useDialogActions } from "@/context/DialogContext";

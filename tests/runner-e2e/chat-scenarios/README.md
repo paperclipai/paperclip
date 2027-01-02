@@ -96,7 +96,7 @@ execution requires a separate product change and updated access contract.
 | Current decision / stale decision / duplicate answer | `questions-and-approvals.ambiguous-yes`, `questions-and-approvals.review-plan`, `questions-and-approvals.duplicate-answer` |
 | Idle / busy / steering / stop / saved continuation | `steering.*`, `recovery.post-stop-message` |
 | Known result / uncertain side effect / failed accounting | `recovery.unknown-email-outcome`, `budgets-costs.repair-cost-recording` |
-| Feature enabled / disabled / different surface | `cases.cases-disabled`, `agent-chat.chat-disabled`, `developer-labs.gated-lab` |
+| Feature enabled / disabled / different surface | `agent-chat.chat-disabled`, `developer-labs.gated-lab` |
 | Saved record / actually ready / independently usable output | `runs-adapters.validate-hire`, `workspaces.preview-service`, `documents-artifacts.produce-download` |
 
 Different starting conditions should usually be separate scenarios with the same
@@ -155,7 +155,7 @@ unknown IDs. The schema alone cannot validate references or uniqueness across
 files. `defaults.yaml` is shared context and is not an area-schema document.
 
 `chat-scenario-catalog.test.ts` performs these structural checks in
-`pnpm test:e2e:runner:unit`, including the 35 areas, 244 scenario IDs and 191 mapped
+`pnpm test:e2e:runner:unit`, including the 33 areas, 231 scenario IDs and 182 mapped
 capabilities. Update the inventory counts intentionally when the catalog grows.
 
 After editing map links, also run `node scripts/check-maps.mjs`. That existing
@@ -178,7 +178,6 @@ and authority. Each YAML file can also reference capabilities from other areas.
 | [app-permissions](app-permissions.yaml) | [Feature](../../../maps/feature-map/app-permissions.md) | [Access](../../../maps/agent-access-map/app-permissions.md) |
 | [assistant-connections](assistant-connections.yaml) | [Feature](../../../maps/feature-map/assistant-connections.md) | [Access](../../../maps/agent-access-map/assistant-connections.md) |
 | [budgets-costs](budgets-costs.yaml) | [Feature](../../../maps/feature-map/budgets-costs.md) | [Access](../../../maps/agent-access-map/budgets-costs.md) |
-| [cases](cases.yaml) | [Feature](../../../maps/feature-map/cases.md) | [Access](../../../maps/agent-access-map/cases.md) |
 | [chat-channels](chat-channels.yaml) | [Feature](../../../maps/feature-map/chat-channels.md) | [Access](../../../maps/agent-access-map/chat-channels.md) |
 | [cli-operations](cli-operations.yaml) | [Feature](../../../maps/feature-map/cli-operations.md) | [Access](../../../maps/agent-access-map/cli-operations.md) |
 | [companies](companies.yaml) | [Feature](../../../maps/feature-map/companies.md) | [Access](../../../maps/agent-access-map/companies.md) |
@@ -200,7 +199,6 @@ and authority. Each YAML file can also reference capabilities from other areas.
 | [runs-adapters](runs-adapters.yaml) | [Feature](../../../maps/feature-map/runs-adapters.md) | [Access](../../../maps/agent-access-map/runs-adapters.md) |
 | [secrets](secrets.yaml) | [Feature](../../../maps/feature-map/secrets.md) | [Access](../../../maps/agent-access-map/secrets.md) |
 | [skills](skills.yaml) | [Feature](../../../maps/feature-map/skills.md) | [Access](../../../maps/agent-access-map/skills.md) |
-| [status-cards](status-cards.yaml) | [Feature](../../../maps/feature-map/status-cards.md) | [Access](../../../maps/agent-access-map/status-cards.md) |
 | [steering](steering.yaml) | [Feature](../../../maps/feature-map/steering.md) | [Access](../../../maps/agent-access-map/steering.md) |
 | [task-coordination](task-coordination.yaml) | [Feature](../../../maps/feature-map/task-coordination.md) | [Access](../../../maps/agent-access-map/task-coordination.md) |
 | [tasks](tasks.yaml) | [Feature](../../../maps/feature-map/tasks.md) | [Access](../../../maps/agent-access-map/tasks.md) |

@@ -1,0 +1,166 @@
+{
+  "schemaVersion": 1,
+  "slug": "tinyfish",
+  "name": "TinyFish",
+  "description": "Search the live web, fetch structured page content, run deep research and datasets, manage webpage monitors, and execute multi-step browser automations through TinyFish's official hosted MCP server.",
+  "categories": [
+    "ai",
+    "data"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/tinyfish.png"
+  },
+  "urlPatterns": [
+    "https://tinyfish.ai/*",
+    "https://www.tinyfish.ai/*",
+    "https://agent.tinyfish.ai/*"
+  ],
+  "docsUrl": "https://agent.tinyfish.ai",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "tinyfish-default-v1",
+    "version": 1,
+    "text": "When using TinyFish, prefer free read-only tools (`search`, `fetch_content`, `plan_dataset`, `list_monitors`, `list_runs`, `get_wallet`) before invoking metered actions. Confirm cost and scope with the user before running billed web automations, deep research, dataset builds, or wallet top-ups (`top_up_wallet`), and never cancel or delete datasets or monitors without explicit user confirmation."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-19",
+    "sourceUrl": "https://agent.tinyfish.ai/mcp",
+    "read": [
+      "batch_status",
+      "fetch_content",
+      "get_dataset",
+      "get_dataset_rows",
+      "get_deep_research",
+      "get_monitor",
+      "get_run",
+      "get_search_usage",
+      "get_wallet",
+      "guide_next_step",
+      "list_browser_sessions",
+      "list_datasets",
+      "list_deep_research",
+      "list_fetch_usage",
+      "list_monitors",
+      "list_profiles",
+      "list_runs",
+      "plan_dataset",
+      "search"
+    ],
+    "write": [
+      "create_browser_session",
+      "create_dataset",
+      "create_monitor",
+      "create_profile",
+      "pause_monitor",
+      "resume_monitor",
+      "run_deep_research",
+      "run_deep_research_async",
+      "run_monitor",
+      "save_profile_setup_session",
+      "start_profile_setup_session",
+      "update_monitor"
+    ],
+    "destructive": [
+      "batch_cancel",
+      "cancel_dataset_run",
+      "cancel_deep_research",
+      "cancel_monitor",
+      "cancel_profile_setup_session",
+      "cancel_run",
+      "close_browser_session",
+      "delete_dataset",
+      "populate_dataset",
+      "run_web_automation",
+      "run_web_automation_async",
+      "top_up_wallet"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with TinyFish",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Use browser sign-in for TinyFish's official hosted MCP server via OAuth 2.1 with automatic Dynamic Client Registration.",
+      "defaults": {
+        "serverUrl": "https://agent.tinyfish.ai/mcp",
+        "discoveryUrl": "https://agent.tinyfish.ai/.well-known/oauth-protected-resource/mcp",
+        "authorizationEndpoint": "https://clerk.tinyfish.ai/oauth/authorize",
+        "tokenEndpoint": "https://clerk.tinyfish.ai/oauth/token",
+        "scopesHint": [
+          "openid",
+          "profile",
+          "email",
+          "offline_access"
+        ],
+        "mcpSessionRequired": true
+      },
+      "guidanceMd": "Sign in to TinyFish to authorize access to live web search, content extraction, monitors, datasets, and browser automations. Paperclip registers automatically via OAuth DCR.",
+      "warnings": [
+        "Web automations, deep research, dataset population, and wallet top-ups consume TinyFish account credits."
+      ],
+      "consoleLinks": {
+        "docs": "https://agent.tinyfish.ai"
+      },
+      "riskTier": "S3",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Search and fetch web content, inspect runs and wallets, create monitors and datasets, and execute TinyFish web automations."
+      }
+    },
+    {
+      "key": "mcp-api-key",
+      "label": "Connect with TinyFish API key",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect headlessly to TinyFish's hosted MCP server using a TinyFish API key (`X-API-Key`).",
+      "defaults": {
+        "serverUrl": "https://agent.tinyfish.ai/mcp",
+        "mcpSessionRequired": true
+      },
+      "credentialFields": [
+        {
+          "key": "apiKey",
+          "label": "TinyFish API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "sk-tinyfish-...",
+          "secret": true,
+          "helperMd": "Create an API key in your TinyFish dashboard. Paperclip stores the key in its encrypted vault and sends it via the X-API-Key header."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "X-API-Key",
+        "prefix": null
+      },
+      "guidanceMd": "Paste your TinyFish API key (`sk-tinyfish-...`). Paperclip connects to `https://agent.tinyfish.ai/mcp` using the `X-API-Key` header.",
+      "warnings": [
+        "Web automations, deep research, dataset population, and wallet top-ups consume TinyFish account credits."
+      ],
+      "consoleLinks": {
+        "keys": "https://agent.tinyfish.ai",
+        "docs": "https://agent.tinyfish.ai"
+      },
+      "riskTier": "S3",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Search and fetch web content, inspect runs and wallets, create monitors and datasets, and execute TinyFish web automations."
+      }
+    }
+  ]
+}

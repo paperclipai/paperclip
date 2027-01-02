@@ -27,8 +27,9 @@ describe("typecheckLayers incremental cache soundness", () => {
   });
 
   function compilerFixture() {
-    const root = mkdtempSync(path.join(tmpdir(), "typecheck-layers-inc-"));
-    roots.push(root);
+    const workspace = mkdtempSync(path.join(tmpdir(), "typecheck-layers-inc-"));
+    roots.push(workspace);
+    const root = path.join(workspace, "server");
     mkdirSync(path.join(root, "src", "__tests__"), { recursive: true });
     writeFileSync(path.join(root, "package.json"), `${JSON.stringify({ type: "module" })}\n`);
     writeFileSync(
@@ -106,6 +107,36 @@ describe("typecheckLayers incremental cache soundness", () => {
       else utimesSync(fullPath, past, past);
     }
   }
+
+  it.each(["src/actor.d.ts", "../packages/db/src/schema/comments.ts", "../packages/shared/src/types/actors.ts"])(
+    "invalidates restored declarations and build state when %s changes",
+    (file) => {
+      const root = compilerFixture();
+      const source = path.resolve(root, file);
+      mkdirSync(path.dirname(source), { recursive: true });
+      writeFileSync(source, "interface Actor { id: string }\n");
+      const out = outputDir(root);
+      const declaration = path.join(out, "dts", "leaf.d.ts");
+      const buildInfo = path.join(out, "below.tsbuildinfo");
+      const prepare = () => typecheckLayers({
+        serverRoot: root,
+        declarationsOnly: true,
+        log: () => {},
+        run: () => ({ status: 0 }),
+      });
+      prepare();
+      mkdirSync(path.dirname(declaration), { recursive: true });
+      writeFileSync(declaration, "stale");
+      writeFileSync(buildInfo, "stale");
+      prepare();
+      expect(existsSync(declaration)).toBe(true);
+      expect(existsSync(buildInfo)).toBe(true);
+      writeFileSync(source, "interface Actor { id: string; receiptId?: string }\n");
+      prepare();
+      expect(existsSync(declaration)).toBe(false);
+      expect(existsSync(buildInfo)).toBe(false);
+    },
+  );
 
   it("preserves tsbuildinfo across warm runs and avoids rewriting unchanged layer configs", () => {
     const root = compilerFixture();

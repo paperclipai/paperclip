@@ -476,4 +476,51 @@ describe("claude_local auth classification execute errorCode", () => {
       }
     });
   }
+
+  it("uses managed Boundless billing identity for CLI checkpoints and final results", async () => {
+    const stdout = jsonl(
+      init,
+      result({
+        subtype: "success",
+        is_error: false,
+        result: "Done.",
+        usage: { input_tokens: 120, output_tokens: 30, cache_read_input_tokens: 0 },
+      }),
+    );
+    const onUsage = vi.fn(async () => {});
+    runAdapterExecutionTargetProcess.mockImplementation(
+      async (_runId: string, _target: unknown, _command: string, args: string[], opts: { onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void> }) => {
+        if (args.includes("--version")) {
+          return { exitCode: 0, signal: null, timedOut: false, stdout: "2.1.284 (Claude Code)", stderr: "", pid: 321, startedAt: new Date().toISOString() };
+        }
+        await opts.onLog?.("stdout", stdout);
+        return { exitCode: 0, signal: null, timedOut: false, stdout, stderr: "", pid: 321, startedAt: new Date().toISOString() };
+      },
+    );
+
+    const ctx = buildContext();
+    const outcome = await execute({
+      ...ctx,
+      onUsage,
+      config: {
+        engine: "cli",
+        model: "deepseek/deepseek-v4.1-flash-1017",
+        env: {
+          ANTHROPIC_BASE_URL: "https://api.inference.boundless.network",
+          ANTHROPIC_AUTH_TOKEN: "sk-boundless-fixture",
+        },
+        managedAiConnection: { provider: "openai", method: "api_key" },
+        managedAiRouting: { kind: "boundless", protocol: "chat", auth: "bearer", region: "us" },
+      },
+    } as never);
+
+    expect(outcome.provider).toBe("boundless");
+    expect(outcome.biller).toBe("boundless");
+    expect(outcome.billingType).toBe("metered_api");
+    expect(onUsage).toHaveBeenCalledWith(expect.objectContaining({
+      provider: "boundless",
+      biller: "boundless",
+      billingType: "metered_api",
+    }));
+  });
 });

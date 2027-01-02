@@ -9,11 +9,11 @@ export const test = base.extend<{ toolProvider: Awaited<ReturnType<typeof startR
   settings: [async ({ request }, use) => {
     const previous = await json(await request.get("/api/instance/settings/experimental"));
     try {
-      await json(await request.patch("/api/instance/settings/experimental", { data: { enableBetaSkills: true, enableChatConnectors: true } }));
+      await json(await request.patch("/api/instance/settings/experimental", { data: { enableBetaSkills: true, enableChatConnectors: true, enableTelegramBot: true } }));
       await use();
     } finally {
       await json(await request.patch("/api/instance/settings/experimental", { data: {
-        enableBetaSkills: previous.enableBetaSkills, enableChatConnectors: previous.enableChatConnectors,
+        enableBetaSkills: previous.enableBetaSkills, enableChatConnectors: previous.enableChatConnectors, enableTelegramBot: previous.enableTelegramBot,
       } }));
     }
   }, { auto: true }],

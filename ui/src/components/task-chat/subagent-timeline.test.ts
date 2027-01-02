@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import type { HeartbeatRunEvent } from "@paperclipai/shared";
 import { nativeRunEventsToTranscript } from "../transcript/native-run-events";
 import type { TranscriptEntry } from "@/adapters";
-import { buildTurnTimelineRows, paperclipRunnerTimelineItems, transcriptToTaskChatItems } from "./transcript-adapter";
-import type { TaskChatSubagentGroupItem } from "./task-chat-model";
+import { buildTurnTimelineRows, paperclipRunnerTimelineItems, settledRunChildren, splitTranscriptAtAnchors, transcriptToTaskChatItems } from "./transcript-adapter";
+import type { TaskChatSubagentGroupItem, TaskChatWorkflowItem } from "./task-chat-model";
 
 const RUN_ID = "10000000-0000-4000-8000-000000000001";
 
@@ -146,5 +146,110 @@ describe("subagent timeline rows", () => {
     ], false);
     const group = timeline[0] as TaskChatSubagentGroupItem;
     expect(group.subagents[0]).toMatchObject({ status: "completed", result: "Look for tests\nDuration: 1200 ms" });
+  });
+
+  it("preserves prior non-null child role, model, summary, prompt, and result when later delegation snapshots omit them", () => {
+    const timeline = rows([
+      delegation(1, "toolu_keep", "running", {
+        role: "Explore",
+        model: "claude-haiku-5-5",
+        summary: "Trace retry path",
+        prompt: "Find every retry.",
+      }),
+      delegation(2, "toolu_keep", "completed", {
+        role: null,
+        model: null,
+        summary: null,
+        prompt: null,
+        result: "Retries create a new row.",
+      }),
+    ], false);
+    const group = timeline[0] as TaskChatSubagentGroupItem;
+    expect(group.subagents[0]).toMatchObject({
+      agentType: "Explore",
+      model: "claude-haiku-5-5",
+      description: "Trace retry path",
+      prompt: "Find every retry.",
+      status: "completed",
+      result: "Retries create a new row.",
+    });
+
+    // Also preserves fields across a single-child delegation even if childId changes on completion.
+    const singleFallback = rows([
+      delegation(1, "cursor_task_1", "running", {
+        childId: "cursor_task_1",
+        role: "research",
+        model: "composer-2",
+        summary: "Read alpha.txt",
+        prompt: "Read alpha.txt and report the code.",
+      }),
+      delegation(2, "cursor_task_1", "completed", {
+        childId: "cursor_agent_alt_id",
+        role: null,
+        model: null,
+        summary: "Read alpha.txt",
+        prompt: null,
+        activitySummary: "Duration: 1200 ms",
+        result: null,
+      }),
+    ], false);
+    const singleGroup = singleFallback[0] as TaskChatSubagentGroupItem;
+    expect(singleGroup.subagents[0]).toMatchObject({
+      agentType: "research",
+      model: "composer-2",
+      description: "Read alpha.txt",
+      prompt: "Read alpha.txt and report the code.",
+      status: "completed",
+      result: "Duration: 1200 ms",
+    });
+  });
+});
+
+describe("workflow timeline rows", () => {
+  const agent = (index: number, status: string, extra: Record<string, unknown> = {}) => ({
+    childId: `wf-agent-${index}`, role: null, model: "claude-sonnet-5", status, summary: `agent-${index}`, activitySummary: null,
+    workflowAgent: { phase: 1, startedAtMs: 1_000, durationMs: null, totalTokens: 10, toolCalls: 2 }, ...extra,
+  });
+  const workflow = (seq: number, status: string, children: unknown[], total = children.length) =>
+    event(seq, status === "running" ? "delegation.updated" : "delegation.completed", {
+      schema: "paperclip.delegation.v1", delegationId: "toolu_wf", action: "spawn", status, children,
+      workflow: { name: "review-changes", description: "Review the change", startedAtMs: 1_000,
+        phases: [{ index: 1, title: "Build", total, done: 0 }], agents: { total, running: 1, completed: 0, failed: 0 },
+        totalTokens: 10, toolCalls: 2 },
+    });
+  const turnCompleted = event(4, "turn.completed", { status: "completed", error: null, awaitingProviderTurn: true });
+  const cards = (events: HeartbeatRunEvent[], running: boolean) =>
+    rows(events, running).filter((row): row is TaskChatWorkflowItem => row.kind === "workflow");
+
+  it("replaces the launching tool row with one card that keeps updating after its turn", () => {
+    const events = [tool(1, "toolu_wf", false), workflow(2, "running", []), tool(3, "toolu_wf", true), turnCompleted,
+      workflow(5, "running", [agent(1, "completed"), agent(2, "running", { activitySummary: "Bash: pnpm test" }), agent(3, "waiting")], 70)];
+    const timeline = rows(events, true);
+    expect(timeline.map((row) => row.kind)).toEqual(["workflow"]);
+    expect(timeline[0]).toMatchObject({ name: "review-changes", status: "running", counts: { total: 70 }, finishedAtMs: null });
+    expect(cards(events, true)[0]!.agents.map(({ label, status, activity }) => [label, status, activity])).toEqual([
+      ["agent-1", "completed", undefined], ["agent-2", "running", "Bash: pnpm test"], ["agent-3", "queued", undefined]]);
+  });
+
+  it("shows a workflow its run cut off as stopped, never as still running", () => {
+    const [card] = cards([workflow(1, "running", [agent(1, "running"), agent(2, "waiting"), agent(3, "completed")])], false);
+    expect(card!.status).toBe("cancelled");
+    expect(card!.agents.map((row) => row.status)).toEqual(["cancelled", "cancelled", "completed"]);
+  });
+
+  it("draws a card for a workflow that never reported an agent", () => {
+    const [card] = cards([workflow(1, "completed", [])], false);
+    expect(card).toMatchObject({ status: "completed", agents: [] });
+  });
+
+  it("keeps one card, in the latest part of a steered turn that reported it", () => {
+    const at = (ts: number, status: string) => ({ kind: "provider_activity", ts: new Date(ts).toISOString(), family: "delegation",
+      eventType: "delegation.updated", status, title: "Workflow", summary: "", payload: { delegationId: "toolu_wf", status, children: [],
+        workflow: { name: "review-changes", phases: [], agents: {} } } }) as TranscriptEntry;
+    const parts = (entries: TranscriptEntry[], live: boolean) => splitTranscriptAtAnchors(entries, 1_000, [5_000]).map((segment) =>
+      settledRunChildren(transcriptToTaskChatItems(segment.entries, { runId: RUN_ID, running: false }), live)
+        .flatMap((row) => row.kind === "workflow" ? [row.status] : []));
+    expect(parts([at(2_000, "running")], true)).toEqual([["running"], []]);
+    expect(parts([at(2_000, "running"), at(6_000, "completed")], false)).toEqual([[], ["completed"]]);
   });
 });

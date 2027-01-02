@@ -53,6 +53,8 @@ Client resolution order:
 
 - Set `oauthClientRegistration: "dcr"` when live evidence proves CIMD fails while DCR works (requires `dcr` in `ownershipModes`).
 - Record probed redirect-URI rules in `redirectConstraints` (e.g., `https-or-loopback-http`).
+- **Prefer MCP auth/device codes over redirect URLs** whenever the provider supports them — code-copy flows avoid HTTPS and public callback-URI plumbing on local and self-hosted installs.
+- **Never combine `"customer"` and `"dcr"` in `ownershipModes` without a pinned `defaults.tokenEndpoint`** (enforced by `server/src/services/tool-access/oauth/client-settings.test.ts`).
 - **DCR needs neither Paperclip ID nor Paperclip Connect.** Each instance registers its own public client (`token_endpoint_auth_method: "none"` + PKCE S256) and uses its own `/api/tools/oauth/callback`. Cloud and self-hosted use the exact same path.
 
 ## Files You Normally Touch
@@ -75,6 +77,7 @@ packages/shared/src/app-definitions.test.ts       # manifest/provider assertions
 - Prefer a write/draft-capable method as default; put read-only switches under **Advanced**.
 - Use `grantKinds: ["user"]` for providers that only support personal delegated identity or private personal data (e.g., personal meeting notes, email).
 - Use `setupPrerequisite` for steps required before consent (preview enrollment, public storefront); put plan/admin caveats in `warnings` and `guidanceMd`.
+- Keep `guidanceMd` aligned with `recommendedDefaultsForApp` and `reviewedTools.quarantineNewEntries: true`: reviewed tools start Allowed by default, while newly discovered unlisted tools are quarantined for review — never describe reviewed tools as defaulting to "Ask first" unless the method actually sets Ask-first defaults.
 - Use `defaults.toolArgumentDefaults` only for required, provider-documented protocol metadata that Paperclip owns (hidden from agent/Test schemas and authoritative on collision).
 
 ## Minimal Method Recipes

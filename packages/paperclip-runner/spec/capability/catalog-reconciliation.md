@@ -23,15 +23,15 @@ catalog's presentation set drifts from the canonical surface.
 
 | Catalog | Module | Count | Descriptor | Consumers |
 | --- | --- | --- | --- | --- |
-| Scenario / eval | `src/tools/` | 37 (14 always + 23 optional) | Rich: placement (`disposition`), `sideEffectClass`, `idempotency`, `redaction`, `mockCommandMapping` | `src/scenarios/*`, `src/conformance/*`; package-root default export |
-| Live runtime | `src/semantic-tools/` | 28 (13 always + 15 optional) | Live: `exposure`, `allowedModes`, `disabledByDefault`, provider input/output schemas; runtime dispatcher + policy + redaction | `src/live/*` (live Codex), `src/issue-thread/*`, generated `semantic-tool-contracts.json`; package-root `acceptedCapabilitySemanticTools` |
+| Scenario / eval | `src/tools/` | 38 (14 always + 24 optional) | Rich: placement (`disposition`), `sideEffectClass`, `idempotency`, `redaction`, `mockCommandMapping` | `src/scenarios/*`, `src/conformance/*`; package-root default export |
+| Live runtime | `src/semantic-tools/` | 64 (18 always + 46 optional) | Live: `exposure`, `allowedModes`, `disabledByDefault`, provider input/output schemas; runtime dispatcher + policy + redaction | `src/live/*` (live Codex), `src/issue-thread/*`, generated `semantic-tool-contracts.json`; package-root `acceptedCapabilitySemanticTools` |
 
-Reconciled op-set relationship (pinned by the drift test):
+Reconciled op-set relationship (pinned by `src/catalog/reconciliation.test.ts`):
 
-- **24 shared** operation ids.
-- **13 scenario-only:** `administer_company`, `export_company`, `inspect_operation_result`, `list_cases`, `list_company_skills`, `list_goals`, `list_projects`, `list_routines`, `list_secret_metadata`, `manage_routine`, `read_secret_value`, `sync_company_skills`, `upsert_case`.
-- **4 live-only:** `get_agent`, `get_approval`, `get_approval_context`, `schedule_wake`.
-- **Union = 41 operations.**
+- **29 shared** operation ids.
+- **9 scenario-only:** `administer_company`, `export_company`, `inspect_operation_result`, `list_company_skills`, `list_goals`, `list_secret_metadata`, `manage_routine`, `read_secret_value`, `sync_company_skills`.
+- **35 live-only:** see `summary.liveOnly` in `src/catalog/reconciliation.test.ts`.
+- **Union = 73 operations.**
 
 ## Canonical authority decision
 

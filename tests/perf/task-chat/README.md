@@ -6,7 +6,9 @@ Run from the repository root:
 pnpm exec playwright test --config tests/perf/task-chat/playwright.config.ts
 ```
 
-The test starts an isolated Vite server on port 4197. It needs no database,
+The reply layout regression advances the same wrapped reply from streaming text to a final response, a completed run, and a saved comment. It compares the position and width of each line and the scroll height in chat and task layouts at 390px and 1280px. Run it alone by adding `reply-layout.spec.ts` to the command above.
+
+The scrollback test starts an isolated Vite server on port 4197. It needs no database,
 credentials, or running agents. It renders the real `TaskChatThreadView`, bubbles,
 markdown, run folds, and scroller with 200 long responses and 4,000 historical
 tool entries. A synthetic live tail updates ten times per second. A second case

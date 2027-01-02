@@ -1,0 +1,88 @@
+{
+  "schemaVersion": 1,
+  "slug": "loops",
+  "name": "Loops",
+  "description": "Connect Loops to inspect mailing lists, contact properties, transactional templates, contacts, and trigger email events.",
+  "categories": [
+    "communication",
+    "developer"
+  ],
+  "branding": {
+    "logoUrl": "/brands/apps/loops.png"
+  },
+  "urlPatterns": [
+    "https://app.loops.so/*",
+    "https://loops.so/*"
+  ],
+  "docsUrl": "https://loops.so/docs/api-reference/intro",
+  "tags": [
+    "email",
+    "marketing",
+    "transactional",
+    "contacts",
+    "events",
+    "rest"
+  ],
+  "agentInstructions": {
+    "id": "loops-default-v1",
+    "version": 1,
+    "title": "Loops agent instructions",
+    "text": "Before creating or updating a Loops contact or sending a Loops event, inspect existing mailing lists (`loops_list_mailing_lists`), contact properties (`loops_list_contact_properties`), or the target contact (`loops_find_contact`) first. When calling `loops_send_event`, pass a stable `idempotencyKey` whenever available so retries cannot trigger duplicate email sequences. If a write call returns an error or `loops_outcome_unknown`, verify the contact state with `loops_find_contact` before retrying."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://loops.so/docs/api-reference/intro",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "loops_test_api_key",
+      "loops_list_mailing_lists",
+      "loops_list_contact_properties",
+      "loops_list_transactional_emails",
+      "loops_find_contact"
+    ],
+    "write": [
+      "loops_create_contact",
+      "loops_update_contact",
+      "loops_send_event"
+    ],
+    "destructive": []
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "API Key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Loops with a vaulted API key over Paperclip's reviewed Loops REST v1 adapter.",
+      "defaults": {
+        "serverUrl": "https://app.loops.so/api/v1"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Loops API Key",
+          "type": "password",
+          "secret": true,
+          "required": true,
+          "placeholder": "Paste your Loops API key",
+          "helperMd": "Create a Loops API key in Settings → API (https://app.loops.so/settings?page=api). The API key grants workspace-level access to contacts, mailing lists, transactional templates, and events; Paperclip cannot narrow or expand its provider permissions."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "guidanceMd": "Create an API key in [Loops Settings → API](https://app.loops.so/settings?page=api) and paste it below. Paperclip stores the key in the encrypted vault and sends it as an `Authorization: Bearer` header to `https://app.loops.so/api/v1`.",
+      "consoleLinks": {
+        "docs": "https://loops.so/docs/api-reference/intro",
+        "keys": "https://app.loops.so/settings?page=api"
+      },
+      "riskTier": "S4"
+    }
+  ]
+}

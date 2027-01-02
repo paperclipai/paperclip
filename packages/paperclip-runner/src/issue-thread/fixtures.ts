@@ -58,7 +58,7 @@ export const CAPABILITY_DEFAULT_FIXTURE_PROFILE = "hb-baseline";
 
 const FIXTURE_CLOCK = "2026-08-09T09:00:00.000Z";
 const AGENT = "Mock Engineer";
-const BOARD_USER = "You (board user)";
+const BOARD_USER = "You";
 
 function at(minute: number, second = 0): string {
   const stamp = new Date(Date.UTC(2026, 7, 9, 9, minute, second));
@@ -94,7 +94,7 @@ function baseEvidence(): CapabilityEvidenceModel {
             operationId: "request_human_input",
             disposition: "always_agent_tool",
             grant: null,
-            description: "Open a typed interaction for the board user.",
+            description: "Open a typed interaction for the user.",
           },
           {
             operationId: "register_deliverable",

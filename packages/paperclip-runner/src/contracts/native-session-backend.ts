@@ -68,6 +68,8 @@ export interface PersistedNativeSession {
     | "allow_replacement_after_resume_failure";
   cursor?: string | null;
   semanticResult?: PrpStructuredRunResult | null;
+  /** Disambiguates a repeat accepted in an active turn from an earlier terminal. */
+  activeSemanticTurnId?: string;
   terminal?: PrpTerminalState | null;
   activeTurnId?: string | null;
   terminalTurns?: PersistedHarnessTurnTerminal[];
@@ -78,6 +80,8 @@ export interface PersistedNativeSession {
   /** At-most-once marker for resultless disposition repair or restart continuation. */
   dispositionOnlyRecoveryConsumed?: boolean;
   dispositionOnlyRecoveryTurnId?: string | null;
+  dispositionRecoveryTurnId?: string | null;
+  dispositionRecoveryRunId?: string | null;
   pendingRuntimeRequests?: HarnessRuntimeRequest[];
   goal?: HarnessThreadGoal | null;
   lineage?: HarnessThreadLineageEntry[];
@@ -88,6 +92,7 @@ export interface NativeSessionRecoveryResult {
   recovered: boolean;
   session?: NativeSession;
   reason?: string;
+  cause?: unknown;
   failureClass?: HarnessSessionRecoveryResult["failureClass"];
   resumeStateUnavailable?: HarnessSessionRecoveryResult["resumeStateUnavailable"];
   runnerExitConfirmed?: HarnessSessionRecoveryResult["runnerExitConfirmed"];
@@ -179,6 +184,7 @@ export class NativeSessionCloseUnrecoverableError extends Error {
     readonly settlement?: Record<string, unknown>,
     /** Exact durable results exist for every admitted Core tool callback. */
     readonly semanticToolsSettled = false,
+    readonly recheckLocalRunnerStopped?: () => Promise<boolean>,
   ) {
     super(
       "provider_transport_failed: runner did not durably suspend before checkpoint",
@@ -254,6 +260,8 @@ export interface NativeSession {
     message: NativeUserMessage;
     /** Set by orchestration only after successful provider-session recovery. */
     continuation?: true;
+    /** Set by orchestration only for the one-shot in-session disposition-only recovery turn. */
+    dispositionOnlyRecovery?: true;
     requestedCollaborationMode?: "default" | "plan";
     /** OpenCode/OpenRouter only. Applies to this turn, never subsequent turns. */
     reasoningMode?: "default" | "disabled";
@@ -315,9 +323,15 @@ export interface NativeSession {
     turnId: string | null;
   } | null>;
   usage?(): Promise<Record<string, unknown> | null>;
+  /** Synchronously check latched integrity at completion admission. False requires the normal snapshot probe. */
+  checkProtocolIntegrityIfIdle?(): boolean;
   snapshot(
     options?: NativeSessionSnapshotOptions,
   ): Promise<PersistedNativeSession>;
+  recoverySnapshot?(saved: PersistedNativeSession): Promise<{
+    checkpoint: PersistedNativeSession;
+    settledResultTurnId: string | null;
+  }>;
   /**
    * Idempotently stop provider work and release every pending `events().next()`
    * before this promise resolves. Implementations must settle every promise
@@ -352,8 +366,8 @@ export interface NativeSessionBackend {
  * run cannot succeed. */
 export class NativeProviderStateIncompatibleError extends Error {
   readonly code = "native_provider_state_incompatible";
-  constructor(reason: string) {
-    super(`native_session_recovery_failed: ${reason}`);
+  constructor(reason: string, options?: ErrorOptions) {
+    super(`native_session_recovery_failed: ${reason}`, options);
     this.name = "NativeProviderStateIncompatibleError";
   }
 }
@@ -363,8 +377,8 @@ export class NativeProviderStateIncompatibleError extends Error {
  * the run stops for an operator and the saved state stays intact. */
 export class NativeProviderSideEffectPendingError extends Error {
   readonly code = "native_provider_side_effect_pending";
-  constructor(reason: string) {
-    super(`native_session_recovery_failed: ${reason}`);
+  constructor(reason: string, options?: ErrorOptions) {
+    super(`native_session_recovery_failed: ${reason}`, options);
     this.name = "NativeProviderSideEffectPendingError";
   }
 }
@@ -386,5 +400,23 @@ export class NativeProviderTerminalFailure extends Error {
     super(message);
     this.name = "NativeProviderTerminalFailure";
     if (providerFailure) Object.defineProperty(this, "providerFailure", { value: providerFailure, enumerable: false });
+  }
+}
+
+export class NativeFinalizationMissingError extends Error {
+  readonly code = "native_finalization_missing";
+  readonly terminalEventType: string;
+  readonly dispositionRecoveryAttempted: boolean;
+  constructor(
+    input: {
+      terminalEventType: string;
+      dispositionRecoveryAttempted: boolean;
+    },
+    message = "native_finalization_missing: session returned no semantic result",
+  ) {
+    super(message);
+    this.name = "NativeFinalizationMissingError";
+    this.terminalEventType = input.terminalEventType;
+    this.dispositionRecoveryAttempted = input.dispositionRecoveryAttempted;
   }
 }

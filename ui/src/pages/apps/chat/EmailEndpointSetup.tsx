@@ -6,7 +6,7 @@ import { AgentMailCredentialField } from "@/features/connections/AgentMailCreden
 import { AgentMailApiKeyField } from "@/features/connections/AgentMailApiKeyField";
 import { useEmailAddressCheck } from "@/features/connections/useEmailAddressCheck";
 import { ChatSetupNavigation } from "@/components/chat/ChatSetupNavigation";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
@@ -46,6 +46,7 @@ import {
   lowTrustBoundaryHasScope,
 } from "@/lib/trust-policy-ui";
 import { queryKeys } from "@/lib/queryKeys";
+import { toolConnectionsQuery } from "@/lib/tools-queries";
 import type {
   AgentPermissions,
   EmailEndpointSummary,
@@ -141,6 +142,26 @@ function EmailEndpointSetupForm({ companyId }: { companyId: string }) {
   const boundaryIssues = useQuery({ queryKey: ["email-boundary-issues", companyId],
     queryFn: () => issuesApi.list(companyId), enabled: !!companyId && trustOpen });
   const boundaryIssuesView = useQueryView(boundaryIssues);
+  const boundaryProjectCandidates = useMemo(
+    () =>
+      (projects.data ?? []).map((p) => ({
+        id: p.id,
+        label: p.name,
+        description: p.description,
+        icon: p.icon,
+        color: p.color,
+        visibility: p.visibility,
+      })),
+    [projects.data],
+  );
+  const boundaryIssueCandidates = useMemo(
+    () =>
+      (boundaryIssues.data ?? []).map((issue) => ({
+        id: issue.id,
+        label: `${issue.identifier} · ${issue.title}`,
+      })),
+    [boundaryIssues.data],
+  );
   const chosen = agents.data?.find(a => a.id === agentId);
   const lowTrust = getTrustPreset(chosen?.permissions) === "low_trust_review";
   const scoped = lowTrustBoundaryHasScope(getLowTrustBoundary(chosen?.permissions));
@@ -470,15 +491,10 @@ function EmailEndpointSetupForm({ companyId }: { companyId: string }) {
             permissions={permissions}
             onChange={setPermissions}
             companyId={companyId}
-            projectCandidates={(projects.data ?? []).map((p) => ({
-              id: p.id,
-              label: p.name,
-            }))}
-            issueCandidates={(boundaryIssues.data ?? []).map((issue) => ({
-              id: issue.id,
-              label: `${issue.identifier} · ${issue.title}`,
-            }))}
+            projectCandidates={boundaryProjectCandidates}
+            issueCandidates={boundaryIssueCandidates}
             allowSingleIssue={false}
+            projectPickerModal
             candidatesLoading={projects.isPending || boundaryIssues.isPending
               || projectsView.kind === "reconnecting" || boundaryIssuesView.kind === "reconnecting"}
           />
@@ -535,10 +551,7 @@ export function EmailConnectionInboxes({
     refetchInterval: 10_000,
   });
   const view = useQueryView(query);
-  const connections = useQuery({
-    queryKey: queryKeys.tools.connections(companyId),
-    queryFn: () => toolsApi.listConnections(companyId),
-  });
+  const connections = useQuery(toolConnectionsQuery(companyId));
   const children = new Set(
     connections.data?.connections
       .filter((c) => c.config?.credentialConnectionId === connectionId)
