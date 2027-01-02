@@ -54,3 +54,14 @@ export function writeExecutionControl<T>(
     return write(transaction as unknown as Db);
   });
 }
+
+export async function writeExecutionControlBestEffort(
+  write: () => PromiseLike<unknown>,
+  onError: (error: unknown) => void,
+): Promise<void> {
+  try {
+    await write();
+  } catch (error) {
+    onError(error);
+  }
+}
