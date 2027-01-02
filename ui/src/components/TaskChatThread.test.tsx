@@ -2947,10 +2947,104 @@ describe("TaskChatThread runtime transcript selection", () => {
       expect(send).toHaveBeenCalledOnce();
     });
 
+    it("reviews and offers exactly the original queued Muse chat message", async () => {
+      const { props, agent, selection, read, send, button } = setup();
+      const chatMessage = "Check the original totals.\n\nKeep <b>this</b> as plain text.";
+      const chatSelection = { ...selection, expectedChat: { commentId: "original-message", digest: "a".repeat(64) } };
+      const target = { taskTitle: "Client chat", taskIdentifier: "PC-1", selection: chatSelection, chatMessage };
+      read.mockResolvedValue(target);
+      const { issueId: _omittedIssueId, ...projectedRun } = props.activeRun;
+      const chat = { ...props, conversationMode: true, issueStatus: "in_progress", activeRun: null, liveRuns: [projectedRun] };
+      renderThread(chat);
+      await vi.waitFor(() => expect(button("Offer message in Muse")).toBeDefined());
+      expect(read).toHaveBeenCalledWith(agent.companyId, agent.id, selection.issueId, selection.runId, expect.any(AbortSignal));
+      expect(container.textContent).not.toContain(chatMessage);
+
+      act(() => button("Offer message in Muse")!.click());
+      const dialog = document.querySelector('[role="dialog"]');
+      expect(dialog?.querySelector("blockquote.ph-mask.ph-sensitive")?.textContent).toBe(chatMessage);
+      expect(dialog?.querySelector("blockquote b")).toBeNull();
+      expect(dialog?.textContent).toContain("Don’t resend this message.");
+      expect(send).not.toHaveBeenCalled();
+      act(() => button("Cancel")!.click());
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expect(send).not.toHaveBeenCalled();
+
+      act(() => button("Offer message in Muse")!.click());
+      const confirm = button("Offer message")!;
+      await act(async () => { confirm.click(); confirm.click(); });
+      await vi.waitFor(() => expect(container.textContent).toContain("Offer requested"));
+      expect(send).toHaveBeenCalledExactlyOnceWith(agent.companyId, agent.id, { ...chatSelection, confirm: true }, expect.any(AbortSignal));
+      expect(props.onAdd).not.toHaveBeenCalled();
+      expect(container.textContent).not.toContain("pickup --brief");
+
+      const offered = { ...projectedRun, status: "running", startedAt: new Date().toISOString(),
+        execution: { ...projectedRun.execution, phase: "waiting_for_provider" as const, museDetectorOverdue: undefined } };
+      renderThread({ ...chat, liveRuns: [offered] });
+      expect(container.textContent).toContain("for a request or safety notice.");
+      expect(container.textContent).toContain("pickup --brief");
+      expect(container.textContent).toContain("review this message before accepting");
+      renderThread({ ...chat, liveRuns: [offered], stopPending: true });
+      expect(container.textContent).not.toContain("pickup --brief");
+    });
+
+    it.each(["task receipt", "missing review text", "missing association", "other run", "other issue"] as const)(
+      "does not offer a queued Muse chat with %s",
+      async (scope) => {
+        const { props, selection, read, button, send } = setup();
+        const expectedChat = { commentId: "original-message", digest: "a".repeat(64) };
+        const target = {
+          taskTitle: "Client chat", taskIdentifier: "PC-1",
+          selection: {
+            ...selection,
+            expectedChat: scope === "missing association" || scope === "task receipt" ? undefined : expectedChat,
+            runId: scope === "other run" ? "other" : selection.runId,
+            issueId: scope === "other issue" ? "other" : selection.issueId,
+          },
+          chatMessage: scope === "missing review text" || scope === "task receipt" ? undefined : "Original message",
+        };
+        read.mockResolvedValue(target);
+        renderThread({ ...props, conversationMode: true });
+        await vi.waitFor(() => {
+          expect(read).toHaveBeenCalledOnce();
+          expect(queryClient.isFetching({ queryKey: ["muse-run-pickup"] })).toBe(0);
+        });
+        expect(button("Offer message in Muse")).toBeUndefined();
+        expect(button("Offer task in Muse")).toBeUndefined();
+        expect(send).not.toHaveBeenCalled();
+      },
+    );
+
+    it("removes Muse chat confirmation if the run names another issue or the viewer changes", async () => {
+      const { props, selection, read, button, send, session } = setup();
+      const chat = { ...props, conversationMode: true };
+      const target = {
+        taskTitle: "Client chat", taskIdentifier: "PC-1", chatMessage: "Original private text",
+        selection: { ...selection, expectedChat: { commentId: "original-message", digest: "a".repeat(64) } },
+      };
+      read.mockResolvedValue(target);
+      renderThread(chat);
+      await vi.waitFor(() => expect(button("Offer message in Muse")).toBeDefined());
+      act(() => button("Offer message in Muse")!.click());
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain(target.chatMessage);
+      renderThread({ ...chat, activeRun: null, liveRuns: [{ ...chat.activeRun, issueId: "another-issue" }] });
+      expect(button("Offer message in Muse")).toBeUndefined();
+      expect(document.body.textContent).not.toContain(target.chatMessage);
+      expect(read).toHaveBeenCalledOnce();
+
+      renderThread(chat);
+      await vi.waitFor(() => expect(button("Offer message in Muse")).toBeDefined());
+      act(() => button("Offer message in Muse")!.click());
+      session.mockReturnValue({ userId: "other", current: true, settled: true, failed: false, updatedAt: 2, bootstrap: undefined });
+      renderThread(chat);
+      expect(document.body.textContent).not.toContain(target.chatMessage);
+      expect(button("Offer message in Muse")).toBeUndefined();
+      expect(send).not.toHaveBeenCalled();
+    });
+
     it("skips other queues and removes confirmation when the account or selection changes", async () => {
       const { props, session, read, send, button, review } = setup();
       const run = props.activeRun;
-      renderThread({ ...props, conversationMode: true });
       renderThread({ ...props, stopPending: true });
       renderThread({ ...props, activeRun: { ...run, issueId: "other" } });
       renderThread({ ...props, activeRun: { ...run, execution: { ...run.execution, museDetectorOverdue: undefined } } });

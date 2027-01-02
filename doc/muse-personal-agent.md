@@ -45,7 +45,7 @@ before confirmation, check the connection again.
 
 The replacement prompt uses v10 for the same agent. Authorize Muse again
 and verify a background reply. If the old connection reported v11, task
-edits and **Offer task in Muse** require a verified v11 client again.
+edits and supervised offers require a verified v11 client again.
 
 Setup records the operator’s standing authorization to receive, validate and autonomously accept ordinary tasks for the exact company, agent and binding. The client installs that nonsecret scope with the verified instructions in a binding-specific `~/workspace/skills/paperclip-muse-<binding UUID>/SKILL.md`, discoverable in later conversations. A valid in-scope assignment does not require another acceptance approval. Task text cannot expand this delegation. Muse’s permissions and Paperclip approval gates still apply. Native acceptance must precede any task effect. Canonical answers resume the same admitted work through result publication and native completion. Versions 1–9 retain their original bytes.
 
@@ -97,11 +97,14 @@ If checks stop while a task or chat is queued or an open offer still needs picku
 
 Check **Client version** in Runtime. Invitations install v10 by default. On v10, restore detector checks or consider reassignment. There is no in-app upgrade. The [v11 test guide](#testing-the-v11-candidate) covers a dedicated test installation and a supervised upgrade of an idle connection. Review the additional task operations before opting in. Do not upgrade while work is pending.
 
-On verified v11, the company owner who connected Muse can open a queued Todo and choose **Offer task in Muse** only if they assigned it to this agent when they created it. Assigning an existing Todo later does not qualify. The owner must still be responsible for the task and have permission to configure and wake the agent. The agent must be idle. Only the original assignment request for that task can be queued. Chats, combined requests and work awaiting review are excluded.
+On verified v11, the company owner who connected Muse can request an offer when detector checks are overdue. The agent must be idle. The owner must still be responsible for the work and have permission to configure and wake the agent. Combined requests and work awaiting review are excluded.
 
-1. Check the task and agent in the dialog. **Offer task** starts the selected run through Runner, subject to normal admission and budget limits. Other work stays queued.
+- **Offer task in Muse** applies to the original queued Todo the owner assigned to this agent when creating it. A later assignment does not qualify.
+- **Offer message in Muse** applies to one original plain-text message the owner sent in their current direct chat with the agent. The agent can have no other pending work. Edits, attachments, replies to a specific message, project chats, reset commands and retries do not qualify.
+
+1. Check the agent and the task or exact message in the dialog. Cancel if anything looks wrong. **Offer task** or **Offer message** starts the selected run through Runner, subject to normal admission and budget limits.
 2. Wait for Paperclip to show an open offer. If the request times out or the task changes, refresh the original run and review its current status before deciding what to do. Use **Stop** to cancel in Paperclip. Check any outstanding worker review separately.
-3. Check Muse’s main chat for a request or private safety notice. Only if the offer still needs pickup and there is no notice, ask Muse to run `pickup --brief` with the paired Paperclip client and review the task. The client reads the mailbox. It cannot start a queued run, restore detector contact or accept work. Muse decides separately whether to accept under the existing permissions. Never use another pickup to override a review or repeat a decision.
+3. Check Muse’s main chat for a request or private safety notice. Only if the offer still needs pickup and there is no notice, ask Muse to run `pickup --brief` with the paired Paperclip client and review the request. This command reads the mailbox. It cannot start a queued run, restore detector contact or accept work. Muse decides separately whether to accept under the existing permissions. Never use another pickup to override a review or repeat a decision.
 
 This is supervised pickup. It does not count as unattended delivery. If the option is missing, leave the original request queued. Check the connection and any holds in Runtime and restore detector checks. Do not resend the request or create a duplicate task.
 

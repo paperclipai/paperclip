@@ -50,13 +50,14 @@ export const musePickupSchema = musePickupTargetSchema.extend({
   expectedRevision: z.number().int().positive(),
   expectedIssueUpdatedAt: z.iso.datetime(),
   expectedRunUpdatedAt: z.iso.datetime(),
+  expectedChat: z.object({ commentId: z.uuid(), digest: z.string().regex(/^[0-9a-f]{64}$/) }).strict().optional(),
   confirm: z.literal(true),
 });
 export type MusePickupInput = z.infer<typeof musePickupSchema>;
 export type MusePickupSelection = Omit<MusePickupInput, "confirm">;
 export type MusePickupEligibility =
   | { selection: null }
-  | { selection: MusePickupSelection; taskTitle: string; taskIdentifier: string | null };
+  | { selection: MusePickupSelection; taskTitle: string; taskIdentifier: string | null; chatMessage?: string };
 export type MusePickupReceipt = { runId: string; status: "submitted" };
 
 /** Muse may copy a registered wrapper to a numbered sibling. Match the client's exact filename rules. */

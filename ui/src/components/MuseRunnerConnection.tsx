@@ -80,11 +80,16 @@ export function MuseConnectionDetails({ connection, agentId, pairing, busy, erro
         (taskAccessClient || b.clientVersion === "10") && (
         <div className="space-y-2 text-sm text-muted-foreground">
           {taskAccessClient
-            ? <p>
-                On v{b.clientVersion}, only the company owner who connected Muse can choose <strong>Offer task in Muse</strong> on the queued Todo.
-                They must still be responsible for it and have assigned it to this agent when they created it.
-                Later assignments, chats and combined requests don’t qualify. Muse still needs to accept.
-              </p>
+            ? <>
+                <p>
+                  On v{b.clientVersion}, only the company owner who connected Muse can choose <strong>Offer task in Muse</strong> on the queued Todo
+                  they still own and assigned to this agent when they created it. Later assignments don’t qualify.
+                </p>
+                <p>
+                  The same owner can choose <strong>Offer message in Muse</strong> for a single original text message they sent directly to this agent.
+                  Edits, attachments, resets and combined requests don’t qualify. Muse still needs to review and accept the offer.
+                </p>
+              </>
             : <p>
                 The default client v10 waits for detector checks to resume. Manual offers require verified v11.
                 There’s no in-app upgrade. See the{" "}

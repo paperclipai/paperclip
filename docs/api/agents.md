@@ -457,16 +457,16 @@ can use the optional fresh setup review. The board verifies the release and
 submits the current review with explicit confirmation. The response contains
 the private prompt. Do not persist it or retry automatically.
 
-## Offer a queued task to Muse
+## Offer a queued task or direct message to Muse
 
 ```
 GET /api/companies/{companyId}/agents/{agentId}/muse-binding/pickup?issueId={issueId}&runId={runId}
 POST /api/companies/{companyId}/agents/{agentId}/muse-binding/pickup
 ```
 
-Requires a signed-in board or tenant session for the company owner who connected Muse. Support sessions and API keys cannot use these routes. The owner needs configuration, wake and task access. This recovery option is limited to a verified v11 agent with overdue detector checks and one unclaimed assignment wake for the selected Todo.
+Requires a signed-in board or tenant session for the company owner who connected Muse. Support sessions and API keys cannot use these routes. The owner needs configuration, wake and task access. The verified v11 agent must be idle with overdue detector checks. The selection must identify the original assignment of a new Todo or the owner's single unchanged plain-text message in their current direct chat with the agent. Chat requires no other queued work. Attachments, combined requests, retries and pending reviews are ineligible.
 
-The GET returns `{ selection: null }` when the task is ineligible. Otherwise it returns `taskTitle`, `taskIdentifier` and a `selection` containing the task, run, binding, generation, revision and update timestamps. After explicit confirmation, POST the fields of that selection together with `confirm: true` in one object.
+The GET returns `{ selection: null }` for ineligible work. Otherwise it returns `taskTitle`, `taskIdentifier` and a `selection` containing the task, run, binding, generation, revision and update timestamps. For chat, show the owner the exact `chatMessage` from the response. The selection includes `expectedChat` with the comment ID and digest. Keep the message private. After explicit confirmation, POST only the fields of the unchanged selection together with `confirm: true` in one object.
 
 A `submitted` receipt identifies the existing `runId`. Runner must still offer the task and Muse must accept separately. The same confirmed selection can retrieve the receipt while access remains valid. On a conflict or an interrupted response, check the original run before requesting another offer. This action cannot restore detector health or clear a Stop review.
 

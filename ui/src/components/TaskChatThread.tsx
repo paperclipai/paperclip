@@ -3265,14 +3265,14 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
         )}
         {queuedMuseConnection && liveRun?.execution?.cause === "muse_receiver_wait" && liveRun.execution.museDetectorOverdue
           && liveRun.execution.phase === "queued" && liveRun.status === "queued" && !liveRun.startedAt
-          && !conversationMode && issueStatus === "todo" && !stoppingTail
+          && (conversationMode || issueStatus === "todo") && !stoppingTail
           && connectionStatus === "online" && companyId && issueId && currentUserId
-          && (!liveRun.issueId || liveRun.issueId === issueId) && liveRun.agentId === tailAgent.id
+          && (liveRun.issueId == null || liveRun.issueId === issueId) && liveRun.agentId === tailAgent.id
           && issueAssigneeAgentId === tailAgent.id && tailAgent.companyId === companyId && (
           <MuseRunPickup companyId={companyId} issueId={issueId} agentId={tailAgent.id}
             agentName={tailAgent.name} runId={liveRun.id} userId={currentUserId}
             agentStatus={tailAgent.status} agentUpdatedAtMs={toMs(tailAgent.updatedAt)}
-            issueUpdatedAtMs={toMs(props.issueUpdatedAt)} />
+            issueUpdatedAtMs={toMs(props.issueUpdatedAt)} conversationMode={conversationMode} />
         )}
         {externalProvider === "muse" && delayedExternalPickup && !stoppingTail && (
           <span className="text-xs text-muted-foreground">
@@ -3285,8 +3285,8 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
             {museOfferHeld ? ". To cancel this assignment, use Stop in Paperclip." : museOfferPresented
               ? " for the original request or a review notice. If the response was lost, ask Muse to inspect the original offer without accepting it. If unsure, use Stop."
               : " for a request or safety notice."}
-            {!museOfferHeld && liveRun?.execution?.cause === "muse_receiver_wait" && !conversationMode
-              && connectionStatus === "online" && <> If there’s no notice, ask Muse to run <code>pickup --brief</code> with the paired Paperclip client and review this task before accepting.</>}
+            {!museOfferHeld && liveRun?.execution?.cause === "muse_receiver_wait"
+              && connectionStatus === "online" && <> If there’s no notice, ask Muse to run <code>pickup --brief</code> with the paired Paperclip client and review this {conversationMode ? "message" : "task"} before accepting.</>}
           </span>
         )}
         {externalProvider === "openai_dot" && delayedExternalPickup && conversationMode && connectionStatus === "online"
