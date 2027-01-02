@@ -7,7 +7,7 @@ import { ProviderStopGuidance, providerStopCause } from "./ProviderStopGuidance"
 import { grokChatWait } from "./task-chat/grok-chat-wait";
 import { DotChatApprovalHint, DotRunPickup } from "./DotRunPickup";
 import { MuseRunPickup } from "./MuseRunPickup";
-import { DOT_PICKUP_HINT_GRACE_MS } from "./task-chat/useWaitingToStart";
+import { pickupHintGraceMs } from "./task-chat/useWaitingToStart";
 import { compactWorkLabel } from "./task-chat/TaskChatRunnerTimeline";
 import {
   hasIndexedVisibleRunAnswer,
@@ -3732,7 +3732,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     && (tailHasFinal || stoppingTail);
   const waitAction = dismissChatWait ? null : workingDot ? <DotChatApprovalHint /> : externalWaitAction;
   const waitActionAtMs = grokWait?.atMs;
-  const pickupGraceMs = externalProvider === "openai_dot" ? DOT_PICKUP_HINT_GRACE_MS : undefined;
+  const pickupGraceMs = pickupHintGraceMs(externalProvider);
   const tailOpeningHeaderValue = useMemo(() => {
     if (!tailOpeningId || tailHasFinal || (!tailRunId && !optimisticRunnerStartup)) return null;
     return {

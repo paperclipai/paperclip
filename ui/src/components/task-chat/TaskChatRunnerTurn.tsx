@@ -4,7 +4,7 @@ import { AgentQueueWait } from "@/components/AgentQueueWait";
 import { providerStopCause } from "@/components/ProviderStopGuidance";
 import { agentQueueWaitOf } from "@/lib/agent-queue-wait";
 import { musePickupPauseReason } from "@/lib/muse-offer";
-import { WAITING_TO_START_LABEL, useWaitingToStart } from "./useWaitingToStart";
+import { WAITING_TO_START_LABEL, WORKING_HINT_GRACE_MS, useWaitingToStart } from "./useWaitingToStart";
 import { McpAppTurnViews, mcpAppRunRefreshKey } from "@/components/mcp-app/McpAppTurnViews";
 import { ToolCallProgressRunProvider } from "./tool-call-progress";
 import { lazy, Suspense, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
@@ -244,7 +244,7 @@ export function TaskChatRunnerHeader({
   const providerDelayed = useWaitingToStart(
     (providerPickupWait && !musePickupPaused) || workingWithAction || turnWait,
     turnWait ? waitActionAtMs : workingWithAction ? props.startedAtMs : pickupStartedAtMs,
-    turnWait ? 0 : workingWithAction ? 60_000 : pickupGraceMs,
+    turnWait ? 0 : workingWithAction ? WORKING_HINT_GRACE_MS : pickupGraceMs,
   );
   const museConnectionWait = props.status === "queued"
     && (props.execution?.cause === "muse_receiver_wait" || props.execution?.cause === "muse_stop_wait");

@@ -9,6 +9,12 @@ import { useEffect, useReducer } from "react";
  */
 export const QUEUED_START_GRACE_MS = 30_000;
 export const DOT_PICKUP_HINT_GRACE_MS = 90_000;
+export const WORKING_HINT_GRACE_MS = 60_000;
+
+export function pickupHintGraceMs(provider: string | null | undefined) {
+  return provider === "openai_dot" ? DOT_PICKUP_HINT_GRACE_MS : QUEUED_START_GRACE_MS;
+}
+
 export const WAITING_TO_START_LABEL = "Waiting to start";
 
 /**
