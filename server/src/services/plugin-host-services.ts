@@ -3123,6 +3123,7 @@ export function buildHostServices(
           triggerDetail: "system",
           reason: params.reason ?? null,
           payload: { prompt: params.prompt },
+          allowRunCoalescing: false,
           contextSnapshot: {
             wakeReason: params.reason ?? null,
             paperclipAgentMessage: {
