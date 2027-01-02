@@ -379,6 +379,76 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     expect(document.querySelector('button[aria-label="Copy verification prompt"]')).toBeNull();
   });
 
+  it("completes a manual Dot invitation with one chat prompt after consent, even after reopening", async () => {
+    const { first } = mockDotPairing();
+    const experimental = { enableOpenAiDot: true };
+    await renderDialog({ experimental });
+    dotButton()!.click();
+    await flushReact();
+
+    const code = () => document.querySelector<HTMLButtonElement>('details button[aria-label="Copy pairing code"]');
+    const finish = () => document.querySelector<HTMLButtonElement>('footer button[aria-label="Copy manual setup prompt"]');
+    document.querySelector("details")!.open = true;
+    expect(code()).toBeTruthy();
+    expect(document.body.textContent).not.toContain(first.pairingCode);
+    vi.mocked(copyTextToClipboard).mockRejectedValueOnce(new Error("Clipboard denied"));
+    flushSync(() => code()!.click());
+    await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Pairing code"]')?.value).toBe(first.pairingCode));
+    expect(copyTextToClipboard).toHaveBeenCalledExactlyOnceWith(first.pairingCode);
+
+    flushSync(() => root?.unmount());
+    root = null;
+    mocks.getDotConnection.mockResolvedValue({ enabled: true, canConfigureConnection: true, agentStatus: "paused",
+      resourceUrl: "https://paperclip.example/mcp/runner",
+      binding: { id: first.bindingId, generation: 2, status: "connected", connected: true, setupVerification: "available" } });
+    const client = await renderDialog({ experimental });
+    dotButton()!.click();
+    await flushReact();
+
+    expect(code()).toBeNull();
+    expect(finish()).toBeTruthy();
+    expect(dotCopyPrompt()).toBeNull();
+    flushSync(() => finish()!.click());
+    await vi.waitFor(() => expect(copyTextToClipboard).toHaveBeenCalledTimes(2));
+    const prompt = vi.mocked(copyTextToClipboard).mock.calls[1]![0];
+    for (const value of [`bindingId=${first.bindingId}`, "generation=2", "responsibleUser.id=user-1", "keep the agent’s current",
+      "paperclip_dot_confirm_event", "paperclip_dot_set_avatar", "I also authorize checking task status",
+      "includeAssignment:true", "get any approval required", "Never schedule inbox polling"]) {
+      expect(prompt).toContain(value);
+    }
+    expect(prompt.indexOf("I also authorize checking task status")).toBeGreaterThan(prompt.indexOf("generation=2"));
+    expect(prompt.indexOf("I also authorize checking task status")).toBeLessThan(prompt.indexOf("If already ready"));
+    expect(prompt).not.toMatch(/first-code|One-use pairing code|paperclip_dot_pair|https?:/i);
+    expect(mocks.createDotInvite).toHaveBeenCalledOnce();
+    expect(mocks.pairDot).toHaveBeenCalledOnce();
+
+    mocks.getDotConnection.mockResolvedValue({ enabled: true, canConfigureConnection: true, agentStatus: "paused",
+      resourceUrl: "https://paperclip.example/mcp/runner",
+      binding: { id: "replacement", generation: 3, status: "connected", connected: true, setupVerification: "available" } });
+    await client.invalidateQueries({ queryKey: ["dot-binding", "company-1", "agent-1"] });
+    await flushReact();
+    expect(finish()).toBeNull();
+    expect(document.querySelector('footer button[aria-label="Copy verification prompt"]')).toBeTruthy();
+  });
+
+  it("does not expose an obsolete code from the manual guide when a different tab replaces the pairing", async () => {
+    const pairing = mockDotPairing();
+    await renderDialog({ experimental: { enableOpenAiDot: true } });
+    dotButton()!.click();
+    await flushReact();
+
+    document.querySelector("details")!.open = true;
+    const code = document.querySelector<HTMLButtonElement>('details button[aria-label="Copy pairing code"]');
+    expect(code).toBeTruthy();
+    pairing.setActive(pairing.next);
+    flushSync(() => code!.click());
+    await vi.waitFor(() => expect(replaceDotPrompt()).toBeTruthy());
+    expect(copyTextToClipboard).not.toHaveBeenCalled();
+    expect(document.querySelector('[aria-label="Pairing code"]')).toBeNull();
+    expect(document.body.textContent).not.toContain(pairing.first.pairingCode);
+    expect(mocks.pairDot).toHaveBeenCalledOnce();
+  });
+
   const duetSettings = { enableClaudeDuet: true, enableNativeRunner: true };
   const duetApi = "/companies/company-1/duet-invitations";
   const bindingApi = "/companies/company-1/agents/leo/duet-binding";
