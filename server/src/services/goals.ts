@@ -3,6 +3,7 @@ import type { Db } from "@paperclipai/db";
 import { goals } from "@paperclipai/db";
 import { updateGoalSchema, type UpdateGoal } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
+import { isUuidText } from "../database-id-filter.js";
 
 type GoalReader = Pick<Db, "select">;
 
@@ -34,12 +35,15 @@ export function goalService(db: Db) {
   return {
     list: (companyId: string) => db.select().from(goals).where(eq(goals.companyId, companyId)),
 
-    getById: (id: string) =>
-      db
+    // A malformed id cannot name a goal; answer "missing" before Postgres rejects the uuid cast.
+    getById: async (id: string) => {
+      if (!isUuidText(id)) return null;
+      return db
         .select()
         .from(goals)
         .where(eq(goals.id, id))
-        .then((rows) => rows[0] ?? null),
+        .then((rows) => rows[0] ?? null);
+    },
 
     getDefaultCompanyGoal: (companyId: string) => getDefaultCompanyGoal(db, companyId),
 
@@ -53,8 +57,9 @@ export function goalService(db: Db) {
           .then((rows) => rows[0]);
       }),
 
-    update: (id: string, data: UpdateGoal) =>
-      db.transaction(async (tx) => {
+    update: async (id: string, data: UpdateGoal) => {
+      if (!isUuidText(id)) return null;
+      return db.transaction(async (tx) => {
         const [existing] = await tx.select({ companyId: goals.companyId }).from(goals)
           .where(eq(goals.id, id)).for("no key update");
         if (!existing) return null;
@@ -74,13 +79,16 @@ export function goalService(db: Db) {
           .where(eq(goals.id, id))
           .returning()
           .then((rows) => rows[0] ?? null);
-      }),
+      });
+    },
 
-    remove: (id: string) =>
-      db
+    remove: async (id: string) => {
+      if (!isUuidText(id)) return null;
+      return db
         .delete(goals)
         .where(eq(goals.id, id))
         .returning()
-        .then((rows) => rows[0] ?? null),
+        .then((rows) => rows[0] ?? null);
+    },
   };
 }

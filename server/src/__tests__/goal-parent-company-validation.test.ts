@@ -6,6 +6,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { HttpError } from "../errors.js";
+import { isUuidText } from "../database-id-filter.js";
 import { getDefaultCompanyGoal, goalService } from "../services/goals.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
@@ -96,6 +97,38 @@ describeDatabase("goal parent company validation", () => {
       expect((failure as Error).message).toBe("Parent goal not found in this company");
     }
     expect(await service.list(companyId)).toMatchObject([{ id: child.id, title: "Original", parentId: null }]);
+  });
+
+  it("treats a malformed goal id as missing without querying Postgres with it", async () => {
+    const companyId = await company();
+    const service = goalService(db);
+    const goal = await service.create(companyId, { title: "Kept" });
+    for (const id of ["probe-not-a-uuid", "", `${goal.id}x`]) {
+      expect(await service.getById(id)).toBeNull();
+      expect(await service.update(id, { title: "Must not change" })).toBeNull();
+      expect(await service.remove(id)).toBeNull();
+    }
+    expect(await service.getById(goal.id.toUpperCase())).toMatchObject({ id: goal.id, title: "Kept" });
+    const compact = goal.id.replaceAll("-", "");
+    expect(await service.getById(compact)).toMatchObject({ id: goal.id });
+    expect(await service.getById(`{${goal.id}}`)).toMatchObject({ id: goal.id });
+    expect(await service.getById(compact.replace(/(.{4})(?!$)/g, "$1-"))).toMatchObject({ id: goal.id });
+  });
+
+  it("accepts exactly the uuid spellings Postgres accepts", async () => {
+    const base = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+    const compact = base.replaceAll("-", "");
+    const spellings = [
+      base, base.toUpperCase(), compact, `{${base}}`, `{${compact}}`,
+      "a0ee-bc99-9c0b-4ef8-bb6d-6bb9-bd38-0a11", "{a0eebc99-9c0b4ef8-bb6d6bb9-bd380a11}",
+      "", "probe-not-a-uuid", `${base}x`, `{${base}`, `${base}}`, `-${base}`, `${base}-`,
+      "a0eebc99--9c0b-4ef8-bb6d-6bb9bd380a11", "a0eeb-c999c0b4ef8bb6d6bb9bd380a11", `${compact}0`,
+      compact.slice(1), ` ${base}`, `${base} `, "00000000-0000-0000-0000-00000000000g",
+    ];
+    for (const value of spellings) {
+      const postgresAccepts = await db.execute(sql`select ${value}::uuid`).then(() => true, () => false);
+      expect({ value, accepted: isUuidText(value) }).toEqual({ value, accepted: postgresAccepts });
+    }
   });
 
   it("keeps a missing update target as null", async () => {
