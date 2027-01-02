@@ -32,6 +32,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "dreamdata",
   "okara",
   "spreadjam",
+  "remembrance",
   "google-sheets",
   "context7",
   "shopify",
@@ -603,7 +604,8 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
     app.slug === "lovable" ||
     app.slug === "higgsfield" ||
     app.slug === "x" ||
-    app.slug === "greptile"
+    app.slug === "greptile" ||
+    app.slug === "remembrance"
   ) {
     return {
       access: "all_agents",

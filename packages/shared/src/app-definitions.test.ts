@@ -934,6 +934,7 @@ describe("AppDefinition catalog", () => {
           app.slug === "higgsfield" ||
           app.slug === "greptile" ||
           app.slug === "x" ||
+          app.slug === "remembrance" ||
           (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
         ) {
           expect(recommendedDefaultsForApp(app, method.key)).toEqual({
@@ -1037,7 +1038,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(337);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(338);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -6908,4 +6909,32 @@ it("includes X as a hosted MCP connector with Customer OAuth and Bearer Token me
     unlisted: "write",
   });
   expect(app!.agentInstructions?.id).toBe("x-default-v1");
+});
+
+describe("Remembrance remote MCP connector", () => {
+  it("registers the public no-key method on the hosted server", () => {
+    const remembrance = getConnectableAppDefinition("remembrance");
+    expect(remembrance).toBeDefined();
+    expect(remembrance!.branding).toEqual({ logoUrl: "/brands/apps/remembrance.svg" });
+    expect(remembrance!.agentInstructions?.id).toBe("remembrance.usage");
+    expect(getAppDefinitionForUrl("https://remembrance.dev/api/mcp")?.slug).toBe("remembrance");
+    expect(remembrance!.methods.map((method) => [method.key, method.auth, method.defaults?.serverUrl])).toEqual([
+      ["mcp", "none", "https://remembrance.dev/api/mcp"],
+    ]);
+  });
+
+  it("reviews all 9 discovered tools and starts writes on Ask first", () => {
+    const remembrance = getConnectableAppDefinition("remembrance")!;
+    expect(remembrance.reviewedTools).toMatchObject({ unlisted: "write", quarantineNewEntries: true });
+    expect(remembrance.reviewedTools?.read).toEqual([
+      "query_skills", "list_skills", "get_skill", "invoke_skill",
+      "run_connection_doctor", "get_connection_status",
+    ]);
+    expect(remembrance.reviewedTools?.write).toEqual(["submit_query_feedback", "submit_feedback", "report_task_outcome"]);
+    expect(remembrance.reviewedTools?.destructive ?? []).toEqual([]);
+    expect(recommendedDefaultsForApp(remembrance, "mcp")).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: ["write", "destructive"],
+    });
+  });
 });
