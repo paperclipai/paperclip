@@ -3,7 +3,8 @@ import { notifyNativeWorkspaceFinalization, releaseNativeWorkspaceFinalization }
 import { notifyNativeStatusReassessment } from "../native-status-reassessment-notifications.js";
 import { notifyQueuedRunDispatch } from "../run-dispatch-notifications.js";
 import { notifyDeferredExecutionWork } from "../deferred-execution-notifications.js";
-import { beginRunPhase } from "../execution-preparation-timing.js";
+import { logger } from "../../middleware/logger.js";
+import { beginRunPhase, withWorkspacePhaseTracking, type ExecutionPhase } from "../execution-preparation-timing.js";
 import { logActivity } from "../activity-log.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { nativeSha256 } from "./canonical.js";
@@ -97,6 +98,18 @@ export function nativeWorkspaceFinalizationOwnerCanUpgrade(profile: Record<strin
     && Object.keys(worker).every(key => owner.worker![key as keyof WorkspaceWorker] === worker[key as keyof WorkspaceWorker]));
 }
 
+function startFinalizationWarnings({ companyId, runId }: { companyId: string; runId: string }, phase: () => ExecutionPhase) {
+  const configured = Number(process.env.PAPERCLIP_NATIVE_WORKSPACE_FINALIZATION_WARN_INTERVAL_MS);
+  const intervalMs = Number.isInteger(configured) && configured > 0 && configured <= 2_147_483_647 ? configured : 60_000;
+  const started = performance.now();
+  return setInterval(() => {
+    try {
+      logger.warn({ companyId, runId, elapsedMs: Math.floor(performance.now() - started), phase: phase() },
+        "slow native workspace finalization");
+    } catch {}
+  }, intervalMs).unref();
+}
+
 /**
  * The advisory lock serializes controllers without holding row locks across I/O.
  * The durable receipt additionally prevents a disconnected lock session from
@@ -140,6 +153,8 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
   const claimScope = and(runScope, input.retainedRepairActionId ? undefined : or(eq(heartbeatRuns.runtimeMode, "native"), remoteLegacy));
   const owned = and(runScope, sql`${heartbeatRuns.runnerProfileJson}->${OWNER_KEY}->>'token' = ${owner.token}`);
   const runKey = nativeWorkspaceFinalizationLockKey(input.companyId, input.runId);
+  let warning: NodeJS.Timeout | undefined;
+  const active: { phase: ExecutionPhase }[] = [];
   let claimed = false;
   let actionPromise: Promise<T> | undefined;
   const finishAcquisition = beginRunPhase("execution.workspace_ownership_wait");
@@ -155,6 +170,8 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
         }),
       },
       async ({ assertHeld: assertLockHeld }) => {
+        warning = startFinalizationWarnings(input, () => active.at(-1)?.phase ??
+          (claimed ? "execution.workspace_finalize" : "execution.workspace_ownership"));
         // Reads and durable progress use the ordinary pool, not the lock connection.
         const [run] = await input.db.select({ profile: heartbeatRuns.runnerProfileJson,
           issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
@@ -352,7 +369,7 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
           inArray(issueRecoveryActions.status, ["active", "escalated"]),
         ));
         finishAcquisition();
-        actionPromise = action(ownership);
+        actionPromise = withWorkspacePhaseTracking(active, () => action(ownership));
         const value = await actionPromise;
         await ownership.assertHeld();
         return { acquired: true, value } as const;
@@ -362,6 +379,7 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
     finishAcquisition(true);
     throw error;
   } finally {
+    clearInterval(warning);
     finishAcquisition();
     // postgres.js may reject the transaction when the socket dies before the
     // callback settles. Join that callback before releasing its durable fence.

@@ -1,3 +1,5 @@
+import { logger } from "../../middleware/logger.js";
+import { measureWorkspaceSyncPhase } from "../execution-preparation-timing.js";
 import { armCrashPointForTest } from "@paperclipai/shared/crash-points";
 import { NATIVE_FINALIZATION_AUTOMATIC_BACKOFF_MS } from "./native-run-finalizer.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../delivery-work-notifications.js";
@@ -504,6 +506,56 @@ describe("native workspace finalization recovery", () => {
       return "progress saved";
     });
     expect(result).toEqual({ acquired: true, value: "progress saved" });
+  });
+
+  it.each(["success", "failure"])("warns only while the lock is held and stops after %s", async outcome => {
+    const { runId } = await seedRun({ executionWorkspaceId: randomUUID(), title: "Slow workspace export" });
+    const source = path.join(workspaceRoot, runId + ".source");
+    const target = path.join(workspaceRoot, runId + ".export");
+    await fs.writeFile(source, "export complete");
+    const scope = { db, companyId, runId };
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const key = "PAPERCLIP_NATIVE_WORKSPACE_FINALIZATION_WARN_INTERVAL_MS";
+    const previous = process.env[key];
+    process.env[key] = "1000";
+    vi.useFakeTimers({ toFake: ["performance", "setInterval", "clearInterval"] });
+    try {
+      const result = withNativeWorkspaceFinalizationOwnership(scope, async ownership => {
+        await measureWorkspaceSyncPhase("workspace.export", async () => {
+          vi.advanceTimersByTime(999);
+          expect(warn).not.toHaveBeenCalled();
+          vi.advanceTimersByTime(1);
+          expect(warn).toHaveBeenCalledExactlyOnceWith({
+            companyId, runId, elapsedMs: 1000, phase: "execution.workspace_export",
+          }, expect.any(String));
+          const contender = vi.fn();
+          expect(await withNativeWorkspaceFinalizationOwnership(scope, contender))
+            .toEqual({ acquired: false, reason: "owner_active" });
+          expect(contender).not.toHaveBeenCalled();
+        });
+        await measureWorkspaceSyncPhase("workspace.copyback", async () => {
+          vi.advanceTimersByTime(999);
+          expect(warn).toHaveBeenCalledTimes(1);
+          vi.advanceTimersByTime(1);
+          expect(warn).toHaveBeenNthCalledWith(2, {
+            companyId, runId, elapsedMs: 2000, phase: "execution.workspace_copyback",
+          }, expect.any(String));
+          await ownership.assertHeld();
+          if (outcome === "failure") throw new Error("copyback failed");
+          await fs.copyFile(source, target);
+        });
+        return fs.readFile(target, "utf8");
+      });
+      if (outcome === "failure") await expect(result).rejects.toThrow("copyback failed");
+      else await expect(result).resolves.toEqual({ acquired: true, value: "export complete" });
+      vi.advanceTimersByTime(3000);
+      expect(warn).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+      warn.mockRestore();
+    }
   });
 
   it("skips recovery while the live heartbeat owns slow copyback", async () => {

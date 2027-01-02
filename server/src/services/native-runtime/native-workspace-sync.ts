@@ -4,7 +4,7 @@ import { hasMigratedLegacyWorkspaceSource } from "../legacy-workspace-recovery-m
 import { nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyEnvironmentCleanup } from "../environment-cleanup-notifications.js";
-import { measureRunPhase } from "../execution-preparation-timing.js";
+import { measureRunPhase, measureWorkspaceSyncPhase } from "../execution-preparation-timing.js";
 import { emitStartupReuse, type StartupReuseReason } from "@paperclipai/adapter-utils/startup-reuse";
 import type { AdapterRuntimeEvent } from "@paperclipai/adapter-utils";
 import type { WorkspaceCheckpointMetrics } from "@paperclipai/adapter-utils/workspace-checkpoint";
@@ -1298,7 +1298,7 @@ export async function resumeNativeWorkspaceSync(input: {
   const runtime = await prepareRuntime({
     runId: input.runId,
     target: input.target,
-    onPhase: input.onPhase,
+    onPhase: input.onPhase ?? measureWorkspaceSyncPhase,
     onCheckpoint: input.onCheckpoint,
     workspaceLocalDir: existing.descriptor.binding.localCwd,
     mode: "adopt_remote",
@@ -1313,7 +1313,7 @@ export async function resumeNativeWorkspaceSync(input: {
     runtime,
     descriptor: existing.descriptor,
     assertOwnership: input.assertOwnership,
-    onPhase: input.onPhase,
+    onPhase: input.onPhase ?? measureWorkspaceSyncPhase,
     onCheckpoint: input.onCheckpoint,
   });
   return true;

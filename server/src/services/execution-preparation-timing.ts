@@ -147,6 +147,7 @@ export type ExecutionPhase =
   | "workspace.remote.recovery_attachments" | "workspace.remote.commit" | "workspace.remote.provision"
   | "workspace.remote.initial_save"
   | "execution.runtime" | "execution.workspace_ownership" | "execution.workspace_finalize" | "execution.workspace_restore" | "execution.workspace_commit"
+  | "execution.workspace_export" | "execution.workspace_manifest_write" | "execution.workspace_copyback"
   | "execution.workspace_ownership_wait" | "execution.realtime"
   | "execution.usage" | "execution.native_finalize"
   | "execution.plugin_dispatch" | "execution.plugin_prepare" | "execution.plugin_project_auth" | "execution.plugin_submit" | "execution.plugin_connection"
@@ -386,8 +387,17 @@ export function withRunResponsePresentationTiming<T>(runId: string, work: () => 
   return measure(runId, "task.response_presentation", work, true);
 }
 
+const workspacePhases = new AsyncLocalStorage<{ phase: ExecutionPhase }[]>();
+
+export function withWorkspacePhaseTracking<T>(active: { phase: ExecutionPhase }[], work: () => Promise<T>): Promise<T> {
+  return workspacePhases.run(active, work);
+}
+
 export function measureRunPhase<T>(phase: ExecutionPhase, work: () => T | Promise<T>, counts?: { fileCount?: number; bytes?: number }): Promise<T> {
-  return withDatabaseOperation(phase, async () => {
+  const active = workspacePhases.getStore();
+  const entry = active && phase.startsWith("execution.workspace_") ? { phase } : undefined;
+  if (entry) active?.push(entry);
+  const result = withDatabaseOperation(phase, async () => {
     const owned = ownership.getStore();
     if (!owned || owned.ended) return work();
     const count = owned.details.get(phase) ?? 0;
@@ -412,6 +422,8 @@ export function measureRunPhase<T>(phase: ExecutionPhase, work: () => T | Promis
       if (recordedRunId) recordPreparationPhase(recordedRunId, { name: phase, startedAtMs, endedAtMs: Date.now(), outcome });
     }
   });
+  if (!active || !entry) return result;
+  return result.finally(() => { active.splice(active.indexOf(entry), 1); });
 }
 
 export function beginRunPhase(phase: ExecutionPhase): (failed?: boolean) => void {
@@ -457,6 +469,9 @@ export function createRunPreparationTiming(runId: string, scope: "heartbeat.prep
 }
 
 const workspaceSyncDetailPhases = {
+  "workspace.export": "execution.workspace_export",
+  "workspace.manifest_write": "execution.workspace_manifest_write",
+  "workspace.copyback": "execution.workspace_copyback",
   "workspace.source_root": "workspace_sync.source_root",
   "workspace.repositories": "workspace_sync.repositories",
   "workspace.ignore_rules": "workspace_sync.ignore_rules",

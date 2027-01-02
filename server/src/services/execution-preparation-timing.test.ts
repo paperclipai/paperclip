@@ -1,6 +1,6 @@
 import { getActiveStepContext, runWithRuntimeParent } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { createRunPreparationTiming, measureRunPhase, recordRepositoryObjectCacheDetail, withRunExecutionTiming, withRunWorkspaceFinalizationTiming, withRunResponsePresentationTiming } from "./execution-preparation-timing.js";
+import { createRunPreparationTiming, measureRunPhase, measureWorkspaceSyncPhase, recordRepositoryObjectCacheDetail, withRunExecutionTiming, withRunWorkspaceFinalizationTiming, withRunResponsePresentationTiming } from "./execution-preparation-timing.js";
 import { ROOT_CONTEXT, trace, SpanStatusCode, type Context } from "@opentelemetry/api";
 import { createHash } from "node:crypto";
 
@@ -68,6 +68,21 @@ it.each([undefined, "", "  "])("does not consult tracing for endpoint %s", async
     warn.mockRestore();
     error.mockRestore();
   }
+});
+
+it("records workspace export, manifest and copyback under the finalization trace", async () => {
+  const phases: string[] = [];
+  handles.startActiveSpan.mockImplementation((name, _options, _context, callback) => {
+    phases.push(name);
+    return callback({ end: vi.fn() });
+  });
+  await withRunWorkspaceFinalizationTiming("run", async () => {
+    for (const phase of ["workspace.manifest_write", "workspace.export", "workspace.copyback"]) {
+      await measureWorkspaceSyncPhase(phase, async () => {});
+    }
+  });
+  expect(phases).toEqual(["task.workspace_finalization", "execution.workspace_manifest_write",
+    "execution.workspace_export", "execution.workspace_copyback"]);
 });
 
 it.each([
