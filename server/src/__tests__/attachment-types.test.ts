@@ -281,6 +281,11 @@ describe("isInlineAttachmentContentType", () => {
     expect(INLINE_ATTACHMENT_TYPES).not.toContain("image/*");
     expect(INLINE_ATTACHMENT_TYPES).not.toContain("text/html");
   });
+
+  it("rejects text/markdown because browsers cannot render it inline", () => {
+    expect(INLINE_ATTACHMENT_TYPES).not.toContain("text/markdown");
+    expect(isInlineAttachmentContentType("text/markdown")).toBe(false);
+  });
 });
 
 describe("formatAttachmentSize", () => {

@@ -45,7 +45,6 @@ export const INLINE_ATTACHMENT_TYPES: readonly string[] = [
   "image/heif-sequence",
   "application/pdf",
   "text/plain",
-  "text/markdown",
   "application/json",
   "text/csv",
   "video/mp4",
