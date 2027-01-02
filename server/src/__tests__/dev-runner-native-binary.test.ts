@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { paperclipRunnerSupportsPlatform } from "@paperclipai/shared";
 
 import {
+  buildServerChildPrerequisites,
   paperclipRunnerBinaryNeedsBuild,
   resolveNativeRunnerDevBinary,
   resolveNativeRunnerRequirement,
@@ -210,5 +211,24 @@ describe("paperclip runner native dev prerequisite", () => {
         configuredBinary: "/opt/paperclip/paperclip-runnerd",
       }),
     ).toBe(false);
+  });
+});
+
+describe("dev server child prerequisites", () => {
+  it("finishes the plugin SDK build before preparing the paperclip runner", async () => {
+    let pluginSdkBuilt = false;
+    let pluginSdkBuiltWhenRunnerPrepared: boolean | null = null;
+
+    await buildServerChildPrerequisites({
+      buildPluginSdk: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        pluginSdkBuilt = true;
+      },
+      buildPaperclipRunner: async () => {
+        pluginSdkBuiltWhenRunnerPrepared = pluginSdkBuilt;
+      },
+    });
+
+    expect(pluginSdkBuiltWhenRunnerPrepared).toBe(true);
   });
 });
