@@ -1015,6 +1015,30 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toHaveLength(3);
   });
 
+  it.each(["plugin_worker_unavailable", "environment_provider_unavailable"])(
+    "keeps a person's Retry waiting for its environment after %s spends the fast retries", async errorCode => {
+      const f = await seedTimedOutExplicitTurn();
+      const outage = { status: "failed" as const, errorCode, finishedAt: f.now,
+        resultJson: { conversationContinuation: CONVERSATION_CONTINUATION_POLICY,
+          executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+          environmentProvider: { environmentId: randomUUID(), environmentName: "Daytona" } } };
+      await db.update(heartbeatRuns).set({ ...outage, scheduledRetryReason: "transient_failure", scheduledRetryAttempt: 2 })
+        .where(eq(heartbeatRuns.id, f.parent.id));
+      const heartbeat = heartbeatService(db);
+      const waiting = await heartbeat.scheduleBoundedRetry(f.parent.id, { now: f.now });
+      expect(waiting).toMatchObject({ outcome: "scheduled", run: { scheduledRetryReason: "environment_provider_wait" } });
+      if (waiting.outcome !== "scheduled") return;
+      await expect(dispatchExplicitRetry(f, waiting.run)).resolves.toMatchObject({ interruptedRunId: f.parent.id });
+
+      // The next wait needs the same unchanged message.
+      await db.update(heartbeatRuns).set({ ...outage, startedAt: f.now }).where(eq(heartbeatRuns.id, waiting.run.id));
+      await db.update(issueComments).set({ body: "Different instructions", updatedAt: new Date(f.now.getTime() + 1000) })
+        .where(eq(issueComments.id, f.commentId));
+      expect(await heartbeat.scheduleBoundedRetry(waiting.run.id, { now: f.now }))
+        .toMatchObject({ outcome: "not_scheduled", errorCode: "continuation_user_authorization_missing" });
+    },
+  );
+
   it("keeps sub-millisecond source ordering when authorizing a timeout retry", async () => {
     const f = await seedTimedOutExplicitTurn();
     await db.execute(sql`update heartbeat_runs set created_at = ${f.now.toISOString()}::timestamptz +

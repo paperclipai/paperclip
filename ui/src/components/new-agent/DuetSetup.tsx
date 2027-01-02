@@ -23,16 +23,12 @@ interface Props {
 
 export function DuetSetup(props: Props) {
   const account = useAccountIdentity();
-  const cache = useQueryClient();
-  if (!account.current) return <div className="space-y-3 p-6">
-    <DialogTitle>Connect Claude Duet</DialogTitle>
-    <DialogDescription>{account.failed ? "Couldn’t confirm your Paperclip account." : "Checking your account…"}</DialogDescription>
-    {account.failed && <Button onClick={() => void cache.invalidateQueries({ queryKey: queryKeys.auth.session })}>Try again</Button>}
-  </div>;
-  return <DuetInvitationForm key={`${props.companyId}:${account.userId}`} {...props} userId={account.userId} />;
+  return <DuetInvitationForm key={`${props.companyId}:${account.userId}`} {...props} account={account} />;
 }
 
-function DuetInvitationForm({ companyId, companyName, userId, name, setName, onBack, onClose }: Props & { userId: string | null }) {
+/** Returning to this tab rechecks the session. Stay mounted so the recheck hides the one-use code without losing it. */
+function DuetInvitationForm({ companyId, companyName, account, name, setName, onBack, onClose }: Props & { account: ReturnType<typeof useAccountIdentity> }) {
+  const { userId } = account;
   const cache = useQueryClient();
   const formId = useId();
   // Keep the selected invitation mounted when a completed hire leaves the resumable list.
@@ -40,15 +36,15 @@ function DuetInvitationForm({ companyId, companyName, userId, name, setName, onB
   const resume = useQuery({
     queryKey: ["duet-invitation", companyId, userId],
     queryFn: ({ signal }) => duetInvitationsApi.resume(companyId, signal),
-    enabled: !invitation,
+    enabled: account.current && !invitation,
     staleTime: 0,
   });
   useEffect(() => {
     const existing = resume.data;
-    if (resume.isSuccess && resume.isFetchedAfterMount && existing) {
+    if (account.current && resume.isSuccess && resume.isFetchedAfterMount && existing) {
       setInvitation(current => current ?? { ...existing, prepareInitialCode: false });
     }
-  }, [resume.isSuccess, resume.isFetchedAfterMount, resume.data]);
+  }, [account.current, resume.isSuccess, resume.isFetchedAfterMount, resume.data]);
   const create = useMutation({
     mutationFn: () => duetInvitationsApi.create(companyId, name.trim()),
     onSuccess: result => {
@@ -56,9 +52,16 @@ function DuetInvitationForm({ companyId, companyName, userId, name, setName, onB
       void cache.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
     },
   });
-  if (invitation) return <DuetConnectionPanel companyId={companyId} userId={userId} agentId={invitation.agent.id}
+  const checking = !account.current && <div className="space-y-3 p-6">
+    <DialogTitle>Connect Claude Duet</DialogTitle>
+    <DialogDescription>{account.failed ? "Couldn’t confirm your Paperclip account." : "Checking your account…"}</DialogDescription>
+    {account.failed && <Button onClick={() => void cache.invalidateQueries({ queryKey: queryKeys.auth.session })}>Try again</Button>}
+  </div>;
+  if (invitation) return <DuetConnectionPanel companyId={companyId} userId={userId} checking={checking} agentId={invitation.agent.id}
     invite={{ agentName: invitation.agent.name, companyName, approvalId: invitation.approvalId,
       prepareInitialCode: invitation.prepareInitialCode, onClose }} />;
+
+  if (checking) return checking;
 
   const error = resume.error ?? create.error;
   const loaded = resume.isSuccess && resume.isFetchedAfterMount && !resume.data;

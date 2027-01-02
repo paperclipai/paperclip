@@ -383,6 +383,11 @@ outcome:
 | The provider threw an error with a known reason | The fixed message Core keeps for that reason | Only transient reasons tell the user to retry. |
 | The provider threw any other error | `Workspace storage provider reported a failure; retry the same workspace` | Unchanged setup failure. |
 
+A stopped environment driver worker is retried the same way while a run waits
+for its sandbox. When the fast retries are spent, the run waits for that
+environment for up to 30 minutes. It uses the same wait as an unavailable
+environment provider. Dot, Claude Duet and Muse chats keep their own retry rules.
+
 To report a reason, throw `PluginWorkspaceOperationError` from
 `onWorkspaceOperation` or `onWorkspacePrepare`, or any error with an own `workspaceFailureReason`
 property. The reason must come from `WORKSPACE_OPERATION_FAILURE_REASONS`:

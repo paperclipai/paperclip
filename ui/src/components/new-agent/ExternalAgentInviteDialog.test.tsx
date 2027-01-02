@@ -752,6 +752,50 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     expect(post).toHaveBeenCalledTimes(3);
   });
 
+  it.each([["dialog", "before"], ["dialog", "during"], ["settings", "before"], ["settings", "during"]])(
+    "keeps the Duet code in %s when the tab rechecks the same account %s pairing finishes", async (surface, timing) => {
+    const { get, post } = mockDuetPairing();
+    mocks.getExperimental.mockResolvedValue(duetSettings);
+    const client = createAppQueryClient({ connectivity: createConnectivityStore({ browserOnline: true }) });
+    client.setQueryData(queryKeys.health, { status: "ok", hiddenSettings: [] });
+    root = createRoot(host);
+    const render = () => flushSync(() => root!.render(<QueryClientProvider client={client}>
+      {surface === "settings" ? <DuetRunnerConnection companyId="company-1" agentId="leo" />
+        : <ExternalAgentInviteDialog companyId="company-1" initialPreset="claude_duet" initialDuetName={agent.name} onClose={vi.fn()} onBack={vi.fn()} />}
+    </QueryClientProvider>));
+    const password = () => document.querySelector<HTMLInputElement>('input[type="password"]');
+    const pairings = () => post.mock.calls.filter(([path]) => path === bindingApi).length;
+    let finishPairing = () => {};
+    const pair = post.getMockImplementation()!;
+    if (timing === "during") post.mockImplementation(async (path, body) => {
+      if (path === bindingApi) await new Promise<void>(resolve => { finishPairing = resolve; });
+      return pair(path, body);
+    });
+    render();
+    const start = surface === "settings" ? "Reconnect Claude Duet" : "Continue";
+    await vi.waitFor(() => expect(button(start)?.disabled).toBe(false));
+    flushSync(() => button(start)!.click());
+    if (timing === "before") await vi.waitFor(() => expect(password()?.value).toBe("first".repeat(4)));
+    else await vi.waitFor(() => expect(pairings()).toBe(1));
+
+    mocks.current = false;
+    render();
+    expect(document.body.textContent).toContain("Checking your account");
+    expect(password()).toBeNull();
+    const reads = get.mock.calls.length;
+    finishPairing();
+    await flushReact();
+    expect(password()).toBeNull();
+    expect(get.mock.calls.length).toBe(reads);
+
+    mocks.current = true;
+    render();
+    await vi.waitFor(() => expect(password()?.value).toBe("first".repeat(4)));
+    await vi.waitFor(() => expect(button("Check status")?.disabled ?? false).toBe(false));
+    expect(password()?.value).toBe("first".repeat(4));
+    expect(pairings()).toBe(1);
+  });
+
   it("stops automatic Duet renewal if a new code already looks expired", async () => {
     const { post } = mockDuetPairing(-1_000);
     await openDuet();
