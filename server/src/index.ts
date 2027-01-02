@@ -52,7 +52,7 @@ import { registerSecretProposalExpiryWork } from "./services/secret-proposal-exp
 import { registerPluginAvailabilityDelivery } from "./services/plugin-availability-delivery.js";
 import { registerCustomImageCleanupWork } from "./services/custom-image-cleanup-work.js";
 import { registerWorkspaceRecoveryWork } from "./services/workspace-recovery-work.js";
-import { registerEnvironmentCleanupWork } from "./services/environment-cleanup-work.js";
+import { registerEnvironmentCleanupWork, runEnvironmentLeaseCleanupSweep } from "./services/environment-cleanup-work.js";
 import { issueTimerService } from "./services/issue-timers.js";
 import { loginCleanupSchedule } from "./services/login-cleanup-state.js";
 import { registerLoginCleanupWork } from "./services/login-cleanup-work.js";
@@ -1682,17 +1682,37 @@ async function startServerWithDatabaseTeardown(
     inspectLease: lease => cleanupInspectionRuntime.inspectLeaseResource(lease.id),
     inspectSetup: setup => environmentCustomImages.inspectSetupResource(setup),
   });
-  const runEnvironmentLeaseCleanupSweep = async (backoffMs: number) => {
-    const result = await environmentLeaseCleanupHeartbeat.sweepPendingCleanupLeases({ backoffMs });
+  const sweepEnvironmentLeases = async (backoffMs: number) => {
+    // Recover an ended run's active lease here too, not only in residual
+    // recovery. This sweep runs during a task drain, during a database
+    // restore, and when the heartbeat scheduler is disabled. It starts no
+    // run. A worktree instance keeps its suppression.
+    const result = await runEnvironmentLeaseCleanupSweep({
+      backoffMs,
+      suppressionReason: async () => (await environmentLeaseCleanupHeartbeat.resolveSchedulingSuppression()).reason,
+      pluginsReady: () => app.locals.bundledPluginsStartup,
+      sweepOrphanedActiveLeases: opts => environmentLeaseCleanupHeartbeat.sweepOrphanedActiveLeases(opts),
+      sweepPendingCleanupLeases: opts => environmentLeaseCleanupHeartbeat.sweepPendingCleanupLeases(opts),
+      onOrphanError: () => logger.error(
+        { errorKind: "orphaned_active_lease_sweep_failed" },
+        "orphaned active environment lease sweep failed",
+      ),
+    });
+    if (result.recovered > 0) {
+      logger.info(result, "environment lease cleanup recovered orphaned active leases");
+    }
     if (result.destroyed > 0 || result.capped > 0) {
       logger.info(result, "environment lease cleanup retried sandbox teardowns");
     }
+    return result;
   };
   const startEnvironmentCleanup = async () => {
     const worker = registerEnvironmentCleanupWork(db, deliveryWork, {
-      sweepPending: runEnvironmentLeaseCleanupSweep,
+      sweepPending: sweepEnvironmentLeases,
       historical: isCloudManagedInstance() ? historicalCleanup : undefined,
-      canRun: () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped,
+      // Cleanup stops sandboxes. It starts no run, so a task drain does not
+      // stop it. A warm standby does not own the leases.
+      canRun: () => !isWarmStandby() && !heartbeatSchedulerStopped,
       minimumSpacingMs: config.heartbeatSchedulerIntervalMs,
     });
     server.on("close", worker.stop);
