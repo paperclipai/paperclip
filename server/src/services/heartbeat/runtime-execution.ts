@@ -1431,6 +1431,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               agent,
               runtime: runtimeForAdapter,
               config: runtimeConfig,
+              managedAiProviderKeyEnv: managedAiRuntime?.managedAiProviderKeyEnv,
               context: adapterContext,
               executionContinuation: executionContinuation ?? null,
               runtimeCommandSpec:

@@ -4,10 +4,12 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const mockRunTargetShellCommand = vi.hoisted(() => vi.fn());
+const mockRunProcess = vi.hoisted(() => vi.fn());
 
 vi.mock("@paperclipai/adapter-utils/execution-target", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   runAdapterExecutionTargetShellCommand: mockRunTargetShellCommand,
+  runAdapterExecutionTargetProcess: mockRunProcess,
 }));
 
 import { assertCodexCredentialsLaunchable, execute } from "./execute.js";
@@ -16,12 +18,79 @@ describe("codex managed-home auth fail-fast", () => {
   const cleanupDirs: string[] = [];
 
   afterEach(async () => {
+    mockRunProcess.mockReset();
     vi.unstubAllEnvs();
     while (cleanupDirs.length > 0) {
       const dir = cleanupDirs.pop();
       if (!dir) continue;
       await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }
+  });
+
+  async function runWithProviderKey(key: string, managed = true) {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-codex-route-"));
+    cleanupDirs.push(root);
+    vi.stubEnv("PAPERCLIP_HOME", path.join(root, "paperclip-home"));
+    vi.stubEnv("PAPERCLIP_INSTANCE_ID", "default");
+    vi.stubEnv("CODEX_HOME", path.join(root, "empty-shared-home"));
+    const home = path.join(root, "provider");
+    await fs.mkdir(home);
+    await fs.writeFile(path.join(home, "config.toml"), [
+      'model_provider = "paperclip"',
+      '[model_providers.paperclip]',
+      'name = "Paperclip connection"',
+      'base_url = "https://gateway.example/v1"',
+      'wire_api = "responses"',
+      'requires_openai_auth = false',
+      'env_key = "PAPERCLIP_AI_PROVIDER_KEY"',
+      "",
+    ].join("\n"));
+
+    return execute({
+      runId: "run-provider",
+      agent: { id: "agent-1", companyId: "company-1", name: "Codex", adapterType: "codex_local", adapterConfig: {} },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      ...(managed ? { managedAiProviderKeyEnv: "PAPERCLIP_AI_PROVIDER_KEY" } : {}),
+      config: {
+        engine: "cli",
+        command: process.execPath,
+        cwd: root,
+        paperclipRuntimeSkills: [],
+        managedAiProviderKeyEnv: "PAPERCLIP_AI_PROVIDER_KEY",
+        managedAiConnection: { method: "api_key" },
+        managedAiRouting: { protocol: "responses", auth: "bearer" },
+        env: { CODEX_HOME: home, OPENAI_API_KEY: "", PAPERCLIP_AI_PROVIDER_KEY: key },
+      },
+      context: {},
+      onLog: async () => {},
+    });
+  }
+
+  it("launches a generated skill home with the managed provider key and no OpenAI login", async () => {
+    mockRunProcess.mockResolvedValue({ exitCode: 0, timedOut: false, stdout: "", stderr: "" });
+    await runWithProviderKey("fixture-provider-key");
+    expect(mockRunProcess).toHaveBeenCalledOnce();
+    const [, , , args, { env }] = mockRunProcess.mock.calls[0]!;
+    expect(env.PAPERCLIP_AI_PROVIDER_KEY).toBe("fixture-provider-key");
+    expect(env.OPENAI_API_KEY).toBeFalsy();
+    expect(args.join(" ")).not.toContain("fixture-provider-key");
+    expect(args.join(" ")).not.toContain("PAPERCLIP_AI_PROVIDER_KEY");
+    expect(env.CODEX_HOME).toContain("skill-runtimes");
+    const toml = await fs.readFile(path.join(env.CODEX_HOME, "config.toml"), "utf8");
+    expect(toml).toContain('env_key = "PAPERCLIP_AI_PROVIDER_KEY"');
+    expect(toml).not.toContain("fixture-provider-key");
+    await expect(fs.access(path.join(env.CODEX_HOME, "auth.json"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("rejects an empty managed provider key even when the host has a key", async () => {
+    vi.stubEnv("PAPERCLIP_AI_PROVIDER_KEY", "ambient-key");
+    await expect(runWithProviderKey("  ")).rejects.toThrow(/non-empty provider key/);
+    expect(mockRunProcess).not.toHaveBeenCalled();
+  });
+
+  it("does not infer managed credentials from adapter config alone", async () => {
+    await expect(runWithProviderKey("fixture-provider-key", false)).rejects.toThrow(/no Codex credentials provisioned/);
+    expect(mockRunProcess).not.toHaveBeenCalled();
   });
 
   it("fails fast when a managed CODEX_HOME has no auth.json and OPENAI_API_KEY is empty", async () => {

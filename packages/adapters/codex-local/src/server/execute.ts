@@ -661,6 +661,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     typeof envConfig.OPENAI_API_KEY === "string" && envConfig.OPENAI_API_KEY.trim().length > 0
       ? envConfig.OPENAI_API_KEY.trim()
       : null;
+  const providerKey = !useSshHostAuth && ctx.managedAiProviderKeyEnv
+    ? asString(envConfig[ctx.managedAiProviderKeyEnv], "").trim()
+    : null;
+  if (providerKey !== null && (!providerKey || !configuredCodexHome)) {
+    throw new Error("The managed Codex provider requires its selected home and a non-empty provider key.");
+  }
   const skillSourceHome = configuredCodexHome;
   const connectorSkillDigest = typeof config.paperclipConnectorSkillDigest === "string"
     && /^[a-f0-9]{64}$/.test(config.paperclipConnectorSkillDigest) ? config.paperclipConnectorSkillDigest : null;
@@ -766,7 +772,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     runId,
     companyId: agent.companyId,
     configuredCodexHome,
-    configuredApiKey: configuredOpenAiApiKey,
+    configuredApiKey: providerKey ?? configuredOpenAiApiKey,
     effectiveCodexHome,
     target: executionTarget,
     cwd,

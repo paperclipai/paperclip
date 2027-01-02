@@ -8,11 +8,14 @@ The `codex_local` adapter runs OpenAI's Codex CLI locally. It supports session p
 ## Prerequisites
 
 - Codex CLI installed (`codex` command available)
-- Either a host Codex login with `~/.codex/auth.json`, or a per-agent
-  `OPENAI_API_KEY` configured in adapter env (Paperclip materializes this into
-  `$CODEX_HOME/auth.json` for managed homes; Codex CLI reads credentials from
-  `auth.json`, not directly from the process environment — for a self-managed
-  external `CODEX_HOME`, write `auth.json` there directly instead)
+- One of these credential sources
+  - A host Codex login with `~/.codex/auth.json`.
+  - A per-agent `OPENAI_API_KEY` in the adapter environment. Paperclip writes
+    this key to `$CODEX_HOME/auth.json` for managed homes. For a self-managed
+    external `CODEX_HOME`, supply `auth.json` there directly.
+  - A managed gateway connection with an API key. For the CLI engine,
+    Paperclip configures the provider in `config.toml`. Codex reads the key
+    from `PAPERCLIP_AI_PROVIDER_KEY`. This path needs no host login.
 
 ## Configuration Fields
 
@@ -61,14 +64,15 @@ For `codex_local` agents the server isolation guard pins each agent to a per-age
 
 A managed home is created empty, so the adapter must provision auth into it before launching Codex — otherwise the agent runs with zero credentials and the provider returns `401 Missing bearer`. The seeding contract:
 
-- **Managed homes** (the default home and any configured `CODEX_HOME` under the company tree) are always seeded: the ChatGPT-subscription `auth.json` is symlinked from the host Codex home, or, when a per-agent `OPENAI_API_KEY` is configured, an API-key `auth.json` is written instead.
+- **Managed gateway connections** use the provider key for the current run. Paperclip keeps this key out of `auth.json`. Setting the variable in adapter config alone does not select a managed connection.
+- **Managed homes with OpenAI credentials** (the default home and any configured `CODEX_HOME` under the company tree) are always seeded: the ChatGPT-subscription `auth.json` is symlinked from the host Codex home, or, when a per-agent `OPENAI_API_KEY` is configured, an API-key `auth.json` is written instead.
 - **Genuine external overrides** (a `CODEX_HOME` outside the Paperclip-managed company tree) are treated as self-managed and are never seeded or overwritten.
 - **Fail-fast guard:** if a managed home ends up with no usable `auth.json` and no configured API key, the run fails with an explicit `adapter_failed` ("no Codex credentials provisioned for managed home …") rather than emitting an unauthenticated request.
 
 ### Auth ownership and precedence
 
-`codex_local` is host-owns-auth when Paperclip owns the effective
-`CODEX_HOME`. The winning credential file is:
+For a direct OpenAI connection, `codex_local` uses the following credential
+sources in order of priority.
 
 1. **Per-agent API key:** when adapter env contains a non-empty
    `OPENAI_API_KEY`, Paperclip writes `$CODEX_HOME/auth.json` with only

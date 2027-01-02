@@ -1569,6 +1569,7 @@ describe("managed AI connections", () => {
     try {
       expect(first.sessionIdentity).toBe(second.sessionIdentity);
       expect(first.sessionIdentity).toContain("no-auth");
+      expect(first.managedAiProviderKeyEnv).toBeUndefined();
       expect(JSON.stringify(first.config)).not.toContain("host-key");
       const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, account.grantId));
       expect(grant.credentialSecretRefs).toEqual([]);
@@ -1857,6 +1858,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       const runtime = await prepareManagedAiRuntime(db, { companyId, agentId, responsibleUserId: "alice", binding: selected, adapterType, config: { provider: "codex", model: "openai/gpt-5.4", env: { OPENAI_API_KEY: "ambient" } } });
       try {
         expect(runtime.config.env.OPENAI_API_KEY).toBe("");
+        expect(runtime.managedAiProviderKeyEnv).toBe("PAPERCLIP_AI_PROVIDER_KEY");
         expect(runtime.config.env.PAPERCLIP_AI_PROVIDER_KEY).toBe("fixture-routed-credential");
         const toml = await readFile(path.join(String(runtime.config.env.CODEX_HOME), "config.toml"), "utf8");
         expect(toml).toContain('base_url = "https://openrouter.ai/api/v1"');
