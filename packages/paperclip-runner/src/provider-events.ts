@@ -2377,13 +2377,13 @@ function acpxSubagentDelegationEvent(
         : status === "failed"
           ? "failed"
           : "interrupted");
+  const active = childStatus === "running" || childStatus === "waiting";
   return {
-    eventType:
-      childStatus === "running"
-        ? event.tag === "tool_call"
-          ? "delegation.started"
-          : "delegation.updated"
-        : "delegation.completed",
+    eventType: active
+      ? event.tag === "tool_call"
+        ? "delegation.started"
+        : "delegation.updated"
+      : "delegation.completed",
     payload: {
       schema: "paperclip.delegation.v1",
       delegationId,
@@ -2396,9 +2396,9 @@ function acpxSubagentDelegationEvent(
           model: subagent.model,
           status: childStatus,
           summary: subagent.description,
-          activitySummary: childStatus === "running" ? subagent.progress : null,
+          activitySummary: active ? subagent.progress : null,
           prompt: subagent.prompt,
-          result: childStatus === "running" ? null : subagent.result,
+          result: active ? null : subagent.result,
         },
       ],
     },

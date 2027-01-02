@@ -1,4 +1,5 @@
 import type { CanonicalProviderEvent } from "../../provider-events.js";
+import { parseAntigravityChildToolCallId } from "./antigravity-subagent-artifacts.js";
 import { antigravitySwarmChannelLabel } from "./antigravity-swarm-route.js";
 import {
   antigravityPlanEventFromUpdateSteps,
@@ -62,6 +63,13 @@ export function createAntigravityToolEventProjection(): <T extends { type: strin
     const value = event as unknown as Record<string, unknown>;
     const id = typeof value.toolCallId === "string" ? value.toolCallId : null;
     if (id && hidden.has(id)) return null;
+    if (
+      id &&
+      parseAntigravityChildToolCallId(id) !== null &&
+      record(value.paperclipAntigravitySwarm).action !== "child_tool"
+    ) {
+      return null;
+    }
     if (isAntigravityInternalToolCall(value)) {
       if (id && hidden.size < 1_024) hidden.add(id);
       return null;

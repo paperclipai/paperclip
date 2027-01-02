@@ -497,7 +497,7 @@ export interface TaskChatProviderActivityItem {
   retried?: boolean;
 }
 
-export type TaskChatSubagentStatus = "running" | "completed" | "failed" | "cancelled";
+export type TaskChatSubagentStatus = "running" | "waiting" | "completed" | "failed" | "cancelled";
 
 /**
  * A delegated subagent (Claude Agent/Task call, Codex or Cursor child) with

@@ -662,4 +662,33 @@ describe("Antigravity subagent lineage", () => {
     });
     expect(valid(failed[0]!).ok).toBe(true);
   });
+
+  it("hashes multi-member swarm batch delegationIds when parent toolCallId is 160 chars", () => {
+    const map = pipeline();
+    const workspace = "/tmp/ws";
+    const parent160 = `call_swarm_${"s".repeat(149)}`;
+    const batchAdd = antigravitySwarmEvent(
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: parent160,
+        name: "swarm",
+        args: { action: "add", name: "worker", tasks: ["slice A", "slice B"] },
+        rawInput: { action: "add", name: "worker", tasks: ["slice A", "slice B"] },
+        status: "in_progress",
+        kind: "other",
+        title: "Run swarm",
+      },
+      workspace,
+    ) as AcpRuntimeEventShape;
+
+    const events = map(batchAdd);
+    expect(events).toHaveLength(2);
+    const ids = events.map((evt) => String(evt.payload.delegationId));
+    expect(new Set(ids).size).toBe(2);
+    for (const id of ids) {
+      expect(id.length).toBeLessThanOrEqual(160);
+      expect(id).not.toBe(parent160);
+    }
+    for (const evt of events) expect(valid(evt).ok).toBe(true);
+  });
 });

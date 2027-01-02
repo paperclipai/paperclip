@@ -15,6 +15,7 @@ import { ANTIGRAVITY_PAPERCLIP_MCP_SERVER, antigravityPlanModeAllows } from "./a
 import { retireAntigravityProcess } from "./antigravity-process.js";
 import { trackAntigravityProcessLineage, type ProcessTableRead } from "./antigravity-process-lineage.js";
 import { ANTIGRAVITY_CLI_AGENT_NAME, antigravitySelections, classifyAntigravityRefusalText } from "./antigravity-swarm-guard.js";
+import { createAntigravitySubagentTail } from "./antigravity-subagent-tail.js";
 import { ANTIGRAVITY_RUNTIME_VERSION } from "./generated-profiles.js";
 import { awaitVerifiedAcpxProviderOwnership } from "./installation-integrity.js";
 import type { AcpxModelStatus } from "./model-verification.js";
@@ -487,6 +488,14 @@ export async function openAntigravityAcpRuntime(
     let streamedUsage: Json | null = null;
     onModeDrift = () => { wake?.(); };
 
+    const subagentTail = createAntigravitySubagentTail({
+      sessionId,
+      stateDirectory: options.antigravityStateDirectory,
+      workspace: options.cwd,
+      pushEvent: (event) => events.push(event),
+      signal: input.signal,
+    });
+
     updateListener = params => {
       if (params.sessionId !== sessionId) return;
       const update = jsonRecord(params.update);
@@ -511,8 +520,9 @@ export async function openAntigravityAcpRuntime(
         betweenModelCalls = false;
       }
       publishReads();
-      if (event.type === "tool_call" && update.name === "invoke_subagent") {
-        events.push({ ...event, paperclipToolDetail: { toolName: "invoke_subagent" } } as typeof event);
+      if (subagentTail.handleSessionUpdate(update, event)) return;
+      if (event.type === "tool_call" && (update.name === "invoke_subagent" || update.name === "swarm")) {
+        events.push({ ...event, paperclipToolDetail: { toolName: update.name } } as typeof event);
         return;
       }
       events.push(event);
@@ -628,6 +638,7 @@ export async function openAntigravityAcpRuntime(
         });
         return { status: "failed", error: { code: refusal.kind === "authentication" ? "ANTIGRAVITY_AUTH_REQUIRED" : "ANTIGRAVITY_PROVIDER_REFUSED", message: refusal.message, retryable: false } };
       }
+      await subagentTail.drain();
       reads.turnCompleted();
       publishReads();
       return { status: "completed", stopReason };
@@ -656,6 +667,7 @@ export async function openAntigravityAcpRuntime(
       updateListener = null;
       onModeDrift = null;
       wake = null;
+      await subagentTail.stop();
     }
   };
 
