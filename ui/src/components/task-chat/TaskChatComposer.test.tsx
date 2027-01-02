@@ -3619,6 +3619,78 @@ beforeEach(() => {
     }
   });
 
+  it("places the effort slider at the agent's configured effort when no effort is chosen", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+    const catalog = vi.spyOn(agentsApi, "adapterModels").mockResolvedValue([{ id: "gpt-6-astra", label: "GPT-6 Astra" }]);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const agent = { id: "chat-agent", name: "Mira", adapterType: "codex_local", adapterConfig: { model: "gpt-6-astra", modelReasoningEffort: "high" } } as unknown as Agent;
+    try {
+      render(<QueryClientProvider client={client}><CoordinatorPresentation.Provider value>
+        <TaskChatComposer onAdd={vi.fn()} conversationMode companyId="chat-company" workMode="standard"
+          currentAssigneeValue="agent:chat-agent" modelAgents={new Map([[agent.id, agent]])}
+          reassignOptions={[{ id: "agent:chat-agent", label: "Mira" }]} />
+      </CoordinatorPresentation.Provider></QueryClientProvider>);
+      await flushAsync();
+      await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Select model and effort"]')!.click());
+      await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Back to selection"]')!.click());
+      const range = document.querySelector<HTMLInputElement>('input[aria-label="Effort"]')!;
+      expect(document.querySelector('[data-testid="selected-effort"]')?.textContent).toBe("High (agent default)");
+      expect(range.min).toBe("1");
+      expect(range.value).toBe("3");
+    } finally {
+      render(<></>); client.clear(); catalog.mockRestore(); vi.unstubAllGlobals();
+    }
+  });
+
+  it("does not show a Paperclip Runner agent's effort after the task picks another model", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+    const catalog = vi.spyOn(agentsApi, "adapterModels").mockResolvedValue([
+      { id: "gpt-6-astra", label: "GPT-6 Astra" }, { id: "gpt-6-sol", label: "GPT-6 Sol" },
+    ]);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const agent = { id: "chat-agent", name: "Mira", adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "gpt-6-astra", modelReasoningEffort: "high" } } as unknown as Agent;
+    try {
+      render(<QueryClientProvider client={client}><CoordinatorPresentation.Provider value>
+        <TaskChatComposer onAdd={vi.fn()} conversationMode companyId="chat-company" workMode="standard"
+          currentAssigneeValue="agent:chat-agent" modelAgents={new Map([[agent.id, agent]])}
+          reassignOptions={[{ id: "agent:chat-agent", label: "Mira" }]} />
+      </CoordinatorPresentation.Provider></QueryClientProvider>);
+      await flushAsync();
+      await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Select model and effort"]')!.click());
+      await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Back to selection"]')!.click());
+      expect(document.querySelector('[data-testid="selected-effort"]')?.textContent).toBe("High (agent default)");
+      await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Choose exact model"]')!.click());
+      const option = [...document.querySelectorAll<HTMLButtonElement>('button[role="option"]')].find(item => item.textContent?.startsWith("GPT-6 Sol"))!;
+      await act(async () => option.click());
+      expect(document.querySelector('[data-testid="selected-effort"]')?.textContent).toBe("Default");
+      expect(document.querySelector<HTMLInputElement>('input[aria-label="Effort"]')!.value).toBe("0");
+    } finally {
+      render(<></>); client.clear(); catalog.mockRestore(); vi.unstubAllGlobals();
+    }
+  });
+
+  it("does not show the agent's effort when a connection pool chooses the account", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+    const catalog = vi.spyOn(agentsApi, "adapterModels").mockResolvedValue([{ id: "gpt-6-astra", label: "GPT-6 Astra" }]);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const agent = { id: "chat-agent", name: "Mira", adapterType: "codex_local", adapterConfig: { model: "gpt-6-astra", modelReasoningEffort: "high" },
+      runtimeConfig: { aiConnection: { mode: "router", connectionId: "7d0f7c1e-3c55-4b0e-9d8e-0f3f5b1f2a10" } } } as unknown as Agent;
+    try {
+      render(<QueryClientProvider client={client}><CoordinatorPresentation.Provider value>
+        <TaskChatComposer onAdd={vi.fn()} conversationMode companyId="chat-company" workMode="standard"
+          currentAssigneeValue="agent:chat-agent" modelAgents={new Map([[agent.id, agent]])}
+          reassignOptions={[{ id: "agent:chat-agent", label: "Mira" }]} />
+      </CoordinatorPresentation.Provider></QueryClientProvider>);
+      await flushAsync();
+      await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Select model and effort"]')!.click());
+      await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Back to selection"]')!.click());
+      expect(document.querySelector('[data-testid="selected-effort"]')?.textContent).toBe("Default");
+      expect(document.querySelector<HTMLInputElement>('input[aria-label="Effort"]')!.value).toBe("0");
+    } finally {
+      render(<></>); client.clear(); catalog.mockRestore(); vi.unstubAllGlobals();
+    }
+  });
+
   it("restores the last model and effort in a fresh task composer for the same agent", async () => {
     vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
     const availableModels = [
