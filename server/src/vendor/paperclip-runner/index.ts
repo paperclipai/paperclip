@@ -282,6 +282,7 @@ export const bundledRemoteRunnerRelease = runner.bundledRemoteRunnerRelease;
 export const BUNDLED_REMOTE_RUNNER_IDENTITY_MISMATCH = runner.BUNDLED_REMOTE_RUNNER_IDENTITY_MISMATCH;
 
 export const externalOperationDigest = runner.externalOperationDigest;
+export const PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA = runner.PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA;
 export const digestPaperclipSemanticContent = runner.digestPaperclipSemanticContent;
 export const redactPaperclipSemanticValue = runner.redactPaperclipSemanticValue;
 export const CONFIGURED_ENVIRONMENT_KEYS = runner.CONFIGURED_ENVIRONMENT_KEYS;

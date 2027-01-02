@@ -3,6 +3,7 @@ import { collectedDuetRuns } from "./duet-pickup.js";
 import { duetCanReadRun } from "./duet-authority.js";
 import { assignmentStopFieldsSql, assignmentStopRequested, isTerminalOrStoppingNativePhase } from "./dot-assignment-fencing.js";
 import { observeDuetReceipt } from "./duet-receipt-access.js";
+import { operationRejectionMessage } from "./operation-rejection.js";
 import { publishLiveEvent } from "../../services/live-events.js";
 import { createReceiptSignals } from "./receipt-signals.js";
 import { receiptWaitPolicy, RECEIPT_RECOVERY_INTERVAL_MS } from "./receipt-wait.js";
@@ -318,7 +319,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     } catch(error) {
       const rejected=error&&typeof error==="object"&&("dotOperationRejected" in error||"externalOperationRejected" in error);
       if(rejected) {
-        const reject = (writer: Database) => writer.execute(sql`update ${operationTable} set status='rejected',outcome=${JSON.stringify({status:"rejected",message:"Runner rejected this operation; inspect the assignment and arguments before proceeding."})}::jsonb,updated_at=now() where id=${row.id}::uuid and status=${provider==="muse"?"dispatched":"reserved"}`);
+        const reject = (writer: Database) => writer.execute(sql`update ${operationTable} set status='rejected',outcome=${JSON.stringify({status:"rejected",message:operationRejectionMessage(command)})}::jsonb,updated_at=now() where id=${row.id}::uuid and status=${provider==="muse"?"dispatched":"reserved"}`);
         if (provider === "muse") {
           await db.transaction(async tx => {
             await notifyExternalAgentSettlement(tx, { companyId: a.companyId, bindingId: a.bindingId });
