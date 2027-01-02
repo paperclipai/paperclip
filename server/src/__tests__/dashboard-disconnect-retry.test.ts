@@ -69,8 +69,9 @@ function fixture(failures: Error[] = [], options: {
     if (failure) throw failure;
     return [{ date: new Date().toISOString().slice(0, 10), status: "succeeded", count: 2 }];
   });
-  const db = { select, execute: (query: SQL) => dialect.sqlToQuery(query).sql.includes("final_receipt") ? Promise.resolve([]) : execute(query) } as unknown as Db;
-  return { service: dashboardService(db), reads, companyParameters, parameters, select, execute, activityQueries };
+  const apiEquivalentRead = vi.fn(async () => []);
+  const db = { select, execute: (query: SQL) => dialect.sqlToQuery(query).sql.includes("final_receipt") ? apiEquivalentRead() : execute(query) } as unknown as Db;
+  return { service: dashboardService(db), reads, companyParameters, parameters, select, execute, apiEquivalentRead, activityQueries };
 }
 
 beforeEach(() => {
@@ -226,6 +227,7 @@ describe("dashboard read connection recovery", () => {
     expect(test.reads).toContain("approvals");
     expect(test.reads).toContain("cost_events");
     expect(test.execute).toHaveBeenCalledTimes(1);
+    expect(test.apiEquivalentRead).toHaveBeenCalledTimes(1);
     expect(dashboardCounts).toHaveBeenCalledExactlyOnceWith(companyId);
     releaseCompany();
     await expect(pending).resolves.toMatchObject({ companyId });

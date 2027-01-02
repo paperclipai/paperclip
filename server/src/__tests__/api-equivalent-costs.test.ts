@@ -201,6 +201,21 @@ describeEmbeddedPostgres("API-equivalent cost", () => {
     expect(rows.find(row => row.projectId === null)?.apiEquivalent).toMatchObject({ cents: 2000, listPriceCents: 2000 });
   });
 
+  it("covers the same default month as the spend it stands next to", async () => {
+    const { companyId, agentId } = await seed();
+    const projectId = randomUUID();
+    await db.insert(projects).values({ id: projectId, companyId, name: "Fork" });
+    await db.insert(costEvents).values([
+      event(companyId, agentId, { projectId, outputTokens: MTOK }),
+      event(companyId, agentId, { projectId, outputTokens: MTOK, occurredAt: new Date(Date.now() - 62 * 24 * 60 * 60 * 1000) }),
+    ]);
+    const costs = costService(db);
+    expect((await costs.summary(companyId)).apiEquivalent?.cents).toBe(2000);
+    expect((await costs.byProject(companyId))[0]?.apiEquivalent?.cents).toBe(2000);
+    expect((await costs.summary(companyId, { allTime: true })).apiEquivalent?.cents).toBe(4000);
+    expect((await costs.byProject(companyId, { allTime: true }))[0]?.apiEquivalent?.cents).toBe(4000);
+  });
+
   it("reads each report's rows and API-equivalent figure in one snapshot", async () => {
     const { companyId, agentId } = await seed();
     const issueId = randomUUID();

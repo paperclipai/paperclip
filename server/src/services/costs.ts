@@ -243,7 +243,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         spendCentsExact: normalizeCents(row.totalExact),
         budgetCents,
         utilizationPercent: Number(utilization.toFixed(2)),
-        apiEquivalent: sumApiEquivalents((await apiEquivalentByAgent(db, companyId, range)).values()),
+        apiEquivalent: sumApiEquivalents((await apiEquivalentByAgent(db, companyId, resolvedRange)).values()),
       };
     }),
 
@@ -961,7 +961,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         ORDER BY coalesce(sum(pr.cost_cents_numeric), 0)::double precision DESC
       `);
 
-      const apiEquivalents = await apiEquivalentByProject(db, companyId, range);
+      const apiEquivalents = await apiEquivalentByProject(db, companyId, resolvedRange);
       return Array.from(rows).map((row) => ({
         projectId: row.projectId ?? null,
         projectName: row.projectName ?? null,

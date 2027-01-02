@@ -9,7 +9,7 @@ import {
   readCachedCompanyMonthlySpend,
 } from "./cost-spend-read-cache.js";
 import { executionIssueCondition } from "./issue-visibility.js";
-import { retryIdempotentDatabaseOperation, retryIdempotentDatabaseWave } from "../database-retry.js";
+import { retryIdempotentDatabaseWave } from "../database-retry.js";
 import { apiEquivalentByAgent, sumApiEquivalents } from "./api-equivalent-costs.js";
 
 const DASHBOARD_RUN_ACTIVITY_DAYS = 14;
@@ -53,6 +53,7 @@ export function dashboardService(db: Db) {
         monthSpendSettled,
         runActivitySettled,
         budgetCountsSettled,
+        monthApiEquivalentSettled,
       ] = await retryIdempotentDatabaseWave(
         [
           async () => {
@@ -123,6 +124,9 @@ export function dashboardService(db: Db) {
             count: number | string;
           }>>,
           () => budgets.dashboardCounts(companyId),
+          () => readCachedCompanyMonthlyApiEquivalent(db, companyId, monthStart, async () =>
+            sumApiEquivalents((await apiEquivalentByAgent(db, companyId, { from: monthStart, to: now })).values()),
+          ),
         ],
         {
           nonRetriedIndices: [6],
@@ -171,16 +175,11 @@ export function dashboardService(db: Db) {
       }
 
       const monthSpendCents = Number(monthSpend);
-      const monthApiEquivalent = await retryIdempotentDatabaseOperation(() =>
-        readCachedCompanyMonthlyApiEquivalent(db, companyId, monthStart, async () =>
-          sumApiEquivalents((await apiEquivalentByAgent(db, companyId, { from: monthStart, to: now })).values()),
-        ),
-      );
       const {
         cents: monthApiEquivalentCents,
         unpricedTokens: monthApiEquivalentUnpricedTokens,
         unpricedEvents: monthApiEquivalentUnpricedEvents,
-      } = monthApiEquivalent;
+      } = unwrapSettled(monthApiEquivalentSettled);
 
       const runActivity = new Map(
         runActivityDays.map((date) => [

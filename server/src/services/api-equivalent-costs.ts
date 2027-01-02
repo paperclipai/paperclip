@@ -55,7 +55,7 @@ function add(target: ApiEquivalent, row: Row) {
   target.listPriceCents += cents;
 }
 
-type Grouping = { key: SQL; joins?: SQL; where?: SQL };
+type Grouping = { key: SQL; ctes?: (window: SQL) => SQL; joins?: SQL; where?: SQL };
 
 export function apiEquivalentByAgent(db: Db, companyId: string, range?: CostDateRange): Promise<Map<string | null, ApiEquivalent>> {
   return apiEquivalentGrouped(db, companyId, range, { key: sql`e.agent_id` });
@@ -67,16 +67,30 @@ export function apiEquivalentByAgent(db: Db, companyId: string, range?: CostDate
  */
 export function apiEquivalentByProject(db: Db, companyId: string, range?: CostDateRange): Promise<Map<string | null, ApiEquivalent>> {
   return apiEquivalentGrouped(db, companyId, range, {
-    key: sql`coalesce(e.project_id, case when e.receipt_hash is null then rpl.project_id end)`,
-    joins: sql`left join (
-        select a.run_id, min(i.project_id::text)::uuid as project_id
-        from activity_log a
-        join issues i on a.entity_type = 'issue' and a.entity_id = i.id::text
-        where a.company_id = ${companyId} and i.company_id = ${companyId}
-          and a.run_id is not null and i.project_id is not null
-        group by a.run_id
-        having count(distinct i.project_id) = 1
-      ) rpl on rpl.run_id = e.heartbeat_run_id`,
+    key: sql`coalesce(e.project_id, rpl.project_id)`,
+    // Look up only the runs in the window that need it, and read no activity when there are none.
+    ctes: (window) => sql`legacy_run_ids as materialized (
+      select distinct e.heartbeat_run_id as run_id
+      from cost_events e
+      where ${window} and e.project_id is null and e.receipt_hash is null and e.heartbeat_run_id is not null
+    ),
+    run_issue_links as materialized (
+      select distinct lr.run_id, a.entity_id::uuid as issue_id
+      from legacy_run_ids lr
+      join activity_log a on a.company_id = ${companyId} and a.entity_type = 'issue' and a.run_id = lr.run_id
+        and a.entity_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      where exists (select 1 from legacy_run_ids)
+    ),
+    run_project_links as (
+      select ril.run_id, min(i.project_id::text)::uuid as project_id
+      from run_issue_links ril
+      join issues i on i.id = ril.issue_id and i.company_id = ${companyId} and i.project_id is not null
+      where exists (select 1 from legacy_run_ids)
+      group by ril.run_id
+      having count(distinct i.project_id) = 1
+    ),`,
+    joins: sql`left join run_project_links rpl
+        on e.project_id is null and e.receipt_hash is null and rpl.run_id = e.heartbeat_run_id`,
   });
 }
 
@@ -92,9 +106,10 @@ export async function apiEquivalentForIssues(db: Db, companyId: string, issueIds
 async function apiEquivalentGrouped(db: Db, companyId: string, range: CostDateRange | undefined, grouping: Grouping): Promise<Map<string | null, ApiEquivalent>> {
   const from = range?.from ? sql`and e.occurred_at >= ${range.from.toISOString()}::timestamptz` : sql``;
   const to = range?.to ? sql`and e.occurred_at <= ${range.to.toISOString()}::timestamptz` : sql``;
+  const window = sql`e.company_id = ${companyId} ${from} ${to}`;
   const usd = (value: SQL) => sql`case when length(trim(${value})) <= 40 and trim(${value}) ~ ${DECIMAL_PATTERN} then trim(${value})::numeric end`;
   const rows = await db.execute<Row>(sql`
-    with ev as (
+    with ${grouping.ctes?.(window) ?? sql``} ev as (
       select ${grouping.key} as group_key, e.model, e.billing_type, e.cost_status, e.cost_cents, e.heartbeat_run_id,
         e.idempotency_key = ('heartbeat:' || e.heartbeat_run_id::text || ':final') as final_receipt,
         e.idempotency_key like ('heartbeat:' || e.heartbeat_run_id::text || ':model:%') as model_receipt,
@@ -103,7 +118,7 @@ async function apiEquivalentGrouped(db: Db, companyId: string, range: CostDateRa
         e.cached_input_tokens, e.output_tokens
       from cost_events e
       ${grouping.joins ?? sql``}
-      where e.company_id = ${companyId} ${from} ${to} ${grouping.where ?? sql``}
+      where ${window} ${grouping.where ?? sql``}
     ),
     priced as (
       select ev.*,

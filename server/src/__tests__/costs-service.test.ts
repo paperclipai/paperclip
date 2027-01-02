@@ -142,7 +142,7 @@ function registerModuleMocks() {
 /** Drops the snapshot's company check and the API-equivalent query that the cost reports also run. */
 function reportQueries(queries: readonly CapturedQuery[]): CapturedQuery[] {
   return queries.filter(
-    ({ query }) => !/^\s*with ev as/i.test(query) && !/^\s*select "id" from "companies"/i.test(query),
+    ({ query }) => !/\bfinal_receipt\b/.test(query) && !/^\s*select "id" from "companies"/i.test(query),
   );
 }
 

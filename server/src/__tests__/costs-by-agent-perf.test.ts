@@ -14,7 +14,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import {
-  captureClientQueries,
+  captureTransactionQueries,
   explainGenericPlanTree,
   flattenRawPlan,
 } from "./helpers/query-plan.js";
@@ -483,16 +483,17 @@ describeEmbeddedPostgres("costService.byAgent parity and aggregation plan", () =
     const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
     let rawPlan: Record<string, unknown>;
     try {
-      const { result, queries } = await captureClientQueries(planDb, () =>
-        costService(planDb).byAgent(companyId, range),
+      const { result, queries } = await captureTransactionQueries(planDb, (wrappedDb) =>
+        costService(wrappedDb).byAgent(companyId, range),
       );
 
       expect(result).toHaveLength(30);
-      expect(queries).toHaveLength(1);
+      // The company check, the agent rows and their API-equivalent figure.
+      expect(queries).toHaveLength(3);
 
       await planDb.$client.unsafe("SET work_mem = '2MB'");
       try {
-        rawPlan = await explainGenericPlanTree(planDb, queries[0]!);
+        rawPlan = await explainGenericPlanTree(planDb, queries[1]!);
       } finally {
         await planDb.$client.unsafe("RESET work_mem").catch(() => {});
       }

@@ -19,10 +19,14 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { seedByProjectCompanyFixture } from "./helpers/costs-by-project-fixture.js";
-import { captureClientQueries, explainGenericPlanTree, flattenRawPlan } from "./helpers/query-plan.js";
+import { captureClientQueries, captureTransactionQueries, explainGenericPlanTree, flattenRawPlan } from "./helpers/query-plan.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
+
+function withoutApiEquivalent<T extends { apiEquivalent?: unknown }>(rows: T[]) {
+  return rows.map(({ apiEquivalent: _apiEquivalent, ...row }) => row);
+}
 
 describeEmbeddedPostgres("costService.byProject generic plan and parity", () => {
   let db!: ReturnType<typeof createDb>;
@@ -254,7 +258,7 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
       },
     ]);
 
-    const result = await costService(db).byProject(fixture.companyId, { allTime: true });
+    const result = withoutApiEquivalent(await costService(db).byProject(fixture.companyId, { allTime: true }));
     expect(result).toEqual([
       {
         projectId: fixture.projectB,
@@ -375,11 +379,12 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
 
     const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
     try {
-      const capture = await captureClientQueries(planDb, () =>
-        costService(planDb).byProject(fixture.companyId, { allTime: true }),
+      const capture = await captureTransactionQueries(planDb, (wrappedDb) =>
+        costService(wrappedDb).byProject(fixture.companyId, { allTime: true }),
       );
-      expect(capture.queries).toHaveLength(1);
-      expect(capture.result).toEqual([
+      // The company check, the project rows and their API-equivalent figure.
+      expect(capture.queries).toHaveLength(3);
+      expect(withoutApiEquivalent(capture.result)).toEqual([
         {
           projectId: fixture.projectA,
           projectName: "Alpha Project",
@@ -394,7 +399,7 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
         },
       ]);
 
-      const planTree = await explainGenericPlanTree(planDb, capture.queries[0]!);
+      const planTree = await explainGenericPlanTree(planDb, capture.queries[1]!);
       const nodes = flattenRawPlan(planTree);
       expect(nodes.some((n) => n["Node Type"] === "Limit")).toBe(false);
 
@@ -499,13 +504,14 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
 
     const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
     try {
-      const capture = await captureClientQueries(planDb, () =>
-        costService(planDb).byProject(fixture.companyId, { allTime: true }),
+      const capture = await captureTransactionQueries(planDb, (wrappedDb) =>
+        costService(wrappedDb).byProject(fixture.companyId, { allTime: true }),
       );
-      expect(capture.queries).toHaveLength(1);
+      // The company check, the project rows and their API-equivalent figure.
+      expect(capture.queries).toHaveLength(3);
       expect(capture.result).toHaveLength(2);
 
-      const planTree = await explainGenericPlanTree(planDb, capture.queries[0]!);
+      const planTree = await explainGenericPlanTree(planDb, capture.queries[1]!);
       const nodes = flattenRawPlan(planTree);
       expect(
         nodes.some((n) => n["Node Type"] === "Result" && typeof n["One-Time Filter"] === "string"),
@@ -516,6 +522,13 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
       const issueNodes = nodes.filter((n) => n["Relation Name"] === "issues");
       expect(issueNodes.length).toBeGreaterThan(0);
       expect(issueNodes.every((n) => Number(n["Actual Loops"] ?? 0) === 0)).toBe(true);
+
+      const apiNodes = flattenRawPlan(await explainGenericPlanTree(planDb, capture.queries[2]!));
+      for (const relation of ["activity_log", "issues"]) {
+        const reads = apiNodes.filter((n) => n["Relation Name"] === relation);
+        expect(reads.length).toBeGreaterThan(0);
+        expect(reads.every((n) => Number(n["Actual Loops"] ?? 0) === 0)).toBe(true);
+      }
     } finally {
       await planDb.$client.end();
     }
