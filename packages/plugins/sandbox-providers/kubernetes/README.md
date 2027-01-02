@@ -142,6 +142,31 @@ Plus per-namespace `pod-security.kubernetes.io/enforce: restricted` and a deny-a
 
 The per-run Secret carrying the bootstrap token and adapter API keys has `ownerReferences` pointing at the owning Job, so a single `kubectl delete job …` cascades cleanly to the Pod and Secret.
 
+## Raspberry Pi / k3s clusters
+
+These notes apply to small arm64 clusters such as k3s on Raspberry Pi nodes, with Paperclip running outside the cluster on a LAN host.
+
+**arm64 images.** Sandbox pods run the `agent-runtime-*` images. If your registry copy of these images has no `linux/arm64` manifest, pods on Pi nodes fail with `exec format error`. Build the images for arm64 from `docker/agent-runtime/` (`docker buildx bake -f docker/agent-runtime/buildx-bake.hcl --set "*.platform=linux/arm64" --push`), push them to a registry the nodes can pull from, and set `imageRegistry` to that registry path.
+
+**Pin sandboxes to specific nodes.** The plugin has no `nodeSelector` field. Use a `RuntimeClass` with `scheduling.nodeSelector` instead, and set `runtimeClassName` in the plugin config. Label the nodes you want to use, then create the class:
+
+```yaml
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: pi5
+handler: runc
+scheduling:
+  nodeSelector:
+    example.com/board: pi5
+```
+
+`runc` is the default k3s containerd handler. If no matching node has free capacity, sandbox pods stay `Pending`. Check that the nodes you pin to are not control-plane or etcd nodes that you want to protect from a runaway sandbox. Check the namespace `ResourceQuota` too: it must allow the pod count and the CPU and memory limits that your runs need.
+
+**Egress to a Paperclip server on the LAN.** The default network policy allows sandbox pods to reach a Paperclip server that runs in a cluster namespace. A server outside the cluster needs an explicit rule. Add its address to `egressAllowCidrs`, for example `192.168.1.10/32`. See also #25721.
+
+**The URL that sandboxes call.** Sandboxes call Paperclip at the runtime API URL that the server advertises in `PAPERCLIP_API_URL`. If `PAPERCLIP_API_URL` is not set in the server environment and no public base URL is configured, the server uses the first entry of `server.allowedHostnames` plus the port. When that first entry is a public hostname, pods may try to reach the server through a route that the cluster cannot use. Put the LAN address first in `server.allowedHostnames`, or set `PAPERCLIP_API_URL` explicitly, and restart the server. Then check `PAPERCLIP_API_URL` from inside a run.
+
 ## Optional Kata-FC microVM isolation
 
 For stronger isolation, install [Kata Containers](https://github.com/kata-containers/kata-containers) with the Firecracker hypervisor, then set `runtimeClassName: kata-fc` in the plugin config. Each agent pod will run inside a Firecracker microVM. Requires nested-virt-capable nodes (bare-metal or specific cloud instance types).
