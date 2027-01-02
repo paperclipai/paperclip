@@ -2,6 +2,7 @@ import { createUuid } from "@/lib/uuid";
 import { useCurrentAccountGuard } from "@/hooks/useAccountBoundMutation";
 import { ComposerFileDropTarget } from "./ComposerFileDropTarget";
 import { ComposerStopButton } from "./ComposerStopButton";
+import { ComposerDictationButton } from "./ComposerDictationButton";
 import { AgentAvatar } from "../AgentAvatar";
 import { acceptRestoredDrafts, mergeRestoredText, type RestoredDraft } from "@/lib/composer-restore";
 import {
@@ -13,6 +14,7 @@ import {
   useState,
   useSyncExternalStore,
   type ChangeEvent,
+  type CSSProperties,
   type ClipboardEvent as ReactClipboardEvent,
   type ReactNode,
 } from "react";
@@ -51,6 +53,9 @@ import { useDraftOwner } from "@/hooks/useDraftOwner";
 import { useRequestOwnerBinding } from "@/hooks/useRequestOwnerBinding";
 import { useReplyDraft } from "./MessageThreadControls";
 import type { TaskChatReplyTarget } from "./task-chat-model";
+import { useSpeechDictation } from "@/hooks/useSpeechDictation";
+import { ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
+import { appendDictatedText, dictationPreviewCssContent } from "@/lib/speech-dictation";
 import { PendingSendNotice } from "@/components/PendingSendNotice";
 import {
   ArrowUp,
@@ -1166,8 +1171,12 @@ export function TaskChatComposer({
   const canShowStop =
     !queuedEdit &&
     Boolean(onStop || stopControl.stopping);
+  const dictation = useSpeechDictation({
+    onFinalText: (text) => changeBody(appendDictatedText(bodyRef.current, text)),
+  });
+  const hasSpeechText = dictation.listening && dictation.interimText.trim() !== "";
   const hasDraftContent =
-    hasText || attachments.length > 0;
+    hasText || hasSpeechText || attachments.length > 0;
   const showStop =
     canShowStop &&
     !submitting &&
@@ -1271,7 +1280,9 @@ export function TaskChatComposer({
     !stopControl.error &&
     !pendingTakeover &&
     !(takeover && !takeoverVisible) &&
-    !(disabled && disabledReason),
+    !(disabled && disabledReason) &&
+    !dictation.listening &&
+    !dictation.error,
   );
   const isCompact = canBeCompact && !compactExpanded;
   const { captureSnapshot: captureCompactFlip } = useCompactComposerFlip({
@@ -1309,6 +1320,18 @@ export function TaskChatComposer({
     };
   }, [compactExpanded, canBeCompact]);
 
+  const editorReadOnly = disabled || !!uncertainSubmission || Boolean(creation && (submitting || creation.readOnly));
+  const pauseHidesComposer = Boolean(pause && (!conversationMode || queuedEdit));
+  const cancelDictation = dictation.cancel;
+  const dictationPreview = dictation.listening ? dictationPreviewCssContent(bodyRef.current, dictation.interimText) : null;
+  useEffect(() => {
+    if (editorReadOnly || pauseHidesComposer) cancelDictation();
+  }, [cancelDictation, editorReadOnly, pauseHidesComposer]);
+  const queuedEditId = queuedEdit?.commentId ?? null;
+  useEffect(() => {
+    cancelDictation();
+  }, [cancelDictation, draftKey, queuedEditId]);
+
   function canHoldMessage() {
     return submitting && !creation && !queuedEdit && !uncertainSubmission && Boolean(onAdd) &&
       Boolean(bodyRef.current.trim()) &&
@@ -1323,6 +1346,12 @@ export function TaskChatComposer({
 
   async function submit(held?: HeldMessage) {
     if (disabled || (pause && !canResetPausedConversation)) return;
+    if (held === undefined) {
+      if (dictation.listening && dictation.interimText) {
+        changeBody(appendDictatedText(bodyRef.current, dictation.interimText));
+      }
+      cancelDictation();
+    }
     if (creation) {
       // A swarm is started from a comment on an existing task; never create an ordinary task from it.
       if (!creation.errorAction && parseSwarmCommand(bodyRef.current)) {
@@ -1814,7 +1843,7 @@ export function TaskChatComposer({
     });
   };
 
-  if (pause && (!conversationMode || queuedEdit)) {
+  if (pause && pauseHidesComposer) {
     return <TaskChatPausedTakeover {...pause} hasDraft={hasText || attachments.length > 0} />;
   }
 
@@ -2152,7 +2181,11 @@ export function TaskChatComposer({
           <div
             ref={inputWrapRef}
             data-testid="task-chat-composer-input"
-            className={isCompact ? "order-2 flex min-h-8 min-w-0 flex-1 cursor-text items-center" : "min-h-(--sz-48px)"}
+            className={cn(
+              isCompact ? "order-2 flex min-h-8 min-w-0 flex-1 cursor-text items-center" : "min-h-(--sz-48px)",
+              dictationPreview && ["paperclip-dictation-preview", ANALYTICS_NO_CAPTURE_CLASS],
+            )}
+            style={dictationPreview ? ({ "--dictation-preview": dictationPreview } as CSSProperties) : undefined}
             onClick={() => {
               if (isCompact) expandCompactComposer(true);
             }}
@@ -2176,7 +2209,7 @@ export function TaskChatComposer({
                     ? "Send a message"
                     : effectivePlaceholder
               }
-              readOnly={disabled || !!uncertainSubmission || Boolean(creation && (submitting || creation.readOnly))}
+              readOnly={editorReadOnly}
               mentions={mentions}
               taskMentionCompanyId={companyId}
               currentIssueId={currentIssueId}
@@ -2197,6 +2230,34 @@ export function TaskChatComposer({
               }
             />
           </div>
+
+          {dictationPreview ? (
+            <p
+              className={cn("paperclip-dictation-fallback truncate px-1 text-sm text-muted-foreground", ANALYTICS_NO_CAPTURE_CLASS)}
+              aria-hidden
+              data-testid="task-chat-composer-dictation-fallback"
+            >
+              {dictation.interimText}
+            </p>
+          ) : null}
+          <p className={cn("sr-only", ANALYTICS_NO_CAPTURE_CLASS)} aria-live="polite">{dictation.listening ? dictation.interimText : ""}</p>
+          {dictation.error ? (
+            <div className="flex items-start gap-1 px-1">
+              <p className="min-w-0 flex-1 text-xs text-destructive" role="alert" data-testid="task-chat-composer-dictation-error">
+                {dictation.error}
+              </p>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                className="shrink-0 text-muted-foreground"
+                aria-label="Dismiss"
+                onClick={dictation.clearError}
+              >
+                <X aria-hidden />
+              </Button>
+            </div>
+          ) : null}
 
           {actionError ? (
             <div className="flex items-start gap-1 px-1">
@@ -2468,6 +2529,17 @@ export function TaskChatComposer({
                 Cancel
               </button>
             ) : null}
+            {dictation.supported ? (
+              <ComposerDictationButton
+                listening={dictation.listening}
+                disabled={editorReadOnly}
+                onToggle={() => {
+                  if (isCompact) captureCompactFlip();
+                  dictation.toggle();
+                }}
+                testId="task-chat-composer-dictate"
+              />
+            ) : null}
             {showSecondaryStop ? (
               <ComposerStopButton
                 stopping={stopControl.stopping}
@@ -2492,7 +2564,7 @@ export function TaskChatComposer({
                     uploadPending ||
                     uploadFailed ||
                     Boolean(creation?.submitDisabled) ||
-                    (!hasText && attachedRefs.length === 0 && !creation?.canSubmitWithoutBody)
+                    (!hasText && !hasSpeechText && attachedRefs.length === 0 && !creation?.canSubmitWithoutBody)
               }
               title={
                 showStop

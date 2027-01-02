@@ -472,6 +472,174 @@ beforeEach(() => {
     expect(pasteFiles([document]).defaultPrevented).toBe(true);
   });
 
+  describe("dictation", () => {
+    class FakeRecognition {
+      static instances: FakeRecognition[] = [];
+      lang = "";
+      continuous = false;
+      interimResults = false;
+      onresult: ((event: unknown) => void) | null = null;
+      onerror: ((event: { error: string }) => void) | null = null;
+      onend: (() => void) | null = null;
+      start = vi.fn();
+      stop = vi.fn(() => this.onend?.());
+      abort = vi.fn();
+      constructor() { FakeRecognition.instances.push(this); }
+      say(transcript: string, isFinal: boolean) {
+        const result = Object.assign([{ transcript }], { isFinal });
+        act(() => this.onresult?.({ resultIndex: 0, results: [result] }));
+      }
+    }
+    const dictateButton = () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-dictate"]');
+
+    beforeEach(() => {
+      FakeRecognition.instances = [];
+      vi.stubGlobal("webkitSpeechRecognition", FakeRecognition);
+    });
+    afterEach(() => vi.unstubAllGlobals());
+
+    it("hides the microphone when the browser has no speech recognition", () => {
+      vi.unstubAllGlobals();
+      renderComposer({ onAdd: vi.fn(), workMode: "standard" });
+      expect(dictateButton()).toBeNull();
+    });
+
+    it("types finished phrases after the draft and sends them", async () => {
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      renderComposer({ onAdd, workMode: "standard", draftKey: "dictation-send" });
+      typeText("Fix the");
+      flushSync(() => dictateButton()!.click());
+      const recognition = FakeRecognition.instances[0]!;
+      expect(recognition.start).toHaveBeenCalledOnce();
+      expect(recognition.continuous).toBe(true);
+      expect(dictateButton()!.getAttribute("aria-pressed")).toBe("true");
+
+      recognition.say("login", false);
+      const input = container.querySelector<HTMLElement>('[data-testid="task-chat-composer-input"]')!;
+      expect(input.classList.contains("paperclip-dictation-preview")).toBe(true);
+      expect(input.style.getPropertyValue("--dictation-preview")).toBe('" login"');
+      expect(editable().textContent).toBe("Fix the");
+      const fallback = container.querySelector('[data-testid="task-chat-composer-dictation-fallback"]');
+      expect(fallback?.textContent).toBe("login");
+      expect(fallback?.getAttribute("aria-hidden")).toBe("true");
+      expect(input.classList.contains("ph-no-capture")).toBe(true);
+      expect(fallback?.classList.contains("ph-no-capture")).toBe(true);
+      expect(container.querySelector('p[aria-live="polite"].sr-only')?.classList.contains("ph-no-capture")).toBe(true);
+      recognition.say("login bug", true);
+      await flushAsync();
+      expect(editable().textContent).toBe("Fix the login bug");
+      expect(input.classList.contains("paperclip-dictation-preview")).toBe(false);
+      expect(input.classList.contains("ph-no-capture")).toBe(false);
+      expect(container.querySelector('[data-testid="task-chat-composer-dictation-fallback"]')).toBeNull();
+
+      await act(async () => sendButton().click());
+      expect(recognition.abort).toHaveBeenCalled();
+      expect(onAdd).toHaveBeenCalledWith("Fix the login bug", undefined, undefined, undefined, expect.any(String));
+      expect(dictateButton()!.getAttribute("aria-pressed")).toBe("false");
+    });
+
+    it("sends the words still being recognized when the draft is sent mid-phrase", async () => {
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      renderComposer({ onAdd, workMode: "standard", draftKey: "dictation-mid-phrase" });
+      typeText("Fix the");
+      flushSync(() => dictateButton()!.click());
+      const recognition = FakeRecognition.instances[0]!;
+      recognition.say("login bug", false);
+      await act(async () => sendButton().click());
+      expect(recognition.abort).toHaveBeenCalled();
+      expect(onAdd).toHaveBeenCalledWith("Fix the login bug", undefined, undefined, undefined, expect.any(String));
+      recognition.say("login bug", true);
+      expect(editable().textContent).toBe("");
+    });
+
+    it("offers Send for an empty draft that only has words still being recognized", async () => {
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      renderComposer({ onAdd, onStop: vi.fn(), workMode: "standard", draftKey: "dictation-speech-only" });
+      expect(sendButton()).toBeNull();
+      flushSync(() => dictateButton()!.click());
+      FakeRecognition.instances[0]!.say("hello there", false);
+      expect(sendButton()?.disabled).toBe(false);
+      await act(async () => sendButton()!.click());
+      expect(onAdd).toHaveBeenCalledWith("hello there", undefined, undefined, undefined, expect.any(String));
+    });
+
+    it("keeps listening while a held message is sent automatically", async () => {
+      const settle: Array<() => void> = [];
+      const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { settle.push(resolve); }));
+      renderComposer({ onAdd, workMode: "standard", draftKey: "dictation-held" });
+      for (const text of ["First", "Second"]) {
+        typeText(text);
+        pressKey("Enter", { metaKey: true });
+        await flushAsync();
+      }
+      expect(container.querySelector('[data-testid="task-chat-composer-held"]')?.textContent).toBe("Second");
+      flushSync(() => dictateButton()!.click());
+      const recognition = FakeRecognition.instances[0]!;
+      settle[0]!();
+      await flushAsync();
+      await flushAsync();
+      expect(onAdd).toHaveBeenCalledTimes(2);
+      expect(recognition.abort).not.toHaveBeenCalled();
+      expect(dictateButton()!.getAttribute("aria-pressed")).toBe("true");
+      recognition.say("Third", true);
+      await flushAsync();
+      expect(editable().textContent).toBe("Third");
+      settle[1]!();
+      await flushAsync();
+    });
+
+    it("appends dictated text to a new task description", () => {
+      const creation = {
+        value: "Add dark mode",
+        onChange: vi.fn(), onSubmit: vi.fn().mockResolvedValue(undefined),
+        submitLabel: "Create task", onSelectFiles: vi.fn(), runSettings: null, onRunSettingsChange: vi.fn(),
+      };
+      render(<TaskChatComposer creation={creation} workMode="standard" />);
+      flushSync(() => dictateButton()!.click());
+      FakeRecognition.instances[0]!.say("to settings", true);
+      expect(creation.onChange).toHaveBeenLastCalledWith("Add dark mode to settings");
+    });
+
+    it("stops listening when a pause replaces the composer", () => {
+      const props = { onAdd: vi.fn(), workMode: "standard" as const, draftKey: "dictation-pause" };
+      renderComposer(props);
+      flushSync(() => dictateButton()!.click());
+      const recognition = FakeRecognition.instances[0]!;
+      render(<TaskChatComposer {...props} pause={{ scope: "leaf" }} />);
+      expect(dictateButton()).toBeNull();
+      expect(recognition.abort).toHaveBeenCalledOnce();
+      recognition.say("late words", true);
+      render(<TaskChatComposer {...props} />);
+      expect(editable().textContent).toBe("");
+      expect(dictateButton()!.getAttribute("aria-pressed")).toBe("false");
+    });
+
+    it("stops listening when a queued-message edit swaps the draft", () => {
+      const props = { onAdd: vi.fn(), onSaveQueuedEdit: vi.fn(), workMode: "standard" as const, draftKey: "dictation-queued" };
+      renderComposer(props);
+      typeText("My draft");
+      flushSync(() => dictateButton()!.click());
+      const recognition = FakeRecognition.instances[0]!;
+      act(() => render(<TaskChatComposer {...props} queuedEdit={{ commentId: "queued-1", body: "Queued text" }} />));
+      expect(recognition.abort).toHaveBeenCalledOnce();
+      recognition.say("late words", true);
+      expect(editable().textContent).not.toContain("late words");
+      expect(dictateButton()!.getAttribute("aria-pressed")).toBe("false");
+    });
+
+    it("stops on a second click and shows a denied-microphone message", () => {
+      renderComposer({ onAdd: vi.fn(), workMode: "standard" });
+      flushSync(() => dictateButton()!.click());
+      const recognition = FakeRecognition.instances[0]!;
+      act(() => recognition.onerror?.({ error: "not-allowed" }));
+      flushSync(() => dictateButton()!.click());
+      expect(recognition.stop).toHaveBeenCalledOnce();
+      expect(dictateButton()!.getAttribute("aria-pressed")).toBe("false");
+      expect(container.querySelector('[data-testid="task-chat-composer-dictation-error"]')?.textContent)
+        .toContain("Microphone access was denied");
+    });
+  });
+
   it("settles an acknowledged submission after navigating away", async () => {
     const key = "navigate-before-save";
     let resolveSend!: () => void;

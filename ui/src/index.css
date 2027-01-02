@@ -3254,6 +3254,22 @@ html[data-fixed-task-viewport] #root {
   white-space: nowrap;
 }
 
+.paperclip-dictation-preview .paperclip-mdxeditor-content > :last-child:not(:has(> br:only-child))::after,
+.paperclip-dictation-preview .paperclip-mdxeditor-content > :last-child:has(> br:only-child)::before {
+  content: var(--dictation-preview);
+  opacity: 0.45;
+  pointer-events: none;
+  user-select: none;
+}
+
+.paperclip-dictation-preview .paperclip-mdxeditor [class*="_placeholder_"] {
+  visibility: hidden;
+}
+
+.paperclip-dictation-preview:has(.paperclip-mdxeditor-content) ~ .paperclip-dictation-fallback {
+  display: none;
+}
+
 .paperclip-mdxeditor-content {
   font-size: inherit;
   line-height: inherit;
