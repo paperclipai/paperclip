@@ -419,18 +419,26 @@ describe("durable Dot Runner integration", () => {
     await activeDotCallbackOffer(f);
     const queries: string[] = [];
     const measured = drizzle(db.$client, { schema: db._.fullSchema, logger: { logQuery: sql => queries.push(sql) } }) as typeof db;
-    // An operator starts an event test after the follow-up scan, before the
-    // worker reads the mailbox. Both writes use real, committed transactions.
-    const transaction = measured.transaction.bind(measured);
+    const select = measured.select.bind(measured);
     let requested = false;
-    vi.spyOn(measured, "transaction").mockImplementation(async (work, config) => {
-      const start = queries.length;
-      const result = await transaction(work, config);
-      if (!requested && queries.slice(start).some(q => q.includes('join "issue_comments"'))) {
-        requested = true;
-        await f.broker.challenge(f.company.id, f.agent.id);
+    vi.spyOn(measured, "select").mockImplementation(fields => {
+      const builder = select(fields);
+      if (fields?.item === dotMailboxItems) {
+        const from = builder.from.bind(builder);
+        vi.spyOn(builder, "from").mockImplementation(table => {
+          const mailboxRead = from(table);
+          const execute = mailboxRead.execute.bind(mailboxRead);
+          vi.spyOn(mailboxRead, "execute").mockImplementation(async () => {
+            if (!requested) {
+              requested = true;
+              await f.broker.challenge(f.company.id, f.agent.id);
+            }
+            return execute();
+          });
+          return mailboxRead;
+        });
       }
-      return result;
+      return builder;
     });
     const calls: string[] = [];
     const worker = createPublicMcpEvents(measured, f.oauth, async () => { throw new Error("Unexpected direct dispatch"); }, {
@@ -446,7 +454,7 @@ describe("durable Dot Runner integration", () => {
       expect(requested).toBe(true);
       expect(calls.toSorted()).toEqual(["assignment", "readiness_challenge"]);
       const locks = queries.filter(query => /from "dot_agent_bindings".*for update/i.test(query));
-      expect(locks).toHaveLength(1);
+      expect(locks).toEqual([]);
       await worker.tick({ after: null, ids: [`binding:${f.snapshot.bindingId}`] });
       expect(calls.toSorted()).toEqual(["assignment", "readiness_challenge"]);
       const item = (await f.broker.mailbox(f.principal)).items.findLast(row => row.kind === "readiness_challenge");

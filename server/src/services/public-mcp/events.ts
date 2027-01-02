@@ -35,6 +35,8 @@ const revokedDotSubscriptionBatchSize = 20;
 const dotPickupSourcePrefix = "dot-pickup-reminder:";
 const dotPickupEventPrefix = "evt_dot_pickup_";
 type Subscription = typeof subscriptions.$inferSelect;
+type DotFollowUpBinding = Pick<typeof dotAgentBindings | typeof dotAgentBindings.$inferSelect,
+  "id" | "companyId" | "generation" | "agentId">;
 export type {CloudEventAuthority} from "./cloud-event-authority.js";
 type DotCallbackOffer = { runId: string; assignmentCreatedAtMs: number; mailboxCreatedAtMs: number };
 type Destination = { url: string; secret: string; previousSecret?: string; previousUntil?: number; cloud?: CloudEventAuthority };
@@ -286,12 +288,27 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     });
   }
 
+  function missingDotFollowUps(query: Pick<Db, "select">, binding: DotFollowUpBinding) {
+    return query.select({ assignmentId: dotRunnerAssignments.id, commentId: issueComments.id })
+      .from(dotRunnerAssignments).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, dotRunnerAssignments.runId),
+        eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.status, "running")))
+      .innerJoin(issueComments, and(eq(issueComments.issueId, heartbeatRuns.nativeIssueId), eq(issueComments.companyId, binding.companyId)))
+      .where(and(eq(dotRunnerAssignments.companyId, binding.companyId), eq(dotRunnerAssignments.bindingId, binding.id),
+        eq(dotRunnerAssignments.bindingGeneration, binding.generation), eq(dotRunnerAssignments.status, "accepted"),
+        gt(dotRunnerAssignments.expiresAt, new Date(now())), beforePendingChatResetCondition(heartbeatRuns.createdAt, heartbeatRuns.id),
+        gte(issueComments.createdAt, dotRunnerAssignments.createdAt), sql`not exists (select 1 from ${dotMailboxItems} previous where previous.source_event_id = 'dot-follow-up:' || ${dotRunnerAssignments.id}::text || ':' || ${issueComments.id}::text)`,
+        or(isNull(issueComments.authorAgentId), ne(issueComments.authorAgentId, binding.agentId))));
+  }
+
   async function enqueue(s: Subscription) {
     let moreSources = false;
     if (s.bindingId) {
       if (!options.enableDotRunner) return;
-      const [b] = await db.select().from(dotAgentBindings).where(and(eq(dotAgentBindings.id, s.bindingId), eq(dotAgentBindings.companyId, s.companyId), isNull(dotAgentBindings.revokedAt)));
-      if (!b) return;
+      const [row] = await db.select({ binding: dotAgentBindings,
+        hasMissingFollowUps: sql<boolean>`exists (${missingDotFollowUps(db, dotAgentBindings).limit(1)})`,
+      }).from(dotAgentBindings).where(and(eq(dotAgentBindings.id, s.bindingId), eq(dotAgentBindings.companyId, s.companyId), isNull(dotAgentBindings.revokedAt)));
+      if (!row) return;
+      const { binding: b, hasMissingFollowUps } = row;
       // A ready binding needs no automatic test. The broker rechecks under
       // lock before issuing a challenge during initial setup.
       if (!b.readyAt && !b.challengeHash) {
@@ -299,16 +316,10 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
       }
       // Materialize only references to newly recorded task input. This does not steer
       // an external provider or create execution authority; the current run reads its history.
-      await db.transaction(async tx => {
+      if (hasMissingFollowUps) await db.transaction(async tx => {
         const [current] = await tx.select().from(dotAgentBindings).where(eq(dotAgentBindings.id, b.id)).for("update");
         if (!current || current.revokedAt || current.generation !== b.generation) return;
-        const incoming = await tx.select({ assignmentId: dotRunnerAssignments.id, commentId: issueComments.id })
-          .from(dotRunnerAssignments).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, dotRunnerAssignments.runId), eq(heartbeatRuns.companyId, b.companyId), eq(heartbeatRuns.status, "running")))
-          .innerJoin(issueComments, and(eq(issueComments.issueId, heartbeatRuns.nativeIssueId), eq(issueComments.companyId, b.companyId)))
-          .where(and(eq(dotRunnerAssignments.companyId, b.companyId), eq(dotRunnerAssignments.bindingId, b.id), eq(dotRunnerAssignments.bindingGeneration, b.generation),
-            eq(dotRunnerAssignments.status, "accepted"), gt(dotRunnerAssignments.expiresAt, new Date(now())),
-            beforePendingChatResetCondition(heartbeatRuns.createdAt, heartbeatRuns.id),
-            gte(issueComments.createdAt, dotRunnerAssignments.createdAt), sql`not exists (select 1 from ${dotMailboxItems} previous where previous.source_event_id = 'dot-follow-up:' || ${dotRunnerAssignments.id}::text || ':' || ${issueComments.id}::text)`, sql`(${issueComments.authorAgentId} is null or ${issueComments.authorAgentId} <> ${b.agentId})`)).limit(100);
+        const incoming = await missingDotFollowUps(tx, current).limit(100);
         if (incoming.length === 100) moreSources = true;
         for (const input of incoming) await tx.insert(dotMailboxItems).values({ companyId: b.companyId, bindingId: b.id, bindingGeneration: b.generation,
           assignmentId: input.assignmentId, kind: "follow_up", sourceEventId: `dot-follow-up:${input.assignmentId}:${input.commentId}`, references: { assignmentId: input.assignmentId, commentId: input.commentId } }).onConflictDoNothing();

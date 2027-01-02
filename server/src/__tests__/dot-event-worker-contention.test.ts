@@ -1,10 +1,16 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { agents, createDb, dotMailboxItems, dotRunnerAssignments, heartbeatRuns, issueComments, issues, issueThreadInteractions, mcpEventDeliveries, mcpEventSubscriptions, nativeRunFinalizations } from "@paperclipai/db";
-import { and, eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { agents, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, heartbeatRuns, issueComments, issues, issueThreadInteractions, mcpEventDeliveries, mcpEventSubscriptions, nativeRunFinalizations, scheduledBoardPosts } from "@paperclipai/db";
+import { DATABASE_WORK_CHANNEL, enableDatabaseWorkNotifications, receiveDatabaseWorkNotification, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { and, eq, inArray, sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { createDeliveryWorkCoordinator, DEFAULT_DELIVERY_WORK_MAX_CONCURRENT_RUNS } from "../services/delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
+import { createScheduledBoardPostsWorker } from "../services/headless-events-schedules-interactions.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { insertIssueComment } from "../services/issue-comment-writes.js";
+import { webhookSignature } from "../services/public-mcp/event-webhooks.js";
 import { createPublicMcpEvents } from "../services/public-mcp/events.js";
 import { fixture, offeredNativeReview, setDotRunnerDb } from "./helpers/dot-runner-harness.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -26,6 +32,10 @@ afterAll(async () => {
   await db?.$client.end({ timeout: 1 });
   await local?.cleanup();
 });
+
+const waitingForBinding = (pid: number) => sql`exists (
+  select 1 from pg_stat_activity where ${pid} = any(pg_blocking_pids(pid)) and query like '%dot_agent_bindings%'
+)`;
 
 async function offer(f: Awaited<ReturnType<typeof fixture>>) {
   const { id: companyId } = f.company;
@@ -616,6 +626,174 @@ it("delivers a committed Dot offer while every shared delivery slot is occupied"
     for (const slot of shared) slot.release.resolve();
     await coordinator.stop();
     await Promise.all([events.stop(), personal.stop()]);
+  }
+}, 15_000);
+
+it("materializes a committed Dot callback during an unrelated binding update", async () => {
+  const unrelated = await fixture({}, db);
+  const page = await offer(unrelated);
+  const producer = createDb(local.connectionString);
+  const receiver = createServer();
+  const release = Promise.withResolvers<void>();
+  const locked = Promise.withResolvers<number>();
+  const calls: Array<{ bindingId: string; kind: string; signed: boolean }> = [];
+  let receivedWake = false;
+  const onError = vi.fn();
+  const coordinator = createDeliveryWorkCoordinator({
+    owner: db, canRun: () => true, maxConcurrentRuns: DEFAULT_DELIVERY_WORK_MAX_CONCURRENT_RUNS, onError,
+  });
+  try {
+    const target = await fixture({}, producer);
+    const targetOffer = await offer(target);
+    enableDatabaseWorkNotifications(producer);
+    const queue = DELIVERY_QUEUES.dotEvents;
+    const notification = await db.$client.listen(DATABASE_WORK_CHANNEL, payload => receiveDatabaseWorkNotification(db, payload));
+    onTestFinished(() => notification.unlisten());
+    const unsubscribe = subscribeDatabaseWork(db, queue, (event, hints) => {
+      if (event === "settled" && hints?.has(`binding:${target.snapshot.bindingId}`)) receivedWake = true;
+    });
+    onTestFinished(unsubscribe);
+    receiver.on("request", async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      const data = JSON.parse(body).data;
+      const signature = webhookSignature(target.subscription.delivery.secret, String(req.headers["webhook-id"]),
+        Number(req.headers["webhook-timestamp"]), body);
+      calls.push({ bindingId: data.bindingId, kind: data.kind, signed: req.headers["webhook-signature"] === signature });
+      res.writeHead(204).end();
+    });
+    receiver.listen(0, "127.0.0.1");
+    await once(receiver, "listening");
+    const address = receiver.address();
+    if (!address || typeof address === "string") throw new Error("Missing local callback address");
+    const events = createPublicMcpEvents(db, target.oauth, async () => { throw new Error("Unexpected personal dispatch"); }, {
+      enableDotRunner: true, fetch: (_url, init) => fetch(`http://127.0.0.1:${address.port}`, init),
+    });
+    onTestFinished(() => events.stop());
+    await events.start(coordinator).ready;
+    calls.length = 0;
+    const bindingId = unrelated.snapshot.bindingId;
+    await db.update(mcpEventSubscriptions).set({ scannedAt: new Date(0) }).where(eq(mcpEventSubscriptions.bindingId, bindingId));
+    const overlap = db.transaction(async tx => {
+      await tx.update(dotAgentBindings).set({ updatedAt: new Date() }).where(eq(dotAgentBindings.id, bindingId));
+      const [backend] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+      locked.resolve(backend!.pid);
+      await release.promise;
+    });
+    try {
+      const holderPid = await locked.promise;
+      await insertIssueComment(producer, { companyId: unrelated.company.id, issueId: page.issueId,
+        authorType: "user", authorUserId: unrelated.userId, body: "An unrelated task note" });
+      await vi.waitFor(async () => {
+        const [observation] = await db.execute<{ started: boolean }>(sql`select ${waitingForBinding(holderPid)} or exists (
+          select 1 from ${mcpEventSubscriptions} where binding_id = ${bindingId}::uuid and scanned_at > to_timestamp(0)
+        ) as started`);
+        expect(observation?.started).toBe(true);
+      }, { interval: 10, timeout: 2500 });
+      await targetOffer.publish();
+      await vi.waitFor(() => expect(receivedWake).toBe(true), { interval: 10, timeout: 1000 });
+      await vi.waitFor(async () => {
+        expect(await targetOffer.deliveries()).toEqual([{ attempts: 1, outcome: "delivered_waiting_for_pickup" }]);
+      }, { interval: 10, timeout: 1000 });
+      expect(calls).toEqual([{ bindingId: target.snapshot.bindingId, kind: "assignment", signed: true }]);
+      expect(onError).not.toHaveBeenCalled();
+    } finally {
+      release.resolve();
+      await overlap;
+    }
+  } finally {
+    await coordinator.stop();
+    if (receiver.listening) await new Promise<void>((resolve, reject) => receiver.close(error => error ? reject(error) : resolve()));
+    await producer.$client.end({ timeout: 1 });
+  }
+}, 15_000);
+
+it("rechecks a missing Dot follow-up after acquiring the binding lock", async () => {
+  const f = await fixture({}, db);
+  const work = await offer(f);
+  await work.publish();
+  const [assignment] = await db.update(dotRunnerAssignments).set({ status: "accepted" })
+    .where(eq(dotRunnerAssignments.runId, work.runId)).returning({ id: dotRunnerAssignments.id });
+  await insertIssueComment(db, { companyId: f.company.id, issueId: work.issueId,
+    authorType: "user", authorUserId: f.userId, body: "A candidate for repair" });
+  const locked = Promise.withResolvers<number>();
+  const fence = Promise.withResolvers<void>();
+  const markStopped = db.transaction(async tx => {
+    await tx.select({ id: dotAgentBindings.id }).from(dotAgentBindings)
+      .where(eq(dotAgentBindings.id, f.snapshot.bindingId)).for("update");
+    const [backend] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+    locked.resolve(backend!.pid);
+    await fence.promise;
+    await tx.update(dotRunnerAssignments).set({ status: "fenced" }).where(eq(dotRunnerAssignments.id, assignment!.id));
+  });
+  let scan: Promise<void> | undefined;
+  try {
+    const holderPid = await locked.promise;
+    scan = f.events.tick();
+    await vi.waitFor(async () => {
+      const [observation] = await db.execute<{ waiting: boolean }>(sql`select ${waitingForBinding(holderPid)} as waiting`);
+      expect(observation?.waiting).toBe(true);
+    }, { interval: 10, timeout: 2000 });
+  } finally {
+    fence.resolve();
+    await Promise.all([markStopped, scan]);
+  }
+  expect(await db.select({ id: dotMailboxItems.id }).from(dotMailboxItems).where(and(
+    eq(dotMailboxItems.assignmentId, assignment!.id), eq(dotMailboxItems.kind, "follow_up"),
+  ))).toEqual([]);
+  expect(f.received.some(event => event.data.kind === "follow_up")).toBe(false);
+}, 15_000);
+
+it("wakes the Dot worker for a committed scheduled post on an accepted assignment", async () => {
+  const f = await fixture({}, db);
+  const work = await offer(f);
+  await work.publish();
+  const [assignment] = await db.update(dotRunnerAssignments).set({ status: "accepted" })
+    .where(eq(dotRunnerAssignments.runId, work.runId)).returning({ id: dotRunnerAssignments.id });
+  const schedules = await db.insert(scheduledBoardPosts).values(["A scheduled task note", "A second scheduled task note"].map(message => ({
+    companyId: f.company.id, issueId: work.issueId, target: work.issueId, nextRunAt: new Date(0),
+    postOnly: true, authorUserId: f.userId, message,
+  }))).returning({ id: scheduledBoardPosts.id });
+  const callbacks: string[] = [];
+  const onError = vi.fn();
+  const onWakeAssignee = vi.fn();
+  const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError });
+  const events = createPublicMcpEvents(db, f.oauth, async () => { throw new Error("Unexpected personal dispatch"); }, {
+    enableDotRunner: true,
+    fetch: async (_url, init) => {
+      const { data, eventId } = JSON.parse(String(init.body));
+      if (data.bindingId === f.snapshot.bindingId && data.kind === "follow_up") callbacks.push(eventId);
+      return new Response(null, { status: 204 });
+    },
+  });
+  try {
+    await events.start(coordinator).ready;
+    expect(callbacks).toEqual([]);
+    const intents = vi.fn();
+    onTestFinished(subscribeDatabaseWork(db, DELIVERY_QUEUES.dotEvents, (event, hints) => {
+      if (event === "intent" && hints?.has(`company:${f.company.id}`)) intents();
+    }));
+    const scheduled = createScheduledBoardPostsWorker(db, { onWakeAssignee });
+    await scheduled.runDueScheduledPosts();
+    const posted = await db.select({ id: issueComments.id }).from(issueComments).where(eq(issueComments.issueId, work.issueId));
+    const states = await db.select({ status: scheduledBoardPosts.status }).from(scheduledBoardPosts)
+      .where(inArray(scheduledBoardPosts.id, schedules.map(schedule => schedule.id)));
+    expect(posted).toHaveLength(2);
+    expect(states).toEqual([{ status: "completed" }, { status: "completed" }]);
+    await vi.waitFor(() => expect(callbacks).toHaveLength(2), { interval: 10, timeout: 1200 });
+    const followUps = await db.select({ references: dotMailboxItems.references }).from(dotMailboxItems).where(and(
+      eq(dotMailboxItems.assignmentId, assignment!.id), eq(dotMailboxItems.kind, "follow_up"),
+    ));
+    expect(followUps).toHaveLength(2);
+    expect(followUps).toEqual(expect.arrayContaining(posted.map(comment => ({
+      references: { assignmentId: assignment!.id, commentId: comment.id },
+    }))));
+    expect(intents).toHaveBeenCalledOnce();
+    expect(onWakeAssignee).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+  } finally {
+    await coordinator.stop();
+    await events.stop();
   }
 }, 15_000);
 

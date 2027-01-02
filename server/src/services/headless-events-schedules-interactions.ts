@@ -1529,6 +1529,7 @@ export function createScheduledBoardPostsWorker(
         const now = new Date();
         const events: BoardEventView[] = [];
         const wakeups: ScheduledPostWakeup[] = [];
+        const dotWakeCompanies = new Set<string>();
 
         for (const row of dueRows) {
           const scheduleActor = row.authorAgentId
@@ -1573,6 +1574,10 @@ export function createScheduledBoardPostsWorker(
                 channelPath = ch?.path ?? null;
               }
 
+              if (!dotWakeCompanies.has(row.companyId)) {
+                await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `company:${row.companyId}`);
+                dotWakeCompanies.add(row.companyId);
+              }
               const [comment] = await tx
                 .insert(issueComments)
                 .values({
