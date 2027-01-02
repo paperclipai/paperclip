@@ -1,5 +1,6 @@
 import { redactEventPayload, redactSensitiveText } from "../redaction.js";
 import { checkOAuthEndpointUrl, type ToolUpstreamPending } from "@paperclipai/shared";
+import { cutWholeCharacters } from "./tool-content-guards.js";
 
 function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -47,7 +48,7 @@ export function extractRemoteMcpPending(value: unknown, provider?: string | null
       if (interaction?.kind !== "form" && interaction?.kind !== "url") continue;
       pending = { kind: "approval", links: [], executionId: payload.executionId.slice(0, 512), resumeTool: "resume" };
       if (typeof payload.expiresAt === "string" && Number.isFinite(Date.parse(payload.expiresAt))) pending.expiresAt = payload.expiresAt;
-      if (typeof interaction.message === "string") pending.message = redactSensitiveText(interaction.message).slice(0, 4000);
+      if (typeof interaction.message === "string") pending.message = cutWholeCharacters(redactSensitiveText(interaction.message), 4000);
       const schema = record(interaction.requestedSchema);
       if (schema) pending.requestedSchema = redactEventPayload(schema) ?? undefined;
       if (interaction.kind === "url") addLink(interaction.url);

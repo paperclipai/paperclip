@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import { deriveLocalEncryptedInstanceSecret } from "../secrets/local-encrypted-provider.js";
 import {
   canonicalToolArguments,
+  cutWholeCharacters,
   readSignedToolArguments,
   readSignedToolArgumentsPayload,
   resolveToolActionSigningSecret,
@@ -54,6 +55,16 @@ describe("tool content guards", () => {
     const { summary } = summarizeToolValue(value);
     expect(summary).toBe(`{"text":"${"x".repeat(3987)}...`);
     expect(summary).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+  });
+
+  it("cuts summaries on whole characters at every stored-summary limit", () => {
+    for (const max of [500, 1024, 4000]) {
+      const cut = cutWholeCharacters(`${"x".repeat(max - 1)}\u{1F600}tail`, max);
+      expect(cut).toBe("x".repeat(max - 1));
+      expect(cut).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+    }
+    expect(cutWholeCharacters("short", 500)).toBe("short");
+    expect(cutWholeCharacters(`\u{1F600}${"x".repeat(600)}`, 500)).toHaveLength(500);
   });
 
   it("includes values beyond audit preview truncation in request identities", () => {
