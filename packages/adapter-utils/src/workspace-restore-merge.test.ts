@@ -242,6 +242,31 @@ describe("workspace restore merge", () => {
       expect(snapshot.entries.has("removed/child.txt")).toBe(false);
     });
 
+    it("omits the marker of a directory that is removed after it is listed", async () => {
+      const snapshot = await captureWhileRemoving("after-lstat", async (rootDir) => {
+        const dir = path.join(rootDir, "removed");
+        await mkdir(dir);
+        await writeFile(path.join(dir, "child.txt"), "child");
+        return dir;
+      });
+
+      expect(snapshot.entries.get("kept.txt")).toMatchObject({ kind: "file" });
+      expect(snapshot.entries.has("removed")).toBe(false);
+      expect(snapshot.entries.has("removed/child.txt")).toBe(false);
+    });
+
+    it("still records a directory that survives until it is opened", async () => {
+      const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-restore-merge-"));
+      cleanupDirs.push(rootDir);
+      await writeFile(path.join(rootDir, "kept.txt"), "kept");
+      await mkdir(path.join(rootDir, "empty"));
+
+      const snapshot = await captureDirectorySnapshot(rootDir, { exclude: [] });
+
+      expect(snapshot.entries.get("kept.txt")).toMatchObject({ kind: "file" });
+      expect(snapshot.entries.get("empty")).toEqual({ kind: "dir" });
+    });
+
     it("still fails when the capture root itself is missing", async () => {
       const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-restore-merge-"));
       cleanupDirs.push(rootDir);
