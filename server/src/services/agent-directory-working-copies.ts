@@ -34,6 +34,7 @@ export class AgentDirectoryReuseInvalidatedError extends Error {}
 export class AgentDirectoryOperationBusyError extends HttpError {
   constructor() { super(409, "Agent directory operation is already active"); }
 }
+const localRemovalOptions = { recursive: true, force: true, maxRetries: 5, retryDelay: 100 } as const;
 const completed = new Set(["saved", "unchanged", "resolved", "unavailable"]);
 const transports = new Map<string, PreparedAdapterExecutionTargetRuntime>();
 const key = (row: Pick<Copy, "companyId" | "runId">) => `${row.companyId}:${row.runId}`;
@@ -278,17 +279,17 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       const inspected = await inspectAgentDirectory(canonical, false);
       // A stopped lifecycle has already accounted for all its bytes. No live
       // or pending candidate ever enters this replacement path.
-      await fs.rm(localRoot, { recursive: true, force: true });
+      await fs.rm(localRoot, localRemovalOptions);
       await fs.mkdir(path.dirname(localRoot), { recursive: true, mode: 0o700 });
       try {
         await fs.cp(canonical, localRoot, { recursive: true, preserveTimestamps: true });
         return inspected;
       } catch (error) {
-        await fs.rm(path.dirname(localRoot), { recursive: true, force: true });
+        await fs.rm(path.dirname(localRoot), localRemovalOptions);
         throw error;
       }
     }).catch(async error => {
-      await fs.rm(path.dirname(localRoot), { recursive: true, force: true });
+      await fs.rm(path.dirname(localRoot), localRemovalOptions);
       throw error;
     });
     const loadedEntry = snapshot.entries.get(deriveBundleState(agent).entryFile);
@@ -301,7 +302,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       row = await patch(row, values);
       if (input.warm) await fs.writeFile(ownerFile(row), JSON.stringify({ runId: row.runId }));
     } catch (error) {
-      await fs.rm(path.dirname(localRoot), { recursive: true, force: true });
+      await fs.rm(path.dirname(localRoot), localRemovalOptions);
       throw error;
     }
     try {
@@ -361,7 +362,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       await inspectAgentDirectory(row.localRoot, false);
       if (row.receipt?.warm === true) await fs.writeFile(ownerFile(row), JSON.stringify({ runId: row.runId }));
     } catch (error) {
-      await fs.rm(row.localRoot, { recursive: true, force: true });
+      await fs.rm(row.localRoot, localRemovalOptions);
       throw error;
     } finally { await projection?.cleanupWorkspaceSnapshot?.(); }
   }
@@ -643,7 +644,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       cleanupPending ||= !await cleanupRemoteAfterRestart(row).catch(() => false);
     }
     if (completed.has(row.state) && row.processStoppedAt) {
-      try { await fs.rm(path.dirname(row.localRoot), { recursive: true, force: true }); }
+      try { await fs.rm(path.dirname(row.localRoot), localRemovalOptions); }
       catch {
         // Leave the baseline marker so restart recovery retries failed cleanup.
         await patch(row, { receipt: { ...row.receipt, cleanupPending: true } });
