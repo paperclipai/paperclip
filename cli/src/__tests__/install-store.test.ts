@@ -135,6 +135,19 @@ describe("managed install store", () => {
     expect(removeManagedShim(paths)).toBe(true);
   });
 
+  it("finds user-installed tools next to the shim on a bare supervisor PATH", () => {
+    const entrypoint = path.join(paths.currentPath, "node_modules", "paperclipai", "dist", "index.js");
+    fs.mkdirSync(path.dirname(entrypoint), { recursive: true });
+    fs.writeFileSync(entrypoint, `console.log(require("node:child_process").execFileSync("paperclip-test-tool", {encoding: "utf8"}).trim())`);
+    writeManagedShim(paths);
+    const toolPath = path.join(path.dirname(paths.shimPath), "paperclip-test-tool");
+    fs.writeFileSync(toolPath, "#!/bin/sh\necho found\n", { mode: 0o755 });
+    const output = execFileSync(paths.shimPath, [], { env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin" }, encoding: "utf8", stdio: "pipe" });
+    expect(output.trim()).toBe("found");
+    expect(() => writeManagedShim(paths)).not.toThrow();
+    expect(removeManagedShim(paths)).toBe(true);
+  });
+
   it("upgrades and removes the original managed shim format", () => {
     writeManagedShim(paths);
     const original = fs.readFileSync(paths.shimPath, "utf8").split("\n").filter((line) => !line.startsWith("export PATH=")).join("\n");
