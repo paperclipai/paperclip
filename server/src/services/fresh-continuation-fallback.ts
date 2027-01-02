@@ -22,6 +22,10 @@ import { proveRunProcessGone } from "./run-process-owner.js";
 import { hasPendingRunCleanup } from "./execution-blocker.js";
 import { hasHumanGateEvidence } from "./recovery/human-gate-evidence.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
+import { freshContinuationNote, quoted } from "./fresh-continuation-note.js";
+import type { FreshContinuationCreatedObjects } from "./fresh-continuation-note.js";
+export type { FreshContinuationCreatedObjects };
+export { freshContinuationNote };
 import { isAbandonedPreparedRemoteWorkspace } from "./remote-workspace-abandoned-preparation.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import { readRunCancellation } from "./run-cancellation.js";
@@ -189,15 +193,10 @@ async function unverifiedActions(tx: Db, run: typeof heartbeatRuns.$inferSelect)
   return [...names].slice(0, 20);
 }
 
-export type FreshContinuationCreatedObjects = { subtasks: string[]; comments: string[]; documents: string[]; readFollowUps?: string[];
-  editedFollowUps?: string[] };
-
 async function taskHistoryReadsOfRun(tx: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">) {
   const reads = await taskHistoryReadsForRun(tx, { companyId: run.companyId, runId: run.id });
   return new Map(reads.map(read => [read.commentId, read]));
 }
-
-const quoted = (value: string, max = 80) => `"${value.replace(/\s+/g, " ").trim().slice(0, max)}${value.length > max ? "..." : ""}"`;
 
 async function createdObjects(tx: Db, run: typeof heartbeatRuns.$inferSelect): Promise<FreshContinuationCreatedObjects> {
   const [children, comments, revisions] = await Promise.all([
@@ -228,37 +227,7 @@ async function createdObjects(tx: Db, run: typeof heartbeatRuns.$inferSelect): P
   };
 }
 
-/** The opening context of the continuation. It names no person who must act. */
-export function freshContinuationNote(input: { runId: string; unverified: string[]; workspace: "restored_last_save" | "kept";
-  created?: FreshContinuationCreatedObjects }) {
-  const actions = input.unverified.length
-    ? `These actions of that run have unverified outcomes: ${input.unverified.join(", ")}. For each one, first check whether it took effect.`
-    : "No action of that run is recorded with an unknown outcome; check the task's recent history before repeating any side effect.";
-  const files = input.workspace === "restored_last_save"
-    ? "Its unsaved file changes could not be verified, so this run starts from the last saved version of the workspace; those changes were not applied."
-    : "This run starts from the task's saved workspace.";
-  // How to proceed. Nobody has to restore the previous attempt: the agent
-  // checks, redoes what is missing, and asks only through the normal approval.
-  const guidance = "Completed actions with recorded results are still not repeated; this applies only to the actions above, whose outcome is unknown. "
-    + "If an action did not take effect, or repeating it is safe, do it again and continue the task. "
-    + "If repeating it would be a governed or irreversible action, request it through the normal approval step. "
-    + "Nothing about the previous attempt needs to be restored before you continue.";
-  const created = input.created;
-  const read = created?.readFollowUps?.length
-    ? ` That run had already read these messages from a person: ${created.readFollowUps.join(", ")}. Answer each once; what it did after reading is below.`
-    : "";
-  const edited = created?.editedFollowUps?.length
-    ? ` A person edited these messages after that run read them, so it never saw their current text; treat them as new: ${created.editedFollowUps.join(", ")}.`
-    : "";
-  const existing = created &&(created.subtasks.length || created.comments.length || created.documents.length)
-    ? ` That run already did these, and they exist now: ${[
-      created.subtasks.length ? `created subtasks ${created.subtasks.join(", ")}` : null,
-      created.comments.length ? `posted comments ${created.comments.join(", ")}` : null,
-      created.documents.length ? `saved documents ${created.documents.join(", ")}` : null,
-    ].filter(Boolean).join("; ")}. Do not create or post them again; read them and continue from where they leave off.`
-    : "";
-  return `The previous attempt (run ${input.runId}) was cut off before it finished. ${files}${read}${edited}${existing} ${actions} ${guidance}`;
-}
+
 
 const USER_TEXT = "The previous run was cut off. Paperclip continues the task in a fresh run from its last saved work.";
 
@@ -654,10 +623,12 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       : "fresh_isolated_workspace";
   if (isolation === "fresh_isolated_workspace" && delivery === "saved_input") delivery = "recorded";
   const unconfirmed = object(coordinator?.failureDetail).unconfirmedActions;
+  const inventoryUnknown = object(coordinator?.failureDetail).providerEffectInventoryUnavailable === true;
   const unverified = [...new Set([...await unverifiedActions(tx, run),
     ...(Array.isArray(unconfirmed) ? unconfirmed.filter((name): name is string => typeof name === "string") : [])])].slice(0, 20);
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
+    inventoryUnknown,
     workspace: isolation === "writer_ended" ? "kept" : "restored_last_save" });
   const decision: ExecutionReconciliation & { providerStopProof: "writer_ended" | "isolated" } = { runId: run.id, providerStopped: true,
     // Only a proven end is a stop. `isolated` means exactly: the old run's agent
