@@ -96,7 +96,7 @@ index 0214a509eb5e7b777a69e4e34637941c275d27b1..4ae03cf88dbe51f46a31eb34d861770e
              }
              return false;
          };
-@@ -2490,19 +2536,98 @@ export class ClaudeAcpAgent {
+@@ -2490,19 +2536,118 @@ export class ClaudeAcpAgent {
                                  break;
                              }
                              case "hook_started":
@@ -113,7 +113,19 @@ index 0214a509eb5e7b777a69e4e34637941c275d27b1..4ae03cf88dbe51f46a31eb34d861770e
 +                                    let parsed;
 +                                    try { parsed = JSON.parse(stdout); } catch { return undefined; }
 +                                    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-+                                    const specific = parsed.hookSpecificOutput && typeof parsed.hookSpecificOutput === "object" ? parsed.hookSpecificOutput : {};
++                                    const specific = parsed.hookSpecificOutput && typeof parsed.hookSpecificOutput === "object" && !Array.isArray(parsed.hookSpecificOutput) ? parsed.hookSpecificOutput : {};
++                                    const specificDecision = specific.decision && typeof specific.decision === "object" && !Array.isArray(specific.decision) ? specific.decision : {};
++                                    const nestedDecision = {
++                                        ...(typeof specificDecision.behavior === "string" ? { behavior: bounded(specificDecision.behavior) } : {}),
++                                        ...(typeof specificDecision.message === "string" ? { message: bounded(specificDecision.message) } : {}),
++                                        ...(specificDecision.updatedInput != null ? { hasUpdatedInput: true } : {}),
++                                        ...(Array.isArray(specificDecision.updatedPermissions) && specificDecision.updatedPermissions.length > 0 ? { hasUpdatedPermissions: true } : {}),
++                                    };
++                                    const hasSessionSettingsUpdate =
++                                        (typeof specific.initialUserMessage === "string" && specific.initialUserMessage.trim().length > 0)
++                                        || (typeof specific.sessionTitle === "string" && specific.sessionTitle.trim().length > 0)
++                                        || specific.reloadSkills === true
++                                        || (Array.isArray(specific.watchPaths) && specific.watchPaths.length > 0);
 +                                    const decision = {
 +                                        ...(typeof parsed.continue === "boolean" ? { continue: parsed.continue } : {}),
 +                                        ...(typeof parsed.stopReason === "string" ? { stopReason: bounded(parsed.stopReason) } : {}),
@@ -123,6 +135,14 @@ index 0214a509eb5e7b777a69e4e34637941c275d27b1..4ae03cf88dbe51f46a31eb34d861770e
 +                                        ...(typeof specific.permissionDecision === "string" ? { permissionDecision: bounded(specific.permissionDecision) } : {}),
 +                                        ...(typeof specific.permissionDecisionReason === "string" ? { permissionDecisionReason: bounded(specific.permissionDecisionReason) } : {}),
 +                                        ...(typeof specific.additionalContext === "string" ? { additionalContext: bounded(specific.additionalContext) } : {}),
++                                        ...(specific.updatedInput != null ? { hasUpdatedInput: true } : {}),
++                                        ...(specific.updatedToolOutput !== undefined || specific.updatedMCPToolOutput !== undefined ? { hasUpdatedToolOutput: true } : {}),
++                                        ...(specific.retry === true ? { retry: true } : {}),
++                                        ...(typeof specific.action === "string" && specific.action.trim().length > 0 ? { action: bounded(specific.action.trim()) } : {}),
++                                        ...(typeof specific.worktreePath === "string" && specific.worktreePath.trim().length > 0 ? { hasWorktreePath: true } : {}),
++                                        ...(typeof specific.classifierContext === "string" && specific.classifierContext.trim().length > 0 ? { hasClassifierContext: true } : {}),
++                                        ...(hasSessionSettingsUpdate ? { hasSessionSettingsUpdate: true } : {}),
++                                        ...(Object.keys(nestedDecision).length > 0 ? { specificDecision: nestedDecision } : {}),
 +                                    };
 +                                    return Object.keys(decision).length > 0 ? decision : undefined;
 +                                };
@@ -197,7 +217,7 @@ index 0214a509eb5e7b777a69e4e34637941c275d27b1..4ae03cf88dbe51f46a31eb34d861770e
                              case "task_started":
                                  // For subagent tasks `task_id` is the subagent's agent id (the
                                  // SDK keys its task registry by agent id) and `tool_use_id` is
-@@ -2526,6 +2651,13 @@ export class ClaudeAcpAgent {
+@@ -2526,6 +2671,13 @@ export class ClaudeAcpAgent {
                                      parentToolUseId: message.tool_use_id,
                                      isSubagent: !!message.subagent_type,
                                  });
@@ -211,7 +231,7 @@ index 0214a509eb5e7b777a69e4e34637941c275d27b1..4ae03cf88dbe51f46a31eb34d861770e
                                  await subagents.taskStarted({
                                      taskId: message.task_id,
                                      toolUseId: message.tool_use_id,
-@@ -2550,6 +2682,7 @@ export class ClaudeAcpAgent {
+@@ -2550,6 +2702,7 @@ export class ClaudeAcpAgent {
                              case "task_notification":
                                  // The task settled — no further tool calls can originate
                                  // from it, so its registry entry can be dropped.
@@ -219,7 +239,7 @@ index 0214a509eb5e7b777a69e4e34637941c275d27b1..4ae03cf88dbe51f46a31eb34d861770e
                                  await subagents.finishTask(message.task_id, message.status, sendUpdate, message.tool_use_id);
                                  await asyncTasks.taskNotification({
                                      task_id: message.task_id,
-@@ -2560,6 +2693,7 @@ export class ClaudeAcpAgent {
+@@ -2560,6 +2713,7 @@ export class ClaudeAcpAgent {
                                  if (message.tool_use_id)
                                      subagents.discardPending(message.tool_use_id);
                                  session.liveBackgroundTasks.delete(message.task_id);
@@ -227,7 +247,7 @@ index 0214a509eb5e7b777a69e4e34637941c275d27b1..4ae03cf88dbe51f46a31eb34d861770e
                                  break;
                              case "task_updated":
                                  await asyncTasks.taskUpdated(message.task_id, message.patch);
-@@ -2571,8 +2705,10 @@ export class ClaudeAcpAgent {
+@@ -2571,8 +2725,10 @@ export class ClaudeAcpAgent {
                                  if (message.patch.status === "completed" ||
                                      message.patch.status === "failed" ||
                                      message.patch.status === "killed") {
@@ -238,7 +258,7 @@ index 0214a509eb5e7b777a69e4e34637941c275d27b1..4ae03cf88dbe51f46a31eb34d861770e
                                  }
                                  break;
                              case "worker_shutting_down":
-@@ -2794,7 +2930,9 @@ export class ClaudeAcpAgent {
+@@ -2794,7 +2950,9 @@ export class ClaudeAcpAgent {
                                      session.pendingGoalUpdate = undefined;
                                      const goalCommandFailed = message.is_error ||
                                          message.stop_reason === "refusal" ||
@@ -249,7 +269,7 @@ index 0214a509eb5e7b777a69e4e34637941c275d27b1..4ae03cf88dbe51f46a31eb34d861770e
                                      if (goalCommandFailed) {
                                          await this.publishGoal(params.sessionId, pendingGoalUpdate.previous ?? null);
                                      }
-@@ -2922,9 +3060,19 @@ export class ClaudeAcpAgent {
+@@ -2922,9 +3080,19 @@ export class ClaudeAcpAgent {
                                              amount: message.total_cost_usd,
                                              currency: "USD",
                                          },
@@ -272,7 +292,7 @@ index 0214a509eb5e7b777a69e4e34637941c275d27b1..4ae03cf88dbe51f46a31eb34d861770e
                                      },
                                  });
                              }
-@@ -2953,6 +3101,17 @@ export class ClaudeAcpAgent {
+@@ -2953,6 +3121,17 @@ export class ClaudeAcpAgent {
                              // failActive a live turn (the held one, or the user's next
                              // prompt) whose own result recorded a different outcome.
                              if (isAutonomousResult) {
@@ -290,7 +310,7 @@ index 0214a509eb5e7b777a69e4e34637941c275d27b1..4ae03cf88dbe51f46a31eb34d861770e
                                  settleDeferredIfDrained();
                                  // With no turn in flight OR QUEUED (also after the settle
                                  // above), the stretch holds only autonomous prose — close
-@@ -3081,7 +3240,7 @@ export class ClaudeAcpAgent {
+@@ -3081,7 +3260,7 @@ export class ClaudeAcpAgent {
                              }
                              switch (message.subtype) {
                                  case "success": {
@@ -299,7 +319,7 @@ index 0214a509eb5e7b777a69e4e34637941c275d27b1..4ae03cf88dbe51f46a31eb34d861770e
                                          await failActiveWithSessionFailure("auth_required", RequestError.authRequired(), message.result);
                                          break;
                                      }
-@@ -3327,6 +3486,22 @@ export class ClaudeAcpAgent {
+@@ -3327,6 +3506,22 @@ export class ClaudeAcpAgent {
                          // Done before the `cancelled` guard so a turn enqueued after a cancel
                          // is still promoted — activateTurn() clears the flag. The turn's own
                          // echo is then dropped from the feed (the client already shows it).
@@ -322,7 +342,7 @@ index 0214a509eb5e7b777a69e4e34637941c275d27b1..4ae03cf88dbe51f46a31eb34d861770e
                          if (message.type === "user" && "uuid" in message && message.uuid) {
                              if (session.pendingGoalUpdate?.commandUuid === message.uuid) {
                                  session.pendingGoalUpdate.started = true;
-@@ -3398,7 +3573,9 @@ export class ClaudeAcpAgent {
+@@ -3398,7 +3593,9 @@ export class ClaudeAcpAgent {
                                      // being activated — clearing would forget them and let its
                                      // result re-emit the answer.
                                      activateTurn(queued);
@@ -332,7 +352,7 @@ index 0214a509eb5e7b777a69e4e34637941c275d27b1..4ae03cf88dbe51f46a31eb34d861770e
                                  break;
                              }
                              if ("isReplay" in message && message.isReplay) {
-@@ -3407,7 +3584,8 @@ export class ClaudeAcpAgent {
+@@ -3407,7 +3604,8 @@ export class ClaudeAcpAgent {
                                  // lane tells "the answer is still ahead" from "the turn is over"
                                  // (see Turn.steeredEchoes).
                                  if (isSteering(session.activeTurn)) {
@@ -342,7 +362,7 @@ index 0214a509eb5e7b777a69e4e34637941c275d27b1..4ae03cf88dbe51f46a31eb34d861770e
                                  }
                                  // Unrelated replay (e.g. the echo of an already-settled turn).
                                  break;
-@@ -4506,6 +4684,53 @@ export class ClaudeAcpAgent {
+@@ -4506,6 +4704,53 @@ export class ClaudeAcpAgent {
       *  `$/cancel_request`, and our local abort race settles even if the client
       *  ignores it. A `cancelled` outcome, request rejection, and local abort all
       *  surface the same "Tool use aborted" the callers already expect. */
@@ -396,7 +416,7 @@ index 0214a509eb5e7b777a69e4e34637941c275d27b1..4ae03cf88dbe51f46a31eb34d861770e
      async requestPermissionFromClient(params, toolName, signal, parentToolUseId, ownerSessionId = params.sessionId) {
          if (signal.aborted)
              throw new Error("Tool use aborted");
-@@ -5311,14 +5536,24 @@ export class ClaudeAcpAgent {
+@@ -5311,14 +5556,24 @@ export class ClaudeAcpAgent {
              settingSources: ["user", "project", "local"],
              ...(thinking !== undefined && { thinking }),
              ...userProvidedOptions,
@@ -422,7 +442,7 @@ index 0214a509eb5e7b777a69e4e34637941c275d27b1..4ae03cf88dbe51f46a31eb34d861770e
                  ...mcpServers,
                  ...(fileChangeAuditSupport
                      ? { [FILE_CHANGE_AUDIT_SERVER_NAME]: fileChangeAuditSupport.mcpServer }
-@@ -5329,6 +5564,16 @@ export class ClaudeAcpAgent {
+@@ -5329,6 +5584,16 @@ export class ClaudeAcpAgent {
              allowDangerouslySkipPermissions: ALLOW_BYPASS,
              permissionMode: initialPermissionMode,
              canUseTool: this.canUseTool(sessionId),

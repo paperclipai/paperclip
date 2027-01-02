@@ -709,7 +709,9 @@ function parsePrpEvent(
     const title = ({ plan: "Plan", plan_proposal: "Plan", tool_execution: "Tool execution", research: "Research", delegation: "Delegation", model_identity: "Model", context: "Context", artifact: "Artifact", review: "Review mode", hook: "Hook", memory: "Memory citation", safety: "Safety review", terminal: "Terminal input", wait: "Intentional wait", provider_notice: "Provider notice" } as const)[family];
     const summary = family === "model_identity"
       ? text(payload.summary, text(payload.effectiveModel, text(payload.requestedModel, text(payload.provider, eventType))))
-      : text(payload.summary, text(payload.name, text(payload.query, eventType)));
+      : family === "hook"
+        ? text(payload.message, text(payload.summary, ""))
+        : text(payload.summary, text(payload.name, text(payload.query, eventType)));
     if (family === "tool_execution") {
       state.bridgeCalls.execution(eventType, payload);
       const executionId = text(payload.executionId);

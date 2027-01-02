@@ -260,6 +260,55 @@ function parsedHookJson(stdout: string): Record<string, unknown> | null {
   }
 }
 
+function claudePassedEffectMessage(
+  json: Record<string, unknown> | null,
+  specific: Record<string, unknown>,
+  specificDecision: Record<string, unknown>,
+): string | undefined {
+  const explicit =
+    text(json?.systemMessage).trim()
+    || text(specific.permissionDecisionReason).trim()
+    || text(json?.reason).trim();
+  if (explicit) return explicit;
+  if (
+    specific.updatedInput != null
+    || specific.hasUpdatedInput === true
+    || specificDecision.updatedInput != null
+    || specificDecision.hasUpdatedInput === true
+  ) return "Updated tool input.";
+  if (specific.permissionDecision === "ask") return "Asked for permission.";
+  if (specific.permissionDecision === "defer") return "Deferred permission decision.";
+  if (
+    specific.updatedToolOutput !== undefined
+    || specific.updatedMCPToolOutput !== undefined
+    || specific.hasUpdatedToolOutput === true
+  ) {
+    return "Updated tool output.";
+  }
+  if (
+    (Array.isArray(specificDecision.updatedPermissions) && specificDecision.updatedPermissions.length > 0)
+    || specificDecision.hasUpdatedPermissions === true
+  ) {
+    return "Updated permissions.";
+  }
+  if (specificDecision.behavior === "allow") return "Allowed permission request.";
+  if (specific.retry === true) return "Requested tool retry.";
+  const elicitationAction = text(specific.action).trim();
+  if (elicitationAction) return `Elicitation ${elicitationAction}.`;
+  if (text(specific.worktreePath).trim() || specific.hasWorktreePath === true) return "Created worktree.";
+  if (text(specific.classifierContext).trim() || specific.hasClassifierContext === true) return "Added classifier context.";
+  if (
+    text(specific.initialUserMessage).trim()
+    || text(specific.sessionTitle).trim()
+    || specific.reloadSkills === true
+    || (Array.isArray(specific.watchPaths) && specific.watchPaths.length > 0)
+    || specific.hasSessionSettingsUpdate === true
+  ) {
+    return "Updated session settings.";
+  }
+  return undefined;
+}
+
 /**
  * Claude Agent SDK `hook_started` / `hook_response`, forwarded by the patched
  * claude-agent-acp adapter on `session_info_update._meta.claudeCode.hook`.
@@ -277,22 +326,50 @@ export function claudeHookPayload(hookValue: unknown): { started: boolean; paylo
   const stderr = text(hook.stderr).trim();
   // The adapter reads the decision from the complete stdout before it bounds
   // display text; prefer that, since bounded JSON may no longer parse.
+  const parsedJson = parsedHookJson(stdout);
+  const parsedSpecific = record(parsedJson?.hookSpecificOutput);
+  const parsedSpecificDecision = record(parsedSpecific.decision);
   const forwarded = record(hook.decision);
+  const forwardedSpecificDecision = record(forwarded.specificDecision);
   const json = Object.keys(forwarded).length > 0
     ? {
-        continue: forwarded.continue,
-        stopReason: forwarded.stopReason,
-        decision: forwarded.decision,
-        reason: forwarded.reason,
-        systemMessage: forwarded.systemMessage,
+        ...parsedJson,
+        continue: forwarded.continue ?? parsedJson?.continue,
+        stopReason: forwarded.stopReason ?? parsedJson?.stopReason,
+        decision: forwarded.decision ?? parsedJson?.decision,
+        reason: forwarded.reason ?? parsedJson?.reason,
+        systemMessage: forwarded.systemMessage ?? parsedJson?.systemMessage,
         hookSpecificOutput: {
-          permissionDecision: forwarded.permissionDecision,
-          permissionDecisionReason: forwarded.permissionDecisionReason,
-          additionalContext: forwarded.additionalContext,
+          ...parsedSpecific,
+          permissionDecision: forwarded.permissionDecision ?? parsedSpecific.permissionDecision,
+          permissionDecisionReason: forwarded.permissionDecisionReason ?? parsedSpecific.permissionDecisionReason,
+          additionalContext: forwarded.additionalContext ?? parsedSpecific.additionalContext,
+          updatedInput: forwarded.updatedInput ?? parsedSpecific.updatedInput,
+          hasUpdatedInput: forwarded.hasUpdatedInput ?? parsedSpecific.hasUpdatedInput,
+          hasUpdatedToolOutput: forwarded.hasUpdatedToolOutput ?? parsedSpecific.hasUpdatedToolOutput,
+          retry: forwarded.retry ?? parsedSpecific.retry,
+          action: forwarded.action ?? parsedSpecific.action,
+          hasWorktreePath: forwarded.hasWorktreePath ?? parsedSpecific.hasWorktreePath,
+          hasClassifierContext: forwarded.hasClassifierContext ?? parsedSpecific.hasClassifierContext,
+          hasSessionSettingsUpdate: forwarded.hasSessionSettingsUpdate ?? parsedSpecific.hasSessionSettingsUpdate,
+          ...(Object.keys(parsedSpecificDecision).length > 0 || Object.keys(forwardedSpecificDecision).length > 0
+            ? {
+                decision: {
+                  ...parsedSpecificDecision,
+                  behavior: forwardedSpecificDecision.behavior ?? parsedSpecificDecision.behavior,
+                  message: forwardedSpecificDecision.message ?? parsedSpecificDecision.message,
+                  updatedInput: forwardedSpecificDecision.updatedInput ?? parsedSpecificDecision.updatedInput,
+                  hasUpdatedInput: forwardedSpecificDecision.hasUpdatedInput ?? parsedSpecificDecision.hasUpdatedInput,
+                  updatedPermissions: forwardedSpecificDecision.updatedPermissions ?? parsedSpecificDecision.updatedPermissions,
+                  hasUpdatedPermissions: forwardedSpecificDecision.hasUpdatedPermissions ?? parsedSpecificDecision.hasUpdatedPermissions,
+                },
+              }
+            : {}),
         },
       }
-    : parsedHookJson(stdout);
+    : parsedJson;
   const specific = record(json?.hookSpecificOutput);
+  const specificDecision = record(specific.decision);
   const exitCode = nonNegativeInteger(hook.exitCode);
   const feedbackEvent = CLAUDE_FEEDBACK_EVENTS.has(eventName);
 
@@ -312,9 +389,9 @@ export function claudeHookPayload(hookValue: unknown): { started: boolean; paylo
   } else if (json && json.continue === false) {
     outcome = "stopped";
     message = text(json.stopReason) || undefined;
-  } else if (specific.permissionDecision === "deny") {
+  } else if (specific.permissionDecision === "deny" || specificDecision.behavior === "deny") {
     outcome = "blocked";
-    message = text(specific.permissionDecisionReason) || text(json?.reason) || undefined;
+    message = text(specific.permissionDecisionReason) || text(specificDecision.message) || text(json?.reason) || undefined;
   } else if (json?.decision === "block") {
     outcome = feedbackEvent ? "feedback" : "blocked";
     message = text(json.reason) || undefined;
@@ -326,7 +403,7 @@ export function claudeHookPayload(hookValue: unknown): { started: boolean; paylo
     message = stdout;
   } else {
     outcome = "passed";
-    message = text(json?.systemMessage) || undefined;
+    message = claudePassedEffectMessage(json, specific, specificDecision);
   }
   const status: HookStatus =
     outcome === "running" ? "running"

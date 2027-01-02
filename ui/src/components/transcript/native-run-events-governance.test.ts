@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { HeartbeatRunEvent } from "@paperclipai/shared";
 import { nativeRunEventsToTranscript } from "./native-run-events";
+import { normalizeTranscript } from "./RunTranscriptView";
+import { buildAssistantPartsFromTranscript } from "../../lib/issue-chat-messages";
 import { transcriptToTaskChatItems } from "../task-chat/transcript-adapter";
 import { protocolActivityLabel, protocolActivityPresentation } from "../task-chat/task-chat-activity-presentation";
 import type { TaskChatItem, TaskChatProviderActivityItem } from "../task-chat/task-chat-model";
@@ -161,7 +163,7 @@ describe("governance activity", () => {
       event(3, "hook.started", { schema: "paperclip.hook.v1", hookId: "same", event: "preToolUse", scope: "turn", status: "running", blocking: true, durationMs: null, summary: null, outcome: "running" }),
       hook(4, { hookId: "same" }),
     ]));
-    expect(rows.map((row) => label(row).label)).toEqual(["PreToolUse hook blocked a tool call", "PreToolUse hook ran"]);
+    expect(rows.map((row) => label(row).label)).toEqual(["PreToolUse hook blocked a tool call"]);
     expect(label(rows[0]!).note).toBe("Migrations are append-only.");
   });
 
@@ -178,9 +180,72 @@ describe("governance activity", () => {
     ]);
   });
 
-  it("keeps a passing hook to one quiet line", () => {
-    const [row] = governance(items([hook(1, {})]));
-    expect(label(row!)).toEqual({ label: "PreToolUse hook ran", detail: "user hooks · 41 ms", tone: "neutral", note: undefined });
+  it("hides an uneventful passing hook across task chat, run transcript, and issue chat", () => {
+    const transcript = nativeRunEventsToTranscript([
+      event(1, "hook.started", { schema: "paperclip.hook.v1", hookId: "quiet", event: "preToolUse", scope: "turn", status: "running", blocking: true, durationMs: null, summary: null, outcome: "running" }),
+      hook(2, { hookId: "quiet" }),
+    ]);
+    expect(governance(transcriptToTaskChatItems(transcript, { runId: RUN_ID, agentName: "Codex", running: false }))).toEqual([]);
+    expect(normalizeTranscript(transcript, false)).toEqual([]);
+    expect(buildAssistantPartsFromTranscript(transcript).parts).toEqual([]);
+  });
+
+  it("keeps a passed hook with an updatedInput message across all three views", () => {
+    const transcript = nativeRunEventsToTranscript([
+      event(1, "hook.started", { schema: "paperclip.hook.v1", hookId: "mutate", event: "PreToolUse", scope: "turn", status: "running", blocking: true, durationMs: null, summary: null, outcome: "running" }),
+      hook(2, {
+        hookId: "mutate",
+        event: "PreToolUse",
+        toolName: "Bash",
+        source: null,
+        durationMs: null,
+        message: "Updated tool input.",
+      }),
+    ]);
+    const [row] = governance(transcriptToTaskChatItems(transcript, { runId: RUN_ID, agentName: "Claude", running: false }));
+    expect(label(row!)).toEqual({
+      label: "PreToolUse hook ran",
+      detail: "Updated tool input. · Bash",
+      tone: "neutral",
+      note: undefined,
+    });
+    expect(normalizeTranscript(transcript, false)).toHaveLength(1);
+    expect(buildAssistantPartsFromTranscript(transcript).parts).toHaveLength(1);
+  });
+
+  it("hides a running hook while live and shows it when the run has ended across all three views", () => {
+    const transcript = nativeRunEventsToTranscript([
+      event(1, "hook.started", { schema: "paperclip.hook.v1", hookId: "hang", event: "preToolUse", scope: "turn", status: "running", blocking: true, durationMs: null, summary: null, outcome: "running" }),
+    ]);
+    expect(governance(transcriptToTaskChatItems(transcript, { runId: RUN_ID, agentName: "Codex", running: true }))).toEqual([]);
+    expect(normalizeTranscript(transcript, true)).toEqual([]);
+    expect(buildAssistantPartsFromTranscript(transcript, { live: true }).parts).toEqual([]);
+
+    expect(governance(transcriptToTaskChatItems(transcript, { runId: RUN_ID, agentName: "Codex", running: false }))).toHaveLength(1);
+    expect(normalizeTranscript(transcript, false)).toHaveLength(1);
+    expect(buildAssistantPartsFromTranscript(transcript, { live: false }).parts).toHaveLength(1);
+  });
+
+  it("hides a Codex passed hook whose message equals its summary while keeping one with a warning", () => {
+    const quietTranscript = nativeRunEventsToTranscript([
+      hook(1, { hookId: "codex-quiet", summary: "Hook passed.", message: "Hook passed." }),
+    ]);
+    expect(governance(transcriptToTaskChatItems(quietTranscript, { runId: RUN_ID, agentName: "Codex", running: false }))).toEqual([]);
+    expect(normalizeTranscript(quietTranscript, false)).toEqual([]);
+    expect(buildAssistantPartsFromTranscript(quietTranscript).parts).toEqual([]);
+
+    const warnTranscript = nativeRunEventsToTranscript([
+      hook(2, { hookId: "codex-warn", summary: "Hook passed.", message: "Deprecated option." }),
+    ]);
+    const [row] = governance(transcriptToTaskChatItems(warnTranscript, { runId: RUN_ID, agentName: "Codex", running: false }));
+    expect(label(row!)).toEqual({
+      label: "PreToolUse hook ran",
+      detail: "Deprecated option. · user hooks · 41 ms",
+      tone: "neutral",
+      note: undefined,
+    });
+    expect(normalizeTranscript(warnTranscript, false)).toHaveLength(1);
+    expect(buildAssistantPartsFromTranscript(warnTranscript).parts).toHaveLength(1);
   });
 
   it("reads hook records written before outcome existed", () => {
