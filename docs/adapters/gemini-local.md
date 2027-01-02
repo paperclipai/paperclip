@@ -14,6 +14,7 @@ The `gemini_local` adapter runs Google's Gemini CLI locally. It supports session
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
+| `engine` | string | No | Execution engine: `acp` (default) or `cli` |
 | `cwd` | string | Yes | Working directory for the agent process (absolute path; created automatically if missing when permissions allow) |
 | `model` | string | No | Gemini model to use. Defaults to `auto`. |
 | `promptTemplate` | string | No | Prompt used for all runs |
@@ -21,7 +22,20 @@ The `gemini_local` adapter runs Google's Gemini CLI locally. It supports session
 | `env` | object | No | Environment variables (supports secret refs) |
 | `timeoutSec` | number | No | Process timeout (0 = no timeout) |
 | `graceSec` | number | No | Grace period before force-kill |
-| `yolo` | boolean | No | Pass `--approval-mode yolo` for unattended operation |
+| `permissionMode` | string | No | ACP permission mode: `approve-all` (default), `approve-reads`, or `deny-all` |
+| `nonInteractivePermissions` | string | No | ACP fallback outside an interactive session: `deny` (default) or `fail` |
+| `sandbox` | boolean | No | CLI engine: pass `--sandbox` instead of `--sandbox=none` (default: `false`) |
+
+### Permission prompts
+
+`gemini_local` uses the ACP engine by default. On that engine, `permissionMode`
+defaults to `approve-all`. Set `permissionMode` to `approve-reads` or `deny-all`
+to stop automatic approval, and use `nonInteractivePermissions` for requests
+made outside an interactive session.
+
+On the CLI engine (`engine: "cli"`), the adapter always passes
+`--approval-mode yolo`. No adapter field turns off `yolo` approval mode on that
+engine.
 
 ## Session Persistence
 

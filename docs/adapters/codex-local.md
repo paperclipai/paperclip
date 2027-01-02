@@ -31,7 +31,24 @@ minimum. Malformed or ambiguous version output fails the check.
 | `timeoutSec` | number | No | Process timeout (0 = no timeout) |
 | `graceSec` | number | No | Grace period before force-kill |
 | `fastMode` | boolean | No | Enables Codex Fast mode. Currently supported on `gpt-5.4` only and burns credits faster |
-| `dangerouslyBypassApprovalsAndSandbox` | boolean | No | Skip safety checks (dev only) |
+| `engine` | string | No | Execution engine: `acp` (default) or `cli` |
+| `permissionMode` | string | No | ACP permission mode: `approve-all` (default), `approve-reads`, or `deny-all` |
+| `nonInteractivePermissions` | string | No | ACP fallback outside an interactive session: `deny` (default) or `fail` |
+| `dangerouslyBypassApprovalsAndSandbox` | boolean | No | CLI engine: pass `--dangerously-bypass-approvals-and-sandbox` (default: `true`). Set `false` to keep Codex's workspace sandbox and approval policy |
+
+### Permission prompts
+
+`codex_local` uses the ACP engine by default. On that engine, `permissionMode`
+defaults to `approve-all`. Set `permissionMode` to `approve-reads` or `deny-all`
+to stop automatic approval, and use `nonInteractivePermissions` for requests
+made outside an interactive session.
+
+On the CLI engine (`engine: "cli"`), `dangerouslyBypassApprovalsAndSandbox`
+defaults to `true` and passes `--dangerously-bypass-approvals-and-sandbox`. Set
+it to `false` to omit that flag and keep Codex's workspace sandbox and approval
+policy. Paperclip also stops applying the default bypass when `extraArgs`
+already set a sandbox, profile, `--full-auto`, or an approval or network
+restriction, or when network access is disabled for the run.
 
 ## Session Persistence
 

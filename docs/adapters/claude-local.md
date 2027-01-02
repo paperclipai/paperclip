@@ -35,7 +35,21 @@ subscription quota exhaustion merely because ACP labels them `limit`.
 | `timeoutSec` | number | No | Process timeout (0 = no timeout) |
 | `graceSec` | number | No | Grace period before force-kill |
 | `maxTurnsPerRun` | number | No | Max agentic turns per heartbeat (defaults to `300`) |
-| `dangerouslySkipPermissions` | boolean | No | Skip permission prompts (default: `true`); required for headless runs where interactive approval is impossible |
+| `engine` | string | No | Execution engine: `acp` (default) or `cli` |
+| `permissionMode` | string | No | ACP permission mode: `approve-all` (default), `approve-reads`, or `deny-all` |
+| `nonInteractivePermissions` | string | No | ACP fallback outside an interactive session: `deny` (default) or `fail` |
+| `dangerouslySkipPermissions` | boolean | No | CLI engine: skip permission prompts (default: `true`); set `false` to keep Claude Code's permission prompts |
+
+### Permission prompts
+
+`claude_local` uses the ACP engine by default. On that engine, `permissionMode`
+defaults to `approve-all`. Set `permissionMode` to `approve-reads` or `deny-all`
+to stop automatic approval, and use `nonInteractivePermissions` for requests
+made outside an interactive session.
+
+`dangerouslySkipPermissions` applies to the CLI engine (`engine: "cli"`). It
+defaults to `true` and passes `--dangerously-skip-permissions`. Set it to
+`false` to keep Claude Code's permission prompts.
 
 On the CLI engine, version and `--effort` capability probes have a bounded
 20-second budget when `timeoutSec` is zero or unset. A positive run timeout below

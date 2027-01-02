@@ -32,6 +32,39 @@ When a heartbeat fires, Paperclip:
 | [Process](/adapters/process) | `process` | Executes arbitrary shell commands |
 | [HTTP](/adapters/http) | `http` | Sends webhooks to external agents |
 
+## Permission prompts and unattended runs
+
+Local CLI adapters run without a person at the terminal. Most default to the
+CLI's unattended or auto-approve mode. The field that controls this depends on
+the adapter. For adapters with both an ACP engine and a CLI engine, it also
+depends on the engine. `engine` defaults to `acp` for `claude_local`,
+`codex_local`, `gemini_local`, and `kimi_local`. Set `engine: "cli"` to use the
+CLI engine.
+
+| Adapter | Default behavior | Keep the CLI's own approval checks |
+|---------|------------------|------------------------------------|
+| `claude_local` | ACP engine: `permissionMode` defaults to `approve-all`. CLI engine: `dangerouslySkipPermissions` defaults to `true` and passes `--dangerously-skip-permissions`. | ACP engine: set `permissionMode` to `approve-reads` or `deny-all`. CLI engine: set `dangerouslySkipPermissions: false`. |
+| `codex_local` | ACP engine: `permissionMode` defaults to `approve-all`. CLI engine: `dangerouslyBypassApprovalsAndSandbox` defaults to `true` and passes `--dangerously-bypass-approvals-and-sandbox`. | ACP engine: set `permissionMode` to `approve-reads` or `deny-all`. CLI engine: set `dangerouslyBypassApprovalsAndSandbox: false`. |
+| `gemini_local` | ACP engine: `permissionMode` defaults to `approve-all`. CLI engine: always passes `--approval-mode yolo`. | ACP engine: set `permissionMode` to `approve-reads` or `deny-all`. The CLI engine has no setting that turns off `yolo` approval mode. |
+| `cursor` | Paperclip adds `--yolo` unless `extraArgs` already contains `--trust`, `--yolo`, `-f`, or `--trust=...`. | Add `--trust` to `extraArgs`. Paperclip then skips the automatic `--yolo`. |
+| `opencode_local` | `dangerouslySkipPermissions` defaults to `true`, which injects a runtime config with `permission=allow` for all tools and connections. | Set `dangerouslySkipPermissions: false` to omit the injected `permission=allow` config. |
+| `grok_local` | `alwaysApprove` defaults to `true` and passes `--always-approve`. | Set `alwaysApprove: false` to omit `--always-approve`. A configured `permissionMode` still passes `--permission-mode`. |
+| `kimi_local` | ACP engine: `permissionMode` defaults to `approve-all`. The CLI engine runs `kimi -p` without an approval mode. | ACP engine: set `permissionMode` to `approve-reads` or `deny-all`. |
+| `pi_local` | Runs headless with `-p` and keeps the read, bash, edit, write, grep, find, and ls tools enabled. It has no permission-prompt field. | Not configurable in the adapter. |
+
+- On the ACP engine, `permissionMode` accepts `approve-all` (default),
+  `approve-reads`, or `deny-all`. `default` and unknown values resolve to
+  `approve-all`.
+- On the ACP engine, `nonInteractivePermissions` sets the fallback when an agent
+  asks for permission outside an interactive session: `deny` (default) or
+  `fail`.
+- On the `codex_local` CLI engine, `extraArgs` that set a sandbox, profile,
+  `--full-auto`, or an approval or network restriction also stop the default
+  bypass. See [Codex](/adapters/codex-local).
+- Plugin and gateway adapters (`hermes_local`, `hermes_gateway`,
+  `openclaw_gateway`, `process`, and `http`) start another runtime or call an
+  external service. Configure approvals in that runtime.
+
 ## Credential ownership for sandbox targets
 
 Local CLI adapters can run on the Paperclip host, SSH targets, or managed
