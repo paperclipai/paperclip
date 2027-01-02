@@ -163,7 +163,9 @@ describe("server-owned Codex runner selection", () => {
   it.each([[undefined, false], ["2.38", false], ["2.39", true], ["3.0", true], [" 2.39 ", true], ["malformed", false], ["", false]] as const)("uses the measured local libc version (%s) for creation", async (glibcVersionRuntime, native) => {
     Object.defineProperty(process, "platform", { ...originalPlatform, value: "linux" });
     Object.defineProperty(process, "arch", { ...originalArchitecture, value: "arm64" });
-    vi.spyOn(localPlatform, "localAgentRunnerTarget").mockReturnValue({ driver: "local", platform: "linux", architecture: "arm64", libc: glibcVersionRuntime ? "glibc" : "unknown", ...(glibcVersionRuntime ? { glibcVersion: glibcVersionRuntime.trim() } : {}) });
+    const mockLocalTarget = { driver: "local" as const, platform: "linux" as const, architecture: "arm64", libc: (glibcVersionRuntime ? "glibc" : "unknown") as "glibc" | "unknown", ...(glibcVersionRuntime ? { glibcVersion: glibcVersionRuntime.trim() } : {}) };
+    vi.spyOn(localPlatform, "localAgentRunnerTarget").mockReturnValue(mockLocalTarget);
+    vi.spyOn(localPlatform, "ensureLocalAgentRunnerTarget").mockResolvedValue(mockLocalTarget);
     const localTarget = localPlatform.localAgentRunnerTarget();
     expect(localTarget).toEqual({ driver: "local", platform: "linux", architecture: "arm64", libc: glibcVersionRuntime ? "glibc" : "unknown", ...(glibcVersionRuntime ? { glibcVersion: glibcVersionRuntime.trim() } : {}) });
     expect(agentRunnerAvailability("codex_local").defaultRunner).toBe(native ? "paperclip" : "legacy");
