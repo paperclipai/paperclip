@@ -415,6 +415,9 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     }
     expect(prompt).not.toMatch(/fake-code|pairing code|paperclip_dot_pair|https?:/i);
     expect(prompt).toContain("last cursor for this exact binding and generation (after=0 if none)");
+    expect(prompt).toContain("first call paperclip_dot_inbox with after set to the event’s mailboxItemId minus 1");
+    expect(prompt).toContain("keep no journal");
+    expect(prompt).not.toContain("drain from your last cursor");
     expect(mocks.pairDot).toHaveBeenCalledOnce();
     mocks.getDotConnection.mockResolvedValue({ enabled: true, resourceUrl, canConfigureConnection: true,
       binding: { id: "pending-1", generation: 2, status: "connected", connected: true, subscriptionVerified: false, setupVerification: "operator_required" } });

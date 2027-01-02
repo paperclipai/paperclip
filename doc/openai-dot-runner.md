@@ -209,19 +209,27 @@ Each callback starts a turn in Dot, and Dot handles one turn at a time. A
 receipt callback therefore waits five seconds and is skipped once its assignment
 has settled, so a finished chat reply does not delay the next message. The
 receipt stays readable in the mailbox.
+Pickup normally takes up to about 80 seconds, because ChatGPT can hold an event
+before it starts Dot. Paperclip therefore shows the approval hint and the pickup
+prompt only after 90 seconds.
+Only `paperclip_dot_tool` has the open-world hint, because it can call connected
+apps. The other Runner tools stay inside the private Paperclip company.
 If an assignment still needs acceptance 45 seconds after delivery, Paperclip
 can send one reminder with a fresh mailbox cursor for the same assignment.
 If an acceptance is pending or its outcome is unknown, Paperclip waits and
 checks again every ten seconds until the offer or subscription expires.
 It also checks before sending or retrying a queued reminder. If Runner
 rejects the acceptance, a current offer can still receive its reminder.
-Dot drains `paperclip_dot_inbox` after its saved cursor. Process the mailbox
+On each event, Dot first calls `paperclip_dot_inbox` with `after` set to the
+event's `mailboxItemId` minus 1. It does not need a saved cursor or a journal,
+because the event and the inbox hold all the state. Setup gives these steps to
+the Dot listener, so that Dot does no other work before pickup. Process the mailbox
 references in order, including corrections and fences. Continue with
 `nextCursor` while a page contains 50 items and the cursor advances.
 
 Check `pendingOffer` on the final page, even when `items` is empty. This
 reference identifies an offer that still needs acceptance. If a controller
-handoff interrupted pickup, drain again after recovery with the saved cursor.
+handoff interrupted pickup, call the inbox again after recovery.
 The same assignment can reappear without a new event or a cursor change.
 If the Dot inbox schema advertises `includeAssignment`, pass
 `includeAssignment: true` when picking up a chat. An eligible offer includes

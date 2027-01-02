@@ -23,7 +23,7 @@ import {
 import type { TranscriptEntry } from "@/adapters";
 import { compactWorkLabel } from "./task-chat/TaskChatRunnerTimeline";
 import { STARTUP_LABEL_SHOW_DELAY_MS, startupLabelHoldMs } from "./task-chat/run-startup-stage";
-import { QUEUED_START_GRACE_MS } from "./task-chat/useWaitingToStart";
+import { DOT_PICKUP_HINT_GRACE_MS, QUEUED_START_GRACE_MS } from "./task-chat/useWaitingToStart";
 import { IssueChatThread } from "./IssueChatThread";
 import { TailOpeningHeaderContext, TaskChatAgentIdentity, TaskChatBubble, TaskTranscriptAgents } from "./task-chat/TaskChatBubble";
 import { groupFastReplies } from "./task-chat/task-chat-adapter";
@@ -2314,9 +2314,12 @@ describe("TaskChatThread runtime transcript selection", () => {
     const connectionLink = () => container.querySelector('a[href="/agents/waiting-agent/runtime"]');
     const status = () => container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent;
     const waitingLabel = `Waiting for ${name}`;
+    const graceMs = provider === "openai_dot" ? DOT_PICKUP_HINT_GRACE_MS : QUEUED_START_GRACE_MS;
+    const beforeHint = provider === "openai_dot" ? "1m 29s" : "29s";
+    const atHint = provider === "openai_dot" ? "1m 30s" : "30s";
     vi.useFakeTimers();
     try {
-      const offeredAt = new Date(Date.now() - QUEUED_START_GRACE_MS + 1_000).toISOString();
+      const offeredAt = new Date(Date.now() - graceMs + 1_000).toISOString();
       const execution: ExecutionProjection = {
         phase: "waiting_for_provider", label: waitingLabel, cause: null, canStop: true,
         lastConfirmedActivityAt: offeredAt,
@@ -2325,17 +2328,17 @@ describe("TaskChatThread runtime transcript selection", () => {
       };
       const activeRun = { ...run, execution, createdAt: offeredAt, startedAt: offeredAt };
       renderThread({ ...props, activeRun });
-      expect.soft(status()).toBe(`${waitingLabel} · 29s`);
+      expect.soft(status()).toBe(`${waitingLabel} · ${beforeHint}`);
       expect.soft(container.textContent?.split(waitingLabel)).toHaveLength(2);
       expect(connectionLink()).toBeNull();
       await act(async () => { await vi.advanceTimersByTimeAsync(1_100); });
       expect(connectionLink()?.textContent).toBe(`View ${name} connection`);
-      expect(status()).toBe(`${waitingLabel} · 30s`);
+      expect(status()).toBe(`${waitingLabel} · ${atHint}`);
       expect(container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]')?.disabled).toBe(false);
 
       render(<TaskChatThread key="reopened" {...props} activeRun={activeRun} />);
       expect(connectionLink()?.textContent).toBe(`View ${name} connection`);
-      expect(status()).toBe(`${waitingLabel} · 30s`);
+      expect(status()).toBe(`${waitingLabel} · ${atHint}`);
       expect(container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]')?.disabled).toBe(false);
       renderThread({ ...props, activeRun: { ...run, execution: { ...execution, lastConfirmedActivityAt: null } } });
       expect(status()).toBe(waitingLabel);
@@ -2438,7 +2441,7 @@ describe("TaskChatThread runtime transcript selection", () => {
     const agent = { ...grokRunnerAgent(run.agentId), name: "Dot", urlKey: "dot", adapterConfig: { provider: "openai_dot" } };
     const execution: ExecutionProjection = {
       phase: "waiting_for_provider", label: "Waiting for Dot", cause: null, canStop: true,
-      lastConfirmedActivityAt: new Date(Date.now() - QUEUED_START_GRACE_MS - 1_000).toISOString(),
+      lastConfirmedActivityAt: new Date(Date.now() - DOT_PICKUP_HINT_GRACE_MS - 1_000).toISOString(),
       retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null, nextAction: null,
       permittedActions: [], predecessorRunId: null, successorRunId: null,
     };

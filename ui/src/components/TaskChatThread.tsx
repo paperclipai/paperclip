@@ -7,6 +7,7 @@ import { ProviderStopGuidance, providerStopCause } from "./ProviderStopGuidance"
 import { grokChatWait } from "./task-chat/grok-chat-wait";
 import { DotChatApprovalHint, DotRunPickup } from "./DotRunPickup";
 import { MuseRunPickup } from "./MuseRunPickup";
+import { DOT_PICKUP_HINT_GRACE_MS } from "./task-chat/useWaitingToStart";
 import { compactWorkLabel } from "./task-chat/TaskChatRunnerTimeline";
 import {
   hasIndexedVisibleRunAnswer,
@@ -3731,6 +3732,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     && (tailHasFinal || stoppingTail);
   const waitAction = dismissChatWait ? null : workingDot ? <DotChatApprovalHint /> : externalWaitAction;
   const waitActionAtMs = grokWait?.atMs;
+  const pickupGraceMs = externalProvider === "openai_dot" ? DOT_PICKUP_HINT_GRACE_MS : undefined;
   const tailOpeningHeaderValue = useMemo(() => {
     if (!tailOpeningId || tailHasFinal || (!tailRunId && !optimisticRunnerStartup)) return null;
     return {
@@ -3751,6 +3753,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
             preparationLabel={optimisticRunnerStartup && submissionTakingLonger ? "Taking longer than usual…" : undefined}
             waitAction={waitAction}
             waitActionAtMs={waitActionAtMs}
+            pickupGraceMs={pickupGraceMs}
             startedAtMs={tailStartedAtMs}
             turnStartedAtMs={turnStartedAtMs}
             finishedAtMs={tailFinishedAtMs}
@@ -3780,6 +3783,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     submissionTakingLonger,
     waitAction,
     waitActionAtMs,
+    pickupGraceMs,
     tailStartedAtMs,
     turnStartedAtMs,
     tailFinishedAtMs,
@@ -4636,6 +4640,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                                     preparationLabel={optimisticRunnerStartup && submissionTakingLonger ? "Taking longer than usual…" : undefined}
                                     waitAction={waitAction}
                                     waitActionAtMs={waitActionAtMs}
+                                    pickupGraceMs={pickupGraceMs}
                                     startedAtMs={tailStartedAtMs}
                                     turnStartedAtMs={turnStartedAtMs}
                                     finishedAtMs={tailFinishedAtMs}

@@ -273,7 +273,7 @@ describe("MinichatProvider and SentFromContextBadge", () => {
     vi.spyOn(agentChatsApi, "ensure").mockResolvedValue(chat);
     vi.spyOn(agentChatsApi, "list").mockResolvedValue([chat]);
     vi.spyOn(issuesApi, "listComments").mockResolvedValue([]);
-    const startedAt = new Date(Date.now() - 61_000).toISOString();
+    const startedAt = new Date(Date.now() - 91_000).toISOString();
     const run = {
       id: "run", agentId: "agent", issueId: "chat", status, adapterType: "paperclip_runner",
       createdAt: startedAt, startedAt, execution: { phase: "waiting_for_provider", label, lastConfirmedActivityAt: startedAt },

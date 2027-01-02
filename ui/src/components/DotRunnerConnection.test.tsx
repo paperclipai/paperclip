@@ -674,6 +674,7 @@ describe("DotRunnerConnection", () => {
     expect(prompt).toContain("Reuse scheduled tasks for this exact binding");
     expect(prompt).toContain("at most one listener and one renewal");
     expect(prompt).toContain("Never schedule inbox polling");
+    expect(prompt).toContain("On events, call paperclip_dot_inbox first, after=mailboxItemId-1.");
     expect(prompt.indexOf("paperclip_dot_set_avatar")).toBeGreaterThan(prompt.lastIndexOf("paperclip_dot_confirm_event"));
     expect(prompt).toContain("I authorize routine text-only replies in the same Paperclip chat where I send you requests directly.");
     expect(prompt).toContain("I also authorize checking task status, assignees, or comment counts in that chat when I ask.");

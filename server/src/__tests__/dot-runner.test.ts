@@ -133,7 +133,10 @@ describe("durable Dot Runner integration", () => {
     );
     try {
       const calls = captureAgentCalls();
-      const named = (await createDotRunnerMcpTools(db).listTools(f.principal)).find(tool => tool.name === "paperclip_dot_inbox");
+      const listed = await createDotRunnerMcpTools(db).listTools(f.principal);
+      expect(listed.filter(tool => tool.name.startsWith("paperclip_dot_") && tool.annotations.openWorldHint).map(tool => tool.name))
+        .toEqual(["paperclip_dot_tool"]);
+      const named = listed.find(tool => tool.name === "paperclip_dot_inbox");
       expect(named?.inputSchema.properties).toHaveProperty("assignmentView.const", "compact_direct_chat");
       const read = await call("paperclip_dot_read", { assignmentId });
       expect(read).not.toHaveProperty("offerView");
@@ -1331,6 +1334,7 @@ describe("durable Dot Runner integration", () => {
         resource: f.oauth.config.resource, code: new URL(freshConsent.redirectUrl).searchParams.get("code"), code_verifier: freshVerifier });
       const paired = await f.broker.pair(await f.oauth.authenticate(freshTokens.access_token), pairing.pairingCode);
       expect(paired.eventInstructions).toContain("refreshBefore");
+      expect(paired.eventInstructions).toContain("after set to the event's mailboxItemId minus 1");
 
       await db.update(mcpEventSubscriptions).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(mcpEventSubscriptions.bindingId, f.snapshot.bindingId));
       await expect(f.broker.snapshot(f.company.id, f.agent.id, f.snapshot.bindingId)).rejects.toThrow("event subscription expired");
