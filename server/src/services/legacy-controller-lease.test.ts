@@ -9,6 +9,29 @@ vi.mock("./owner-proof.js", () => ({ proveOwnerGone: vi.fn() }));
 
 afterEach(() => vi.useRealTimers());
 
+it("compares a late deadline against the renewed database expiry, not the initial one", async () => {
+  vi.useFakeTimers();
+  const expiry = Date.now() + 60_000;
+  const execute = vi.fn().mockResolvedValueOnce([])
+    .mockResolvedValueOnce([{ id: "run", renewed: true, examined: true, expiry_ms: expiry }])
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([{ id: "run", renewed: false, examined: true, expiry_ms: expiry }]);
+  const transaction = vi.fn((callback: (tx: { execute: typeof execute }) => Promise<unknown>) => callback({ execute }));
+  const controller = new AbortController();
+  const lease = watchLegacyControllerLease({ transaction } as unknown as Db, {
+    id: "run", companyId: "company", runtimeMode: "legacy", controllerBootId: legacyControllerBootId,
+    controllerLeaseExpiresAt: new Date(Date.now() + 1),
+  } as Parameters<typeof watchLegacyControllerLease>[1], controller);
+  try {
+    await vi.advanceTimersByTimeAsync(1);
+    expect(controller.signal.aborted).toBe(false);
+    vi.setSystemTime(expiry + 1);
+    await expect(lease.assertOwned()).rejects.toMatchObject({ leaseLossCause: "renewal_deadline" });
+  } finally {
+    lease.stop();
+  }
+});
+
 it.each([
   ["57014", "renewal_deadline"],
   ["08006", "renewal_error"],

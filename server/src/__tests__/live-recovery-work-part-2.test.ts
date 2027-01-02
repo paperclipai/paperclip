@@ -19,7 +19,7 @@ import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { writeEnvironmentCleanup } from "../services/environment-cleanup-notifications.js";
 import { prepareSandboxStopAndRetain, settleStopOnlyCleanup, hasConfirmedSandboxStopAndRetain } from "../services/sandbox-stop-and-retain.js";
 import { beginLegacyShutdownWorkspaceSettlement } from "../services/legacy-shutdown-workspace-settlement.js";
-import { renewLegacyControllerLease, legacyControllerBootId } from "../services/legacy-controller-lease.js";
+import { renewLegacyControllerLease, legacyControllerBootId, watchLegacyControllerLease } from "../services/legacy-controller-lease.js";
 import { idleWorkSnapshot } from "../services/task-admission.js";
 import { createHeartbeatRunOutput } from "../services/heartbeat/run-output.js";
 import { recoveryService } from "../services/recovery/service.js";
@@ -323,6 +323,31 @@ describe("residual recovery production matrix (part 2)", () => {
     expect(await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, run.id),
       eq(heartbeatRunEvents.eventType, "native.local_process_stopped")))).toEqual([]);
     await quiet();
+  });
+  it.each([
+    ["unchanged", "renewal_deadline"],
+    ["shortened", "renewal_rejected"],
+    ["taken over", "renewal_rejected"],
+  ] as const)("stops after both clocks pass expiry with a %s lease", async (change, cause) => {
+    const f = await fixture();
+    const expiry = new Date(Date.now() - 1_000);
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agent.id,
+      runtimeMode: "legacy", status: "running", controllerBootId: legacyControllerBootId,
+      controllerLeaseExpiresAt: expiry, executionStage: "preparing", startedAt: new Date(Date.now() - 61_000),
+    }).returning();
+    if (change !== "unchanged") {
+      await db.update(heartbeatRuns).set(change === "shortened"
+        ? { controllerLeaseExpiresAt: new Date(expiry.getTime() - 500) }
+        : { controllerBootId: randomUUID() }).where(eq(heartbeatRuns.id, run.id));
+    }
+    const controller = new AbortController();
+    const watcher = watchLegacyControllerLease(db, run, controller);
+    try {
+      await vi.waitFor(() => expect(controller.signal.reason).toMatchObject({ leaseLossCause: cause }));
+      expect((await getRun(run.id)).controllerLeaseExpiresAt!.getTime()).toBeLessThanOrEqual(expiry.getTime());
+    } finally {
+      watcher.stop();
+    }
   });
   it("renews without waking recovery and re-reads the moved controller deadline at the old one", async () => {
     const f = await fixture(), old = new Date(Date.now() - 6 * 60_000), expiry = new Date(Date.now() + 20_000);
