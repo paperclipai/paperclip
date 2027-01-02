@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Issue } from "@paperclipai/shared";
+import { useIssueRowDetails } from "@/hooks/useIssueRowDetails";
 import { queryKeys } from "@/lib/queryKeys";
 import { IssuesList } from "./IssuesList";
 
@@ -15,7 +16,7 @@ vi.mock("@/context/DialogContext", () => ({ useDialogActions: () => ({ openNewIs
 vi.mock("@/hooks/useStreamlinedUiEnabled", () => ({ useStreamlinedUiEnabled: () => ({ enabled: settings.streamlined }) }));
 vi.mock("@/hooks/useShowAgentCreatedTasks", () => ({ useShowAgentCreatedTasks: () => false }));
 vi.mock("@/hooks/useWarmTaskDetailCode", () => ({ useWarmTaskDetailCode: () => {} }));
-vi.mock("@/hooks/useIssueRowDetails", () => ({ useIssueRowDetails: () => ({ enrichIssueRow: (issue: Issue) => issue }) }));
+vi.mock("@/hooks/useIssueRowDetails", () => ({ useIssueRowDetails: vi.fn(() => ({ enrichIssueRow: (issue: Issue) => issue })) }));
 vi.mock("@/lib/router", () => ({ useNavigate: () => settings.navigate, Link: ({ children }: { children: ReactNode }) => <a>{children}</a> }));
 vi.mock("./IssueRow", async importOriginal => ({ ...await importOriginal<typeof import("./IssueRow")>(),
   IssueRow: ({ issue }: { issue: Issue }) => <span data-task-row>{issue.title}</span>,
@@ -55,6 +56,38 @@ beforeEach(async () => {
 });
 
 afterEach(async () => { await act(async () => root.unmount()); container.remove(); client.clear(); });
+
+it("reuses row detail inputs across unchanged pages and picks up new hierarchy data", async () => {
+  settings.streamlined = true;
+  localStorage.setItem("provided-pages:company-1", JSON.stringify({ viewMode: "list", groupBy: "none", nestingEnabled: true }));
+  listProps = { enableAgentCreatedVisibilityFilter: true, agents: [], projects: [] };
+  const parent = tasks[0]!;
+  const page = Array.from({ length: 320 }, (_, i) => ({ ...tasks[1]!, id: `child-${i}`, parentId: parent.id }));
+  const parentKey = [...queryKeys.issues.list("company-1"), "hierarchy-index-ancestors", [parent.id]];
+  client.setQueryData(parentKey, [parent]);
+  api.listCompact.mockResolvedValue([]);
+  const detailRows = () => vi.mocked(useIssueRowDetails).mock.lastCall?.[4];
+
+  await render(page);
+  await vi.waitFor(() => expect(client.isFetching()).toBe(0));
+  await render(page);
+  const initial = detailRows();
+  expect(initial).toEqual([...page, parent]);
+  const include = vi.spyOn(await import("@/lib/issue-hierarchy-context"), "includeIssueHierarchyContext");
+  listProps.createIssueLabel = "Updated task";
+  await render(page);
+  expect(include).not.toHaveBeenCalled();
+  include.mockRestore();
+  expect(detailRows()).toBe(initial);
+
+  const updated = { ...parent, title: "Updated parent" };
+  client.setQueryData(parentKey, [updated]);
+  await render(page);
+  expect(detailRows()).toEqual([...page, updated]);
+  const nextPage = [...page, tasks[2]!];
+  await render(nextPage);
+  expect(detailRows()).toEqual([...nextPage, updated]);
+});
 
 it.each([
   { viewMode: "list" },

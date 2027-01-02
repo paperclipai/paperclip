@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useMemo, useRef } from "react";
 import { useQueryView } from "../components/QueryView";
 import { loadIssueHierarchyAncestors, loadIssueHierarchyChildren } from "../lib/issue-hierarchy-context";
 import { useQuery } from "@tanstack/react-query";
@@ -121,8 +121,14 @@ export function useIssueHierarchyContext(companyId: string | null, matches: Issu
   });
   const ancestorsView = useQueryView(ancestors);
   const childrenView = useQueryView(children);
+  const ancestorRows = ancestorsView.kind === "error" ? undefined : ancestors.data;
+  const childRows = childrenView.kind === "error" ? undefined : children.data?.issues;
+  const issues = useMemo(
+    () => [...(ancestorRows ?? []), ...(childRows ?? [])],
+    [ancestorRows, childRows],
+  );
   return {
-    issues: [...(ancestorsView.kind === "error" ? [] : ancestors.data ?? []), ...(childrenView.kind === "error" ? [] : children.data?.issues ?? [])],
+    issues,
     hasMore: children.data?.hasMore ?? false,
     isLoading: ancestors.isLoading || children.isLoading || ancestorsView.kind === "reconnecting" || childrenView.kind === "reconnecting",
     isFetching: ancestors.isFetching || children.isFetching,
