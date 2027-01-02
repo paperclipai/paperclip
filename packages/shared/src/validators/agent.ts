@@ -50,7 +50,7 @@ export const updateAgentInstructionsBundleSchema = z.object({
   entryFile: z.string().trim().min(1).optional(),
   clearLegacyPromptTemplate: z.boolean().optional().default(false),
   requireExistingEntry: z.boolean().optional(),
-});
+}).strict();
 
 export type UpdateAgentInstructionsBundle = z.infer<typeof updateAgentInstructionsBundleSchema>;
 

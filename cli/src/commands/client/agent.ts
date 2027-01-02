@@ -732,9 +732,9 @@ export function registerAgentCommands(program: Command): void {
   addCommonClientOptions(
     agent
       .command("instructions-bundle:update")
-      .description("Update an agent instructions bundle")
+      .description("Update an agent instructions bundle's settings (mode, rootPath, entryFile). Use instructions-file:put to change file content")
       .argument("<agentId>", "Agent ID")
-      .requiredOption("--payload-json <json>", "UpdateAgentInstructionsBundle JSON payload")
+      .requiredOption("--payload-json <json>", "UpdateAgentInstructionsBundle JSON payload (bundle settings only)")
       .action(async (agentId: string, opts: AgentJsonPayloadOptions) => {
         try {
           const ctx = resolveCommandContext(opts);

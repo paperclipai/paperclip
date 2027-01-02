@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { resetAgentSessionSchema, updateAgentSchema } from "./agent.js";
+import { resetAgentSessionSchema, updateAgentInstructionsBundleSchema, updateAgentSchema } from "./agent.js";
 
 describe("agent update schema", () => {
   it.each(["paused", "idle", "terminated"])("accepts lifecycle status request %s", status => {
@@ -36,6 +36,20 @@ describe("reset agent session schema", () => {
     expect(result.success).toBe(false);
     if (!result.success) expect(result.error.issues).toEqual(expect.arrayContaining([
       expect.objectContaining({ path: ["taskKey"] }),
+    ]));
+  });
+});
+
+describe("update agent instructions bundle schema", () => {
+  it("accepts bundle settings", () => {
+    expect(updateAgentInstructionsBundleSchema.parse({ mode: "managed", rootPath: "/root", entryFile: "AGENTS.md" }))
+      .toEqual({ mode: "managed", rootPath: "/root", entryFile: "AGENTS.md", clearLegacyPromptTemplate: false });
+  });
+  it("rejects file content keys instead of dropping them", () => {
+    const result = updateAgentInstructionsBundleSchema.safeParse({ files: [{ path: "AGENTS.md", content: "# new" }] });
+    expect(result.success).toBe(false);
+    if (!result.success) expect(result.error.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: "unrecognized_keys", keys: ["files"] }),
     ]));
   });
 });
