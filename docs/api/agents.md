@@ -190,6 +190,8 @@ Removes an access member. Returns `422` when attempting to remove the privacy ow
 GET /api/companies/{companyId}/agents/{agentId}/dot-binding
 ```
 
+While `binding.status` is `pairing`, only the signed-in operator who created the pending pairing can receive `binding.pairingOperatorId`. The operator must still be eligible to configure the agent. An absent field does not confirm ownership. Before showing or copying the one-use code or full prompt, fetch the connection again. Check the operator ID, binding ID, server URL and unexpired pairing deadline against the original pairing. This read never returns the code.
+
 While Dot awaits verification, `binding.setupVerification` tells a signed-in operator how to continue. Only `available` permits offering a verification prompt to the pairing operator. Check the same binding ID, generation and value again before copying, and retry any expired test event first. `operator_required` means a different operator paired this Dot. `reconnect` means the pairing operator needs a new authorization, even if `connected` is true or a test event expired. The field is omitted without a qualifying operator, on a changed binding or during an active assignment. An absent value gives no guidance about ownership. The field grants no task access.
 
 When the event subscription has expired, `binding.subscriptionRenewalOperatorId` identifies the signed-in pairing operator if the connection is authorized and idle. Check the same company, agent, operator, binding ID and generation with a fresh read before exposing renewal instructions. The field is omitted in other states. This response grants no permission to use the event subscription.

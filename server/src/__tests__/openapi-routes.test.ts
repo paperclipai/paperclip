@@ -1627,6 +1627,8 @@ describe("openapi routes", () => {
     expect(invitations.post.requestBody.content["application/json"].schema.additionalProperties).toBe(false);
     const base = "/api/companies/{companyId}/agents/{agentId}/dot-binding";
     const state = spec.paths[base].get.responses["200"].content["application/json"].schema;
+    expect(state.properties.binding.properties.pairingOperatorId).toMatchObject({ type: "string" });
+    expect(state.properties.binding.required).not.toContain("pairingOperatorId");
     expect(state.properties.binding.properties.setupVerification).toMatchObject({ type: "string", enum: ["available", "operator_required", "reconnect"] });
     expect(state.properties.binding.required).not.toContain("setupVerification");
     expect(state.properties.binding.properties.subscriptionRenewalOperatorId).toMatchObject({ type: "string" });

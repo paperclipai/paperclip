@@ -320,11 +320,14 @@ it("keeps invite routes company-scoped and denies viewers and agent actors", asy
 
 it("keeps a replacement Dot binding when a stale Runtime page disconnects", async () => {
   const { companyId, userId } = await fixture();
+  const other = randomUUID();
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
-    req.actor = { type: "board", source: "session", userId, companyIds: [companyId],
-      memberships: [{ companyId, membershipRole: "owner", status: "active" }] };
+    const actor = req.headers["x-test-actor"];
+    req.actor = { type: "board", source: actor === "local" ? "local_implicit" : actor === "support" ? "cloud_tenant" : "session",
+      supportSession: actor === "support", userId: actor === "other" ? other : userId, companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: actor === "viewer" ? "viewer" : "owner", status: "active" }] };
     next();
   });
   app.use(dotRunnerRoutes(db));
@@ -335,6 +338,14 @@ it("keeps a replacement Dot binding when a stale Runtime page disconnects", asyn
   const invited = await api.post(`/companies/${companyId}/dot-invitations`).send({}).expect(200);
   const path = `/companies/${companyId}/agents/${invited.body.agent.id}/dot-binding`;
   const original = await api.post(path).send({}).expect(201);
+  const pending = (await api.get(path).expect(200)).body.binding;
+  expect(pending).toMatchObject({ id: original.body.bindingId, status: "pairing", pairingOperatorId: userId });
+  expect(pending).not.toHaveProperty("pairingCode");
+  for (const actor of ["viewer", "other", "local", "support"]) {
+    const state = (await api.get(path).set("x-test-actor", actor).expect(200)).body.binding;
+    expect(state.id).toBe(original.body.bindingId);
+    expect(state).not.toHaveProperty("pairingOperatorId");
+  }
   const replacement = await api.post(path).send({ replaceBindingId: original.body.bindingId }).expect(201);
   await api.delete(path).query({ expectedBindingId: original.body.bindingId }).expect(409);
   expect((await api.get(path).expect(200)).body.binding).toMatchObject({ id: replacement.body.bindingId, status: "pairing" });
@@ -375,6 +386,7 @@ it("limits Dot verification and subsequent chat pickup to the authenticated pair
   const read = async (actor = "operator") => (await request(app)
     .get(`/companies/${companyId}/agents/${agent.id}/dot-binding`).set("x-test-actor", actor).expect(200)).body.binding;
   const verifying = await read();
+  expect(verifying).not.toHaveProperty("pairingOperatorId");
   await db.update(mcpOauthGrants).set({ revokedAt: now }).where(eq(mcpOauthGrants.id, grant.id));
   expect(await read()).toMatchObject({ connected: true, setupVerification: "reconnect" });
   expect((await read("other")).setupVerification).toBe("operator_required");
