@@ -64,6 +64,7 @@ import {
   type ActivityPublication,
 } from "../services/activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
+import { prepareIssueCommentInsert } from "../services/issue-comment-writes.js";
 import { issueTreeControlService } from "../services/issue-tree-control.js";
 import { listIssueDependencyReadinessMap } from "../services/issues.js";
 import { extractClaimToken, verifyClaimToken } from "../services/headless-task-queue.js";
@@ -723,11 +724,12 @@ export function headlessChannelsSchemasRoutes(
 
       const txResult = await db.transaction(async (tx) => {
         if (needsSerializedThreadCheck) {
-          await tx
-            .select({ id: issues.id })
+          const [locked] = await tx
+            .select({ xid: sql<string>`pg_current_xact_id()::text` })
             .from(issues)
             .where(eq(issues.id, targetIssue.id))
             .for("update");
+          if (locked?.xid) primeDatabaseWorkTransactionId(tx, locked.xid);
         }
 
         if (clientRequestId) {
@@ -786,8 +788,8 @@ export function headlessChannelsSchemasRoutes(
         }
 
         const now = new Date();
-        const [inserted] = await tx
-          .insert(issueComments)
+        const insertComment = await prepareIssueCommentInsert(tx, targetIssue.companyId);
+        const [inserted] = await insertComment
           .values({
             id: mintTimeOrderedUuid(now.getTime()),
             companyId: targetIssue.companyId,
@@ -816,12 +818,7 @@ export function headlessChannelsSchemasRoutes(
             schemaBlocks: issueComments.schemaBlocks,
             noSync: issueComments.noSync,
             createdAt: issueComments.createdAt,
-            xid: sql<string>`pg_current_xact_id()::text`,
           });
-
-        if (inserted?.xid) {
-          primeDatabaseWorkTransactionId(tx, inserted.xid);
-        }
 
         await tx
           .update(issues)

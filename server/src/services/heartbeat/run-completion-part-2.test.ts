@@ -19,7 +19,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { createNativeRunLogCoverageVerifier, formatNativeRunLogEvent } from "../native-runtime/native-run-log-export.js";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agents, agentWakeupRequests, approvals, chatCompletionDeliveries, chatTaskHandoffs, companySecrets, companySecretVersions, issueApprovals, budgetIncidents, budgetPolicies, budgetReservations, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, approvals, chatCompletionDeliveries, chatTaskHandoffs, companySecrets, companySecretVersions, issueApprovals, budgetIncidents, budgetPolicies, budgetReservations, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations, plugins } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -44,7 +44,10 @@ import { WORKSPACE_RUNTIME_UPDATING_RETRY, WorkspaceProviderFailureError, worksp
 import { GitConnectionFailureError } from "../git-connection-failure.js";
 import { isGitHubWorkspaceCloneAuthFailure } from "../git-auth-connection-detection.js";
 import { SecretProviderClientError } from "../../secrets/types.js";
-import { agentRunFailureCause } from "../agent-task-run-telemetry.js";
+import { agentRunFailureCause, emitAgentTaskRun, emitAgentTaskRunById } from "../agent-task-run-telemetry.js";
+import { captureRunSpans } from "../../__tests__/helpers/capture-run-spans.js";
+import { drainHeartbeatRunsToQuiescence } from "../../__tests__/helpers/drain-heartbeat-runs.js";
+import { registerServerAdapter, unregisterServerAdapter } from "../../adapters/index.js";
 import { logger } from "../../middleware/logger.js";
 import { conflict, forbidden, HttpError, notFound, unprocessable } from "../../errors.js";
 import { continuesAutomatically, continuesAutomaticallySql, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
@@ -79,6 +82,9 @@ import { NativePredecessorRetirementUnprovenError } from "../native-runtime/pred
 import { createUnconfirmedPluginCheckpointError } from "../environment-task-runtime.js";
 import { pluginTaskResumeRefused } from "../plugin-task-resume.js";
 import { executionWorkspaceService } from "../execution-workspaces.js";
+import { ChatCompletionSupersededError } from "../chat-completion-delivery.js";
+import { environmentRuntimeService } from "../environment-runtime.js";
+import { environmentService } from "../environments.js";
 import { resetTables } from "../../__tests__/helpers/reset-tables.js";
 import { db, fixture, read, support, useRunCompletionHarness } from "./__tests__/run-completion-harness.js";
 
@@ -87,9 +93,21 @@ vi.mock("../../error-reporter.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../../error-reporter.js")>();
   return { ...actual, reportServerRunFailure: vi.fn(actual.reportServerRunFailure) };
 });
+const mockTelemetryClient = vi.hoisted(() => ({
+  track: vi.fn(),
+  hashPrivateRef: vi.fn((value: string) => `hashed:${value}`),
+}));
+vi.mock("../../telemetry.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../../telemetry.js")>();
+  return { ...actual, getTelemetryClient: () => mockTelemetryClient };
+});
 vi.mock("../run-failure-report.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../run-failure-report.js")>();
   return { ...actual, reportRunFailure: vi.fn(actual.reportRunFailure) };
+});
+vi.mock("../agent-task-run-telemetry.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../agent-task-run-telemetry.js")>();
+  return { ...actual, emitAgentTaskRun: vi.fn(actual.emitAgentTaskRun) };
 });
 
 describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)("heartbeat run completion boundary (part 2)", () => {
@@ -2060,6 +2078,9 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         ? { outcome: "scheduled", run: f.run, dueAt: new Date("2099-01-01T00:00:00.000Z"), attempt: 1, maxAttempts: 12, reusedExisting: false }
         : { outcome: scenario, reason: "Fixture scheduler boundary", issueId: null } as never);
       vi.mocked(reportRunFailure).mockClear();
+      vi.mocked(emitAgentTaskRun).mockClear();
+      mockTelemetryClient.track.mockClear();
+      const spans = captureRunSpans();
       await f.completion.failRun({
         ...f.failure(err),
         issueId: issue!.id,
@@ -2068,21 +2089,89 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         predecessorRetirementFallback: { version: 1, providerWorkStarted: false, predecessorRunId,
           replacedProviderLeaseIds: ["sandbox-lease-1"] },
       });
-      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "native_predecessor_retirement_unproven" });
+      await vi.waitFor(() => {
+        expect(spans().filter(span => span.name === "Process task run")).toHaveLength(1);
+      });
+      const failedRow = await read(f.run.id);
+      expect(failedRow).toMatchObject({ status: "failed", errorCode: "native_predecessor_retirement_unproven" });
       expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(
         expect.objectContaining({ id: f.run.id }), f.agent, { retryReason: "interrupted_preparation" });
       const write = f.deps.setRunStatusIfRunning.mock.calls.find(call => call[1] === "failed");
+      expect(write?.[2]?.resultJson).toMatchObject({ predecessorRetirementRetry: "pending" });
       expect(write?.[3]).toMatchObject({ phase: "execute", predecessorRetirementRetry: "pending" });
       expect(reportRunFailure).toHaveBeenCalledOnce();
       expect(reportRunFailure).toHaveBeenCalledWith(db,
         expect.objectContaining({ id: f.run.id, status: "failed", errorCode: "native_predecessor_retirement_unproven" }),
         expect.objectContaining({ phase: "execute", error: err,
           predecessorRetirementRetry: scenario === "scheduled" ? "scheduled" : "not_scheduled" }));
+      expect(emitAgentTaskRun).toHaveBeenCalledOnce();
+      const trackedRuns = () => mockTelemetryClient.track.mock.calls.filter(call => call[0] === "agent.task_run");
+      if (scenario === "scheduled") {
+        expect(failedRow.resultJson).toMatchObject({ predecessorRetirementRetry: "scheduled" });
+        expect(trackedRuns()).toHaveLength(0);
+      } else {
+        expect(failedRow.resultJson).toMatchObject({ predecessorRetirementRetry: "not_scheduled" });
+        await vi.waitFor(() => expect(trackedRuns()).toHaveLength(1));
+        expect(trackedRuns()[0]?.[1]).toMatchObject({ state: "failed", failure_cause: "platform_error" });
+      }
     });
+
+  it("keeps late agent.task_run suppression via the atomic pending marker even if persisting the scheduled marker later fails", async () => {
+    const f = await fixture({ runtimeMode: "native" });
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Scheduled marker write failure fallback",
+      assigneeAgentId: f.agent.id,
+      status: "in_progress",
+    }).returning();
+    const predecessorRunId = randomUUID();
+    const err = new NativePredecessorRetirementUnprovenError(
+      predecessorRunId,
+      "sandbox-lease-1",
+      new Error("runner_state_identity_mismatch: remote_warm_session_unproven"),
+    );
+    f.deps.scheduleBoundedRetryForRun.mockImplementationOnce(async () => {
+      // Simulate the run leaving "failed" before reportPredecessorRetirementDecision's conditional UPDATE runs,
+      // while checking that the initial failedRunWrite already committed predecessorRetirementRetry: "pending".
+      const duringDecision = await read(f.run.id);
+      expect(duringDecision.resultJson).toMatchObject({ predecessorRetirementRetry: "pending" });
+      return {
+        outcome: "scheduled",
+        run: f.run,
+        dueAt: new Date("2099-01-01T00:00:00.000Z"),
+        attempt: 1,
+        maxAttempts: 12,
+        reusedExisting: false,
+      };
+    });
+    mockTelemetryClient.track.mockClear();
+    await f.completion.failRun({
+      ...f.failure(err),
+      issueId: issue!.id,
+      legacyAdapterEntered: false,
+      nativeDispatchMayHaveStarted: false,
+      predecessorRetirementFallback: {
+        version: 1,
+        providerWorkStarted: false,
+        predecessorRunId,
+        replacedProviderLeaseIds: ["sandbox-lease-1"],
+      },
+    });
+    // Even if a late emitter read the row while it still carried "pending" (before or without the "scheduled" update),
+    // isScheduledPredecessorRetirementRetry suppresses duplicate platform_error emission.
+    await db
+      .update(heartbeatRuns)
+      .set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"predecessorRetirementRetry":"pending"}'::jsonb` })
+      .where(eq(heartbeatRuns.id, f.run.id));
+    await emitAgentTaskRunById(db, { companyId: f.run.companyId, runId: f.run.id });
+    expect(mockTelemetryClient.track.mock.calls.filter(call => call[0] === "agent.task_run")).toHaveLength(0);
+  });
 
   it("still reports an unretired predecessor when completion fails before its fresh-sandbox retry", async () => {
     const f = await fixture({ runtimeMode: "native" });
     vi.mocked(reportRunFailure).mockClear();
+    vi.mocked(emitAgentTaskRun).mockClear();
+    mockTelemetryClient.track.mockClear();
     f.deps.classifyAndPersistRunLiveness.mockRejectedValueOnce(new Error("fixture liveness failure"));
     const predecessorRunId = randomUUID();
     const err = new NativePredecessorRetirementUnprovenError(predecessorRunId, "sandbox-lease-1",
@@ -2095,6 +2184,149 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(reportRunFailure).toHaveBeenCalledWith(db,
       expect.objectContaining({ id: f.run.id, errorCode: "native_predecessor_retirement_unproven" }),
       expect.objectContaining({ phase: "execute", predecessorRetirementRetry: "not_scheduled" }));
+    expect(emitAgentTaskRun).toHaveBeenCalledOnce();
+    await vi.waitFor(() => {
+      expect(mockTelemetryClient.track.mock.calls.filter(call => call[0] === "agent.task_run")).toHaveLength(1);
+    });
+  });
+
+  it("suppresses premature agent.task_run platform_error in heartbeatService when predecessor-retirement fallback retry is scheduled and emits when unscheduled", async () => {
+    const adapterType = `predecessor_retirement_telemetry_${randomUUID().slice(0, 8)}`;
+    let shouldCancelTaskBeforeFail = false;
+    let attempts = 0;
+    registerServerAdapter({
+      type: adapterType,
+      execute: async (ctx) => {
+        attempts += 1;
+        if (attempts === 1 || shouldCancelTaskBeforeFail) {
+          await db.update(heartbeatRuns).set({ runtimeMode: "native" }).where(eq(heartbeatRuns.id, ctx.runId));
+          await db.insert(environmentLeases).values({
+            companyId: ctx.agent.companyId,
+            heartbeatRunId: ctx.runId,
+            leasePolicy: "reuse_by_environment",
+            provider: "sandbox",
+            providerLeaseId: "sandbox-lease-1",
+          });
+          if (shouldCancelTaskBeforeFail && ctx.context.issueId) {
+            await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, String(ctx.context.issueId)));
+          }
+          throw new NativePredecessorRetirementUnprovenError(
+            randomUUID(),
+            "sandbox-lease-1",
+            new Error("runner_state_identity_mismatch: remote_warm_session_unproven"),
+          );
+        }
+        if (ctx.context.issueId) {
+          await db.update(issues).set({ status: "done" }).where(eq(issues.id, String(ctx.context.issueId)));
+        }
+        return {
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          resultJson: { finalResponse: "Recovered on fresh sandbox" },
+        };
+      },
+      testEnvironment: async () => ({
+        adapterType,
+        status: "pass",
+        checks: [],
+        testedAt: new Date().toISOString(),
+      }),
+    });
+    const heartbeat = heartbeatService(db);
+    onTestFinished(async () => {
+      await drainHeartbeatRunsToQuiescence(db, heartbeat);
+      unregisterServerAdapter(adapterType);
+    });
+
+    const [company] = await db.insert(companies).values({
+      name: "Telemetry Deferral",
+      issuePrefix: "PRTD",
+      defaultResponsibleUserId: "local-board",
+    }).returning();
+    const [agent] = await db.insert(agents).values({
+      companyId: company!.id,
+      name: "Warm Adapter Worker",
+      role: "engineer",
+      status: "idle",
+      adapterType,
+      adapterConfig: {},
+      runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } },
+      permissions: {},
+    }).returning();
+    const [scheduledIssue] = await db.insert(issues).values({
+      companyId: company!.id,
+      title: "Recover on fresh sandbox",
+      status: "in_progress",
+      assigneeAgentId: agent!.id,
+      responsibleUserId: "local-board",
+      issueNumber: 1,
+      identifier: "PRTD-1",
+    }).returning();
+
+    vi.mocked(emitAgentTaskRun).mockClear();
+    mockTelemetryClient.track.mockClear();
+    const spans = captureRunSpans();
+    const firstRun = await heartbeat.invoke(agent!.id, "on_demand", { issueId: scheduledIssue!.id }, "manual");
+    expect(firstRun).not.toBeNull();
+    await heartbeat.drainActiveRunExecutions();
+    await db.delete(environmentLeases).where(eq(environmentLeases.heartbeatRunId, firstRun!.id));
+    await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 60_000));
+    await heartbeat.resumeQueuedRunsForAgent(company!.id, agent!.id);
+    await drainHeartbeatRunsToQuiescence(db, heartbeat);
+
+    const settledFirst = await read(firstRun!.id);
+    expect(settledFirst).toMatchObject({
+      status: "failed",
+      errorCode: "native_predecessor_retirement_unproven",
+      resultJson: expect.objectContaining({ predecessorRetirementRetry: "scheduled" }),
+    });
+    // Both the superseded probe run and the replacement run finish their OTel Process task run traces,
+    // while only the replacement run emits an agent.task_run telemetry event ("succeeded").
+    await vi.waitFor(() => {
+      expect(
+        spans()
+          .filter(span => span.name === "Process task run")
+          .map(span => span.attributes["paperclip.task.run.outcome"]),
+      ).toEqual(["failed", "succeeded"]);
+    });
+    const trackedScheduledCalls = mockTelemetryClient.track.mock.calls.filter(call => call[0] === "agent.task_run");
+    expect(trackedScheduledCalls).toHaveLength(1);
+    expect(trackedScheduledCalls[0]?.[1]).toMatchObject({ state: "succeeded" });
+
+    // Unscheduled case: task cancelled before retry decision, so replacement retry is refused and platform_error MUST emit.
+    shouldCancelTaskBeforeFail = true;
+    const [unscheduledIssue] = await db.insert(issues).values({
+      companyId: company!.id,
+      title: "Cancelled before fresh-sandbox retry",
+      status: "in_progress",
+      assigneeAgentId: agent!.id,
+      responsibleUserId: "local-board",
+      issueNumber: 2,
+      identifier: "PRTD-2",
+    }).returning();
+    vi.mocked(emitAgentTaskRun).mockClear();
+    mockTelemetryClient.track.mockClear();
+    const unscheduledRun = await heartbeat.invoke(agent!.id, "on_demand", { issueId: unscheduledIssue!.id }, "manual");
+    expect(unscheduledRun).not.toBeNull();
+    await drainHeartbeatRunsToQuiescence(db, heartbeat);
+
+    const settledUnscheduled = await read(unscheduledRun!.id);
+    expect(settledUnscheduled).toMatchObject({
+      status: "failed",
+      errorCode: "native_predecessor_retirement_unproven",
+      resultJson: expect.objectContaining({
+        predecessorRetirementRetry: "not_scheduled",
+        continuationScheduling: "refused",
+      }),
+    });
+    await vi.waitFor(() => {
+      expect(mockTelemetryClient.track.mock.calls.filter(call => call[0] === "agent.task_run")).toHaveLength(1);
+    });
+    expect(mockTelemetryClient.track.mock.calls.find(call => call[0] === "agent.task_run")?.[1]).toMatchObject({
+      state: "failed",
+      failure_cause: "platform_error",
+    });
   });
 
   it("does not defer the report of an unretired predecessor that has no fresh-sandbox fallback", async () => {
@@ -2821,4 +3053,129 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       }
     },
   );
+
+  it.each([
+    ["setup", "direct ChatCompletionSupersededError", () => new ChatCompletionSupersededError()],
+    ["setup", "wrapped ChatCompletionSupersededError", () => new Error("retry setup failed", { cause: new ChatCompletionSupersededError() })],
+    ["run", "direct ChatCompletionSupersededError", () => new ChatCompletionSupersededError()],
+  ] as const)(
+    "records chat_completion_superseded without retries when %s fails with %s",
+    async (phase, _label, buildError) => {
+      const f = await fixture(
+        {
+          runtimeMode: "native",
+          contextSnapshot: { wakeReason: "chat_task_completed" },
+        },
+        `CS${randomUUID().slice(0, 4)}`,
+      );
+
+      if (phase === "setup") {
+        await f.completion.failRunSetup({
+          ...f.setup(buildError(), false),
+          nativeDispatchMayHaveStarted: true,
+        });
+      } else {
+        await f.completion.failRun(f.failure(buildError()));
+      }
+
+      const failed = await read(f.run.id);
+      expect(failed).toMatchObject({
+        status: "failed",
+        errorCode: "chat_completion_superseded",
+      });
+      expect(failed.resultJson).not.toHaveProperty("failureCause");
+      expect(
+        agentRunFailureCause({ errorCode: failed.errorCode, providerFailureCategory: null }),
+      ).toBe("task_changed");
+      expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+      expect(
+        f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible,
+      ).not.toHaveBeenCalled();
+      expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(
+        expect.objectContaining({ id: f.run.id, errorCode: "chat_completion_superseded" }),
+        expect.objectContaining({ suppressImmediateRecovery: true }),
+      );
+      expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(
+        f.agent.id,
+        "failed",
+        expect.any(String),
+        expect.objectContaining({ keepIdleOnFailure: true }),
+      );
+    },
+  );
+
+  it("routes a plugin environment driver with no running worker to plugin_worker_unavailable in failRunSetup", async () => {
+    const f = await fixture({ runtimeMode: "legacy" }, `PW${randomUUID().slice(0, 4)}`);
+    const pluginId = randomUUID();
+    const pluginKey = `acme.cold-wake-${pluginId.slice(0, 8)}`;
+    const driverKey = "cold-driver";
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey,
+      packageName: "@acme/cold-wake",
+      version: "1.0.0",
+      apiVersion: 1,
+      categories: ["automation"],
+      manifestJson: {
+        id: pluginKey,
+        apiVersion: 1,
+        version: "1.0.0",
+        displayName: "Cold Wake Driver",
+        description: "Test cold-wake plugin environment driver",
+        author: "Acme",
+        categories: ["automation"],
+        capabilities: ["environment.drivers.register"],
+        entrypoints: { worker: "dist/worker.js" },
+        environmentDrivers: [{ driverKey, displayName: "Cold Driver", configSchema: { type: "object" } }],
+      },
+      status: "ready",
+      installOrder: 1,
+      updatedAt: new Date(),
+    } as never);
+    const environment = await environmentService(db).create(f.run.companyId, {
+      name: "Cold Wake Plugin Env",
+      driver: "plugin",
+      status: "active",
+      config: { pluginKey, driverKey, driverConfig: {} },
+      envVars: {},
+    });
+    const runtime = environmentRuntimeService(db, {
+      pluginWorkerManager: {
+        isRunning: () => false,
+        getWorker: () => null,
+        call: vi.fn(),
+      } as never,
+    });
+    const orchestrator = environmentRunOrchestrator(db, { environmentRuntime: runtime });
+    const outerErr = await orchestrator
+      .acquireLease({
+        companyId: f.run.companyId,
+        environment: environment as never,
+        issueId: null,
+        agentId: f.agent.id,
+        heartbeatRunId: f.run.id,
+        persistedExecutionWorkspace: null,
+        executionWorkspaceSettings: null,
+        adapterType: "process",
+      })
+      .catch((err: unknown) => err);
+
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({
+      outcome: "not_scheduled",
+      reason: "Fixture scheduler boundary",
+      issueId: null,
+    });
+    await f.completion.failRunSetup(f.setup(outerErr, false));
+
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "plugin_worker_unavailable",
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    });
+    expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(
+      expect.objectContaining({ id: f.run.id, errorCode: "plugin_worker_unavailable" }),
+      f.agent,
+    );
+  });
 });

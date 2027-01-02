@@ -13,6 +13,7 @@ import { redactSensitiveText } from "../../redaction.js";
 import type { NativeExecutionContext } from "./native-execution-context.js";
 import {
   RemoteRunnerRecoveryError,
+  SETTLED_EXIT_PROOF_READ_STATE_TIMEOUT_MS,
   attachRemoteRunnerRecoveryDiagnostic,
   diagnosticMatchesSettledRunnerExit,
   formatStoppedPluginTaskCompletionDiagnostic,
@@ -31,6 +32,27 @@ import {
 import { createSameTaskRetirementTransport } from "./plugin-runner-task-retirement.js";
 
 const RELAUNCH_TICKET_TTL_MS = 60_000;
+const REATTACHMENT_RETRY_DELAYS_MS = [100, 300] as const;
+
+async function retryReattachmentPluginTaskOperation<T>(
+  operation: () => Promise<T>,
+  deadlineMs: number,
+): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (readRemoteRunnerRecoveryError(error)) throw error;
+      const meta = readPluginTaskError(error);
+      const backoffMs = REATTACHMENT_RETRY_DELAYS_MS[attempt];
+      if (!meta || isNonRetryablePluginTaskError(meta) || backoffMs === undefined || Date.now() + backoffMs >= deadlineMs) {
+        throw error;
+      }
+      await new Promise<void>(resolve => setTimeout(resolve, backoffMs));
+      if (Date.now() >= deadlineMs) throw error;
+    }
+  }
+}
 
 async function createStoppedPluginRunnerTaskError(
   task: (operation: unknown) => Promise<unknown>,
@@ -40,14 +62,19 @@ async function createStoppedPluginRunnerTaskError(
   settledExitPolicy?: SettledRemoteRunnerExitPolicy,
 ): Promise<unknown> {
   const operation = environmentTaskOperationSchema.parse({ kind: "read_state", identity });
+  const readStateTimeoutMs = settledExitPolicy ? SETTLED_EXIT_PROOF_READ_STATE_TIMEOUT_MS : undefined;
+  const readStateDeadline = readStateTimeoutMs !== undefined ? Date.now() + readStateTimeoutMs : 0;
   const { durableState, readStateRecord, exitedDiagnostics } =
     operation.kind === "read_state"
       ? await readStoppedPluginTaskDiagnostics({
           status,
-          readState: () => task(operation),
+          readState: readStateTimeoutMs !== undefined
+            ? () => retryReattachmentPluginTaskOperation(() => task(operation), readStateDeadline)
+            : () => task(operation),
           parseStateResult: (raw) => environmentTaskResultSchema.parse(raw),
           matchesIdentity: (state) => pluginRunnerStateMatchesIdentity(state, operation.identity),
           redact: redactSensitiveText,
+          ...(readStateTimeoutMs !== undefined ? { timeoutMs: readStateTimeoutMs } : {}),
         })
       : { durableState: "not_retained" as const, readStateRecord: undefined, exitedDiagnostics: {} };
   const error = new RemoteRunnerRecoveryError({
@@ -75,29 +102,17 @@ export async function verifyPluginRunnerTaskReattachment(
   const operation = environmentTaskOperationSchema.parse({ kind: "read_state", identity });
   if (operation.kind !== "read_state") throw new Error("Plugin Runner recovery identity unavailable");
   let rawStatus: unknown;
-  const retryDelaysMs = [100, 300] as const;
-  const reattachDeadline = Date.now() + DEFAULT_STATUS_READ_WINDOW_MS;
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      rawStatus = await task({ kind: "status" });
-      break;
-    } catch (error) {
-      if (readRemoteRunnerRecoveryError(error)) throw error;
-      const meta = readPluginTaskError(error);
-      if (
-        meta &&
-        !isNonRetryablePluginTaskError(meta) &&
-        attempt < retryDelaysMs.length &&
-        Date.now() < reattachDeadline
-      ) {
-        await delay(retryDelaysMs[attempt]!);
-        continue;
-      }
-      throw attachRemoteRunnerRecoveryDiagnostic(error, {
-        stage: "process_verification",
-        reason: "probe_transport_failed",
-      });
-    }
+  try {
+    rawStatus = await retryReattachmentPluginTaskOperation(
+      () => task({ kind: "status" }),
+      Date.now() + DEFAULT_STATUS_READ_WINDOW_MS,
+    );
+  } catch (error) {
+    if (readRemoteRunnerRecoveryError(error)) throw error;
+    throw attachRemoteRunnerRecoveryDiagnostic(error, {
+      stage: "process_verification",
+      reason: "probe_transport_failed",
+    });
   }
   const parsedStatus = environmentTaskResultSchema.safeParse(rawStatus);
   if (!parsedStatus.success || parsedStatus.data.kind !== "status") {
@@ -238,6 +253,9 @@ export function createPluginRunnerTaskOwner(input: {
   let released = false;
   let submitted = launched;
   let detached = false;
+  let detachGeneration = 0;
+  let retireInFlight: Promise<boolean> | null = null;
+  let retiredBySupersededCleanup = false;
   let prpAuthenticated = false;
   let adoptionVerified = false;
   let reattachmentInFlight: Promise<void> | null = null;
@@ -283,28 +301,37 @@ export function createPluginRunnerTaskOwner(input: {
     return parseEnvironmentTaskResult(operation, taskId, await (phase
       ? measureRunPhase(phase, () => taskFn(operation, { expectedTaskId: taskId })) : taskFn(operation, { expectedTaskId: taskId })));
   };
-  const sendStopOnce = (): Promise<void> => {
+  const sendStopOnce = (allowDetached = false): Promise<void> => {
     if (stopSent) return Promise.resolve();
-    stopRequestInFlight ??= (async () => {
+    if (stopRequestInFlight) return stopRequestInFlight;
+    const generation = detachGeneration;
+    const isCancelledByDetach = () => (!allowDetached && detached) || detachGeneration !== generation;
+    let request!: Promise<void>;
+    request = (async () => {
       const deadline = Date.now() + STOP_RETRY_WINDOW_MS;
       for (let attempt = 0; ; attempt++) {
+        if (isCancelledByDetach()) throw new Error("Plugin Runner termination cancelled");
         try {
           await call({ kind: "stop" });
+          if (isCancelledByDetach()) throw new Error("Plugin Runner termination cancelled");
           stopSent = true;
           return;
         } catch (error) {
-          if (detached) throw new Error("Plugin Runner termination cancelled");
+          if (isCancelledByDetach()) throw new Error("Plugin Runner termination cancelled");
           const pluginTaskError = readPluginTaskError(error), backoffMs = pollDelayMs(attempt);
           if (!pluginTaskError || isNonRetryablePluginTaskError(pluginTaskError) || attempt + 1 >= MAX_STOP_ATTEMPTS || Date.now() + backoffMs > deadline) {
             throw error;
           }
           await delay(backoffMs);
-          if (detached) throw new Error("Plugin Runner termination cancelled");
+          if (isCancelledByDetach()) throw new Error("Plugin Runner termination cancelled");
           if (Date.now() >= deadline) throw error;
         }
       }
-    })().finally(() => { stopRequestInFlight = null; });
-    return stopRequestInFlight;
+    })().finally(() => {
+      if (stopRequestInFlight === request) stopRequestInFlight = null;
+    });
+    stopRequestInFlight = request;
+    return request;
   };
   let removeStartupAbort = () => {};
   const bindStartupAbort = () => {
@@ -325,7 +352,8 @@ export function createPluginRunnerTaskOwner(input: {
     if (input.projectAuthCheckVersion !== 1) throw new Error("Plugin Runner managed project authentication validation unavailable");
     const provider = input.harness === "codex" ? "openai" : input.harness === "claude" ? "anthropic" : input.harness;
     const retryDeadline = Date.now() + PROJECT_AUTH_RETRY_WINDOW_MS;
-    const deadline = input.executionContext ? Math.min(retryDeadline, input.executionContext.deadlineAtMs) : retryDeadline;
+    const currentDeadline = () =>
+      input.executionContext ? Math.min(retryDeadline, input.executionContext.deadlineAtMs) : retryDeadline;
     let validation!: PluginEnvironmentTaskResult;
     for (let attempt = 0; ; attempt++) {
       try {
@@ -334,12 +362,12 @@ export function createPluginRunnerTaskOwner(input: {
       } catch (error) {
         if (released || stopRequested || input.executionContext?.signal.aborted) throw new Error("Plugin Runner preparation cancelled");
         const pluginTaskError = readPluginTaskError(error), backoffMs = projectAuthRetryDelayMs(attempt);
-        if (!pluginTaskError || pluginTaskError.retryable !== true || isNonRetryablePluginTaskError(pluginTaskError) || attempt + 1 >= PROJECT_AUTH_MAX_ATTEMPTS || Date.now() + backoffMs >= deadline) {
+        if (!pluginTaskError || pluginTaskError.retryable !== true || isNonRetryablePluginTaskError(pluginTaskError) || attempt + 1 >= PROJECT_AUTH_MAX_ATTEMPTS || Date.now() + backoffMs >= currentDeadline()) {
           throw error;
         }
         await delay(backoffMs, undefined, input.executionContext ? { signal: input.executionContext.signal } : undefined).catch(() => {});
         if (released || stopRequested || input.executionContext?.signal.aborted) throw new Error("Plugin Runner preparation cancelled");
-        if (Date.now() >= deadline) throw error;
+        if (Date.now() >= currentDeadline()) throw error;
       }
     }
     if (released || stopRequested) throw new Error("Plugin Runner preparation cancelled");
@@ -477,11 +505,20 @@ export function createPluginRunnerTaskOwner(input: {
     }
     return { stopped: Boolean(stoppedState), observedStatus, lastError };
   };
-  const stopAndConfirm = () => {
+  const stopAndConfirm = (allowDetached = false) => {
     if (stopSent && stoppedState?.executionStopped === true) return Promise.resolve();
-    stopInFlight ??= (async () => {
-      await sendStopOnce();
-      const { stopped, observedStatus, lastError } = await pollUntilStopped(Date.now() + 15_000);
+    if (stopInFlight) return stopInFlight;
+    const generation = detachGeneration;
+    const isCancelledByDetach = () => (!allowDetached && detached) || detachGeneration !== generation;
+    let inflight!: Promise<void>;
+    inflight = (async () => {
+      await sendStopOnce(allowDetached);
+      if (isCancelledByDetach()) throw new Error("Plugin Runner termination cancelled");
+      const { stopped, observedStatus, lastError } = await pollUntilStopped(
+        Date.now() + 15_000,
+        () => !isCancelledByDetach(),
+      );
+      if (isCancelledByDetach()) throw new Error("Plugin Runner termination cancelled");
       if (stopped) return;
       throw new Error(
         observedStatus
@@ -490,9 +527,10 @@ export function createPluginRunnerTaskOwner(input: {
         lastError !== undefined ? { cause: lastError } : undefined,
       );
     })().finally(() => {
-      stopInFlight = null;
+      if (stopInFlight === inflight) stopInFlight = null;
     });
-    return stopInFlight;
+    stopInFlight = inflight;
+    return inflight;
   };
   const relaunchStopped = (spec: RunnerProcessLaunchSpec, relaunch: NonNullable<typeof input.relaunch>): RunnerProcessHandle => {
     const native = spec.nativeRunner;
@@ -913,7 +951,15 @@ export function createPluginRunnerTaskOwner(input: {
         registrationReleased = true;
         prefetchedEndpoint = null;
         if (generation === registrationGeneration) released = true;
-        if (reason === "detach") { released = true; detached = true; }
+        if (reason === "detach") {
+          released = true;
+          detached = true;
+          retiredBySupersededCleanup = false;
+          detachGeneration += 1;
+          stopRequestInFlight = null;
+          stopInFlight = null;
+          retireInFlight = null;
+        }
         // Closing WSS does not retire the provider process or release its lease.
         if (!outboundHandedOff) {
           if (activeOutbound === outbound) {
@@ -1112,20 +1158,46 @@ export function createPluginRunnerTaskOwner(input: {
   // A successor that discards this owner's session must not inherit its
   // failed close. Repeat the unsettled checkpoint's task obligations: confirmed
   // stop (sent once), credential handoff, then completion. Never reads state.
-  const retireSupersededTask = async () => {
-    if (!submitted || detached) return false;
-    if (!completed) {
-      stopRequested = true;
-      if (stoppedState?.executionStopped !== true) await stopAndConfirm();
-      if (input.accountIdentity && input.onCredentials) {
-        const snapshot = await call({ kind: "credentials", accountIdentity: input.accountIdentity });
-        if (snapshot.kind !== "credentials") throw new Error("Plugin Runner credential snapshot unavailable");
-        if (snapshot.credential !== null) await input.onCredentials(snapshot.credential);
-      }
-      await call({ kind: "complete" });
-      completed = true;
+  const isTaskRetired = () =>
+    stoppedState?.executionStopped === true && completed && (!detached || retiredBySupersededCleanup);
+  const retireSupersededTask = (): Promise<boolean> => {
+    if (!submitted) return Promise.resolve(false);
+    if (stoppedState?.executionStopped === true && completed) {
+      retiredBySupersededCleanup = true;
+      return Promise.resolve(true);
     }
-    return stoppedState?.executionStopped === true && completed && !detached;
+    if (retireInFlight) return retireInFlight;
+    const generation = detachGeneration;
+    const isCancelledByFreshDetach = () => detachGeneration !== generation;
+    let inflight!: Promise<boolean>;
+    inflight = (async () => {
+      released = true;
+      stopRequested = true;
+      if (!completed) {
+        if (stoppedState?.executionStopped !== true) await stopAndConfirm(true);
+        if (isCancelledByFreshDetach()) throw new Error("Plugin Runner termination cancelled");
+        if (!completed) {
+          if (input.accountIdentity && input.onCredentials) {
+            const snapshot = await call({ kind: "credentials", accountIdentity: input.accountIdentity });
+            if (snapshot.kind !== "credentials") throw new Error("Plugin Runner credential snapshot unavailable");
+            if (snapshot.credential !== null) await input.onCredentials(snapshot.credential);
+          }
+          if (isCancelledByFreshDetach()) throw new Error("Plugin Runner termination cancelled");
+          if (!completed) {
+            await call({ kind: "complete" });
+            completed = true;
+          }
+        }
+      }
+      if (isCancelledByFreshDetach()) return false;
+      const retired = stoppedState?.executionStopped === true && completed;
+      if (retired) retiredBySupersededCleanup = true;
+      return retired;
+    })().finally(() => {
+      if (retireInFlight === inflight) retireInFlight = null;
+    });
+    retireInFlight = inflight;
+    return inflight;
   };
   return { launcher, registration, driver, readWorkspaceFile, writeWorkspaceFile, release, resume, retireSupersededTask,
     withSameTaskRetirementTransport: retirementTransport.runWith,
@@ -1133,7 +1205,7 @@ export function createPluginRunnerTaskOwner(input: {
     credentialsUpdated: async (event: PrpEvent) => { await input.onCredentialsUpdated?.(event); },
     // This is a lease-bound Launcher receipt, not a terminal phase or a sent
     // stop request. Completion also proves credential/writeback obligations ran.
-    isRetired: () => stoppedState?.executionStopped === true && completed && !detached,
+    isRetired: isTaskRetired,
     retiredBeforeClaim: () => retiredBeforeClaim,
     relaunchMayHaveStarted: () => relaunchProgress === "sent",
     configuredEnvironmentDelivered: () => configuredEnvironmentDelivered,

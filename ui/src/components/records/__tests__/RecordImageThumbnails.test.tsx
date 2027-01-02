@@ -22,6 +22,10 @@ vi.mock("@/components/MarkdownEditor", () => ({
   MarkdownEditor: ({ value }: { value: string }) => <div>{value}</div>,
 }));
 
+vi.mock("@/components/records/RecordNotesEditor", () => ({
+  RecordNotesEditor: ({ fallback }: { fallback: import("react").ReactNode }) => fallback,
+}));
+
 vi.mock("@/components/MarkdownBody", () => ({
   MarkdownBody: ({
     children,
@@ -602,6 +606,8 @@ describe("Records image thumbnail sizing", () => {
     await act(async () => {
       root!.render(
         <RecordDocumentSection
+          companyId="company-1"
+          recordTitle="Record"
           recordId="rec-1"
           body={
             "![chart](/api/assets/embedded-1/content)\n\n" +
@@ -610,7 +616,6 @@ describe("Records image thumbnail sizing", () => {
           }
           document={null}
           attachments={[embeddedAtt, attachedAtt]}
-          onSaveBody={vi.fn()}
         />,
       );
     });
@@ -694,6 +699,7 @@ describe("Records image thumbnail sizing", () => {
       root!.render(
         <RecordDocumentSection
           companyId="company-1"
+          recordTitle="Record"
           recordId="rec-1"
           body={body}
           document={null}
@@ -706,7 +712,6 @@ describe("Records image thumbnail sizing", () => {
             },
           ]}
           readOnly
-          onSaveBody={vi.fn()}
         />,
       );
     });
@@ -758,12 +763,12 @@ describe("Records image thumbnail sizing", () => {
       root!.render(
         <RecordDocumentSection
           companyId="company-1"
+          recordTitle="Record"
           recordId="rec-1"
           body="![Direct hero](./screenshots/light/hero-banner.png)"
           document={null}
           attachments={[pageHero]}
           readOnly
-          onSaveBody={vi.fn()}
         />,
       );
     });

@@ -2534,6 +2534,253 @@ describe("verifyPluginRunnerTaskReattachment", () => {
       expect(readSettledPluginRunnerTaskExitState(exitError)).toBeUndefined();
     },
   );
+
+  it("waits past 1500ms for decision-bearing read_state under settledExitPolicy warm_settled and records settled exit state", async () => {
+    vi.useFakeTimers();
+    try {
+      const task = vi.fn(async (operation: any): Promise<unknown> => {
+        if (operation.kind === "status") {
+          return { kind: "status", taskId: "task", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable: true };
+        }
+        if (operation.kind === "read_state") {
+          return await new Promise(resolve => {
+            setTimeout(() => {
+              resolve({
+                kind: "state",
+                taskId: "task",
+                state: {
+                  schema: "paperclip.runner.durable.state.v1",
+                  ...requirements.identity,
+                  lifecycle: "ready",
+                  outbox: [],
+                  pendingTerminalDelivery: null,
+                  pendingProviderCleanup: null,
+                  warmTransition: null,
+                },
+              });
+            }, 2_500);
+          });
+        }
+        throw new Error(`unexpected operation: ${operation.kind}`);
+      });
+
+      const pending = verifyPluginRunnerTaskReattachment(task, requirements.identity, "warm_settled").catch(error => error);
+      await vi.advanceTimersByTimeAsync(2_500);
+      const caught = await pending;
+      expect(caught).toBeInstanceOf(RemoteRunnerRecoveryError);
+      expect(readRemoteRunnerRecoveryError(caught)).toMatchObject({
+        stage: "process_verification",
+        reason: "process_not_running",
+        runnerLifecycle: "ready",
+        runnerSettled: true,
+        runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=1\nsessionStateAvailable=true\ndurableState=read",
+      });
+      expect(readSettledPluginRunnerTaskExitState(caught)).toMatchObject({
+        lifecycle: "ready",
+        runId: requirements.identity.runId,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retries transient retryable pluginTaskError on read_state under settledExitPolicy warm_settled", async () => {
+    vi.useFakeTimers();
+    try {
+      let readStateCalls = 0;
+      const task = vi.fn(async (operation: any): Promise<unknown> => {
+        if (operation.kind === "status") {
+          return { kind: "status", taskId: "task", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable: true };
+        }
+        if (operation.kind === "read_state") {
+          readStateCalls += 1;
+          if (readStateCalls === 1) {
+            throw Object.assign(new Error("transient state read unavailable"), {
+              pluginTaskError: { operation: "read_state", code: "plugin_task_unavailable", retryable: true },
+            });
+          }
+          return {
+            kind: "state",
+            taskId: "task",
+            state: {
+              schema: "paperclip.runner.durable.state.v1",
+              ...requirements.identity,
+              lifecycle: "suspended",
+              outbox: [],
+              pendingTerminalDelivery: null,
+              pendingProviderCleanup: null,
+              warmTransition: null,
+            },
+          };
+        }
+        throw new Error(`unexpected operation: ${operation.kind}`);
+      });
+
+      const pending = verifyPluginRunnerTaskReattachment(task, requirements.identity, "warm_settled").catch(error => error);
+      await vi.advanceTimersByTimeAsync(100);
+      const caught = await pending;
+      expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status", "read_state", "read_state"]);
+      expect(readRemoteRunnerRecoveryError(caught)).toMatchObject({
+        stage: "process_verification",
+        reason: "process_not_running",
+        runnerLifecycle: "suspended",
+        runnerSettled: true,
+        runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=1\nsessionStateAvailable=true\ndurableState=read",
+      });
+      expect(readSettledPluginRunnerTaskExitState(caught)).toMatchObject({
+        lifecycle: "suspended",
+        runId: requirements.identity.runId,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("still bounds hung read_state under settledExitPolicy warm_settled at 15000ms and fails closed", async () => {
+    vi.useFakeTimers();
+    try {
+      const task = vi.fn(async (operation: any): Promise<unknown> => {
+        if (operation.kind === "status") {
+          return { kind: "status", taskId: "task", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable: true };
+        }
+        if (operation.kind === "read_state") {
+          return new Promise(() => {});
+        }
+        throw new Error(`unexpected operation: ${operation.kind}`);
+      });
+
+      const pending = verifyPluginRunnerTaskReattachment(task, requirements.identity, "warm_settled").catch(error => error);
+      await vi.advanceTimersByTimeAsync(15_000);
+      const caught = await pending;
+      expect(caught).toBeInstanceOf(RemoteRunnerRecoveryError);
+      expect(readRemoteRunnerRecoveryError(caught)).toEqual({
+        stage: "process_verification",
+        reason: "process_not_running",
+        runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=1\nsessionStateAvailable=true\ndurableState=read_failed",
+      });
+      expect(readSettledPluginRunnerTaskExitState(caught)).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not retry non-retryable pluginTaskError and fails closed on unsettled slow read_state under warm_settled", async () => {
+    const nonRetryableTask = vi.fn(async (operation: any): Promise<unknown> => {
+      if (operation.kind === "status") {
+        return { kind: "status", taskId: "task", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable: true };
+      }
+      if (operation.kind === "read_state") {
+        throw Object.assign(new Error("invalid identity"), {
+          pluginTaskError: { operation: "read_state", code: "invalid_identity", retryable: false },
+        });
+      }
+      throw new Error(`unexpected operation: ${operation.kind}`);
+    });
+    const nonRetryableCaught = await verifyPluginRunnerTaskReattachment(nonRetryableTask, requirements.identity, "warm_settled").catch(error => error);
+    expect(nonRetryableTask.mock.calls.map(([op]) => op.kind)).toEqual(["status", "read_state"]);
+    expect(readSettledPluginRunnerTaskExitState(nonRetryableCaught)).toBeUndefined();
+
+    vi.useFakeTimers();
+    try {
+      const unsettledTask = vi.fn(async (operation: any): Promise<unknown> => {
+        if (operation.kind === "status") {
+          return { kind: "status", taskId: "task", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable: true };
+        }
+        if (operation.kind === "read_state") {
+          return await new Promise(resolve => {
+            setTimeout(() => {
+              resolve({
+                kind: "state",
+                taskId: "task",
+                state: {
+                  schema: "paperclip.runner.durable.state.v1",
+                  ...requirements.identity,
+                  lifecycle: "turn_active",
+                  outbox: [],
+                  pendingTerminalDelivery: null,
+                  pendingProviderCleanup: null,
+                  warmTransition: null,
+                },
+              });
+            }, 2_500);
+          });
+        }
+        throw new Error(`unexpected operation: ${operation.kind}`);
+      });
+      const pending = verifyPluginRunnerTaskReattachment(unsettledTask, requirements.identity, "warm_settled").catch(error => error);
+      await vi.advanceTimersByTimeAsync(2_500);
+      const caught = await pending;
+      expect(readRemoteRunnerRecoveryError(caught)).toMatchObject({
+        runnerLifecycle: "turn_active",
+        runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=1\nsessionStateAvailable=true\ndurableState=read",
+      });
+      expect(readSettledPluginRunnerTaskExitState(caught)).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("caps persistent retryable read_state failures at three attempts and enforces the shared 15000ms budget across retries", async () => {
+    vi.useFakeTimers();
+    try {
+      const alwaysFailingTask = vi.fn(async (operation: any): Promise<unknown> => {
+        if (operation.kind === "status") {
+          return { kind: "status", taskId: "task", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable: true };
+        }
+        if (operation.kind === "read_state") {
+          throw Object.assign(new Error("transient state read unavailable"), {
+            pluginTaskError: { operation: "read_state", code: "plugin_task_unavailable", retryable: true },
+          });
+        }
+        throw new Error(`unexpected operation: ${operation.kind}`);
+      });
+
+      const exhaustedPending = verifyPluginRunnerTaskReattachment(alwaysFailingTask, requirements.identity, "warm_settled").catch(error => error);
+      await vi.advanceTimersByTimeAsync(400);
+      const exhaustedCaught = await exhaustedPending;
+      expect(alwaysFailingTask.mock.calls.map(([op]) => op.kind)).toEqual(["status", "read_state", "read_state", "read_state"]);
+      expect(readRemoteRunnerRecoveryError(exhaustedCaught)).toEqual({
+        stage: "process_verification",
+        reason: "process_not_running",
+        runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=1\nsessionStateAvailable=true\ndurableState=read_failed",
+      });
+      expect(readSettledPluginRunnerTaskExitState(exhaustedCaught)).toBeUndefined();
+
+      let laterHangCalls = 0;
+      const laterHangTask = vi.fn(async (operation: any): Promise<unknown> => {
+        if (operation.kind === "status") {
+          return { kind: "status", taskId: "task", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable: true };
+        }
+        if (operation.kind === "read_state") {
+          laterHangCalls += 1;
+          if (laterHangCalls === 1) {
+            return await new Promise((_resolve, reject) => {
+              setTimeout(() => {
+                reject(Object.assign(new Error("transient state read unavailable"), {
+                  pluginTaskError: { operation: "read_state", code: "plugin_task_unavailable", retryable: true },
+                }));
+              }, 5_000);
+            });
+          }
+          return new Promise(() => {});
+        }
+        throw new Error(`unexpected operation: ${operation.kind}`);
+      });
+
+      const laterHangPending = verifyPluginRunnerTaskReattachment(laterHangTask, requirements.identity, "warm_settled").catch(error => error);
+      await vi.advanceTimersByTimeAsync(15_000);
+      const laterHangCaught = await laterHangPending;
+      expect(laterHangTask.mock.calls.map(([op]) => op.kind)).toEqual(["status", "read_state", "read_state"]);
+      expect(readRemoteRunnerRecoveryError(laterHangCaught)).toEqual({
+        stage: "process_verification",
+        reason: "process_not_running",
+        runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=1\nsessionStateAvailable=true\ndurableState=read_failed",
+      });
+      expect(readSettledPluginRunnerTaskExitState(laterHangCaught)).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("sendStopOnce retry behavior", () => {
@@ -3084,6 +3331,326 @@ describe("sendStopOnce retry behavior", () => {
       owner.withSameTaskRetirementTransport({ taskId: "task-2", task: successorTask }, async () => "unreachable"),
     ).rejects.toThrow("Plugin Runner physical task mismatch");
     expect(successorTask).not.toHaveBeenCalled();
+  });
+
+  it("retires a superseded task over same-task retirement transport even after an earlier unretired detach", async () => {
+    const { task: predecessorTask } = provider();
+    const predecessorPerform = predecessorTask.getMockImplementation()!;
+    let predecessorSuperseded = false;
+    predecessorTask.mockImplementation(async operation => {
+      if (predecessorSuperseded && ["release", "stop", "status", "read_state", "credentials", "complete"].includes(operation.kind)) {
+        throw retryableStopError();
+      }
+      return predecessorPerform(operation);
+    });
+    let successorStopped = false;
+    const successorTask = vi.fn(async (rawOperation: unknown, options?: { expectedTaskId?: string }) => {
+      const operation = rawOperation as { kind: string };
+      expect(options).toEqual({ expectedTaskId: "task" });
+      if (operation.kind === "stop") {
+        successorStopped = true;
+        return { kind: "accepted", taskId: "task" };
+      }
+      if (operation.kind === "status") {
+        return {
+          kind: "status",
+          taskId: "task",
+          phase: successorStopped ? "cancelled" : "running",
+          executionStopped: successorStopped,
+          sessionStateAvailable: false,
+        };
+      }
+      if (operation.kind === "credentials") {
+        return {
+          kind: "credentials",
+          taskId: "task",
+          credential: { type: "auth-file", provider: "codex", content: "{\"rotated\":true}" },
+        };
+      }
+      if (operation.kind === "complete") {
+        return { kind: "accepted", taskId: "task" };
+      }
+      throw new Error(`Unexpected successor retirement operation: ${operation.kind}`);
+    });
+    const onCredentials = vi.fn(async () => undefined);
+    ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: async () => {} });
+    const baseInput = {
+      taskId: "task",
+      projectAuthCheckVersion: 1 as const,
+      task: predecessorTask,
+      projectIds: [] as readonly string[],
+      harness: "codex",
+      warmTaskVersion: 1 as const,
+      releaseResumeVersion: 1 as const,
+      accountIdentity: "account",
+      onCredentials,
+      pollMs: 1,
+    };
+    const owner = createPluginRunnerTaskOwner(baseInput);
+    await prepare(owner);
+    const registration = await owner.registration({} as never, "run");
+    const spec = launchSpec();
+    spec.nativeRunner!.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 300_000 };
+    const handle = owner.launcher(spec);
+    registration.activate();
+    await registration.ready();
+
+    predecessorSuperseded = true;
+    await expect(registration.checkpoint("unsettled")).rejects.toThrow("reconcile the same task before retrying");
+    await registration.release("detach");
+    expect(owner.isRetired()).toBe(false);
+    expect(() => owner.rebind({ ...baseInput, authorityRunId: "next-run" })).toThrow("cannot be rebound");
+    await expect(owner.release(requirements.identity)).rejects.toThrow("operation cancelled");
+
+    const retired = await owner.withSameTaskRetirementTransport(
+      { taskId: "task", task: successorTask },
+      () => owner.retireSupersededTask(),
+    );
+    expect(retired).toBe(true);
+    await handle.completion;
+    expect(owner.isRetired()).toBe(true);
+    expect(successorTask.mock.calls.map(([op]) => (op as { kind: string }).kind)).toEqual([
+      "stop",
+      "status",
+      "credentials",
+      "complete",
+    ]);
+    expect(onCredentials).toHaveBeenCalledWith({
+      type: "auth-file",
+      provider: "codex",
+      content: "{\"rotated\":true}",
+    });
+  });
+
+  it("starts a fresh retirement stop over same-task retirement transport when an earlier stop was detached mid-flight", async () => {
+    const { task: predecessorTask } = provider();
+    const predecessorPerform = predecessorTask.getMockImplementation()!;
+    let rejectHungPredecessorStop!: (error: Error) => void;
+    let predecessorStopAttempts = 0;
+    predecessorTask.mockImplementation(async operation => {
+      if (operation.kind === "stop") {
+        predecessorStopAttempts += 1;
+        return new Promise((_resolve, reject) => {
+          rejectHungPredecessorStop = reject;
+        });
+      }
+      return predecessorPerform(operation);
+    });
+    let successorStopped = false;
+    const successorTask = vi.fn(async (rawOperation: unknown) => {
+      const operation = rawOperation as { kind: string };
+      if (operation.kind === "stop") {
+        successorStopped = true;
+        return { kind: "accepted", taskId: "task" };
+      }
+      if (operation.kind === "status") {
+        return {
+          kind: "status",
+          taskId: "task",
+          phase: successorStopped ? "cancelled" : "running",
+          executionStopped: successorStopped,
+          sessionStateAvailable: false,
+        };
+      }
+      if (operation.kind === "credentials") {
+        return { kind: "credentials", taskId: "task", credential: null };
+      }
+      if (operation.kind === "complete") {
+        return { kind: "accepted", taskId: "task" };
+      }
+      throw new Error(`Unexpected successor retirement operation: ${operation.kind}`);
+    });
+    ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: async () => {} });
+    const owner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      projectAuthCheckVersion: 1,
+      task: predecessorTask,
+      projectIds: [],
+      harness: "codex",
+      warmTaskVersion: 1,
+      accountIdentity: "account",
+      onCredentials: async () => undefined,
+      pollMs: 1,
+    });
+    await prepare(owner);
+    const registration = await owner.registration({} as never, "run");
+    const spec = launchSpec();
+    spec.nativeRunner!.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 300_000 };
+    const handle = owner.launcher(spec);
+    registration.activate();
+    await registration.ready();
+
+    const predecessorCheckpoint = registration.checkpoint("unsettled");
+    void predecessorCheckpoint.catch(() => undefined);
+    await vi.waitFor(() => expect(predecessorStopAttempts).toBe(1));
+    await registration.release("detach");
+    expect(owner.isRetired()).toBe(false);
+
+    try {
+      const retired = await owner.withSameTaskRetirementTransport(
+        { taskId: "task", task: successorTask },
+        () => owner.retireSupersededTask(),
+      );
+      expect(retired).toBe(true);
+      await handle.completion;
+      expect(owner.isRetired()).toBe(true);
+
+      rejectHungPredecessorStop(retryableStopError());
+      await expect(predecessorCheckpoint).rejects.toThrow("Plugin Runner termination cancelled");
+      expect(predecessorStopAttempts).toBe(1);
+      expect(owner.isRetired()).toBe(true);
+    } finally {
+      rejectHungPredecessorStop?.(retryableStopError());
+    }
+  });
+
+  it("cancels in-flight status confirmation polling on detach and confirms retirement over same-task retirement transport", async () => {
+    const { task: predecessorTask } = provider();
+    const predecessorPerform = predecessorTask.getMockImplementation()!;
+    let predecessorStopping = false;
+    let statusPollsAfterStop = 0;
+    let rejectHungStatus!: (error: Error) => void;
+    predecessorTask.mockImplementation(async operation => {
+      if (operation.kind === "stop") {
+        predecessorStopping = true;
+        return { kind: "accepted", taskId: "task" };
+      }
+      if (operation.kind === "status" && predecessorStopping) {
+        statusPollsAfterStop += 1;
+        return new Promise((_resolve, reject) => {
+          rejectHungStatus = reject;
+        });
+      }
+      return predecessorPerform(operation);
+    });
+    const successorTask = vi.fn(async (rawOperation: unknown) => {
+      const operation = rawOperation as { kind: string };
+      if (operation.kind === "status") {
+        return {
+          kind: "status",
+          taskId: "task",
+          phase: "cancelled",
+          executionStopped: true,
+          sessionStateAvailable: false,
+        };
+      }
+      if (operation.kind === "credentials") {
+        return { kind: "credentials", taskId: "task", credential: null };
+      }
+      if (operation.kind === "complete") {
+        return { kind: "accepted", taskId: "task" };
+      }
+      throw new Error(`Unexpected successor retirement operation: ${operation.kind}`);
+    });
+    ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: async () => {} });
+    const owner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      projectAuthCheckVersion: 1,
+      task: predecessorTask,
+      projectIds: [],
+      harness: "codex",
+      warmTaskVersion: 1,
+      accountIdentity: "account",
+      onCredentials: async () => undefined,
+      pollMs: 1,
+    });
+    await prepare(owner);
+    const registration = await owner.registration({} as never, "run");
+    const spec = launchSpec();
+    spec.nativeRunner!.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 300_000 };
+    const handle = owner.launcher(spec);
+    registration.activate();
+    await registration.ready();
+
+    const predecessorCheckpoint = registration.checkpoint("unsettled");
+    void predecessorCheckpoint.catch(() => undefined);
+    await vi.waitFor(() => expect(statusPollsAfterStop).toBe(1));
+    await registration.release("detach");
+    expect(owner.isRetired()).toBe(false);
+
+    try {
+      const retired = await owner.withSameTaskRetirementTransport(
+        { taskId: "task", task: successorTask },
+        () => owner.retireSupersededTask(),
+      );
+      expect(retired).toBe(true);
+      await handle.completion;
+      expect(owner.isRetired()).toBe(true);
+
+      rejectHungStatus(retryableStopError());
+      await expect(predecessorCheckpoint).rejects.toThrow("Plugin Runner termination cancelled");
+      expect(statusPollsAfterStop).toBe(1);
+    } finally {
+      rejectHungStatus?.(retryableStopError());
+    }
+  });
+
+  it("deduplicates concurrent retireSupersededTask calls and preserves detached guards if retirement fails", async () => {
+    const { task: predecessorTask } = provider();
+    const predecessorPerform = predecessorTask.getMockImplementation()!;
+    let failStop = true;
+    let releaseCredentials!: () => void;
+    const credentialsGate = new Promise<void>(resolve => {
+      releaseCredentials = resolve;
+    });
+    predecessorTask.mockImplementation(async operation => {
+      if (operation.kind === "stop" && failStop) {
+        throw new Error("fatal retirement stop failure");
+      }
+      if (operation.kind === "credentials") {
+        await credentialsGate;
+        return {
+          kind: "credentials",
+          taskId: "task",
+          credential: { type: "auth-file", provider: "codex", content: "{\"rotated\":true}" },
+        };
+      }
+      return predecessorPerform(operation);
+    });
+    const onCredentials = vi.fn(async () => undefined);
+    ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: async () => {} });
+    const owner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      projectAuthCheckVersion: 1,
+      task: predecessorTask,
+      projectIds: [],
+      harness: "codex",
+      warmTaskVersion: 1,
+      accountIdentity: "account",
+      onCredentials,
+      pollMs: 1,
+    });
+    await prepare(owner);
+    const registration = await owner.registration({} as never, "run");
+    const spec = launchSpec();
+    spec.nativeRunner!.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 300_000 };
+    const handle = owner.launcher(spec);
+    registration.activate();
+    await registration.ready();
+
+    await registration.release("detach");
+    await expect(owner.retireSupersededTask()).rejects.toThrow("fatal retirement stop failure");
+    expect(owner.isRetired()).toBe(false);
+
+    const stopCallsAfterFailedRetirement = predecessorTask.mock.calls.filter(([op]) => op.kind === "stop").length;
+    handle.child.kill("SIGKILL");
+    expect(predecessorTask.mock.calls.filter(([op]) => op.kind === "stop")).toHaveLength(
+      stopCallsAfterFailedRetirement,
+    );
+
+    failStop = false;
+    const firstRetire = owner.retireSupersededTask();
+    const secondRetire = owner.retireSupersededTask();
+    await vi.waitFor(() =>
+      expect(predecessorTask.mock.calls.filter(([op]) => op.kind === "credentials")).toHaveLength(1),
+    );
+    releaseCredentials();
+    await expect(Promise.all([firstRetire, secondRetire])).resolves.toEqual([true, true]);
+    await handle.completion;
+    expect(owner.isRetired()).toBe(true);
+    expect(predecessorTask.mock.calls.filter(([op]) => op.kind === "credentials")).toHaveLength(1);
+    expect(predecessorTask.mock.calls.filter(([op]) => op.kind === "complete")).toHaveLength(1);
+    expect(onCredentials).toHaveBeenCalledTimes(1);
   });
 });
 

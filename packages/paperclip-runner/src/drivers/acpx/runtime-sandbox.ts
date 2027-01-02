@@ -766,7 +766,7 @@ async function writeAntigravityOwnedConfiguration(
   environment: NodeJS.ProcessEnv | undefined,
 ): Promise<void> {
   const profile = await ensurePrivateDirectory(join(agentHomeDirectory, "antigravity-acp"), agentHomeDirectory);
-  const method = environment?.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET ? "oauth-personal" : "gemini-api-key";
+  const method = environment?.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET?.trim() ? "oauth-personal" : "gemini-api-key";
   await writePrivateFile(join(profile, "settings.json"), `${JSON.stringify({ auth: { type: method } })}\n`);
   if (method !== "oauth-personal") return;
 

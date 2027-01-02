@@ -115,6 +115,7 @@ const apiPrefixes: Record<string, string> = {
   "sidebar-preferences.ts": "/api",
   "recent-tasks.ts": "/api",
   "records.ts": "/api",
+  "records-document-review.ts": "/api",
   "records-export.ts": "/api",
   "records-history.ts": "/api",
   "records-trust.ts": "/api",
@@ -1581,12 +1582,21 @@ describe("openapi routes", () => {
     }
     expect(spec.paths[base].post.responses["201"]).toBeDefined();
     const pickup = spec.paths[`${base}/pickup`];
-    for (const operation of [pickup.get, pickup.post]) {
+    const reconcileReads = spec.paths[`${base}/reconcile-reads`].post;
+    for (const operation of [pickup.get, pickup.post, reconcileReads]) {
       expect(operation["x-paperclip-authorization"]).toEqual({ actor: "board", sessionBound: true });
       expect(operation.security).toEqual([{ BoardSessionAuth: [] }]);
       expect(operation.responses["409"]).toBeDefined();
     }
-    expect(pickup.post.requestBody.content["application/json"].schema.required).toContain("confirm");
+    const [task, message] = pickup.post.requestBody.content["application/json"].schema.oneOf;
+    expect(task.required).toContain("confirm");
+    expect(task.properties.expectedChat).toBeUndefined();
+    expect(message.required).toEqual(expect.arrayContaining(["kind", "expectedChat", "confirm"]));
+    expect(message.properties.expectedChat.required).toEqual(expect.arrayContaining(["commentId", "digest"]));
+    expect(reconcileReads.requestBody.content["application/json"].schema).toMatchObject({
+      additionalProperties: false, required: expect.arrayContaining(["boundary", "expectedRevision", "reviewId", "confirm"]),
+    });
+    expect(reconcileReads.responses["204"]).toBeDefined();
     expect(spec.paths[base].post.responses["201"].content["application/json"].schema.properties.assetVersion.enum)
       .toEqual([MUSE_ASSET_VERSION, MUSE_TASK_ACCESS_ASSET_VERSION]);
     expect(spec.paths[base].post.requestBody.content["application/json"].schema.oneOf)
@@ -1608,6 +1618,9 @@ describe("openapi routes", () => {
       expect(method["x-paperclip-authorization"]).toEqual({ actor: "board" });
     }
     expect(invitation.post.requestBody.content["application/json"].schema.required).toContain("name");
+    const response = binding.get.responses["200"].content["application/json"].schema;
+    expect(response.properties.binding.properties.pairingOperatorId).toMatchObject({ type: "string" });
+    expect(response.properties.binding.required).not.toContain("pairingOperatorId");
     expect(binding.delete.requestBody.content["application/json"].schema.required).toContain("bindingId");
   });
 
@@ -1620,6 +1633,13 @@ describe("openapi routes", () => {
     }
     expect(invitations.post.requestBody.content["application/json"].schema.additionalProperties).toBe(false);
     const base = "/api/companies/{companyId}/agents/{agentId}/dot-binding";
+    const state = spec.paths[base].get.responses["200"].content["application/json"].schema;
+    expect(state.properties.binding.properties.pairingOperatorId).toMatchObject({ type: "string" });
+    expect(state.properties.binding.required).not.toContain("pairingOperatorId");
+    expect(state.properties.binding.properties.setupVerification).toMatchObject({ type: "string", enum: ["available", "operator_required", "reconnect"] });
+    expect(state.properties.binding.required).not.toContain("setupVerification");
+    expect(state.properties.binding.properties.subscriptionRenewalOperatorId).toMatchObject({ type: "string" });
+    expect(state.properties.binding.required).not.toContain("subscriptionRenewalOperatorId");
     expect(spec.paths[base].post.requestBody.content["application/json"].schema.properties.replaceBindingId).toMatchObject({ type: "string", format: "uuid" });
     expect(spec.paths[base + "/event-test"].post.requestBody.content["application/json"].schema.properties.bindingId).toMatchObject({ type: "string", format: "uuid" });
     const disconnect = spec.paths[base].delete;

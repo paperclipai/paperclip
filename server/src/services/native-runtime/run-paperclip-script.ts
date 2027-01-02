@@ -6,6 +6,7 @@ import os from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { HttpError, forbidden, unprocessable } from "../../errors.js";
+import { sanitizePostgresJsonbValue } from "../../utils/jsonb-unicode.js";
 import { RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 import {
   CHILD_BOOTSTRAP_SOURCE,
@@ -92,15 +93,30 @@ export const runPaperclipScriptSchema = z
 
 export type RunPaperclipScriptInput = z.infer<typeof runPaperclipScriptSchema>;
 
+const assignedSearchHint = "If advertised, use paperclip.paperclip_search_assigned_tools in the script or call paperclip_search_assigned_tools outside the script.";
+const assignedToolHints = new Map([
+  ["search_assigned_tools", assignedSearchHint],
+  ["call_assigned_tool", "For read-only actions, use paperclip.paperclip_call_assigned_tool if advertised."],
+]);
+
+export function scriptReadOnlyDenial(tool: string): string {
+  const hint = assignedToolHints.get(tool);
+  const message = `paperclip_runner_script_readonly_denied: Tool "${tool}" is not permitted in read-only mode.`;
+  return hint ? `${message} ${hint}` : message;
+}
+
 export const RUN_PAPERCLIP_SCRIPT_DEFINITION = {
   name: RUN_PAPERCLIP_SCRIPT,
   description:
-    "Execute an async JavaScript function body in an isolated Node sandbox with `paperclip`, `args`, and `console` in scope to orchestrate multiple Paperclip or assigned app tools in one turn without inflating context. "
+    "Execute an async JavaScript function body in an isolated JavaScript sandbox with `paperclip`, `args`, and `console` in scope to orchestrate multiple Paperclip or assigned app tools in one turn without inflating context. "
+    + "Buffer, atob and TextDecoder are unavailable. For MCP files, read file.data.content.find(item => item.type === 'resource')?.resource?.text directly. "
+    + "For a base64 blob use paperclip.decodeBase64Utf8(resource.blob) (synchronous, standard padded base64, spaces, tabs and line breaks allowed, 2 MiB input limit, throws TypeError for invalid base64 or UTF-8). "
     + 'If supplied, `args` must be a JSON object. Wrap lists in a named field, for example `{"args":{"ids":["a","b"]},"code":"return args.ids"}`. '
     + "If unsure, first run `return paperclip.tools()` to check current names and read-only flags. Use `await paperclip.<toolName>(input)` / `await paperclip.call(toolName, input)` to invoke them. "
     + "Set `readOnly: true` for read-only aggregation (automatically enforced outside standard mode); pass `idempotencyKey` for write scripts so retries replay safely. "
     + "Approval-gated (`ask_first`) inner tools post a human approval card and reject with `approval_required`; use `Promise.allSettled(...)` when queuing multiple independent approval-gated calls in one script so every card is posted. "
-    + "Inner calls return tool values directly. Use search.tools from paperclip_search_assigned_tools. App results can have structured data or string content. Check tool errors first. "
+    + `Read-only scripts cannot call search_assigned_tools. ${assignedSearchHint} Use search.tools for the results. `
+    + "Inner calls return tool values directly. App results can have structured data or string content. Check tool errors first. "
     + "For read_tool_result join all data chunks in order through responseText.nextOffsetBytes === null before decoding. "
     + 'For expected JSON only, use `function decodeJson(value, field) { if (value == null || (typeof value === "string" && !value.trim())) throw Error("Missing " + field); if (typeof value !== "string") return value; try { return JSON.parse(value); } catch { throw Error("Invalid JSON in " + field); } }` as in `decodeJson(files?.content, "files.content")`. '
     + "Return a compact JSON-serializable summary.",
@@ -853,7 +869,7 @@ export async function executePaperclipScript(
       }
       if (frame.type === "return") {
         const { logs, logsTruncated } = capLogs(frame.logs, frame.logsTruncated);
-        const envelope: ScriptExecutionEnvelope = {
+        const rawEnvelope: ScriptExecutionEnvelope = {
           result: frame.result === undefined ? null : frame.result,
           logs,
           logsTruncated,
@@ -862,6 +878,7 @@ export async function executePaperclipScript(
             durationMs: Math.max(0, Date.now() - startedAt),
           },
         };
+        const envelope = sanitizePostgresJsonbValue(rawEnvelope);
         const serializedBytes = Buffer.byteLength(JSON.stringify(envelope) ?? "", "utf8");
         if (serializedBytes > RUNNER_TOOL_RESULT_MAX_BYTES) {
           fail(

@@ -127,6 +127,15 @@ export interface ToolRedactedValueSummary {
   redactedFields?: string[];
   artifactId?: string | null;
   contentDeletedAt?: string;
+  structuredDetails?: {
+    targetLabel: string | null;
+    targetSecondary: string | null;
+    targetUrl: string | null;
+    rationale: string | null;
+    contentPreview: { label: string; value: string } | null;
+    parameters: Array<{ label: string; value: string; rawKey: string; isContentBlock?: boolean }>;
+    diffFields: Array<{ label: string; rawKey: string; before: string | null; after: string | null }>;
+  } | null;
 }
 
 export type VercelConnectPrincipalMode = "app" | "user";
@@ -1269,6 +1278,7 @@ export interface ToolActionRequestTaskSummary {
   identifier: string | null;
   title: string;
   status: string | null;
+  projectId?: string | null;
 }
 
 /**
@@ -1625,6 +1635,12 @@ export interface ToolActionRequest {
   resolvedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
+}
+
+export interface ApproveToolActionRequestResponse extends ToolActionRequest {
+  resultSummary?: string | null;
+  error?: string | null;
+  autoApprovedActionRequestIds?: string[];
 }
 
 export interface ToolCallEvent {

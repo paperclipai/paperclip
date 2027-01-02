@@ -450,9 +450,13 @@ export class AcpxRuntimeHost {
     if (options.agent === "pi" && typeof options.providerPolicy?.readOnly !== "boolean") {
       throw new Error("Pi admission requires an explicit task execution policy");
     }
-    if (options.agent === "antigravity" && options.managedCredentialSourcePath) {
+    if (options.agent === "antigravity" && options.managedCredentialSourcePath?.trim()) {
       const file = options.managedCredentialSourcePath;
-      if (!isAbsolute(file) || options.environment?.GEMINI_API_KEY || options.environment?.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET) {
+      if (
+        !isAbsolute(file) ||
+        options.environment?.GEMINI_API_KEY?.trim() ||
+        options.environment?.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET?.trim()
+      ) {
         throw new Error("Antigravity requires one absolute credential file or one inline credential");
       }
       const content = await readManagedCredential(file);

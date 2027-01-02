@@ -1,4 +1,5 @@
 import { agents, companies, dotAgentBindings, type Db } from "@paperclipai/db";
+import { DUET_OPERATION_RECOVERY } from "@paperclipai/shared";
 import { and, eq, isNull, sql, type SQLWrapper } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
@@ -47,6 +48,15 @@ export const duetQuestionGuidance =
   "Omit resolverPolicy for questions. Use human_only for confirmations and reviews. Cite interaction:<id> from the saved request in paperclip_block evidence. " +
   "Finish with the accepted report. The answer needs a new manual pickup.";
 
+export const duetCompletionInstructions =
+  "Use paperclip_duet_tool to call paperclip_finish or paperclip_block for every accepted assignment, including a short chat reply. " +
+  "The outer outcome only describes the MCP call. Read the operation's status. " +
+  "For feedback_required or follow_up_pending, follow that response and retry the same step with its original requestId. " +
+  DUET_OPERATION_RECOVERY + " " +
+  "When the report has status completed, isError false and result.accepted true, pass its exact result.completionReport as result to paperclip_duet_finish. " +
+  "If finish is unresolved, check its requestId instead. " +
+  "A reply or progress update leaves the turn open. " + duetQuestionGuidance;
+
 /** A task interaction survives the turn. It does not pause the remote session
  * or authorize access to repositories, tools, or a general-purpose UI. */
 export function withDuetQuestionGuidance<T extends { description: string; inputSchema: { properties?: object } }>(descriptor: T): T {
@@ -74,7 +84,10 @@ export function assertDuetQuestion(input: Record<string, unknown>) {
 export const duetInstructions =
   "Use the direct Paperclip tools for questions and ordinary task changes. Reuse the same request ID and arguments on retry. " +
   "If a tool is unavailable or denied, explain why and stop. For delegated work, use paperclip_duet_request_work for an eligible assigned task or paperclip_duet_request_turn for new work. " +
-  "Check paperclip_duet_inbox when asked to collect work. For paperclip_duet_pick_up use only the requested runId. Use pendingPickup.runId only if the user did not specify a run. Follow the receipt instructions. " +
+  "When asked to collect work, call paperclip_duet_capabilities. Stop if not ready or the agent differs. " +
+  "Resolve any outstanding step you sent for the requested run before pickup. " + DUET_OPERATION_RECOVERY + " " +
+  "For an active assignment, stop if the user requested a different run than assignment.runId. Otherwise use paperclip_duet_read with assignment.id as assignmentId. Use paperclip_duet_accept only if still offered. " +
+  "If no assignment is active, call paperclip_duet_pick_up directly with the requested runId. Use paperclip_duet_inbox to find pendingPickup.runId only if no run was specified and no assignment is active. Follow the receipt instructions. " +
   "Follow the assignment’s completion instructions, honor corrections, approvals and Stop, and use your own tools under their existing permissions. " +
   "There is no automatic wake. Provider usage and costs are unavailable.";
 
@@ -82,7 +95,10 @@ export const duetPickupRecovery = "Ask the user to refresh the original task or 
 
 export function duetPickupInstruction({ status, assignment }: { status: string; assignment: { status: string } | null }) {
   if (assignment?.status === "accepted") {
-    return "This assignment was already accepted. Stop and report its status. Do not accept it again or repeat the work.";
+    return "This assignment was already accepted. Do not accept it again or repeat the work. " +
+      "If you have no report or finish to resume for this assignment, stop and report its status. " +
+      DUET_OPERATION_RECOVERY + " " +
+      "If the report was accepted and finish was never sent, use the completionInstructions from paperclip_duet_read. Repeat that read if needed.";
   }
   if (assignment?.status === "offered") {
     return "Read this assignment with paperclip_duet_read. Use paperclip_duet_accept only if it is still offered. If its status changed, stop and report the change.";

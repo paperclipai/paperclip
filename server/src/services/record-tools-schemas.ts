@@ -157,13 +157,30 @@ export function normalizePermissionGrant(
 export function ensureCallerAgentSetupGrant(
   grants: readonly NormalizedPermissionGrant[],
   callerAgentId: string | null | undefined,
+  options?: { upgradeExistingToManage?: boolean },
 ): NormalizedPermissionGrant[] {
   const trimmedAgentId = callerAgentId?.trim();
   if (!trimmedAgentId) return [...grants];
-  const alreadyListed = grants.some(
+  const existingIndex = grants.findIndex(
     (grant) => grant.principalType === "agent" && grant.principalId.trim() === trimmedAgentId,
   );
-  if (alreadyListed) return [...grants];
+  if (existingIndex >= 0) {
+    if (!options?.upgradeExistingToManage) {
+      return [...grants];
+    }
+    return grants.map((grant, idx) =>
+      idx === existingIndex
+        ? {
+            ...grant,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: true,
+          }
+        : grant,
+    );
+  }
   return [
     ...grants,
     {

@@ -875,10 +875,8 @@ const support = await getEmbeddedPostgresTestSupport();
     }
   });
 
-  it("pins registerNativeRunnerCheckpoint to the resolved generation and leaseOwner and refuses saves after same-boot takeover", async () => {
-    const dir = mkdtempSync(resolve(tmpdir(), "checkpoint-pin-"));
-    const f = await fixture(new Date(Date.now() + 3_600_000));
-    const core = new DurablePrpControlPlane({
+  function checkpointAuthority(dir: string, f: Awaited<ReturnType<typeof fixture>>) {
+    return new DurablePrpControlPlane({
       stateDirectory: resolve(dir, "cp"),
       identity: {
         runnerInstanceId: `runner-${randomUUID()}`,
@@ -891,6 +889,45 @@ const support = await getEmbeddedPostgresTestSupport();
       expectedRunnerVersion: "test",
       expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
     });
+  }
+
+  it.each(["release", "abort", "takeover"] as const)("registers a relaunch writer before authentication without publishing the held run (%s)", async outcome => {
+    const dir = mkdtempSync(resolve(tmpdir(), "checkpoint-relaunch-"));
+    const f = await fixture(new Date(Date.now() + 3_600_000));
+    const core = checkpointAuthority(dir, f);
+    const hold = core.holdCheckpointPersistenceForRun(f.runId, { releaseOnAuthentication: true });
+    try {
+      const registration = registerNativeRunnerCheckpoint({
+        db, binding: { companyId: f.companyId, issueId: f.issueId, runId: f.runId }, bootId: f.bootId, authority: core,
+      });
+      let flushed = false;
+      const pending = core.flushCheckpoint().then(() => { flushed = true; });
+      // The launcher cannot authenticate or refuse until registration returns.
+      await registration;
+      expect(await parts(f.runId)).toEqual([]);
+      expect(flushed).toBe(false);
+      if (outcome === "takeover") {
+        await db.update(nativeRunFinalizations)
+          .set({ leaseOwner: randomUUID(), controllerGeneration: 2 })
+          .where(eq(nativeRunFinalizations.runId, f.runId));
+      }
+      if (outcome === "abort") hold.abort({ permanent: true });
+      else hold.release();
+      if (outcome === "takeover") await expect(pending).rejects.toThrow("native_runner_checkpoint_owner_lost");
+      else await pending;
+      if (outcome === "release") expect(await parts(f.runId)).toContain("header");
+      else expect(await parts(f.runId)).toEqual([]);
+    } finally {
+      hold.release();
+      await core.stop().catch(() => undefined);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 10_000);
+
+  it("pins registerNativeRunnerCheckpoint to the resolved generation and leaseOwner and refuses saves after same-boot takeover", async () => {
+    const dir = mkdtempSync(resolve(tmpdir(), "checkpoint-pin-"));
+    const f = await fixture(new Date(Date.now() + 3_600_000));
+    const core = checkpointAuthority(dir, f);
     try {
       const registration = registerNativeRunnerCheckpoint({
         db,

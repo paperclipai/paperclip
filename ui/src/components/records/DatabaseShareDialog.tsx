@@ -237,15 +237,19 @@ export function OpenDatabaseConfirmDialog({
 
 export interface DatabaseShareDialogProps {
   companyId: string;
-  database: Pick<
-    RecordDatabase,
-    | "id"
-    | "path"
-    | "name"
-    | "accessMode"
-    | "createdByUserId"
-    | "effectivePermissions"
-  > | null;
+  database:
+    | (Pick<
+        RecordDatabase,
+        | "id"
+        | "path"
+        | "name"
+        | "accessMode"
+        | "createdByUserId"
+        | "effectivePermissions"
+      > & {
+        createdByAgentId?: string | null;
+      })
+    | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }
@@ -305,8 +309,14 @@ export function DatabaseShareDialog({
   const effectivePermissions =
     permissionsQuery.data?.effectivePermissions ?? database?.effectivePermissions;
   const canManage = effectivePermissions?.manage_schema !== false;
+  const canEditRecords = Boolean(
+    effectivePermissions?.create ||
+      effectivePermissions?.update ||
+      effectivePermissions?.delete,
+  );
   const permissions = permissionsQuery.data?.permissions ?? [];
   const ownerUserId = database?.createdByUserId ?? null;
+  const createdByAgentId = database?.createdByAgentId ?? null;
 
   const usersById = useMemo(() => {
     const map = new Map<
@@ -585,6 +595,7 @@ export function DatabaseShareDialog({
 
   const ownerUser = ownerUserId ? usersById.get(ownerUserId) : undefined;
   const ownerDisplayName = ownerUser?.name ?? "Workspace owner";
+  const creatorAgent = createdByAgentId ? agentsById.get(createdByAgentId) : undefined;
   const nonOwnerPermissions = permissions.filter(
     (perm) => !(perm.principalType === "user" && perm.principalId === ownerUserId),
   );
@@ -671,6 +682,17 @@ export function DatabaseShareDialog({
                 )
               ) : null}
             </div>
+
+            {!canManage ? (
+              <p
+                data-testid="db-share-readonly-notice"
+                className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground"
+              >
+                {canEditRecords
+                  ? "You have edit access. Ask an owner or manager of this database to change permissions."
+                  : "You have view-only access. Ask an owner or manager of this database to change permissions."}
+              </p>
+            ) : null}
 
             {!isPrivate &&
             permissionsQuery.data?.parentNamespaceAccessMode === "restricted" &&
@@ -770,22 +792,37 @@ export function DatabaseShareDialog({
                   </p>
                 ) : null}
 
+                {!ownerUserId ? (
+                  <p
+                    data-testid="db-share-no-human-owner"
+                    className="text-xs text-muted-foreground"
+                  >
+                    {creatorAgent
+                      ? `Created by ${creatorAgent.name} · No human owner`
+                      : createdByAgentId
+                        ? "Created by an agent · No human owner"
+                        : "No human owner"}
+                  </p>
+                ) : null}
+
                 <div
                   aria-label="Database access members"
                   className="divide-y divide-border/60"
                 >
-                  <div className="flex items-center justify-between gap-3 py-2">
-                    <div className="min-w-0 flex-1">
-                      <Identity
-                        name={ownerDisplayName}
-                        avatarUrl={ownerUser?.image ?? null}
-                        size="sm"
-                      />
+                  {ownerUserId ? (
+                    <div className="flex items-center justify-between gap-3 py-2">
+                      <div className="min-w-0 flex-1">
+                        <Identity
+                          name={ownerDisplayName}
+                          avatarUrl={ownerUser?.image ?? null}
+                          size="sm"
+                        />
+                      </div>
+                      <span className="shrink-0 text-xs text-muted-foreground">
+                        Owner
+                      </span>
                     </div>
-                    <span className="shrink-0 text-xs text-muted-foreground">
-                      Owner
-                    </span>
-                  </div>
+                  ) : null}
 
                   {nonOwnerPermissions.map((perm) => {
                     const level = permissionToShareLevel(perm);

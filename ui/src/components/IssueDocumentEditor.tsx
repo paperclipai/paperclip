@@ -11,7 +11,7 @@ import {
 import { useOptionalCompany } from "@/context/CompanyContext";
 import { useDocumentImageGallery } from "@/hooks/useDocumentImageGallery";
 import { useDocumentLinks } from "@/hooks/useDocumentLinks";
-import { useIssueDocumentReview } from "@/hooks/useIssueDocumentReview";
+import { useDocumentReview } from "@/hooks/useDocumentReview";
 import {
   buildCompanyUserProfileMap,
   buildMarkdownMentionOptions,
@@ -19,6 +19,7 @@ import {
 import { buildDocumentAnnotationHash, parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { documentDisplayTitle } from "@/lib/issue-artifacts";
 import { getIssueDetailQueryOptions, ISSUE_DETAIL_STALE_TIME_MS } from "@/lib/issueDetailCache";
+import { queryKeys } from "@/lib/queryKeys";
 import { useLocation } from "@/lib/router";
 import {
   recordAgentsDirectoryQueryOptions,
@@ -76,11 +77,15 @@ export function IssueDocumentEditor({
     [agents, members?.users, mentions],
   );
   const pathname = linkPathname ?? location.pathname;
-  const review = useIssueDocumentReview({
+  const target = useMemo(() => ({ kind: "issue" as const, issueId, documentKey }), [documentKey, issueId]);
+  const review = useDocumentReview({
     companyId,
-    issueId,
-    taskRef: issue?.identifier ?? null,
-    documentKey,
+    target,
+    context: {
+      entityId: issueId,
+      params: issue?.identifier ? [{ label: "Task", value: issue.identifier, mono: true }] : [],
+    },
+    refreshDocument: () => queryClient.invalidateQueries({ queryKey: queryKeys.issues.documents(issueId) }),
     title: documentDisplayTitle(currentDocument),
     getDocument,
     agents: agentList,

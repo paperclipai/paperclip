@@ -1,3 +1,5 @@
+import { DUET_OPERATION_RECOVERY } from "@paperclipai/shared";
+
 export const DUET_ADDRESS = "claude.ai/duet";
 export const DUET_URL = `https://${DUET_ADDRESS}`;
 export const CLAUDE_CONNECTORS_URL = "https://claude.ai/customize/connectors";
@@ -14,15 +16,14 @@ For future questions, use the direct Paperclip read tools and include a task lin
 }
 
 export function duetPickupPrompt(agentId: string, runId?: string) {
-  // An offer can already exist while the inbox points to a different queued run.
   const target = runId
-    ? `Only work on run ${runId}. Check paperclip_duet_inbox for updates to this run. If assignment.runId matches ${runId} in the capabilities response, use that assignment. If another assignment is active, stop. Tell me to wait for that work to finish, then check the original task or chat in Paperclip. Otherwise call paperclip_duet_pick_up with runId ${runId} even if the inbox shows a different run or no queued work.`
+    ? `Only work on run ${runId}. If resuming a report or finish for this run in this conversation, resolve that step before any pickup, even if the run is no longer active. Otherwise, if assignment.runId matches ${runId} in the capabilities response, use that assignment. If another assignment is active, stop. Tell me to wait for that work to finish, then check the original task or chat in Paperclip. If there is no assignment, call paperclip_duet_pick_up with runId ${runId} directly.`
     : "Use the current assignment if present. Otherwise call paperclip_duet_inbox. If there is no pendingPickup, stop. Call paperclip_duet_pick_up with pendingPickup.runId.";
   return `Call paperclip_duet_capabilities. Unless agentId is ${agentId} and ready is true, stop and ask me to check the Claude Duet connection in Paperclip. ${target}
 
 If the receipt is queued or running without an assignment, retry paperclip_duet_pick_up with the same runId for a short time. If still pending, stop and report that Paperclip recorded pickup and the assignment is pending. If the run ended, access was denied or the offer expired or changed, stop and report the status. In these cases ask me to refresh the original task or chat in Paperclip. A follow-up needs its own pickup prompt. Never switch to another run.
 
-Read the assignment with paperclip_duet_read. Accept it with paperclip_duet_accept only if still offered. If already accepted, stop and report its status without duplicating work.
+Read the assignment with paperclip_duet_read. If reconnecting, wait five seconds and repeat only that read. Use paperclip_duet_accept only if still offered. Never repeat accepted work. If already accepted without a step to resume in this conversation, stop and report its status.
 
-Use your own relevant tools with existing permissions. Check for corrections before finishing. Respect approvals and Stop. Follow the assignment’s completion instructions to return the result to the original Paperclip chat or task, then confirm what was saved. Reuse request IDs on retries and check unknown results before continuing. Do not start another turn, create another task or schedule a routine.`;
+Use your own tools with existing permissions. Respect corrections, approvals and Stop. Follow the assignment’s completion instructions. ${DUET_OPERATION_RECOVERY} Do not start another turn, create another task or schedule a routine.`;
 }

@@ -180,7 +180,6 @@ export function TaskRecordPanel({
         onUnlinkRelation={mutations.unlinkRelation}
         onLinkTask={mutations.linkTask}
         onUnlinkTask={mutations.unlinkTask}
-        onSaveDocumentBody={mutations.saveDocumentBody}
         onRestoreDocumentRevision={mutations.restoreDocumentRevision}
         onToggleArchive={mutations.toggleArchive}
       />

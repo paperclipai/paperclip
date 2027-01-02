@@ -75,6 +75,21 @@ describe.skipIf(!support.supported)("pending agent interaction delivery", () => 
     expect((await readWake()).status).toBe("skipped");
   });
 
+  it("checks a selected comment without consuming a denial or changing the wake", async () => {
+    const f = await seed();
+    const id = await comment(f, "agent");
+    const receipt = await wake(f, { commentIds: [id] });
+    const run = await readRun(f.run.id);
+    const check = (preserveCommentId: string) => recheckQueuedRunInteractions(db, run, { preserveCommentId });
+    expect((await check(id)).denied).toBe(false);
+    expect((await check(randomUUID())).denied).toBe(true);
+    await restriction(f.recipient, { canReceiveCommentsFromAgents: false });
+    expect((await check(id)).denied).toBe(true);
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt.id))).toEqual([receipt]);
+    expect(await readRun(run.id)).toEqual(run);
+    expect((await recheckQueuedRunInteractions(db, run)).denied).toBe(true);
+  });
+
   it("refuses an assignment whose wake acquired comments without rewriting the batch", async () => {
     const f = await seed();
     const receipt = await wake(f, { actorType: "user", actorId: "human" });

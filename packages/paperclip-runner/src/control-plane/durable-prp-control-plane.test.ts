@@ -1563,6 +1563,89 @@ it.each(["unsupported", "invalid cursor", "invalid proof"])("does not advance re
   }
 });
 
+it.each(["before challenge", "after challenge", "during admission"])("closes an aborted relaunch without granting a lease (%s)", async timing => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-relaunch-aborted-"));
+  const admit = vi.fn(async () => { hold.abort(); });
+  const core = new DurablePrpControlPlane({
+    stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest,
+    beforeAuthenticatedConnection: admit,
+  });
+  const hold = core.holdCheckpointPersistenceForRun(identity.runId, { releaseOnAuthentication: true });
+  const persist = vi.fn(async () => {});
+  core.setCheckpointPersistence(persist);
+  try {
+    await core.start();
+    const material = credentialMaterial(core.issueBootstrapTicket());
+    const { socket, reader } = await upgradeSocket(core.connectUrl);
+    if (timing === "before challenge") hold.abort();
+    sendMaskedJson(socket, authHello(material.credentialId));
+    const challenge = await reader.next();
+    if (timing === "before challenge") {
+      expect(challenge).toBeNull();
+    } else {
+      expect(challenge?.kind).toBe("auth_challenge");
+      if (timing === "after challenge") hold.abort();
+      const client = await answerChallenge(socket, reader, material, challenge!);
+      expect(client).toBeNull();
+    }
+    expect(admit).toHaveBeenCalledTimes(timing === "during admission" ? 1 : 0);
+    const state = core.capturePreClaimState();
+    expect(state.tickets[material.credentialId]!.usedAt).toBeNull();
+    expect(state.leases).toEqual({});
+    expect(core.isUnauthenticatedPreActivationState()).toBe(true);
+    expect(persist).not.toHaveBeenCalled();
+  } finally {
+    hold.abort();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it.each(["saved", "failed", "suppressed"])("challenges a held relaunch but waits for the checkpoint before welcoming the Runner (%s)", async outcome => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-relaunch-welcome-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  const hold = core.holdCheckpointPersistenceForRun(identity.runId, { releaseOnAuthentication: true });
+  let release!: () => void, started!: () => void;
+  const commit = new Promise<void>(done => { release = done; });
+  const writing = new Promise<void>(done => { started = done; });
+  const writes: DurablePrpCheckpoint[] = [];
+  core.setCheckpointPersistence(async snapshot => {
+    writes.push(snapshot);
+    started();
+    await commit;
+    if (outcome === "failed") throw new Error("Checkpoint storage unavailable");
+  });
+  try {
+    await core.start();
+    let welcomed = false;
+    const connecting = authenticate(core, core.issueBootstrapTicket()).then(client => {
+      welcomed = client !== null;
+      return client;
+    });
+    await Promise.race([writing, connecting]);
+    expect(writes).toHaveLength(1);
+    expect(core.activeRunnerConnectionCount()).toBe(1);
+    await new Promise<void>(done => setImmediate(done));
+    expect(welcomed).toBe(false);
+    if (outcome === "suppressed") hold.abort();
+    release();
+    const client = await connecting;
+    if (outcome !== "saved") {
+      expect(welcomed).toBe(false);
+      expect(client).toBeNull();
+      return;
+    }
+    expect(client).not.toBeNull();
+    expect(writes[0]!.records.get("header")).toContain(client!.welcome.connectionLeaseId);
+    client!.socket.destroy();
+  } finally {
+    release();
+    hold.release();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("persists authentication and commands before the runner can observe them", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "runner-external-journal-"));
   const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
@@ -4375,6 +4458,15 @@ async function authenticate(
   sendMaskedJson(socket, hello);
   const challenge = await reader.next();
   if (challenge === null) return null;
+  return answerChallenge(socket, reader, material, challenge);
+}
+
+async function answerChallenge(
+  socket: Socket,
+  reader: ServerFrameReader,
+  material: ReturnType<typeof credentialMaterial>,
+  challenge: Record<string, unknown>,
+): Promise<AuthenticatedClient | null> {
   const challengePayload = challenge.payload as Record<string, unknown>;
   const serverProof = challengePayload.serverProof;
   if (typeof serverProof !== "string") throw new Error("Missing server proof.");
@@ -8155,6 +8247,385 @@ describe("host-tool callback orphaned by a server restart", () => {
     } finally {
       await core.stop();
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("replaces unpaired UTF-16 surrogates in queued semantic_tool.result commands, allows idempotent retries, and sanitizes pre-upgrade checkpoints on restore", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-surrogate-prp-"));
+    const restoredRoot = mkdtempSync(resolve(tmpdir(), "paperclip-surrogate-prp-restored-"));
+    const core = new DurablePrpControlPlane({
+      stateDirectory: root,
+      identity,
+      expectedRunnerVersion,
+      expectedRunnerDigest,
+    });
+    let restored: DurablePrpControlPlane | null = null;
+    try {
+      await core.start();
+      const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+      const leaseToken = client.leaseToken!;
+      const rawPayload = {
+        callId: "call-surrogate-1",
+        operationId: "run_paperclip_script",
+        result: {
+          slicedLow: "\udee1tail",
+          slicedHigh: "head\ud83d",
+          validEmoji: "🚀",
+          literalEscape: "\\udee1",
+        },
+        isError: false,
+      };
+      const queued = core.queueCommand("semantic_tool.result", rawPayload, "cmd_surrogate_1", true);
+
+      // Repeating the identical commandId with the raw unpaired-surrogate payload
+      // must be treated as an idempotent replay, not a conflict.
+      const replayed = core.queueCommand("semantic_tool.result", rawPayload, "cmd_surrogate_1", false);
+      expect(replayed.commandId).toBe("cmd_surrogate_1");
+      expect(replayed.controllerSeq).toBe(queued.controllerSeq);
+
+      const delivered1 = await receiveSecure(client);
+      expect(delivered1?.kind).toBe("command");
+      expect(JSON.stringify(delivered1)).not.toMatch(/(?<!\\)(?:\\\\)*\\ud[89a-f][0-9a-f]{2}/i);
+      const wireCmd1 = delivered1!.payload as { commandId: string; payload: { result: unknown } };
+      expect(wireCmd1.commandId).toBe("cmd_surrogate_1");
+      expect(wireCmd1.payload.result).toEqual({
+        slicedLow: "\ufffdtail",
+        slicedHigh: "head\ufffd",
+        validEmoji: "🚀",
+        literalEscape: "\\udee1",
+      });
+
+      sendSecure(client, {
+        protocol: "paperclip.runner",
+        version: 1,
+        kind: "command_result",
+        payload: {
+          commandId: "cmd_surrogate_1",
+          commandType: "semantic_tool.result",
+          controllerSeq: queued.controllerSeq,
+          status: "completed",
+          result: { ok: true },
+        },
+      });
+      await vi.waitFor(() => expect(core.commandOutcome("cmd_surrogate_1")?.status).toBe("completed"));
+
+      // Simulate a pre-upgrade checkpoint saved by an older release while a
+      // pending semantic_tool.result command with unpaired surrogates was in flight.
+      const legacy = core.queueCommand(
+        "semantic_tool.result",
+        {
+          callId: "call-surrogate-legacy",
+          operationId: "run_paperclip_script",
+          result: { text: "placeholder" },
+          isError: false,
+        },
+        "cmd_surrogate_legacy",
+        false,
+      );
+      (legacy.payload.result as { text: string }).text = "\udee1legacy\ud83d";
+      const preUpgradeCheckpoint = durableRecoveryInternals.captureCheckpoint(
+        core.store.state,
+        expectedRunnerVersion,
+        expectedRunnerDigest,
+      );
+      expect(preUpgradeCheckpoint.records.get(`command:${legacy.controllerSeq}`)).toContain("\\udee1legacy\\ud83d");
+
+      client.socket.destroy();
+      await core.stop();
+
+      // Restore the pre-upgrade checkpoint into a fresh controller directory,
+      // reconnect the runner, and confirm the command is sanitized, delivered,
+      // and completed.
+      decodeDurablePrpCheckpoint(preUpgradeCheckpoint.records).restoreSessionDirectory(restoredRoot);
+      restored = new DurablePrpControlPlane({
+        stateDirectory: resolve(restoredRoot, "control-plane"),
+        identity,
+        expectedRunnerVersion,
+        expectedRunnerDigest,
+      });
+      await restored.start();
+      const reconnected = (await authenticate(restored, leaseToken))!;
+      expect(JSON.stringify(reconnected.welcome)).not.toMatch(/(?<!\\)(?:\\\\)*\\ud[89a-f][0-9a-f]{2}/i);
+      const pendingCommands = (reconnected.welcome.payload as {
+        pendingCommands: Array<{ commandId: string; controllerSeq: number; payload: { result: { text: string } } }>;
+      }).pendingCommands;
+      const wireCmd2 = pendingCommands.find((cmd) => cmd.commandId === "cmd_surrogate_legacy");
+      expect(wireCmd2).toBeDefined();
+      expect(wireCmd2!.payload.result.text).toBe("\ufffdlegacy\ufffd");
+
+      sendSecure(reconnected, {
+        protocol: "paperclip.runner",
+        version: 1,
+        kind: "command_result",
+        payload: {
+          commandId: "cmd_surrogate_legacy",
+          commandType: "semantic_tool.result",
+          controllerSeq: wireCmd2!.controllerSeq,
+          status: "completed",
+          result: { ok: true },
+        },
+      });
+      await vi.waitFor(() => expect(restored!.commandOutcome("cmd_surrogate_legacy")?.status).toBe("completed"));
+      reconnected.socket.destroy();
+    } finally {
+      await core.stop();
+      await restored?.stop();
+      rmSync(root, { recursive: true, force: true });
+      rmSync(restoredRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves staged attachment digest matching across checkpoint restore and sanitizes run.attach on reconnect", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-surrogate-staged-"));
+    const restoredRoot = mkdtempSync(resolve(tmpdir(), "paperclip-surrogate-staged-restored-"));
+    const target = {
+      ...identity,
+      runId: "00000000-0000-4000-8000-000000000099",
+      turnId: "surrogate-attach-turn",
+      itemId: "surrogate-attach-item",
+    };
+    const template = {
+      provider: {
+        provider: "codex",
+        command: "fixture",
+        instructions: "\udee1staged instructions\ud83d",
+      },
+      authorizedTools: {},
+    };
+    const core = new DurablePrpControlPlane({
+      stateDirectory: root,
+      identity,
+      expectedRunnerVersion,
+      expectedRunnerDigest,
+    });
+    let restored: DurablePrpControlPlane | null = null;
+    try {
+      await core.start();
+      const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+      const leaseToken = client.leaseToken!;
+
+      core.stageRunAttachment(target, template);
+      const attachCmd = core.queueCommand(
+        "run.attach",
+        {
+          ...template,
+          paperclipNextAuthority: {
+            identity: target,
+            connection: { mode: "connect", connectUrl: core.connectUrl },
+          },
+        },
+        "cmd_staged_surrogate_attach",
+        false,
+      );
+
+      const checkpoint = durableRecoveryInternals.captureCheckpoint(
+        core.store.state,
+        expectedRunnerVersion,
+        expectedRunnerDigest,
+      );
+      expect(checkpoint.records.get(`command:${attachCmd.controllerSeq}`)).toContain("\\udee1staged instructions\\ud83d");
+
+      // Binding check remains strict: mutating the stored command breaks digest matching.
+      const tampered = new Map(checkpoint.records);
+      tampered.set(
+        `command:${attachCmd.controllerSeq}`,
+        checkpoint.records.get(`command:${attachCmd.controllerSeq}`)!.replace("\\udee1", "\\ufffd"),
+      );
+      expect(() => decodeDurablePrpCheckpoint(tampered)).toThrow("native_runner_checkpoint_invalid");
+
+      client.socket.destroy();
+      await core.stop();
+
+      decodeDurablePrpCheckpoint(checkpoint.records).restoreSessionDirectory(restoredRoot);
+      restored = new DurablePrpControlPlane({
+        stateDirectory: resolve(restoredRoot, "control-plane"),
+        identity,
+        expectedRunnerVersion,
+        expectedRunnerDigest,
+      });
+      await restored.start();
+
+      // Persisted staged attachment binding still matches exact original template.
+      expect(inspectStagedRunAttachment(restored.store.state, target)?.runAttachTemplate).toEqual(template);
+      expect(() =>
+        restored!.queueCommand("run.attach", {
+          ...template,
+          provider: { ...template.provider, instructions: "\ufffdstaged instructions\ufffd" },
+          paperclipNextAuthority: {
+            identity: target,
+            connection: { mode: "connect", connectUrl: restored!.connectUrl },
+          },
+        }, "cmd_staged_surrogate_attach", false),
+      ).toThrow("conflicts");
+
+      // Reconnecting delivers a sanitized wire copy without unpaired surrogates.
+      const reconnected = (await authenticate(restored, leaseToken))!;
+      expect(JSON.stringify(reconnected.welcome)).not.toMatch(/(?<!\\)(?:\\\\)*\\ud[89a-f][0-9a-f]{2}/i);
+      const pendingCommands = (reconnected.welcome.payload as {
+        pendingCommands: Array<{ commandId: string; type: string; payload: { provider: { instructions: string } } }>;
+      }).pendingCommands;
+      const wireAttach = pendingCommands.find((cmd) => cmd.commandId === "cmd_staged_surrogate_attach");
+      expect(wireAttach).toBeDefined();
+      expect(wireAttach!.type).toBe("run.attach");
+      expect(wireAttach!.payload.provider.instructions).toBe("\ufffdstaged instructions\ufffd");
+
+      // Completing the warm run.attach must produce a receipt whose
+      // commandFingerprint matches the sanitized wire command Rust received.
+      sendSecure(reconnected, {
+        protocol: "paperclip.runner",
+        version: 1,
+        kind: "command_result",
+        payload: {
+          commandId: "cmd_staged_surrogate_attach",
+          commandType: "run.attach",
+          controllerSeq: attachCmd.controllerSeq,
+          status: "completed",
+          result: { ok: true },
+        },
+      });
+      const ack = await receiveSecure(reconnected);
+      expect(ack?.kind).toBe("command_result_ack");
+      const ackReceipt = (ack?.payload as {
+        warmTransition?: {
+          transitionId: string;
+          commandFingerprint: string;
+          oldAckedSourceSeq: number;
+        };
+      })?.warmTransition;
+      expect(ackReceipt).toBeDefined();
+      const expectedFingerprint = createHash("sha256")
+        .update(
+          durableRecoveryInternals.controllerJson({
+            ...wireAttach,
+            deadlineAt: null,
+            precondition: null,
+          }),
+        )
+        .digest("hex");
+      expect(ackReceipt!.commandFingerprint).toBe(expectedFingerprint);
+
+      // Warm-transition recovery (inspectWarmRunTransition & bootstrap ticket
+      // issuance) must match runnerd's sanitized pending.command against the
+      // controller's raw stored warmTransition.command.
+      const runnerState = {
+        schema: "paperclip.runner.durable.state.warm-transition.v1",
+        ...identity,
+        ackedSourceSeq: ackReceipt!.oldAckedSourceSeq,
+        nextSourceSeq: Number(ackReceipt!.oldAckedSourceSeq) + 1,
+        outbox: [],
+        pendingTerminalDelivery: null,
+        warmTransition: {
+          receipt: ackReceipt,
+          phase: "prepared",
+          command: { ...wireAttach, deadlineAt: null, precondition: null },
+          result: {
+            commandId: "cmd_staged_surrogate_attach",
+            commandType: "run.attach",
+            controllerSeq: attachCmd.controllerSeq,
+            status: "completed",
+            result: { ok: true },
+          },
+        },
+      };
+      expect(
+        inspectWarmRunTransition({
+          controlPlaneState: restored.store.state,
+          runnerState,
+          expectedNewIdentity: target,
+          expectedRunnerVersion,
+          expectedRunnerDigest,
+        }),
+      ).toMatchObject({
+        receipt: ackReceipt,
+        runnerIdentity: identity,
+        controllerIdentity: identity,
+        phase: "prepared",
+      });
+      const bootstrapTicket = restored.issueWarmTransitionBootstrapTicket({
+        transitionId: ackReceipt!.transitionId,
+        runnerState,
+      });
+      expect(bootstrapTicket).toEqual(expect.any(String));
+      reconnected.socket.destroy();
+    } finally {
+      await core.stop();
+      await restored?.stop();
+      rmSync(root, { recursive: true, force: true });
+      rmSync(restoredRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("sanitizes replaced unclaimed bootstrap attach templates on reconnect without weakening binding checks", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-surrogate-bootstrap-"));
+    const restoredRoot = mkdtempSync(resolve(tmpdir(), "paperclip-surrogate-bootstrap-restored-"));
+    const initialTemplate = {
+      provider: { kind: "codex", command: "fixture", instructions: "initial" },
+      authorizedTools: {},
+    };
+    const replacementTemplate = {
+      provider: { kind: "codex", command: "fixture", instructions: "\udee1replaced bootstrap\ud83d" },
+      authorizedTools: {},
+    };
+    const core = new DurablePrpControlPlane({
+      stateDirectory: root,
+      identity,
+      expectedRunnerVersion,
+      expectedRunnerDigest,
+    });
+    let checkpoint!: DurablePrpCheckpoint;
+    core.setCheckpointPersistence(async (snapshot) => {
+      checkpoint = snapshot;
+    });
+    let restored: DurablePrpControlPlane | null = null;
+    try {
+      core.persistRunAttachTemplate(initialTemplate);
+      core.persistPreparedLaunchConfiguration(identity, "config-1");
+      const prepareCmd = core.queueCommand("run.prepare", initialTemplate, "cmd_bootstrap_prepare", false);
+      core.queueCommand("session.open", { reuse: "same_session" });
+
+      core.replaceUnclaimedBootstrapAttachTemplate(replacementTemplate, {
+        identity,
+        configurationId: "config-2",
+      });
+      await core.flushCheckpoint();
+      expect(core.store.state.runAttachTemplate).toEqual(replacementTemplate);
+      expect(core.store.state.commands[0]?.payload).toEqual(replacementTemplate);
+      expect(inspectUnclaimedBootstrapCheckpoint(checkpoint.records, identity)).toEqual(
+        core.unclaimedBootstrapCheckpoint(),
+      );
+      await core.stop();
+
+      decodeDurablePrpCheckpoint(checkpoint.records).restoreSessionDirectory(restoredRoot);
+      restored = new DurablePrpControlPlane({
+        stateDirectory: resolve(restoredRoot, "control-plane"),
+        identity,
+        expectedRunnerVersion,
+        expectedRunnerDigest,
+      });
+      const ticket = restored.issueBootstrapTicket(60_000);
+      expect(() =>
+        restored!.replaceUnclaimedBootstrapAttachTemplate(initialTemplate, {
+          identity,
+          configurationId: "config-3",
+        }),
+      ).toThrow("Durable PRP run attachment template conflicts.");
+
+      await restored.start();
+      const reconnected = (await authenticate(restored, ticket))!;
+      expect(JSON.stringify(reconnected.welcome)).not.toMatch(/(?<!\\)(?:\\\\)*\\ud[89a-f][0-9a-f]{2}/i);
+      const pendingCommands = (reconnected.welcome.payload as {
+        pendingCommands: Array<{ commandId: string; type: string; payload: { provider: { instructions: string } } }>;
+      }).pendingCommands;
+      const wirePrepare = pendingCommands.find((cmd) => cmd.commandId === prepareCmd.commandId);
+      expect(wirePrepare).toBeDefined();
+      expect(wirePrepare!.type).toBe("run.prepare");
+      expect(wirePrepare!.payload.provider.instructions).toBe("\ufffdreplaced bootstrap\ufffd");
+      reconnected.socket.destroy();
+    } finally {
+      await core.stop();
+      await restored?.stop();
+      rmSync(root, { recursive: true, force: true });
+      rmSync(restoredRoot, { recursive: true, force: true });
     }
   });
 });

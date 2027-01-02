@@ -1,3 +1,4 @@
+import { configurationIncompleteRecoveryFingerprint, isDotSubscriptionExpiredConfiguration } from "../configuration-incomplete.js";
 import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "../continuation-cause.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
@@ -3169,13 +3170,9 @@ export function recoveryService(
         input.latestRun,
       );
       if (configurationFingerprint) {
-        return [
-          "source_scoped_recovery",
-          input.issue.companyId,
-          input.issue.id,
-          input.recoveryCause,
-          configurationFingerprint,
-        ].join(":");
+        return configurationIncompleteRecoveryFingerprint(
+          input.issue.companyId, input.issue.id, configurationFingerprint,
+        );
       }
     }
     return [
@@ -3238,6 +3235,8 @@ export function recoveryService(
     });
     const isProviderQuotaWait = recoveryCause === "provider_quota";
     const isEnvironmentProviderWait = recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
+    const configurationIncomplete = recoveryCause === "configuration_incomplete"
+      ? readConfigurationIncompletePayload(input.latestRun) : null;
     const now = new Date();
     const actions = database === db ? recoveryActionsSvc : issueRecoveryActionService(database);
     const action = await actions.upsertSourceScoped({
@@ -3271,6 +3270,8 @@ export function recoveryService(
         }),
         failureSummary:
           summarizeRunFailureForIssueComment(input.latestRun)?.trim() ?? null,
+        ...(isDotSubscriptionExpiredConfiguration(configurationIncomplete)
+          ? { configurationIncompleteReason: configurationIncomplete.reason } : {}),
       },
       evidenceOnCreate: isProviderQuotaWait || isEnvironmentProviderWait
         ? {}
@@ -3298,9 +3299,7 @@ export function recoveryService(
                       ? "Paperclip could not copy the project's repository into the task's workspace. Restore access to the repository in the project settings, then press Retry."
                       : "The task's workspace could not be used, so the agent did not start. Press Retry to start it again."
                   : recoveryCause === "configuration_incomplete"
-                    ? buildConfigurationIncompleteRecoveryNoticeSeed(
-                        readConfigurationIncompletePayload(input.latestRun),
-                      ).nextAction
+                    ? buildConfigurationIncompleteRecoveryNoticeSeed(configurationIncomplete).nextAction
                     : recoveryCause === "execution_review_participant_recovery"
                       ? "The reviewer did not finish the review. Choose a reviewer, or press Retry to ask the same reviewer again."
                       : input.latestRun?.errorCode === "project_access_denied"

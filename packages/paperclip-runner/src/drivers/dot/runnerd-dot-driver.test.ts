@@ -82,17 +82,24 @@ it.each(["openai_dot", "grok_bot", "claude_duet"] as const)("admits the %s descr
 it.each([
   { kind: "shutdown", remote: false }, { kind: "unexpected exit", remote: false },
   { kind: "shutdown", remote: true }, { kind: "unexpected exit", remote: true },
+  { kind: "refused offer", remote: true },
 ])("classifies a real Rust $kind before the next command poll (remote=$remote)", async ({ kind, remote }) => {
   const root = await mkdtemp(join(tmpdir(), "dot-driver-exit-"));
   await writeFile(join(root, "AGENTS.md"), "Use only the synthetic counter.");
   const input = execution(root);
   let handle: controlPlane.RunnerProcessHandle | undefined;
   let exited = false;
+  let exitVerified = false;
+  const refusal = Object.assign(new Error("Renew Dot task updates"), { code: "configuration_incomplete" });
+  const detachPort = vi.fn(async () => {});
   const spawn = controlPlane.spawnRunner;
   const spawnSpy = vi.spyOn(controlPlane, "spawnRunner").mockImplementation(options => {
     const process = spawn(options);
     // Managed monitors preserve process identity but have no OS exit status.
-    handle = remote ? { ...process, completion: process.completion.then(result => ({ ...result, code: null })) } : process;
+    handle = remote ? {
+      ...process, completion: process.completion.then(result => ({ ...result, code: null })),
+      ...(kind === "refused offer" ? { isExitConfirmed: () => exitVerified } : {}),
+    } : process;
     void handle.completion.then(() => { exited = true; });
     return handle;
   });
@@ -109,7 +116,13 @@ it.each([
     identity: { runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(), runId: input.binding.runId,
       normalizedSessionId: input.session.normalizedSessionId!, turnId: "turn-" + input.binding.runId, itemId: "item-" + input.binding.runId },
     runnerBinary: resolve("runner/target/debug/paperclip-runnerd"),
-    port: { dispatch: async () => {}, settle: async () => {}, attach: async () => async () => {} },
+    port: {
+      dispatch: async event => {
+        if (kind === "refused offer" && event.payload.kind !== "authority_revoked") throw refusal;
+        return "acknowledge";
+      },
+      settle: async () => {}, attach: async () => detachPort,
+    },
   });
   let session: Awaited<ReturnType<typeof driver.openSession>> | undefined;
   try {
@@ -118,6 +131,17 @@ it.each([
       await expect(session.close({ reason: "Test complete" })).resolves.toBeUndefined();
       expect(exited).toBe(true);
       expect((await handle!.completion).code).toBe(remote ? null : 0);
+    } else if (kind === "refused offer") {
+      void session.startTurn({ message: { role: "user", text: "Read the synthetic counter." } }).catch(() => {});
+      await expect(async () => {
+        for await (const _event of session!.events()) { /* wait for the refusal */ }
+      }).rejects.toBe(refusal);
+      await expect(session.close({ reason: "Offer was refused" })).rejects.toThrow("runner_process_termination_unconfirmed");
+      expect(detachPort).not.toHaveBeenCalled();
+      expect(exited).toBe(true);
+      exitVerified = true;
+      await expect(session.close({ reason: "Confirm previous Runner exit" })).resolves.toBeUndefined();
+      expect(detachPort).toHaveBeenCalledOnce();
     } else {
       handle!.child.kill("SIGTERM");
       await handle!.completion;
@@ -132,6 +156,94 @@ it.each([
     await rm(root, { recursive: true, force: true });
   }
 }, 45000);
+
+it("settles a refused Dot offer replay on the adopted Runner only after verified exit", async () => {
+  const root = await mkdtemp(join(tmpdir(), "dot-driver-refused-adoption-"));
+  await writeFile(join(root, "AGENTS.md"), "Use only the synthetic counter.");
+  const input = execution(root);
+  const refusal = Object.assign(new Error("Renew Dot task updates"), { code: "configuration_incomplete" });
+  const sawFirstOffer = Promise.withResolvers<void>();
+  const sawReplay = Promise.withResolvers<void>();
+  const detachPort = vi.fn(async () => {});
+  let handle: controlPlane.RunnerProcessHandle | undefined;
+  let controllerPort = 0;
+  let adopting = false;
+  const spawn = controlPlane.spawnRunner;
+  const spawnSpy = vi.spyOn(controlPlane, "spawnRunner").mockImplementation(options => handle = spawn(options));
+  const options: RunnerdDotDriverOptions = {
+    execution: input, stateDirectory: join(root, "state"),
+    identity: { runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(), runId: input.binding.runId,
+      normalizedSessionId: input.session.normalizedSessionId!, turnId: "turn-" + input.binding.runId, itemId: "item-" + input.binding.runId },
+    runnerBinary: resolve("runner/target/debug/paperclip-runnerd"),
+    controlPlaneRegistration: async authority => {
+      await authority.start(controllerPort);
+      controllerPort = Number(new URL(authority.connectUrl).port);
+      return { connectUrl: authority.connectUrl, release: () => authority.stop(),
+        ...(adopting ? { ready: () => sawReplay.promise } : {}) };
+    },
+    port: {
+      dispatch: async event => {
+        if (event.payload.kind === "authority_revoked") return "acknowledge";
+        if (adopting) {
+          sawReplay.resolve();
+          throw refusal;
+        }
+        sawFirstOffer.resolve();
+        throw new Error("delivery interrupted before offer commit");
+      },
+      settle: async () => {},
+      attach: async () => detachPort,
+    },
+  };
+  let first: Awaited<ReturnType<RunnerdDotDriver["openSession"]>> | undefined;
+  let adopted: typeof first;
+  try {
+    first = await new RunnerdDotDriver(options).openSession({ runId: input.binding.runId,
+      normalizedSessionId: input.session.normalizedSessionId!, workingDirectory: root });
+    const snapshot = await first.snapshot!();
+    void first.startTurn({ message: { role: "user", text: "Read the synthetic counter." } }).catch(() => {});
+    await sawFirstOffer.promise;
+    await first.detachControllerForRestart!();
+    adopting = true;
+    let exitUnconfirmed = false;
+    const recoverProcess = handle!;
+    const stop = vi.fn(async (signal: NodeJS.Signals) => {
+      const signaled = recoverProcess.child.kill(signal);
+      await recoverProcess.completion;
+      return signaled;
+    });
+    const recovered = await new RunnerdDotDriver({ ...options, adoptExistingRunner: {
+      pid: recoverProcess.child.pid!, processGroupId: recoverProcess.processGroupId ?? null,
+      startedAt: recoverProcess.startedAt ?? null, signal: stop,
+      isAlive: () => {
+        if (exitUnconfirmed) throw new Error("Exit probe timed out");
+        return recoverProcess.child.exitCode === null && !recoverProcess.child.signalCode;
+      },
+    } }).recoverSession(snapshot, { signal: new AbortController().signal });
+    expect(recovered.recovered).toBe(true);
+    adopted = recovered.session!;
+    await expect(async () => {
+      for await (const _event of adopted!.events()) { /* wait for the refusal */ }
+    }).rejects.toBe(refusal);
+    exitUnconfirmed = true;
+    await expect(adopted.close({ reason: "Offer was refused" })).rejects.toThrow("Exit probe timed out");
+    expect(detachPort).toHaveBeenCalledTimes(1);
+    expect(stop).not.toHaveBeenCalled();
+    exitUnconfirmed = false;
+    await expect(adopted.close({ reason: "Confirm previous Runner exit" })).resolves.toBeUndefined();
+    await adopted.close({ reason: "Close the settled session again" });
+    expect(stop).toHaveBeenCalledExactlyOnceWith("SIGTERM");
+    expect(detachPort).toHaveBeenCalledTimes(2);
+    expect(spawnSpy).toHaveBeenCalledOnce();
+  } finally {
+    spawnSpy.mockRestore();
+    await adopted?.detachControllerForRestart?.();
+    await first?.detachControllerForRestart?.();
+    if (handle?.child.exitCode === null && !handle.child.signalCode) handle.child.kill("SIGTERM");
+    await handle?.completion;
+    await rm(root, { recursive: true, force: true });
+  }
+}, 45_000);
 
 it.each<{
   launch: string;
@@ -192,7 +304,7 @@ it.each<{
     dynamicTools: [counterTool],
     dynamicToolHandler: async () => ({ count: ++calls }),
     ...(pendingFinish ? { completionFeedback: firstCompletion } : {}),
-    port: { dispatch: async event => { dispatches.push(event); }, settle: async event => { settlements.set(String(event.payload.requestId), event.payload.outcome); },
+    port: { dispatch: async event => { dispatches.push(event); return "acknowledge" as const; }, settle: async event => { settlements.set(String(event.payload.requestId), event.payload.outcome); },
       attach: async callback => { send = callback; return async () => { send = undefined; }; } },
   };
   const runnerState = launch === "local" || pendingFinish ? join(root, "state/runner") : join(root, "external-runtime/runner");

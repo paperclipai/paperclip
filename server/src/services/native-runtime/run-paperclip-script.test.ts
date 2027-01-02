@@ -41,6 +41,39 @@ function baseTools() {
 }
 
 describe("run_paperclip_script sandbox runtime", () => {
+  it("reads text and base64 resources without host globals", async () => {
+    const source = "first\ncafé 🦊";
+    const blob = Buffer.from(source).toString("base64").replace(/.{4}/g, "$&\n");
+    const dispatchToolCall = vi.fn().mockResolvedValue({
+      data: { content: [{ resource: { text: source } }, { resource: { blob } }] },
+    });
+    const envelope = await executePaperclipScript({
+      tools: [{ name: "get_file_contents", description: "Read file", readOnly: true }],
+      input: {
+        readOnly: true, args: {}, timeoutMs: 10000,
+        code: `
+          const file = await paperclip.get_file_contents({});
+          const lines = file.data.content.map(({ resource }) =>
+            (resource.text ?? paperclip.decodeBase64Utf8(resource.blob)).split("\\n")[1]);
+          const invalid = [null, "!!!!", "/w==", "YQ=", "YR==", "A".repeat(2097153)].map(value => {
+            try { paperclip.decodeBase64Utf8(value); }
+            catch (error) { return error instanceof TypeError; }
+            return false;
+          });
+          const atLimit = paperclip.decodeBase64Utf8("A".repeat(2097152)).length;
+          return { lines, invalid, atLimit, available: "decodeBase64Utf8" in paperclip, empty: paperclip.decodeBase64Utf8(""),
+            globals: [typeof Buffer, typeof atob, typeof TextDecoder] };
+        `,
+      },
+      dispatchToolCall,
+    });
+    expect(envelope.result).toEqual({
+      lines: ["café 🦊", "café 🦊"], invalid: Array(6).fill(true), atLimit: 1572864, available: true, empty: "",
+      globals: ["undefined", "undefined", "undefined"],
+    });
+    expect(dispatchToolCall).toHaveBeenCalledTimes(1);
+  }, SANDBOX_TEST_TIMEOUT_MS);
+
   it("keeps list pagination from the source across asset windows", async () => {
     const pagination = { hasMore: true, nextOffset: 1 };
     const dispatchToolCall = vi.fn()
@@ -1825,6 +1858,41 @@ describe("run_paperclip_script run-scoped warm worker pool", () => {
       const after = getPaperclipScriptWorkerPoolStats();
       expect(after.pidsByScope[scopeKey]).toBeUndefined();
       expect(after.totalSpawns).toBe(before.totalSpawns);
+    },
+    SANDBOX_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "sanitizes unpaired UTF-16 surrogates and NUL bytes from script return values and logs",
+    async () => {
+      const res = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            const emoji = "🚀";
+            const loneLow = emoji.slice(1);
+            const loneHigh = emoji.slice(0, 1);
+            console.log("log:" + loneLow + ":" + emoji + ":\\u0000end");
+            return {
+              slicedLow: loneLow + "tail",
+              slicedHigh: "head" + loneHigh,
+              validEmoji: emoji,
+              literalEscape: "\\\\udee1",
+              withNul: "a\\u0000b",
+            };
+          `,
+          timeoutMs: 3_000,
+        },
+        dispatchToolCall: async () => ({}),
+      });
+      expect(res.result).toEqual({
+        slicedLow: "\ufffdtail",
+        slicedHigh: "head\ufffd",
+        validEmoji: "🚀",
+        literalEscape: "\\udee1",
+        withNul: "ab",
+      });
+      expect(res.logs).toEqual(["log:\ufffd:🚀:end"]);
     },
     SANDBOX_TEST_TIMEOUT_MS,
   );

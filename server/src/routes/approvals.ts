@@ -29,6 +29,7 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { issueService } from "../services/issues.js";
 import { approvalReadSqlCondition, canActorReadApproval } from "../services/authorization.js";
 import { REVIEW_PATH_RECOVERY_INSTRUCTION } from "../services/recovery/review-path-recovery.js";
+import { hydrateToolActionApprovals } from "../services/tool-action-approval-hydration.js";
 
 function redactApprovalPayload<T extends { payload: Record<string, unknown> }>(approval: T): T {
   return {
@@ -387,7 +388,8 @@ export function approvalRoutes(
     if (!(await assertApprovalAccessAllowed(req, res, companyId))) return;
     const status = req.query.status as string | undefined;
     const rows = await svc.list(companyId, status, await readConditionPromise);
-    res.json(rows.map((approval) => redactApprovalPayload(approval)));
+    const hydrated = await hydrateToolActionApprovals(db, rows, { actor: req.actor });
+    res.json(hydrated.map((approval) => redactApprovalPayload(approval)));
   });
 
   router.get("/approvals/:id", async (req, res) => {
@@ -395,7 +397,8 @@ export function approvalRoutes(
     const approval = await getAccessibleResource(req, res, svc.getById(id), "Approval not found");
     if (!approval) return;
     if (!(await assertApprovalAccessAllowed(req, res, approval.companyId))) return;
-    res.json(redactApprovalPayload(approval));
+    const [hydrated] = await hydrateToolActionApprovals(db, [approval], { actor: req.actor });
+    res.json(redactApprovalPayload(hydrated ?? approval));
   });
 
   router.post("/companies/:companyId/approvals", validate(createApprovalSchema), async (req, res) => {

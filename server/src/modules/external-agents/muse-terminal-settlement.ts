@@ -1,16 +1,31 @@
 import { and, asc, eq, gt, inArray, isNotNull, isNull, notExists, or, sql } from "drizzle-orm";
-import { heartbeatRuns, nativeRunFinalizations, museAgentBindings as bindings, museRunnerAssignments as assignments,
+import { heartbeatRuns, nativeRunFinalizations, subscribeDatabaseWork, museAgentBindings as bindings, museRunnerAssignments as assignments,
   museRunnerOperations as operations, externalAgentHolds as holds, type Db } from "@paperclipai/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
 import type { ExternalAdmissionTransaction } from "./admission.js";
 import { notifyWaitingMuseRuns } from "./muse-dispatch.js";
+import { createReceiptSignals } from "./receipt-signals.js";
 
 export type ExternalAgentSettlementScope = { companyId: string; bindingId?: string; runId?: string; issueId?: string };
 
-export function notifyExternalAgentSettlement(tx: object, scope?: ExternalAgentSettlementScope) {
-  return notifyDeliveryWork(tx, DELIVERY_QUEUES.museMaintenance, scope ? JSON.stringify({
+function settlementHint(scope: ExternalAgentSettlementScope) {
+  return JSON.stringify({
     companyId: scope.companyId, bindingId: scope.bindingId, runId: scope.runId, issueId: scope.issueId,
-  }) : "*");
+  });
+}
+
+export function notifyExternalAgentSettlement(tx: object, scope?: ExternalAgentSettlementScope) {
+  return notifyDeliveryWork(tx, DELIVERY_QUEUES.museMaintenance, scope ? settlementHint(scope) : "*");
+}
+
+export function observeMuseBindingSettlement(db: Db, companyId: string, bindingId: string) {
+  const hint = settlementHint({ companyId, bindingId });
+  const signals = createReceiptSignals();
+  const observer = signals.observe(hint);
+  const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.museMaintenance, (event, hints) => {
+    if (event === "settled" && hints?.has(hint)) signals.committed(hint);
+  });
+  return { wait: observer.wait, unsubscribe() { unsubscribe(); observer.close(); } };
 }
 
 // Disconnect can beat the maintenance pass that releases a successful result.

@@ -123,8 +123,13 @@ describe("reviewed connector risk dispatch", () => {
 });
 
 describe("reviewed connector catalog policies", () => {
-  it.each(["railway", "enterpret", "daytona", "unikraft", "braintrust", "spreadjam", "okara", "buffer"])("declares the initial drift policy for %s", source => {
+  it.each(["railway", "enterpret", "daytona", "unikraft", "braintrust", "spreadjam", "okara", "buffer", "higgsfield", "x"])("declares the initial drift policy for %s", source => {
     expect(connectorToolPolicy(source).quarantineNewEntries).toBe(true);
+  });
+
+  it.each(["higgsfield", "x"])("enforces initial discovery quarantine for %s while reviewedTools is empty", source => {
+    expect(connectorToolPolicy(source).quarantineInitialDiscovery).toBe(true);
+    expect(classifyRisk({ name: "unlisted_tool", annotations: { readOnlyHint: true } }, source)).toBe("write");
   });
 
   it.each([undefined, null, "custom", "notion"])("keeps existing initial defaults for %s", source => {

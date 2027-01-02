@@ -7,6 +7,7 @@ import { inUuidArray, isCanonicalUuid, textAsUuid, uuidArrayParam } from "../dat
 import { conflict, forbidden } from "../errors.js";
 import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
 import { externalOperationDigest } from "../vendor/paperclip-runner/index.js";
+import { attentionNeutralWakeupUpdate } from "./attention-live-invalidation.js";
 import { beforePendingChatResetCondition, currentChatMessageCondition } from "./current-chat-message.js";
 import { directHumanCommentCondition } from "./issue-participation.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
@@ -186,10 +187,10 @@ export async function publishDeferredMuseChatFeedback(db: Pick<Db, "select" | "e
     from unnest(${uuidArrayParam(comments.map(comment => comment.id))},
       ${sql.param(comments.map(comment => comment.updatedAt.toISOString()))}::text[]) as comment(id, revision)
     on conflict do nothing`);
-  await db.update(agentWakeupRequests).set({
+  await db.update(agentWakeupRequests).set(attentionNeutralWakeupUpdate({
     payload: sql`${agentWakeupRequests.payload} || ${JSON.stringify({ museAssignmentFollowUp: assignment.id })}::jsonb`,
     updatedAt: new Date(),
-  }).where(and(pending, inUuidArray(agentWakeupRequests.id, comments.map(comment => byComment.get(comment.id)!))));
+  })).where(and(pending, inUuidArray(agentWakeupRequests.id, comments.map(comment => byComment.get(comment.id)!))));
 }
 
 /** A cursor advances delivery only. It cannot discharge an unread revision.

@@ -320,11 +320,14 @@ it("keeps invite routes company-scoped and denies viewers and agent actors", asy
 
 it("keeps a replacement Dot binding when a stale Runtime page disconnects", async () => {
   const { companyId, userId } = await fixture();
+  const other = randomUUID();
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
-    req.actor = { type: "board", source: "session", userId, companyIds: [companyId],
-      memberships: [{ companyId, membershipRole: "owner", status: "active" }] };
+    const actor = req.headers["x-test-actor"];
+    req.actor = { type: "board", source: actor === "local" ? "local_implicit" : actor === "support" ? "cloud_tenant" : "session",
+      supportSession: actor === "support", userId: actor === "other" ? other : userId, companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: actor === "viewer" ? "viewer" : "owner", status: "active" }] };
     next();
   });
   app.use(dotRunnerRoutes(db));
@@ -335,6 +338,14 @@ it("keeps a replacement Dot binding when a stale Runtime page disconnects", asyn
   const invited = await api.post(`/companies/${companyId}/dot-invitations`).send({}).expect(200);
   const path = `/companies/${companyId}/agents/${invited.body.agent.id}/dot-binding`;
   const original = await api.post(path).send({}).expect(201);
+  const pending = (await api.get(path).expect(200)).body.binding;
+  expect(pending).toMatchObject({ id: original.body.bindingId, status: "pairing", pairingOperatorId: userId });
+  expect(pending).not.toHaveProperty("pairingCode");
+  for (const actor of ["viewer", "other", "local", "support"]) {
+    const state = (await api.get(path).set("x-test-actor", actor).expect(200)).body.binding;
+    expect(state.id).toBe(original.body.bindingId);
+    expect(state).not.toHaveProperty("pairingOperatorId");
+  }
   const replacement = await api.post(path).send({ replaceBindingId: original.body.bindingId }).expect(201);
   await api.delete(path).query({ expectedBindingId: original.body.bindingId }).expect(409);
   expect((await api.get(path).expect(200)).body.binding).toMatchObject({ id: replacement.body.bindingId, status: "pairing" });
@@ -346,23 +357,57 @@ it("keeps a replacement Dot binding when a stale Runtime page disconnects", asyn
   expect((await api.get(path).expect(200)).body.binding).toBeNull();
 });
 
-it("exposes the live Dot chat pickup offer only to its authenticated pairing operator", async () => {
+it("limits Dot verification and subsequent chat pickup to the authenticated pairing operator", async () => {
   const { companyId, userId } = await fixture();
   const { userId: otherUserId } = await fixture();
+  await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: otherUserId, membershipRole: "owner", status: "active" });
   const bindingId = randomUUID();
   const clientId = randomUUID();
   const now = new Date();
   const deadline = new Date(now.getTime() + 60_000);
   const [agent] = await db.insert(agents).values({ companyId, name: "Dot", adapterType: "paperclip_runner",
-    status: "running", lifecycleState: "ready", adapterConfig: { provider: "openai_dot", dotBindingId: bindingId } }).returning();
+    status: "paused", lifecycleState: "verifying", adapterConfig: { provider: "openai_dot", dotBindingId: bindingId } }).returning();
   const resource = "https://paperclip.example/mcp/runner";
   await db.insert(mcpOauthClients).values({ id: clientId, name: "Dot QA", redirectUris: ["https://example.test/callback"] });
   const [grant] = await db.insert(mcpOauthGrants).values({ companyId, userId, clientId, resource,
     purpose: "agent", agentId: agent.id, scopes: ["paperclip:agent"] }).returning();
   const [binding] = await db.insert(dotAgentBindings).values({ id: bindingId, companyId, agentId: agent.id, operatorId: userId,
-    providerKind: "openai_dot", status: "ready", grantId: grant.id, readyAt: now }).returning();
+    providerKind: "openai_dot", status: "connected", grantId: grant.id }).returning();
+  const app = express();
+  app.use((req, _res, next) => {
+    const actor = req.headers["x-test-actor"];
+    req.actor = { type: "board", source: actor === "local" ? "local_implicit" : actor === "support" ? "cloud_tenant" : "session",
+      supportSession: actor === "support",
+      userId: actor === "anonymous" ? undefined : actor === "other" ? otherUserId : userId, companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: actor === "viewer" ? "viewer" : "owner", status: "active" }] };
+    next();
+  });
+  app.use(dotRunnerRoutes(db, resource));
+  const read = async (actor = "operator") => (await request(app)
+    .get(`/companies/${companyId}/agents/${agent.id}/dot-binding`).set("x-test-actor", actor).expect(200)).body.binding;
+  const verifying = await read();
+  expect(verifying).not.toHaveProperty("pairingOperatorId");
+  await db.update(mcpOauthGrants).set({ revokedAt: now }).where(eq(mcpOauthGrants.id, grant.id));
+  expect(await read()).toMatchObject({ connected: true, setupVerification: "reconnect" });
+  expect((await read("other")).setupVerification).toBe("operator_required");
+  await db.update(mcpOauthGrants).set({ revokedAt: null }).where(eq(mcpOauthGrants.id, grant.id));
+  await db.update(dotAgentBindings).set({ grantId: null }).where(eq(dotAgentBindings.id, bindingId));
+  expect(await read()).toMatchObject({ connected: false, setupVerification: "reconnect" });
+  await db.update(dotAgentBindings).set({ grantId: grant.id }).where(eq(dotAgentBindings.id, bindingId));
+  expect(verifying).toMatchObject({ setupVerification: "available", subscriptionVerified: false });
+  expect(verifying.chatOperatorId).toBeUndefined();
+  const changed = await dotRunnerBroker(db).bindingForAgent(companyId, agent.id,
+    { operatorId: userId, bindingId: randomUUID(), agentReady: false, idle: false });
+  expect(changed?.setupVerification).toBeUndefined();
+  for (const actor of ["other", "viewer", "local", "support", "anonymous"]) {
+    const teammate = await read(actor);
+    expect(teammate).toMatchObject({ status: "connected", connected: true });
+    expect(teammate.setupVerification).toBe(actor === "other" ? "operator_required" : undefined);
+    expect(JSON.stringify(teammate)).not.toContain(userId);
+  }
   await db.insert(mcpEventSubscriptions).values({ id: randomUUID(), companyId, grantId: grant.id, bindingId,
     name: "paperclip.dot.mailbox_updated", arguments: {}, deliveryMaterial: {}, verifiedAt: now, expiresAt: deadline });
+  expect(await read()).toMatchObject({ setupVerification: "available", subscriptionVerified: true });
   const [issue] = await db.insert(issues).values({ companyId, title: "Dot chat", conversationUserId: userId,
     conversationAgentId: agent.id, conversationState: "active", assigneeAgentId: agent.id, status: "in_progress" }).returning();
   const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, issueId: issue.id, nativeIssueId: issue.id,
@@ -371,20 +416,12 @@ it("exposes the live Dot chat pickup offer only to its authenticated pairing ope
     bindingGeneration: binding.generation, runId: run.id, normalizedSessionId: randomUUID(), turnId: randomUUID(),
     controllerGeneration: 1, catalogDigest: "synthetic", status: "offered", projection: {},
     acceptBy: deadline, expiresAt: deadline }).returning();
-
-  const app = express();
-  app.use((req, _res, next) => {
-    const actor = req.headers["x-test-actor"];
-    req.actor = { type: "board", source: actor === "local" ? "local_implicit" : actor === "support" ? "cloud_tenant" : "session",
-      supportSession: actor === "support",
-      userId: actor === "other" ? otherUserId : userId, companyIds: [companyId],
-      memberships: [{ companyId, membershipRole: actor === "viewer" ? "viewer" : "owner", status: "active" }] };
-    next();
-  });
-  app.use(dotRunnerRoutes(db, resource));
-  const read = async (actor = "operator") => (await request(app)
-    .get(`/companies/${companyId}/agents/${agent.id}/dot-binding`).set("x-test-actor", actor).expect(200)).body.binding;
+  expect((await read()).setupVerification).toBeUndefined();
+  expect((await read("other")).setupVerification).toBeUndefined();
+  await db.update(dotAgentBindings).set({ status: "ready", readyAt: now }).where(eq(dotAgentBindings.id, bindingId));
+  await db.update(agents).set({ status: "running", lifecycleState: "ready" }).where(eq(agents.id, agent.id));
   const live = await read();
+  expect(live.setupVerification).toBeUndefined();
   expect(live.chatOperatorId).toBeUndefined();
   expect(live.pickupOffer).toMatchObject({ assignmentId: assignment.id, runId: run.id, operatorId: userId });
   expect(live.pickupOffer.expiresInMs).toBeGreaterThan(0);
@@ -416,12 +453,14 @@ it("keeps Duet opt-in, resumes one named invitation and fences stale and cross-p
   const settings = instanceSettingsService(db);
   const initial = await settings.getExperimental();
   expect(initial.enableClaudeDuet).toBe(false);
+  const other = randomUUID();
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
     const mode = req.headers["x-test-actor"];
     req.actor = mode === "agent" ? { type: "agent", agentId: randomUUID(), companyId: f.companyId }
-      : { type: "board", source: "session", userId: f.userId, companyIds: [f.companyId],
+      : { type: "board", source: mode === "support" ? "cloud_tenant" : "session", supportSession: mode === "support",
+        userId: mode === "other" ? other : f.userId, companyIds: [f.companyId],
         memberships: [{ companyId: f.companyId, membershipRole: mode === "viewer" ? "viewer" : "owner", status: "active" }] };
     next();
   });
@@ -456,10 +495,25 @@ it("keeps Duet opt-in, resumes one named invitation and fences stale and cross-p
     currentResource = resource;
     expect((await request(app).get(bindingPath).expect(200)).body.canManageBinding).toBe(true);
     const first = await request(app).post(bindingPath).send({}).expect(201);
-    const other = randomUUID();
     await db.insert(authUsers).values({ id: other, name: "Private owner", email: other + "@example.test", createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "user",
       principalId: other, membershipRole: "owner", status: "active" });
+    await db.insert(principalPermissionGrants).values(["agents:create", "agents:configure"].map(permissionKey => ({
+      companyId: f.companyId, principalType: "user", principalId: other, permissionKey,
+    })));
+    const editor = await request(app).get(bindingPath).set("x-test-actor", "other").expect(200);
+    expect(editor.body).toMatchObject({ canManageBinding: true, canConfigureConnection: true,
+      binding: { id: first.body.bindingId, status: "pairing" } });
+    expect(editor.body.binding).not.toHaveProperty("pairingOperatorId");
+    expect(JSON.stringify(editor.body)).not.toContain(f.userId);
+    expect(JSON.stringify(editor.body)).not.toContain(first.body.pairingCode);
+    await request(app).post(bindingPath).set("x-test-actor", "other").send({ replaceBindingId: first.body.bindingId }).expect(409);
+    expect((await request(app).get(bindingPath).expect(200)).body.binding)
+      .toMatchObject({ id: first.body.bindingId, pairingOperatorId: f.userId });
+    expect((await request(app).get(path).expect(200)).body.binding).not.toHaveProperty("pairingOperatorId");
+    const support = await request(app).get(bindingPath).set("x-test-actor", "support").expect(200);
+    expect(support.body.binding).not.toHaveProperty("pairingOperatorId");
+    await request(app).post(bindingPath).set("x-test-actor", "support").send({ replaceBindingId: first.body.bindingId }).expect(403);
     await db.update(agents).set({ visibility: "private", privacyOwnerUserId: other }).where(eq(agents.id, agentId));
     expect((await request(app).get(path).expect(200)).body).toBeNull();
     await request(app).get(bindingPath).expect(404);
@@ -469,7 +523,9 @@ it("keeps Duet opt-in, resumes one named invitation and fences stale and cross-p
     await db.delete(principalPermissionGrants).where(and(eq(principalPermissionGrants.companyId, f.companyId),
       eq(principalPermissionGrants.principalId, f.userId), eq(principalPermissionGrants.permissionKey, "agents:configure")));
     await request(app).delete(bindingPath).send({ bindingId: first.body.bindingId }).expect(403);
-    expect((await request(app).get(bindingPath).expect(200)).body.binding.id).toBe(first.body.bindingId);
+    const readOnly = await request(app).get(bindingPath).expect(200);
+    expect(readOnly.body.binding.id).toBe(first.body.bindingId);
+    expect(readOnly.body.binding).not.toHaveProperty("pairingOperatorId");
     await db.insert(principalPermissionGrants).values({ companyId: f.companyId, principalType: "user",
       principalId: f.userId, permissionKey: "agents:configure" });
     const svc = agentService(db);
@@ -477,6 +533,9 @@ it("keeps Duet opt-in, resumes one named invitation and fences stale and cross-p
     await expect(toDot()).rejects.toMatchObject({ status: 409 });
     await expect(svc.update(agentId, { adapterConfig: { provider: "claude_duet", allowUnmeteredProvider: true,
       externalBindingId: first.body.bindingId } })).rejects.toMatchObject({ status: 409 });
+    await db.update(dotAgentBindings).set({ pairingExpiresAt: new Date(0) }).where(eq(dotAgentBindings.id, first.body.bindingId));
+    expect((await request(app).get(bindingPath).expect(200)).body.binding.pairingOperatorId).toBe(f.userId);
+    await request(app).post(bindingPath).set("x-test-actor", "other").send({ replaceBindingId: first.body.bindingId }).expect(409);
     const second = await request(app).post(bindingPath).send({ replaceBindingId: first.body.bindingId }).expect(201);
     expect(second.body.bindingId).not.toBe(first.body.bindingId);
     await request(app).delete(bindingPath).send({ bindingId: first.body.bindingId }).expect(409);
@@ -487,9 +546,12 @@ it("keeps Duet opt-in, resumes one named invitation and fences stale and cross-p
     expect(connection.body).toMatchObject({ enabled: true, resourceUrl: resource, canConfigureConnection: true,
       binding: { id: second.body.bindingId, providerKind: "claude_duet", wakeVerified: false, status: "pairing" } });
     expect(JSON.stringify(connection.body)).not.toContain(second.body.pairingCode);
+    await db.update(dotAgentBindings).set({ status: "connected" }).where(eq(dotAgentBindings.id, second.body.bindingId));
+    expect((await request(app).get(bindingPath).expect(200)).body.binding).not.toHaveProperty("pairingOperatorId");
+    await request(app).post(bindingPath).send({ replaceBindingId: second.body.bindingId }).expect(409);
     await settings.updateExperimental({ enableClaudeDuet: false });
     await request(app).post(bindingPath).send({ replaceBindingId: second.body.bindingId }).expect(422);
-    await request(app).delete(bindingPath).send({ bindingId: second.body.bindingId }).expect(200, { ok: true });
+    await request(app).delete(bindingPath).set("x-test-actor", "other").send({ bindingId: second.body.bindingId }).expect(200, { ok: true });
     expect((await request(app).get(bindingPath)).body.binding).toBeNull();
     await expect(toDot()).resolves.toMatchObject({ adapterConfig: { provider: "openai_dot" } });
     await settings.updateExperimental({ enableClaudeDuet: true });

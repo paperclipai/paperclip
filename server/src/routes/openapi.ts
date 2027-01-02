@@ -19,7 +19,7 @@ import {
   writableKvLabelsRecordSchema,
 } from "@paperclipai/shared";
 import { catalogTeamInstallSchema, catalogTeamPreviewSchema, updateWorkspacePreferenceSchema, issueDocumentBatchQuerySchema } from "@paperclipai/shared";
-import { MUSE_ASSET_VERSION, MUSE_TASK_ACCESS_ASSET_VERSION, musePairingInputSchema, museStopBoundarySchema, museDetectorCleanupAttestationSchema, musePickupTargetSchema, musePickupSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
+import { MUSE_ASSET_VERSION, MUSE_TASK_ACCESS_ASSET_VERSION, musePairingInputSchema, museStopBoundarySchema, museDetectorCleanupAttestationSchema, musePickupTargetSchema, musePickupSchema, museReconcileReadsSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
 import { createDuetInvitationSchema, pairDuetBindingSchema, revokeDuetBindingSchema } from "@paperclipai/shared";
 import { slackTestMessageSchema, slackTestMessageResultSchema, slackManagerAuthorizationSchema, slackSetupOptionsSchema, slackManagedProvisionSchema, slackManagedResultSchema, slackRegistrationSchema, slackSetupActionSchema, slackInstallAuthorizationSchema, slackRegistrationStateSchema, slackAppConfigurationSchema, slackAvatarStateSchema, slackAccountStateSchema } from "@paperclipai/shared";
 import { experimentalApiMetadata } from "./experimental-api-metadata.js";
@@ -1854,7 +1854,7 @@ function resolveOperationAuthLevel(
   if (path === "/api/companies/{companyId}/duet-invitations"
       || path === "/api/companies/{companyId}/agents/{agentId}/duet-binding") return "board";
   if (path === "/api/companies/{companyId}/muse-invitations"
-      || /^\/api\/companies\/\{companyId\}\/agents\/\{agentId\}\/muse-binding(?:\/(?:verify|revoke|pickup|attest-stop|attest-detector-cleanup|qualification))?$/.test(path)) return "board";
+      || /^\/api\/companies\/\{companyId\}\/agents\/\{agentId\}\/muse-binding(?:\/(?:verify|revoke|pickup|attest-stop|attest-detector-cleanup|reconcile-reads|qualification))?$/.test(path)) return "board";
   if (path === "/api/companies/{companyId}/grok-invitations"
       || /^\/api\/companies\/\{companyId\}\/agents\/\{agentId\}\/grok-binding(?:\/(?:routine|verify|retry|stop|recover))?$/.test(path)) return "board";
   if (PUBLIC_OPERATIONS.has(key)) return "public";
@@ -1971,7 +1971,7 @@ function applyDocumentFixups(document: any): any {
                 ? { actor: "board_or_agent" }
                 : { actor: "public" };
 
-      if (isVoiceSessionOperation(path) || path === `${museBindingPath}/pickup`) {
+      if (isVoiceSessionOperation(path) || path === `${museBindingPath}/pickup` || path === `${museBindingPath}/reconcile-reads`) {
         operation.security = [{[BOARD_SESSION_AUTH_SCHEME]: []}];
         operation["x-paperclip-authorization"] = {actor: "board", sessionBound: true};
       }
@@ -4099,9 +4099,12 @@ const createAgentSecretProposalSchema = z
     z.object({
       kind: z.literal("secret"),
       name: z.string().min(1),
+      key: z.string().min(1).optional(),
       description: z.string().optional().nullable(),
       value: z.string().min(1),
       justification: z.string().min(1),
+      grantSelfAccess: z.boolean().optional(),
+      envVarName: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).max(200).optional(),
     }),
     z.object({
       kind: z.literal("binding"),
@@ -4114,6 +4117,13 @@ const createAgentSecretProposalSchema = z
     }),
   ])
   .superRefine((value, ctx) => {
+    if (value.kind === "secret" && value.grantSelfAccess === false && value.envVarName) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["envVarName"],
+        message: "envVarName cannot be provided when grantSelfAccess is false",
+      });
+    }
     if (
       value.kind === "binding" &&
       [value.secretId, value.sourceConfigPath, value.secretProposalId].filter(
@@ -4147,7 +4157,7 @@ registry.registerPath({
   tags: ["secrets"],
   summary: "Bind an existing company secret to an agent's environment variable, or propose a new company secret, for approval",
   description:
-    "This is how an agent gives itself or an agent in its reporting line (targetAgentId) access to a company secret: send kind \"binding\" with the secret's id from the secrets catalog and the agent configuration path (configPath, e.g. env.DEPLOY_API_KEY). Agents cannot PATCH agent configuration with secret refs; an authorized user approves the proposal, which applies the binding. Send kind \"secret\" to propose storing a new value.",
+    "This is how an agent gives itself or an agent in its reporting line (targetAgentId) access to a company secret: send kind \"binding\" with the secret's id from the secrets catalog and the agent configuration path (configPath, e.g. env.DEPLOY_API_KEY). Agents cannot PATCH agent configuration with secret refs; an authorized user approves the proposal, which applies the binding. Send kind \"secret\" to propose storing a new value; optionally pass grantSelfAccess: true (and optional envVarName) to also grant the proposing agent itself access as an environment variable in the same single approval (self-only; other agents are rejected).",
   request: { body: jsonBody(createAgentSecretProposalSchema) },
   responses: {
     201: r.ok(),
@@ -10966,7 +10976,7 @@ registry.registerPath({
 registry.registerPath({
   method: "post", path: "/api/agent-setup-progress/{id}/oauth-client", tags: ["agent-setup-progress"],
   summary: "Submit OAuth client credentials from the setup agent",
-  description: "Called by the person's own agent with Authorization: Bearer <token> for google_oauth_connection setups. Encrypts and stores the OAuth Client ID and optional Client secret without exposing them in progress responses.",
+  description: "Called by the person's own agent with Authorization: Bearer <token> for google_oauth_connection or oauth_connection setups. Encrypts and stores the OAuth Client ID and optional Client secret without exposing them in progress responses.",
   request: { params: agentSetupProgressId, body: { content: { "application/json": { schema: submitAgentSetupOAuthClientSchema } } } },
   responses: { 200: r.ok(agentSetupProgressDoc), ...agentSetupAgentErrors },
 });
@@ -10974,7 +10984,7 @@ registry.registerPath({
 registry.registerPath({
   method: "get", path: "/api/agent-setup-progress/{id}/oauth-client", tags: ["agent-setup-progress"],
   summary: "Read submitted OAuth client credentials for a setup checklist",
-  description: "Users only, for the person who started the google_oauth_connection setup; anyone else gets 404. Returns the decrypted OAuth Client ID and optional Client secret with Cache-Control: no-store.",
+  description: "Users only, for the person who started the google_oauth_connection or oauth_connection setup; anyone else gets 404. Returns the decrypted OAuth Client ID and optional Client secret with Cache-Control: no-store.",
   request: { params: agentSetupProgressId },
   responses: {
     200: r.ok(z.object({ clientId: z.string(), clientSecret: z.string().nullable() }).strict()),
@@ -15320,12 +15330,12 @@ registerCurrentRoute({
 });
 registerCurrentRoute({
   method: "get", path: `${museBindingPath}/pickup`, tags: ["agents"],
-  summary: "Check if the signed-in Muse owner can offer this queued task",
+  summary: "Check if the signed-in Muse owner can offer this queued task or direct message",
   query: musePickupTargetSchema, responses: { 200: r.ok(), ...museManagementErrors },
 });
 registerCurrentRoute({
   method: "post", path: `${museBindingPath}/pickup`, tags: ["agents"],
-  summary: "Submit one confirmed queued task for a Muse offer without accepting it",
+  summary: "Submit one confirmed task or direct message for a Muse offer without accepting it",
   body: musePickupSchema, responses: { 200: r.ok(), ...museManagementErrors },
 });
 registerCurrentRoute({
@@ -15362,6 +15372,12 @@ registerCurrentRoute({
   responses: { 200: r.ok(), ...museManagementErrors },
 });
 registerCurrentRoute({
+  method: "post", path: `${museBindingPath}/reconcile-reads`, tags: ["agents"],
+  summary: "Close a company owner's review of pending native reads after a Muse Stop attestation",
+  body: museReconcileReadsSchema,
+  responses: { 204: { description: "Review closed. Eligible queued work can start. Read results remain unknown." }, ...museManagementErrors },
+});
+registerCurrentRoute({
   method: "post", path: `${museBindingPath}/qualification`, tags: ["agents"],
   summary: "Begin a bounded 24-hour personal Muse qualification with an immutable deadline",
   body: museQualificationIdentitySchema.extend({ generation: z.number().int().positive(), expectedRevision: z.number().int().positive() }).strict(),
@@ -15382,11 +15398,15 @@ const dotInvitationResponseSchema = z.object({
   agent: z.object({ id: z.string().uuid(), name: z.string(), status: z.string() }),
   approvalId: z.string().uuid().nullable(),
   binding: z.object({
-    id: z.string().uuid(), generation: z.number().int().positive().optional(), status: z.string(), connected: z.boolean(),
+    id: z.string().uuid(), companyId: z.string().uuid().optional(), agentId: z.string().uuid().optional(),
+    generation: z.number().int().positive().optional(), status: z.string(), connected: z.boolean(),
     subscriptionVerified: z.boolean(), subscriptionExpired: z.boolean().optional(), hasPendingChallenge: z.boolean(),
+    pairingOperatorId: z.string().optional(),
+    setupVerification: z.enum(["available", "operator_required", "reconnect"]).optional(),
     subscriptionExpiresInMs: z.number().int().positive().nullable().optional(),
     assignment: z.object({ status: z.string(), attentionRequired: z.boolean() }).nullable().optional(),
     chatOperatorId: z.string().optional(),
+    subscriptionRenewalOperatorId: z.string().optional(),
     pickupOffer: z.object({ assignmentId: z.string().uuid(), runId: z.string().uuid(),
       operatorId: z.string(), expiresInMs: z.number().int().positive() }).optional(),
     pairingExpiresAt: z.string().datetime().nullable(), challengeExpiresAt: z.string().datetime().nullable(),
@@ -15449,7 +15469,16 @@ registerCurrentRoute({
 registerCurrentRoute({
   method: "get", path: "/api/companies/{companyId}/agents/{agentId}/duet-binding", tags: ["agents"],
   summary: "Check Claude connector authorization and confirmed tool access",
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+  description: "Only the operator who started a pending setup can replace its code. The binding includes pairingOperatorId only for that operator with configuration access.",
+  responses: { 200: r.ok(z.object({
+    enabled: z.boolean(), resourceUrl: z.string().nullable(), agentStatus: z.string(),
+    agentLifecycleState: z.enum(AGENT_LIFECYCLE_STATES), canConfigureConnection: z.boolean(), canManageBinding: z.boolean(),
+    binding: dotInvitationResponseSchema.shape.binding.unwrap().pick({
+      id: true, companyId: true, agentId: true, generation: true, status: true, connected: true,
+      subscriptionVerified: true, assignment: true, hasPendingChallenge: true,
+      pairingOperatorId: true, pairingExpiresAt: true, challengeExpiresAt: true,
+    }).extend({ providerKind: z.literal("claude_duet"), wakeVerified: z.literal(false) }).nullable(),
+  })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 registerCurrentRoute({
   method: "post", path: "/api/companies/{companyId}/agents/{agentId}/duet-binding", tags: ["agents"],
@@ -15699,7 +15728,11 @@ registerCurrentRoute({
   tags: ["tool-gateway"],
   summary: "Approve a deferred tool gateway action request",
   query: toolGatewayCompanyQuerySchema,
-  body: z.object({ companyId: z.string().optional() }),
+  body: z.object({
+    companyId: z.string().optional(),
+    rememberAction: z.boolean().optional(),
+    deferExecution: z.boolean().optional(),
+  }),
 });
 
 registerCurrentRoute({
@@ -15708,7 +15741,11 @@ registerCurrentRoute({
   tags: ["tool-gateway"],
   summary: "Decline a deferred tool gateway action request",
   query: toolGatewayCompanyQuerySchema,
-  body: z.object({ companyId: z.string().optional() }),
+  body: z.object({
+    companyId: z.string().optional(),
+    reason: z.string().max(4000).optional(),
+    deferExecution: z.boolean().optional(),
+  }),
 });
 
 registerCurrentRoute({

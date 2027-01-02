@@ -160,6 +160,10 @@ installations get them through an install of that connector.
 
 ### Worker lifecycle and context
 
+The host starts the initialization timer when it sends the first RPC. The worker
+must load its imports before it can respond. The SDK imports shared constants
+and schemas directly so each worker can start without loading the app catalog.
+
 **Lifecycle (definePlugin):**
 
 | Hook | Purpose |

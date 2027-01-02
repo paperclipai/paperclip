@@ -311,3 +311,23 @@ export function envKeyFromSecretName(name: string): string {
     .replace(/^_+|_+$/g, "")
     .slice(0, 64);
 }
+
+/**
+ * Return an auto-filled env KEY (or secret alias) when `currentName` is empty
+ * or whitespace-only, the normalized secret name is a valid env var name (and
+ * not credential-shaped), and it does not collide with an already-occupied name.
+ * Returns `null` otherwise so existing or conflicting bindings are never overwritten.
+ */
+export function suggestEnvKeyForSecret(
+  currentName: string,
+  secretName: string | undefined,
+  occupiedNames?: ReadonlySet<string>,
+): string | null {
+  if (currentName.trim() || !secretName) return null;
+  const suggested = envKeyFromSecretName(secretName);
+  if (!suggested || !ENV_NAME_RE.test(suggested) || looksLikeCredentialToken(suggested)) {
+    return null;
+  }
+  if (occupiedNames?.has(suggested)) return null;
+  return suggested;
+}

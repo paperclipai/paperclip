@@ -1,6 +1,7 @@
 import {
   isReturningMuseReceiver, MUSE_CONTACT_PERSISTENCE_LAG_MS as PERSISTENCE_LAG_MS,
-  notifyMuseContactVerification, notifyWaitingMuseRuns,
+  canWaitForMuseDispatch, museExternalAgents, museSignalConditions, notifyMuseContactVerification, notifyWaitingMuseRuns, observeMuseBindingSettlement,
+  type ExternalAdmissionTransaction,
 } from "../modules/external-agents/index.js";
 import { recordMuseHandoff } from "./muse-handoff-timing.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -10,6 +11,7 @@ import { assertMuseCurrentAuthority, inspectMuseConnectionCredential, museIdenti
 import { canConfigureAgentConnection } from "../modules/agent-lifecycle/index.js";
 import { HttpError } from "../errors.js";
 const instances=new WeakMap<Db,ReturnType<typeof createReceiver>>();
+const RETURN_DISPATCH_WINDOW_MS = 2_000;
 export function museReceiver(db:Db) {let receiver=instances.get(db);if(!receiver){receiver=createReceiver(db);instances.set(db,receiver);}return receiver;}
 function createReceiver(db:Db) {
   const replicaId=randomUUID();
@@ -87,12 +89,12 @@ function createReceiver(db:Db) {
     let persistedContactAt: number | undefined;
     let contacted: typeof bindings.$inferSelect | undefined;
     type SignalResult = { version: 1; signal: { reference: string } | null } | { expired: typeof bindings.$inferSelect };
-    const result = await db.transaction<SignalResult>(async tx => {
-      // Reconnecting creates a new binding ID. Read the exact current generation
-      // once, under its lock, and use this connection throughout the poll.
-      const [current] = await tx.select().from(bindings).where(and(eq(bindings.id, bindingId),
-        isNull(bindings.revokedAt))).for("update");
-      if (!current?.pairedAt) throw unavailable();
+    const deadline = performance.now() + RETURN_DISPATCH_WINDOW_MS;
+    let observation: ReturnType<typeof observeMuseBindingSettlement> | undefined;
+    type Binding = typeof bindings.$inferSelect;
+    type Access = SignalResult | { pending: true } | { stopOnly: boolean; ready: boolean };
+
+    async function authority(tx: ExternalAdmissionTransaction, current: Binding): Promise<Access> {
       if (current.qualificationExpiresAt && current.qualificationExpiresAt <= new Date()) {
         return { expired: current };
       }
@@ -101,7 +103,8 @@ function createReceiver(db:Db) {
       try {
         const credential=await inspectMuseConnectionCredential(tx,current,expectedResource);
         if(credential.state==="pending") {
-          await assertMuseCurrentAuthority(tx,current,true,true);contacted=current;return idle;
+          await assertMuseCurrentAuthority(tx,current,true,true);
+          return { pending: true };
         }
         if(credential.state!=="active")throw unavailable();
         hasActiveCredential = true;
@@ -123,33 +126,17 @@ function createReceiver(db:Db) {
       const disabled=!await museIdentity(db).enabled(tx);
       if(disabled&&!await hasMuseStopControlAccess(tx,current))return idle;
       const stopOnly = disabled || (agent.status === "paused" && !canConfigureAgentConnection(agent));
-      // A stop-only check must not make a parked queue eligible via a later flush.
-      if (!stopOnly) contacted = current;
-      const returning = isReturningMuseReceiver(current, Date.now());
-      if(!stopOnly&&(!current.receiverContactAt||returning)) {
-        const now=Date.now(),at=new Date(now),bucketAt=new Date(Math.floor(now/PERSISTENCE_LAG_MS)*PERSISTENCE_LAG_MS);
-        const bucket={companyId:current.companyId,bindingId:current.id,bindingGeneration:current.generation,replicaId,
-          bucketAt,firstAt:at,lastAt:at,contacts:1,gapsAtMostSevenSeconds:0,maxGapMs:0,timestamps:[at.toISOString()],incomplete:false};
-        if(current.pairedAt&&!current.verifiedReplyAt&&!current.challengeHash)
-          await notifyMuseContactVerification(tx,{companyId:current.companyId,bindingId:current.id,generation:current.generation},"contact-persist");
-        if (returning) await notifyWaitingMuseRuns(tx, current);
-        await upsertBucket(tx,bucket);
-        await tx.update(bindings).set({receiverContactAt:at}).where(and(eq(bindings.id,current.id),eq(bindings.generation,current.generation)));
-        persistedContactAt=now;
-      }
+      const ready = !stopOnly && agent.status !== "paused" && agent.lifecycleState === "ready" && agent.noLifecycleHolds;
+      return { stopOnly, ready };
+    }
+
+    async function nextItem(tx: ExternalAdmissionTransaction, current: Binding, mode: "all" | "stopOnly" | "controls") {
       const now = Date.now();
-      const at = new Date(now).toISOString();
       const boundaries = tx.select({ boundary: holds.stopBoundary }).from(holds)
         .where(inArray(holds.id, museStopControlBoundaryIds(tx, current)));
       const scope = and(eq(mailbox.companyId, current.companyId), eq(mailbox.bindingId, current.id),
         eq(mailbox.bindingGeneration, current.generation));
-      const unclaimedOffer = sql`${assignments.bindingId} = ${current.id} and ${assignments.bindingGeneration} = ${current.generation}
-        and ${assignments.companyId} = ${current.companyId} and ${assignments.agentId} = ${current.agentId}
-        and ${assignments.status} = 'offered' and ${assignments.claimedAt} is null`;
-      const claimWindowOpen = sql`${assignments.acceptBy} > ${at}::timestamptz and ${assignments.expiresAt} > ${at}::timestamptz`;
-      const liveOffer = sql`${unclaimedOffer} and ${claimWindowOpen}`;
-      const expiredCorrection = sql`${mailbox.kind} = 'follow_up' and ${assignments.id} is not null
-        and ${unclaimedOffer} and ${assignments.nativeAcceptedAt} is null and not (${claimWindowOpen})`;
+      const { liveOffer, acceptedCorrection } = museSignalConditions(current, new Date(now));
       const awaitingDecision = tx.select({ id: assignments.id }).from(assignments)
         .innerJoin(mailbox, and(eq(mailbox.assignmentId, assignments.id), scope, eq(mailbox.kind, "assignment"),
           sql`${mailbox.references}->>'offerPresented' = 'true'`))
@@ -161,26 +148,109 @@ function createReceiver(db:Db) {
       // unaccepted offer. A signal behind that cursor would wake an empty inbox.
       const [item] = await tx.select({ item: mailbox }).from(mailbox).leftJoin(assignments, eq(assignments.id, mailbox.assignmentId))
         .where(and(scope, sql`${mailbox.id} > ${current.workerCursor}`,
-          stopOnly
+          mode === "controls" ? inArray(mailbox.kind, ["authority_revoked", "input_available", "operation_result", "readiness_challenge"]) : undefined,
+          mode === "stopOnly"
             ? and(eq(mailbox.kind, "authority_revoked"), inArray(sql`${mailbox.references}->'boundary'`, boundaries))
             : and(sql`(${mailbox.kind} in ('authority_revoked', 'readiness_challenge') or not exists (${awaitingDecision}))`,
-              sql`not (${expiredCorrection})`,
-              sql`((${mailbox.kind} = 'assignment' and ${liveOffer})
+              sql`((${mailbox.kind} in ('assignment', 'follow_up') and ${liveOffer})
+              or (${mailbox.kind} = 'follow_up' and ${acceptedCorrection})
               or (${mailbox.kind} = 'readiness_challenge' and ${challengeLive}
                 and encode(sha256(convert_to(${mailbox.references}->>'nonce','UTF8')),'hex') = ${current.challengeHash})
-              or ${mailbox.kind} not in ('assignment','readiness_challenge'))`)))
+              or ${mailbox.kind} not in ('assignment','follow_up','readiness_challenge'))`)))
         .orderBy(desc(mailbox.id)).limit(1);
-      if (!item) return idle;
-      const rearm = !item.item.signalNotifiedAt || item.item.signalNotifiedAt.getTime() <= now - 30_000;
-      const attempt = item.item.signalAttempt + (rearm ? 1 : 0);
-      if (rearm) await tx.update(mailbox).set({ signalAttempt: attempt, signalNotifiedAt: new Date(now) }).where(eq(mailbox.id, item.item.id));
-      if (rearm && item.item.kind === "assignment") {
-        notified = { runId: item.item.references.runId, offeredAt: item.item.createdAt, attempt };
+      return item?.item;
+    }
+
+    async function signalItem(tx: ExternalAdmissionTransaction, current: Binding, item: typeof mailbox.$inferSelect, agentReady: boolean) {
+      if ((item.kind === "assignment" || item.kind === "follow_up") && (!agentReady || current.status !== "ready" ||
+          !current.verifiedReplyAt || !await museExternalAgents(db).canSignalWork(tx, current, item))) {
+        const control = await nextItem(tx, current, "controls");
+        if (!control) return idle;
+        item = control;
+      }
+      const now = Date.now();
+      const rearm = !item.signalNotifiedAt || item.signalNotifiedAt.getTime() <= now - 30_000;
+      const attempt = item.signalAttempt + (rearm ? 1 : 0);
+      if (rearm) await tx.update(mailbox).set({ signalAttempt: attempt, signalNotifiedAt: new Date(now) }).where(eq(mailbox.id, item.id));
+      if (rearm && item.kind === "assignment") {
+        notified = { runId: item.references.runId, offeredAt: item.createdAt, attempt };
       }
       // UUID-bearing event identity prevents enumeration of global mailbox IDs.
-      const reference = "sha256:" + createHash("sha256").update(`${current.id}:${current.generation}:${item.item.sourceEventId}:${attempt}`).digest("hex");
+      const reference = "sha256:" + createHash("sha256").update(`${current.id}:${current.generation}:${item.sourceEventId}:${attempt}`).digest("hex");
       return { version: 1 as const, signal: { reference } };
+    }
+
+    const activeBinding = and(eq(bindings.id, bindingId), isNull(bindings.revokedAt));
+    const recordContact = () => db.transaction<SignalResult>(async tx => {
+      const [current] = await tx.select().from(bindings).where(activeBinding).for("update");
+      if (!current?.pairedAt) throw unavailable();
+      const access = await authority(tx, current);
+      if ("pending" in access) {
+        contacted = current;
+        return idle;
+      }
+      if (!("stopOnly" in access)) return access;
+      const { stopOnly, ready } = access;
+      // A stop-only check must not make a parked queue eligible via a later flush.
+      if (!stopOnly) contacted = current;
+      const returning = isReturningMuseReceiver(current, Date.now());
+      let queued = false;
+      if(!stopOnly&&(!current.receiverContactAt||returning)) {
+        const now=Date.now(),at=new Date(now),bucketAt=new Date(Math.floor(now/PERSISTENCE_LAG_MS)*PERSISTENCE_LAG_MS);
+        const bucket={companyId:current.companyId,bindingId:current.id,bindingGeneration:current.generation,replicaId,
+          bucketAt,firstAt:at,lastAt:at,contacts:1,gapsAtMostSevenSeconds:0,maxGapMs:0,timestamps:[at.toISOString()],incomplete:false};
+        if(current.pairedAt&&!current.verifiedReplyAt&&!current.challengeHash)
+          await notifyMuseContactVerification(tx,{companyId:current.companyId,bindingId:current.id,generation:current.generation},"contact-persist");
+        if (returning) queued = await notifyWaitingMuseRuns(tx, current);
+        await upsertBucket(tx,bucket);
+        await tx.update(bindings).set({receiverContactAt:at}).where(and(eq(bindings.id,current.id),eq(bindings.generation,current.generation)));
+        persistedContactAt=now;
+      }
+      const item = await nextItem(tx, current, stopOnly ? "stopOnly" : "all");
+      if (item) return signalItem(tx, current, item, ready);
+      if (queued && ready && performance.now() < deadline && await canWaitForMuseDispatch(tx, current)) {
+        observation = observeMuseBindingSettlement(db, current.companyId, current.id);
+      }
+      return idle;
     });
+
+    const recheckOffer = (prior: Binding) => db.transaction<SignalResult | undefined>(async tx => {
+      const [current] = await tx.select().from(bindings).where(activeBinding).for("update", { skipLocked: true });
+      if (!current) {
+        const [busy] = await tx.select({ id: bindings.id }).from(bindings).where(activeBinding);
+        if (busy) return idle;
+        throw unavailable();
+      }
+      if (!current.pairedAt) throw unavailable();
+      if (prior.generation !== current.generation || prior.companyId !== current.companyId ||
+          prior.agentId !== current.agentId || prior.operatorId !== current.operatorId || prior.grantId !== current.grantId) return idle;
+      const access = await authority(tx, current);
+      if ("pending" in access) return idle;
+      if (!("stopOnly" in access)) return access;
+      const item = await nextItem(tx, current, access.stopOnly ? "stopOnly" : "all");
+      if (!item) return access.ready ? undefined : idle;
+      if (item.kind !== "authority_revoked" && ((item.kind !== "assignment" && item.kind !== "follow_up") ||
+          !current.receiverContactAt || isReturningMuseReceiver(current, Date.now()))) return idle;
+      return signalItem(tx, current, item, access.ready);
+    });
+
+    let result: SignalResult;
+    try {
+      result = await recordContact();
+      if (contacted && persistedContactAt !== undefined) previous.set(contacted.id, persistedContactAt);
+      if (observation && contacted) {
+        do {
+          await observation.wait(Math.max(0, Math.ceil(deadline - performance.now())));
+          const offer = await recheckOffer(contacted);
+          if (offer) {
+            result = offer;
+            break;
+          }
+        } while (performance.now() < deadline);
+      }
+    } finally {
+      observation?.unsubscribe();
+    }
     if ("expired" in result) {
       // Release the binding lock before entering the normal revocation guard.
       const { expired } = result;
@@ -191,7 +261,6 @@ function createReceiver(db:Db) {
     }
     if (notified) recordMuseHandoff("signal", notified.runId, notified.offeredAt, notified.attempt);
     if (contacted && persistedContactAt !== undefined) {
-      previous.set(contacted.id, persistedContactAt);
       if (contacted.pairedAt && !contacted.verifiedReplyAt && !contacted.challengeHash) {
         // Try once on the first committed contact. Durable maintenance owns
         // retries, so more public polls cannot force repeated verification.

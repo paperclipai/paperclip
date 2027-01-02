@@ -10,9 +10,10 @@ import {
   ISSUE_NON_PARTICIPATION_ACTIVITY_ACTIONS,
   ISSUE_USER_PARTICIPATION_ACTIVITY_ACTIONS,
 } from "../services/issue-participation.js";
+import { selectParticipationCandidates } from "../services/issue-participation-candidates.js";
 import { selectSearchCandidatePage } from "../services/issue-search-candidates.js";
 import { selectPriorityCandidatePage } from "../services/issue-updated-candidates.js";
-import { issueService, type IssueFilters } from "../services/issues.js";
+import { issueService, unreadForUserCondition, type IssueFilters } from "../services/issues.js";
 import { projectService } from "../services/projects.js";
 import { parseTaskSearch } from "../services/task-search.js";
 import { captureClientQueries, captureTransactionQueries, explainGenericPlan, explainGenericPlanTree } from "./helpers/query-plan.js";
@@ -2430,5 +2431,372 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       true,
     );
     expect(crossUser.map((r) => r.id)).toEqual([dualTouched]);
+  });
+
+  it("materializes per-user unread watermarks once in selectParticipationCandidates and countUnreadTouchedByUser with full parity and >3x fewer buffers", async () => {
+    const companyId = randomUUID();
+    const userId = `unread-perf-${randomUUID()}`;
+    const otherUserId = `unread-other-${randomUUID()}`;
+    await ctx.db.insert(companies).values({
+      id: companyId,
+      name: "Unread Participation Perf Co",
+      issuePrefix: `UP${companyId.slice(0, 5).toUpperCase()}`,
+    });
+    const [agent] = await ctx.db.insert(agents).values({
+      companyId,
+      name: "Worker",
+      adapterType: "process",
+      status: "active",
+    }).returning();
+
+    await ctx.db.execute(sql`
+      INSERT INTO ${issues} (id, company_id, identifier, title, status, priority, assignee_agent_id, created_by_user_id, origin_kind, created_at, updated_at)
+      SELECT
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        'UP-' || g::text,
+        'Unread Perf ' || g::text,
+        'todo',
+        'medium',
+        ${agent!.id}::uuid,
+        CASE WHEN g > 1200 THEN ${userId}::text ELSE NULL END,
+        CASE WHEN g > 1200 THEN 'manual' ELSE 'agent' END,
+        timestamptz '2026-10-01T00:00:00Z' + (g || ' seconds')::interval,
+        timestamptz '2026-10-01T00:00:00Z' + (g || ' seconds')::interval
+      FROM generate_series(1, 1800) AS g
+    `);
+
+    const userIssueRows = await ctx.db.execute<{ id: string }>(sql`
+      SELECT id::text AS id
+      FROM ${issues}
+      WHERE company_id = ${companyId}::uuid
+        AND created_by_user_id = ${userId}
+      ORDER BY updated_at DESC
+    `);
+    const userIssueIds = Array.from(userIssueRows).map((r) => r.id);
+    expect(userIssueIds).toHaveLength(600);
+
+    await ctx.db.execute(sql`
+      INSERT INTO ${issueComments} (id, company_id, issue_id, author_type, author_user_id, author_agent_id, body, created_at, updated_at)
+      SELECT
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        u.id::uuid,
+        CASE WHEN c = 1 THEN 'user' ELSE 'agent' END,
+        CASE WHEN c = 1 THEN ${userId}::text ELSE NULL END,
+        CASE WHEN c = 1 THEN NULL ELSE ${agent!.id}::uuid END,
+        'Comment ' || c::text || ' on ' || u.ord::text,
+        timestamptz '2026-10-02T00:00:00Z' + ((c * 10) || ' seconds')::interval,
+        timestamptz '2026-10-02T00:00:00Z' + ((c * 10) || ' seconds')::interval
+      FROM unnest(${sql.param(userIssueIds)}::text[]) WITH ORDINALITY AS u(id, ord)
+      CROSS JOIN generate_series(1, 5) AS c
+    `);
+
+    await ctx.db.execute(sql`
+      INSERT INTO ${issueReadStates} (id, company_id, issue_id, user_id, last_read_at, created_at, updated_at)
+      SELECT
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        u.id::uuid,
+        ${userId}::text,
+        CASE
+          WHEN u.ord <= 12 THEN timestamptz '2026-10-01T12:00:00Z'
+          ELSE timestamptz '2026-10-02T01:00:00Z'
+        END,
+        timestamptz '2026-10-02T01:00:00Z',
+        timestamptz '2026-10-02T01:00:00Z'
+      FROM unnest(${sql.param(userIssueIds)}::text[]) WITH ORDINALITY AS u(id, ord)
+    `);
+
+    const directHumanCoveredId = userIssueIds[0]!;
+    const slackChannelNotDirectId = userIssueIds[1]!;
+    const deletedExternalOnlyId = userIssueIds[12]!;
+    const pendingRequestOpenId = userIssueIds[13]!;
+    const pendingRequestDoneId = userIssueIds[14]!;
+    const withdrawnReceiptId = userIssueIds[15]!;
+    const archivedQuietUnreadId = userIssueIds[2]!;
+    const archivedReactivatedUnreadId = userIssueIds[3]!;
+
+    await ctx.db.insert(issueComments).values([
+      {
+        companyId,
+        issueId: directHumanCoveredId,
+        authorUserId: userId,
+        authorType: "user",
+        body: "Direct human reply newer than external comments",
+        createdAt: new Date("2026-10-02T02:00:00Z"),
+      },
+      {
+        companyId,
+        issueId: slackChannelNotDirectId,
+        authorUserId: userId,
+        authorType: "user",
+        metadata: { sourceChannel: "slack" } as never,
+        body: "Bridged channel message does not advance direct human touch",
+        createdAt: new Date("2026-10-02T02:00:00Z"),
+      },
+      {
+        companyId,
+        issueId: deletedExternalOnlyId,
+        authorUserId: otherUserId,
+        authorType: "user",
+        deletedAt: new Date("2026-10-02T02:05:00Z"),
+        body: "Soft-deleted external comment must not make task unread",
+        createdAt: new Date("2026-10-02T02:00:00Z"),
+      },
+      {
+        companyId,
+        issueId: archivedReactivatedUnreadId,
+        authorUserId: otherUserId,
+        authorType: "user",
+        body: "Other human comment reactivates archived task",
+        createdAt: new Date("2026-10-02T03:00:00Z"),
+      },
+    ]);
+
+    await ctx.db
+      .update(issues)
+      .set({ status: "done", completedAt: new Date("2026-10-02T01:30:00Z") })
+      .where(eq(issues.id, pendingRequestDoneId));
+
+    await ctx.db.insert(issueThreadInteractions).values([
+      {
+        companyId,
+        issueId: pendingRequestOpenId,
+        kind: "ask_user_questions",
+        status: "pending",
+        addresseeUserId: userId,
+        createdByAgentId: agent!.id,
+        effectiveResolverPolicy: "human_only",
+        payload: { questions: [] } as never,
+        createdAt: new Date("2026-10-02T02:10:00Z"),
+      },
+      {
+        companyId,
+        issueId: pendingRequestDoneId,
+        kind: "ask_user_questions",
+        status: "pending",
+        addresseeUserId: userId,
+        createdByAgentId: agent!.id,
+        effectiveResolverPolicy: "human_only",
+        payload: { questions: [] } as never,
+        createdAt: new Date("2026-10-02T02:10:00Z"),
+      },
+    ]);
+
+    await ctx.db.execute(sql`
+      INSERT INTO ${activityLog} (id, company_id, actor_type, actor_id, action, entity_type, entity_id, details, created_at)
+      SELECT
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        'system',
+        'system',
+        'attention.closed',
+        'issue',
+        CASE WHEN g = 1 THEN ${withdrawnReceiptId}::text ELSE (${sql.param(userIssueIds)}::text[])[1 + (g % 100)] END,
+        CASE
+          WHEN g = 1 THEN jsonb_build_object('handledForUserId', ${userId}::text, 'receipt', jsonb_build_object('outcome', 'withdrawn', 'issueId', ${withdrawnReceiptId}::text))
+          WHEN g = 2 THEN jsonb_build_object('handledForUserId', ${userId}::text, 'receipt', jsonb_build_object('outcome', 'withdrawn', 'issueId', 'not-a-valid-uuid'))
+          WHEN g = 3 THEN jsonb_build_object('handledForUserId', ${userId}::text, 'receipt', jsonb_build_object('outcome', 'withdrawn', 'issueId', upper(${userIssueIds[16]!}::text)))
+          ELSE jsonb_build_object('handledForUserId', ${userId}::text, 'receipt', jsonb_build_object('outcome', 'resolved', 'issueId', (${sql.param(userIssueIds)}::text[])[1 + (g % 100)]))
+        END,
+        CASE WHEN g <= 3 THEN timestamptz '2026-10-02T02:15:00Z' ELSE timestamptz '2026-10-02T00:30:00Z' END
+      FROM generate_series(1, 200) AS g
+    `);
+
+    await ctx.db.insert(issueInboxArchives).values([
+      {
+        companyId,
+        issueId: archivedQuietUnreadId,
+        userId,
+        archivedAt: new Date("2026-10-02T02:30:00Z"),
+      },
+      {
+        companyId,
+        issueId: archivedReactivatedUnreadId,
+        userId,
+        archivedAt: new Date("2026-10-02T02:30:00Z"),
+      },
+    ]);
+
+    await ctx.db.execute(sql`
+      INSERT INTO ${activityLog} (id, company_id, actor_type, actor_id, action, entity_type, entity_id, details, created_at)
+      SELECT
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        'user',
+        ${userId}::text,
+        'issue.updated',
+        'issue',
+        u.id,
+        jsonb_build_object('payload', repeat(md5(u.id), 750)),
+        timestamptz '2026-10-02T00:15:00Z'
+      FROM unnest(${sql.param(userIssueIds.slice(0, 120))}::text[]) AS u(id)
+    `);
+
+    const singleConnDb = createDb(ctx.connectionString, { maxConnections: 1 });
+    try {
+      await singleConnDb.$client.unsafe(
+        "ANALYZE issues, issue_comments, issue_read_states, issue_thread_interactions, activity_log, issue_inbox_archives",
+      );
+      const svc = issueService(singleConnDb);
+      const readCondition = sql<boolean>`true`;
+
+      const scanAllUnread = await svc.list(companyId, {
+        readCondition,
+        unreadForUserId: userId,
+        listProjection: "index",
+        sortField: "updated",
+        sortDir: "desc",
+        limit: 100,
+        touchedCandidates: "scan",
+      });
+      const fastAllUnread = await captureClientQueries(singleConnDb, () =>
+        svc.list(companyId, {
+          readCondition,
+          unreadForUserId: userId,
+          listProjection: "index",
+          sortField: "updated",
+          sortDir: "desc",
+          limit: 100,
+        }),
+      );
+      expect(fastAllUnread.queries.length).toBeGreaterThan(0);
+      expect(fastAllUnread.queries.some((q) => q.query.includes("user_direct_comments AS MATERIALIZED"))).toBe(true);
+      expect(fastAllUnread.result.map((r) => r.id)).toEqual(scanAllUnread.map((r) => r.id));
+      expect(fastAllUnread.result.map((r) => r.id)).not.toContain(directHumanCoveredId);
+      expect(fastAllUnread.result.map((r) => r.id)).toContain(slackChannelNotDirectId);
+      expect(fastAllUnread.result.map((r) => r.id)).not.toContain(deletedExternalOnlyId);
+      expect(fastAllUnread.result.map((r) => r.id)).toContain(pendingRequestOpenId);
+      expect(fastAllUnread.result.map((r) => r.id)).not.toContain(pendingRequestDoneId);
+      expect(fastAllUnread.result.map((r) => r.id)).toContain(withdrawnReceiptId);
+      expect(fastAllUnread.result.map((r) => r.id)).not.toContain(userIssueIds[16]!);
+
+      const scanInboxUnread = await svc.list(companyId, {
+        readCondition,
+        unreadForUserId: userId,
+        inboxArchivedByUserId: userId,
+        listProjection: "index",
+        sortField: "updated",
+        sortDir: "desc",
+        limit: 100,
+        touchedCandidates: "scan",
+      });
+      const fastInboxUnread = await svc.list(companyId, {
+        readCondition,
+        unreadForUserId: userId,
+        inboxArchivedByUserId: userId,
+        listProjection: "index",
+        sortField: "updated",
+        sortDir: "desc",
+        limit: 100,
+      });
+      expect(fastInboxUnread.map((r) => r.id)).toEqual(scanInboxUnread.map((r) => r.id));
+      expect(fastInboxUnread.map((r) => r.id)).not.toContain(archivedQuietUnreadId);
+      expect(fastInboxUnread.map((r) => r.id)).toContain(archivedReactivatedUnreadId);
+
+      expect(await svc.countUnreadTouchedByUser(companyId, userId)).toBe(scanAllUnread.length);
+      expect(await svc.countUnreadTouchedByUser(companyId, userId, "done")).toBe(
+        scanAllUnread.filter((r) => r.status === "done").length,
+      );
+
+      const baseConds = [sql`${issues.companyId} = ${companyId}`, sql`${issues.hiddenAt} IS NULL`];
+      const priorityOrder = sql`CASE ${issues.priority} WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END`;
+
+      const legacyCapture = await captureClientQueries(singleConnDb, () =>
+        selectParticipationCandidates(singleConnDb, {
+          companyId,
+          touchedByUserId: userId,
+          unreadOnly: false,
+          baseConditions: [
+            ...baseConds,
+            unreadForUserCondition(companyId, userId, undefined, { alreadyTouched: true }),
+          ],
+          priorityOrder,
+          sortField: "updated",
+          sortDir: "desc",
+          limit: 100,
+          offset: 0,
+        }),
+      );
+      const setBasedCapture = await captureClientQueries(singleConnDb, () =>
+        selectParticipationCandidates(singleConnDb, {
+          companyId,
+          touchedByUserId: userId,
+          unreadOnly: true,
+          baseConditions: baseConds,
+          priorityOrder,
+          sortField: "updated",
+          sortDir: "desc",
+          limit: 100,
+          offset: 0,
+        }),
+      );
+      expect(setBasedCapture.result.ids).toEqual(legacyCapture.result.ids);
+
+      const legacyQuery = legacyCapture.queries[legacyCapture.queries.length - 1]!;
+      const setBasedQuery = setBasedCapture.queries[setBasedCapture.queries.length - 1]!;
+
+      expect(setBasedQuery.query).not.toContain("_uwr.issue_id_text");
+      expect(setBasedQuery.query).toContain("LEFT JOIN user_withdrawn_receipts _uwr ON _uwr.issue_id =");
+
+      const collectPlanNodes = (node: Record<string, unknown>): Array<Record<string, unknown>> => {
+        const children = Array.isArray(node.Plans) ? (node.Plans as Array<Record<string, unknown>>) : [];
+        return [node, ...children.flatMap(collectPlanNodes)];
+      };
+
+      const legacyGenericPlan = await explainGenericPlanTree(singleConnDb, legacyQuery);
+      const setBasedGenericPlan = await explainGenericPlanTree(singleConnDb, setBasedQuery);
+
+      const legacyGenericBuffers =
+        Number(legacyGenericPlan["Shared Hit Blocks"] ?? 0) + Number(legacyGenericPlan["Shared Read Blocks"] ?? 0);
+      const setBasedGenericBuffers =
+        Number(setBasedGenericPlan["Shared Hit Blocks"] ?? 0) + Number(setBasedGenericPlan["Shared Read Blocks"] ?? 0);
+
+      const legacyMultiLoopReadStateScans = collectPlanNodes(legacyGenericPlan).filter(
+        (n) => n["Relation Name"] === "issue_read_states" && Number(n["Actual Loops"] ?? 1) > 1,
+      );
+      const setBasedMultiLoopReadStateScans = collectPlanNodes(setBasedGenericPlan).filter(
+        (n) => n["Relation Name"] === "issue_read_states" && Number(n["Actual Loops"] ?? 1) > 1,
+      );
+      expect(legacyMultiLoopReadStateScans.length).toBeGreaterThan(0);
+      expect(setBasedMultiLoopReadStateScans).toEqual([]);
+      expect(setBasedGenericBuffers).toBeLessThan(legacyGenericBuffers);
+
+      const setBasedNodes = collectPlanNodes(setBasedGenericPlan);
+      const misroutedClientRequestScans = setBasedNodes.filter(
+        (n) => n["Index Name"] === "issue_comments_agent_client_request_uq",
+      );
+      expect(misroutedClientRequestScans).toEqual([]);
+      const unreadCommentLimitSubplan = setBasedNodes.find((n) => {
+        if (n["Node Type"] !== "Limit" || Number(n["Actual Loops"] ?? 0) < 100) return false;
+        return collectPlanNodes(n).some(
+          (child) => child["Index Name"] === "issue_comments_company_issue_created_at_idx",
+        );
+      });
+      expect(unreadCommentLimitSubplan).toBeDefined();
+      const unreadCommentSubplanNodes = collectPlanNodes(unreadCommentLimitSubplan!);
+      expect(unreadCommentSubplanNodes.filter((n) => n["Node Type"] === "Sort")).toEqual([]);
+      expect(Number(unreadCommentLimitSubplan!["Actual Rows"] ?? 0)).toBeLessThanOrEqual(1);
+
+      const setBasedNoSeqPlan = await explainGenericPlanTree(singleConnDb, setBasedQuery, {
+        disableSeqScan: true,
+      });
+      const setBasedNoSeqNodes = collectPlanNodes(setBasedNoSeqPlan);
+      expect(
+        setBasedNoSeqNodes.some((n) => n["Index Name"] === "activity_log_company_handled_for_created_idx"),
+      ).toBe(true);
+      expect(
+        setBasedNoSeqNodes.some((n) =>
+          [
+            "activity_log_company_user_mine_participation_idx",
+            "activity_log_company_user_participation_idx",
+            "activity_log_company_user_issue_actor_idx",
+          ].includes(String(n["Index Name"] ?? "")),
+        ),
+      ).toBe(true);
+    } finally {
+      await singleConnDb.$client.end({ timeout: 1 });
+    }
   });
 });

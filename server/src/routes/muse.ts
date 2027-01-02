@@ -4,7 +4,7 @@ import express, { Router, type Request } from "express";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import { MUSE_ASSET_VERSIONS, MUSE_PUBLIC_ROUTES, MUSE_MAX_BODY_BYTES, MUSE_OAUTH_SCOPES, MUSE_RESOURCE_PATH, musePairSchema, museRefreshSchema, museCommandSchema, museQuerySchema, museCleanupSchema, museDetectorCleanupSchema, museStopBoundarySchema, museDetectorCleanupAttestationSchema } from "@paperclipai/shared";
-import { musePairingInputSchema, musePickupSchema, musePickupTargetSchema } from "@paperclipai/shared";
+import { musePairingInputSchema, musePickupSchema, musePickupTargetSchema, museReconcileReadsSchema } from "@paperclipai/shared";
 import { museExternalAgents, requestMusePickup, musePickupEligibility } from "../modules/external-agents/index.js";
 import { museIdentity } from "../services/muse-identity.js";
 import { museOAuth } from "../services/muse-oauth.js";
@@ -139,9 +139,11 @@ export function museBoardRoutes(db:Db,publicOrigin?: LiveOrigin<string | undefin
       ? { ...s, agentId: agent.id, source } as const : undefined;
     const freshSetup = origin && trial && operator && trial.matches(operator)
       ? await db.transaction(tx => trial.review(tx as unknown as Db, operator, origin)) : undefined;
+    const binding = await broker.bindingForAgent(s.companyId, agent.id);
+    const readReview = operator && binding ? await broker.stoppedReads.preview(operator, binding) : undefined;
     res.set("Cache-Control", "no-store").json({
       enabled: await broker.enabled(), publicOrigin: origin, agentStatus: agent.status, agentLifecycleState: agent.lifecycleState,
-      canConfigureConnection: canConfigureAgentConnection(agent), binding: await broker.bindingForAgent(s.companyId, agent.id),
+      canConfigureConnection: canConfigureAgentConnection(agent), binding, readReview,
       freshSetup, usage: null, cost: null,
     });
   });
@@ -161,6 +163,14 @@ export function museBoardRoutes(db:Db,publicOrigin?: LiveOrigin<string | undefin
       pairing.expectedRevision = input.expectedRevision;
     }
     res.status(201).json(await broker.createPairing(pairing));
+  });
+  router.post(path + "/reconcile-reads", async (req, res) => {
+    assertNotSupportSession(req.actor);
+    const { source } = req.actor;
+    if (source !== "session" && source !== "cloud_tenant") throw forbidden("Sign in to review Muse reads.");
+    const s = await scope(req, true);
+    await broker.stoppedReads.reconcile({ ...s, agentId: s.agentId!, source }, museReconcileReadsSchema.parse(req.body));
+    res.status(204).end();
   });
   router.post(path+"/verify",async(req,res)=>{const s=await scope(req,true);res.json(await broker.verify(s.companyId,s.agentId!,identitySchema.parse(req.body),s.operatorId));});
   router.post(path+"/revoke",async(req,res)=>{const s=await scope(req,true);await broker.revoke(s.companyId,s.agentId!,s.operatorId,identitySchema.parse(req.body));res.status(204).end();});

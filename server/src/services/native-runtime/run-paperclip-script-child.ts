@@ -5,6 +5,7 @@ const SCRIPT_MAX_STDIN_LINE_BYTES = 16 * 1024 * 1024;
 const VM_SETUP_SOURCE = String.raw`
 return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
   const _Object = Object;
+  const _hasOwn = _Object.hasOwn;
   const _freeze = _Object.freeze;
   const _defineProperty = _Object.defineProperty;
   const _getOwnPropertyDescriptor = _Object.getOwnPropertyDescriptor;
@@ -865,9 +866,18 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
     }
   };
 
+  const decodeBase64Utf8 = (value) => {
+    if (typeof value !== "string") throw new _TypeError("Expected a base64 string");
+    const text = rawBridge("decodeBase64Utf8", value);
+    if (text === null) throw new _TypeError("Expected a base64 string of at most 2 MiB");
+    if (typeof text !== "string") throw new _TypeError("Invalid base64 or UTF-8");
+    return text;
+  };
+
   const hasApi = toolsCatalog.some(tool => tool.name === "call_api");
   const paperclipTarget = _freeze({
     tools: listTools,
+    decodeBase64Utf8,
     ...(hasApi ? { getApiJson } : {}),
     call: callTool,
   });
@@ -887,7 +897,7 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
         if (typeof prop === "symbol" || _ReflectApply(_setHas, RESERVED_PROXY_KEYS, [prop])) {
           return undefined;
         }
-        if (prop === "tools" || prop === "call" || (hasApi && prop === "getApiJson")) {
+        if (_hasOwn(target, prop)) {
           return target[prop];
         }
         return (toolArgs = {}) => callTool(prop, toolArgs);
@@ -896,7 +906,7 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
         if (typeof prop === "symbol" || _ReflectApply(_setHas, RESERVED_PROXY_KEYS, [prop])) {
           return false;
         }
-        return prop === "tools" || prop === "call" || (hasApi && prop === "getApiJson");
+        return _hasOwn(target, prop);
       },
     })
   );
@@ -1125,6 +1135,17 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
         }));
       }
       return false;
+    }
+    if (op === "decodeBase64Utf8") {
+      if (typeof payloadJson !== "string" || payloadJson.length > 2 * 1024 * 1024) return null;
+      try {
+        const encoded = payloadJson.replace(/[ \\t\\r\\n]/g, "");
+        const bytes = Buffer.from(encoded, "base64");
+        if (bytes.toString("base64") !== encoded || !require("node:buffer").isUtf8(bytes)) return false;
+        return bytes.toString("utf8");
+      } catch {
+        return false;
+      }
     }
     if (op === "log") {
       try {
