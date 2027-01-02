@@ -22,6 +22,8 @@ import {
   buildSshEnvLabFixtureConfig,
   getSshEnvLabSupport,
   listLocalProjectRepositories,
+  prepareWorkspaceForSshExecution,
+  restoreWorkspaceFromSshExecution,
   runSshCommand,
   startSshEnvLabFixture,
   stopSshEnvLabFixture,
@@ -312,6 +314,69 @@ describe("interrupted managed clone staging", () => {
       await runSshCommand(config, `printf "updated frontend" > ${JSON.stringify(path.posix.join(prepared.workspaceRemoteDir, "README.md"))}`);
 
       await prepared.restoreWorkspace();
+
+      expect(await readFile(path.join(local, "README.md"), "utf8")).toBe("updated frontend");
+      expect(await readFile(path.join(local, notes, "todo.txt"), "utf8")).toBe("host notes");
+    } finally {
+      await stopSshEnvLabFixture(fixture);
+    }
+  }, 60_000);
+
+  it("keeps parent-tracked plain-folder files out of a sandbox round trip", async () => {
+    const local = await createWorkspace("paperclip-plain-folder-tracked-sandbox-");
+    const remote = path.join(path.dirname(local), "remote");
+    const notes = ".paperclip-repositories/notes";
+    await mkdir(path.join(local, notes), { recursive: true });
+    await writeFile(path.join(local, notes, "todo.txt"), "host notes");
+    await git(local, ["add", "-f", `${notes}/todo.txt`]);
+    await git(local, ["commit", "-m", "track plain folder"]);
+
+    const prepared = await prepareSandboxManagedRuntime({
+      spec: { transport: "sandbox", provider: "test", sandboxId: "plain-folder-tracked", remoteCwd: remote, timeoutMs: 30_000, apiKey: null },
+      client: makeFilesystemClient(),
+      adapterKey: "test",
+      workspaceLocalDir: local,
+    });
+
+    await expect(stat(path.join(remote, notes, "todo.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+    await prepared.restoreWorkspace();
+    expect(await readFile(path.join(local, notes, "todo.txt"), "utf8")).toBe("host notes");
+  }, 30_000);
+
+  it("neither ships nor deletes a parent-tracked plain folder in a direct SSH round trip", async () => {
+    const support = await getSshEnvLabSupport();
+    if (!support.supported) return;
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-plain-folder-direct-ssh-"));
+    cleanupDirs.push(root);
+    const local = path.join(root, "local");
+    await createRepo(local, "frontend");
+    await writeFile(path.join(local, ".git/info/exclude"), ".paperclip-repositories/\n");
+    const notes = ".paperclip-repositories/notes";
+    await mkdir(path.join(local, notes), { recursive: true });
+    await writeFile(path.join(local, notes, "todo.txt"), "host notes");
+    await git(local, ["add", "-f", `${notes}/todo.txt`]);
+    await git(local, ["commit", "-m", "track plain folder"]);
+
+    const fixtureRoot = path.join(root, "fixture");
+    await mkdir(fixtureRoot, { recursive: true });
+    const fixture = await startSshEnvLabFixture({ statePath: path.join(fixtureRoot, "state.json") });
+    try {
+      const config = await buildSshEnvLabFixtureConfig(fixture);
+      await prepareWorkspaceForSshExecution({
+        spec: { ...config, remoteCwd: fixture.workspaceDir },
+        localDir: local,
+        remoteDir: fixture.workspaceDir,
+      });
+      const remoteNotes = path.posix.join(fixture.workspaceDir, notes);
+      const listing = await runSshCommand(config, `if [ -e ${JSON.stringify(remoteNotes)} ]; then echo present; else echo absent; fi`);
+      expect(listing.stdout.trim()).toBe("absent");
+      await runSshCommand(config, `printf "updated frontend" > ${JSON.stringify(path.posix.join(fixture.workspaceDir, "README.md"))}`);
+
+      await restoreWorkspaceFromSshExecution({
+        spec: { ...config, remoteCwd: fixture.workspaceDir },
+        localDir: local,
+        remoteDir: fixture.workspaceDir,
+      });
 
       expect(await readFile(path.join(local, "README.md"), "utf8")).toBe("updated frontend");
       expect(await readFile(path.join(local, notes, "todo.txt"), "utf8")).toBe("host notes");

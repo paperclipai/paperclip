@@ -2056,6 +2056,16 @@ export async function prepareWorkspaceForSshExecution(input: {
       onProgress: input.onProgress,
       progressLabel: "workspace",
     });
+    if (nonCheckoutPaths.length > 0) {
+      // The HEAD checkout above can carry parent-tracked files from a
+      // skipped folder into the remote workspace even though the directory
+      // sync excluded it. Remove the skipped folders there.
+      await removeDeletedPathsOnSsh({
+        spec: input.spec,
+        remoteDir,
+        deletedPaths: nonCheckoutPaths,
+      });
+    }
     if (repositories.length > 0) {
       await excludeProjectRepositoriesOnSsh(input.spec, remoteDir);
     }
@@ -2152,6 +2162,7 @@ async function restoreRepositoriesFromSsh(
     onNotice: input.onNotice,
     progressLabel: "workspace",
     hasProjectRepositories: repositories.length > 0,
+    skipNonCheckoutProjectRepositories: true,
   });
 }
 
@@ -2165,6 +2176,7 @@ async function restoreWorkspaceRootFromSsh(input: {
   onNotice?: RuntimeProgressSink;
   progressLabel: string;
   hasProjectRepositories?: boolean;
+  skipNonCheckoutProjectRepositories?: boolean;
 }): Promise<void> {
   const remoteDir = input.remoteDir;
   if (input.baselineSnapshot) {
@@ -2232,6 +2244,13 @@ async function restoreWorkspaceRootFromSsh(input: {
   if (await readLocalGitWorkspaceSnapshot(input.localDir)) {
     excluded.push(".git");
     if (input.hasProjectRepositories) excluded.push(PROJECT_REPOSITORIES_DIR);
+    else if (input.skipNonCheckoutProjectRepositories) {
+      // A direct restore without a supplied baseline captures its baseline
+      // here. Skipped plain folders were never shipped, so exclude them
+      // from both the baseline and the sync back or their absence remotely
+      // would read as a deletion of the host copies.
+      excluded.push(...await listNonCheckoutProjectRepositoryPaths(input.localDir));
+    }
     await exportGitWorkspaceFromSsh({
       spec: input.spec,
       remoteDir,

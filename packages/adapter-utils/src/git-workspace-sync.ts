@@ -325,6 +325,13 @@ export async function readGitWorkspaceSnapshot(localDir: string, includeReposito
       const parser = new WorkspaceNulParser((record) => {
         const relative = category === "ignored" ? record.replace(/\/+$/, "") : record;
         if (category === "ignored" && (repositories.length || skippedRepositoryPaths.length) && relative === PROJECT_REPOSITORIES_DIR) return;
+        // Parent-tracked files under a skipped folder ride the HEAD archive
+        // or checkout into the remote workspace. Record them as deleted so
+        // staging removes them there; the host copies stay untouched.
+        if (category === "skipped") {
+          writer.add("deleted", relative);
+          return;
+        }
         if (skippedRepositoryPaths.some((skipped) => relative === skipped || relative.startsWith(`${skipped}/`))) return;
         // Managed children have their own exact file selections. Never stage a
         // parent Git directory record that could admit files created later.
@@ -348,6 +355,10 @@ export async function readGitWorkspaceSnapshot(localDir: string, includeReposito
       scan(["ls-files", "--others", "--exclude-standard", "-z"], "adapter_sync.untracked_files", "overlay"),
       scan(["diff", "--name-only", "-z", "--diff-filter=D", "HEAD", "--"], "adapter_sync.deleted_files", "deleted"),
       scan(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"], "adapter_sync.ignored_files", "ignored"),
+      ...(skippedRepositoryPaths.length
+        ? [scan(["ls-tree", "-r", "--name-only", "-z", "HEAD", "--", ...skippedRepositoryPaths],
+            "adapter_sync.skipped_repository_files", "skipped")]
+        : []),
     ];
     let firstError: unknown;
     const settled = await Promise.allSettled(tasks.map((task) => task.catch((error) => {
