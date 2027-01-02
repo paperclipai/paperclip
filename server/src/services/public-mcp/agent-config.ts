@@ -1,5 +1,6 @@
 import { codexLocalReasoningEffortsForModel, DEFAULT_CODEX_LOCAL_MODEL } from "@paperclipai/adapter-codex-local";
 import { claudeLocalReasoningEffortsForModel, DEFAULT_CLAUDE_LOCAL_MODEL } from "@paperclipai/adapter-claude-local";
+import { grokLocalReasoningEffortsForModel, DEFAULT_GROK_LOCAL_MODEL } from "@paperclipai/adapter-grok-local";
 import { unprocessable } from "../../errors.js";
 
 function effortSettings(adapterType: string, config: Record<string, unknown>) {
@@ -8,6 +9,9 @@ function effortSettings(adapterType: string, config: Record<string, unknown>) {
   }
   if (adapterType === "claude_local") {
     return { field: "effort", supported: claudeLocalReasoningEffortsForModel(typeof config.model === "string" ? config.model : DEFAULT_CLAUDE_LOCAL_MODEL) };
+  }
+  if (adapterType === "grok_local" || (adapterType === "paperclip_runner" && config.provider === "acpx" && config.acpxAgent === "grok")) {
+    return { field: "reasoningEffort", supported: grokLocalReasoningEffortsForModel(typeof config.model === "string" ? config.model : DEFAULT_GROK_LOCAL_MODEL) };
   }
   return { field: null, supported: [] as readonly string[] };
 }
@@ -24,7 +28,7 @@ export function applyMcpReasoningEffort(adapterType: string, config: Record<stri
   }
   if (!explicit || !settings.field) return config;
   const result = { ...config, [settings.field]: effort };
-  delete result.reasoningEffort;
+  if (settings.field !== "reasoningEffort") delete result.reasoningEffort;
   return result;
 }
 
