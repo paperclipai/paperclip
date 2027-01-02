@@ -318,6 +318,13 @@ describe("ComposerImageAttachments", () => {
 
     expect(document.body.querySelectorAll('[role="dialog"]').length).toBe(1);
     expect(onParentOpenChange).not.toHaveBeenCalled();
+
+    // Radix's FocusScope restores trigger focus in a setTimeout(0) macrotask
+    // after the closed dialog unmounts. Yield one macrotask so the
+    // restoration has actually run before asserting it.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
     expect(document.activeElement).toBe(trigger);
 
     // Re-open and close via pointerdown + click on the gallery backdrop
@@ -336,6 +343,11 @@ describe("ComposerImageAttachments", () => {
 
     expect(document.body.querySelectorAll('[role="dialog"]').length).toBe(1);
     expect(onParentOpenChange).not.toHaveBeenCalled();
+
+    // Same macrotask-timed restoration as the Escape path above.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
     expect(document.activeElement).toBe(trigger);
   });
 });

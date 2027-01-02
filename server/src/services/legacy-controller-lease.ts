@@ -51,19 +51,23 @@ export function legacyControllerClaim(runtimeMode: string) {
 type RenewalTarget = Pick<Run, "id" | "companyId"> & { stage?: "dispatching" };
 type RenewalOutcome = "renewed" | "rejected" | "busy";
 
+type RenewalEvidence = { outcome: RenewalOutcome; expiresAt: number | null };
+
 async function renewLegacyControllerLeasesInTransaction(
   tx: Db,
   targets: RenewalTarget[],
-): Promise<Map<string, RenewalOutcome>> {
+): Promise<Map<string, RenewalEvidence>> {
   const requested = sql.join(targets.map(target => sql`(${target.id}::uuid, ${target.companyId}::uuid)`), sql`, `);
   const dispatching = targets.filter(target => target.stage === "dispatching").map(target => sql`${target.id}::uuid`);
   const stage = dispatching.length
     ? sql`case when r.id in (${sql.join(dispatching, sql`, `)}) then 'dispatching' else r.execution_stage end`
     : sql`r.execution_stage`;
-  const rows = await tx.execute<{ id: string; renewed: boolean; examined: boolean }>(sql`
+  const rows = await tx.execute<{ id: string; renewed: boolean; examined: boolean; expiry_ms: number | null }>(sql`
     with requested(id, company_id) as (values ${requested}),
     examined as (
-      select r.id from ${heartbeatRuns} r join requested q on r.id = q.id and r.company_id = q.company_id
+      select r.id, case when r.runtime_mode = 'legacy' and r.status = 'running'
+        and r.controller_boot_id = ${legacyControllerBootId} then r.controller_lease_expires_at end as owned_expiry
+      from ${heartbeatRuns} r join requested q on r.id = q.id and r.company_id = q.company_id
       for update of r skip locked
     ),
     renewed as (
@@ -73,13 +77,16 @@ async function renewLegacyControllerLeasesInTransaction(
       where r.id = e.id and r.runtime_mode = 'legacy' and r.status = 'running'
         and r.controller_boot_id = ${legacyControllerBootId}
         and r.controller_lease_expires_at > clock_timestamp()
-      returning r.id
+      returning r.id, r.controller_lease_expires_at
     )
-    select q.id::text as id, exists (select 1 from renewed n where n.id = q.id) as renewed,
-      exists (select 1 from examined e where e.id = q.id) as examined
-    from requested q`);
-  const outcomes = new Map<string, RenewalOutcome>();
-  for (const row of rows) outcomes.set(row.id, row.renewed ? "renewed" : row.examined ? "rejected" : "busy");
+    select q.id::text as id, n.id is not null as renewed, e.id is not null as examined,
+      floor(extract(epoch from coalesce(n.controller_lease_expires_at, e.owned_expiry)) * 1000)::float8 as expiry_ms
+    from requested q left join examined e on e.id = q.id left join renewed n on n.id = q.id`);
+  const outcomes = new Map<string, RenewalEvidence>();
+  for (const row of rows) outcomes.set(row.id, {
+    outcome: row.renewed ? "renewed" : row.examined ? "rejected" : "busy",
+    expiresAt: row.expiry_ms,
+  });
   return outcomes;
 }
 
@@ -90,7 +97,7 @@ export async function renewLegacyControllerLease(
 ): Promise<boolean> {
   const outcomes = await db.transaction(tx => renewLegacyControllerLeasesInTransaction(tx as unknown as Db,
     [{ id: run.id, companyId: run.companyId, stage }]));
-  return outcomes.get(run.id) === "renewed";
+  return outcomes.get(run.id)?.outcome === "renewed";
 }
 
 /** One attempt may wait at most this long; a timed-out attempt is retried
@@ -110,7 +117,7 @@ function isStatementTimeout(error: unknown): boolean {
   return false;
 }
 
-type RenewalResult = { outcome: RenewalOutcome; issuedAt: number };
+type RenewalResult = RenewalEvidence & { issuedAt: number };
 type RenewalRequest = {
   target: RenewalTarget;
   statementTimeoutMs: number;
@@ -151,7 +158,8 @@ async function flushRenewals(db: Db, batch: RenewalBatch) {
         });
         for (const request of requests) {
           const sameCompany = targets.get(request.target.id)!.companyId === request.target.companyId;
-          request.resolve({ outcome: sameCompany ? outcomes.get(request.target.id) ?? "rejected" : "rejected", issuedAt });
+          const evidence = sameCompany ? outcomes.get(request.target.id) : undefined;
+          request.resolve({ outcome: evidence?.outcome ?? "rejected", expiresAt: evidence?.expiresAt ?? null, issuedAt });
         }
       } catch (error) {
         for (const request of requests) request.reject(error);
@@ -362,10 +370,21 @@ export function watchLegacyControllerLease(
   }
   let stopped = false;
   let pending = false;
+  // A last-chance renewal is in flight from a late deadline callback. The
+  // deadline must not fire a second time while it settles.
+  let deadlineRenewing = false;
   // Timing evidence for a loss: a renewal still in flight at the deadline
   // points at the database; a late deadline callback points at the event loop.
   let lastRenewedAt = Date.now();
   let renewalCount = 0;
+  // An explicit handoff can shorten the lease without changing the boot ID.
+  // Compare the locked row with the last DB deadline, never the local timer.
+  let expectedExpiry = run.controllerBootId === legacyControllerBootId ? run.controllerLeaseExpiresAt?.getTime() : undefined;
+  const classify = ({ outcome, expiresAt }: RenewalEvidence) => {
+    if (outcome === "renewed") expectedExpiry = expiresAt ?? undefined;
+    if (outcome === "rejected" && expiresAt != null && expiresAt === expectedExpiry) return "expired";
+    return outcome;
+  };
   // A non-timeout error since the last successful renewal, so a deadline that
   // passes during the retries is attributed to the error, not to a stall.
   let renewalFailed = false;
@@ -383,7 +402,56 @@ export function watchLegacyControllerLease(
       renewalCount,
     }));
   };
-  const deadlinePassed = () => lost(renewalFailed ? "renewal_error" : "renewal_deadline", true);
+  // A deadline callback that runs late with no failed renewal is an event-loop
+  // stall, not a lost lease: the durable lease may still be ours on the
+  // database. Give it one immediate, bounded renewal before aborting, so a
+  // transient stall that still holds the DB lease does not end the run. The
+  // statement is the same conditional renewal every other path uses, so a
+  // lease that really lapsed (revoked, reaped or taken over) is still rejected.
+  const deadlinePassed = () => {
+    if (stopped || controller.signal.aborted || deadlineRenewing) return;
+    if (renewalFailed) {
+      lost("renewal_error", true);
+      return;
+    }
+    deadlineRenewing = true;
+    let settled = false;
+    const bound = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      deadlineRenewing = false;
+      lost("renewal_deadline", true);
+    }, renewalStatementTimeoutMs + LEGACY_CONTROLLER_RENEWAL_RETRY_DELAY_MS);
+    bound.unref();
+    void renewThroughBatch(db, { id: run.id, companyId: run.companyId }, renewalStatementTimeoutMs)
+      .then((result) => {
+        const { issuedAt } = result;
+        if (settled) return;
+        settled = true;
+        clearTimeout(bound);
+        deadlineRenewing = false;
+        if (stopped || controller.signal.aborted) return;
+        const outcome = classify(result);
+        if (outcome !== "renewed") {
+          // Expiry still stops execution; only the cancellation cause changes.
+          lost(outcome === "rejected" ? "renewal_rejected" : "renewal_deadline", true);
+          return;
+        }
+        lastRenewedAt = Date.now();
+        renewalCount += 1;
+        renewalFailed = false;
+        armDeadline(Math.max(0, LEGACY_CONTROLLER_LEASE_MS - (Date.now() - issuedAt)));
+      })
+      .catch((error: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(bound);
+        deadlineRenewing = false;
+        const timedOut = isStatementTimeout(error);
+        if (!timedOut) renewalFailed = true;
+        lost(timedOut ? "renewal_deadline" : "renewal_error", true);
+      });
+  };
   const armDeadline = (delayMs: number) => {
     clearTimeout(deadline);
     deadlineDueAt = Date.now() + delayMs;
@@ -411,12 +479,13 @@ export function watchLegacyControllerLease(
     const renew = async () => {
       for (;;) {
         try {
-          const { outcome, issuedAt } = await renewThroughBatch(db, { id: run.id, companyId: run.companyId, stage },
+          const result = await renewThroughBatch(db, { id: run.id, companyId: run.companyId, stage },
             renewalStatementTimeoutMs);
-          renewedFrom = issuedAt;
-          if (outcome !== "busy") return outcome === "renewed";
+          renewedFrom = result.issuedAt;
+          const outcome = classify(result);
+          if (outcome !== "busy") return outcome;
           await new Promise((resolve) => setTimeout(resolve, LEGACY_CONTROLLER_RENEWAL_BUSY_RETRY_DELAY_MS));
-          if (stopped || controller.signal.aborted) return false;
+          if (stopped || controller.signal.aborted) return "rejected" as const;
         } catch (error) {
           if (stopped || controller.signal.aborted) throw error;
           // A statement timeout is a stall; it stays a `renewal_deadline` loss.
@@ -428,7 +497,7 @@ export function watchLegacyControllerLease(
         }
       }
     };
-    let renewed: boolean;
+    let renewed: Awaited<ReturnType<typeof renew>>;
     try {
       renewed = await Promise.race([renew(), aborted]);
     } finally {
@@ -436,8 +505,8 @@ export function watchLegacyControllerLease(
       controller.signal.removeEventListener("abort", onAbort);
     }
     if (stopped) return;
-    if (!renewed) {
-      lost("renewal_rejected");
+    if (renewed !== "renewed") {
+      lost(renewed === "expired" ? "renewal_deadline" : "renewal_rejected", renewed === "expired");
       controller.signal.throwIfAborted();
     }
     controller.signal.throwIfAborted();

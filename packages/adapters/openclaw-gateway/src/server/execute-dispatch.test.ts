@@ -6,6 +6,9 @@ const websocketState = vi.hoisted(() => ({
   connectionAttempts: 0,
   failConnectAttempts: 0,
   failAgentRequests: 0,
+  holdAgentRequests: false,
+  waitPayload: null as Record<string, unknown> | null,
+  sockets: [] as unknown[],
   events: [] as string[],
   messages: [] as string[],
   assistantChunks: [] as Array<{ delta: string; text?: string }>,
@@ -22,6 +25,7 @@ vi.mock("ws", async () => {
     constructor() {
       super();
       this.attempt = ++websocketState.connectionAttempts;
+      websocketState.sockets.push(this);
       websocketState.events.push(`construct:${this.attempt}`);
       queueMicrotask(() => {
         if (this.attempt <= websocketState.failConnectAttempts) {
@@ -48,9 +52,15 @@ vi.mock("ws", async () => {
         });
         return;
       }
+      if (request.method === "agent" && websocketState.holdAgentRequests) return;
+      const done = { status: "ok", runId: "remote-run-1", summary: "done" };
       const responsePayload = request.method === "connect"
         ? { protocol: 3 }
-        : { status: "ok", runId: "remote-run-1", summary: "done" };
+        : request.method === "agent.wait"
+          ? websocketState.waitPayload ?? done
+          : websocketState.waitPayload
+            ? { status: "accepted", runId: "remote-run-1" }
+            : done;
       queueMicrotask(() => {
         if (request.method === "agent") {
           for (const data of websocketState.assistantChunks) {
@@ -76,7 +86,7 @@ vi.mock("ws", async () => {
   return { WebSocket: FakeWebSocket };
 });
 
-import { execute } from "./execute.js";
+import { execute, GATEWAY_CLOSE_FAILURE_STAGGER_MS, resetGatewayCloseFailureQueueForTests } from "./execute.js";
 
 function createContext(input: {
   onDispatch?: () => void;
@@ -117,12 +127,16 @@ describe("openclaw_gateway execute dispatch boundary", () => {
     websocketState.connectionAttempts = 0;
     websocketState.failConnectAttempts = 0;
     websocketState.failAgentRequests = 0;
+    websocketState.holdAgentRequests = false;
+    websocketState.waitPayload = null;
+    websocketState.sockets = [];
     websocketState.events = [];
     websocketState.messages = [];
     websocketState.assistantChunks = [];
   });
 
   afterEach(() => {
+    resetGatewayCloseFailureQueueForTests();
     vi.useRealTimers();
   });
 
@@ -248,5 +262,134 @@ describe("openclaw_gateway execute dispatch boundary", () => {
     });
     expect(websocketState.connectionAttempts).toBe(1);
     expect(onDispatch).toHaveBeenCalledTimes(1);
+    // A post-dispatch failure writes no remote-work receipt: the request may
+    // already have crossed the wire, so the server must keep the hold.
+    expect(result.resultJson?.gatewayExecution).toBeUndefined();
+  });
+
+  it("stamps a settled remote-work receipt into a successful settlement", async () => {
+    const result = await execute(createContext());
+
+    expect(result.exitCode).toBe(0);
+    expect(result.resultJson?.gatewayExecution).toMatchObject({
+      boundary: "settled",
+      status: "ok",
+    });
+    expect(typeof (result.resultJson?.gatewayExecution as Record<string, unknown> | undefined)?.settledAt).toBe("string");
+  });
+
+  it.each([
+    { status: "ok", exitCode: 0, receiptStatus: "ok" },
+    { status: "error", exitCode: 1, receiptStatus: "failed" },
+    { status: "timeout", exitCode: 1, receiptStatus: undefined },
+    { status: undefined, exitCode: 0, receiptStatus: undefined },
+  ])("only attests terminal agent.wait statuses (status=$status)", async ({ status, exitCode, receiptStatus }) => {
+    websocketState.waitPayload = {
+      ...(status === undefined ? {} : { status }),
+      summary: "wait response",
+      gatewayExecution: "reserved result field",
+    };
+
+    const result = await execute(createContext());
+    expect(websocketState.events).toContain("send:agent.wait");
+    expect(result.exitCode).toBe(exitCode);
+    expect(result.resultJson?.summary).toBe("wait response");
+    if (receiptStatus === undefined) {
+      expect(result.resultJson?.gatewayExecution).toBeUndefined();
+    } else {
+      expect(result.resultJson?.gatewayExecution).toMatchObject({ boundary: "settled", status: receiptStatus });
+    }
+  });
+
+  it("stamps a pre-dispatch receipt when every connection attempt fails before dispatch", async () => {
+    vi.useFakeTimers();
+    websocketState.failConnectAttempts = 3;
+    const resultPromise = execute(createContext());
+
+    await vi.advanceTimersByTimeAsync(6_000);
+    const result = await resultPromise;
+
+    expect(result).toMatchObject({
+      exitCode: 1,
+      errorCode: "openclaw_gateway_request_failed",
+    });
+    expect(result.resultJson?.gatewayExecution).toEqual({ boundary: "pre_dispatch" });
+  });
+
+  it("queues simultaneous 1006 closes so their failures do not run in one turn", async () => {
+    vi.useFakeTimers();
+    websocketState.holdAgentRequests = true;
+    const failureLogs: string[] = [];
+    const results = Array.from({ length: 5 }, () =>
+      execute(createContext({
+        onLog: async (_stream, chunk) => {
+          if (chunk.includes("request failed")) failureLogs.push(chunk);
+        },
+      })));
+
+    for (
+      let i = 0;
+      i < 100 && websocketState.events.filter((event) => event === "send:agent").length < 5;
+      i++
+    ) {
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    expect(websocketState.events.filter((event) => event === "send:agent")).toHaveLength(5);
+    expect(websocketState.sockets).toHaveLength(5);
+
+    // A gateway restart closes every run's socket with 1006 in the same turn.
+    for (const socket of websocketState.sockets as Array<{
+      emit: (event: string, ...args: unknown[]) => void;
+    }>) {
+      socket.emit("close", 1006, Buffer.alloc(0));
+    }
+
+    // Close-triggered failures are queued instead of all running at once.
+    expect(failureLogs).toHaveLength(0);
+
+    await vi.advanceTimersByTimeAsync(GATEWAY_CLOSE_FAILURE_STAGGER_MS);
+    expect(failureLogs).toHaveLength(1);
+
+    for (let expected = 2; expected <= 5; expected++) {
+      await vi.advanceTimersByTimeAsync(GATEWAY_CLOSE_FAILURE_STAGGER_MS);
+      expect(failureLogs).toHaveLength(expected);
+    }
+
+    const settled = await Promise.all(results);
+    expect(settled.every((result) => result.errorCode === "openclaw_gateway_request_failed")).toBe(true);
+  });
+
+  it("rejects queued closes before pending request deadlines can time out", async () => {
+    vi.useFakeTimers();
+    websocketState.holdAgentRequests = true;
+    const results = Array.from({ length: 2 }, () => execute(createContext()));
+
+    for (
+      let i = 0;
+      i < 100 && websocketState.events.filter((event) => event === "send:agent").length < 2;
+      i++
+    ) {
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    expect(websocketState.events.filter((event) => event === "send:agent")).toHaveLength(2);
+
+    // Close just before the 1000ms request deadline, while the failure is
+    // still waiting for its stagger turn.
+    await vi.advanceTimersByTimeAsync(998);
+    for (const socket of websocketState.sockets as Array<{
+      emit: (event: string, ...args: unknown[]) => void;
+    }>) {
+      socket.emit("close", 1006, Buffer.alloc(0));
+    }
+
+    for (let i = 0; i < 4; i++) {
+      await vi.advanceTimersByTimeAsync(GATEWAY_CLOSE_FAILURE_STAGGER_MS);
+    }
+    const settled = await Promise.all(results);
+    expect(settled.map((result) => result.errorCode)).toEqual([
+      "openclaw_gateway_request_failed",
+      "openclaw_gateway_request_failed",
+    ]);
+    expect(settled.every((result) => result.timedOut === false)).toBe(true);
   });
 });

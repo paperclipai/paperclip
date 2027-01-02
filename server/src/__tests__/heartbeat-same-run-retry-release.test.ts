@@ -344,8 +344,13 @@ describeEmbeddedPostgres("same-run retry that fails before its provider starts",
         stop = emergency ? heartbeat.cancelRun(f.runId, "Company emergency stop", { errorCode: "company_emergency_stop" })
           : heartbeat.cancelRun(f.runId, "Cancelled by a user", { cancellationRequestId: requestId,
             cancellationRequestedByUserId: f.userId, resultJson: { cancelledByActorType: "user", cancelledByUserId: f.userId } });
+        if (timing === "no fault") {
+          // Keep preparation paused until Stop commits, not just until delivery starts.
+          await stop;
+          return;
+        }
         await Promise.race([entered.promise, stop]);
-        if (timing !== "no fault") throw new Error("The sandbox failed during retry preparation");
+        throw new Error("The sandbox failed during retry preparation");
       } };
       if (restart) {
         const recovery = await heartbeat.recoverNativeRunsAfterRestart(new Date(), [f.runId], {

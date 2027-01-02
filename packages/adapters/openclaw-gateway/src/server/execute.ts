@@ -652,6 +652,45 @@ function isEventFrame(value: unknown): value is GatewayEventFrame {
   return Boolean(record && record.type === "event" && typeof record.event === "string");
 }
 
+// A gateway restart closes every open openclaw_gateway websocket at once
+// (code 1006). Rejecting every socket's pending requests in the same turn
+// starts every affected run's failure path (log writes, run completion) at
+// once, and that burst can stall the server event loop — which is also what
+// renews the legacy controller lease on a 60s deadline. Queue close-triggered
+// failures and drain them one per turn with a short yield between entries, so
+// a mass disconnect cannot monopolize the loop.
+export const GATEWAY_CLOSE_FAILURE_STAGGER_MS = 5;
+
+const gatewayCloseFailureQueue: Array<() => void> = [];
+let gatewayCloseFailureTimer: ReturnType<typeof setTimeout> | null = null;
+
+function pumpGatewayCloseFailureQueue(): void {
+  if (gatewayCloseFailureTimer !== null) return;
+  const next = gatewayCloseFailureQueue.shift();
+  if (!next) return;
+  gatewayCloseFailureTimer = setTimeout(() => {
+    gatewayCloseFailureTimer = null;
+    try {
+      next();
+    } catch {
+      // A failing close handler must not stall the rest of the queue.
+    }
+    pumpGatewayCloseFailureQueue();
+  }, GATEWAY_CLOSE_FAILURE_STAGGER_MS);
+  (gatewayCloseFailureTimer as { unref?: () => void }).unref?.();
+}
+
+function enqueueGatewayCloseFailure(task: () => void): void {
+  gatewayCloseFailureQueue.push(task);
+  pumpGatewayCloseFailureQueue();
+}
+
+export function resetGatewayCloseFailureQueueForTests(): void {
+  if (gatewayCloseFailureTimer !== null) clearTimeout(gatewayCloseFailureTimer);
+  gatewayCloseFailureTimer = null;
+  gatewayCloseFailureQueue.length = 0;
+}
+
 class GatewayWsClient {
   private ws: WebSocket | null = null;
   private pending = new Map<string, PendingRequest>();
@@ -686,8 +725,13 @@ class GatewayWsClient {
     ws.on("close", (code, reason) => {
       const reasonText = rawDataToString(reason);
       const err = new Error(`gateway closed (${code}): ${reasonText}`);
-      this.failPending(err);
-      this.rejectChallenge(err);
+      // Clear request deadlines now so a queued close failure cannot lose to
+      // a request timeout that happens to fall before its stagger turn.
+      this.clearPendingTimers();
+      enqueueGatewayCloseFailure(() => {
+        this.failPending(err);
+        this.rejectChallenge(err);
+      });
     });
 
     ws.on("error", (err) => {
@@ -783,6 +827,15 @@ class GatewayWsClient {
       pending.reject(err);
     }
     this.pending.clear();
+  }
+
+  private clearPendingTimers() {
+    for (const [, pending] of this.pending) {
+      if (pending.timer) {
+        clearTimeout(pending.timer);
+        pending.timer = null;
+      }
+    }
   }
 
   private handleMessage(raw: string) {
@@ -1209,6 +1262,24 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
     ctx.onDispatch?.();
   };
 
+  // Adapter-attested remote-work receipt merged into the settlement resultJson.
+  // The server's retry gate treats a settled receipt (terminal gateway status)
+  // or a pre-dispatch receipt (agent request never sent) as positive
+  // termination evidence for a same-boot lease-loss retry; a mid-flight kill
+  // writes no receipt and the run stays held.
+  // Only this adapter may populate its reserved receipt field. Preserve
+  // other gateway metadata, but never pass a remote receipt through.
+  const gatewayResultPayload = (value: unknown) => {
+    const payload = asRecord(value);
+    if (!payload || !Object.hasOwn(payload, "gatewayExecution")) return payload;
+    const result = { ...payload };
+    delete result.gatewayExecution;
+    return result;
+  };
+  const settledReceipt = (status: "ok" | "error" | "failed") => ({
+    gatewayExecution: { boundary: "settled" as const, status, settledAt: new Date().toISOString() },
+  });
+
   while (true) {
     const trackedRunIds = new Set<string>([ctx.runId]);
     const assistantChunks: string[] = [];
@@ -1361,11 +1432,12 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
           timedOut: false,
           errorMessage,
           errorCode: "openclaw_gateway_agent_error",
-          resultJson: acceptedPayload,
+          resultJson: { ...gatewayResultPayload(acceptedPayload), ...settledReceipt("error") },
         };
       }
 
-      if (acceptedStatus !== "ok") {
+      let confirmedOk = acceptedStatus === "ok";
+      if (!confirmedOk) {
         const waitPayload = await client.request<Record<string, unknown>>(
           "agent.wait",
           { runId: acceptedRunId, timeoutMs: waitTimeoutMs },
@@ -1375,6 +1447,7 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
         latestResultPayload = waitPayload;
 
         const waitStatus = nonEmpty(waitPayload?.status)?.toLowerCase() ?? "";
+        confirmedOk = waitStatus === "ok";
         if (waitStatus === "timeout") {
           return {
             exitCode: 1,
@@ -1382,7 +1455,7 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
             timedOut: true,
             errorMessage: `OpenClaw gateway run timed out after ${waitTimeoutMs}ms`,
             errorCode: "openclaw_gateway_wait_timeout",
-            resultJson: waitPayload,
+            resultJson: gatewayResultPayload(waitPayload),
           };
         }
 
@@ -1396,7 +1469,7 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
               lifecycleError ??
               "OpenClaw gateway run failed",
             errorCode: "openclaw_gateway_wait_error",
-            resultJson: waitPayload,
+            resultJson: { ...gatewayResultPayload(waitPayload), ...settledReceipt("failed") },
           };
         }
 
@@ -1407,11 +1480,13 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
             timedOut: false,
             errorMessage: `Unexpected OpenClaw gateway agent.wait status: ${waitStatus}`,
             errorCode: "openclaw_gateway_wait_status_unexpected",
-            resultJson: waitPayload,
+            resultJson: gatewayResultPayload(waitPayload),
           };
         }
       }
 
+      // Legacy replies may omit status; keep their completion behavior, but
+      // do not attest that remote work terminated without an explicit status.
       const summaryFromEvents = assistantChunks.join("").trim();
       const summaryFromPayload =
         extractResultText(asRecord(acceptedPayload?.result)) ??
@@ -1452,7 +1527,10 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
         ...(model ? { model } : {}),
         ...(usage ? { usage } : {}),
         ...(costUsd > 0 ? { costUsd } : {}),
-        resultJson: asRecord(latestResultPayload),
+        resultJson: {
+          ...gatewayResultPayload(latestResultPayload),
+          ...(confirmedOk ? settledReceipt("ok") : {}),
+        },
         ...(runtimeServices.length > 0 ? { runtimeServices } : {}),
         ...(summary ? { summary } : {}),
       };
@@ -1534,7 +1612,12 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
           : pairingRequired
             ? "openclaw_gateway_pairing_required"
             : "openclaw_gateway_request_failed",
-        resultJson: asRecord(latestResultPayload),
+        // Once dispatch was reported the agent request may already have crossed
+        // the wire, so only a pre-dispatch failure is positive termination
+        // evidence; a post-dispatch failure writes no receipt and stays held.
+        resultJson: dispatchReported
+          ? gatewayResultPayload(latestResultPayload)
+          : { gatewayExecution: { boundary: "pre_dispatch" as const } },
       };
     } finally {
       client.close();
