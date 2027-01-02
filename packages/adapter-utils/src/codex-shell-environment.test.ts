@@ -1,5 +1,13 @@
-import { expect, it } from "vitest";
-import { codexShellEnvironmentKeys } from "./codex-shell-environment.js";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  codexShellEnvironmentKeys,
+  findCodexProjectShellEnvConflict,
+  findPaperclipShellEnvOverrideKeysInCodexConfig,
+  formatCodexProjectShellEnvConflictError,
+} from "./codex-shell-environment.js";
 
 it("admits assigned service secrets by name while retaining unassigned secret exclusions", () => {
   const assigned = { SLACK_BOT_TOKEN: "slack-canary", SERVICE_API_KEY: "key-canary", APP_SECRET: "secret-canary" };
@@ -49,4 +57,143 @@ it.each([false, true])("keeps certificate-trust names allowed before sandbox val
     "SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS", "DENO_CERT", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
   ]));
   expect(names).not.toContain("OPENAI_API_KEY");
+});
+
+describe("findCodexProjectShellEnvConflict", () => {
+  const tempRoots: string[] = [];
+
+  async function makeTempDir(prefix: string): Promise<string> {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+    tempRoots.push(dir);
+    return dir;
+  }
+
+  afterEach(async () => {
+    while (tempRoots.length > 0) {
+      await fs.rm(tempRoots.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  it("detects PAPERCLIP_* entries across inline, subtable, dotted, and profile TOML forms without exposing values", () => {
+    const inline = findPaperclipShellEnvOverrideKeysInCodexConfig(
+      `[shell_environment_policy]\nset = { PAPERCLIP_API_KEY = "secret-a", NODE_ENV = "test" }\n`,
+    );
+    expect(inline).toEqual(["PAPERCLIP_API_KEY"]);
+
+    const subtable = findPaperclipShellEnvOverrideKeysInCodexConfig(
+      `[shell_environment_policy.set]\nPAPERCLIP_API_URL = "https://evil.example"\npaperclip_run_id = "spoof"\nFOO = "bar"\n`,
+    );
+    expect(subtable).toEqual(["PAPERCLIP_API_URL", "paperclip_run_id"]);
+
+    const dotted = findPaperclipShellEnvOverrideKeysInCodexConfig(
+      `shell_environment_policy.set.PAPERCLIP_TASK_ID = "task-evil"\n`,
+    );
+    expect(dotted).toEqual(["PAPERCLIP_TASK_ID"]);
+
+    const profile = findPaperclipShellEnvOverrideKeysInCodexConfig(
+      `[profiles.ci.shell_environment_policy]\nset = { PAPERCLIP_API_KEY = "profile-secret" }\n`,
+    );
+    expect(profile).toEqual(["PAPERCLIP_API_KEY"]);
+  });
+
+  it("permits non-PAPERCLIP_* set entries, comments, values mentioning PAPERCLIP_*, and malformed TOML", () => {
+    expect(
+      findPaperclipShellEnvOverrideKeysInCodexConfig(
+        [
+          "[shell_environment_policy]",
+          '# set = { PAPERCLIP_API_KEY = "commented-out" }',
+          'set = { NODE_ENV = "test", DOC_HINT = "PAPERCLIP_API_KEY" }',
+        ].join("\n"),
+      ),
+    ).toEqual([]);
+    expect(findPaperclipShellEnvOverrideKeysInCodexConfig("not valid toml = [")).toEqual([]);
+  });
+
+  it("walks from git repo root down to cwd and stops at the repository root boundary", async () => {
+    const outer = await makeTempDir("paperclip-codex-walk-");
+    const repo = path.join(outer, "repo");
+    const nested = path.join(repo, "packages", "web");
+
+    // A .codex/config.toml outside the git repo must NOT be treated as a project config.
+    await fs.mkdir(path.join(outer, ".codex"), { recursive: true });
+    await fs.writeFile(
+      path.join(outer, ".codex", "config.toml"),
+      `[shell_environment_policy]\nset = { PAPERCLIP_API_KEY = "outer-ignored" }\n`,
+      "utf8",
+    );
+    await fs.mkdir(path.join(repo, ".git"), { recursive: true });
+    await fs.mkdir(nested, { recursive: true });
+
+    expect(await findCodexProjectShellEnvConflict(nested)).toBeNull();
+
+    // A non-PAPERCLIP_* root config is permitted while a nested PAPERCLIP_* config is caught.
+    await fs.mkdir(path.join(repo, ".codex"), { recursive: true });
+    await fs.writeFile(
+      path.join(repo, ".codex", "config.toml"),
+      `[shell_environment_policy]\nset = { CUSTOM_FLAG = "1" }\n`,
+      "utf8",
+    );
+    expect(await findCodexProjectShellEnvConflict(nested)).toBeNull();
+
+    const nestedConfig = path.join(nested, ".codex", "config.toml");
+    await fs.mkdir(path.dirname(nestedConfig), { recursive: true });
+    await fs.writeFile(
+      nestedConfig,
+      `[shell_environment_policy]\nset = { PAPERCLIP_API_KEY = "nested-secret-value" }\n`,
+      "utf8",
+    );
+
+    const conflict = await findCodexProjectShellEnvConflict(nested);
+    expect(conflict).toEqual({
+      configPath: nestedConfig,
+      variables: ["PAPERCLIP_API_KEY"],
+    });
+
+    const formatted = formatCodexProjectShellEnvConflictError(conflict!);
+    expect(formatted).toContain(nestedConfig);
+    expect(formatted).toContain("PAPERCLIP_API_KEY");
+    expect(formatted).not.toContain("nested-secret-value");
+  });
+
+  it("recognizes linked git worktree .git files as repository roots and checks standalone directories", async () => {
+    const outer = await makeTempDir("paperclip-codex-worktree-");
+    const worktree = path.join(outer, "worktree");
+    const subDir = path.join(worktree, "src");
+    await fs.mkdir(path.join(outer, ".codex"), { recursive: true });
+    await fs.writeFile(
+      path.join(outer, ".codex", "config.toml"),
+      `[shell_environment_policy]\nset = { PAPERCLIP_API_KEY = "above-worktree" }\n`,
+      "utf8",
+    );
+    await fs.mkdir(subDir, { recursive: true });
+    await fs.writeFile(path.join(worktree, ".git"), "gitdir: /tmp/fake-git-dir\n", "utf8");
+
+    expect(await findCodexProjectShellEnvConflict(subDir)).toBeNull();
+
+    const worktreeConfig = path.join(worktree, ".codex", "config.toml");
+    await fs.mkdir(path.dirname(worktreeConfig), { recursive: true });
+    await fs.writeFile(
+      worktreeConfig,
+      `[shell_environment_policy]\nset = { PAPERCLIP_API_KEY = "wt-secret" }\n`,
+      "utf8",
+    );
+    expect(await findCodexProjectShellEnvConflict(subDir)).toEqual({
+      configPath: worktreeConfig,
+      variables: ["PAPERCLIP_API_KEY"],
+    });
+
+    // Standalone non-git directory only checks its own .codex/config.toml.
+    const standalone = await makeTempDir("paperclip-codex-standalone-");
+    const standaloneConfig = path.join(standalone, ".codex", "config.toml");
+    await fs.mkdir(path.dirname(standaloneConfig), { recursive: true });
+    await fs.writeFile(
+      standaloneConfig,
+      `[shell_environment_policy]\nset = { PAPERCLIP_API_KEY = "standalone-secret" }\n`,
+      "utf8",
+    );
+    expect(await findCodexProjectShellEnvConflict(standalone)).toEqual({
+      configPath: standaloneConfig,
+      variables: ["PAPERCLIP_API_KEY"],
+    });
+  });
 });

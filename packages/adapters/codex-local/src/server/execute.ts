@@ -122,7 +122,11 @@ import {
   createCodexAcpExecutor,
   resolveCodexExecutionEngineForRun,
 } from "./acp.js";
-import { codexShellEnvironmentKeys } from "@paperclipai/adapter-utils/codex-shell-environment";
+import {
+  codexShellEnvironmentKeys,
+  findCodexProjectShellEnvConflict,
+  formatCodexProjectShellEnvConflictError,
+} from "@paperclipai/adapter-utils/codex-shell-environment";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const executeCodexAcp = createCodexAcpExecutor();
@@ -585,6 +589,50 @@ export async function ensureCodexSkillsInjected(
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
+  const rawConfig = parseObject(ctx.config);
+  const rawContext = parseObject(ctx.context);
+  const workspaceContext = parseObject(rawContext.paperclipWorkspace);
+  const workspaceCwd = asString(workspaceContext.cwd, "");
+  const workspaceSource = asString(workspaceContext.source, "");
+  const executionTarget = readAdapterExecutionTarget({
+    executionTarget: ctx.executionTarget,
+    legacyRemoteExecution: ctx.executionTransport?.remoteExecution,
+  });
+  const targetWorkspaceRealization = executionTarget?.workspaceRealization ?? null;
+  const configuredCwd = asString(rawConfig.cwd, "");
+  const useConfiguredInsteadOfAgentHome = workspaceSource === "agent_home" && configuredCwd.length > 0;
+  const effectiveWorkspaceCwd = targetWorkspaceRealization?.mode === "in_place"
+    ? targetWorkspaceRealization.authoritativeRoot
+    : useConfiguredInsteadOfAgentHome ? "" : workspaceCwd;
+  const cwd = effectiveWorkspaceCwd || configuredCwd || process.cwd();
+  const executionTargetIsRemote = adapterExecutionTargetIsRemote(executionTarget);
+  const skipRemoteOnlyCheckout =
+    executionTargetIsRemote &&
+    (targetWorkspaceRealization?.mode === "in_place" || (!effectiveWorkspaceCwd && !configuredCwd));
+
+  if (!skipRemoteOnlyCheckout) {
+    const shellEnvConflict = await findCodexProjectShellEnvConflict(cwd);
+    if (shellEnvConflict) {
+      const errorMessage = formatCodexProjectShellEnvConflictError(shellEnvConflict);
+      await ctx.onLog?.("stderr", `[paperclip] ${errorMessage}\n`);
+      return {
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        errorCode: "configuration_incomplete",
+        errorMessage,
+        resultJson: {
+          executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+          configurationIncomplete: {
+            reason: "codex_project_shell_env_override",
+            configPath: shellEnvConflict.configPath,
+            variables: shellEnvConflict.variables,
+          },
+        },
+      };
+    }
+  }
+
   const engineSelection = await resolveCodexExecutionEngineForRun(ctx);
   if (engineSelection.unavailableReason) {
     return {
@@ -613,9 +661,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const command = asString(config.command, "codex");
   const model = asString(config.model, "");
 
-  const workspaceContext = parseObject(context.paperclipWorkspace);
-  const workspaceCwd = asString(workspaceContext.cwd, "");
-  const workspaceSource = asString(workspaceContext.source, "");
   const workspaceStrategy = asString(workspaceContext.strategy, "");
   const workspaceId = asString(workspaceContext.workspaceId, "");
   const workspaceRepoUrl = asString(workspaceContext.repoUrl, "");
@@ -639,19 +684,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       )
     : [];
   const runtimePrimaryUrl = asString(context.paperclipRuntimePrimaryUrl, "");
-  const executionTarget = readAdapterExecutionTarget({
-    executionTarget: ctx.executionTarget,
-    legacyRemoteExecution: ctx.executionTransport?.remoteExecution,
-  });
-  const targetWorkspaceRealization = executionTarget?.workspaceRealization ?? null;
-  const configuredCwd = asString(config.cwd, "");
-  const useConfiguredInsteadOfAgentHome = workspaceSource === "agent_home" && configuredCwd.length > 0;
-  const effectiveWorkspaceCwd = targetWorkspaceRealization?.mode === "in_place"
-    ? targetWorkspaceRealization.authoritativeRoot
-    : useConfiguredInsteadOfAgentHome ? "" : workspaceCwd;
-  const cwd = effectiveWorkspaceCwd || configuredCwd || process.cwd();
   const envConfig = parseObject(config.env);
-  const executionTargetIsRemote = adapterExecutionTargetIsRemote(executionTarget);
   const useSshHostAuth = executionTarget?.kind === "remote" && executionTarget.transport === "ssh" && executionTarget.spec.useHostAuth === true;
   let configuredCodexHome =
     !useSshHostAuth && typeof envConfig.CODEX_HOME === "string" && envConfig.CODEX_HOME.trim().length > 0
