@@ -5,6 +5,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { writeManagedShim, flipCurrentAtomic, initializeInstallStore, payloadPathFor, readInstallManifest, resolveInstallStorePaths, writeInstallManifestAtomic, type InstallManifest, type InstallRecord } from "../install-store.js";
 import type { CommandRunner } from "../commands/install.js";
 import { compareVersions, detectInstallMode, resolveUpdateRequest, rollbackManagedInstall, updateCommand } from "../commands/update.js";
+import type { ServiceManagerDetection } from "../services/service-manager.js";
+
+vi.mock("../services/service-manager.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../services/service-manager.js")>(),
+  detectServiceManager: async (): Promise<ServiceManagerDetection> => ({
+    supported: false,
+    reason: "service manager disabled in tests",
+  }),
+}));
 
 let root: string;
 let previousHome: string | undefined;
