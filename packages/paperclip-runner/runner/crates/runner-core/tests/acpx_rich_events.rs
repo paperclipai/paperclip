@@ -1,4 +1,6 @@
-use paperclip_runner_core::acpx_event_payload::{decode_acpx_event, AcpxEventPayload};
+use paperclip_runner_core::acpx_event_payload::{
+    decode_acpx_event, AcpxEventPayload, AcpxTurnStatus,
+};
 use paperclip_runner_core::acpx_event_scope::AcpxEventScope;
 use paperclip_runner_core::acpx_provider_state::{AcpxProviderState, AcpxProviderStateEvent};
 use paperclip_runner_core::acpx_sidecar_transport::AcpxSidecarEvent;
@@ -224,4 +226,55 @@ fn redaction_keeps_full_length_rich_display_inside_its_schema_bounds() {
             assert_eq!(payload["outputTruncated"], true);
         }
     }
+}
+
+#[test]
+fn rich_activity_that_cannot_be_redacted_is_dropped_without_failing_the_turn() {
+    let mut state = AcpxProviderState::new("run-1").unwrap();
+    state.begin_turn("turn-1").unwrap();
+    let mut display = plan();
+    display["steps"][0]["stepId"] = json!("sk-fixture-redaction-step");
+    let event = event("plan.updated", display);
+
+    let projected = state.accept_event(&event).unwrap();
+    let [AcpxProviderStateEvent::Diagnostic { code, message }] = projected.as_slice() else {
+        panic!("expected a diagnostic in place of the redacted activity");
+    };
+    assert_eq!(code, "rich_activity_redaction_dropped");
+    assert!(message.contains("plan.updated"));
+    assert!(!message.contains("sk-fixture-redaction-step"));
+    assert_eq!(state.active_turn_id(), Some("turn-1"));
+
+    let terminal = AcpxSidecarEvent {
+        sequence: 2,
+        event_type: GeneratedAcpxSidecarEventType::RuntimeTurnTerminal,
+        payload: json!({"status": "completed"}),
+        ..event
+    };
+    assert!(matches!(
+        state.accept_event(&terminal).unwrap().as_slice(),
+        [AcpxProviderStateEvent::TurnTerminal {
+            status: AcpxTurnStatus::Completed,
+            ..
+        }]
+    ));
+    assert_eq!(state.active_turn_id(), None);
+}
+
+#[test]
+fn rich_activity_that_grows_past_the_byte_bound_during_redaction_is_dropped() {
+    let mut display = plan();
+    display["steps"] = json!((0..100)
+        .map(|index| json!({
+            "stepId": format!("step-{index}"),
+            "body": "token=x ".repeat(200),
+            "status": "pending"
+        }))
+        .collect::<Vec<_>>());
+    let event = event("plan.updated", display);
+    assert!(serde_json::to_vec(&event.payload).unwrap().len() < 256 * 1024);
+    assert!(matches!(
+        decode_acpx_event(&scope(), &event).unwrap(),
+        AcpxEventPayload::Diagnostic { code, .. } if code == "rich_activity_redaction_dropped"
+    ));
 }
