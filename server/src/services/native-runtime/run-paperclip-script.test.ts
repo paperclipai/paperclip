@@ -55,19 +55,20 @@ describe("run_paperclip_script sandbox runtime", () => {
           const file = await paperclip.get_file_contents({});
           const lines = file.data.content.map(({ resource }) =>
             (resource.text ?? paperclip.decodeBase64Utf8(resource.blob)).split("\\n")[1]);
-          const invalid = [null, "!!!!", "/w==", "YQ=", "A".repeat(2097153)].map(value => {
+          const invalid = [null, "!!!!", "/w==", "YQ=", "YR==", "A".repeat(2097153)].map(value => {
             try { paperclip.decodeBase64Utf8(value); }
             catch (error) { return error instanceof TypeError; }
             return false;
           });
-          return { lines, invalid, empty: paperclip.decodeBase64Utf8(""),
+          const atLimit = paperclip.decodeBase64Utf8("A".repeat(2097152)).length;
+          return { lines, invalid, atLimit, available: "decodeBase64Utf8" in paperclip, empty: paperclip.decodeBase64Utf8(""),
             globals: [typeof Buffer, typeof atob, typeof TextDecoder] };
         `,
       },
       dispatchToolCall,
     });
     expect(envelope.result).toEqual({
-      lines: ["café 🦊", "café 🦊"], invalid: Array(5).fill(true), empty: "",
+      lines: ["café 🦊", "café 🦊"], invalid: Array(6).fill(true), atLimit: 1572864, available: true, empty: "",
       globals: ["undefined", "undefined", "undefined"],
     });
     expect(dispatchToolCall).toHaveBeenCalledTimes(1);
