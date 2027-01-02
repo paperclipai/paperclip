@@ -75,7 +75,9 @@ The trusted app-server process has an allowlisted environment. It retains host
 commands have a separate boundary: an empty-by-default environment with no
 `HOME` or `CODEX_HOME`, no network, and a named Codex
 permission profile requesting read-only minimal runtime files, no host-home or
-Codex-home access, and write access to the assigned workspace. The driver
+Codex-home access, and write access to the assigned workspace. In a
+runner-owned Codex home, commands also get write access to `tmp/npm-cache`
+only, and `npm_config_cache` points to it. The driver
 refuses filesystem-root workspaces, workspaces containing host `HOME`, and any
 workspace overlapping host `CODEX_HOME`. A workspace below host `HOME` is
 valid, but when `PAPERCLIP_WORKSPACE_CWD` is present its canonical path must be
