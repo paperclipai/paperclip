@@ -1563,6 +1563,28 @@ it.each(["unsupported", "invalid cursor", "invalid proof"])("does not advance re
   }
 });
 
+it("closes the connection without a challenge after a relaunch hold was aborted", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-relaunch-aborted-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  const hold = core.holdCheckpointPersistenceForRun(identity.runId, { releaseOnAuthentication: true });
+  const persist = vi.fn(async () => {});
+  core.setCheckpointPersistence(persist);
+  try {
+    await core.start();
+    const material = credentialMaterial(core.issueBootstrapTicket());
+    const { socket, reader } = await upgradeSocket(core.connectUrl);
+    hold.abort();
+    sendMaskedJson(socket, authHello(material.credentialId));
+    expect(await reader.next()).toBeNull();
+    expect(core.activeRunnerConnectionCount()).toBe(0);
+    expect(persist).not.toHaveBeenCalled();
+  } finally {
+    hold.abort();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it.each(["saved", "failed"])("challenges a held relaunch but waits for the checkpoint before welcoming the Runner (%s)", async outcome => {
   const root = mkdtempSync(resolve(tmpdir(), "runner-relaunch-welcome-"));
   const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });

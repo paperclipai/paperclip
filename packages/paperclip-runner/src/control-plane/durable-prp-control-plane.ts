@@ -4210,7 +4210,9 @@ export class DurablePrpControlPlane {
     const sending = (this.#sendQueues.get(connection) ?? Promise.resolve())
       .then(() => checkpoint.catch(error => { checkpointFailure = error ?? new Error("checkpoint_failed"); throw error; }))
       .then((persisted) => {
-        if (persisted || (!challenge && this.#allowsSendWhenCheckpointSuppressed(frame))) {
+        if (!persisted && challenge) {
+          connection.close();
+        } else if (persisted || this.#allowsSendWhenCheckpointSuppressed(frame)) {
           connection.sendJson(frame);
         }
       })
