@@ -31,6 +31,10 @@ export const taskSearchCorpus = [
   { key: "word-decoy", title: "Capistrano migration", description: "API details appear here.", comments: ["API is an incidental mention."] },
   { key: "freshness", title: "Reconcile billing ledger", status: "done" },
   { key: "freshness-noise", title: "Weekly financial update", comments: ["Reconcile billing ledger was one of many completed projects."] },
+  { key: "separator-exact", title: "alpha - beta - gamma", status: "done" },
+  { key: "separator-near", title: "alpha - beta gamma", status: "todo" },
+  { key: "nine-word-exact", title: "one two three four five six seven eight nine", status: "done" },
+  { key: "nine-word-near", title: "one two three four five six seven eight", status: "todo" },
 ] as const;
 
 export type TaskSearchCase = {
@@ -66,6 +70,8 @@ export const taskSearchCases: TaskSearchCase[] = [
   { name: "unicode", q: "réparer mobile", relevant: { unicode: 3 }, first: "unicode" },
   { name: "whole word title", q: "api", relevant: { word: 3, "mobile-api": 3, "word-decoy": 1 } },
   { name: "no result", q: "quasarxylophone", relevant: {} },
+  { name: "repeated separators preserve phrase", q: "alpha - beta - gamma", relevant: { "separator-exact": 3, "separator-near": 1 }, first: "separator-exact" },
+  { name: "phrase beyond required token cap", q: "one two three four five six seven eight nine", relevant: { "nine-word-exact": 3, "nine-word-near": 1 }, first: "nine-word-exact" },
 ];
 
 export function searchQualityMetrics(keys: string[], relevant: Record<string, number>) {
