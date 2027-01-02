@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 
-import type { ReactNode } from "react";
-import { flushSync } from "react-dom";
+import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter, Route, Routes, useNavigate as useRouterNavigate } from "react-router-dom";
 import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -63,16 +62,6 @@ vi.mock("@/lib/router", async () => {
     Link: ({ to, children }: { to: string; children: ReactNode }) => <a href={to}>{children}</a>,
   };
 });
-
-(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
-
-async function act(callback: () => void | Promise<void>) {
-  let result: void | Promise<void> = undefined;
-  flushSync(() => {
-    result = callback();
-  });
-  await result;
-}
 
 async function flushReact() {
   for (let i = 0; i < 4; i += 1) {
@@ -147,9 +136,10 @@ describe("Search page scope tab dedup and preserved counts", () => {
   });
 
   afterEach(() => {
-    flushSync(() => root?.unmount());
+    act(() => root?.unmount());
     container.remove();
     store?.dispose();
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.clearAllMocks();
   });
@@ -387,15 +377,15 @@ describe("Search page scope tab dedup and preserved counts", () => {
     const input = container.querySelector('input[aria-label="Search query"]') as HTMLInputElement;
     expect(input).toBeTruthy();
     const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     await act(async () => {
       nativeSetter?.call(input, "instant");
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    // Press Enter right away (well before the 120ms debounce window).
+    expect(searchCalls).toEqual([]);
     await act(async () => {
       input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     });
-    await flushReact();
     expect(searchCalls).toEqual(["/companies/company-1/search?q=instant&scope=all&limit=20"]);
   });
 });
