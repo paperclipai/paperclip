@@ -55,7 +55,7 @@ async function checkCliInstalled(
 
 async function checkCliVersion(
   command: string,
-): Promise<AdapterEnvironmentCheck | null> {
+): Promise<{ check: AdapterEnvironmentCheck; output: string | null }> {
   try {
     const { stdout } = await execFileAsync(command, ["--version"], {
       timeout: 10_000,
@@ -63,33 +63,47 @@ async function checkCliVersion(
     const version = stdout.trim();
     if (version) {
       return {
-        level: "info",
-        message: `Hermes Agent version: ${version}`,
-        code: "hermes_version",
+        output: version,
+        check: {
+          level: "info",
+          message: `Hermes Agent version: ${version}`,
+          code: "hermes_version",
+        },
       };
     }
     return {
-      level: "warn",
-      message: "Could not determine Hermes Agent version",
-      code: "hermes_version_unknown",
+      output: null,
+      check: {
+        level: "warn",
+        message: "Could not determine Hermes Agent version",
+        code: "hermes_version_unknown",
+      },
     };
   } catch {
     return {
-      level: "warn",
-      message:
-        "Could not determine Hermes Agent version (hermes --version failed)",
-      hint: "Make sure the hermes CLI is properly installed and functional",
-      code: "hermes_version_failed",
+      output: null,
+      check: {
+        level: "warn",
+        message:
+          "Could not determine Hermes Agent version (hermes --version failed)",
+        hint: "Make sure the hermes CLI is properly installed and functional",
+        code: "hermes_version_failed",
+      },
     };
   }
 }
 
-async function checkPython(): Promise<AdapterEnvironmentCheck | null> {
+function hermesReportedPythonVersion(versionOutput: string | null): string | null {
+  const match = versionOutput?.match(/^\s*Python:\s*(\d+\.\d+(?:\.\d+)?)/m);
+  return match ? match[1] : null;
+}
+
+async function checkPython(versionOutput: string | null): Promise<AdapterEnvironmentCheck | null> {
   try {
-    const { stdout } = await execFileAsync("python3", ["--version"], {
-      timeout: 5_000,
-    });
-    const version = stdout.trim();
+    const reported = hermesReportedPythonVersion(versionOutput);
+    const version = reported
+      ? reported
+      : (await execFileAsync("python3", ["--version"], { timeout: 5_000 })).stdout.trim();
     const match = version.match(/(\d+)\.(\d+)/);
     if (match) {
       const major = parseInt(match[1], 10);
@@ -408,10 +422,10 @@ export async function testEnvironment(
 
   // 2. CLI version
   const versionCheck = await checkCliVersion(command);
-  if (versionCheck) checks.push(versionCheck);
+  checks.push(versionCheck.check);
 
   // 3. Python available?
-  const pythonCheck = await checkPython();
+  const pythonCheck = await checkPython(versionCheck.output);
   if (pythonCheck) checks.push(pythonCheck);
 
   // 4. Model config
