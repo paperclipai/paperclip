@@ -58,6 +58,7 @@ export type SecretSensitiveRouteFamily =
   | "api_mcp"
   | "chat_endpoint_setup"
   | "local_ai_login_code"
+  | "routine_trigger_credential"
   | "inspection";
 
 const SECRET_SENSITIVE_HTTP_PATHS: ReadonlyArray<readonly [SecretSensitiveRouteFamily, RegExp]> = [
@@ -65,6 +66,9 @@ const SECRET_SENSITIVE_HTTP_PATHS: ReadonlyArray<readonly [SecretSensitiveRouteF
   ["mcp_oauth", /^\/mcp\/(?:oauth|paperclip)(?:\/|$)/],
   ["api_mcp", /^\/api\/mcp(?:\/|$)/],
   ["chat_endpoint_setup", /^\/api\/chat-endpoints\/[^/]+\/setup(?:-secret)?(?:\/|$)/],
+  // Rotating a webhook trigger's key or URL mints a credential; a failed write
+  // can echo the new publicId in driver error parameters.
+  ["routine_trigger_credential", /^\/api\/routine-triggers\/[^/]+\/rotate-(?:secret|public-id)(?:\/|$)/],
 ];
 const SECRET_SENSITIVE_HTTP_METHODS = new Set(["POST", "PUT", "PATCH"]);
 

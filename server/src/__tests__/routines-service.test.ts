@@ -1,7 +1,7 @@
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { subscribeDatabaseWork } from "@paperclipai/db";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
-import { createHmac, randomUUID } from "node:crypto";
+import crypto, { createHmac, randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -3932,6 +3932,192 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
         model: "gpt-5.4-mini",
         modelReasoningEffort: "medium",
       },
+    });
+  });
+  describe("webhook trigger publicId rotation", () => {
+    /** A routine with an enabled `signingMode: "none"` webhook trigger. */
+    async function openWebhookFixture() {
+      const f = await seedFixture();
+      const created = await f.svc.createTrigger(f.routine.id, {
+        kind: "webhook",
+        enabled: true,
+        signingMode: "none",
+        replayWindowSec: 300,
+      }, { requester: null, userId: "board-user" });
+      return { ...f, ...created };
+    }
+
+    /** No test-only DB proxies: concurrency uses the real driver (rules/test-budget.mdc). */
+
+    it("rotates the URL: the old one 404s immediately, the new one passes none auth, and the rotation is revision-tracked", async () => {
+      const { svc, routine, trigger } = await openWebhookFixture();
+      const oldPublicId = trigger.publicId!;
+
+      const rotated = await svc.rotateTriggerPublicId(trigger.id, { requester: null, userId: "board-user" });
+      const newPublicId = rotated.trigger.publicId!;
+      expect(newPublicId).toBeTruthy();
+      expect(newPublicId).not.toBe(oldPublicId);
+      // The new URL is the only secret material, revealed once; the secret itself is untouched.
+      expect(Object.keys(rotated.secretMaterial)).toEqual(["webhookUrl"]);
+      expect(rotated.secretMaterial.webhookUrl).toContain(newPublicId);
+      expect(rotated.revision.changeSummary).toBe("Rotated webhook trigger URL");
+
+      // Same lock the fire path takes, so no delivery straddles the rotation.
+      const [row] = await db.select().from(routineTriggers).where(eq(routineTriggers.id, trigger.id));
+      expect(row!.lastRotatedAt).not.toBeNull();
+      expect(row!.lastWebhookDelivery).toBeNull();
+      expect(row!.secretId).toBe(trigger.secretId);
+      expect(row!.signingMode).toBe("none");
+      expect(row!.replayWindowSec).toBe(300);
+      expect(row!.setupPending).toBe(trigger.setupPending);
+
+      // The revision snapshot embeds the new publicId, not the rotated-away one.
+      const revisions = await svc.listRevisions(routine.id);
+      expect(revisions[0]!.changeSummary).toBe("Rotated webhook trigger URL");
+      expect(revisions[0]!.snapshot.triggers.find((entry) => entry.id === trigger.id)?.publicId).toBe(newPublicId);
+
+      // Old URL 404s on the SELECT-only fire path; the new URL passes none auth.
+      await expect(svc.firePublicTrigger(oldPublicId, { payload: { event: "stale-url" } }))
+        .rejects.toMatchObject({ status: 404 });
+      await expect(svc.firePublicTrigger(newPublicId, { payload: { event: "fresh-url" } }))
+        .resolves.toMatchObject({ status: "issue_created" });
+    });
+
+    it("rejects rotation for an unknown trigger, a non-webhook trigger, a trigger without a publicId, and a support session", async () => {
+      const { svc, routine, trigger } = await openWebhookFixture();
+
+      await expect(svc.rotateTriggerPublicId(randomUUID(), { requester: null })).rejects.toMatchObject({ status: 404 });
+
+      const scheduled = await svc.createTrigger(routine.id, {
+        kind: "schedule", enabled: true, cronExpression: "0 9 * * *", timezone: "UTC",
+      }, { requester: null });
+      await expect(svc.rotateTriggerPublicId(scheduled.trigger.id, { requester: null })).rejects.toMatchObject({ status: 422 });
+
+      const stripped = await svc.createTrigger(routine.id, {
+        kind: "webhook", enabled: true, signingMode: "none", replayWindowSec: 300,
+      }, { requester: null });
+      await db.update(routineTriggers).set({ publicId: null }).where(eq(routineTriggers.id, stripped.trigger.id));
+      await expect(svc.rotateTriggerPublicId(stripped.trigger.id, { requester: null })).rejects.toMatchObject({ status: 422 });
+
+      // A support session never mints a credential; the URL is unchanged.
+      await expect(svc.rotateTriggerPublicId(trigger.id, {
+        requester: { type: "board", source: "cloud_tenant", supportSession: true },
+      })).rejects.toMatchObject({ status: 403 });
+      const [row] = await db.select().from(routineTriggers).where(eq(routineTriggers.id, trigger.id));
+      expect(row!.publicId).toBe(trigger.publicId);
+    });
+
+    it("keeps the rotated URL when a pre-rotation revision is restored", async () => {
+      const { svc, routine, trigger, revision } = await openWebhookFixture();
+      const oldPublicId = trigger.publicId!;
+      const rotated = await svc.rotateTriggerPublicId(trigger.id, { requester: null, userId: "board-user" });
+      const newPublicId = rotated.trigger.publicId!;
+
+      const restored = await svc.restoreRevision(routine.id, revision.id, { requester: null, userId: "board-user" });
+      // Preserve-current semantics: the live URL survives a restore of the creation revision.
+      const [row] = await db.select().from(routineTriggers).where(eq(routineTriggers.id, trigger.id));
+      expect(row!.publicId).toBe(newPublicId);
+      expect(row!.publicId).not.toBe(oldPublicId);
+      expect(restored.secretMaterials).toHaveLength(0);
+
+      await expect(svc.firePublicTrigger(oldPublicId, { payload: {} })).rejects.toMatchObject({ status: 404 });
+      await expect(svc.firePublicTrigger(newPublicId, { payload: { event: "after-restore" } }))
+        .resolves.toMatchObject({ status: "issue_created" });
+    });
+
+    it("serializes rotation against webhook fires", async () => {
+      // (a) Rotation first: a fire on the old URL finds no row.
+      {
+        const { svc, trigger } = await openWebhookFixture();
+        const rotated = await svc.rotateTriggerPublicId(trigger.id, { requester: null });
+        await expect(svc.firePublicTrigger(trigger.publicId!, { payload: {} })).rejects.toMatchObject({ status: 404 });
+        await expect(svc.firePublicTrigger(rotated.trigger.publicId!, { payload: { event: "rotation-first" } }))
+          .resolves.toMatchObject({ status: "issue_created" });
+      }
+
+      // (b) Fire completing before the rotation is admitted; afterwards the old URL is dead.
+      {
+        const { svc, trigger } = await openWebhookFixture();
+        await expect(svc.firePublicTrigger(trigger.publicId!, { payload: { event: "pre-rotation" } }))
+          .resolves.toMatchObject({ status: "issue_created" });
+        await svc.rotateTriggerPublicId(trigger.id, { requester: null });
+        await expect(svc.firePublicTrigger(trigger.publicId!, { payload: {} })).rejects.toMatchObject({ status: 404 });
+      }
+
+      // (c) In-flight fire across a rotation: the fire matches the old URL and queues
+      // on the routine row lock; rotation joins the queue behind it. Real driver only
+      // (rules/test-budget.mdc): a held transaction parks the fire, Postgres lock FIFO
+      // then orders fire-completion before rotation-commit.
+      {
+        const { svc, trigger } = await openWebhookFixture();
+        let releaseLock!: () => void;
+        const lockHeld = new Promise<void>((resolve) => { releaseLock = resolve; });
+        let lockAcquired!: () => void;
+        const lockReady = new Promise<void>((resolve) => { lockAcquired = resolve; });
+        const holder = db.transaction(async (tx) => {
+          await tx.execute(sql`select id from ${routines} where ${routines.id} = ${trigger.routineId} for update`);
+          lockAcquired();
+          await lockHeld;
+        });
+        await lockReady;
+        const firePromise = svc.firePublicTrigger(trigger.publicId!, { payload: { event: "in-flight" } });
+        const rotatedPromise = svc.rotateTriggerPublicId(trigger.id, { requester: null });
+        // Let the fire match the old URL and queue on the lock, then let both proceed.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        releaseLock();
+        try {
+          await holder;
+          await expect(firePromise).resolves.toMatchObject({ status: "issue_created" });
+          const rotated = await rotatedPromise;
+          const [run] = await db.select().from(routineRuns).where(eq(routineRuns.triggerId, trigger.id));
+          expect(run).toBeTruthy();
+          const [row] = await db.select().from(routineTriggers).where(eq(routineTriggers.id, trigger.id));
+          expect(row!.publicId).toBe(rotated.trigger.publicId);
+        } finally {
+          releaseLock();
+          await firePromise.catch(() => undefined);
+          await rotatedPromise.catch(() => undefined);
+        }
+      }
+    });
+
+    it("mints again on a publicId collision and fails closed after three attempts", async () => {
+      const f = await seedFixture();
+      const first = await f.svc.createTrigger(f.routine.id, {
+        kind: "webhook", enabled: true, signingMode: "none", replayWindowSec: 300,
+      }, { requester: null });
+      const second = await f.svc.createTrigger(f.routine.id, {
+        kind: "webhook", enabled: true, signingMode: "none", replayWindowSec: 300,
+      }, { requester: null });
+      const collide = second.trigger.publicId!;
+      const fresh = "f".repeat(24);
+
+      const originalRandomBytes = crypto.randomBytes.bind(crypto);
+      let mintCalls = 0;
+      const mints: string[] = [collide, fresh];
+      const randomBytesSpy = vi.spyOn(crypto, "randomBytes").mockImplementation(((size: number) => {
+        if (size === 12) {
+          mintCalls += 1;
+          return Buffer.from(mints.length ? mints.shift()! : collide, "hex");
+        }
+        return originalRandomBytes(size);
+      }) as typeof crypto.randomBytes);
+
+      try {
+        // First rotation: the colliding mint retried with a fresh one.
+        const rotated = await f.svc.rotateTriggerPublicId(first.trigger.id, { requester: null });
+        expect(rotated.trigger.publicId).toBe(fresh);
+        expect(rotated.secretMaterial.webhookUrl).toContain(fresh);
+
+        // Every mint now collides: three attempts, then the rotation fails closed.
+        mintCalls = 0;
+        await expect(f.svc.rotateTriggerPublicId(first.trigger.id, { requester: null })).rejects.toThrow();
+        expect(mintCalls).toBe(3);
+        const [row] = await db.select().from(routineTriggers).where(eq(routineTriggers.id, first.trigger.id));
+        expect(row!.publicId).toBe(fresh);
+      } finally {
+        randomBytesSpy.mockRestore();
+      }
     });
   });
 });

@@ -2693,6 +2693,7 @@ export {
   updateRoutineTriggerSchema,
   routineVariableSchema,
   runRoutineSchema,
+  rotateRoutineTriggerPublicIdSchema,
   rotateRoutineTriggerSecretSchema,
   addRoutineAccessMemberSchema,
   routineRevisionSnapshotRoutineV1Schema,

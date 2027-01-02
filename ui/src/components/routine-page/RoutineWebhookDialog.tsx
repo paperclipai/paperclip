@@ -25,6 +25,8 @@ export type RoutineWebhookDialogProps = {
   error?: string | null;
   onCreate: (sender: WebhookSender) => void;
   onReplaceKey: () => void;
+  /** Mints a fresh URL; the old one stops working immediately. Omit where rotation isn't offered. */
+  onRotateUrl?: () => void;
   onSetPaused: (paused: boolean) => void;
   onRemove: () => void;
   /** A finished webhook put back into test mode: events are checked but never start the routine. */
@@ -63,6 +65,7 @@ export function RoutineWebhookDialog({
   error = null,
   onCreate,
   onReplaceKey,
+  onRotateUrl,
   onSetPaused,
   onRemove,
   testing = false,
@@ -144,7 +147,10 @@ export function RoutineWebhookDialog({
                 </p>
               ) : null}
               {trigger.signingMode === "none" ? (
-                <p className="text-sm text-muted-foreground">This webhook has no key. Its URL is the shared secret, so keep it private.</p>
+                <div className="flex items-center justify-between gap-3">
+                  <p className="text-sm text-muted-foreground">This webhook has no key. Its URL is the shared secret, so keep it private.</p>
+                  {onRotateUrl ? <Button variant="outline" size="sm" className="shrink-0" onClick={onRotateUrl}>Rotate URL</Button> : null}
+                </div>
               ) : secret ? (
                 <CopyField
                   label={github ? "Secret" : bearer ? "Authorization header value" : "Secret key"}
@@ -154,7 +160,10 @@ export function RoutineWebhookDialog({
               ) : (
                 <div className="flex items-center justify-between gap-3">
                   <p className="text-sm text-muted-foreground">The secret key is hidden.</p>
-                  <Button variant="outline" size="sm" onClick={onReplaceKey}>Replace key</Button>
+                  <div className="flex shrink-0 items-center gap-2">
+                    {onRotateUrl ? <Button variant="outline" size="sm" onClick={onRotateUrl}>Rotate URL</Button> : null}
+                    <Button variant="outline" size="sm" onClick={onReplaceKey}>Replace key</Button>
+                  </div>
                 </div>
               )}
               {/* Instructions follow the signing mode; with no known mode (a restored webhook before its refresh) none are shown. */}

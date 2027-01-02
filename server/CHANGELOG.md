@@ -4,6 +4,7 @@
 
 ### Patch Changes
 
+- Webhook trigger URLs can now be rotated with `POST /api/routine-triggers/{id}/rotate-public-id` (and `paperclip trigger:rotate-public-id`, plus a “Rotate URL” action in the webhook dialog). Rotation mints a fresh server-generated URL in one audited, revision-tracked call; the old URL stops working immediately, the new one is revealed exactly once in the response, and Paperclip support sessions are refused like every other credential mint.
 - Bound full-tree workspace Git scans with process-wide concurrency, queue, timeout, cancellation, coalescing, and short-lived changed-file caching. Saturated or timed-out changed-file requests now return a retryable degraded response, and hidden file-browser panels no longer initiate scans.
 
 ## 0.3.1

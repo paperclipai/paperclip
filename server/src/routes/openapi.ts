@@ -176,6 +176,7 @@ import {
   addRoutineAccessMemberSchema,
   createRoutineTriggerSchema,
   updateRoutineTriggerSchema,
+  rotateRoutineTriggerPublicIdSchema,
   rotateRoutineTriggerSecretSchema,
   runRoutineSchema,
   // Folders
@@ -6543,6 +6544,10 @@ const ROUTINE_WEBHOOK_SECRET_GUIDANCE = "A webhook response includes secretMater
   + "Instead link the person to the routine's Triggers page, /<prefix>/routines/<routineId>/triggers, as a Markdown link, where Paperclip shows a key once: "
   + "tell them to open the webhook there, then choose Replace key. Replacing the key invalidates the earlier one.";
 
+const ROUTINE_WEBHOOK_URL_GUIDANCE = "Rotating a webhook trigger URL mints a fresh server-generated publicId; new requests to the old URL return 404, but deliveries that matched the old URL before the rotation committed may still complete. "
+  + "The signing key is unchanged, so a signed or bearer trigger keeps working once its sender stores the new URL. With signingMode none the URL is the credential, so every sender must be updated and the new secretMaterial.webhookUrl is revealed exactly once in this response: treat it like a key and never write it in chat. "
+  + "Rotating the URL is refused to Paperclip support sessions, like every other credential mint. It is the counterpart of Replace key: replace the key for a signed trigger, rotate the URL when the URL itself may have leaked.";
+
 registry.registerPath({
   method: "post",
   path: "/api/routines/{id}/triggers",
@@ -6592,6 +6597,25 @@ registry.registerPath({
     400: r.badRequest,
     401: r.unauthorized,
     404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/routine-triggers/{id}/rotate-public-id",
+  tags: ["routines"],
+  summary: "Rotate a routine trigger URL",
+  description: ROUTINE_WEBHOOK_URL_GUIDANCE,
+  request: {
+    params: z.object({ id: z.string() }),
+    body: jsonBody(rotateRoutineTriggerPublicIdSchema),
+  },
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    404: r.notFound,
+    422: r.unprocessable,
   },
 });
 

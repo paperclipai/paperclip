@@ -68,6 +68,8 @@ export function useRoutineWebhookDialog({
   /** A restored webhook's URL, shown with its new key until the refreshed routine lists it. */
   const [restored, setRestored] = useState<PendingWebhookKey | null>(null);
   const [secret, setSecret] = useState<string | null>(null);
+  /** The URL revealed by a rotation, overlaid on refreshed data until the routine lists it. */
+  const [rotatedUrl, setRotatedUrl] = useState<{ triggerId: string; url: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const queue = useRef<PendingWebhookKey[]>([]);
@@ -75,9 +77,14 @@ export function useRoutineWebhookDialog({
   const busyRef = useRef(false);
 
   const saved = triggerId ? triggers.find((trigger) => trigger.id === triggerId) ?? null : null;
-  const trigger = saved
+  const base = saved
     ?? (created && created.id === triggerId ? created : null)
     ?? (restored && restored.triggerId === triggerId ? restoredPlaceholder(restored) : null);
+  // Only the URL is overlaid: the rest always comes from the freshest refresh so
+  // flags like setupPending cannot go stale under a rotation result.
+  const trigger = base && rotatedUrl && rotatedUrl.triggerId === base.id
+    ? { ...base, webhookUrl: rotatedUrl.url }
+    : base;
   // A webhook created in this dialog is in first setup; any other webhook in
   // setup mode was put back into test mode (or left mid-setup) and offers Finish testing.
   const testing = Boolean(trigger?.setupPending) && created?.id !== trigger?.id;
@@ -106,6 +113,7 @@ export function useRoutineWebhookDialog({
     setTriggerId(next?.id ?? null);
     setCreated(null);
     setRestored(null);
+    setRotatedUrl(null);
     setSecret(key);
     setError(null);
     setOpen(true);
@@ -146,6 +154,7 @@ export function useRoutineWebhookDialog({
     }
     setOpen(false);
     setSecret(null);
+    setRotatedUrl(null);
     showNextPendingKey();
   }, [created?.id, run, showNextPendingKey, trigger]);
 
@@ -178,6 +187,17 @@ export function useRoutineWebhookDialog({
         const response = await routinesApi.rotateTriggerSecret(trigger.id);
         setSecret(response.secretMaterial.webhookSecret);
       }, "replace the key");
+    },
+    onRotateUrl: () => {
+      if (!trigger) return;
+      void run(async () => {
+        const response = await routinesApi.rotateTriggerPublicId(trigger.id);
+        // Overlay the revealed URL until onChanged() lists the new one; everything
+        // else keeps coming from refreshed data, and `created` stays untouched so
+        // the testing flag is unaffected.
+        setRotatedUrl({ triggerId: response.trigger.id, url: response.secretMaterial.webhookUrl });
+        setTriggerId(response.trigger.id);
+      }, "rotate the webhook URL");
     },
     onSetPaused: (paused) => {
       if (!trigger) return;
