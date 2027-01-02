@@ -99,10 +99,12 @@ import {
   lt,
   lte,
   ne,
+  notExists,
   notInArray,
   or,
   sql,
 } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
   type EnvironmentLeaseStatus,
@@ -118,6 +120,7 @@ import {
   heartbeatRunEvents,
   issueComments,
   issueRecoveryActions,
+  issueRelations,
   issues,
   nativeRunFinalizations,
   projects,
@@ -1451,6 +1454,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     if ((await getSchedulingSuppression()).suppressed) return;
     await reconcileTaskChatRetryReceipts(db, scope);
     const wakeupPayloadIssueUuidSql = sql`case when (${agentWakeupRequests.payload}->>'issueId') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (${agentWakeupRequests.payload}->>'issueId')::uuid end`;
+    const blocker = alias(issues, "retry_blocker");
+    const noOpenBlockers = notExists(db.select({ id: issueRelations.id }).from(issueRelations)
+      .innerJoin(blocker, and(eq(blocker.companyId, issueRelations.companyId), eq(blocker.id, issueRelations.issueId)))
+      .where(and(eq(issueRelations.companyId, issues.companyId), eq(issueRelations.relatedIssueId, issues.id),
+        eq(issueRelations.type, "blocks"), ne(blocker.status, "done"))));
     const retries = await db.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })
       .from(agentWakeupRequests).innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId),
         sql`${issues.id} = ${wakeupPayloadIssueUuidSql}`,
@@ -1462,6 +1470,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
         sql`${agentWakeupRequests.payload}->'taskRetry'->>'chatActionId' is null`,
         sql`${agentWakeupRequests.payload}->'taskRetry'->>'queuedChatRequestId' is null`,
+        noOpenBlockers,
         notInArray(issues.status, ["done", "cancelled"])))
       .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
     for (const retry of retries) {
@@ -1490,6 +1499,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         eq(agentWakeupRequests.requestedByActorType, "user"),
         sql`${agentWakeupRequests.payload}->'executionWait' is not null`,
         sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
+        or(sql`${agentWakeupRequests.reason} is distinct from 'task_retry'`, noOpenBlockers),
         lte(agentWakeupRequests.updatedAt, new Date(Date.now() - 30_000)),
         notInArray(issues.status, ["done", "cancelled"])))
       .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
