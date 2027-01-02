@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 
 const tempDirs: string[] = [];
@@ -31,6 +32,22 @@ describe("create-paperclip-plugin entrypoints", () => {
     } finally {
       process.argv = originalArgv;
     }
+  });
+
+  it.skipIf(process.platform === "win32")("treats a bin reached through a symlink as the entrypoint", async () => {
+    const { isEntrypoint } = await import("./bin.js");
+    const dir = makeTempDir();
+    const target = path.join(dir, "bin.js");
+    const link = path.join(dir, "create-paperclip-plugin");
+    fs.writeFileSync(target, "");
+    fs.symlinkSync(target, link);
+    const moduleUrl = pathToFileURL(target).href;
+
+    expect(isEntrypoint(target, moduleUrl)).toBe(true);
+    expect(isEntrypoint(link, moduleUrl)).toBe(true);
+    fs.writeFileSync(path.join(dir, "other.js"), "");
+    expect(isEntrypoint(path.join(dir, "other.js"), moduleUrl)).toBe(false);
+    expect(isEntrypoint(undefined, moduleUrl)).toBe(false);
   });
 
   it("runs scaffolding from src/bin.ts", async () => {
