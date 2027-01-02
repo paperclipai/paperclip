@@ -304,4 +304,41 @@ describePostgres("agent configuration save latency", () => {
     expect(response.status, JSON.stringify(response.body)).toBe(200);
     expect(allocate).not.toHaveBeenCalled(); expect(probe).not.toHaveBeenCalled();
   }, 60_000);
+
+  it("rejects updating AWS AgentCore Runtime adapterConfig with 422 when enableAwsAgentcore is disabled, while allowing non-adapter edits", async () => {
+    const settings = instanceSettingsService(db);
+    await settings.updateExperimental({ enableAwsAgentcore: false });
+    const [awsAgent] = await db
+      .insert(agents)
+      .values({
+        companyId: agent.companyId,
+        name: "AWS Runtime Agent",
+        adapterType: "paperclip_runner",
+        adapterConfig: {
+          provider: "aws_agentcore",
+          agentCoreMode: "runtime",
+          connectionId: account.connectionId,
+          runtimeArn:
+            "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/strands_a-123",
+          agentCoreAgentName: "strands_a",
+          agentCoreProtocol: "invocations",
+        },
+      })
+      .returning();
+
+    const blockedConfigUpdate = await request(app)
+      .patch(`/api/agents/${awsAgent.id}`)
+      .send({
+        adapterConfig: {
+          runtimeArn:
+            "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/strands_b-456",
+        },
+      });
+    expect(blockedConfigUpdate.status, JSON.stringify(blockedConfigUpdate.body)).toBe(422);
+
+    const allowedNameUpdate = await request(app)
+      .patch(`/api/agents/${awsAgent.id}`)
+      .send({ name: "Renamed AWS Runtime Agent" });
+    expect(allowedNameUpdate.status, JSON.stringify(allowedNameUpdate.body)).toBe(200);
+  });
 });

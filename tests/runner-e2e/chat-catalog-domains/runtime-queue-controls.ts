@@ -10,6 +10,8 @@ import { probeAgentPermission, cleanupIdentityProbes, waitForTurnReplyLinks } fr
 import { busyRuntimeWorker, releaseRuntimeWorker } from "./runtime-busy-worker.js";
 import { handledInTurn, keyboardMoveQueuedMessageUp, readCurrentRevision, runCommentReceipts, runtimeQueueCases, settledQueue, wakeMarksEarlierRead } from "./runtime-queue.js";
 import { observeRuntime, runtimeDefinition, runtimeObservation } from "./runtime-support.js";
+import { splitTaskReports, TASK_REPORT_QUIET_MS } from "./runtime-task-reports.js";
+import type { ChatRun } from "../chat-flow.js";
 
 const otherText = "Use a readable font with accessible labels.";
 const redText = "Make the website red. Keep the existing note about accessible labels.";
@@ -42,6 +44,12 @@ export async function probeConsumedHumanQueue(ctx: ChatCatalogContext, humanId: 
   const response = await ctx.input.page.request.fetch(url.href, { method, data, headers: { Origin: origin }, maxRedirects: 0, timeout: 15_000 });
   return response.status();
 }
+/** The person's second tab. The hold is per page: an open tab without it steers the queued messages into the running turn. */
+export async function openHeldTab(page: Page): Promise<Page> {
+  const tab = await page.context().newPage();
+  await holdAutomaticSteering(tab);
+  return tab;
+}
 async function edit(page: Page, id: string, body: string) {
   await page.getByTestId(`task-chat-queued-message-${id}`).getByRole("button", { name: /^Queued message actions:/ }).click();
   await page.getByRole("menuitem", { name: "Edit message", exact: true }).click();
@@ -73,10 +81,11 @@ export function gradeQueueEdit(value: unknown) {
     "After actual dispatch, the old edit rejects and the real composer offers a new message rather than rewriting consumed history.");
   const queued = Array.isArray(s.queuedComments) ? s.queuedComments as Array<{ id: string; updatedAt?: unknown }> : [];
   const receipts = s.workerCommentReceipts as { reads?: Record<string, string>; cited?: string[] } | undefined, worker = s.worker as Entity | undefined;
+  const work = splitTaskReports(o.runs, { leadId: o.leadId, sourceId: s.sourceId, taskId: (s.task as Entity).id }).work;
   const continuations = o.runs.filter(row => row.agentId === worker?.id && row.id !== s.workerRunId);
   const targetHandled = handledInTurn(receipts, queued.find(row => row.id === s.targetId)), owed = queued.filter(row => !handledInTurn(receipts, row));
-  const consumedInTurn = queued.length === 2 && owed.length === 0 && continuations.length === 0 && o.runs.length === 2 && s.inTurnOutcomeApplied === true;
-  const consumedByContinuation = owed.length > 0 && continuations.length === 1 && s.consumingRunCount === 1 && s.nativeDeliveryBound === true && o.runs.length === 3
+  const consumedInTurn = queued.length === 2 && owed.length === 0 && continuations.length === 0 && work.length === 2 && s.inTurnOutcomeApplied === true;
+  const consumedByContinuation = owed.length > 0 && continuations.length === 1 && s.consumingRunCount === 1 && s.nativeDeliveryBound === true && work.length === 3
     && s.continuationWarnedEarlierReads === true && (targetHandled ? s.inTurnOutcomeSaved === true && s.latestOutcomeKept === true : s.finalOutcomeApplied === true);
   c.add("edited-message-consumed-once", queued.length === 2 && queued[0]?.id === s.targetId && (consumedInTurn || consumedByContinuation)
     && s.queueEmptyAfterDelivery === true && s.taskDone === true && o.runs.every(row => row.status === "succeeded") && s.initialRevisionRetained === true,
@@ -85,10 +94,10 @@ export function gradeQueueEdit(value: unknown) {
 }
 
 export const runtimeQueueControlCases = [runtimeDefinition("steering.edit-queued-message", ctx => humanQueuedRuntime(ctx), gradeQueueEdit, {
-  sourceFiles: ["chat-catalog-domains/runtime-queue-controls.ts", "chat-catalog-domains/runtime-queue.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/identity-support.ts", "chat-catalog-domains/internal-support.ts", "chat-rendered-links.ts", "chat-scenarios/steering.yaml"],
-  oracleVersion: "paperclip.chat-catalog.edit-queued-message.structural.v7",
-  authentication: "human-session", expectedRunCount: 3, minimumRunCount: 2, attemptTimeoutMs: 720_000,
-  runPolicy: { kind: "terminal-counts", terminalStatusCounts: { succeeded: 2 }, maximumTerminalStatusCounts: { succeeded: 3 } },
+  sourceFiles: ["chat-catalog-domains/runtime-queue-controls.ts", "chat-catalog-domains/runtime-queue.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/identity-support.ts", "chat-catalog-domains/internal-support.ts", "chat-catalog-domains/runtime-task-reports.ts", "chat-catalog-run-policy.ts", "user-actions.ts", "chat-rendered-links.ts", "chat-scenarios/steering.yaml"],
+  oracleVersion: "paperclip.chat-catalog.edit-queued-message.structural.v8",
+  authentication: "human-session", expectedRunCount: 5, minimumRunCount: 2, attemptTimeoutMs: 720_000,
+  runPolicy: { kind: "terminal-counts", terminalStatusCounts: { succeeded: 2 }, maximumTerminalStatusCounts: { succeeded: 5 } },
   setupPolicy: runtimeQueueCases[0]!.setupPolicy, verifySetup: runtimeQueueCases[0]!.verifySetup,
   async act(ctx, state) {
     await pollUntil({ label: "Canonical editing guidance while the real worker remains active", deadlineAt: chatCatalogNativePhaseDeadline(ctx, Date.now() + 150_000),
@@ -113,7 +122,7 @@ export const runtimeQueueControlCases = [runtimeDefinition("steering.edit-queued
       if (route.request().method() === "PATCH" && first) { first = false; arrived(); await held; }
       await route.continue();
     });
-    const concurrent = await ctx.input.page.context().newPage();
+    const concurrent = await openHeldTab(ctx.input.page);
     try {
       const saving = ctx.input.page.getByRole("button", { name: "Save queued message", exact: true }).click();
       await Promise.all([intercepted, saving]);
@@ -147,12 +156,15 @@ export const runtimeQueueControlCases = [runtimeDefinition("steering.edit-queued
     await edit(ctx.input.page, targetId, `${blueText} ${state.concurrentMarker}`);
     const pending = state.queueAfter as IssueQueuedCommentQueue;
     await writeFile((state.gate as { gate: string }).gate, "The human brief is ready. Save the current website brief as a task document, then finish this turn normally.", "utf8");
-    const consumedInTurn = settledQueue((v: { runs: Array<{ status: string }>; queue: IssueQueuedCommentQueue; task: Entity }) => v.runs.length === 2
-      && v.runs.every(row => row.status === "succeeded") && v.queue.entries.length === 0 && v.task.status === "done", 30_000);
+    state.sourceId = ctx.issue()!.id;
+    type Settling = { runs: ChatRun[]; queue: IssueQueuedCommentQueue; task: Entity };
+    const work = (v: Settling) => splitTaskReports(v.runs, { leadId: ctx.input.fixtures.agent.id, sourceId: state.sourceId, taskId: (state.task as Entity).id }).work;
+    const settled = (v: Settling, count: number) => work(v).length === count && v.runs.every(row => row.status === "succeeded") && v.queue.entries.length === 0 && v.task.status === "done";
+    const consumedInTurn = settledQueue((v: Settling) => settled(v, 2), 30_000), consumedByContinuation = settledQueue((v: Settling) => settled(v, 3), TASK_REPORT_QUIET_MS);
     const delivered = await pollUntil({ label: "Edited messages are consumed once, in the running turn or one ordinary continuation", deadlineAt: Date.now() + 300_000,
       load: async () => ({ runs: await ctx.allRuns(), queue: await queue(ctx, state), task: await ctx.input.api.get<Entity>(`/api/issues/${(state.task as Entity).id}`) }),
-      accept: v => consumedInTurn(v) || v.runs.length === 3 && v.runs.every(row => row.status === "succeeded") && v.queue.entries.length === 0 && v.task.status === "done",
-      reject: v => v.runs.length > 3 || v.runs.some(row => ["failed", "cancelled", "timed_out"].includes(row.status)) ? "The declared edited-message delivery failed or duplicated work" : undefined });
+      accept: v => { const inTurn = consumedInTurn(v), continued = consumedByContinuation(v); return inTurn || continued; },
+      reject: v => work(v).length > 3 || v.runs.some(row => ["failed", "cancelled", "timed_out"].includes(row.status)) ? "The declared edited-message delivery failed or duplicated work" : undefined });
     await expect(ctx.input.page.getByText("Queued message changed", { exact: true })).toBeVisible();
     await expect(ctx.input.page.getByRole("button", { name: "Queue as new message", exact: true })).toBeVisible(); state.dispatchedWarningVisible = true;
     state.dispatchedStatus = await probeConsumedHumanQueue(ctx, String(state.humanId), mutation, "PATCH", { queueId: pending.queueId, revision: pending.revision, body: "Late stale edit must not replace history" });

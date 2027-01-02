@@ -9,6 +9,7 @@ interface HeldLock {
 const queuesByOwner = new WeakMap<object, Map<string, Promise<void>>>();
 const heldLocks = new AsyncLocalStorage<readonly HeldLock[]>();
 const waitingTeardownsByOwner = new WeakMap<object, string[]>();
+const teardownListenersByOwner = new WeakMap<object, Set<() => void>>();
 
 function isHeld(owner: object, pluginId: string): boolean {
   return heldLocks.getStore()?.some((held) =>
@@ -61,7 +62,15 @@ export function announcePluginTeardown(owner: object, pluginId: string): () => v
   const waiting = waitingTeardownsByOwner.get(owner) ?? [];
   waitingTeardownsByOwner.set(owner, waiting);
   waiting.push(pluginId);
+  for (const listener of [...(teardownListenersByOwner.get(owner) ?? [])]) listener();
   return () => { waiting.splice(waiting.indexOf(pluginId), 1); };
+}
+
+export function onPluginTeardownAnnounced(owner: object, listener: () => void): () => void {
+  const listeners = teardownListenersByOwner.get(owner) ?? new Set();
+  teardownListenersByOwner.set(owner, listeners);
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
 }
 
 export function runDetachedWithPluginReloadLock<T>(

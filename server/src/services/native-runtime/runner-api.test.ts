@@ -231,6 +231,29 @@ describe("runner API catalog", () => {
     expect(searchRunnerApi({ query: "for an the" }).results).toEqual([]);
   });
 
+  it("leads from a connection access summary to the call that runs an action as the other agent", () => {
+    const access = "GET /api/tool-connections/{connectionId}/test-agents/{agentId}/access";
+    const testCall = "POST /api/tool-connections/{connectionId}/test-calls";
+    expect(searchRunnerApi({ query: access }).results[0]?.description).toContain(testCall);
+    for (const query of [
+      "test connection as another agent",
+      "check whether an agent can read through a tool connection",
+    ]) expect(searchRunnerApi({ query, limit: 10 }).results.map(row => row.operationId), query).toContain(testCall);
+    expect(searchRunnerApi({ query: testCall }).results[0]?.description).toContain("agentId");
+  });
+
+  it("finds the one read that lists every decision waiting on a person", () => {
+    const feed = "GET /api/companies/{companyId}/attention";
+    for (const query of [
+      "decisions waiting on a person",
+      "pending approvals and questions for the user",
+      "pending interactions approvals inbox",
+    ]) expect(searchRunnerApi({ query }).results.map(row => row.operationId), query).toContain(feed);
+    expect(searchRunnerApi({ query: "list pending interactions for issue" }).results[0]?.operationId)
+      .toBe("GET /api/issues/{id}/interactions");
+    expect(searchRunnerApi({ query: feed }).results[0]?.description).toContain("list_approvals");
+  });
+
   it("ranks natural language, explains dedicated alternatives, and supports exact lookup", () => {
     expect(
       searchRunnerApi({ query: "create project" }).results.map(
@@ -921,6 +944,14 @@ describe("runner API request boundary", () => {
       await executeRunnerApi({ operationId: optional.operationId }, context, io(request)).catch(() => undefined);
       expect(request).toHaveBeenCalledTimes(1);
     }
+  });
+  it("sends an operation that has no fields without a body and tells the model none is required", async () => {
+    const operationId = "POST /api/issues/{id}/documents/{key}/revisions/{revisionId}/restore";
+    const request = vi.fn<typeof fetch>(async () => Response.json({ ok: true }));
+    await expect(executeRunnerApi({ operationId, pathParams: { id: "issue-a", key: "plan", revisionId: "revision-a" } }, context, io(request)))
+      .resolves.toMatchObject({ ok: true });
+    expect(request.mock.calls[0]![1]?.body).toBeUndefined();
+    expect(runnerApiOperation(operationId).requestBody?.required).toBe(false);
   });
   it("keeps read-only save options off the call_api schema the model sees", () => {
     const callApi = CAPABILITY_SEMANTIC_TOOL_CATALOG.find(descriptor => descriptor.operationId === "call_api")!;

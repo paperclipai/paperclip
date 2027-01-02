@@ -1,6 +1,7 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { errorCodes, isTransientError } from "@/api/errors";
 import { useQueryView } from "@/components/QueryView";
+import { ToolbarSearch } from "@/components/ToolbarSearch";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
@@ -11,7 +12,19 @@ import { IssueRowDetailsNotice } from "../components/IssueRowDetailsNotice";
 import { lazy, Suspense, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { deriveOriginatingActor, isHeartbeatRunVisibleInMine, runFailureSummaryLine } from "@paperclipai/shared";
+import {
+  deriveOriginatingActor,
+  isHeartbeatRunVisibleInMine,
+  isToolGatewayApprovalPayload,
+  runFailureSummaryLine,
+} from "@paperclipai/shared";
+import {
+  groupInboxItemsWithToolActionBatches,
+  ToolActionApprovalBatchCard,
+  ToolActionApprovalInboxRow,
+  type InboxDisplayWorkEntry,
+  type PinnedToolActionBatch,
+} from "../components/ToolActionApprovalInbox";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "@/hooks/useSharedPolling";
 import { approvalsApi } from "../api/approvals";
 import { accessApi } from "../api/access";
@@ -110,6 +123,7 @@ import {
 } from "../components/IssueColumns";
 import { IssueFiltersPopover } from "../components/IssueFiltersPopover";
 import { InboxArchiveButton, IssueRow } from "../components/IssueRow";
+import { expiredAssignmentWarning } from "../components/ExpiredAssignmentWarning";
 import { SwipeToArchive } from "../components/SwipeToArchive";
 import { useInboxTouchedIssues } from "../hooks/useInboxTouchedIssues";
 import { useInboxMineIssues } from "../hooks/useInboxMineIssues";
@@ -408,6 +422,7 @@ export function FailedRunInboxRow({
   const issueId = readIssueIdFromRun(run);
   const issue = issueId ? issueById.get(issueId) ?? null : null;
   const interruption = issue?.interruption;
+  const retryWarning = interruption?.observedRunId === run.id ? expiredAssignmentWarning(interruption) : null;
   useSecondTick(interruption?.state === "retry_scheduled");
   const retrySeconds = Math.max(0, Math.ceil((Date.parse(interruption?.nextRetryAt ?? "") - Date.now()) / 1000));
   const displayError = isRetrying ? "Thinking"
@@ -516,6 +531,7 @@ export function FailedRunInboxRow({
           )}
         </div>
       </div>
+      {retryWarning && <p className="mt-1 text-sm">{retryWarning}</p>}
       <div className="mt-3 flex gap-2 sm:hidden">
         {retryAvailable && <Button
           type="button"
@@ -575,6 +591,49 @@ function ApprovalInboxRow({
     ACTIONABLE_APPROVAL_STATUSES.has(approval.status);
   const showUnreadSlot = unreadState !== null;
   const showUnreadDot = unreadState === "visible" || unreadState === "fading";
+
+  if (
+    approval.type === "request_board_approval" &&
+    isToolGatewayApprovalPayload(approval.payload as Record<string, unknown> | null)
+  ) {
+    const unreadSlot = showUnreadSlot ? (
+      <span className="hidden sm:inline-flex h-4 w-4 shrink-0 items-center justify-center self-center">
+        {showUnreadDot ? (
+          <button
+            type="button"
+            onClick={onMarkRead}
+            className={cn(
+              "inline-flex h-4 w-4 items-center justify-center rounded-full transition-colors",
+              uiStyle("hover:bg-blue-500/20", "hover:bg-selected"),
+            )}
+            aria-label="Mark as read"
+          >
+            <span className={cn(
+              "block h-2 w-2 rounded-full transition-opacity duration-300",
+              uiStyle("bg-blue-600 dark:bg-blue-400", "bg-interactive"),
+              unreadState === "fading" ? "opacity-0" : "opacity-100",
+            )} />
+          </button>
+        ) : (
+          <span className="inline-flex h-4 w-4" aria-hidden="true" />
+        )}
+      </span>
+    ) : null;
+
+    return (
+      <ToolActionApprovalInboxRow
+        approval={approval}
+        requesterName={requesterName}
+        onApprove={onApprove}
+        onReject={onReject}
+        isPending={isPending}
+        unreadSlot={unreadSlot}
+        archiveButton={onArchive ? <InboxArchiveButton onArchive={onArchive} disabled={archiveDisabled} /> : undefined}
+        selected={selected}
+        className={className}
+      />
+    );
+  }
 
   return (
     <div className={cn(
@@ -881,6 +940,21 @@ function StreamlinedInbox({
   const experimentalSettingsLoaded = experimentalSettings !== undefined;
   const [searchQuery, setSearchQuery] = useState("");
   const normalizedSearchQuery = searchQuery.trim();
+  const [debouncedRemoteSearchQuery, setDebouncedRemoteSearchQuery] = useState("");
+  useEffect(() => {
+    if (normalizedSearchQuery.length === 0) {
+      setDebouncedRemoteSearchQuery("");
+      return;
+    }
+    if (normalizedSearchQuery === debouncedRemoteSearchQuery) return;
+    const timeoutId = window.setTimeout(() => {
+      setDebouncedRemoteSearchQuery(normalizedSearchQuery);
+    }, 120);
+    return () => window.clearTimeout(timeoutId);
+  }, [debouncedRemoteSearchQuery, normalizedSearchQuery]);
+  const flushRemoteSearchQuery = useCallback(() => {
+    setDebouncedRemoteSearchQuery(normalizedSearchQuery);
+  }, [normalizedSearchQuery]);
   const [filterPreferences, setFilterPreferences] = useState<StreamlinedInboxViewState>(
     () => loadInboxCollectionPreferences(selectedCompanyId).viewState,
   );
@@ -1222,43 +1296,61 @@ function StreamlinedInbox({
   );
   const sourceSearchIds = useMemo(() => [...new Set([...mineIssuesRaw, ...touchedIssuesRaw].map((issue) => issue.id))].sort(), [mineIssuesRaw, touchedIssuesRaw]);
   const sourceSearchQuery = useQuery<Issue[]>({
-    queryKey: [...queryKeys.issues.list(selectedCompanyId!), "inbox-source-search", normalizedSearchQuery, sourceSearchIds],
+    queryKey: [...queryKeys.issues.list(selectedCompanyId!), "inbox-source-search", debouncedRemoteSearchQuery, sourceSearchIds],
     queryFn: async ({ signal }) => {
-      const matches: Issue[] = [];
+      const chunks: string[][] = [];
       for (let offset = 0; offset < sourceSearchIds.length; offset += 100) {
-        matches.push(...await issuesApi.listCompact(selectedCompanyId!, {
-          ids: sourceSearchIds.slice(offset, offset + 100), q: normalizedSearchQuery,
-          projection: "index", includeRoutineExecutions: true, limit: 100,
-        }, { signal }) as Issue[]);
+        chunks.push(sourceSearchIds.slice(offset, offset + 100));
       }
-      return matches;
+      const pages = await Promise.all(
+        chunks.map((ids) =>
+          issuesApi.listCompact(selectedCompanyId!, {
+            ids, q: debouncedRemoteSearchQuery,
+            projection: "index", includeRoutineExecutions: true, limit: 100,
+          }, { signal }) as Promise<Issue[]>,
+        ),
+      );
+      return pages.flat();
     },
-    enabled: !!selectedCompanyId && normalizedSearchQuery.length > 0 && sourceSearchIds.length > 0,
+    enabled: !!selectedCompanyId && debouncedRemoteSearchQuery.length > 0 && sourceSearchIds.length > 0,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery?.queryKey[1] === selectedCompanyId && debouncedRemoteSearchQuery.length > 0
+        ? previousData
+        : undefined,
   });
   const { data: sourceSearchMatches = [], isLoading: isSourceSearchLoading, error: sourceSearchError } = sourceSearchQuery;
   const sourceSearchView = useQueryView(sourceSearchQuery);
   const sourceSearchMatchIds = useMemo(() => new Set(sourceSearchMatches.map((issue) => issue.id)), [sourceSearchMatches]);
   const shouldUseIssueSearchSupplement =
     !!selectedCompanyId
-    && normalizedSearchQuery.length > 0;
+    && debouncedRemoteSearchQuery.length > 0;
   const { data: remoteIssueSearchResults = NO_ISSUES } = useQuery({
     queryKey: [
-      ...queryKeys.issues.search(selectedCompanyId!, normalizedSearchQuery, undefined, 25),
+      ...queryKeys.issues.search(selectedCompanyId!, debouncedRemoteSearchQuery, undefined, 25),
       "compact",
       "inbox-supplement",
       issueFilters.showAgentCreatedTasks,
       "live-descendant-summary",
     ],
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       issuesApi.listCompact(selectedCompanyId!, {
-        q: normalizedSearchQuery,
+        projection: "index",
+        q: debouncedRemoteSearchQuery,
         limit: 25,
         includeAgentCreatedTasks: issueFilters.showAgentCreatedTasks,
         includeParticipatedTasks: true,
         includeRoutineExecutions: true,
         includeLiveDescendantSummary: true,
-      }).then((rows) => rows as Issue[]),
+      }, { signal }).then((rows) => rows as Issue[]),
     enabled: shouldUseIssueSearchSupplement,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery?.queryKey[1] === selectedCompanyId && debouncedRemoteSearchQuery.length > 0
+        ? previousData
+        : undefined,
   });
   const liveIssueIds = useMemo(
     () => collectLiveIssueIds(liveRuns, [
@@ -1855,10 +1947,42 @@ function StreamlinedInbox({
     });
   }, [selectedCompanyId]);
 
-  // Build flat navigation list from visible rows so keyboard traversal respects collapsed groups.
+  // Keep active or errored tool-action batches pinned within their owning
+  // (companyId, groupKey) across live refetches until the batch finishes cleanly
+  // or the operator dismisses the error summary. Clear on company switch.
+  const [pinnedToolActionBatches, setPinnedToolActionBatches] = useState<
+    Record<string, PinnedToolActionBatch>
+  >({});
+  useEffect(() => {
+    setPinnedToolActionBatches((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+  }, [selectedCompanyId]);
+
+  // Memoize grouped display entries per section so keyboard nav and rendering share
+  // the exact same grouped list and batch cards receive stable prop references.
+  const displayEntriesByGroupKey = useMemo(() => {
+    const map = new Map<string, InboxDisplayWorkEntry[]>();
+    for (const group of groupedSections) {
+      map.set(
+        group.key,
+        groupInboxItemsWithToolActionBatches(group.displayItems, 0, pinnedToolActionBatches, {
+          groupKey: group.key,
+          companyId: selectedCompanyId,
+        }),
+      );
+    }
+    return map;
+  }, [groupedSections, pinnedToolActionBatches, selectedCompanyId]);
+
+  // Build flat navigation list from visible rows so keyboard traversal respects collapsed groups and batches.
   const flatNavItems = useMemo((): NavEntry[] => {
-    return buildInboxKeyboardNavEntries(groupedSections, collapsedGroupKeys, collapsedInboxParents);
-  }, [collapsedGroupKeys, collapsedInboxParents, groupedSections]);
+    return buildInboxKeyboardNavEntries(
+      groupedSections,
+      collapsedGroupKeys,
+      collapsedInboxParents,
+      pinnedToolActionBatches,
+      selectedCompanyId,
+    );
+  }, [collapsedGroupKeys, collapsedInboxParents, groupedSections, pinnedToolActionBatches, selectedCompanyId]);
   // Read the current nav list from event handlers without recreating them (and
   // without capturing a stale array), so hover can resolve the row's key.
   const flatNavItemsRef = useRef(flatNavItems);
@@ -2792,38 +2916,18 @@ function StreamlinedInbox({
             />
           </Tabs>
         )}
-        search={(
-          <div className="relative ml-auto w-full sm:w-(--sz-220px)">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              type="search"
-              placeholder={`Search ${surfaceLabel.toLowerCase()}…`}
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (shouldBlurPageSearchOnEnter({
-                  key: e.key,
-                  isComposing: e.nativeEvent.isComposing,
-                })) {
-                  e.currentTarget.blur();
-                  return;
-                }
-
-                if (shouldBlurPageSearchOnEscape({
-                  key: e.key,
-                  isComposing: e.nativeEvent.isComposing,
-                  currentValue: e.currentTarget.value,
-                })) {
-                  e.currentTarget.blur();
-                }
-              }}
-              className="h-8 w-full pl-8 text-xs"
-              data-page-search-target="true"
-            />
-          </div>
-        )}
         controls={(
           <>
+          <ToolbarSearch
+            expandable
+            query={searchQuery}
+            onQueryChange={setSearchQuery}
+            onSubmit={flushRemoteSearchQuery}
+            label={`Search ${surfaceLabel.toLowerCase()}`}
+            placeholder={`Search ${surfaceLabel.toLowerCase()}…`}
+            inputType="search"
+            pageSearchTarget
+          />
           {tab === "blocked" ? (
             <>
               <IssueFiltersPopover
@@ -3389,8 +3493,102 @@ function StreamlinedInbox({
                   }
                   if (isGroupCollapsed) return elements;
 
-                  for (let index = 0; index < group.displayItems.length; index += 1) {
-                    const item = group.displayItems[index]!;
+                  const displayEntries = displayEntriesByGroupKey.get(group.key) ?? [];
+                  for (let index = 0; index < displayEntries.length; index += 1) {
+                    const entry = displayEntries[index]!;
+                    if (entry.kind === "tool_action_batch") {
+                      const navIdx =
+                        topFlatIndex.get(`${group.key}:${getInboxWorkItemKey(entry.firstItem)}`) ?? 0;
+                      const isSelected = selectedIndex === navIdx;
+                      const currentDateGroup = taskDateGroup(entry.timestamp);
+                      const dateGroupLabel = streamlinedUiEnabled
+                        && filterPreferences.showDateGroupSeparators
+                        && groupBy === "none"
+                        ? taskDateGroupSeparator(previousDateGroup, currentDateGroup)
+                        : null;
+                      previousDateGroup = currentDateGroup;
+                      if (dateGroupLabel) {
+                        elements.push(
+                          <div
+                            key={`date-divider-${group.key}-${currentDateGroup}-${index}`}
+                            className="flex items-center gap-3 px-3 py-1.5 sm:pl-0 sm:pr-4"
+                            data-testid="inbox-date-group"
+                            role="separator"
+                            aria-label={dateGroupLabel}
+                          >
+                            <span className="h-px min-w-0 flex-1 bg-border/80" aria-hidden="true" data-date-group-rule="" />
+                            <span
+                              className={`shrink-0 text-(length:--text-nano) font-medium uppercase tracking-wider ${uiStyle("text-muted-foreground/70", "text-muted-foreground")}`}
+                              data-date-group-label=""
+                            >
+                              {dateGroupLabel}
+                            </span>
+                            <span className="h-px min-w-0 flex-1 bg-border/80" aria-hidden="true" data-date-group-rule="" />
+                          </div>,
+                        );
+                      }
+                      const firstApproval = entry.approvals[0];
+                      const pinKey = `${firstApproval?.companyId ?? selectedCompanyId ?? ""}:${group.key}:${entry.batchKey}`;
+                      elements.push(
+                        <div
+                          key={`sel-approval-batch:${group.key}:${entry.batchKey}`}
+                          data-inbox-item
+                          className="relative"
+                          onClick={() => setSelectedIndex(navIdx)}
+                          onMouseEnter={() => setSelectedIndexFromPointer(navIdx)}
+                        >
+                          <ToolActionApprovalBatchCard
+                            batch={entry}
+                            selected={isSelected}
+                            isPinned={Boolean(pinnedToolActionBatches[pinKey])}
+                            requesterName={agentName(firstApproval?.requestedByAgentId ?? null)}
+                            onApproveApproval={async (id) => {
+                              await approvalsApi.approve(id);
+                            }}
+                            onRejectApproval={async (id) => {
+                              await approvalsApi.reject(id);
+                            }}
+                            onBatchStart={(snapshot) => {
+                              const companyId = firstApproval?.companyId ?? selectedCompanyId;
+                              if (!companyId) return;
+                              const key = `${companyId}:${group.key}:${snapshot.batchKey}`;
+                              setPinnedToolActionBatches((prev) => ({
+                                ...prev,
+                                [key]: { companyId, groupKey: group.key, batch: snapshot },
+                              }));
+                            }}
+                            onBatchFinish={(batchKey, { hadErrors }) => {
+                              const companyId = firstApproval?.companyId ?? selectedCompanyId;
+                              const key = `${companyId ?? ""}:${group.key}:${batchKey}`;
+                              if (!hadErrors) {
+                                setPinnedToolActionBatches((prev) => {
+                                  if (!(key in prev)) return prev;
+                                  const next = { ...prev };
+                                  delete next[key];
+                                  return next;
+                                });
+                              }
+                              if (companyId) {
+                                queryClient.invalidateQueries({ queryKey: queryKeys.approvals.list(companyId) });
+                              }
+                            }}
+                            onDismissPinned={(batchKey) => {
+                              const companyId = firstApproval?.companyId ?? selectedCompanyId;
+                              const key = `${companyId ?? ""}:${group.key}:${batchKey}`;
+                              setPinnedToolActionBatches((prev) => {
+                                if (!(key in prev)) return prev;
+                                const next = { ...prev };
+                                delete next[key];
+                                return next;
+                              });
+                            }}
+                          />
+                        </div>,
+                      );
+                      continue;
+                    }
+
+                    const item = entry.item;
                     const navIdx = topFlatIndex.get(`${group.key}:${getInboxWorkItemKey(item)}`) ?? 0;
                     const wrapItem = (key: string, isSelected: boolean, child: ReactNode) => (
                       <div

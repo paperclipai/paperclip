@@ -14,11 +14,16 @@ import {
   type AgentApiKeyScope,
 } from "@paperclipai/shared";
 
-import { conflict, notFound, unprocessable } from "../errors.js";
+import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { inUuidArray } from "../database-id-filter.js";
+import { accessService } from "./access.js";
+import { invalidateMembershipReadCache, invalidatePermissionGrantReadCache } from "./membership-read-cache.js";
 
 import { preserveAgentInteractionPermissions } from "../lib/agent-interaction-permissions.js";
-import { normalizeAgentPermissions } from "../lib/agent-permissions.js";
+import {
+  assertHumanOnlyRecordDatabasePermissionGrant,
+  normalizeAgentPermissions,
+} from "../lib/agent-permissions.js";
 import { logActivitiesBatch } from "./activity-log.js";
 import {
   areAgentsPositivelyLowTrust,
@@ -46,6 +51,9 @@ export interface OrgAgentNode extends Record<string, unknown> {
   name: string;
   role: string;
   status: string;
+  visibility?: string;
+  privacyOwnerUserId?: string | null;
+  ownerTeamId?: string | null;
   reports: OrgAgentNode[];
 }
 
@@ -121,6 +129,8 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
             : sql<Record<string, unknown>>`case when ${agents.status} = 'terminated' then '{}'::jsonb else ${agents.runtimeConfig} end`,
           defaultEnvironmentId: agents.defaultEnvironmentId,
           ownerTeamId: agents.ownerTeamId,
+          visibility: agents.visibility,
+          privacyOwnerUserId: agents.privacyOwnerUserId,
           budgetMonthlyCents: agents.budgetMonthlyCents,
           spendMonthUtc: agents.spendMonthUtc,
           spentMonthlyCents: sql<number>`coalesce(${monthlySpend.monthlySpentCents}, 0)::double precision`,
@@ -160,7 +170,20 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
     getSkillConfigById,
     getIdentityById,
 
-    updatePermissions: async (id: string, permissions: Record<string, unknown> & { canCreateAgents: boolean }, options?: { actorAgentId?: string | null }) => {
+    updatePermissions: async (
+      id: string,
+      permissions: Record<string, unknown> & { canCreateAgents: boolean },
+      options?: {
+        actorAgentId?: string | null;
+        syncGrants?: {
+          grantedByUserId: string | null;
+          canCreateAgents?: boolean;
+          canCreateSkills?: boolean;
+          canAssignTasks?: boolean;
+          actorCanCreateSkills?: boolean;
+        };
+      },
+    ) => {
       const existing = await getById(id);
       if (!existing) return null;
       if (existing.status === "pending_approval") {
@@ -177,6 +200,20 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
         const [current] = await tx.select().from(agents).where(eq(agents.id, id)).for("update");
         if (!current) return null;
         if (current.status === "pending_approval") throw conflict("Pending approval agent permissions cannot be changed before approval");
+        assertHumanOnlyRecordDatabasePermissionGrant({
+          actorType: options?.actorAgentId ? "agent" : "board",
+          requestedPermissions: permissions,
+          savedPermissions: current.permissions,
+          role: current.role,
+        });
+        const previousPermissions = normalizeAgentPermissions(current.permissions, { role: current.role });
+        if (
+          options?.syncGrants?.canCreateSkills === true &&
+          !previousPermissions.canCreateSkills &&
+          options.syncGrants.actorCanCreateSkills === false
+        ) {
+          throw forbidden("Only an actor with skill creation authority can enable skill creation");
+        }
         const protectedPermissions = preserveAgentInteractionPermissions(current.permissions, permissions);
         const nextPermissions = normalizeAgentPermissions(
           { ...current.permissions, ...protectedPermissions },
@@ -198,6 +235,9 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
         const willBeLowTrust =
           trustResolution.kind === "low_trust_review" ||
           trustResolution.sourcePresets.agent === LOW_TRUST_REVIEW_PRESET;
+        if (!wasLowTrust && willBeLowTrust) {
+          nextPermissions.canManageRecordDatabases = false;
+        }
 
         let activeTeamIds: string[] = [];
         if (willBeLowTrust || wasLowTrust) {
@@ -353,8 +393,70 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
             });
           }
         }
+        if (saved && options?.syncGrants) {
+          const { grantedByUserId, canCreateAgents, canCreateSkills, canAssignTasks } = options.syncGrants;
+          const txAccess = accessService(tx as unknown as Db);
+          const effectiveCanAssignTasks =
+            saved.role === "ceo" || Boolean(saved.permissions?.canCreateAgents) || Boolean(canAssignTasks);
+          await txAccess.ensureMembership(saved.companyId, "agent", saved.id, "member", "active");
+          // The toggle is the visible hiring control: turning it off also removes an
+          // explicit agents:create grant that would otherwise still allow hiring.
+          if (canCreateAgents === false) {
+            await txAccess.setPrincipalPermission(saved.companyId, "agent", saved.id, "agents:create", false, null);
+          }
+          if (canCreateSkills === false) {
+            await txAccess.setPrincipalPermission(
+              saved.companyId,
+              "agent",
+              saved.id,
+              "skills:create",
+              false,
+              grantedByUserId,
+            );
+          } else if (canCreateSkills === true && !previousPermissions.canCreateSkills) {
+            await txAccess.setPrincipalPermission(
+              saved.companyId,
+              "agent",
+              saved.id,
+              "skills:create",
+              true,
+              grantedByUserId,
+            );
+          }
+          await txAccess.setPrincipalPermission(
+            saved.companyId,
+            "agent",
+            saved.id,
+            "tasks:assign",
+            effectiveCanAssignTasks,
+            grantedByUserId,
+          );
+          if (!effectiveCanAssignTasks) {
+            await txAccess.setPrincipalPermission(
+              saved.companyId,
+              "agent",
+              saved.id,
+              "tasks:assign_scope",
+              false,
+              grantedByUserId,
+            );
+          }
+        }
         return saved;
       });
+
+      if (updated && options?.syncGrants) {
+        invalidateMembershipReadCache(db, {
+          companyId: updated.companyId,
+          principalType: "agent",
+          principalId: updated.id,
+        });
+        invalidatePermissionGrantReadCache(db, {
+          companyId: updated.companyId,
+          principalType: "agent",
+          principalId: updated.id,
+        });
+      }
 
       return updated ? getById(updated.id) : null;
     },
@@ -515,6 +617,9 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
           name: member.name,
           role: member.role,
           status: member.status,
+          visibility: member.visibility,
+          privacyOwnerUserId: member.privacyOwnerUserId,
+          ownerTeamId: member.ownerTeamId,
           reports: build(member.id),
         }));
       };
@@ -574,6 +679,9 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
             name: agents.name,
             status: agents.status,
             reportsTo: agents.reportsTo,
+            visibility: agents.visibility,
+            privacyOwnerUserId: agents.privacyOwnerUserId,
+            ownerTeamId: agents.ownerTeamId,
           })
           .from(agents)
           .where(and(eq(agents.id, raw), eq(agents.companyId, companyId)))
@@ -601,7 +709,19 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
         return { agent: null, ambiguous: false } as const;
       }
 
-      const rows = await listCompanyAgentEligibilityRows(companyId);
+      const rows = await db
+        .select({
+          id: agents.id,
+          companyId: agents.companyId,
+          name: agents.name,
+          status: agents.status,
+          reportsTo: agents.reportsTo,
+          visibility: agents.visibility,
+          privacyOwnerUserId: agents.privacyOwnerUserId,
+          ownerTeamId: agents.ownerTeamId,
+        })
+        .from(agents)
+        .where(eq(agents.companyId, companyId));
       const matches = rows.filter(
         (row) => row.status !== "terminated" && (normalizeAgentUrlKey(row.name) ?? row.id) === urlKey,
       );

@@ -26,6 +26,7 @@ import {
   unprocessable,
 } from "../errors.js";
 import { logger } from "../middleware/logger.js";
+import { isCompanyStorageRouter } from "../storage/company-storage-router.js";
 import type { StorageService } from "../storage/types.js";
 import {
   COMPUTER_FILE_INSTALL_SCRIPT,
@@ -99,6 +100,7 @@ interface TransferSessionRecord {
   contentEncoding: ComputerFileUploadContentEncoding;
   overwrite: boolean;
   uploadTarget: ComputerFileUploadTarget;
+  sessionStorage: StorageService;
   createdByUserId: string | null;
   expiresAtMs: number;
   status: "pending" | "committing" | "committed" | "failed";
@@ -108,6 +110,7 @@ interface TransferSessionRecord {
 interface PendingCleanupEntry {
   companyId: string;
   objectKey: string;
+  storageService: StorageService;
   transferId?: string;
   inFlight: Promise<void> | null;
   attempts: number;
@@ -251,7 +254,7 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
     if (shuttingDown || signal?.aborted) return Promise.resolve();
     const attempt = (async () => {
       try {
-        await deps.storageService.deleteObject(entry.companyId, entry.objectKey, {
+        await entry.storageService.deleteObject(entry.companyId, entry.objectKey, {
           allVersions: true,
           ...(signal ? { signal } : {}),
         });
@@ -284,12 +287,14 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
     companyId: string,
     objectKey: string,
     transferId?: string,
+    targetStorage: StorageService = deps.storageService,
   ): PendingCleanupEntry {
     const existing = pendingCleanups.get(objectKey);
     if (existing) return existing;
     const entry: PendingCleanupEntry = {
       companyId,
       objectKey,
+      storageService: targetStorage,
       transferId,
       inFlight: null,
       attempts: 0,
@@ -305,8 +310,9 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
     objectKey: string,
     transferId?: string,
     signal?: AbortSignal,
+    targetStorage: StorageService = deps.storageService,
   ): Promise<void> {
-    const entry = enqueueStagedObjectDeletion(companyId, objectKey, transferId);
+    const entry = enqueueStagedObjectDeletion(companyId, objectKey, transferId, targetStorage);
     await startCleanupAttempt(entry, signal);
   }
 
@@ -317,6 +323,7 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
         session.companyId,
         session.objectKey,
         session.transferId,
+        session.sessionStorage,
       );
       if (!shuttingDown && !entry.inFlight && now() >= entry.nextRetryAtMs) {
         void startCleanupAttempt(entry);
@@ -574,6 +581,10 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
 
     verifyLocalDownloadGrant,
 
+    resolveTransferStorage(transferId: string): StorageService | null {
+      return sessions.get(transferId)?.sessionStorage ?? null;
+    },
+
     async createSession(input: {
       companyId: string;
       agent: { id: string; companyId: string; defaultEnvironmentId: string | null };
@@ -632,12 +643,9 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
       const expiresAtMs = now() + sessionTtlMs;
       const expiresInSeconds = Math.max(1, Math.ceil(sessionTtlMs / 1000));
 
-      const uploadTarget: ComputerFileUploadTarget = deps.storageService.presignPutObject
-        ? "s3_presigned"
-        : "local_stream";
-
       // Reserve the company's session and byte quota synchronously before awaiting
-      // S3 credential/presign work so concurrent requests cannot exceed the quota.
+      // company storage resolution or S3/Blob presign work so concurrent requests
+      // cannot exceed the quota.
       const record: TransferSessionRecord = {
         transferId,
         companyId: input.companyId,
@@ -650,7 +658,8 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
         sha256: input.body.sha256,
         contentEncoding: input.body.contentEncoding,
         overwrite: input.body.overwrite,
-        uploadTarget,
+        uploadTarget: deps.storageService.presignPutObject ? "s3_presigned" : "local_stream",
+        sessionStorage: deps.storageService,
         createdByUserId: input.createdByUserId,
         expiresAtMs,
         status: "pending",
@@ -661,10 +670,18 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
       let uploadUrl: string;
       let uploadHeaders: Record<string, string>;
       let expiresAtIso: string;
+      let uploadTarget: ComputerFileUploadTarget;
 
-      if (deps.storageService.presignPutObject) {
-        try {
-          const presigned = await deps.storageService.presignPutObject(input.companyId, objectKey, {
+      try {
+        const sessionStorage = isCompanyStorageRouter(deps.storageService)
+          ? await deps.storageService.resolveServiceForCompany(input.companyId)
+          : deps.storageService;
+        record.sessionStorage = sessionStorage;
+        uploadTarget = sessionStorage.presignPutObject ? "s3_presigned" : "local_stream";
+        record.uploadTarget = uploadTarget;
+
+        if (sessionStorage.presignPutObject) {
+          const presigned = await sessionStorage.presignPutObject(input.companyId, objectKey, {
             expiresInSeconds,
             contentType: "application/octet-stream",
             contentLength: transferSizeBytes,
@@ -673,14 +690,14 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
           uploadHeaders = presigned.headers;
           expiresAtIso = presigned.expiresAt.toISOString();
           record.expiresAtMs = presigned.expiresAt.getTime();
-        } catch (err) {
-          sessions.delete(transferId);
-          throw err;
+        } else {
+          uploadUrl = `/api/computer-transfers/${encodeURIComponent(transferId)}/content`;
+          uploadHeaders = { "content-type": "application/octet-stream" };
+          expiresAtIso = new Date(expiresAtMs).toISOString();
         }
-      } else {
-        uploadUrl = `/api/computer-transfers/${encodeURIComponent(transferId)}/content`;
-        uploadHeaders = { "content-type": "application/octet-stream" };
-        expiresAtIso = new Date(expiresAtMs).toISOString();
+      } catch (err) {
+        sessions.delete(transferId);
+        throw err;
       }
 
       notifyDeadlineChange();
@@ -754,7 +771,7 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
           throw unprocessable("Uploaded file is empty", { code: "empty_upload" });
         }
         const wireSha256 = hash.digest("hex");
-        await deps.storageService.putFile({
+        await session.sessionStorage.putFile({
           companyId: session.companyId,
           namespace: "computer-uploads",
           objectKey: session.objectKey,
@@ -800,16 +817,23 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
       }
       if (now() > session.expiresAtMs) {
         sessions.delete(input.transferId);
-        await deleteStagedObject(session.companyId, session.objectKey, session.transferId);
+        await deleteStagedObject(
+          session.companyId,
+          session.objectKey,
+          session.transferId,
+          undefined,
+          session.sessionStorage,
+        );
         throw new HttpError(410, "Upload session has expired", { code: "transfer_expired" });
       }
 
       // Claim the session synchronously before the first await so concurrent commits
       // cannot race through headObject and run delivery twice.
       session.status = "committing";
+      const sessionStorage = session.sessionStorage;
       let shouldDeleteStaged = false;
       try {
-        const head = await deps.storageService.headObject(session.companyId, session.objectKey);
+        const head = await sessionStorage.headObject(session.companyId, session.objectKey);
         if (!head.exists) {
           session.status = "pending";
           throw badRequest("Staged upload object not found; upload content before committing", {
@@ -833,8 +857,8 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
         let downloadUrl: string;
         let downloadHeaders: Record<string, string>;
 
-        if (deps.storageService.presignGetObject) {
-          const presigned = await deps.storageService.presignGetObject(
+        if (sessionStorage.presignGetObject) {
+          const presigned = await sessionStorage.presignGetObject(
             session.companyId,
             session.objectKey,
             { expiresInSeconds: PRESIGNED_GET_TTL_SECONDS },
@@ -885,7 +909,13 @@ export function createComputerFileUploadService(deps: ComputerFileUploadServiceD
         throw err;
       } finally {
         if (shouldDeleteStaged) {
-          await deleteStagedObject(session.companyId, session.objectKey, session.transferId);
+          await deleteStagedObject(
+            session.companyId,
+            session.objectKey,
+            session.transferId,
+            undefined,
+            sessionStorage,
+          );
         }
       }
     },

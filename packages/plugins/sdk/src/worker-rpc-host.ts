@@ -1,5 +1,5 @@
 import { freshWorkspaceSchema } from "./workspace-provider.js";
-import { workspaceProviderBindingSchema } from "@paperclipai/shared";
+import { workspaceProviderBindingSchema } from "@paperclipai/shared/workspace-provider";
 import { pluginWorkspaceParamsSchema, pluginWorkspacePrepareParamsSchema, parseWorkspacePrepareResult, parseWorkspaceProviderResult } from "./workspace-provider.js";
 import { environmentTaskOperationSchema, parseEnvironmentTaskResult, type PluginEnvironmentTaskParams } from "./environment-tasks.js";
 import type { AgentLifecycleRequest, AgentLifecycleResult } from "@paperclipai/shared";
@@ -773,6 +773,20 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
             secretRef,
             companyId: options.companyId,
             configPath: options.configPath,
+          });
+        },
+      },
+
+      storageBackends: {
+        async get(companyId?: string) {
+          return callHost("storageBackends.get", companyId ? { companyId } : {});
+        },
+        async prepareSnapshotTarget(input) {
+          return callHost("storageBackends.prepareSnapshotTarget", {
+            companyId: input.companyId,
+            snapshotKey: input.snapshotKey,
+            contentType: input.contentType,
+            expiresInSeconds: input.expiresInSeconds,
           });
         },
       },
@@ -1829,7 +1843,8 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
           : isMcpBrokerMethod ? mcpBrokerError
           : isTrialInferenceSensitiveMethod ? undefined
           : isInspectionAuthoritySensitiveMethod ? undefined
-          : method === "environmentAcquireLease" || method === "environmentStartInteractiveSetup" ? environmentAcquireErrorData(err)
+          : method === "environmentAcquireLease" || method === "environmentStartInteractiveSetup"
+            ? workspaceOperationErrorData(err) ?? environmentAcquireErrorData(err)
           : method === "environmentDestroyLease" ? environmentCreationCleanupErrorData(err)
           : method === "environmentSyncOut" ? environmentSyncErrorData(err)
           : method === "environmentRunnerIngressEndpoint" ? environmentRunnerIngressErrorData(err)

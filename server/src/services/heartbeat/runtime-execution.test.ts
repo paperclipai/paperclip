@@ -46,6 +46,7 @@ import { buildNativeCompletionContract } from "../native-runtime/completion-cont
 import { currentNativeControllerIdentity } from "../native-runtime/native-restart-recovery.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT } from "../../vendor/paperclip-runner/testing.js";
 import type { ControlPlanePort, NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
+import { resetTables } from "../../__tests__/helpers/reset-tables.js";
 const postResultProvider = vi.hoisted(() => ({ execute: vi.fn() }));
 vi.mock("../../vendor/paperclip-runner/index.js", async original => ({
   ...await original<typeof import("../../vendor/paperclip-runner/index.js")>(), executeNativeSession: postResultProvider.execute,
@@ -78,7 +79,7 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterAll(async () => { await db?.$client.end(); await database?.cleanup(); vi.unstubAllEnvs(); if (home) await rm(home, { recursive: true, force: true }); });
   beforeEach(async () => {
-    await db.execute(sql`truncate table companies restart identity cascade`);
+    await resetTables(db, "companies");
     vi.clearAllMocks();
     vi.mocked(executePaperclipNativeSession).mockResolvedValue({ exitCode: 0, signal: null, timedOut: false });
   });

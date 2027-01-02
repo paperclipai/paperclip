@@ -15,7 +15,7 @@ import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { logger } from "../../middleware/logger.js";
 import { getServerProcessStartedAt } from "../../server-info.js";
 import { persistActivity } from "../activity-log.js";
-import { QUEUED_RUN_NOT_DISPATCHED, readQueuedRunExecutionWindow, readUndispatchedQueuedRuns,
+import { QUEUED_RUN_NOT_DISPATCHED, dispatchableSince, readQueuedRunExecutionWindow, readUndispatchedQueuedRuns,
   type UndispatchedQueuedRunCursor } from "../queued-run-dispatch-liveness.js";
 import { currentProcessProbe, proveOwnerGone, type OwnerProof, type ProcessProbe } from "../owner-proof.js";
 import { LEGACY_OWNER_REASONS, recordVersionAttestations } from "./owner-gone-attestation.js";
@@ -686,11 +686,14 @@ async function checkQueuedRunsDispatched(db: Db, state: OwnershipReportState, no
   const violations: InvariantViolation[] = [];
   let nextDueAt: Date | null = null;
   for (const run of runs) {
-    if (run.createdAt.getTime() < cutoff) {
+    const since = dispatchableSince(run);
+    if (since < cutoff) {
       violations.push({ rule: "I7_visible_next_action", kind: "queued_run", recordId: run.runId, companyId: run.companyId,
         runId: run.runId, issueId: run.issueId, reason: QUEUED_RUN_NOT_DISPATCHED });
     } else {
-      nextDueAt ??= new Date(run.createdAt.getTime() + QUEUED_RUN_DISPATCH_GRACE_MS);
+      // Creation order is stable for paging, but pickup order can differ.
+      const due = new Date(since + QUEUED_RUN_DISPATCH_GRACE_MS);
+      if (!nextDueAt || due < nextDueAt) nextDueAt = due;
     }
   }
   if (carried && (!nextDueAt || carried < nextDueAt)) nextDueAt = carried;

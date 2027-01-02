@@ -15,12 +15,13 @@ export type WakeRecoveryAdmissionStore<ExplicitInput, ExplicitResult> = {
   readBlocker(input: WakeRecoveryReadInput): Promise<{
     blocker: AdmissionBlocker | null;
     verifiedReset: boolean;
+    hasAnyRecoveryAction?: boolean;
   }>;
   admitExplicit(input: ExplicitInput, dryRun: boolean, onBlocked: (reason: string, message: string) => void):
     Promise<ExplicitResult | null>;
 };
 
-export function createWakeRecoveryAdmission<ExplicitInput extends ExplicitContinuationIntent, ExplicitResult, Busy, Fresh, Publication>(
+export function createWakeRecoveryAdmission<ExplicitInput extends ExplicitContinuationIntent & { taskRetryRequestId?: string; failedRunId?: string | null }, ExplicitResult, Busy, Fresh, Publication>(
   store: WakeRecoveryAdmissionStore<ExplicitInput, ExplicitResult>,
   admitBusy: Busy,
   admitFresh: Fresh,
@@ -31,12 +32,19 @@ export function createWakeRecoveryAdmission<ExplicitInput extends ExplicitContin
       reconciliation?: { sourceRunId: string; actionId: string };
     },
   ) {
-    const { blocker, verifiedReset } = await store.readBlocker(input);
+    const { blocker, verifiedReset, hasAnyRecoveryAction } = await store.readBlocker(input);
     const ownsReconstruction = Boolean(input.reconciliation && blocker &&
       blocker.runId === input.reconciliation.sourceRunId && blocker.recoveryActionId === input.reconciliation.actionId);
+    const canSkipExplicitContinuationRead =
+      hasAnyRecoveryAction === false &&
+      !blocker &&
+      !input.queuedCommentInterruptId &&
+      !input.taskRetryRequestId &&
+      !input.failedRunId;
 
     return {
       blocker,
+      hasAnyRecoveryAction,
       ownsReconstruction,
       conversationResetCommentId: verifiedReset ? input.commentId : null,
       defer,
@@ -53,7 +61,9 @@ export function createWakeRecoveryAdmission<ExplicitInput extends ExplicitContin
           admitBusy,
           wait,
           async checkFreshAdmission() {
-            const explicitContinuation = await store.admitExplicit(input, false, onBlocked);
+            const explicitContinuation = canSkipExplicitContinuationRead
+              ? null
+              : await store.admitExplicit(input, false, onBlocked);
             if (!explicitContinuation && blocked() && !ownsReconstruction) return { kind: "blocked" as const, wait };
             return { kind: "allowed" as const, explicitContinuation, admitFresh, wait };
           },

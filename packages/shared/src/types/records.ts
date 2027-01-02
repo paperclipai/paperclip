@@ -1,5 +1,7 @@
 import type { IssuePriority, IssueStatus } from "../constants.js";
 import type { SourceTrustMetadata } from "../trust-policy.js";
+import type { DocumentLiveStamp, DocumentLiveTypedStamp } from "../document-live.js";
+import type { AcceptedDocumentSuggestion } from "./document-annotation.js";
 
 export const RECORD_DATABASE_MAX_PATH_SEGMENTS = 4;
 export const RECORD_DATABASE_RESERVED_ROOT_SEGMENTS = ["item"] as const;
@@ -259,6 +261,12 @@ export interface RecordDatabaseFolderNode {
   databaseCount: number;
   /** Total non-archived records summed across all databases in this folder subtree. */
   recordCount: number;
+  /** Effective access mode for this folder/namespace (explicit or inherited from an ancestor). */
+  accessMode?: RecordDatabaseAccessMode;
+  /** True when this folder has an explicit namespace access policy row. */
+  hasExplicitAccessPolicy?: boolean;
+  /** True when the current viewer can manage access for this folder/namespace. */
+  canManageAccess?: boolean;
   /** Nested child folder nodes sorted by `name`. */
   children: RecordDatabaseFolderNode[];
 }
@@ -329,6 +337,30 @@ export interface RecordHydratedRelationItem {
   redacted?: boolean;
 }
 
+export type RecordAttachmentMetadataValue = string | number | boolean | null;
+
+export interface RecordAttachmentMetadata {
+  /** Short role or kind label for this file (e.g. "voiceover", "captions", "thumbnail"). */
+  role?: string;
+  /** Human-friendly display label for this file. */
+  label?: string;
+  /** Free-form notes or description (e.g. take info, timecode range, revision note). */
+  notes?: string;
+  /** Additional custom scalar key-value attributes. */
+  [key: string]: RecordAttachmentMetadataValue | undefined;
+}
+
+export interface RecordAttachmentMetadataPatch {
+  /** Short role or kind label for this file (pass null or empty string to remove). */
+  role?: string | null;
+  /** Human-friendly display label for this file (pass null or empty string to remove). */
+  label?: string | null;
+  /** Free-form notes or description (pass null or empty string to remove). */
+  notes?: string | null;
+  /** Additional custom scalar key-value attributes (pass null or empty string to remove). */
+  [key: string]: RecordAttachmentMetadataValue | undefined;
+}
+
 export interface RecordHydratedAttachment {
   id: string;
   assetId: string;
@@ -338,6 +370,7 @@ export interface RecordHydratedAttachment {
   byteSize: number;
   mediaKind: RecordAttachmentMediaKind;
   contentPath: string;
+  metadata?: RecordAttachmentMetadata;
   createdAt: string;
 }
 
@@ -561,6 +594,46 @@ export interface RecordDatabasePermissionsResponse {
   permissions: RecordDatabasePermission[];
   effectivePermissions?: Record<RecordPermissionAction, boolean>;
   lowTrustWriteLockWarning?: RecordDatabaseLowTrustWriteLockWarning;
+  /** Nearest ancestor namespace access mode, if an explicit namespace policy exists. */
+  parentNamespaceAccessMode?: RecordDatabaseAccessMode | null;
+  /** Nearest ancestor namespace path (e.g. `"f500"`), if an explicit namespace policy exists. */
+  parentNamespacePath?: string | null;
+}
+
+export interface RecordDatabaseNamespacePermission {
+  id: string;
+  companyId: string;
+  namespaceId: string;
+  principalType: RecordPermissionPrincipalType;
+  principalId: string;
+  canRead: boolean;
+  canCreate: boolean;
+  canUpdate: boolean;
+  canDelete: boolean;
+  canManageSchema: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PutRecordDatabaseFolderPermissionsDto {
+  prefix: string;
+  accessMode?: RecordDatabaseAccessMode;
+  permissions: RecordDatabasePermissionGrantDto[];
+}
+
+export interface RecordDatabaseFolderPermissionsResponse {
+  prefix: string;
+  namespaceId: string | null;
+  accessMode: RecordDatabaseAccessMode;
+  ownerTeamId?: string | null;
+  createdByUserId?: string | null;
+  permissions: RecordDatabaseNamespacePermission[];
+  canManage: boolean;
+  /** Active databases under this namespace that inherit from it (excluding nested namespaces with their own policy). */
+  managedDatabaseCount: number;
+  /** Count of managed databases whose current accessMode or grants differ from this namespace policy. */
+  customDatabaseCount: number;
+  lowTrustWriteLockWarning?: RecordDatabaseLowTrustWriteLockWarning;
 }
 
 export interface CreateCompanyRecordDto {
@@ -631,14 +704,31 @@ export interface PutRecordDocumentBodyDto {
   body: string;
   changeSummary?: string | null;
   expectedGeneration?: number;
+  baseRevisionId?: string | null;
+  live?: DocumentLiveStamp;
+  includesLive?: DocumentLiveTypedStamp;
+  acceptedSuggestions?: AcceptedDocumentSuggestion[];
 }
 
 export interface PutRecordDocumentBodyResponse {
   record: CompanyRecordDetail;
   document: RecordDocumentSummary;
+  notice?: string;
 }
 
 export interface UploadRecordAttachmentResponse {
+  attachment: RecordHydratedAttachment;
+  record: CompanyRecordDetail;
+}
+
+export interface UpdateRecordAttachmentMetadataDto {
+  metadata: RecordAttachmentMetadataPatch;
+  merge?: boolean;
+  column?: string | null;
+  expectedGeneration?: number;
+}
+
+export interface UpdateRecordAttachmentMetadataResponse {
   attachment: RecordHydratedAttachment;
   record: CompanyRecordDetail;
 }
@@ -688,6 +778,14 @@ export type RecordChangeActorType = (typeof RECORD_CHANGE_ACTOR_TYPES)[number];
 export interface RecordChangeAttachmentRef {
   assetId: string;
   filename: string;
+  metadata?: RecordAttachmentMetadata;
+}
+
+export interface RecordChangeAttachmentUpdateRef {
+  assetId: string;
+  filename: string;
+  fromMetadata?: RecordAttachmentMetadata;
+  toMetadata?: RecordAttachmentMetadata;
 }
 
 export interface RecordChangeIssueRef {
@@ -729,6 +827,7 @@ export type RecordChangeEntryDiff =
       colName?: string | null;
       added: RecordChangeAttachmentRef[];
       removed: RecordChangeAttachmentRef[];
+      updated?: RecordChangeAttachmentUpdateRef[];
     }
   | {
       field: "issues";
@@ -742,6 +841,7 @@ export type RecordChangeEntryDiff =
       toRevisionNumber: number;
       restoredFromRevisionNumber?: number | null;
       changeSummary?: string | null;
+      contributorUserIds?: string[];
     };
 
 export interface RecordDocumentRevisionSummary {
@@ -755,6 +855,7 @@ export interface RecordDocumentRevisionSummary {
   changeSummary: string | null;
   createdByAgentId: string | null;
   createdByUserId: string | null;
+  contributorUserIds?: string[] | null;
   createdByRunId: string | null;
   createdAt: string;
   isLatest: boolean;
@@ -769,6 +870,7 @@ export interface ListRecordDocumentRevisionsResponse {
 }
 
 export interface RestoreRecordDocumentRevisionDto {
+  baseRevisionId?: string | null;
   expectedGeneration?: number;
 }
 

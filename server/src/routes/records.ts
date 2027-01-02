@@ -12,16 +12,20 @@ import {
   createRecordColumnSchema,
   createRecordDatabaseSchema,
   createRecordViewSchema,
+  getRecordDatabaseFolderPermissionsQuerySchema,
   getRecordDatabaseQuerySchema,
   linkRecordIssueSchema,
   listCompanyRecordsQuerySchema,
   listRecordDatabasesQuerySchema,
   modifyRecordRelationsSchema,
+  putRecordDatabaseFolderPermissionsSchema,
   putRecordDatabasePermissionsSchema,
   putRecordDocumentBodySchema,
   queryCompanyRecordsSchema,
+  recordAttachmentMetadataSchema,
   renameRecordDatabaseFolderSchema,
   updateCompanyRecordSchema,
+  updateRecordAttachmentMetadataSchema,
   updateRecordColumnSchema,
   updateRecordDatabaseSchema,
   updateRecordViewSchema,
@@ -53,8 +57,10 @@ import {
   resolveRecordServiceActor,
 } from "../services/index.js";
 import { RecordRequirementBlockedError } from "../services/coordination/index.js";
+import { requireDeletionApproval } from "../services/agent-deletion-approval.js";
 import { sanitizeSvgBuffer } from "./assets.js";
 import { registerRecordExportRoutes } from "./records-export.js";
+import { registerRecordDocumentReviewRoutes } from "./records-document-review.js";
 import { registerRecordHistoryRoutes } from "./records-history.js";
 import {
   assertAuthenticated,
@@ -214,7 +220,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     res.status(201).json(created);
   });
 
-  // Register BEFORE /:dbRef so "folders/rename" never matches /:dbRef
+  // Register BEFORE /:dbRef so "folders/rename" and "folders/permissions" never match /:dbRef
   router.post("/companies/:companyId/record-databases/folders/rename", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
@@ -234,6 +240,36 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       },
     );
     res.json(result);
+  });
+
+  router.get("/companies/:companyId/record-databases/folders/permissions", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const query = getRecordDatabaseFolderPermissionsQuerySchema.parse(req.query);
+    const actor = await resolveRecordActor(req, companyId);
+    res.json(await service.getFolderPermissions(companyId, query.prefix, actor));
+  });
+
+  router.put("/companies/:companyId/record-databases/folders/permissions", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const body = putRecordDatabaseFolderPermissionsSchema.parse(req.body);
+    const actor = await resolveRecordActor(req, companyId);
+    const updated = await service.putFolderPermissions(companyId, body, actor);
+    await logMutation(
+      req,
+      companyId,
+      "record_database_folder.permissions_updated",
+      "record_database_folder",
+      updated.prefix,
+      {
+        prefix: updated.prefix,
+        accessMode: updated.accessMode,
+        grantCount: updated.permissions.length,
+        managedDatabaseCount: updated.managedDatabaseCount,
+      },
+    );
+    res.json(updated);
   });
 
   router.get("/companies/:companyId/record-databases/:dbRef", async (req, res) => {
@@ -367,6 +403,10 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       const viewId = req.params.viewId as string;
       assertCompanyAccess(req, companyId);
       const actor = await resolveRecordActor(req, companyId);
+      await requireDeletionApproval(db, req.actor, async () => {
+        const view = (await service.listViews(companyId, dbRef, actor)).views.find((candidate) => candidate.id === viewId);
+        return view ? { companyId, kind: "database view", id: view.id, name: view.name, details: "The records stay. You cannot undo a delete." } : null;
+      });
       const deleted = await service.deleteView(companyId, dbRef, viewId, actor);
       await logMutation(req, companyId, "record_view.deleted", "record_view", deleted.id, {
         dbRef,
@@ -571,6 +611,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     }
   });
 
+  registerRecordDocumentReviewRoutes({ router, db, logMutation });
   registerRecordHistoryRoutes({
     router,
     db,
@@ -736,7 +777,9 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       const contentType = normalizeUploadAttachmentContentType({
         contentType: file.mimetype,
         originalFilename: file.originalname,
-        isAllowedContentType,
+        inferCommonExtensions: true,
+        isAllowedContentType: (candidate) =>
+          candidate === SVG_CONTENT_TYPE || isAllowedContentType(candidate),
       });
       if (contentType !== SVG_CONTENT_TYPE && !isAllowedContentType(contentType)) {
         throw unprocessable(`Unsupported file type: ${contentType || "unknown"}`, {
@@ -769,6 +812,27 @@ export function recordRoutes(db: Db, storage?: StorageService) {
         typeof rawBody.column === "string" && rawBody.column.trim().length > 0
           ? rawBody.column.trim()
           : null;
+      let attachmentMetadata: Record<string, string | number | boolean | null> | undefined;
+      if (rawBody.metadata !== undefined && rawBody.metadata !== "") {
+        let decodedMetadata: unknown = rawBody.metadata;
+        if (typeof rawBody.metadata === "string") {
+          try {
+            decodedMetadata = JSON.parse(rawBody.metadata);
+          } catch {
+            throw badRequest("metadata must be valid JSON", {
+              code: "invalid_attachment_metadata",
+            });
+          }
+        }
+        const parsedMetadata = recordAttachmentMetadataSchema.safeParse(decodedMetadata);
+        if (!parsedMetadata.success) {
+          throw badRequest(
+            parsedMetadata.error.issues[0]?.message ?? "Invalid attachment metadata",
+            { code: "invalid_attachment_metadata" },
+          );
+        }
+        attachmentMetadata = parsedMetadata.data;
+      }
       let expectedGeneration: number | undefined;
       if (rawBody.expectedGeneration !== undefined && rawBody.expectedGeneration !== "") {
         const parsed = Number(rawBody.expectedGeneration);
@@ -829,6 +893,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
           recordId,
           assetRow,
           columnRef,
+          metadata: attachmentMetadata,
           expectedGeneration,
           actor,
         });
@@ -855,6 +920,49 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       spoolLease.release();
     }
   });
+
+  router.patch(
+    "/companies/:companyId/records/:recordId/attachments/:attachmentId",
+    async (req, res) => {
+      const companyId = req.params.companyId as string;
+      const recordId = req.params.recordId as string;
+      const attachmentId = req.params.attachmentId as string;
+      assertCompanyAccess(req, companyId);
+
+      const body = updateRecordAttachmentMetadataSchema.parse(req.body);
+      const actor = await resolveRecordActor(req, companyId);
+      try {
+        const result = await service.updateAttachmentMetadata({
+          companyId,
+          recordId,
+          attachmentRef: attachmentId,
+          columnRef: body.column ?? null,
+          metadata: body.metadata,
+          merge: body.merge ?? false,
+          expectedGeneration: body.expectedGeneration,
+          actor,
+        });
+        await logMutation(
+          req,
+          companyId,
+          "record.attachment_metadata_updated",
+          "record",
+          result.record.id,
+          {
+            databaseId: result.record.databaseId,
+            databasePath: result.record.databasePath,
+            attachmentId: result.attachment.id,
+            assetId: result.attachment.assetId,
+            columnId: result.attachment.columnId,
+          },
+        );
+        res.json(result);
+      } catch (err) {
+        if (respondDomainError(res, err)) return;
+        throw err;
+      }
+    },
+  );
 
   router.delete(
     "/companies/:companyId/records/:recordId/attachments/:assetId",

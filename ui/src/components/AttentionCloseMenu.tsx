@@ -58,7 +58,7 @@ export interface AttentionCloseMenuProps {
   currentUserId: string | null | undefined;
   userLabelMap?: ReadonlyMap<string, string> | null;
   userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
-  onWithdraw?: (item: AttentionItem, reason: string) => void;
+  onWithdraw?: (item: AttentionItem) => void;
   onArchive?: (item: AttentionItem) => void;
   onSnooze?: (item: AttentionItem, until: string) => void;
   onTransfer?: (item: AttentionItem, userId: string) => void;
@@ -92,7 +92,6 @@ export function AttentionCloseMenu({
   busy = false,
   className,
 }: AttentionCloseMenuProps) {
-  const [withdrawOpen, setWithdrawOpen] = useState(false);
   const [transferTo, setTransferTo] = useState<{ userId: string; label: string } | null>(null);
   const otherUserId = attentionOtherAudienceUserId(item, currentUserId);
   const otherName = otherUserId ? attentionUserLabel(otherUserId, userLabelMap) : null;
@@ -132,7 +131,7 @@ export function AttentionCloseMenu({
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
           {canWithdraw && (
-            <DropdownMenuItem onSelect={() => setWithdrawOpen(true)} data-attention-close-mode="withdraw">
+            <DropdownMenuItem onSelect={() => onWithdraw?.(item)} data-attention-close-mode="withdraw">
               <Ban className="h-4 w-4" />
               Withdraw request
             </DropdownMenuItem>
@@ -191,19 +190,6 @@ export function AttentionCloseMenu({
         </DropdownMenuContent>
       </DropdownMenu>
 
-      {canWithdraw && (
-        <WithdrawRequestDialog
-          open={withdrawOpen}
-          onOpenChange={setWithdrawOpen}
-          title={item.subject.title}
-          otherName={otherName}
-          onConfirm={(reason) => {
-            setWithdrawOpen(false);
-            onWithdraw?.(item, reason);
-          }}
-        />
-      )}
-
       {transferTo && otherName && (
         <Dialog open onOpenChange={(open) => { if (!open) setTransferTo(null); }}>
           <DialogContent showCloseButton={false} onClick={(event) => event.stopPropagation()}>
@@ -229,53 +215,6 @@ export function AttentionCloseMenu({
         </Dialog>
       )}
     </>
-  );
-}
-
-/**
- * Withdraw closes the request for everyone and is never an approval. It cannot
- * be undone, so it always confirms; a card for a different person also says
- * "This is for @x. Withdraw anyway?" (PAP-749 plan §2, special conditions).
- */
-function WithdrawRequestDialog({
-  open,
-  onOpenChange,
-  title,
-  otherName,
-  onConfirm,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  title: string | null;
-  otherName: string | null;
-  onConfirm: (reason: string) => void;
-}) {
-  const [reason, setReason] = useState("");
-  return (
-    <Dialog open={open} onOpenChange={(next) => { if (!next) setReason(""); onOpenChange(next); }}>
-      <DialogContent showCloseButton={false} onClick={(event) => event.stopPropagation()} data-attention-withdraw-dialog>
-        <DialogHeader>
-          <DialogTitle>{otherName ? attentionForOtherText(otherName, "withdraw") : "Withdraw this request?"}</DialogTitle>
-          <DialogDescription>
-            {title ? <><span className="font-medium text-foreground">{title}</span>{" — "}</> : null}
-            This closes the request for everyone and tells the agent it is out of date. It is not an approval. You cannot undo it.
-          </DialogDescription>
-        </DialogHeader>
-        <Textarea
-          value={reason}
-          onChange={(event) => setReason(event.target.value)}
-          placeholder="Why is it out of date? (optional, shown in history and to the agent)"
-          aria-label="Reason for withdrawing"
-          className="min-h-16 text-sm"
-        />
-        <DialogFooter className="sm:justify-between">
-          <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>
-          <Button type="button" variant="destructive" onClick={() => { onConfirm(reason); setReason(""); }}>
-            Withdraw request
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
   );
 }
 

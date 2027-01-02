@@ -126,7 +126,7 @@ describe("on-demand activation recovery and the per-plugin reload lock", () => {
       status: "error",
       lastError: `${PLUGIN_ACTIVATION_TIMEOUT_ERROR_PREFIX} after 2 retries`,
     });
-    expect(accepted).toBe(true);
+    expect(accepted).toBe("in_flight");
     await expect(runWithPluginReloadLock(manager, "another-plugin", async () => "ran")).resolves.toBe("ran");
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(registryMock.updateStatusIf).not.toHaveBeenCalled();

@@ -6,6 +6,7 @@ import {
   documentAnnotationThreads,
   documents,
   issueDocuments,
+  records,
   routineDocuments,
 } from "@paperclipai/db";
 import {
@@ -16,6 +17,7 @@ import {
   type DocumentAnnotationThread,
 } from "@paperclipai/shared";
 import { notFound } from "../errors.js";
+import { attachDocumentQuestions } from "./document-questions.js";
 
 export type ReactionViewer = { actorType: "agent" | "user"; actorId: string } | null | undefined;
 export type ListThreadOptions = {
@@ -26,8 +28,9 @@ export type ListThreadOptions = {
 
 const t = documentAnnotationThreads;
 export const threadSelect = {
-  id: t.id, companyId: t.companyId, issueId: t.issueId, routineId: t.routineId,
+  id: t.id, companyId: t.companyId, issueId: t.issueId, routineId: t.routineId, recordId: t.recordId,
   documentId: t.documentId, documentKey: t.documentKey, status: t.status,
+  kind: t.kind, suggestion: t.suggestion, suggestionOutcome: t.suggestionOutcome,
   anchorState: t.anchorState, anchorConfidence: t.anchorConfidence,
   originalRevisionId: t.originalRevisionId, originalRevisionNumber: t.originalRevisionNumber,
   currentRevisionId: t.currentRevisionId, currentRevisionNumber: t.currentRevisionNumber,
@@ -43,9 +46,10 @@ export const threadSelect = {
 const c = documentAnnotationComments;
 export const commentSelect = {
   id: c.id, companyId: c.companyId, threadId: c.threadId, issueId: c.issueId,
-  routineId: c.routineId, documentId: c.documentId, body: c.body,
+  routineId: c.routineId, recordId: c.recordId, documentId: c.documentId, body: c.body,
   authorType: c.authorType, authorAgentId: c.authorAgentId, authorUserId: c.authorUserId,
   createdByRunId: c.createdByRunId, issueCommentId: c.issueCommentId,
+  askedAgentId: c.askedAgentId, chatCommentId: c.chatCommentId, answerCommentId: c.answerCommentId,
   createdAt: c.createdAt, updatedAt: c.updatedAt,
 };
 
@@ -72,7 +76,8 @@ type ThreadListRow = {
 };
 type DocumentLinkSpec =
   | { kind: "issue"; issueId: string; key: string }
-  | { kind: "routine"; routineId: string; key: string };
+  | { kind: "routine"; routineId: string; key: string }
+  | { kind: "record"; recordId: string };
 
 function commentReactionRowsExpr() {
   const r = documentAnnotationCommentReactions;
@@ -200,14 +205,14 @@ async function listThreadsForDocumentLink(
   options: ListThreadOptions,
 ) {
   const statusFilter = options.status && options.status !== "all" ? [eq(t.status, options.status)] : [];
-  const docTable = link.kind === "issue" ? issueDocuments : routineDocuments;
+  const docTable = link.kind === "issue" ? issueDocuments : link.kind === "routine" ? routineDocuments : records;
   const docLinkJoin = and(eq(docTable.documentId, documents.id), eq(docTable.companyId, documents.companyId));
-  const threadJoin = link.kind === "issue"
-    ? and(eq(t.companyId, documents.companyId), eq(t.issueId, issueDocuments.issueId), eq(t.documentId, documents.id), ...statusFilter)
-    : and(eq(t.companyId, documents.companyId), eq(t.routineId, routineDocuments.routineId), eq(t.documentId, documents.id), ...statusFilter);
-  const whereClause = link.kind === "issue"
-    ? and(eq(issueDocuments.issueId, link.issueId), eq(issueDocuments.key, link.key))
-    : and(eq(routineDocuments.routineId, link.routineId), eq(routineDocuments.key, link.key));
+  const [threadOwner, whereClause] = link.kind === "issue"
+    ? [eq(t.issueId, issueDocuments.issueId), and(eq(issueDocuments.issueId, link.issueId), eq(issueDocuments.key, link.key))]
+    : link.kind === "routine"
+      ? [eq(t.routineId, routineDocuments.routineId), and(eq(routineDocuments.routineId, link.routineId), eq(routineDocuments.key, link.key))]
+      : [eq(t.recordId, records.id), eq(records.id, link.recordId)];
+  const threadJoin = and(eq(t.companyId, documents.companyId), threadOwner, eq(t.documentId, documents.id), ...statusFilter);
 
   const rows = (await db
     .select(
@@ -225,9 +230,9 @@ async function listThreadsForDocumentLink(
   if (!options.includeComments) {
     return rows.flatMap((row) => (row.thread?.id ? [row.thread] : []));
   }
-  return rows.flatMap((row) =>
+  return attachDocumentQuestions(db, rows[0]!.thread?.companyId, rows.flatMap((row) =>
     row.thread?.id ? [{ ...row.thread, comments: mapAggregatedComments(row.commentRows, options.viewer) }] : [],
-  );
+  ));
 }
 
 export async function listThreadsForIssueDocumentRead(
@@ -248,6 +253,22 @@ export async function listThreadsForRoutineDocumentRead(
   return listThreadsForDocumentLink(db, { kind: "routine", routineId, key }, options);
 }
 
+export async function listThreadsForRecordDocumentRead(db: Db, recordId: string, options: ListThreadOptions = {}) {
+  return listThreadsForDocumentLink(db, { kind: "record", recordId }, options);
+}
+
+export async function findRecordThread(dbOrTx: any, recordId: string, threadId: string): Promise<DocumentAnnotationThread | null> {
+  const [thread] = await dbOrTx.select(threadSelect).from(t).where(and(eq(t.id, threadId), eq(t.recordId, recordId))).limit(1);
+  return thread ?? null;
+}
+
+export async function getThreadForRecordDocumentRead(db: Db, recordId: string, threadId: string, viewer?: ReactionViewer) {
+  const thread = await findRecordThread(db, recordId, threadId);
+  if (!thread) return null;
+  const comments = await loadCommentsWithReactionsForThreads(db, [thread.id], thread.companyId, viewer);
+  return (await attachDocumentQuestions(db, thread.companyId, [{ ...thread, comments }]))[0]!;
+}
+
 export async function getThreadForIssueDocumentRead(
   db: Db,
   issueId: string,
@@ -261,7 +282,8 @@ export async function getThreadForIssueDocumentRead(
     .where(and(eq(t.id, threadId), eq(t.issueId, issueId), eq(t.documentKey, key)))
     .limit(1);
   if (!row) return null;
-  return { ...row.thread, comments: mapAggregatedComments(row.commentRows, viewer) };
+  const thread = { ...row.thread, comments: mapAggregatedComments(row.commentRows, viewer) };
+  return (await attachDocumentQuestions(db, thread.companyId, [thread]))[0]!;
 }
 
 export async function getThreadForRoutineDocumentRead(

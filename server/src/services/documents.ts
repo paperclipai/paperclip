@@ -6,13 +6,15 @@ import type { Db } from "@paperclipai/db";
 import { documentRevisions, documents, heartbeatRuns, issueDocuments, issues, teams } from "@paperclipai/db";
 import type { AuthorizationActor } from "./authorization.js";
 import { getActorTeamIds } from "./authorization-read-scope.js";
-import { authorizeAndAuditTeamBreakGlass } from "./team-break-glass.js";
 import { ISSUE_DOCUMENT_BATCH_MAX_IDS, isSystemIssueDocumentKey, isUuidLike, issueDocumentKeySchema } from "@paperclipai/shared";
 import { conflict, notFound, payloadTooLarge, unprocessable } from "../errors.js";
 import { isUniqueViolation } from "../db-errors.js";
 import { insertRowsInChunks } from "./batch-insert.js";
 import type { ImportIssueDocumentRow } from "./import-write-types.js";
 import { emitPlanCreatedAfterCommit } from "./product-telemetry.js";
+import type { DocumentLiveStamp, DocumentLiveTypedStamp } from "@paperclipai/shared/document-live";
+import { documentLiveRooms } from "./document-live-rooms.js";
+import { mergeIntoOpenDocument } from "./document-merge.js";
 import { reconstructDocumentRevisionBodiesInTx } from "./document-revision-delta.js";
 
 // Stay below download_artifact's 10 MiB limit, including JSON escaping and metadata.
@@ -43,6 +45,8 @@ async function resolveVerifiedRunId(
 async function lockDocumentRevisionHead(tx: Pick<Db, "select">, documentId: string) {
   return tx
     .select({
+      title: documents.title,
+      latestBody: documents.latestBody,
       latestRevisionId: documents.latestRevisionId,
       latestRevisionNumber: documents.latestRevisionNumber,
       lockedAt: documents.lockedAt,
@@ -328,6 +332,7 @@ export function documentService(db: Db) {
         storageMode: documentRevisions.storageMode, baseRevisionNumber: documentRevisions.baseRevisionNumber,
         changeSummary: documentRevisions.changeSummary,
         createdByAgentId: documentRevisions.createdByAgentId, createdByUserId: documentRevisions.createdByUserId,
+        contributorUserIds: documentRevisions.contributorUserIds,
         createdByRunId: documentRevisions.createdByRunId, createdAt: documentRevisions.createdAt,
         latestRevisionId: documents.latestRevisionId, latestRevisionNumber: documents.latestRevisionNumber,
         sourceTrust: documents.sourceTrust,
@@ -359,6 +364,7 @@ export function documentService(db: Db) {
           changeSummary: documentRevisions.changeSummary,
           createdByAgentId: documentRevisions.createdByAgentId,
           createdByUserId: documentRevisions.createdByUserId,
+          contributorUserIds: documentRevisions.contributorUserIds,
           createdByRunId: documentRevisions.createdByRunId,
           createdAt: documentRevisions.createdAt,
           sourceTrust: documents.sourceTrust,
@@ -392,10 +398,15 @@ export function documentService(db: Db) {
       baseRevisionId?: string | null;
       createdByAgentId?: string | null;
       createdByUserId?: string | null;
+      contributorUserIds?: string[];
       createdByRunId?: string | null;
       sourceTrust?: typeof documents.$inferInsert.sourceTrust;
       lockedDocumentStrategy?: "conflict" | "create_new_document";
+      mergesIntoOpenDocument?: boolean;
+      live?: DocumentLiveStamp;
+      includesLive?: DocumentLiveTypedStamp;
       beforeLockedWrite?: (tx: Db) => Promise<void>;
+      beforeRevisionWrite?: (tx: Db, documentId: string) => Promise<void>;
     }, options: { initialTaskCreation?: boolean } = {}) => {
       const key = normalizeDocumentKey(input.key);
       const issue = await db
@@ -578,12 +589,24 @@ export function documentService(db: Db) {
                 currentRevisionId: existing.latestRevisionId,
               });
             }
-            if (input.baseRevisionId !== existing.latestRevisionId) {
+            const isStale = input.baseRevisionId !== existing.latestRevisionId;
+            const followsLiveSave = isStale
+              && documentLiveRooms.includesRevision(issue.companyId, existing.id, input.includesLive, existing.latestRevisionId);
+            const merged = isStale && input.mergesIntoOpenDocument
+              ? await mergeIntoOpenDocument(
+                tx as unknown as Db,
+                { companyId: issue.companyId, id: existing.id, title: existing.title, body: existing.latestBody },
+                { baseRevisionId: input.baseRevisionId, title: input.title ?? null, body: input.body },
+              )
+              : null;
+            if (isStale && !merged && !followsLiveSave) {
               throw conflict("Document was updated by someone else", {
                 currentRevisionId: existing.latestRevisionId,
               });
             }
 
+            const { title, body } = merged ?? { title: followsLiveSave ? existing.title : input.title ?? null, body: input.body };
+            await input.beforeRevisionWrite?.(tx as unknown as Db, existing.id);
             await notifyIssueGraphRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
             const nextRevisionNumber = existing.latestRevisionNumber + 1;
             const [revision] = await tx
@@ -592,23 +615,31 @@ export function documentService(db: Db) {
                 companyId: issue.companyId,
                 documentId: existing.id,
                 revisionNumber: nextRevisionNumber,
-                title: input.title ?? null,
+                title,
                 format: input.format,
-                body: input.body,
+                body,
                 changeSummary: input.changeSummary ?? null,
                 createdByAgentId: input.createdByAgentId ?? null,
                 createdByUserId: input.createdByUserId ?? null,
+                contributorUserIds: input.contributorUserIds?.length ? input.contributorUserIds : null,
                 createdByRunId,
                 createdAt: now,
               })
               .returning();
+            if (input.live) documentLiveRooms.noteSave({ companyId: issue.companyId, documentId: existing.id, stamp: input.live }, revision.id);
+            else if (input.includesLive && input.createdByUserId) {
+              documentLiveRooms.noteTypedSave(
+                { stamp: input.includesLive, userId: input.createdByUserId },
+                revision.id,
+              );
+            }
 
             await tx
               .update(documents)
               .set({
-                title: input.title ?? null,
+                title,
                 format: input.format,
-                latestBody: input.body,
+                latestBody: body,
                 latestRevisionId: revision.id,
                 latestRevisionNumber: nextRevisionNumber,
                 updatedByAgentId: input.createdByAgentId ?? null,
@@ -626,11 +657,12 @@ export function documentService(db: Db) {
             const { latestBody: _previousBody, ...existingMetadata } = existing;
             return {
               created: false as const,
+              hasMergedEdits: merged !== null,
               document: {
                 ...existingMetadata,
-                title: input.title ?? null,
+                title,
                 format: input.format,
-                body: input.body,
+                body,
                 latestRevisionId: revision.id,
                 latestRevisionNumber: nextRevisionNumber,
                 updatedByAgentId: input.createdByAgentId ?? null,
@@ -1114,14 +1146,9 @@ export function documentService(db: Db) {
       companyId: string,
       doc: Pick<typeof documents.$inferSelect, "id" | "visibility" | "ownerTeamId">,
       actor?: AuthorizationActor,
-      opts?: { breakGlass?: boolean },
     ): Promise<boolean> => {
       if (!actor || doc.visibility !== "private") return true;
-      if (
-        actor.type === "board" &&
-        (actor.source === "local_implicit" ||
-          (!actor.ignoreInstanceAdmin && Boolean(actor.isInstanceAdmin)))
-      ) {
+      if (actor.type === "board" && actor.source === "local_implicit") {
         return true;
       }
       if (doc.ownerTeamId) {
@@ -1147,16 +1174,6 @@ export function documentService(db: Db) {
           const userTeams = await getActorTeamIds(db, companyId, "user", actor.userId);
           if (userTeams.includes(doc.ownerTeamId)) return true;
         }
-      }
-      if (opts?.breakGlass === true) {
-        await authorizeAndAuditTeamBreakGlass(db, {
-          companyId,
-          teamId: doc.ownerTeamId ?? null,
-          actor,
-          resourceType: "document",
-          resourceId: doc.id,
-        });
-        return true;
       }
       return false;
     },
@@ -1216,7 +1233,6 @@ export function documentService(db: Db) {
       companyId: string,
       documentId: string,
       actor?: AuthorizationActor,
-      opts?: { breakGlass?: boolean },
     ) => {
       const [doc] = await db
         .select()
@@ -1225,7 +1241,7 @@ export function documentService(db: Db) {
         .limit(1);
       if (!doc) return null;
       const svc = documentService(db);
-      if (!(await svc.canActorReadStandaloneDocument(companyId, doc, actor, opts))) {
+      if (!(await svc.canActorReadStandaloneDocument(companyId, doc, actor))) {
         return null;
       }
       return doc;
@@ -1234,7 +1250,6 @@ export function documentService(db: Db) {
     listStandaloneDocuments: async (
       companyId: string,
       actor?: AuthorizationActor,
-      opts?: { breakGlass?: boolean },
     ) => {
       const rows = await db
         .select()
@@ -1250,7 +1265,7 @@ export function documentService(db: Db) {
       const svc = documentService(db);
       const visible: Array<typeof documents.$inferSelect> = [];
       for (const row of rows) {
-        if (await svc.canActorReadStandaloneDocument(companyId, row, actor, opts)) {
+        if (await svc.canActorReadStandaloneDocument(companyId, row, actor)) {
           visible.push(row);
         }
       }

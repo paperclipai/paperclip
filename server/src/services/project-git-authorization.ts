@@ -27,6 +27,7 @@ import { persistActivity, publishActivity } from "./activity-log.js";
 import { secretService } from "./secrets.js";
 import { assertTaskWorkspaceExecutionAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
+import { areAgentsPositivelyLowTrust } from "./low-trust-privacy.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { isCurrentCloudOwnerInstanceAdmin, loadCurrentCloudOwnerAuthority, type CurrentCloudOwnerAuthority } from "./cloud-tenant-authority.js";
 
@@ -365,8 +366,21 @@ export function projectGitAuthorizationService(db: Db) {
               runId: scope.runId,
               agentId: scope.agentId,
             });
-        if (result.status !== "available") throw forbidden(result.reason ?? "Run GitHub authorization unavailable");
-        return transientGitToken(result.env.PAPERCLIP_GIT_TOKEN);
+        if (result.status === "available") {
+          return transientGitToken(result.env.PAPERCLIP_GIT_TOKEN);
+        }
+        const isLowTrustAgent =
+          (await areAgentsPositivelyLowTrust(db, input.companyId, [scope.agentId])).get(scope.agentId) === true;
+        const canFallbackToProjectGrant =
+          scope.operation === "prepare" &&
+          !isLowTrustAgent &&
+          Boolean(row.gitAuthorizationGrantId) &&
+          Boolean(row.gitAuthorizedByUserId) &&
+          run.responsibleUserId === row.gitAuthorizedByUserId &&
+          !result.reason?.toLowerCase().includes("low-trust");
+        if (!canFallbackToProjectGrant) {
+          throw forbidden(result.reason ?? "Run GitHub authorization unavailable");
+        }
       }
       if (!isPrivate) return null;
       if (!row.gitAuthorizationGrantId)

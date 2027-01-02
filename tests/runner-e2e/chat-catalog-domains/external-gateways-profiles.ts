@@ -1,3 +1,4 @@
+import { conversationComposer } from "../chat-task-navigation.js";
 import { chatCatalogOriginalPhaseDeadline } from "../chat-catalog-contract.js";
 import { expect } from "@playwright/test";
 import { definition, externalObservation, observeExternal, root, checks } from "./external-support.js";
@@ -74,7 +75,7 @@ export const gatewayExternalCases = [definition("gateways-profiles.create-gatewa
       await expect(dialog).not.toBeVisible(); state.humanCreated = true;
     }
     await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" });
-    await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+    await expect(conversationComposer(ctx.input.page)).toBeVisible();
   },
   async observe(ctx, state) {
     const gateways = await ctx.input.api.get<{ gateways: SavedGateway[] }>(`${root(ctx)}/tools/gateways`);

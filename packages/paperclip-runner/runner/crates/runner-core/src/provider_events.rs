@@ -2820,10 +2820,14 @@ fn normalize_acpx_tool_call(
     let raw_title = detail_text("toolName").unwrap_or_else(|| string(payload.get("title")).trim());
     let mcp = acpx_mcp_tool_identity(raw_title);
     let name = bounded_text(mcp.map_or(raw_title, |(_, name)| name), 240);
-    let output = match payload.get("rawOutput").or_else(|| payload.get("output")) {
+    let output = match payload
+        .get("rawOutput")
+        .filter(|value| !value.is_null())
+        .or_else(|| payload.get("output"))
+    {
+        None | Some(Value::Null) => String::new(),
         Some(Value::String(value)) => value.clone(),
         Some(value) => serde_json::to_string(value).unwrap_or_default(),
-        None => String::new(),
     };
     let mut normalized = json!({
         "schema": "paperclip.tool.execution.v1",

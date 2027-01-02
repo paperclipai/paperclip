@@ -74,6 +74,8 @@ const HIGH_PRIORITY_CORE_TOOL_NAMES = new Set<string>([
   "get_identity",
   "report_progress",
   "comment_on_task",
+  "react_to_message",
+  "set_chat_updates",
   "read_current_wake_comments",
   "paperclip_search_assigned_tools",
   "search_assigned_tools",

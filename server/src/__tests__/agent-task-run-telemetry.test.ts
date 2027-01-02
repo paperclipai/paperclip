@@ -1,3 +1,4 @@
+import { captureRunSpans } from "./helpers/capture-run-spans.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, createDb, heartbeatRuns, issues, type Db } from "@paperclipai/db";
@@ -6,6 +7,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { scopedTelemetryCompanyId, scopedTelemetryPerson, scopedTelemetryRunId } from "../telemetry-company-scope.js";
 import {
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
@@ -62,12 +64,14 @@ const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : 
 describeEmbeddedPostgres("emitAgentTaskRun", () => {
   let db!: ReturnType<typeof createDb>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+  let meter!: ReturnType<typeof meterDatabaseStatements>;
   let companyId!: string;
   let agentId!: string;
 
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-agent-task-run-telemetry-");
     db = createDb(tempDb.connectionString);
+    meter = meterDatabaseStatements(db, tempDb.connectionString);
   }, 20_000);
 
   afterEach(async () => {
@@ -79,6 +83,7 @@ describeEmbeddedPostgres("emitAgentTaskRun", () => {
   });
 
   afterAll(async () => {
+    meter?.uninstall();
     await tempDb?.cleanup();
   });
 
@@ -108,6 +113,22 @@ describeEmbeddedPostgres("emitAgentTaskRun", () => {
     });
     return { companyId, agentId };
   }
+
+  it("keeps one root through a terminal repair and closes a pending retry", async () => {
+    await seedCompanyAndAgent();
+    const spans = captureRunSpans();
+    const [failed] = await db.insert(heartbeatRuns).values({
+      companyId, agentId, status: "failed", runtimeMode: "native", nativePhase: "terminal_failure",
+      createdAt: new Date(1000), finishedAt: new Date(2000),
+    }).returning();
+    await emitAgentTaskRun(db, failed);
+    await emitAgentTaskRun(db, { ...failed, status: "succeeded" }, failed);
+    await emitAgentTaskRun(db, { ...failed, id: randomUUID(), status: "succeeded" },
+      { ...failed, nativePhase: "retryable_failure" });
+    expect(spans().filter(span => span.name === "Process task run")
+      .map(span => span.attributes["paperclip.task.run.outcome"])).toEqual(["failed", "succeeded"]);
+    expect(mockTrackAgentTaskRun).toHaveBeenCalledTimes(3);
+  });
 
   it("emits one agent.task_run event for each of the five terminal states", async () => {
     await seedCompanyAndAgent();
@@ -525,6 +546,62 @@ describeEmbeddedPostgres("emitAgentTaskRun", () => {
     expect(JSON.stringify(sent)).not.toContain("secret detail");
   });
 
+  it("preserves git-auth connectionFailure in emitAgentTaskRunById narrow projection without loading large payloads", async () => {
+    await seedCompanyAndAgent();
+    const largeStdout = randomBytes(128 * 1024).toString("base64");
+    const [gitAuthFailed] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId,
+      status: "failed",
+      errorCode: "workspace_validation_failed",
+      resultJson: {
+        stdout: largeStdout,
+        connectionFailure: {
+          schemaVersion: 1,
+          provider: "git",
+          operation: "clone",
+          reason: "authentication_failed",
+        },
+      },
+    }).returning();
+    const [otherValidationFailed] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId,
+      status: "failed",
+      errorCode: "workspace_validation_failed",
+      resultJson: {
+        stdout: largeStdout,
+        connectionFailure: {
+          schemaVersion: 1,
+          provider: "git",
+          operation: "clone",
+          reason: "remote_unavailable",
+        },
+      },
+    }).returning();
+
+    await emitAgentTaskRun(db, gitAuthFailed);
+    const expectedGitAuthCall = mockTrackAgentTaskRun.mock.calls[0];
+    expect(expectedGitAuthCall?.[1].failureCause).toBe("missing_access");
+    mockTrackAgentTaskRun.mockClear();
+
+    const before = meter.read();
+    await emitAgentTaskRunById(db, { companyId, runId: gitAuthFailed.id });
+    const after = meter.read();
+    expect(mockTrackAgentTaskRun).toHaveBeenCalledExactlyOnceWith(...expectedGitAuthCall!);
+    expect(after.statements - before.statements).toBeGreaterThan(0);
+    expect(after.bytesReceived - before.bytesReceived).toBeGreaterThan(0);
+    expect(after.bytesReceived - before.bytesReceived).toBeLessThan(8 * 1024);
+
+    mockTrackAgentTaskRun.mockClear();
+    await emitAgentTaskRun(db, otherValidationFailed);
+    await emitAgentTaskRunById(db, { companyId, runId: otherValidationFailed.id });
+    expect(mockTrackAgentTaskRun.mock.calls.map((call) => call[1].failureCause)).toEqual([
+      "platform_error",
+      "platform_error",
+    ]);
+  });
+
   it("emits agent.task_completed in company and person scope with underlying runner harness adapterType", async () => {
     await seedCompanyAndAgent({
       adapterType: "paperclip_runner",
@@ -708,6 +785,7 @@ describe("agentRunFailureCause", () => {
     [{ errorCode: "provider_request_timeout", providerFailureCategory: null }, "provider_error"],
     [{ errorCode: "provider_request_protocol_error", providerFailureCategory: null }, "provider_error"],
     [{ errorCode: "provider_frame_too_large", providerFailureCategory: null }, "provider_error"],
+    [{ errorCode: "provider_input_limit_exceeded", providerFailureCategory: null }, "provider_error"],
     [{ errorCode: "provider_session_open_timeout", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "workspace_worktree_requires_project", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "workspace_verification_cleanup_pending", providerFailureCategory: null }, "platform_error"],
@@ -719,6 +797,19 @@ describe("agentRunFailureCause", () => {
     [{ errorCode: "reviewed_chat_execution_binding_not_ready", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "chat_control_recovery_proof_unresolved", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "agent_interaction_denied", providerFailureCategory: null }, "missing_access"],
+    [{ errorCode: "low_trust_boundary_mismatch", providerFailureCategory: null }, "missing_access"],
+    [{ errorCode: "missing_low_trust_boundary_scope", providerFailureCategory: null }, "missing_access"],
+    [{ errorCode: "low_trust_isolation_unavailable", providerFailureCategory: null }, "missing_access"],
+    [{ errorCode: "low_trust_requires_isolated_workspace", providerFailureCategory: null }, "missing_access"],
+    [{ errorCode: "low_trust_requires_sandbox_environment", providerFailureCategory: null }, "missing_access"],
+    [{ errorCode: "low_trust_runtime_services_denied", providerFailureCategory: null }, "missing_access"],
+    [{ errorCode: "binding_not_allowed", providerFailureCategory: null }, "missing_access"],
+    [{ errorCode: "unsupported_trust_preset", providerFailureCategory: null }, "missing_access"],
+    [{ errorCode: "invalid_authorization_policy", providerFailureCategory: null }, "missing_access"],
+    [{ errorCode: "invalid_low_trust_boundary", providerFailureCategory: null }, "missing_access"],
+    [{ errorCode: "cross_company_boundary", providerFailureCategory: null }, "missing_access"],
+    [{ errorCode: "conflicting_low_trust_boundary", providerFailureCategory: null }, "missing_access"],
+    [{ errorCode: "task_workspace_binding_unavailable", providerFailureCategory: null }, "task_changed"],
     [{ errorCode: "secret_inactive", providerFailureCategory: null }, "missing_access"],
     [{ errorCode: "version_inactive", providerFailureCategory: null }, "missing_access"],
     [{ errorCode: "secret_deleted", providerFailureCategory: null }, "missing_access"],
@@ -795,6 +886,7 @@ describe("Paperclip runner adapter_type coverage", () => {
       claude_managed: "claude_managed",
       aws_agentcore: "aws_agentcore",
       azure_foundry: "azure_foundry",
+      claude_duet: "claude_duet",
       grok_bot: "grok_bot",
       muse: "muse",
       openai_dot: "openai_dot",

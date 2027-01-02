@@ -723,7 +723,6 @@ describeEmbeddedPostgres("issue review attention", () => {
       dismissals: new Map(),
       timing,
       summaryOnly: true,
-      countsOnly: false,
       includeQueues: false,
       includeApprovals: true,
       includeAllSources: true,
@@ -1057,7 +1056,7 @@ describeEmbeddedPostgres("issue review attention", () => {
       return JSON.stringify(plan);
     });
     expect(genericPlanJson).toContain("heartbeat_runs_company_active_status_created_idx");
-    expect(genericPlanJson).toContain("agent_wakeup_requests_active_status_idx");
+    expect(genericPlanJson).toContain("agent_wakeup_requests_company_active_issue_idx");
     expect(genericPlanJson).toContain("agent_wakeup_requests_company_active_null_issue_idx");
     expect(genericPlanJson).toContain("agent_wakeup_requests_tool_action_delivery_uq");
 
@@ -1365,7 +1364,6 @@ describeEmbeddedPostgres("issue review attention", () => {
         dismissals: new Map(),
         timing: createAttentionReadTiming(),
         summaryOnly: true,
-        countsOnly: true,
         includeQueues: false,
         includeApprovals: true,
         includeAllSources: true,
@@ -2003,7 +2001,6 @@ describeEmbeddedPostgres("issue review attention", () => {
       dismissals: new Map(),
       timing: createAttentionReadTiming(),
       summaryOnly: true,
-      countsOnly: false,
       includeQueues: false,
       includeApprovals: true,
       includeAllSources: true,
@@ -2079,7 +2076,6 @@ describeEmbeddedPostgres("issue review attention", () => {
       dismissals: new Map(),
       timing: createAttentionReadTiming(),
       summaryOnly: true,
-      countsOnly: false,
       includeQueues: false,
       includeApprovals: true,
       includeAllSources: true,

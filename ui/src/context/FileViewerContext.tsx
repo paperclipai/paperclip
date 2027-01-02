@@ -210,9 +210,10 @@ interface FileViewerProviderProps {
   enabled?: boolean;
   /** When provided, route file/browse actions to this callback instead of URL search params. */
   embeddedHandler?: EmbeddedFileViewerHandler;
+  onOpen?: () => void;
 }
 
-export function FileViewerProvider({ issueId, children, enabled = true, embeddedHandler }: FileViewerProviderProps) {
+export function FileViewerProvider({ issueId, children, enabled = true, embeddedHandler, onOpen }: FileViewerProviderProps) {
   if (!enabled) return <>{children}</>;
   if (embeddedHandler) {
     return (
@@ -221,7 +222,7 @@ export function FileViewerProvider({ issueId, children, enabled = true, embedded
       </EmbeddedFileViewerProvider>
     );
   }
-  return <EnabledFileViewerProvider issueId={issueId}>{children}</EnabledFileViewerProvider>;
+  return <EnabledFileViewerProvider issueId={issueId} onOpen={onOpen}>{children}</EnabledFileViewerProvider>;
 }
 
 function EmbeddedFileViewerProvider({
@@ -304,7 +305,7 @@ function EmbeddedFileViewerProvider({
   return <FileViewerContext.Provider value={value}>{children}</FileViewerContext.Provider>;
 }
 
-function EnabledFileViewerProvider({ issueId, children }: Omit<FileViewerProviderProps, "enabled" | "embeddedHandler">) {
+function EnabledFileViewerProvider({ issueId, children, onOpen }: Omit<FileViewerProviderProps, "enabled" | "embeddedHandler">) {
   const location = useLocation();
   const navigate = useNavigate();
   const state = useMemo(() => readFileViewerStateFromSearch(location.search), [location.search]);
@@ -324,6 +325,7 @@ function EnabledFileViewerProvider({ issueId, children }: Omit<FileViewerProvide
 
   const open = useCallback<FileViewerContextValue["open"]>(
     (ref, opts) => {
+      onOpen?.();
       let nextSearch = writeFileViewerStateToSearch(location.search, {
         path: ref.path,
         line: ref.line ?? null,
@@ -352,11 +354,12 @@ function EnabledFileViewerProvider({ issueId, children }: Omit<FileViewerProvide
       }
       navigateSearch(nextSearch);
     },
-    [location.search, navigateSearch],
+    [location.search, navigateSearch, onOpen],
   );
 
   const openBrowse = useCallback<FileViewerContextValue["openBrowse"]>(
     (opts) => {
+      onOpen?.();
       const params = new URLSearchParams(location.search);
       params.delete("file");
       params.delete("line");
@@ -367,7 +370,7 @@ function EnabledFileViewerProvider({ issueId, children }: Omit<FileViewerProvide
       else params.delete("q");
       navigateSearch(params.toString() ? `?${params.toString()}` : "");
     },
-    [location.search, navigateSearch],
+    [location.search, navigateSearch, onOpen],
   );
 
   const updateBrowseState = useCallback<FileViewerContextValue["updateBrowseState"]>(
@@ -379,6 +382,7 @@ function EnabledFileViewerProvider({ issueId, children }: Omit<FileViewerProvide
 
   const openFolder = useCallback<FileViewerContextValue["openFolder"]>(
     (ref) => {
+      onOpen?.();
       const nextSearch = writeFolderViewerStateToSearch(location.search, {
         path: ref.path,
         projectId: ref.projectId ?? null,
@@ -386,7 +390,7 @@ function EnabledFileViewerProvider({ issueId, children }: Omit<FileViewerProvide
       });
       navigateSearch(nextSearch);
     },
-    [location.search, navigateSearch],
+    [location.search, navigateSearch, onOpen],
   );
 
   const backToFiles = useCallback(() => {

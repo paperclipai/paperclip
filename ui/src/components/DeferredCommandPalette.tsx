@@ -23,7 +23,7 @@ export function DeferredCommandPalette() {
   useEffect(() => {
     if (paletteMounted) return;
     function handleKeyDown(e: KeyboardEvent) {
-      if (e.key === "k" && (e.metaKey || e.ctrlKey)) {
+      if (e.key.toLowerCase() === "k" && (e.metaKey || e.ctrlKey) && !e.altKey) {
         e.preventDefault();
         setActivated(true);
         if (isMobile) setSidebarOpen(false);

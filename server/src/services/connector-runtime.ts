@@ -1,8 +1,10 @@
 import { SPEKO_SKILL } from "./voice/speko-skill.js";
 import { spekoAssignedResources } from "./voice/speko-agent-tools.js";
-import { MICROSOFT_TEAMS_TOOLS, SLACK_TOOLS } from "@paperclipai/shared";
+import { DISCORD_TOOLS, MICROSOFT_TEAMS_TOOLS, SLACK_TOOLS, TELEGRAM_TOOLS } from "@paperclipai/shared";
 import { slackAssignedResource, executeGovernedSlackTool } from "./connectors/slack.js";
 import { microsoftTeamsAssignedResource, executeGovernedMicrosoftTeamsTool } from "./connectors/microsoft-teams.js";
+import { discordAssignedResource, executeGovernedDiscordTool } from "./connectors/discord.js";
+import { telegramAssignedResource, executeGovernedTelegramTool } from "./connectors/telegram.js";
 import { bundledConnectorMarkdown } from "./company-skills.js";
 import { createHash } from "node:crypto";
 import type { Db } from "@paperclipai/db";
@@ -87,6 +89,16 @@ const connectors: ConnectorDefinition[] = [
     resolve: microsoftTeamsAssignedResource,
     execute: executeGovernedMicrosoftTeamsTool,
   },
+  { key: "discord", resolvePhase: "connectors.discord.resolve", label: "Discord", skillName: "discord",
+    tools: DISCORD_TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+    resolve: discordAssignedResource,
+    execute: executeGovernedDiscordTool,
+  },
+  { key: "telegram", resolvePhase: "connectors.telegram.resolve", label: "Telegram", skillName: "telegram",
+    tools: TELEGRAM_TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+    resolve: telegramAssignedResource,
+    execute: executeGovernedTelegramTool,
+  },
   {
     key: "agentmail",
     resolvePhase: "connectors.agentmail.resolve",
@@ -168,6 +180,8 @@ export function isConnectorSkill(key: string) {
 const READ_ONLY_CONNECTOR_TOOLS = new Set<string>([
   ...SLACK_TOOLS.filter((tool) => tool.risk === "read").map((tool) => tool.name),
   ...MICROSOFT_TEAMS_TOOLS.filter((tool) => tool.risk === "read").map((tool) => tool.name),
+  ...DISCORD_TOOLS.filter((tool) => tool.risk === "read").map((tool) => tool.name),
+  ...TELEGRAM_TOOLS.filter((tool) => tool.risk === "read").map((tool) => tool.name),
 ]);
 
 export function isConnectorTool(name: string) {
@@ -222,7 +236,7 @@ async function materializeConnectorSkill(connector: ConnectorDefinition, tools: 
   const toolRevision = createHash("sha256").update(JSON.stringify(tools)).digest("hex");
   const bundle = await materializeAsset([
     { path: "SKILL.md", content: Buffer.from(`${markdown}\n\n<!-- Connector tools revision: ${toolRevision} -->\n`), mode: 0o444 },
-    ...(["slack", "microsoft-teams"].includes(connector.key) ? [{ path: "TOOLS.json", content: Buffer.from(JSON.stringify(tools, null, 2)), mode: 0o444 }] : []),
+    ...(["slack", "microsoft-teams", "discord", "telegram"].includes(connector.key) ? [{ path: "TOOLS.json", content: Buffer.from(JSON.stringify(tools, null, 2)), mode: 0o444 }] : []),
   ], "skill");
   return { markdown, bundle };
 }
@@ -276,7 +290,7 @@ export async function prepareConnectorSkillDelivery(
   const instructions = assigned.flatMap(({ runtimeName, markdown }) => {
     if (!markdown) return [];
     if (!scopedFiles) return [`### ${runtimeName}\n\n${markdown}`];
-    return runner && ["slack", "speko", "microsoft-teams"].includes(runtimeName) ? [markdown] : [];
+    return runner && ["slack", "speko", "microsoft-teams", "discord", "telegram"].includes(runtimeName) ? [markdown] : [];
   }).join("\n\n");
   if (scopedFiles || !assigned.length) return { config, instructions };
   const stripped = await applyConnectorSkills(config, config.paperclipRuntimeSkills, []);

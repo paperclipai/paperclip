@@ -26,6 +26,7 @@ import type { heartbeatService } from "./heartbeat.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
+import { hasDiscardedInteractionWake } from "./queued-interaction-response.js";
 
 const DELIVERY_CLAIM_STALE_MS = 30_000;
 const DELIVERY_CLAIM_REFRESH_MS = 10_000;
@@ -886,6 +887,23 @@ export function questionResponseDeliveryService(
           .then((rows) => rows[0] ?? null),
       ]);
     const adapter = agent?.adapterType ?? "unknown";
+    const discardedWake = await hasDiscardedInteractionWake(db, {
+      companyId: interaction.companyId,
+      issueId: interaction.issueId,
+      interactionId: interaction.id,
+      interactionStatus: interaction.status,
+    });
+    if (discardedWake) {
+      return recordTerminal({
+        delivery: claimed,
+        interaction,
+        status: "failed",
+        mode: null,
+        targetRunId: null,
+        adapter,
+        errorCode: "queued_comment_discarded",
+      });
+    }
     if (
       !issue ||
       !issue.assigneeAgentId ||

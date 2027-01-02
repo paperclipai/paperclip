@@ -113,7 +113,39 @@ const meta = {
     return prepareFixtureApi([
       {
         path: `/api/issues/${issue.id}/documents/${doc.key}`,
+        method: "GET",
         read: () => doc,
+      },
+      {
+        path: `/api/issues/${issue.id}/documents/${doc.key}`,
+        method: "PUT",
+        read: ({ body }: { body?: unknown }) => {
+          const payload = (typeof body === "object" && body !== null ? body : {}) as {
+            title?: string | null;
+            body?: string;
+            format?: string;
+          };
+          const nextRevNum = doc.latestRevisionNumber + 1;
+          const nextRevId = `rev-teams-${nextRevNum}`;
+          doc = {
+            ...doc,
+            title: payload.title !== undefined ? payload.title : doc.title,
+            body: typeof payload.body === "string" ? payload.body : doc.body,
+            format: payload.format === "markdown" ? payload.format : doc.format,
+            latestRevisionId: nextRevId,
+            latestRevisionNumber: nextRevNum,
+            updatedAt: new Date(),
+          };
+          revisions.unshift({
+            ...rev2,
+            id: nextRevId,
+            revisionNumber: nextRevNum,
+            title: doc.title,
+            body: doc.body,
+            createdAt: doc.updatedAt,
+          });
+          return doc;
+        },
       },
       {
         path: `/api/issues/${issue.id}/documents/${doc.key}/revisions`,
@@ -152,6 +184,48 @@ const meta = {
 
 export default meta;
 type Story = StoryObj<typeof meta>;
+
+export const ViewingMode: Story = {
+  decorators: [
+    (Story) => (
+      <div className="mx-auto max-w-2xl rounded-lg border border-border bg-background p-6">
+        <Story />
+      </div>
+    ),
+  ],
+};
+
+export const ModeDropdownOpen: Story = {
+  decorators: [
+    (Story) => (
+      <div className="mx-auto max-w-2xl rounded-lg border border-border bg-background p-6">
+        <Story />
+      </div>
+    ),
+  ],
+  play: async ({ canvasElement }) => {
+    const trigger = await within(canvasElement).findByTestId("document-mode-trigger");
+    await userEvent.click(trigger);
+    await expect(await within(document.body).findByTestId("document-mode-option-editing")).toBeTruthy();
+  },
+};
+
+export const EditingMode: Story = {
+  decorators: [
+    (Story) => (
+      <div className="mx-auto max-w-2xl rounded-lg border border-border bg-background p-6">
+        <Story />
+      </div>
+    ),
+  ],
+  play: async ({ canvasElement }) => {
+    const trigger = await within(canvasElement).findByTestId("document-mode-trigger");
+    await userEvent.click(trigger);
+    const editingOption = await within(document.body).findByTestId("document-mode-option-editing");
+    await userEvent.click(editingOption);
+    await expect(trigger.getAttribute("data-mode")).toBe("editing");
+  },
+};
 
 export const HeaderRevisionMenuOpen: Story = {
   decorators: [

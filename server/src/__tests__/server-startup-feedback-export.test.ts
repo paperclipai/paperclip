@@ -7,7 +7,7 @@ import { approvalRetentionService } from "../services/approval-retention.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import { logger } from "../middleware/logger.js";
 import { getStartupRecoveryState, startupQueuedRunPassOutstanding } from "../startup-recovery-state.js";
-import { idleWorkSnapshot } from "../services/task-admission.js";
+import { idleWorkSnapshot, startTaskDrain, stopTaskDrain } from "../services/task-admission.js";
 import { readIdleSleepSafety } from "../services/idle-sleep-safety.js";
 import * as idleLocalWork from "../services/idle-local-work.js";
 import * as workspaceRecovery from "../services/workspace-recovery.js";
@@ -99,6 +99,7 @@ const ORIGINAL_PAPERCLIP_LISTEN_HOST = process.env.PAPERCLIP_LISTEN_HOST;
 const ORIGINAL_PAPERCLIP_LISTEN_PORT = process.env.PAPERCLIP_LISTEN_PORT;
 
 const {
+  chatProgressMock,
   completionSweepMock,
   createAppMock,
   createBetterAuthInstanceMock,
@@ -126,6 +127,7 @@ const {
   routineServiceMock,
 } = vi.hoisted(() => {
   const completionSweepMock = vi.fn(async () => undefined);
+  const chatProgressMock = vi.fn(async () => undefined);
   const deliveryWorkErrors: Array<{ queue: string; error: unknown }> = [];
   const deliveryWorkRegisterMock = vi.fn((queue: string, task: {
     retryMs?: number;
@@ -305,11 +307,10 @@ const {
       off: vi.fn((event: string, listener: () => void) => { lifecycleListeners.get(event)?.delete(listener); return fakeServer; }),
       resetBoundState() { fakeServer.listening = false; boundAddress = null; },
       resetFixture() { fakeServer.resetBoundState(); lifecycleListeners.clear(); },
-      listen: vi.fn((port: number, host: string, callback?: () => void) => {
+      listen: vi.fn(({ port, host }: { port: number; host: string }) => {
         boundAddress = { address: host === "::" || host === "::1" ? host : "127.0.0.1", family: host.includes(":") ? "IPv6" : "IPv4", port };
         fakeServer.listening = true;
         emit("listening");
-        callback?.();
         return fakeServer;
       }),
       close: vi.fn((callback?: (error?: Error) => void) => {
@@ -321,6 +322,7 @@ const {
   const loadConfigMock = vi.fn();
 
   return {
+    chatProgressMock,
     completionSweepMock,
     createAppMock,
     createBetterAuthInstanceMock,
@@ -604,7 +606,7 @@ vi.mock("../services/index.js", () => ({
 
 vi.mock("../services/chat-completion-delivery.js", () => ({
   CHAT_COMPLETION_WAKE_REASON: "chat_task_completed",
-  chatCompletionDeliveryService: () => ({ hasPending: vi.fn(async () => false), sweepPending: completionSweepMock }),
+  chatCompletionDeliveryService: () => ({ hasPending: vi.fn(async () => false), sweepPending: completionSweepMock, noteProgress: chatProgressMock, notePersonWrote: vi.fn(async () => undefined), noteRunStarted: vi.fn(async () => undefined) }),
 }));
 
 vi.mock("../services/connection-intent-delivery.js", () => ({
@@ -700,6 +702,7 @@ async function settleStartupHousekeeping() {
 }
 
 beforeEach(() => {
+  vi.stubEnv("PAPERCLIP_HTTP_LISTENERS", "1");
   fakeServer.resetFixture();
   fakeServer = createFakeServer();
 });
@@ -1405,6 +1408,19 @@ describe("startServer feedback export wiring", () => {
     }
     completionSweepMock.mockClear();
     publishLiveEvent({ companyId: "company-two", type: "activity.logged", payload: { action: "issue.updated" } });
+    expect(completionSweepMock).not.toHaveBeenCalled();
+  });
+
+  it("records task progress during an idle drain without starting a delivery", async () => {
+    await startServer();
+    completionSweepMock.mockClear();
+    chatProgressMock.mockClear();
+    const { publishLiveEvent } = await import("../services/live-events.js");
+    startTaskDrain({ purpose: "idle" });
+    try {
+      publishLiveEvent({ companyId: "company-one", type: "activity.logged", payload: { action: "issue.updated", entityId: "task-one" } });
+    } finally { stopTaskDrain(); }
+    expect(chatProgressMock).toHaveBeenCalledWith("task-one");
     expect(completionSweepMock).not.toHaveBeenCalled();
   });
 

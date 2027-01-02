@@ -6,7 +6,7 @@ import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/executio
 
 const release = vi.hoisted(() => ({ pending: false }));
 const grant = vi.hoisted(() => ({ admitted: false, targets: [] as Array<{ platform: string; architecture: string } | undefined> }));
-const backend = vi.hoisted(() => ({ options: undefined as undefined | { codexTransportFactory?: () => unknown } }));
+const backend = vi.hoisted(() => ({ options: undefined as undefined | { codexTransportFactory?: () => unknown; dynamicTools?: { name: string }[] } }));
 
 vi.mock("../../vendor/paperclip-runner/index.js", async importOriginal => {
   const original = await importOriginal<typeof import("../../vendor/paperclip-runner/index.js")>();
@@ -164,5 +164,23 @@ describe("Antigravity run start once the profile is released", () => {
       handoff.mockRestore();
       await rm(directory, { recursive: true, force: true });
     }
+  });
+
+  it.each([true, false])("offers the chat tools from the first start of a session only in a chat (%s)", async conversationMode => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "chat-run-start-")));
+    vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(directory, "runner"));
+    const managedHome = join(directory, "managed-home");
+    await mkdir(join(managedHome, "antigravity-acp"), { recursive: true, mode: 0o700 });
+    ownerFactory.mockReturnValue({ isRetired: () => false, driver: {} } as never);
+    try {
+      await createRunnerdBackend({ db: emptyDb({ heartbeat_runs: [{ contextSnapshot: { conversationMode }, run: {} }] }),
+        execution: antigravityExecution(), runnerInstanceId: "chat-run-start", runnerIngressAuthorized: true,
+        managedAiCredentialHome: managedHome, managedAiCredentialIdentity: "revision", managedAiAccountIdentity: "account",
+        runnerEnvironment: { GEMINI_API_KEY: "fixture-gemini" }, runnerExecutionTarget: pluginTarget() });
+      const names = backend.options!.dynamicTools!.map(tool => tool.name);
+      expect(names).toContain("comment_on_task");
+      expect(names.filter(name => ["react_to_message", "set_chat_updates"].includes(name)))
+        .toEqual(conversationMode ? ["react_to_message", "set_chat_updates"] : []);
+    } finally { await rm(directory, { recursive: true, force: true }); }
   });
 });

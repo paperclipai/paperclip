@@ -8,8 +8,9 @@ import {
   heartbeatRuns,
   issues,
 } from "@paperclipai/db";
+import { finishRunTrace } from "../../../task-run-trace.js";
 import { canActorReadIssuePrivacy } from "../../authorization.js";
-import type { DbOrTransaction, EndpointRow } from "../runtime-types.js";
+import type { DbOrTransaction, DbTransaction, EndpointRow } from "../runtime-types.js";
 
 export type StopActiveConversationWorkHeartbeat = {
   cancelRun?: (
@@ -56,6 +57,8 @@ export async function stopActiveConversationWork(
       endpoint: EndpointRow,
       principalId: string,
     ) => Promise<{ allowed: boolean; userId: string | null }>;
+    authorizeRuntime?: (tx: DbTransaction) => Promise<boolean>;
+    isRuntimeCurrent?: () => boolean;
     heartbeat?: StopActiveConversationWorkHeartbeat;
   },
 ): Promise<
@@ -64,8 +67,21 @@ export async function stopActiveConversationWork(
 > {
   const reason = input.reason ?? "Stopped from chat";
   const cutoff = input.beforeTimestamp ?? new Date();
-  const prepared = await db.transaction(async (tx) => {
-    const [conversation] = await tx
+  const runtimeAuthorityLost = Symbol("stop_runtime_authority_lost");
+  let prepared:
+    | { authorized: false }
+    | {
+        authorized: true;
+        activeRuns: Array<{ id: string; contextSnapshot: unknown; createdAt: Date }>;
+        cancelledWakeups: number;
+        cancelledInboundActions: number;
+      };
+  try {
+    prepared = await db.transaction(async (tx) => {
+      if (input.authorizeRuntime && !(await input.authorizeRuntime(tx))) {
+        return { authorized: false as const };
+      }
+      const [conversation] = await tx
       .select({ id: chatConversations.id, issueId: chatConversations.issueId })
       .from(chatConversations)
       .where(
@@ -248,13 +264,28 @@ export async function stopActiveConversationWork(
       ),
     );
 
-    return {
-      authorized: true as const,
-      activeRuns,
-      cancelledWakeups: cancelledWakeups.length,
-      cancelledInboundActions: cancelledInbound.length,
-    };
-  });
+      if (input.isRuntimeCurrent && !input.isRuntimeCurrent()) {
+        throw runtimeAuthorityLost;
+      }
+
+      return {
+        authorized: true as const,
+        activeRuns,
+        cancelledWakeups: cancelledWakeups.length,
+        cancelledInboundActions: cancelledInbound.length,
+      };
+    });
+  } catch (error) {
+    if (error === runtimeAuthorityLost) {
+      return {
+        authorized: false,
+        stoppedRuns: 0,
+        cancelledWakeups: 0,
+        cancelledInboundActions: 0,
+      };
+    }
+    throw error;
+  }
 
   if (!prepared.authorized) {
     return {
@@ -267,6 +298,14 @@ export async function stopActiveConversationWork(
 
   let stoppedRuns = 0;
   for (const run of prepared.activeRuns) {
+    if (input.isRuntimeCurrent && !input.isRuntimeCurrent()) {
+      return {
+        authorized: false,
+        stoppedRuns: 0,
+        cancelledWakeups: 0,
+        cancelledInboundActions: 0,
+      };
+    }
     if (input.heartbeat?.cancelRun) {
       try {
         await input.heartbeat.cancelRun(run.id, reason, {
@@ -305,7 +344,13 @@ export async function stopActiveConversationWork(
             inArray(heartbeatRuns.status, ["queued", "running"]),
           ),
         )
-        .returning({ id: heartbeatRuns.id });
+        .returning({
+          id: heartbeatRuns.id,
+          status: heartbeatRuns.status,
+          createdAt: heartbeatRuns.createdAt,
+          finishedAt: heartbeatRuns.finishedAt,
+        });
+      for (const cancelled of updated) finishRunTrace(cancelled);
       stoppedRuns += updated.length;
     }
   }

@@ -5,6 +5,7 @@ import {
   projectDetailHref,
   projectSettingsViewDescription,
   projectSettingsViewLabel,
+  projectTasksListHref,
   resolveProjectDetailView,
 } from "./project-settings-navigation";
 
@@ -49,6 +50,8 @@ describe("project settings navigation", () => {
 
   it("builds canonical hrefs and labels for each view", () => {
     expect(projectDetailHref("platform-core", "tasks")).toBe("/projects/platform-core");
+    expect(projectTasksListHref("platform-core")).toBe("/projects/platform-core/issues/all");
+    expect(resolveProjectDetailView("/ACME/projects/platform-core/issues/all", "", "platform-core")).toBe("tasks");
     expect(projectDetailHref("platform-core", "general")).toBe("/projects/platform-core/configuration");
     expect(projectDetailHref("platform-core", "repositories")).toBe("/projects/platform-core/repositories");
     expect(projectDetailHref("platform-core", "workspaces")).toBe("/projects/platform-core/workspaces");

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, it, vi } from "vitest";
 import { RunnerdMuseDriver, type RunnerdMuseDriverOptions } from "./runnerd-muse-driver.js";
+import { MUSE_EXTERNAL_CODEC, RunnerdExternalDriver } from "../external/runnerd-external-driver.js";
 import { describeRunnerdNativeSessionBackend } from "../../backends/codex-native-backend.js";
 import { createNativeSessionBackend } from "../../backends/native-backend-factory.js";
 import * as controlPlane from "../../control-plane/durable-prp-control-plane.js";
@@ -61,7 +62,7 @@ it("describes Muse without allocating a broker or process", async () => {
     const backend = createNativeSessionBackend(input, { museRunnerOptions: {
       stateDirectory: "/must-not-be-created", identity: { runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(), runId: input.binding.runId,
         normalizedSessionId: input.session.normalizedSessionId!, turnId: "turn", itemId: "item" },
-      port: { dispatch: async () => {}, settle: async () => {}, inputAvailable: async () => {}, attach: async () => async () => {} },
+      port: { dispatch: async () => "acknowledge" as const, settle: async () => {}, inputAvailable: async () => {}, attach: async () => async () => {} },
     } });
     const descriptor = await describeRunnerdNativeSessionBackend(input);
     expect(descriptor).toEqual(await backend.descriptor());
@@ -69,7 +70,7 @@ it("describes Muse without allocating a broker or process", async () => {
     expect(spawnSpy).not.toHaveBeenCalled();
   } finally { spawnSpy.mockRestore(); }
 });
-it("uses the native request, exact question command ID and durable answer receipt across controller recovery", async () => {
+it.each(["combined", "legacy"])("uses the native request, exact question command ID and durable answer receipt across controller recovery (%s startup)", async startupMode => {
   const root = await mkdtemp(join(tmpdir(), "muse-driver-input-"));
   await writeFile(join(root, "AGENTS.md"), "Use only first-party tools.");
   const input = execution(root);
@@ -85,7 +86,7 @@ it("uses the native request, exact question command ID and durable answer receip
     onSpawn: async process => { spawned = process; },
     controlPlaneRegistration: async authority => { await authority.start(controllerPort); controllerPort = Number(new URL(authority.connectUrl).port);
       return { connectUrl: authority.connectUrl, release: () => authority.stop() }; },
-    port: { dispatch: async () => {}, settle: async event => { settlements.push({ requestId: String(event.payload.requestId), outcome: event.payload.outcome }); },
+    port: { dispatch: async () => "acknowledge" as const, settle: async event => { settlements.push({ requestId: String(event.payload.requestId), outcome: event.payload.outcome }); },
       inputAvailable: async event => { deliveries.push(event); }, attach: async callback => { send = callback; return async () => { send = undefined; }; } },
   };
   const operation = (action: ExternalProviderOperation["action"], args: Record<string, unknown>): ExternalProviderOperation => ({
@@ -94,10 +95,19 @@ it("uses the native request, exact question command ID and durable answer receip
     action, input: args, digest: externalOperationDigest(action, args),
   });
   const commandSpy = vi.spyOn(controlPlane.DurablePrpControlPlane.prototype, "queueCommand");
-  let driver = new RunnerdMuseDriver(options);
+  let driver = startupMode === "legacy"
+    ? new RunnerdExternalDriver(options, { ...MUSE_EXTERNAL_CODEC, combinedStartup: false })
+    : new RunnerdMuseDriver(options);
   let session = await driver.openSession({ runId: input.binding.runId, normalizedSessionId: input.session.normalizedSessionId!, workingDirectory: root });
   try {
-    const prepared = commandSpy.mock.calls.find(call => call[0] === "run.prepare");
+    const startup = () => commandSpy.mock.calls.filter(([type]) => ["run.prepare", "session.open", "run.attach"].includes(type));
+    const initial = startup();
+    expect(initial.map(([type, , id]) => [type, id])).toEqual(startupMode === "legacy"
+      ? [["run.prepare", "muse_prepare"], ["session.open", "muse_open"]]
+      : [["run.attach", "muse_attach"]]);
+    const prepared = initial[0];
+    expect(prepared?.[1]).not.toHaveProperty("paperclipNextAuthority");
+    expect(prepared?.[1]).toMatchObject({ provider: { kind: "muse", bindingId: input.provider.binding.bindingId } });
     expect(JSON.stringify(prepared?.[1])).not.toContain("connections_search");
     expect(JSON.stringify(prepared?.[1])).not.toContain("search_api");
     await session.startTurn({ message: { role: "user", text: "Read the selected environment." } });
@@ -117,6 +127,7 @@ it("uses the native request, exact question command ID and durable answer receip
     const waitingRecovery = await driver.recoverSession(waitingSnapshot, { signal: new AbortController().signal });
     expect(waitingRecovery.recovered).toBe(true);
     session = waitingRecovery.session!;
+    expect(startup()).toEqual([...initial, ...initial]);
     expect(session.pendingRuntimeRequests!()).toMatchObject([{ requestId }]);
     expect(session.handoffRuntimeRequest!(handoff).result).toBe("handed_off");
     await expect(session.resolveRuntimeRequest!({ commandId: "invalid_question_answer", requestId, turnId: options.identity.turnId,
@@ -138,6 +149,7 @@ it("uses the native request, exact question command ID and durable answer receip
     const recovered = await driver.recoverSession(snapshot, { signal: new AbortController().signal });
     expect(recovered.recovered).toBe(true);
     session = recovered.session!;
+    expect(startup()).toEqual([...initial, ...initial, ...initial]);
     expect(await session.read!()).toMatchObject({ unconsumedInputs: 1 });
     const consume = operation("consume_input", { requestId, inputDigest });
     await send!(consume);
@@ -178,7 +190,7 @@ it("bounds default Muse question answer command IDs at the native queue boundary
     onSpawn: async process => { spawned = process; },
     controlPlaneRegistration: async authority => { await authority.start(controllerPort); controllerPort = Number(new URL(authority.connectUrl).port);
       return { connectUrl: authority.connectUrl, release: () => authority.stop() }; },
-    port: { dispatch: async () => {}, settle: async event => { settlements.set(String(event.payload.requestId), event.payload.outcome); },
+    port: { dispatch: async () => "acknowledge" as const, settle: async event => { settlements.set(String(event.payload.requestId), event.payload.outcome); },
       inputAvailable: async event => { deliveries.push(event); }, attach: async callback => { send = callback; return async () => { send = undefined; }; } },
   };
   const operation = (action: ExternalProviderOperation["action"], args: Record<string, unknown>): ExternalProviderOperation => ({
@@ -281,7 +293,7 @@ it("submits the same native completion after controller replacement with a settl
       controllerPort = Number(new URL(authority.connectUrl).port);
       return { connectUrl: authority.connectUrl, release: () => authority.stop() };
     },
-    port: { dispatch: async () => { dispatchCount += 1; }, inputAvailable: async () => {},
+    port: { dispatch: async () => { dispatchCount += 1; return "acknowledge" as const; }, inputAvailable: async () => {},
       settle: async event => { settlements.set(String(event.payload.requestId), event.payload.outcome); },
       attach: async callback => { send = callback; return async () => { send = undefined; }; } },
   };
@@ -382,7 +394,7 @@ it("rejects bridge-unsupported questions at native admission without a stored re
     identity: { runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(), runId: input.binding.runId,
       normalizedSessionId: input.session.normalizedSessionId!, turnId: "turn-" + input.binding.runId, itemId: "item-" + input.binding.runId },
     onSpawn: async process => { spawned = process; },
-    port: { dispatch: async () => {}, settle: async () => {}, inputAvailable: async () => {},
+    port: { dispatch: async () => "acknowledge" as const, settle: async () => {}, inputAvailable: async () => {},
       attach: async callback => { send = callback; return async () => { send = undefined; }; } },
   };
   const operation = (args: Record<string, unknown>): ExternalProviderOperation => ({
@@ -456,7 +468,7 @@ it("keeps the exact Muse question and assignment alive past the native live wind
   const driver = new RunnerdMuseDriver({
     execution: input, stateDirectory: join(root, "state"), identity,
     runnerBinary: resolve("runner/target/debug/paperclip-runnerd"), onSpawn: async process => { spawned = process; },
-    port: { dispatch: async event => { dispatches.push(event); }, inputAvailable: async event => { deliveries.push(event); },
+    port: { dispatch: async event => { dispatches.push(event); return "acknowledge" as const; }, inputAvailable: async event => { deliveries.push(event); },
       settle: async event => { settlements.set(String(event.payload.requestId), event.payload.outcome as Record<string, unknown>); },
       attach: async callback => { send = callback; return async () => { send = undefined; }; } },
   });

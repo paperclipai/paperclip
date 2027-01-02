@@ -18,6 +18,9 @@ use crate::aws_agentcore_provider::{
     AGENTCORE_USAGE_RECONCILIATION_CONSERVATIVE, AGENTCORE_USAGE_RECONCILIATION_FIELD,
     AGENTCORE_USAGE_RECONCILIATION_OBSERVED, AGENTCORE_USAGE_RECONCILIATION_PENDING,
 };
+use crate::aws_agentcore_runtime_provider::{
+    is_valid_agentcore_runtime_arn_for_region, AwsAgentCoreRuntimeProvider,
+};
 use crate::azure_foundry_provider::{
     is_valid_foundry_project_endpoint, loopback_foundry_endpoint_allowed, AzureFoundryProvider,
 };
@@ -28,8 +31,9 @@ use crate::durable::{
     CommandExecutor, DurableRunnerConfig, DurableRunnerError, EventPriority, PolledEvent,
 };
 use crate::managed_provider::{
-    AwsAgentCoreProviderConfig, AzureFoundryProviderConfig, ClaudeManagedProviderConfig,
-    ClaudeManagedSkillRef, Provider, ProviderEvent, ProviderRuntimeIdentity,
+    AwsAgentCoreProviderConfig, AwsAgentCoreRuntimeProviderConfig, AzureFoundryProviderConfig,
+    ClaudeManagedProviderConfig, ClaudeManagedSkillRef, Provider, ProviderEvent,
+    ProviderRuntimeIdentity,
 };
 use crate::provider_bridge::{
     authorized_tool_catalog_digest, semantic_value_digest, AuthorizedTool, AuthorizedToolSet,
@@ -76,6 +80,7 @@ struct CompletionContractBinding {
 enum ManagedProviderKind {
     ClaudeManaged,
     AwsAgentcore,
+    AwsAgentcoreRuntime,
     AzureFoundry,
 }
 
@@ -84,6 +89,7 @@ enum ManagedProviderKind {
 enum ManagedProviderDescriptor {
     ClaudeManaged(ClaudeManagedProviderConfig),
     AwsAgentcore(AwsAgentCoreProviderConfig),
+    AwsAgentcoreRuntime(AwsAgentCoreRuntimeProviderConfig),
     AzureFoundry(AzureFoundryProviderConfig),
 }
 
@@ -96,6 +102,7 @@ impl ManagedProviderDescriptor {
             .remove("kind")
             .and_then(|value| value.as_str().map(str::to_owned))
             .ok_or_else(|| DurableRunnerError::invalid("managed provider kind is required"))?;
+        let is_agentcore_runtime = kind == "aws_agentcore" && object.contains_key("runtimeArn");
         let value = Value::Object(object);
         match kind.as_str() {
             "claude_managed" => serde_json::from_value(value)
@@ -103,6 +110,13 @@ impl ManagedProviderDescriptor {
                 .map_err(|error| {
                     DurableRunnerError::invalid(format!(
                         "Claude Managed provider descriptor is invalid: {error}"
+                    ))
+                }),
+            "aws_agentcore" if is_agentcore_runtime => serde_json::from_value(value)
+                .map(Self::AwsAgentcoreRuntime)
+                .map_err(|error| {
+                    DurableRunnerError::invalid(format!(
+                        "AWS AgentCore Runtime provider descriptor is invalid: {error}"
                     ))
                 }),
             "aws_agentcore" => serde_json::from_value(value)
@@ -129,6 +143,7 @@ impl ManagedProviderDescriptor {
         match self {
             Self::ClaudeManaged(_) => ManagedProviderKind::ClaudeManaged,
             Self::AwsAgentcore(_) => ManagedProviderKind::AwsAgentcore,
+            Self::AwsAgentcoreRuntime(_) => ManagedProviderKind::AwsAgentcoreRuntime,
             Self::AzureFoundry(_) => ManagedProviderKind::AzureFoundry,
         }
     }
@@ -136,7 +151,7 @@ impl ManagedProviderDescriptor {
     fn provider_label(&self) -> &'static str {
         match self {
             Self::ClaudeManaged(_) => "claude_managed",
-            Self::AwsAgentcore(_) => "aws_agentcore",
+            Self::AwsAgentcore(_) | Self::AwsAgentcoreRuntime(_) => "aws_agentcore",
             Self::AzureFoundry(_) => "azure_foundry",
         }
     }
@@ -145,6 +160,7 @@ impl ManagedProviderDescriptor {
         match self {
             Self::ClaudeManaged(_) => "Claude Managed Agent",
             Self::AwsAgentcore(_) => "AWS AgentCore Harness",
+            Self::AwsAgentcoreRuntime(_) => "AWS AgentCore Runtime",
             Self::AzureFoundry(_) => "Microsoft Foundry Agent",
         }
     }
@@ -153,6 +169,7 @@ impl ManagedProviderDescriptor {
         match self {
             Self::ClaudeManaged(_) => "claude_managed_agents_api",
             Self::AwsAgentcore(_) => "aws_agentcore_harness_api",
+            Self::AwsAgentcoreRuntime(_) => "aws_agentcore_runtime_api",
             Self::AzureFoundry(_) => "azure_foundry_agent_api",
         }
     }
@@ -161,6 +178,7 @@ impl ManagedProviderDescriptor {
         match self {
             Self::ClaudeManaged(config) => &config.agent_version,
             Self::AwsAgentcore(config) => &config.qualification_revision,
+            Self::AwsAgentcoreRuntime(config) => config.qualifier.as_deref().unwrap_or("v1"),
             Self::AzureFoundry(config) => config.agent_version.as_deref().unwrap_or("v1"),
         }
     }
@@ -169,6 +187,7 @@ impl ManagedProviderDescriptor {
         match self {
             Self::ClaudeManaged(config) => &config.model,
             Self::AwsAgentcore(config) => &config.model,
+            Self::AwsAgentcoreRuntime(config) => &config.agent_name,
             Self::AzureFoundry(config) => &config.agent_name,
         }
     }
@@ -263,6 +282,44 @@ impl ManagedProviderDescriptor {
                     ));
                 }
             }
+            Self::AwsAgentcoreRuntime(config) => {
+                if ![
+                    config.profile_id.as_str(),
+                    config.connection_id.as_str(),
+                    config.region.as_str(),
+                    config.agent_name.as_str(),
+                ]
+                .iter()
+                .all(|value| valid_text(value, 512))
+                    || !matches!(config.protocol.as_str(), "invocations" | "a2a")
+                    || !is_valid_agentcore_runtime_arn_for_region(
+                        &config.runtime_arn,
+                        &config.region,
+                    )
+                    || config
+                        .qualifier
+                        .as_deref()
+                        .is_some_and(|value| !valid_text(value, 128))
+                    || config
+                        .console_url
+                        .as_deref()
+                        .is_some_and(|value| !valid_text(value, 2048))
+                    || !config.max_estimated_session_cost_usd.is_finite()
+                    || config.max_estimated_session_cost_usd <= 0.0
+                    || config.company_context_instructions.len() > MAX_INSTRUCTIONS_BYTES
+                    || config.company_context_instructions.contains('\0')
+                    || config.instructions.len() > MAX_INSTRUCTIONS_BYTES
+                    || config.instructions.contains('\0')
+                    || config
+                        .runtime_context
+                        .as_ref()
+                        .is_some_and(|value| !value.is_object())
+                {
+                    return Err(DurableRunnerError::invalid(
+                        "AWS AgentCore Runtime provider does not match the qualified immutable profile",
+                    ));
+                }
+            }
             Self::AzureFoundry(config) => {
                 if ![
                     config.profile_id.as_str(),
@@ -308,6 +365,7 @@ impl ManagedProviderDescriptor {
         match self {
             Self::ClaudeManaged(config) => config.max_session_list_cost_usd = value,
             Self::AwsAgentcore(config) => config.max_estimated_session_cost_usd = value,
+            Self::AwsAgentcoreRuntime(config) => config.max_estimated_session_cost_usd = value,
             Self::AzureFoundry(config) => config.max_estimated_session_cost_usd = value,
         }
     }
@@ -316,19 +374,21 @@ impl ManagedProviderDescriptor {
         match self {
             Self::ClaudeManaged(config) => config.max_session_list_cost_usd,
             Self::AwsAgentcore(config) => config.max_estimated_session_cost_usd,
+            Self::AwsAgentcoreRuntime(config) => config.max_estimated_session_cost_usd,
             Self::AzureFoundry(config) => config.max_estimated_session_cost_usd,
         }
     }
 
     fn immutable_profile(&self) -> Value {
         let mut value = serde_json::to_value(self).expect("managed descriptor is serializable");
-        if matches!(self, Self::AzureFoundry(_)) {
+        if matches!(self, Self::AzureFoundry(_) | Self::AwsAgentcoreRuntime(_)) {
             if let Some(cfg) = value.get_mut("config").and_then(Value::as_object_mut) {
                 cfg.remove("instructions");
                 cfg.remove("runtimeContext");
                 cfg.remove("enablePaperclipMcp");
                 cfg.remove("companyContextInstructions");
                 cfg.remove("foundryPortalUrl");
+                cfg.remove("consoleUrl");
                 cfg.remove("maxEstimatedSessionCostUsd");
             }
             return value;
@@ -431,6 +491,20 @@ impl ManagedProviderFactory for DefaultManagedProviderFactory {
                     "failed to start AWS AgentCore provider: {error}"
                 )))
             }),
+            ManagedProviderDescriptor::AwsAgentcoreRuntime(config) => {
+                AwsAgentCoreRuntimeProvider::start_durable(
+                    config,
+                    resume_session_id,
+                    resume_event_cursor,
+                    resume_usage,
+                )
+                .map(|provider| Box::new(provider) as Box<dyn Provider>)
+                .map_err(|error| {
+                    ManagedProviderStartError::plain(DurableRunnerError::invalid(format!(
+                        "failed to start AWS AgentCore Runtime provider: {error}"
+                    )))
+                })
+            }
             ManagedProviderDescriptor::AzureFoundry(config) => AzureFoundryProvider::start_durable(
                 config,
                 resume_session_id,
@@ -669,6 +743,7 @@ impl ManagedDurableState {
         };
         let valid_claude_managed_skills = match &self.descriptor {
             ManagedProviderDescriptor::AwsAgentcore(_)
+            | ManagedProviderDescriptor::AwsAgentcoreRuntime(_)
             | ManagedProviderDescriptor::AzureFoundry(_) => {
                 self.claude_managed_skills.is_none() && self.claude_managed_skill_cleanup.is_none()
             }
@@ -727,10 +802,11 @@ impl ManagedDurableState {
             || !valid_claude_managed_skills
             || match self.descriptor.kind() {
                 ManagedProviderKind::ClaudeManaged => self.provider_usage.is_some(),
-                ManagedProviderKind::AzureFoundry => self
-                    .provider_usage
-                    .as_ref()
-                    .is_some_and(|value| !valid_azure_foundry_usage_snapshot(value)),
+                ManagedProviderKind::AzureFoundry | ManagedProviderKind::AwsAgentcoreRuntime => {
+                    self.provider_usage
+                        .as_ref()
+                        .is_some_and(|value| !valid_azure_foundry_usage_snapshot(value))
+                }
                 ManagedProviderKind::AwsAgentcore => {
                     if matches!(self.lifecycle.as_str(), "prepared" | "session_opening") {
                         self.provider_usage
@@ -914,7 +990,10 @@ impl ManagedProviderCommandExecutor {
             && state.active_turn_id.is_none()
             && state.pending_tool_calls.is_empty()
             && state.ambiguous_tool_deliveries.is_empty()
-            && matches!(state.descriptor.kind(), ManagedProviderKind::AzureFoundry)
+            && matches!(
+                state.descriptor.kind(),
+                ManagedProviderKind::AzureFoundry | ManagedProviderKind::AwsAgentcoreRuntime
+            )
         {
             let mut prior_config = self.config.clone();
             prior_config.run_id = state.run_id.clone();
@@ -950,7 +1029,9 @@ impl ManagedProviderCommandExecutor {
         if active.is_some()
             && matches!(
                 state.descriptor.kind(),
-                ManagedProviderKind::AwsAgentcore | ManagedProviderKind::AzureFoundry
+                ManagedProviderKind::AwsAgentcore
+                    | ManagedProviderKind::AwsAgentcoreRuntime
+                    | ManagedProviderKind::AzureFoundry
             )
         {
             let state = self
@@ -2311,7 +2392,10 @@ fn zero_managed_usage() -> Value {
 
 fn complete_managed_usage(descriptor: &ManagedProviderDescriptor, params: &Value) -> Option<Value> {
     let usage = params.get("usage").unwrap_or(params);
-    if descriptor.kind() == ManagedProviderKind::AzureFoundry {
+    if matches!(
+        descriptor.kind(),
+        ManagedProviderKind::AzureFoundry | ManagedProviderKind::AwsAgentcoreRuntime
+    ) {
         for report in [params, usage] {
             if report
                 .get("tokenCountsLowerBound")
@@ -2375,7 +2459,9 @@ fn complete_managed_usage(descriptor: &ManagedProviderDescriptor, params: &Value
     }
     let price = if matches!(
         descriptor.kind(),
-        ManagedProviderKind::AwsAgentcore | ManagedProviderKind::AzureFoundry
+        ManagedProviderKind::AwsAgentcore
+            | ManagedProviderKind::AwsAgentcoreRuntime
+            | ManagedProviderKind::AzureFoundry
     ) {
         usage.get("estimatedCostUsd")?.as_f64()?
     } else {
@@ -2473,7 +2559,7 @@ fn managed_usage_event(
             "cumulative": measurement,
             "runDeltaAvailable": false,
             "runDelta": Value::Null,
-            "costSource": if matches!(descriptor.kind(), ManagedProviderKind::AwsAgentcore | ManagedProviderKind::AzureFoundry) { "paperclip_estimate" } else { "provider_reported" },
+            "costSource": if matches!(descriptor.kind(), ManagedProviderKind::AwsAgentcore | ManagedProviderKind::AwsAgentcoreRuntime | ManagedProviderKind::AzureFoundry) { "paperclip_estimate" } else { "provider_reported" },
         }),
     }
 }
@@ -2694,6 +2780,9 @@ mod tests {
                 usage: resume_usage.cloned().unwrap_or_else(|| self.usage.clone()),
                 max_estimated_cost_usd: match descriptor {
                     ManagedProviderDescriptor::AwsAgentcore(config) => {
+                        config.max_estimated_session_cost_usd
+                    }
+                    ManagedProviderDescriptor::AwsAgentcoreRuntime(config) => {
                         config.max_estimated_session_cost_usd
                     }
                     ManagedProviderDescriptor::AzureFoundry(config) => {

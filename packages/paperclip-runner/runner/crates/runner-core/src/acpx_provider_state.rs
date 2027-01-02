@@ -8,6 +8,7 @@ use crate::acpx_event_payload::{
 };
 use crate::acpx_event_scope::AcpxEventScope;
 use crate::acpx_sidecar_transport::AcpxSidecarEvent;
+use crate::earlier_turn_answers::EarlierTurnAnswers;
 use crate::local_runner::LocalRunnerError;
 use crate::provider_bridge::ToolResult;
 use crate::provider_events::{
@@ -119,6 +120,7 @@ pub struct AcpxProviderState {
     assistant_text: String,
     assistant_text_segment: u64,
     user_message_read: bool,
+    earlier_answers: EarlierTurnAnswers,
     progress_text: String,
     progress_text_truncated: bool,
     progress_item_id: Option<String>,
@@ -150,6 +152,7 @@ impl AcpxProviderState {
             assistant_text: String::new(),
             assistant_text_segment: 0,
             user_message_read: false,
+            earlier_answers: EarlierTurnAnswers::default(),
             progress_text: String::new(),
             progress_text_truncated: false,
             progress_item_id: None,
@@ -175,6 +178,35 @@ impl AcpxProviderState {
 
     pub fn active_turn_id(&self) -> Option<&str> {
         self.scope.active_turn_id()
+    }
+
+    /// Rebinds this provider state to a new run in-process while retaining its
+    /// settled turn identity tombstones across the live provider process epoch.
+    pub fn rebind_run(&mut self, next_run_id: impl Into<String>) -> Result<(), LocalRunnerError> {
+        if self.scope.active_turn_id().is_some() || self.has_pending_requests() {
+            return Err(LocalRunnerError::invalid(
+                "ACPX provider state cannot rebind run while work is active",
+            ));
+        }
+        self.scope.rebind_run(next_run_id)?;
+        self.provider_requests = 0;
+        self.plan_revision = 0;
+        self.assistant_text.clear();
+        self.assistant_text_segment = 0;
+        self.user_message_read = false;
+        self.earlier_answers = EarlierTurnAnswers::default();
+        self.progress_text.clear();
+        self.progress_text_truncated = false;
+        self.progress_item_id = None;
+        self.progress_segment_count = 0;
+        self.last_flushed_message_id = None;
+        self.assistant_message_id = None;
+        self.native_assistant_message = None;
+        self.native_assistant_message_ids.clear();
+        self.semantic_result = None;
+        self.attempted_turn_controls.clear();
+        self.history_event_diagnostics = 0;
+        Ok(())
     }
 
     pub(crate) fn validate_new_turn_identity(&self, turn_id: &str) -> Result<(), LocalRunnerError> {
@@ -248,6 +280,7 @@ impl AcpxProviderState {
         self.assistant_text.clear();
         self.assistant_text_segment = 0;
         self.user_message_read = false;
+        self.earlier_answers = EarlierTurnAnswers::default();
         self.progress_text.clear();
         self.progress_text_truncated = false;
         self.progress_item_id = None;
@@ -452,14 +485,15 @@ impl AcpxProviderState {
                 let mut events = self.end_pending_runtime_requests(status);
                 // Dispatched semantic effects outlive the provider turn. Their
                 // authority results, not this terminal event, retire them.
-                if status == AcpxTurnStatus::Completed && !self.assistant_text.is_empty() {
+                let final_text = self
+                    .earlier_answers
+                    .final_text(std::mem::take(&mut self.assistant_text));
+                if status == AcpxTurnStatus::Completed && !final_text.is_empty() {
                     events.push(AcpxProviderStateEvent::AssistantMessage {
                         turn_id: turn_id.clone(),
-                        text: std::mem::take(&mut self.assistant_text),
+                        text: final_text,
                         segment: self.assistant_text_segment,
                     });
-                } else {
-                    self.assistant_text.clear();
                 }
                 self.assistant_text_segment = 0;
                 self.progress_text.clear();
@@ -705,6 +739,8 @@ impl AcpxProviderState {
                 self.assistant_text_segment = self.progress_segment_count;
             }
             self.assistant_text.push_str(raw_text);
+            self.earlier_answers
+                .observe_text(raw_text, starts_new_message || native_boundary_clears);
             if let Some(turn_id) = event.turn_id.as_deref() {
                 let message_id_str = provider_message_id.as_deref().unwrap_or_default();
                 let reuse_message_id = !message_id_str.is_empty()
@@ -728,7 +764,9 @@ impl AcpxProviderState {
             }
         } else if payload.get("userInputRead").and_then(Value::as_bool) == Some(true) {
             self.user_message_read = true;
+            self.earlier_answers.before_next_message();
         } else if kind == AcpxRuntimeEventKind::ToolCall {
+            self.earlier_answers.observe_tool(&payload);
             if let Some(turn_id) = event.turn_id.as_deref() {
                 if let Some(progress) = self.flush_progress_text(turn_id) {
                     flushed_progress.push(progress);

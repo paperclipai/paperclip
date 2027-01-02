@@ -28,8 +28,8 @@ import { redactEventPayload } from "../redaction.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { issueService } from "../services/issues.js";
 import { approvalReadSqlCondition, canActorReadApproval } from "../services/authorization.js";
-import { authorizeAndAuditTeamBreakGlass, isBreakGlassRequested } from "../services/team-break-glass.js";
 import { REVIEW_PATH_RECOVERY_INSTRUCTION } from "../services/recovery/review-path-recovery.js";
+import { hydrateToolActionApprovals } from "../services/tool-action-approval-hydration.js";
 
 function redactApprovalPayload<T extends { payload: Record<string, unknown> }>(approval: T): T {
   return {
@@ -307,41 +307,10 @@ export function approvalRoutes(
   });
   const issueApprovalsSvc = issueApprovalService(db);
 
-  function approvalTeamScopeId(approval: { type?: string; payload?: Record<string, unknown> | null }): string | null {
-    if (
-      approval.type === "budget_override_required" &&
-      approval.payload &&
-      approval.payload.scopeType === "team" &&
-      typeof approval.payload.scopeId === "string"
-    ) {
-      return approval.payload.scopeId;
-    }
-    return null;
-  }
-
   router.param("id", async (req, res, next, id) => {
     try {
       const readable = await canActorReadApproval(db, req.actor, id);
       if (!readable) {
-        if (
-          (req.method === "GET" || req.method === "HEAD") &&
-          isBreakGlassRequested(req.query as Record<string, unknown>)
-        ) {
-          const approval = await svc.getById(id);
-          if (!approval || !hasCompanyAccess(req, approval.companyId)) {
-            res.status(404).json({ error: "Approval not found" });
-            return;
-          }
-          await authorizeAndAuditTeamBreakGlass(db, {
-            companyId: approval.companyId,
-            teamId: approvalTeamScopeId(approval),
-            actor: req.actor,
-            resourceType: "approval",
-            resourceId: approval.id,
-          });
-          next();
-          return;
-        }
         res.status(404).json({ error: "Approval not found" });
         return;
       }
@@ -414,22 +383,13 @@ export function approvalRoutes(
   router.get("/companies/:companyId/approvals", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const breakGlass = isBreakGlassRequested(req.query as Record<string, unknown>);
-    if (breakGlass) {
-      await authorizeAndAuditTeamBreakGlass(db, {
-        companyId,
-        teamId: null,
-        actor: req.actor,
-        resourceType: "approval",
-        resourceId: companyId,
-      });
-    }
-    const readConditionPromise = breakGlass ? Promise.resolve(undefined) : approvalReadSqlCondition(db, req.actor);
+    const readConditionPromise = approvalReadSqlCondition(db, req.actor);
     readConditionPromise.catch(() => {});
     if (!(await assertApprovalAccessAllowed(req, res, companyId))) return;
     const status = req.query.status as string | undefined;
     const rows = await svc.list(companyId, status, await readConditionPromise);
-    res.json(rows.map((approval) => redactApprovalPayload(approval)));
+    const hydrated = await hydrateToolActionApprovals(db, rows, { actor: req.actor });
+    res.json(hydrated.map((approval) => redactApprovalPayload(approval)));
   });
 
   router.get("/approvals/:id", async (req, res) => {
@@ -437,7 +397,8 @@ export function approvalRoutes(
     const approval = await getAccessibleResource(req, res, svc.getById(id), "Approval not found");
     if (!approval) return;
     if (!(await assertApprovalAccessAllowed(req, res, approval.companyId))) return;
-    res.json(redactApprovalPayload(approval));
+    const [hydrated] = await hydrateToolActionApprovals(db, [approval], { actor: req.actor });
+    res.json(redactApprovalPayload(hydrated ?? approval));
   });
 
   router.post("/companies/:companyId/approvals", validate(createApprovalSchema), async (req, res) => {

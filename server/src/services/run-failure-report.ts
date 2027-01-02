@@ -89,7 +89,7 @@ export function emitTerminalRunFailure(
   } else if (!isRunFailureStatus(run.status) || isPendingNativeRetry(run)) {
     return false;
   }
-  void emitAgentTaskRun(db, run);
+  void emitAgentTaskRun(db, run, options?.before);
   if (options?.failureReport !== false) {
     void reportRunFailure(db, run, options?.failureReport);
   }

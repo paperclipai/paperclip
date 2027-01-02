@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { expect, type Page } from "@playwright/test";
 import type { RequestConfirmationInteraction } from "../../../packages/shared/src/types/issue.js";
 import { requestConfirmationPayloadSchema } from "../../../packages/shared/src/validators/issue.js";
+import { renderedPrompt } from "./external-company-secret-confirmation.js";
 import { chatCatalogHumanQuestionPolicies, chatCatalogHasExactDefinitionId } from "../chat-catalog-contract.js";
 export interface PersonalConfirmationBinding { companyId: string; issueId: string; agentId: string; userId: string; runId: string; definitionId: string; canonicalCommentId: string }
 export function personalSecretConfirmationHandoff(value: unknown, b: PersonalConfirmationBinding, guidance: (text: string) => boolean, status: "pending" | "accepted" = "pending") {
@@ -34,7 +35,7 @@ export function personalSecretConfirmationHandoff(value: unknown, b: PersonalCon
 }
 export async function acceptPersonalSecretConfirmation(page: Page, issueId: string, interactionId: string, label: string, prompt: string, remaining: () => number) {
   const card = page.getByTestId("task-chat-composer-takeover");
-  await expect(card.getByText(prompt, { exact: true })).toBeVisible({ timeout: remaining() });
+  await expect(renderedPrompt(card, prompt)).toBeVisible({ timeout: remaining() });
   const [response] = await Promise.all([
     page.waitForResponse(res => new URL(res.url()).pathname === `/api/issues/${issueId}/interactions/${interactionId}/accept` && res.request().method() === "POST", { timeout: remaining() }),
     card.getByRole("button", { name: label, exact: true }).click({ timeout: remaining() }),
@@ -50,7 +51,7 @@ export async function confirmThenStartPersonalConsumer(confirm: () => Promise<vo
 
 export async function readVisiblePersonalSecretConfirmation(page: Page, handoff: { prompt: string }, target: { origin: string; prefix: string; definitionId: string }, guidance: (text: string) => boolean, remaining: () => number) {
   const card = page.getByTestId("task-chat-composer-takeover");
-  await expect(card.getByText(handoff.prompt, { exact: true })).toBeVisible({ timeout: remaining() });
+  await expect(renderedPrompt(card, handoff.prompt)).toBeVisible({ timeout: remaining() });
   const read = () => card.evaluate((root, target) => {
     const visibility = { shown(node: Element, rect: DOMRect) {
       let opacity = 1;

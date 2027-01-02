@@ -1,7 +1,7 @@
 import { Router } from "express";
 import {
   onboardingTelemetryEventSchema,
-  onboardingTelemetryEventToPostHogProperties,
+  onboardingTelemetryEventToAnalyticsProperties,
   type OnboardingTelemetryEventInput,
 } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
@@ -92,7 +92,7 @@ export function onboardingTelemetryRoutes(options: OnboardingTelemetryRouteOptio
       }
       let delivered = false;
       if (isServerTelemetryActive()) {
-        const properties = onboardingTelemetryEventToPostHogProperties(body);
+        const properties = onboardingTelemetryEventToAnalyticsProperties(body);
         const occurredAt = resolveSafeOccurredAt(body.occurredAt, now());
         const outcome = await emitServerTelemetryPluginEvent(
           body.event,

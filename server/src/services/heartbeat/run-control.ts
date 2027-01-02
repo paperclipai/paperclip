@@ -1,6 +1,7 @@
 import { inTextArray, inUuidArray, isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
+import { externalChatRetryOwnerId } from "../../modules/external-agents/index.js";
 import { preparedStatement } from "../prepared-statements.js";
-import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
+import { executionRecoveryWait, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { observeStoppedWorkspaceRecovery } from "../workspace-recovery.js";
 import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
@@ -33,6 +34,7 @@ import {
   nativeRetryCancellationCommitCondition,
   nativeRetryCancellationEligible,
   claimCancellationRequest,
+  interruptedDuetStop,
   rethrowNativeCancellationLockConflict,
 } from "../native-runtime/native-cancellation-request.js";
 import {
@@ -750,6 +752,7 @@ export async function steerRunViaPeer(
 }
 
 export type CancelRunOptions = {
+    beforeNativeCancellationFence?: (tx: Parameters<Parameters<Db["transaction"]>[0]>[0]) => Promise<void>;
     /** Cancel only the run in the state the caller authorized. */
     expectedStatus?: "scheduled_retry" | "running";
     budgetEnforcement?: BudgetEnforcementScope;
@@ -1267,7 +1270,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         ));
         if (!comment?.body.trim()) continue;
       } else {
-        let wait = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." };
+        let wait = executionRecoveryWait();
         const admitted = await admitExplicitNativeContinuation({ db, companyId: run.companyId, issueId,
           agentId: run.agentId, actorType: wake.requestedByActorType, actorId: requestedByActorId,
           reason, commentId, successorRunId: randomUUID(), dryRun: true,
@@ -1916,11 +1919,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     return acknowledgeNativeStartupCleanup(db, scope);
   }
 
-  async function releaseStartupCleanup(run: typeof heartbeatRuns.$inferSelect, reason: string): Promise<void> {
+  async function releaseCancelledRun(run: typeof heartbeatRuns.$inferSelect, reason: string): Promise<void> {
     await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: run.finishedAt ?? new Date(), error: reason });
     await releaseIssueExecutionAndPromote(run);
     await finalizeAgentStatus(run.agentId, "cancelled", undefined, { wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run) });
-    await startNextQueuedRunForAgent(run.agentId);
   }
 
   async function cancelRun(
@@ -1940,6 +1942,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     };
     const stopIssueId = run.nativeIssueId ?? run.issueId ?? (typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null);
     const revokesTaskRunWrites = options.resultJson?.cancelledByActorType === "user" || options.errorCode === "issue_reassigned";
+    if (options.beforeNativeCancellationFence && (run.runtimeMode !== "native" || options.expectedStatus !== "running" ||
+      revokesTaskRunWrites || options.cancellationRequestId || options.budgetEnforcement || committedBudgetCancellation || options.nativeStopRecovery)) {
+      throw conflict("A conditional native cancellation requires an active run and an independent cancellation request.");
+    }
     let cancellationClaimed = false;
     let stopRetryClaimed = false;
     if (stopIssueId && revokesTaskRunWrites) {
@@ -1958,6 +1964,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         const [current] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
           eq(heartbeatRuns.companyId, run!.companyId))).for("update");
         if (!current || (options.expectedStatus && current.status !== options.expectedStatus)) return false;
+        const ownerId = attribution.cancelledByActorType === "user" && await externalChatRetryOwnerId(tx, current);
+        if (ownerId) {
+          throw conflict("This attempt ended before Stop arrived. If a retry is pending, use Stop on that attempt.", {
+            code: "chat_retry_stop_target_changed", runId,
+            ...(ownerId !== runId ? { retryRunId: ownerId } : {}),
+          });
+        }
         run = current;
         if (options.cancellationRequestId) {
           run = await claimCancellationRequest(tx as unknown as Db, runId, run!.companyId, options.cancellationRequestId,
@@ -2068,12 +2081,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         abortRunPreparation(run.id, reason);
       }
       if (run.status === "cancelled" && readNativeStartupCleanup(run)?.state === "complete" && await settleStartupCleanup(run)) {
-        await releaseStartupCleanup(run, reason);
+        await releaseCancelledRun(run, reason);
+        await startNextQueuedRunForAgent(run.agentId);
       }
       return run;
     }
     let errorCode = options.errorCode ?? "cancelled";
-    let cancellation = ((options.expectedStatus || committedBudgetCancellation) && run.resultJson?.startupCancellation
+    let cancellation = (options.nativeStopRecovery ? interruptedDuetStop(run) : null) ?? ((options.expectedStatus || committedBudgetCancellation) && run.resultJson?.startupCancellation
       ? readRunCancellation(run.resultJson) : null) ?? requestedRunCancellation(options.resultJson ?? {}, reason);
 
     const pendingProcessCancellation = processRunCancellationSettlements.get(
@@ -2123,13 +2137,17 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         }).where(and(eq(heartbeatRuns.id, runId), inArray(heartbeatRuns.status,
           options.expectedStatus ? [options.expectedStatus] : pendingNativeRetry ? [...CANCELLABLE_HEARTBEAT_RUN_STATUSES, "failed"] : [...CANCELLABLE_HEARTBEAT_RUN_STATUSES],
         ))).returning();
+        if (!fenced && options.beforeNativeCancellationFence) throw conflict("Run changed before cancellation.");
         return fenced ?? null;
       };
       let fenced: typeof run | null;
       try {
         fenced = options.budgetEnforcement
           ? await withCurrentBudgetEnforcement(db, options.budgetEnforcement, fence)
-          : await db.transaction(tx => fence(tx as unknown as Db));
+          : await db.transaction(async tx => {
+            await options.beforeNativeCancellationFence?.(tx);
+            return fence(tx as unknown as Db);
+          });
       } catch (error) {
         stopOwnership?.release();
         throw error;
@@ -2704,6 +2722,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
 
   return {
     cancelBudgetScopeWork,
+    releaseCancelledRun,
     releaseIssueExecutionAndPromote,
     releaseEnvironmentLeasesForRun,
     acknowledgeRemoteStop,

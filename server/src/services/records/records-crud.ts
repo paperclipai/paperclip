@@ -42,6 +42,7 @@ import {
   syncRecordDocumentTitleInTx,
   upsertRecordDocumentInTx,
 } from "./records-hydrate.js";
+import { isGenerationCurrent } from "./records-generation.js";
 import {
   applyRelationOperationsInTx,
   validateCompanyPrincipalsInValues,
@@ -508,7 +509,9 @@ async function applyRecordPatchToExistingInTx(params: {
 
   if (
     patch.expectedGeneration !== undefined &&
-    existingRecord.generation !== patch.expectedGeneration
+    (patch.body !== undefined
+      ? existingRecord.generation !== patch.expectedGeneration
+      : !(await isGenerationCurrent(tx, existingRecord, patch.expectedGeneration)))
   ) {
     const currentDetail = await hydrateCompanyRecordDetailInTx({
       tx,

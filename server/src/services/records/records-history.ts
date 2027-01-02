@@ -678,6 +678,7 @@ export async function listRecordHistory(
             databaseId: records.databaseId,
             databaseAccessMode: recordDatabases.accessMode,
             databaseCreatedByUserId: recordDatabases.createdByUserId,
+            databaseOwnerTeamId: recordDatabases.ownerTeamId,
           })
           .from(records)
           .innerJoin(recordDatabases, eq(recordDatabases.id, records.databaseId))
@@ -717,12 +718,17 @@ export async function listRecordHistory(
     if (actor) {
       const targetDbMeta = new Map<
         string,
-        { accessMode: RecordDatabaseRow["accessMode"]; createdByUserId: string | null }
+        {
+          accessMode: RecordDatabaseRow["accessMode"];
+          createdByUserId: string | null;
+          ownerTeamId: string | null;
+        }
       >();
       for (const tr of targetRecordRows) {
         targetDbMeta.set(tr.databaseId, {
           accessMode: tr.databaseAccessMode,
           createdByUserId: tr.databaseCreatedByUserId ?? null,
+          ownerTeamId: tr.databaseOwnerTeamId ?? null,
         });
       }
       const permRows = await db
@@ -917,6 +923,7 @@ export async function listRecordDocumentRevisions(
       changeSummary: documentRevisions.changeSummary,
       createdByAgentId: documentRevisions.createdByAgentId,
       createdByUserId: documentRevisions.createdByUserId,
+      contributorUserIds: documentRevisions.contributorUserIds,
       createdByRunId: documentRevisions.createdByRunId,
       createdAt: documentRevisions.createdAt,
     })
@@ -948,6 +955,7 @@ export async function listRecordDocumentRevisions(
     changeSummary: row.changeSummary ?? null,
     createdByAgentId: row.createdByAgentId ?? null,
     createdByUserId: row.createdByUserId ?? null,
+    contributorUserIds: row.contributorUserIds,
     createdByRunId: row.createdByRunId ?? null,
     createdAt: row.createdAt.toISOString(),
     isLatest: docRow.latestRevisionId === row.id,
@@ -1014,6 +1022,7 @@ export async function getRecordDocumentRevision(
       changeSummary: documentRevisions.changeSummary,
       createdByAgentId: documentRevisions.createdByAgentId,
       createdByUserId: documentRevisions.createdByUserId,
+      contributorUserIds: documentRevisions.contributorUserIds,
       createdByRunId: documentRevisions.createdByRunId,
       createdAt: documentRevisions.createdAt,
       latestRevisionId: documents.latestRevisionId,
@@ -1048,6 +1057,7 @@ export async function getRecordDocumentRevision(
     changeSummary: row.changeSummary ?? null,
     createdByAgentId: row.createdByAgentId ?? null,
     createdByUserId: row.createdByUserId ?? null,
+    contributorUserIds: row.contributorUserIds,
     createdByRunId: row.createdByRunId ?? null,
     createdAt: row.createdAt.toISOString(),
     isLatest,
@@ -1130,6 +1140,16 @@ export async function restoreRecordDocumentRevision(
 
     if (!targetRev) {
       throw notFound("Document revision not found");
+    }
+    if (input.baseRevisionId !== undefined && input.baseRevisionId !== docRow.latestRevisionId) {
+      throw new RecordGenerationConflictError(await hydrateCompanyRecordDetailInTx({
+        tx,
+        companyId,
+        database: databaseRow,
+        recordRow,
+        activeColumns,
+        actor,
+      }));
     }
     if (docRow.latestRevisionId === targetRev.id) {
       throw conflict("Selected revision is already the latest revision", {

@@ -6,6 +6,7 @@ import {
   getNativeConnectorYieldOverrides,
   NATIVE_CONNECTOR_YIELD_OVERRIDES_ENV_KEY,
 } from "../services/connection-native-yield.js";
+import { HOST_HEALTH_CONFIG_ENV_KEY } from "../services/host-health-config.js";
 
 describe("connection-native-yield", () => {
   const slack = getConnectableAppDefinition("slack")!;
@@ -49,11 +50,64 @@ describe("connection-native-yield", () => {
     }
   });
 
-  it("never yields native connectors on self-hosted instances", () => {
+  it("never yields native connectors on self-hosted instances unless configured via host health policy", () => {
     const yields = createNativeConnectorYield({}, {
       [NATIVE_CONNECTOR_YIELD_OVERRIDES_ENV_KEY]: '{"slack":"yield","box":"yield"}',
     });
     expect(yields(slack)).toBe(false);
     expect(yields(box)).toBe(false);
+  });
+
+  it("applies PAPERCLIP_HOST_HEALTH_CONFIG connectorPolicy yieldOverrides and yieldCustomerOAuthToAggregators identically to health", () => {
+    // Cloud deployment overriding Box to native via PAPERCLIP_HOST_HEALTH_CONFIG.
+    const cloudWithBoxNative = {
+      ...cloudEnv,
+      [HOST_HEALTH_CONFIG_ENV_KEY]: JSON.stringify({
+        connectorPolicy: {
+          yieldOverrides: { box: "native", slack: "yield" },
+        },
+      }),
+    };
+    expect(getNativeConnectorYieldOverrides(cloudWithBoxNative)).toEqual({ box: "native", slack: "yield" });
+    const cloudYields = createNativeConnectorYield({}, cloudWithBoxNative);
+    expect(cloudYields(box)).toBe(false);
+    expect(cloudYields(slack)).toBe(true);
+
+    // Explicit PAPERCLIP_HOST_HEALTH_CONFIG overrides legacy env var for the same slug while merging distinct slugs.
+    const mergedEnv = {
+      ...cloudEnv,
+      [NATIVE_CONNECTOR_YIELD_OVERRIDES_ENV_KEY]: '{"box":"yield","slack":"yield"}',
+      [HOST_HEALTH_CONFIG_ENV_KEY]: JSON.stringify({
+        connectorPolicy: {
+          yieldOverrides: { box: "native" },
+        },
+      }),
+    };
+    expect(getNativeConnectorYieldOverrides(mergedEnv)).toEqual({ box: "native", slack: "yield" });
+    const mergedYields = createNativeConnectorYield({}, mergedEnv);
+    expect(mergedYields(box)).toBe(false);
+    expect(mergedYields(slack)).toBe(true);
+
+    // Cloud deployment disabling aggregator yielding via PAPERCLIP_HOST_HEALTH_CONFIG.
+    const cloudDisabled = createNativeConnectorYield({}, {
+      ...cloudEnv,
+      [HOST_HEALTH_CONFIG_ENV_KEY]: JSON.stringify({
+        connectorPolicy: { yieldCustomerOAuthToAggregators: false },
+      }),
+    });
+    expect(cloudDisabled(box)).toBe(false);
+    expect(cloudDisabled(slack)).toBe(false);
+
+    // Non-Cloud host enabling aggregator yielding and overrides via PAPERCLIP_HOST_HEALTH_CONFIG.
+    const nonCloudEnabled = createNativeConnectorYield({}, {
+      [HOST_HEALTH_CONFIG_ENV_KEY]: JSON.stringify({
+        connectorPolicy: {
+          yieldCustomerOAuthToAggregators: true,
+          yieldOverrides: { box: "native", slack: "yield" },
+        },
+      }),
+    });
+    expect(nonCloudEnabled(box)).toBe(false);
+    expect(nonCloudEnabled(slack)).toBe(true);
   });
 });

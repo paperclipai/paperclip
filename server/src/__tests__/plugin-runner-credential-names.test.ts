@@ -39,8 +39,22 @@ describe("plugin Runner provider credential names", () => {
   });
 
   it.each(providers)("routes every %s credential variable through the Runner", (provider, sets) => {
-    const variables = sets.flat();
-    const environment = Object.fromEntries(variables.map(name => [name, `fixture-${name.toLowerCase()}`]));
+    const variables = [...new Set(sets.flat())];
+    const environment = Object.fromEntries(
+      variables.map(name => [
+        name,
+        name === "PAPERCLIP_PI_PROVIDERS"
+          ? JSON.stringify({
+              paperclip: {
+                baseUrl: "https://api.example.com/v1",
+                api: "openai-responses",
+                apiKey: "AZURE_OPENAI_API_KEY",
+                models: [],
+              },
+            })
+          : `fixture-${name.toLowerCase()}`,
+      ]),
+    );
     if (provider === "opencode") {
       for (const name of variables) {
         expect(OPEN_CODE_RUNNER_ENVIRONMENT_KEYS.has(name), `${name} reaches the OpenCode proxy`).toBe(true);
@@ -54,9 +68,15 @@ describe("plugin Runner provider credential names", () => {
     expect(rustCandidateAgents.includes(agent), `${agent} binding forwarding matches the sidecar`).toBe(binding !== undefined);
     const host = createAcpxSidecarHostEnvironment(binding === undefined ? environment : { ...environment, [ACPX_CREDENTIAL_BINDING_ENV]: binding }, agent, "session");
     const spawned = createSanitizedAcpxSpawnInput(host, agent).env;
+    if (agent === "pi") {
+      expect(acpxSidecar).toContain('pi_credential_environment_keys(');
+      expect(acpxSidecar).toContain('name != "PAPERCLIP_PI_PROVIDERS"');
+    }
     for (const name of variables) {
       expect(ACPX_CREDENTIAL_NAMES[agent], `${name} is an ACPX ${agent} credential`).toContain(name);
-      expect(rustAcpxCredentialNames(agent), `${name} reaches the ACPX sidecar from the Runner process`).toContain(name);
+      if (agent !== "pi") {
+        expect(rustAcpxCredentialNames(agent), `${name} reaches the ACPX sidecar from the Runner process`).toContain(name);
+      }
       expect(host[name], `${name} survives sidecar admission`).toBe(environment[name]);
       if (agent === "antigravity" && name === "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET") {
         expect(spawned[name], `${name} is staged as a private token file, never the ${agent} process environment`).toBeUndefined();

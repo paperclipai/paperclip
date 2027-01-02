@@ -35,68 +35,6 @@ function useProjectCollectionSupport(companyId: string) {
   return { agents, projects, liveRuns };
 }
 
-export function ProjectIssuesList({
-  projectId,
-  projectName,
-  companyId,
-  issuesQuery,
-}: {
-  projectId: string;
-  projectName?: string;
-  companyId: string;
-  issuesQuery: UseQueryResult<Issue[]>;
-}) {
-  const location = useLocation();
-  const { agents, projects, liveRuns } = useProjectCollectionSupport(companyId);
-  const { data: issues } = issuesQuery;
-  const issuesView = useQueryView(issuesQuery);
-  const liveIssueIds = useMemo(() => collectLiveIssueIds(liveRuns, issues), [issues, liveRuns]);
-  const updateIssue = useUpdateIssueMutation({
-    companyId,
-    invalidateKeys: [queryKeys.issues.listByProject(companyId, projectId), queryKeys.issues.list(companyId)],
-  });
-  const issueLinkState = useMemo(
-    () =>
-      projectName
-        ? createIssueDetailLocationState(projectName, `${location.pathname}${location.search}`, "issues")
-        : undefined,
-    [location.pathname, location.search, projectName],
-  );
-  const searchFilters = useMemo(() => ({ projectId }), [projectId]);
-
-  if (issuesView.kind === "error") {
-    return (
-      <QueryErrorState
-        error={issuesView.error}
-        action="load project tasks"
-        onRetry={issuesView.retry}
-        retrying={issuesView.isFetching}
-      />
-    );
-  }
-
-  return (
-    <TaskCollection
-      companyId={companyId}
-      issues={issues ?? []}
-      isLoading={issuesView.kind === "loading" || issuesView.kind === "reconnecting"}
-      agents={agents}
-      projects={projects}
-      liveIssueIds={liveIssueIds}
-      projectId={projectId}
-      collectionKey="project-issues"
-      viewStateKey="paperclip:project-issues-view"
-      ariaLabel={projectName ? `${projectName} tasks` : "Project tasks"}
-      issueLinkState={issueLinkState}
-      searchFilters={searchFilters}
-      searchWithinLoadedIssues={false}
-      enableAgentCreatedVisibilityFilter
-      emptyMessage="No tasks in this project"
-      onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
-    />
-  );
-}
-
 export function ProjectPluginOperationsList({
   projectId,
   projectName,

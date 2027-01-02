@@ -31,6 +31,7 @@ import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 
 const mdxEditorMockState = vi.hoisted(() => ({
   linkValidator: null as ((url: string) => boolean) | null,
+  linkDialogPluginCalls: 0,
   pluginDefinitions: [] as unknown[],
   emitMountEmptyReset: false,
   editableOnMount: true,
@@ -187,6 +188,14 @@ vi.mock("@mdxeditor/editor", async () => {
         contentEditable={mdxEditorMockState.editableOnMount}
         suppressContentEditableWarning
         onKeyDown={(event) => {
+          const hasLinkDialog = Boolean(
+            plugins?.some((plugin) => (plugin as { __isLinkDialogPlugin?: boolean })?.__isLinkDialogPlugin),
+          );
+          if (hasLinkDialog && event.key.toLowerCase() === "k" && (event.metaKey || event.ctrlKey)) {
+            event.preventDefault();
+            event.stopPropagation();
+            return;
+          }
           if (event.key === "Delete" || event.key === "Backspace") {
             setContent("");
             onChange?.("");
@@ -214,7 +223,10 @@ vi.mock("@mdxeditor/editor", async () => {
     createRootEditorSubscription$: Symbol("createRootEditorSubscription$"),
     headingsPlugin: () => ({}),
     imagePlugin: () => ({}),
-    linkDialogPlugin: () => ({}),
+    linkDialogPlugin: () => {
+      mdxEditorMockState.linkDialogPluginCalls += 1;
+      return { __isLinkDialogPlugin: true };
+    },
     linkPlugin: (options: { validateUrl: (url: string) => boolean }) => {
       mdxEditorMockState.linkValidator = options.validateUrl;
       return {};
@@ -346,6 +358,7 @@ describe("MarkdownEditor", () => {
     vi.clearAllMocks();
     vi.unstubAllGlobals();
     mdxEditorMockState.linkValidator = null;
+    mdxEditorMockState.linkDialogPluginCalls = 0;
     mdxEditorMockState.pluginDefinitions = [];
     mdxEditorMockState.emitMountEmptyReset = false;
     mdxEditorMockState.editableOnMount = true;
@@ -705,6 +718,124 @@ describe("MarkdownEditor", () => {
       } finally { await harness.close(); }
     },
   );
+
+  it("does not register linkDialogPlugin and lets Cmd+K / Ctrl+K bubble to the global command palette", async () => {
+    const received: Array<{ key: string; metaKey: boolean; ctrlKey: boolean; defaultPrevented: boolean }> = [];
+    const onDocumentKeyDown = (event: KeyboardEvent) => {
+      if (event.key.toLowerCase() === "k" && (event.metaKey || event.ctrlKey)) {
+        received.push({
+          key: event.key,
+          metaKey: event.metaKey,
+          ctrlKey: event.ctrlKey,
+          defaultPrevented: event.defaultPrevented,
+        });
+      }
+    };
+    document.addEventListener("keydown", onDocumentKeyDown);
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(<MarkdownEditor value="Hello world" onChange={vi.fn()} />);
+      });
+      await flush();
+
+      expect(mdxEditorMockState.linkDialogPluginCalls).toBe(0);
+
+      const editable = container.querySelector<HTMLElement>('[contenteditable="true"]');
+      expect(editable).not.toBeNull();
+      editable!.focus();
+
+      await act(async () => {
+        editable!.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true }));
+        editable!.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true, cancelable: true }));
+      });
+
+      expect(received).toEqual([
+        { key: "k", metaKey: true, ctrlKey: false, defaultPrevented: false },
+        { key: "k", metaKey: false, ctrlKey: true, defaultPrevented: false },
+      ]);
+    } finally {
+      document.removeEventListener("keydown", onDocumentKeyDown);
+      await act(async () => root.unmount());
+    }
+  });
+
+  it("trims surrounding whitespace when pasting a URL over selected text", async () => {
+    const harness = await createSelectedTextPasteHarness();
+    try {
+      expect(harness.paste("  https://example.test/docs \n")).toEqual({
+        text: '{"status":"pending"}',
+        links: ["https://example.test/docs"],
+      });
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("updates an existing link URL when pasting a URL over selected link text", async () => {
+    const harness = await createSelectedTextPasteHarness();
+    try {
+      const data = new DataTransfer();
+      data.setData("text/plain", "https://new.example.test/path");
+      const event = new ClipboardEvent("paste", { clipboardData: data, cancelable: true });
+      harness.editor.update(() => {
+        const textNode = $createTextNode("click here");
+        const linkNode = $createLinkNode("https://old.example.test");
+        linkNode.append(textNode);
+        $getRoot().clear().append($createParagraphNode().append(linkNode));
+        textNode.select(0, textNode.getTextContentSize());
+        harness.editor.dispatchCommand(PASTE_COMMAND, event);
+      }, { discrete: true });
+      const result = harness.editor.getEditorState().read(() => ({
+        text: $getRoot().getTextContent(),
+        links: $getRoot().getAllTextNodes().map(node => node.getParent()).filter($isLinkNode).map(node => node.getURL()),
+      }));
+      expect(result).toEqual({
+        text: "click here",
+        links: ["https://new.example.test/path"],
+      });
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("pastes a URL as plain text when selection is inside inline code", async () => {
+    const harness = await createSelectedTextPasteHarness();
+    try {
+      const data = new DataTransfer();
+      data.setData("text/plain", "https://example.test/code");
+      const event = new ClipboardEvent("paste", { clipboardData: data, cancelable: true });
+      harness.editor.update(() => {
+        const codeNode = $createTextNode("snippet");
+        codeNode.setFormat("code");
+        $getRoot().clear().append($createParagraphNode().append(codeNode));
+        codeNode.select(0, codeNode.getTextContentSize());
+        harness.editor.dispatchCommand(PASTE_COMMAND, event);
+      }, { discrete: true });
+      const result = harness.editor.getEditorState().read(() => ({
+        text: $getRoot().getTextContent(),
+        links: $getRoot().getAllTextNodes().map(node => node.getParent()).filter($isLinkNode).map(node => node.getURL()),
+      }));
+      expect(result).toEqual({
+        text: "https://example.test/code",
+        links: [],
+      });
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("replaces selected text as plain text for javascript:// URLs", async () => {
+    const harness = await createSelectedTextPasteHarness();
+    try {
+      expect(harness.paste("javascript://alert(1)")).toEqual({
+        text: "javascript://alert(1)",
+        links: [],
+      });
+    } finally {
+      await harness.close();
+    }
+  });
 
   it("allows a user to clear loaded text as the first editor change", async () => {
     const handleChange = vi.fn();
@@ -2279,6 +2410,43 @@ describe("MarkdownEditor", () => {
       menu.dispatchEvent(wheel);
     });
     expect(wheel.defaultPrevented).toBe(false);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("renders a project's custom icon in the mention menu and falls back to folder when unset", async () => {
+    const handleChange = vi.fn();
+    const mentions: MentionOption[] = [
+      {
+        id: "project:project-flame",
+        kind: "project",
+        name: "Paperclip",
+        projectId: "project-flame",
+        projectColor: "#22c55e",
+        projectIcon: "flame",
+      },
+      {
+        id: "project:project-default",
+        kind: "project",
+        name: "Paperclip Cloud",
+        projectId: "project-default",
+        projectColor: "#ec4899",
+        projectIcon: null,
+      },
+    ];
+    const { menu, root } = await openMentionMenuFor(handleChange, mentions, "Paperclip");
+
+    const options = Array.from(menu.querySelectorAll<HTMLButtonElement>('button[type="button"]'));
+    const flameOption = options.find((btn) => btn.textContent?.includes("Paperclip") && !btn.textContent?.includes("Cloud"));
+    const defaultOption = options.find((btn) => btn.textContent?.includes("Paperclip Cloud"));
+
+    expect(flameOption).toBeDefined();
+    expect(defaultOption).toBeDefined();
+    expect(flameOption!.querySelector("svg.lucide-flame")).not.toBeNull();
+    expect(flameOption!.querySelector("svg.lucide-folder")).toBeNull();
+    expect(defaultOption!.querySelector("svg.lucide-folder")).not.toBeNull();
 
     await act(async () => {
       root.unmount();

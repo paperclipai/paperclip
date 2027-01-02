@@ -603,9 +603,8 @@ describe("channel-partitioned managed webhook broker drains", () => {
     );
     expect(withBindingScopes.managedChannelScopes.get(managedSlack.id)).toEqual({ "slack-events": { mode: "all" } });
     expect(withBindingScopes.managedGitHubBindingsScopes.get(managedSlack.id)).toEqual({ mode: "all" });
-    expect(withBindingScopes.legacyFallbackGitHubBindingsScope).toBeNull();
 
-    // Scope check: if a plugin explicitly lacks setWebhookBinding, githubBindings falls back to legacy instead.
+    // Scope check: if a plugin explicitly lacks setWebhookBinding, it gets no githubBindingsScope.
     const withoutBindingScopes = await resolveManagedPluginsScopes(
       db,
       [{ pluginId: managedSlack.id, pluginKey: managedSlack.pluginKey, channels: ["slack-events"], supportsSetWebhookBinding: false }],
@@ -613,7 +612,6 @@ describe("channel-partitioned managed webhook broker drains", () => {
       env,
     );
     expect(withoutBindingScopes.managedGitHubBindingsScopes.get(managedSlack.id)).toBeUndefined();
-    expect(withoutBindingScopes.legacyFallbackGitHubBindingsScope).toEqual({ mode: "all" });
 
     const prEvent = {
       id: "gh_pr_via_slack_broker",

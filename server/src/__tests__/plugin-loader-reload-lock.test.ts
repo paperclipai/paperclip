@@ -49,6 +49,7 @@ import { logger } from "../middleware/logger.js";
 import { createManagedBundledPluginWorkerRecovery } from "../app.js";
 import { pluginLifecycleManager } from "../services/plugin-lifecycle.js";
 import {
+  DEFAULT_LOAD_ALL_CONCURRENCY,
   PLUGIN_ACTIVATION_TIMEOUT_ERROR_PREFIX,
   pluginLoader,
   type PluginRuntimeServices,
@@ -256,6 +257,28 @@ describe("plugin activations outside the lifecycle manager and the per-plugin re
     expect(livePids("mute")).toEqual([]);
   }, 60_000);
 
+  it.each(["disable", "unload"] as const)("finishes a %s while the plugin waits for a boot activation slot", async (operation) => {
+    const busy = Array.from({ length: DEFAULT_LOAD_ALL_CONCURRENCY }, (_, index) => `busy-${index}`);
+    for (const id of busy) addPlugin(id);
+    addPlugin("queued", { released: true });
+    addPlugin("last", { released: true });
+    const { loader, lifecycle, markError } = createRuntime();
+    const boot = loader.loadAll();
+    await Promise.all(busy.map(starting));
+
+    expect(await within(5_000, lifecycle[operation]("queued"))).toMatchObject({
+      status: operation === "disable" ? "disabled" : "uninstalled",
+    });
+    expect(busy.map((id) => workerManager.getWorker(id)?.status)).toEqual(busy.map(() => "starting"));
+    expect(workerManager.getWorker("last")).toBeUndefined();
+
+    for (const id of busy) release(id);
+    expect(await boot).toMatchObject({ succeeded: busy.length + 1, failed: 1 });
+    expect(workerManager.isRunning("last")).toBe(true);
+    expect(workerManager.getWorker("queued")).toBeUndefined();
+    expect(markError).not.toHaveBeenCalled();
+  }, 30_000);
+
   it("does not start a worker when a disable arrives before boot reaches the worker start", async () => {
     addPlugin("early");
     let deliver!: () => void;
@@ -431,7 +454,7 @@ describe("plugin activations outside the lifecycle manager and the per-plugin re
       const plugin = addPlugin("held", { ...timedOut, released: true });
       const { loader } = createRuntime();
       const lock = holdLock("held");
-      expect(loader.requestActivationTimeoutRecovery(plugin)).toBe(true);
+      expect(loader.requestActivationTimeoutRecovery(plugin)).toBe("in_flight");
 
       let deadline: ReturnType<typeof setTimeout> | undefined;
       const outcome = await Promise.race([
@@ -450,7 +473,7 @@ describe("plugin activations outside the lifecycle manager and the per-plugin re
     it("still waits for a recovery that holds the lock", async () => {
       const plugin = addPlugin("slow", timedOut);
       const { loader } = createRuntime();
-      expect(loader.requestActivationTimeoutRecovery(plugin)).toBe(true);
+      expect(loader.requestActivationTimeoutRecovery(plugin)).toBe("in_flight");
       await starting("slow");
 
       let stopped = false;

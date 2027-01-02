@@ -111,7 +111,16 @@ export function shareLevelToGrantFlags(level: DatabaseShareLevel): Pick<
 }
 
 export function permissionRowToGrantDto(
-  perm: RecordDatabasePermission,
+  perm: Pick<
+    RecordDatabasePermission,
+    | "principalType"
+    | "principalId"
+    | "canRead"
+    | "canCreate"
+    | "canUpdate"
+    | "canDelete"
+    | "canManageSchema"
+  >,
 ): RecordDatabasePermissionGrantDto {
   return {
     principalType: perm.principalType,
@@ -143,10 +152,12 @@ function isNonHumanRoleId(roleId: string): boolean {
   return normalized === "*" || normalized === "agent" || !HUMAN_ONLY_ROLE_IDS.has(normalized);
 }
 
-function LowTrustWriteLockWarningBanner({
+export function LowTrustWriteLockWarningBanner({
   warning,
+  scopeLabel = "this database",
 }: {
   warning: RecordDatabaseLowTrustWriteLockWarning;
+  scopeLabel?: string;
 }) {
   return (
     <div
@@ -157,8 +168,8 @@ function LowTrustWriteLockWarningBanner({
       <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-warning" aria-hidden="true" />
       <span>
         Granting a standard-trust agent read access will block{" "}
-        <span className="font-semibold">{formatLowTrustAgentNames(warning)}</span> from writing to
-        this database.
+        <span className="font-semibold">{formatLowTrustAgentNames(warning)}</span> from writing to{" "}
+        {scopeLabel}.
       </span>
     </div>
   );
@@ -166,18 +177,26 @@ function LowTrustWriteLockWarningBanner({
 
 export interface OpenDatabaseConfirmDialogProps {
   databaseName: string;
+  title?: string;
+  description?: string;
+  notice?: string | null;
   open: boolean;
   pending?: boolean;
   lowTrustWriteLockWarning?: RecordDatabaseLowTrustWriteLockWarning;
+  lowTrustScopeLabel?: string;
   onOpenChange: (open: boolean) => void;
   onConfirm: () => void;
 }
 
 export function OpenDatabaseConfirmDialog({
   databaseName,
+  title,
+  description,
+  notice = null,
   open,
   pending = false,
   lowTrustWriteLockWarning,
+  lowTrustScopeLabel,
   onOpenChange,
   onConfirm,
 }: OpenDatabaseConfirmDialogProps) {
@@ -188,14 +207,22 @@ export function OpenDatabaseConfirmDialog({
     <AlertDialog open={open} onOpenChange={onOpenChange}>
       <AlertDialogContent className={ANALYTICS_WORK_CONTENT_CLASS}>
         <AlertDialogHeader>
-          <AlertDialogTitle>Open {databaseName} to the company?</AlertDialogTitle>
+          <AlertDialogTitle>{title ?? `Open ${databaseName} to the company?`}</AlertDialogTitle>
           <AlertDialogDescription>
-            Everyone in the company and its agents will be able to browse and edit
-            records in this database.
+            {description ??
+              "Everyone in the company and its agents will be able to browse and edit records in this database."}
           </AlertDialogDescription>
         </AlertDialogHeader>
+        {notice ? (
+          <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+            {notice}
+          </p>
+        ) : null}
         {showLowTrustWarning && lowTrustWriteLockWarning ? (
-          <LowTrustWriteLockWarningBanner warning={lowTrustWriteLockWarning} />
+          <LowTrustWriteLockWarningBanner
+            warning={lowTrustWriteLockWarning}
+            scopeLabel={lowTrustScopeLabel}
+          />
         ) : null}
         <AlertDialogFooter className="sm:justify-between">
           <AlertDialogCancel disabled={pending}>Cancel</AlertDialogCancel>
@@ -210,15 +237,19 @@ export function OpenDatabaseConfirmDialog({
 
 export interface DatabaseShareDialogProps {
   companyId: string;
-  database: Pick<
-    RecordDatabase,
-    | "id"
-    | "path"
-    | "name"
-    | "accessMode"
-    | "createdByUserId"
-    | "effectivePermissions"
-  > | null;
+  database:
+    | (Pick<
+        RecordDatabase,
+        | "id"
+        | "path"
+        | "name"
+        | "accessMode"
+        | "createdByUserId"
+        | "effectivePermissions"
+      > & {
+        createdByAgentId?: string | null;
+      })
+    | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }
@@ -278,8 +309,14 @@ export function DatabaseShareDialog({
   const effectivePermissions =
     permissionsQuery.data?.effectivePermissions ?? database?.effectivePermissions;
   const canManage = effectivePermissions?.manage_schema !== false;
+  const canEditRecords = Boolean(
+    effectivePermissions?.create ||
+      effectivePermissions?.update ||
+      effectivePermissions?.delete,
+  );
   const permissions = permissionsQuery.data?.permissions ?? [];
   const ownerUserId = database?.createdByUserId ?? null;
+  const createdByAgentId = database?.createdByAgentId ?? null;
 
   const usersById = useMemo(() => {
     const map = new Map<
@@ -558,6 +595,7 @@ export function DatabaseShareDialog({
 
   const ownerUser = ownerUserId ? usersById.get(ownerUserId) : undefined;
   const ownerDisplayName = ownerUser?.name ?? "Workspace owner";
+  const creatorAgent = createdByAgentId ? agentsById.get(createdByAgentId) : undefined;
   const nonOwnerPermissions = permissions.filter(
     (perm) => !(perm.principalType === "user" && perm.principalId === ownerUserId),
   );
@@ -645,6 +683,29 @@ export function DatabaseShareDialog({
               ) : null}
             </div>
 
+            {!canManage ? (
+              <p
+                data-testid="db-share-readonly-notice"
+                className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground"
+              >
+                {canEditRecords
+                  ? "You have edit access. Ask an owner or manager of this database to change permissions."
+                  : "You have view-only access. Ask an owner or manager of this database to change permissions."}
+              </p>
+            ) : null}
+
+            {!isPrivate &&
+            permissionsQuery.data?.parentNamespaceAccessMode === "restricted" &&
+            permissionsQuery.data.parentNamespacePath ? (
+              <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+                This database is open to the company, overriding the private{" "}
+                <span className="font-mono text-foreground">
+                  {permissionsQuery.data.parentNamespacePath}
+                </span>{" "}
+                namespace.
+              </p>
+            ) : null}
+
             {isPrivate ? (
               <div className="space-y-3">
                 {directoryView.kind === "error" ||
@@ -731,22 +792,37 @@ export function DatabaseShareDialog({
                   </p>
                 ) : null}
 
+                {!ownerUserId ? (
+                  <p
+                    data-testid="db-share-no-human-owner"
+                    className="text-xs text-muted-foreground"
+                  >
+                    {creatorAgent
+                      ? `Created by ${creatorAgent.name} · No human owner`
+                      : createdByAgentId
+                        ? "Created by an agent · No human owner"
+                        : "No human owner"}
+                  </p>
+                ) : null}
+
                 <div
                   aria-label="Database access members"
                   className="divide-y divide-border/60"
                 >
-                  <div className="flex items-center justify-between gap-3 py-2">
-                    <div className="min-w-0 flex-1">
-                      <Identity
-                        name={ownerDisplayName}
-                        avatarUrl={ownerUser?.image ?? null}
-                        size="sm"
-                      />
+                  {ownerUserId ? (
+                    <div className="flex items-center justify-between gap-3 py-2">
+                      <div className="min-w-0 flex-1">
+                        <Identity
+                          name={ownerDisplayName}
+                          avatarUrl={ownerUser?.image ?? null}
+                          size="sm"
+                        />
+                      </div>
+                      <span className="shrink-0 text-xs text-muted-foreground">
+                        Owner
+                      </span>
                     </div>
-                    <span className="shrink-0 text-xs text-muted-foreground">
-                      Owner
-                    </span>
-                  </div>
+                  ) : null}
 
                   {nonOwnerPermissions.map((perm) => {
                     const level = permissionToShareLevel(perm);
@@ -883,6 +959,12 @@ export function DatabaseShareDialog({
 
       <OpenDatabaseConfirmDialog
         databaseName={database.name}
+        notice={
+          permissionsQuery.data?.parentNamespaceAccessMode === "restricted" &&
+          permissionsQuery.data.parentNamespacePath
+            ? `This database is inside the private ${permissionsQuery.data.parentNamespacePath} namespace. Opening it overrides namespace privacy for this database only.`
+            : null
+        }
         open={confirmOpenCompany}
         pending={savePermissionsMutation.isPending}
         lowTrustWriteLockWarning={lowTrustWriteLockWarning}

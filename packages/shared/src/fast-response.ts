@@ -5,7 +5,7 @@ import type {
 } from "./ai-connections.js";
 import type { DecisionUsage, DecisionHistoryEntry } from "./decision-models.js";
 
-export const FAST_RESPONSE_DEADLINE_MS = 3_000;
+export const FAST_RESPONSE_DEADLINE_MS = 5_000;
 export const FAST_RESPONSE_MAX_BYTES = 4_096;
 export const FAST_RESPONSE_MAX_CHARACTERS = 320;
 export const FAST_RESPONSE_DEFAULT_MODEL = "openai/gpt-oss-120b";

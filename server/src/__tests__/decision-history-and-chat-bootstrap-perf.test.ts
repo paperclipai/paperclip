@@ -8,6 +8,10 @@ const issueReadSqlConditionMock = vi.fn();
 const approvalReadSqlConditionMock = vi.fn();
 const enrichIssueCommentsWithDbMock = vi.fn();
 
+vi.mock("../services/comment-reactions.js", async (original) => ({
+  ...await original<typeof import("../services/comment-reactions.js")>(),
+  loadCommentReactions: async () => new Map(),
+}));
 vi.mock("../services/authorization.js", async () => {
   const actual = await vi.importActual<typeof import("../services/authorization.js")>(
     "../services/authorization.js",

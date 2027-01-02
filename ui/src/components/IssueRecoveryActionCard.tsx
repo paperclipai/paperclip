@@ -159,7 +159,7 @@ const KIND_HEADLINE: Record<IssueRecoveryActionKind, string> = {
   workspace_validation:
     "Paperclip stopped this run because the task's git workspace could not be validated.",
   configuration_validation:
-    "Paperclip stopped before dispatching this run because required secret/env bindings are missing.",
+    "Paperclip could not start the agent because its configuration needs attention.",
   active_run_watchdog:
     "The active run has been silent. Recovery is observing without interrupting it.",
   issue_graph_liveness:
@@ -1018,6 +1018,8 @@ export function IssueRecoveryActionCard({
   const divergence = useMemo(() => readWorkspaceDivergence(action), [action]);
   const lineage = useMemo(() => readRecoveryRetryLineage(action, liveness), [action, liveness]);
 
+  const dotSubscriptionExpired = action.kind === "configuration_validation" &&
+    action.evidence.configurationIncompleteReason === "dot_subscription_expired";
   const headline = useMemo(() => {
     if (cardState === "resolved" && action.outcome) {
       return `Recovery resolved as ${OUTCOME_LABEL[action.outcome] ?? action.outcome}.`;
@@ -1029,9 +1031,10 @@ export function IssueRecoveryActionCard({
     ) {
       return "This recovery needs a human decision. Review the recorded failure and choose the next step.";
     }
+    if (dotSubscriptionExpired) return "Dot’s task updates expired or stopped before it received this work.";
     if (lineage) return lineageHeadline(lineage);
     return KIND_HEADLINE[action.kind] ?? KIND_HEADLINE.missing_disposition;
-  }, [action.kind, action.outcome, action.ownerType, cardState, lineage]);
+  }, [action.kind, action.outcome, action.ownerType, cardState, dotSubscriptionExpired, lineage]);
 
   // A lane with no path left must not keep advertising a retry that will never run — whether
   // the budget ran out or the scheduled attempt simply never fired.

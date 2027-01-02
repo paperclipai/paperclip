@@ -338,6 +338,49 @@ describe("adapter model listing", () => {
     expect(first.some((model) => model.id === "composer-1")).toBe(true);
   });
 
+  it("caches fallback cursor models when discovery fails so repeated requests do not re-run the CLI", async () => {
+    const runner = vi.fn(async () => ({
+      status: null,
+      stdout: "",
+      stderr: "",
+      hasError: true,
+    }));
+    setCursorModelsRunnerForTests(runner);
+
+    const first = await listAdapterModels("cursor");
+    const second = await listAdapterModels("cursor");
+
+    expect(runner).toHaveBeenCalledTimes(1);
+    expect(first).toEqual(cursorFallbackModels);
+    expect(second).toEqual(cursorFallbackModels);
+  });
+
+  it("deduplicates concurrent async cursor model discovery calls", async () => {
+    let resolveRunner!: (value: { status: number | null; stdout: string; stderr: string; hasError: boolean }) => void;
+    const runner = vi.fn(
+      () =>
+        new Promise<{ status: number | null; stdout: string; stderr: string; hasError: boolean }>((resolve) => {
+          resolveRunner = resolve;
+        }),
+    );
+    setCursorModelsRunnerForTests(runner);
+
+    const firstPromise = listAdapterModels("cursor");
+    const secondPromise = listAdapterModels("cursor");
+    resolveRunner({
+      status: 0,
+      stdout: "Available models: auto, composer-2.5",
+      stderr: "",
+      hasError: false,
+    });
+
+    const [first, second] = await Promise.all([firstPromise, secondPromise]);
+
+    expect(runner).toHaveBeenCalledTimes(1);
+    expect(first).toEqual(second);
+    expect(first.some((model) => model.id === "composer-2.5")).toBe(true);
+  });
+
   describe("PAPERCLIP_ADAPTER_MODELS declared models", () => {
     afterEach(() => {
       delete process.env.PAPERCLIP_ADAPTER_MODELS;

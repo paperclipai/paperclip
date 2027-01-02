@@ -29,6 +29,7 @@ import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
 import { getCompanyRecentAssigneeSelectionIds, trackRecentAssignee, trackRecentAssigneeUser } from "../lib/recent-assignees";
 import { getLastProjectId, getRecentProjectIds, trackRecentProject } from "../lib/recent-projects";
+import { getProjectIcon } from "../lib/project-icons";
 import { recordRecentTask } from "../lib/recent-tasks";
 import { buildExecutionPolicy } from "../lib/issue-execution-policy";
 import { createUuid } from "../lib/uuid";
@@ -1917,28 +1918,33 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                       searchPlaceholder="Search projects..."
                       emptyMessage="No projects found."
                       onChange={handleProjectChange}
-                      renderTriggerValue={(option) =>
-                        option && currentProject ? (
-                          <>
-                            <Folder className="size-3.5 shrink-0" style={{ color: currentProject.color ?? "var(--project-seed)" }} aria-hidden />
-                            <span className="truncate">{option.label}</span>
-                            {currentProject.visibility === "private" ? <Lock className="size-3 shrink-0 text-muted-foreground" aria-label="Private project" /> : null}
-                            <ChevronDown className="size-3 shrink-0 text-muted-foreground" aria-hidden />
-                          </>
-                        ) : (
+                      renderTriggerValue={(option) => {
+                        if (option && currentProject) {
+                          const ProjectIcon = getProjectIcon(currentProject.icon);
+                          return (
+                            <>
+                              <ProjectIcon className="size-3.5 shrink-0" style={{ color: currentProject.color ?? "var(--project-seed)" }} aria-hidden />
+                              <span className="truncate">{option.label}</span>
+                              {currentProject.visibility === "private" ? <Lock className="size-3 shrink-0 text-muted-foreground" aria-label="Private project" /> : null}
+                              <ChevronDown className="size-3 shrink-0 text-muted-foreground" aria-hidden />
+                            </>
+                          );
+                        }
+                        return (
                           <>
                             <Folder className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
                             <span className="truncate text-muted-foreground">Project</span>
                             <ChevronDown className="size-3 shrink-0 text-muted-foreground" aria-hidden />
                           </>
-                        )
-                      }
+                        );
+                      }}
                       renderOption={(option) => {
                         if (!option.id) return <><Folder className="size-4 shrink-0 text-muted-foreground" aria-hidden /><span className="truncate">{option.label}</span></>;
                         const project = orderedProjects.find((item) => item.id === option.id);
+                        const ProjectIcon = getProjectIcon(project?.icon);
                         return (
                           <>
-                            <Folder className="size-4 shrink-0" style={{ color: project?.color ?? "var(--project-seed)" }} aria-hidden />
+                            <ProjectIcon className="size-4 shrink-0" style={{ color: project?.color ?? "var(--project-seed)" }} aria-hidden />
                             <span className="min-w-0 flex-1 truncate">{option.label}</span>
                             {project?.visibility === "private" ? <Lock className="size-3.5 shrink-0 text-muted-foreground" aria-label="Private project" /> : null}
                           </>

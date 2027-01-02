@@ -526,6 +526,6 @@ fn starts_a_new_agent_message_for_the_answer_to_each_live_message() {
         .unwrap();
     assert!(terminal.iter().any(|event| matches!(
         event,
-        AcpxProviderStateEvent::AssistantMessage { text, segment: 2, .. } if text == "Understood."
+        AcpxProviderStateEvent::AssistantMessage { text, segment: 2, .. } if text == "Waiting.\n\nGot it.\n\nUnderstood."
     )));
 }

@@ -54,13 +54,15 @@ export function useProjectWorkspacesVisibility({
     queryKey:
       enabled && projectId && companyId
         ? needsFullWorkspaceSummaries
-          ? queryKeys.executionWorkspaces.list(companyId, { projectId })
+          ? ([...queryKeys.executionWorkspaces.list(companyId, { projectId }), "summary", "runtime"] as const)
           : ([...queryKeys.executionWorkspaces.list(companyId, { projectId }), "summary"] as const)
         : ["execution-workspaces", "__workspace-tab__", "disabled"],
     queryFn: ({ signal }) =>
-      (needsFullWorkspaceSummaries ? executionWorkspacesApi.list : executionWorkspacesApi.listSummaries)(
+      executionWorkspacesApi.listSummaries(
         companyId!,
-        { projectId: projectId! },
+        needsFullWorkspaceSummaries
+          ? { projectId: projectId!, excludeArchived: true, includeRuntimeServices: true }
+          : { projectId: projectId!, excludeArchived: true },
         { signal },
       ),
     staleTime: PROJECT_ISSUES_STALE_TIME_MS,
@@ -112,7 +114,7 @@ export function useProjectWorkspacesVisibility({
     return buildProjectWorkspaceSummaries({
       project,
       issues: shouldFetchUnfilteredWorkspaceIssues ? workspaceIssues : EMPTY_PROJECT_ISSUES,
-      executionWorkspaces: executionWorkspaces as ExecutionWorkspace[],
+      executionWorkspaces,
     });
   }, [project, isolatedWorkspacesEnabled, shouldFetchUnfilteredWorkspaceIssues, workspaceIssues, executionWorkspaces]);
 

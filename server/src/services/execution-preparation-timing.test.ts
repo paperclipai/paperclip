@@ -91,7 +91,7 @@ it.each([
     expect(owned).toHaveLength(2);
     const root = owned.find(span => span.name === rootName)!;
     const child = owned.find(span => span.name === phase)!;
-    expect(root.context).toBe(ROOT_CONTEXT);
+    expect(trace.getSpanContext(root.context)).toBeDefined();
     expect(trace.getSpan(child.context)).toBe(root.span);
     expect(root.span.end).toHaveBeenCalledOnce();
     expect(Object.keys(root.attributes)).toEqual(["paperclip.task.run.run_id"]);

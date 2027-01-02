@@ -70,3 +70,53 @@ export function deriveDocumentRevisionState(
     revisions: dedupedRevisions,
   };
 }
+
+const EDITING_SESSION_GAP_MS = 10 * 60_000;
+
+export function isSameEditingSession(earlier: Date | string, later: Date | string): boolean {
+  return toTimestamp(later) - toTimestamp(earlier) <= EDITING_SESSION_GAP_MS;
+}
+
+interface RevisionAuthorship {
+  createdAt: Date | string;
+  createdByUserId: string | null;
+  createdByAgentId: string | null;
+  changeSummary: string | null;
+  contributorUserIds?: string[] | null;
+}
+
+export interface DocumentRevisionGroup<T> {
+  latest: T;
+  revisions: T[];
+}
+
+export function editorIdsOf(revisions: readonly RevisionAuthorship[]): string[] {
+  return [...new Set([...revisions].reverse().flatMap(({ contributorUserIds, createdByUserId }) =>
+    contributorUserIds?.length ? contributorUserIds : createdByUserId ?? []))];
+}
+
+export function groupDocumentRevisions<T extends RevisionAuthorship>(
+  revisions: readonly T[],
+  askedAt: readonly (Date | string)[] = [],
+): DocumentRevisionGroup<T>[] {
+  const isPlainEdit = (revision: T) => Boolean(revision.createdByUserId) && !revision.createdByAgentId && !revision.changeSummary;
+  const questions = askedAt.map(toTimestamp);
+  const groups: DocumentRevisionGroup<T>[] = [];
+  for (const revision of revisions) {
+    const group = groups.at(-1);
+    const next = group?.revisions.at(-1);
+    const wasAskedAbout = next !== undefined && questions.some((time) =>
+      time >= toTimestamp(revision.createdAt) && time < toTimestamp(next.createdAt));
+    if (group && next && isPlainEdit(next) && isPlainEdit(revision) && !wasAskedAbout && isSameEditingSession(revision.createdAt, next.createdAt)) {
+      group.revisions.push(revision);
+    } else {
+      groups.push({ latest: revision, revisions: [revision] });
+    }
+  }
+  return groups;
+}
+
+export function joinNames(names: readonly string[]): string {
+  if (names.length <= 2) return names.join(" and ");
+  return `${names.slice(0, 2).join(", ")} and ${names.length - 2} more`;
+}

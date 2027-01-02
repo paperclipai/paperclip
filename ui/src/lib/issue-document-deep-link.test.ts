@@ -54,6 +54,10 @@ describe("sameIssueDocumentHash", () => {
   it.each(["#document-plan", "/PAP/issues/PAP-1#document-plan", "/PAP/issues/issue-uuid#document-plan", "/issues/issue-uuid#document-plan"])("opens a current-task document in place: %s", (href) => {
     expect(sameIssueDocumentHash(href, current, references)).toBe("#document-plan");
   });
+  it("opens a current-task document in place when current URL has a chat ?tab= param", () => {
+    const withTab = new URL("https://paperclip.example/PAP/chats/mayer?tab=artifacts");
+    expect(sameIssueDocumentHash("#document-plan", withTab, references)).toBe("#document-plan");
+  });
   it.each(["https://other.example/PAP/issues/PAP-1#document-plan", "/OTHER/issues/issue-uuid#document-plan", "/PAP/issues/PAP-2#document-plan", "/PAP/issues/PAP-1?file=other#document-plan", "/PAP/issues/PAP-1#comment-1", "/PAP/issues/%E0%A4%A#document-plan"])("leaves other navigation alone: %s", (href) => {
     expect(sameIssueDocumentHash(href, current, references)).toBeNull();
   });

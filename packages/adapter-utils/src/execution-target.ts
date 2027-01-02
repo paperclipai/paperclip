@@ -209,6 +209,12 @@ export interface AdapterSandboxExecutionTarget extends AdapterExecutionTargetWor
    */
   readonly effectiveCapabilities?: EffectiveExecutionCapabilities | null;
   /**
+   * When true, this sandbox target requires provider WebSocket ingress and must
+   * fail closed rather than falling through to direct outbound WSS when
+   * `effectiveCapabilities.runnerWebSocketIngress` is not granted.
+   */
+  readonly requireRunnerWebSocketIngress?: boolean;
+  /**
    * Per-run duplex bridge kill switch. The host stamps it on the same seam as
    * `effectiveCapabilities`. `true` selects the duplex transport only when the
    * capability `duplexCommandStream` is also `true`; any other value keeps the

@@ -270,6 +270,7 @@ export async function getResponsibilityCoordinationOverview(
         ? responsibility.metricUpdatedAt.toISOString()
         : null,
       metricSummary,
+      source: "bar",
     };
   } else if (primaryMetricRow) {
     const hasLatestReading =
@@ -309,6 +310,7 @@ export async function getResponsibilityCoordinationOverview(
       health,
       updatedAt: latestRecordedAt ? latestRecordedAt.toISOString() : null,
       metricSummary,
+      source: "metric",
     };
   }
 
@@ -784,6 +786,17 @@ export async function getResponsibilityCoordinationOverview(
     actor,
   );
 
+  // Personal company_open responsibilities keep coordination permissions (standards
+  // editing and sharing controls) separate from owner-only detail mutations on
+  // /api/responsibilities/:id (title, status, bar, readings, delete).
+  const isPersonalCompanyOpen =
+    !responsibility.ownerTeamId && (responsibility.accessMode ?? "company_open") !== "restricted";
+  const isPersonalOwner =
+    !actor || (actor.actorType === "user" && Boolean(actor.userId && actor.userId === responsibility.ownerUserId));
+  const detailPermissions = isPersonalCompanyOpen
+    ? { edit: isPersonalOwner, delete: isPersonalOwner }
+    : { edit: effective.edit, delete: effective.manage };
+
   return {
     responsibility: {
       id: responsibility.id,
@@ -817,6 +830,7 @@ export async function getResponsibilityCoordinationOverview(
           }
         : {}),
       effectivePermissions: effective,
+      detailPermissions,
     },
     routines: routineSummaries,
     databases: databaseSummaries,

@@ -1,4 +1,15 @@
 export {
+  ISSUE_TIMER_LABEL_MAX_LENGTH,
+  ISSUE_TIMER_PROMPT_MAX_LENGTH,
+  ISSUE_TIMER_TIMEZONE_MAX_LENGTH,
+  ISSUE_TIMER_IDEMPOTENCY_KEY_MAX_LENGTH,
+  issueTimerStatusSchema,
+  createIssueTimerSchema,
+  updateIssueTimerSchema,
+  type CreateIssueTimerInput,
+  type UpdateIssueTimerInput,
+} from "./issue-timer.js";
+export {
   computerFileUploadContentEncodingSchema,
   createComputerFileUploadSessionSchema,
   type CreateComputerFileUploadSessionInput,
@@ -137,8 +148,14 @@ export {
   upsertSidebarPinnedNavigationSchema,
   type UpsertSidebarPinnedNavigation,
   isSidebarPinKeyForCompany,
+  parseAgentChatPinKey,
+  isAgentChatPinKey,
+  pruneStaleAgentChatPins,
+  countAgentChatPins,
+  capAgentChatPins,
   SIDEBAR_PIN_KEY_MAX_LENGTH,
   SIDEBAR_PINS_MAX,
+  SIDEBAR_PINNED_AGENTS_MAX,
 } from "./sidebar-preferences.js";
 export {
   importRecentTasksSchema,
@@ -372,6 +389,12 @@ export {
   agentPermissionsSchema,
   updateAgentPermissionsSchema,
   addAgentProjectAccessSchema,
+  agentVisibilitySchema,
+  agentAccessMemberInputSchema,
+  addAgentAccessMemberSchema,
+  setAgentAccessMembersSchema,
+  type AddAgentAccessMember,
+  type SetAgentAccessMembers,
   type CreateAgent,
   type BuiltInAgentProvision,
   type BuiltInAgentReset,
@@ -398,6 +421,8 @@ export {
   projectContextInputSchema,
   createProjectSchema,
   updateProjectSchema,
+  projectChatTimelineQuerySchema,
+  createProjectChatMessageSchema,
   addProjectAccessMemberSchema,
   createProjectWorkspaceSchema,
   updateProjectWorkspaceSchema,
@@ -794,12 +819,14 @@ export {
   routineRevisionSnapshotSchema,
   runRoutineSchema,
   rotateRoutineTriggerSecretSchema,
+  addRoutineAccessMemberSchema,
   type CreateRoutine,
   type UpdateRoutine,
   type CreateRoutineTrigger,
   type UpdateRoutineTrigger,
   type RunRoutine,
   type RotateRoutineTriggerSecret,
+  type AddRoutineAccessMember,
 } from "./routine.js";
 
 export {

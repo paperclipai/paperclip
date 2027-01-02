@@ -49,6 +49,7 @@ import { currentControllerProcessStamp } from "../services/controller-process-id
 import { registerControllerInstanceDb, resetControllerInstanceLeaseForTests } from "../services/controller-instance-lease.js";
 import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { createOwnershipReportState, runOwnershipReconciliationPass } from "../services/recovery/ownership-invariant-report.js";
+import { QUEUED_MESSAGE_DISCARD_REASON } from "../modules/wake-queue/index.js";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -4227,6 +4228,44 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       expect(coordinator).toMatchObject({ attempt: 0, leaseOwner: null });
       const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
       expect(task.executionRunId).toBeNull();
+    });
+  });
+
+  it.each(["issue_reassigned", "cancelled"] as const)("settles a recorded Stop as cancelled when a legacy run is refused before dispatch: %s", async errorCode => {
+    await withTempPaperclipHome(async () => {
+      const { issueId, runId } = await seedQueuedIssueRunFixture();
+      const recordedAt = new Date().toISOString();
+      const cancellation = { source: "operator", expected: true, initiator: { type: "user", id: "responsible-user" },
+        reason: "Stopped while starting", recordedAt };
+      const originalFactory = environmentOrchestrator.environmentRunOrchestrator;
+      let stopRecorded = false;
+      const factory = vi.spyOn(environmentOrchestrator, "environmentRunOrchestrator").mockImplementation((...args) => {
+        const orchestrator = originalFactory(...args);
+        return { ...orchestrator, acquireForRun: async (...input: Parameters<typeof orchestrator.acquireForRun>) => {
+          const [stamped] = await db.update(heartbeatRuns).set({ resultJson: { cancellation,
+            startupCancellation: { requestedAt: recordedAt, errorCode, beforeNativeSelection: false } },
+          }).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"))).returning();
+          stopRecorded = Boolean(stamped);
+          return orchestrator.acquireForRun(...input);
+        } };
+      });
+      const { logger } = await import("../middleware/logger.js");
+      const errorLog = vi.spyOn(logger, "error");
+      try {
+        const heartbeat = heartbeatService(db);
+        await heartbeat.resumeQueuedRuns();
+        await heartbeat.drainActiveRunExecutions();
+        expect(stopRecorded).toBe(true);
+        expect(errorLog).not.toHaveBeenCalledWith(expect.anything(), "heartbeat execution failed");
+        expect(mockAdapterExecute).not.toHaveBeenCalled();
+        expect(await heartbeat.getRun(runId, { includeExecutionEvidence: true })).toMatchObject({
+          status: "cancelled", errorCode, error: "Stopped while starting", resultJson: { cancellation } });
+        const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+        expect(task.executionRunId).toBeNull();
+      } finally {
+        errorLog.mockRestore();
+        factory.mockRestore();
+      }
     });
   });
 
@@ -10892,16 +10931,38 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
   it("dispatches assigned todo work with no prior run as a normal assignment wake", async () => {
     const { companyId, agentId, issueId } =
       await seedAssignedTodoNoRunFixture();
-    const heartbeat = heartbeatService(db);
+    const allowCheckout = Promise.withResolvers<void>();
+    const heartbeat = heartbeatService(db, {
+      onExecuteRunAttemptStart: () => allowCheckout.promise,
+    });
+    const execute = mockAdapterExecute.getMockImplementation()!;
+    let atDispatch: typeof issues.$inferSelect | null = null;
+    mockAdapterExecute.mockImplementationOnce(async input => {
+      atDispatch = await selectRecoveryIssueById(issueId);
+      return execute(input);
+    });
 
-    const result = await heartbeat.reconcileStrandedAssignedIssues();
+    async function observeAssignment() {
+      const result = await heartbeat.reconcileStrandedAssignedIssues();
+      const [wakeups, runs, issue, recoveryIssues, blockers, comments] = await Promise.all([
+        selectRecoveryWakesByAgent(agentId),
+        selectRecoveryRunsByAgent(agentId),
+        selectRecoveryIssueById(issueId),
+        selectStrandedRecoveryIssuesForCompany(companyId),
+        sourceBlockerIssueIds(companyId, issueId),
+        selectRecoveryCommentsForIssue(issueId),
+      ]);
+      return { result, wakeups, runs, issue, recoveryIssues, blockers, comments };
+    }
+
+    const { result, wakeups, runs, issue, recoveryIssues, blockers, comments } =
+      await observeAssignment().finally(allowCheckout.resolve);
     expect(result.assignmentDispatched).toBe(1);
     expect(result.dispatchRequeued).toBe(0);
     expect(result.continuationRequeued).toBe(0);
     expect(result.escalated).toBe(0);
     expect(result.issueIds).toEqual([issueId]);
 
-    const wakeups = await selectRecoveryWakesByAgent(agentId);
     expect(wakeups).toHaveLength(1);
     expect(wakeups[0]).toMatchObject({
       companyId,
@@ -10918,7 +10979,6 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       "modelProfile",
     );
 
-    const runs = await selectRecoveryRunsByAgent(agentId);
     expect(runs).toHaveLength(1);
     expect(runs[0]?.retryOfRunId).toBeNull();
     expect(runs[0]?.contextSnapshot).toMatchObject({
@@ -10934,21 +10994,20 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       (runs[0]?.contextSnapshot as Record<string, unknown>)?.retryReason,
     ).toBeUndefined();
 
-    const issue = await selectRecoveryIssueById(issueId);
-    expect(issue?.status).toBe("todo");
+    const runId = runs[0]!.id;
+    expect(issue).toMatchObject({
+      status: "todo", assigneeAgentId: agentId, executionRunId: runId, checkoutRunId: null, startedAt: null,
+    });
 
-    const recoveryIssues = await selectStrandedRecoveryIssuesForCompany(companyId);
     expect(recoveryIssues).toHaveLength(0);
-    await expect(sourceBlockerIssueIds(companyId, issueId)).resolves.toEqual(
-      [],
-    );
-
-    const comments = await selectRecoveryCommentsForIssue(issueId);
+    expect(blockers).toEqual([]);
     expect(comments).toHaveLength(0);
 
-    if (runs[0]?.id) {
-      await waitForRunToSettle(heartbeat, runs[0].id);
-    }
+    const settled = await waitForRunToSettle(heartbeat, runId, 10_000);
+    expect(settled?.status).toBe("succeeded");
+    expect(atDispatch).toMatchObject({
+      status: "in_progress", assigneeAgentId: agentId, executionRunId: runId, checkoutRunId: runId, startedAt: expect.any(Date),
+    });
   });
 
   it("leaves the onboarding first task idle until the user comments", async () => {
@@ -12163,6 +12222,41 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       interactionContinuationPolicy: "wake_assignee_on_accept",
       source: "issue.interaction_continuation_recovery",
     });
+  });
+
+  it("does not requeue an answered interaction whose queued wake was discarded by the user", async () => {
+    const { companyId, agentId, issueId, interactionId, resolvedAt } =
+      await seedResolvedInteractionRecoveryFixture({ title: "Answered question discarded by user", kind: "ask_user_questions", issueStatus: "in_progress", agentName: "OpenCodeCoder" });
+
+    await db.insert(agentWakeupRequests).values({
+      companyId,
+      agentId,
+      source: "automation",
+      triggerDetail: "system",
+      reason: "issue_commented",
+      status: "cancelled",
+      error: QUEUED_MESSAGE_DISCARD_REASON,
+      requestedByActorType: "user",
+      requestedByActorId: "responsible-user",
+      requestedAt: resolvedAt,
+      finishedAt: resolvedAt,
+      payload: {
+        issueId,
+        mutation: "interaction",
+        interactionId,
+        interactionStatus: "answered",
+      },
+    });
+
+    const heartbeat = heartbeatService(db);
+    const result = await heartbeat.reconcileStrandedAssignedIssues();
+
+    expect(result.continuationRequeued).toBe(0);
+    const runs = await db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.agentId, agentId));
+    expect(runs).toHaveLength(0);
   });
 
   it("does not requeue an answered interaction after native recovery is board-owned", async () => {

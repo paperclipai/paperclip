@@ -81,16 +81,24 @@ import {
   findPendingMicrosoftTeamsUploadInvocation,
   hasPendingMicrosoftTeamsUploadStage,
 } from "./connectors/microsoft-teams-retry.js";
+import { claimDiscordRateLimitRetry } from "./connectors/discord-retry.js";
 import { resolveSlackTaskAuthority } from "./connectors/slack-authority.js";
 import { resolveMicrosoftTeamsTaskAuthority } from "./connectors/microsoft-teams-authority.js";
-import { MICROSOFT_TEAMS_TOOLS, SLACK_TOOLS } from "@paperclipai/shared";
+import { resolveDiscordTaskAuthority } from "./connectors/discord-authority.js";
+import { DISCORD_TOOLS, MICROSOFT_TEAMS_TOOLS, SLACK_TOOLS, TELEGRAM_TOOLS } from "@paperclipai/shared";
+import { resolveTelegramTaskAuthority } from "./connectors/telegram-authority.js";
+import { claimTelegramRateLimitRetry } from "./connectors/telegram-retry.js";
 import { MCP_APPS_CLIENT_CAPABILITY, MCP_APP_MAX_HTML_BYTES, mcpAppToolCallableFromApp, mcpAppToolVisibleToModel, readMcpAppResource, type McpAppCallToolResult, type McpAppResource, type McpAppToolUi } from "@paperclipai/shared";
 import { mcpAppCallToolResult, recordMcpAppView } from "./mcp-app-views.js";
 import { slackToolsForSession } from "./connectors/slack-catalog.js";
 import { microsoftTeamsToolsForSession } from "./connectors/microsoft-teams-catalog.js";
+import { discordToolsForSession } from "./connectors/discord-catalog.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { executeSlackTool } from "./connectors/slack.js";
 import { executeMicrosoftTeamsTool } from "./connectors/microsoft-teams.js";
+import { executeDiscordTool } from "./connectors/discord.js";
+import { telegramToolsForSession } from "./connectors/telegram-catalog.js";
+import { executeTelegramTool } from "./connectors/telegram.js";
 import {
   GITHUB_DURABLE_PUBLICATION_TOOLS,
   githubGuestBotConnectionForSession,
@@ -354,7 +362,11 @@ import {
 } from "./tool-content-guards.js";
 import { extendApprovedExecutionWaitDeadline } from "./approved-execution-wait.js";
 import { agentGrantPreference, agentGrantScope } from "./tool-access/connections/agent-grant.js";
-import { buildHumanizedActionPreview } from "./tool-action-preview.js";
+import {
+  buildHumanizedActionPreview,
+  buildPersistedToolActionApprovalPayload,
+  extractStructuredToolActionDetails,
+} from "./tool-action-preview.js";
 
 export { buildHumanizedActionPreview };
 
@@ -464,6 +476,8 @@ export type ToolGatewayProviderType =
   | "paperclip_github_chat"
   | "paperclip_slack_chat"
   | "paperclip_microsoft_teams_chat"
+  | "paperclip_discord_chat"
+  | "paperclip_telegram_chat"
   | "paperclip_speko_voice";
 
 export interface ConnectedMcpGatewayMetadata {
@@ -1883,10 +1897,10 @@ export function createToolGatewayService(
    * The implicit connector of a legacy plugin tool, when it is installed for
    * this agent: its connection and the catalog entry for this tool.
    */
-  async function legacyPluginToolBinding(companyId: string, agentId: string, toolName: string) {
+  async function legacyPluginToolBinding(companyId: string, agentId: string, toolName: string, database: Db = db) {
     const separator = toolName.indexOf(":");
     if (separator <= 0) return null;
-    const [row] = await db
+    const [row] = await database
       .select({ connectionId: toolConnections.id, applicationId: toolConnections.applicationId, catalogEntryId: toolCatalogEntries.id })
       .from(toolConnections)
       .innerJoin(toolConnectionInstalls, and(
@@ -1934,30 +1948,46 @@ export function createToolGatewayService(
     decisionOptions: Parameters<typeof decideGatewayPolicy>[1] = {},
   ): Promise<ToolAccessDecision> {
     const decision = await decideGatewayPolicy(input, decisionOptions);
+    const restricted = await decideLegacyPluginRestriction(input, decision, decisionOptions);
+    return !restricted || restricted.allowed || restricted.decision === decision.decision ? decision : restricted;
+  }
+
+  async function decideLegacyPluginRestriction(
+    input: ToolAccessDecisionInput,
+    decision: ToolAccessDecision,
+    decisionOptions: Parameters<typeof decideGatewayPolicy>[1],
+    policy?: Parameters<typeof decideGatewayPolicy>[2],
+    database: Db = db,
+  ): Promise<ToolAccessDecision | null> {
     const agentId = input.actor.agentId;
-    if (decision.decision !== "allow" || input.request.providerType !== "paperclip_plugin" || !agentId) return decision;
-    const binding = await legacyPluginToolBinding(input.companyId, agentId, input.request.toolName);
-    if (!binding) return decision;
-    const restricted = await decideGatewayPolicy({
+    if (!decision.allowed && decision.decision !== "require_approval") return null;
+    if (input.request.providerType !== "paperclip_plugin" || !agentId) return null;
+    const binding = await legacyPluginToolBinding(input.companyId, agentId, input.request.toolName, database);
+    if (!binding) return null;
+    return decideGatewayPolicy({
       ...input,
       consumeRateLimit: false,
       request: {
         ...input.request,
         toolName: `legacy-plugin-tool:${binding.catalogEntryId}`,
+        upstreamToolName: `legacy-plugin-tool:${binding.catalogEntryId}`,
         applicationId: binding.applicationId,
         connectionId: binding.connectionId,
         catalogEntryId: binding.catalogEntryId,
       },
-    }, { ...decisionOptions, cache: undefined });
-    return restricted.decision === "allow" ? decision : restricted;
+    }, { ...decisionOptions, cache: undefined, connectionRulesOnly: true }, policy, database);
   }
 
   const policyService = {
     ...basePolicyService,
     decide: decideWithLegacyPluginRules,
     admitInvocation(input: ToolAccessDecisionInput, invocationId: string, claim?: ToolApprovalClaim) {
-      return basePolicyService.admitInvocation(input, invocationId, claim, (policy, admissionInput, transaction) =>
-        decideGatewayPolicy(admissionInput, { admittedInvocationId: invocationId, requiredGatewayAction: "tools/call" }, policy, transaction));
+      return basePolicyService.admitInvocation(input, invocationId, claim, async (policy, admissionInput, transaction) => {
+        const requiredGatewayAction = "tools/call" as const;
+        const admitted = await decideGatewayPolicy(admissionInput, { admittedInvocationId: invocationId, requiredGatewayAction }, policy, transaction);
+        const restricted = await decideLegacyPluginRestriction(admissionInput, admitted, { requiredGatewayAction }, policy, transaction);
+        return restricted && !restricted.allowed && restricted.decision !== "require_approval" ? restricted : admitted;
+      });
     },
   };
 
@@ -2288,7 +2318,7 @@ export function createToolGatewayService(
   function exactRunToolFilter(name: string) {
     const exact = exactConnectedToolScope(name);
     if (exact) return connectedAliasFilter(exact.prefix, exact.slugs);
-    if (/^(?:github-bot|slack-bot|teams-bot|speko-voice)\.[0-9a-f-]+:/.test(name)) {
+    if (/^(?:github-bot|slack-bot|teams-bot|discord-bot|telegram-bot|speko-voice)\.[0-9a-f-]+:/.test(name)) {
       return eq(toolCatalogEntries.toolName, name.slice(name.indexOf(":") + 1));
     }
     if (/^(?:app|mcp)\.[a-z0-9-]+:/.test(name) && mayBeBoundedMcpToolName(name)) {
@@ -2826,9 +2856,85 @@ export function createToolGatewayService(
     };
   }
 
+  type ToolReviewContext = {
+    invocation?: typeof toolInvocations.$inferSelect;
+    interaction?: typeof issueThreadInteractions.$inferSelect;
+    issue?: typeof issues.$inferSelect;
+    formalApproval?: {
+      id: string;
+      status: string;
+      type: string;
+      requestedByAgentId: string | null;
+    };
+  };
+
+  async function loadToolReviewContext(
+    actionRequest: typeof toolActionRequests.$inferSelect,
+    companyId: string,
+    opts: { includeInvocation?: boolean; includeFormalApproval?: boolean } = {},
+  ): Promise<ToolReviewContext> {
+    const [invocation, interaction, issue, formalApproval] = await Promise.all([
+      opts.includeInvocation
+        ? db
+            .select()
+            .from(toolInvocations)
+            .where(eq(toolInvocations.id, actionRequest.invocationId))
+            .limit(1)
+            .then((rows) => rows[0])
+        : Promise.resolve(undefined),
+      actionRequest.issueId && actionRequest.interactionId
+        ? db
+            .select()
+            .from(issueThreadInteractions)
+            .where(
+              and(
+                eq(issueThreadInteractions.id, actionRequest.interactionId),
+                eq(issueThreadInteractions.companyId, actionRequest.companyId),
+                eq(issueThreadInteractions.issueId, actionRequest.issueId),
+              ),
+            )
+            .limit(1)
+            .then((rows) => rows[0])
+        : Promise.resolve(undefined),
+      actionRequest.issueId
+        ? db
+            .select()
+            .from(issues)
+            .where(
+              and(
+                eq(issues.id, actionRequest.issueId),
+                eq(issues.companyId, actionRequest.companyId),
+              ),
+            )
+            .limit(1)
+            .then((rows) => rows[0])
+        : Promise.resolve(undefined),
+      opts.includeFormalApproval && actionRequest.approvalId
+        ? db
+            .select({
+              id: approvals.id,
+              status: approvals.status,
+              type: approvals.type,
+              requestedByAgentId: approvals.requestedByAgentId,
+            })
+            .from(approvals)
+            .where(
+              and(
+                eq(approvals.id, actionRequest.approvalId),
+                eq(approvals.companyId, companyId),
+              ),
+            )
+            .limit(1)
+            .then((rows) => rows[0])
+        : Promise.resolve(undefined),
+    ]);
+    return { invocation, interaction, issue, formalApproval };
+  }
+
   async function assertHumanMayActOnToolReview(
     actionRequest: typeof toolActionRequests.$inferSelect,
     userId: string | null | undefined,
+    preloaded?: Pick<ToolReviewContext, "interaction" | "issue">,
   ) {
     if (!userId) {
       throw new ToolGatewayHttpError(403, "Only a human can resolve a tool review", "human_review_required");
@@ -2838,20 +2944,7 @@ export function createToolGatewayService(
         || [actionRequest.requestedByUserId, actionRequest.decidedByUserId, actionRequest.resolvedByUserId].includes(userId)) return;
       throw new ToolGatewayHttpError(404, "Tool action request not found", "action_request_not_found");
     }
-    const [interaction] = await db
-      .select()
-      .from(issueThreadInteractions)
-      .where(and(
-        eq(issueThreadInteractions.id, actionRequest.interactionId),
-        eq(issueThreadInteractions.companyId, actionRequest.companyId),
-        eq(issueThreadInteractions.issueId, actionRequest.issueId),
-      ))
-      .limit(1);
-    const [issue] = await db
-      .select()
-      .from(issues)
-      .where(and(eq(issues.id, actionRequest.issueId), eq(issues.companyId, actionRequest.companyId)))
-      .limit(1);
+    const { interaction, issue } = preloaded ?? (await loadToolReviewContext(actionRequest, actionRequest.companyId));
     if (!interaction || !issue) {
       throw new ToolGatewayHttpError(404, "Tool action request not found", "action_request_not_found");
     }
@@ -3888,28 +3981,20 @@ export function createToolGatewayService(
 
     let formalApprovalId: string | null = null;
     if (toolRequiresFormalApproval(input.tool)) {
+      const approvalPayload = buildPersistedToolActionApprovalPayload({
+        tool: input.tool,
+        invocationId: input.invocation.id,
+        actionRequestId: actionRequest.id,
+        argumentsHash: canonicalArgumentsHash,
+        issueId: input.session.issueId,
+      });
       const [approval] = await writeApprovalChange(db, input.session.companyId, tx => tx
         .insert(approvals)
         .values({
           companyId: input.session.companyId,
           type: "request_board_approval",
           requestedByAgentId: input.session.originatingAgentId ?? input.session.agentId,
-          payload: {
-            title: `Approve high-risk tool action: ${input.tool.name}`,
-            summary: `${input.tool.name} is classified as ${input.tool.risk} and requires formal approval before execution.`,
-            recommendedAction:
-              "Approve only if the reviewed arguments match the intended operation.",
-            risks: [
-              "The tool may perform irreversible or externally visible side effects.",
-              "Execution will use the stored reviewed arguments exactly once.",
-            ],
-            source: "tool_gateway",
-            invocationId: input.invocation.id,
-            actionRequestId: actionRequest.id,
-            tool: input.tool.name,
-            risk: input.tool.risk,
-            argumentsHash: canonicalArgumentsHash,
-          },
+          payload: approvalPayload,
         })
         .returning());
       formalApprovalId = approval.id;
@@ -3988,12 +4073,21 @@ export function createToolGatewayService(
     // an expired row. When the guard matches no row, the row is already resolved.
     // Do not emit an approval card for a dead row; throw a retriable conflict so
     // the retry finds the live request or creates a fresh, signable one.
+    const structuredDetails = extractStructuredToolActionDetails({
+      parameters: input.parameters,
+      argumentsSummary: input.argumentsSummary,
+    });
+    const canonicalArgumentsSummary = {
+      ...input.argumentsSummary,
+      structuredDetails,
+    };
+
     const signedRows = await writeToolReviewChange(db, actionRequest.companyId, tx => tx
       .update(toolActionRequests)
       .set({
         interactionId: interaction.id,
         canonicalArgumentsHash,
-        canonicalArgumentsSummary: input.argumentsSummary,
+        canonicalArgumentsSummary,
         signedArguments,
         previewMarkdown,
         approvalId: formalApprovalId,
@@ -4143,6 +4237,7 @@ export function createToolGatewayService(
     const actorType = input.actorType ?? (input.agentId ? "agent" : "system");
     const actorId =
       input.actorId ?? input.agentId ?? input.gatewayId ?? input.companyId;
+    const legacyPluginTool = input.tool.providerType === "paperclip_plugin";
     return {
       companyId: input.companyId,
       actor: {
@@ -4161,10 +4256,10 @@ export function createToolGatewayService(
       },
       request: {
         toolName: input.tool.name,
-        applicationId: input.tool.applicationId ?? null,
+        applicationId: legacyPluginTool ? null : input.tool.applicationId ?? null,
         applicationKey: input.tool.applicationKey ?? null,
-        connectionId: input.tool.connectionId ?? null,
-        catalogEntryId: input.tool.catalogEntryId ?? null,
+        connectionId: legacyPluginTool ? null : input.tool.connectionId ?? null,
+        catalogEntryId: legacyPluginTool ? null : input.tool.catalogEntryId ?? null,
         providerType: input.tool.providerType,
         upstreamToolName: input.tool.upstreamToolName ?? input.tool.name,
         riskLevel: input.tool.risk,
@@ -4255,7 +4350,7 @@ export function createToolGatewayService(
     const tool = verifiedTool ?? [...await toolsForAgent(session.companyId, session.agentId), ...connectedTools, ...virtualTools]
       .filter(sessionVisible)
       .find((candidate) => candidate.name === toolName)
-      ?? [...await githubBotToolsForSession(db, session), ...await slackToolsForSession(db, session), ...await microsoftTeamsToolsForSession(db, session), ...await spekoToolsForSession(db, session)]
+      ?? [...await githubBotToolsForSession(db, session), ...await slackToolsForSession(db, session), ...await microsoftTeamsToolsForSession(db, session), ...await discordToolsForSession(db, session), ...await telegramToolsForSession(db, session), ...await spekoToolsForSession(db, session)]
         .filter(sessionVisible)
         .find((candidate) => candidate.name === toolName);
     if (!tool) {
@@ -4975,10 +5070,12 @@ export function createToolGatewayService(
         return connectedTools;
       };
       if (runCandidates && !candidateConnectionIds) return loadConnectedTools();
-      const [githubBotTools, slackTools, microsoftTeamsTools, spekoTools, connectedTools] = await Promise.all([
+      const [githubBotTools, slackTools, microsoftTeamsTools, discordTools, telegramTools, spekoTools, connectedTools] = await Promise.all([
         measureRunPhase("connectors.discovery.github", () => githubBotToolsForSession(db, session, candidateConnectionIds)),
         measureRunPhase("connectors.discovery.slack", () => slackToolsForSession(db, session, candidateConnectionIds)),
         measureRunPhase("connectors.discovery.microsoft_teams", () => microsoftTeamsToolsForSession(db, session, candidateConnectionIds)),
+        measureRunPhase("connectors.discovery.discord", () => discordToolsForSession(db, session, candidateConnectionIds)),
+        measureRunPhase("connectors.discovery.telegram", () => telegramToolsForSession(db, session, candidateConnectionIds)),
         measureRunPhase("connectors.discovery.speko", () => spekoToolsForSession(db, session, candidateConnectionIds)),
         loadConnectedTools(),
       ]);
@@ -4986,6 +5083,8 @@ export function createToolGatewayService(
         ...githubBotTools,
         ...slackTools,
         ...microsoftTeamsTools,
+        ...discordTools,
+        ...telegramTools,
         ...spekoTools,
         ...connectedTools,
       ];
@@ -5051,6 +5150,7 @@ export function createToolGatewayService(
     return db.select({
       id: toolCatalogEntries.id, connectionId: toolCatalogEntries.connectionId, toolName: toolCatalogEntries.toolName,
       versionHash: toolCatalogEntries.versionHash, schemaHash: toolCatalogEntries.schemaHash, transport: toolConnections.transport,
+      applicationId: toolConnections.applicationId, connectionConfig: toolConnections.config,
     }).from(toolCatalogEntries)
       .innerJoin(toolConnections, and(
         eq(toolConnections.companyId, toolCatalogEntries.companyId),
@@ -5060,6 +5160,22 @@ export function createToolGatewayService(
         eq(toolCatalogEntries.entryKind, "tool"), eq(toolCatalogEntries.status, "active"), isNull(toolCatalogEntries.quarantinedAt),
         eq(toolConnections.status, "active"), eq(toolConnections.enabled, true), runInstallFilter(binding),
       ));
+  }
+
+  async function legacyPluginRunTools(
+    binding: RunToolBinding, rows: Awaited<ReturnType<typeof readRunCandidateRows>>,
+  ): Promise<ToolGatewayDescriptor[]> {
+    const byName = new Map(pluginTools().map(tool => [tool.name, tool]));
+    if (!byName.size) return [];
+    const allowed = await legacyPluginToolKeys(binding.companyId, binding.agentId);
+    return rows.flatMap(row => {
+      const pluginKey = pluginConnectionIdentity({ transport: row.transport, config: row.connectionConfig })!.pluginKey;
+      const tool = allowed.has(pluginKey) ? byName.get(`${pluginKey}:${row.toolName}`) : undefined;
+      return tool ? [{
+        ...tool, connectionId: row.connectionId, applicationId: row.applicationId, catalogEntryId: row.id,
+        versionHash: row.versionHash, schemaHash: row.schemaHash,
+      }] : [];
+    });
   }
 
   async function resolveRunCandidates(
@@ -5104,21 +5220,26 @@ export function createToolGatewayService(
     const voiceChannelIds = new Set(
       channels.filter(row => row.transport === "voice").map(row => row.connectionId),
     );
-    const ordinary = rows.filter(row => !channelIds.has(row.connectionId));
+    const legacyRows = rows.filter(row => pluginConnectionIdentity({ transport: row.transport, config: row.connectionConfig })?.legacyTools);
+    const legacyConnectionIds = new Set(legacyRows.map(row => row.connectionId));
+    const ordinary = rows.filter(row => !channelIds.has(row.connectionId) && !legacyConnectionIds.has(row.connectionId));
     const policyCatalog: PreloadedPolicyCatalog = { connections: [], applications: [], catalogEntries: [] };
     const prewarmedDecisionCache = purpose === "discovery" ? createToolAccessDecisionCache() : undefined;
     const allRowConnectionIds = prewarmedDecisionCache ? [...new Set(rows.map(row => row.connectionId))] : [];
     const candidates = await measureToolDiscovery(work => toolDiscoveryScheduler.run(work, signal), async () => {
-      const guestBotPromise = (ordinary.length || channelIds.size)
+      const guestBotPromise = (ordinary.length || channelIds.size || legacyRows.length)
         ? measureRunPhase("connectors.discovery.github", () => githubGuestBotConnectionForSession(db, session))
         : Promise.resolve(null);
-      const [tools, github, slack, microsoftTeams, voice, guestBot] = await Promise.all([
+      const [tools, legacyTools, github, slack, microsoftTeams, discord, telegram, voice, guestBot] = await Promise.all([
         ordinary.length
           ? connectionToolsForContext(session, undefined, undefined, ordinary, guestBotPromise, verified.run, policyCatalog)
           : Array<ToolGatewayDescriptor>(),
+        legacyRows.length ? legacyPluginRunTools(binding, legacyRows) : Array<ToolGatewayDescriptor>(),
         chatChannelIds.size ? githubBotToolsForSession(db, session, chatChannelIds, catalogEntryIds) : Array<ToolGatewayDescriptor>(),
         chatChannelIds.size ? slackToolsForSession(db, session, chatChannelIds, catalogEntryIds) : Array<ToolGatewayDescriptor>(),
         chatChannelIds.size ? microsoftTeamsToolsForSession(db, session, chatChannelIds, catalogEntryIds) : Array<ToolGatewayDescriptor>(),
+        chatChannelIds.size ? discordToolsForSession(db, session, chatChannelIds, catalogEntryIds) : Array<ToolGatewayDescriptor>(),
+        chatChannelIds.size ? telegramToolsForSession(db, session, chatChannelIds, catalogEntryIds) : Array<ToolGatewayDescriptor>(),
         voiceChannelIds.size ? spekoToolsForSession(db, session, voiceChannelIds, catalogEntryIds) : Array<ToolGatewayDescriptor>(),
         guestBotPromise,
         ...(prewarmedDecisionCache ? [
@@ -5138,13 +5259,13 @@ export function createToolGatewayService(
         ] : []),
       ]);
       const channelEntries = new Map(channels.map(row => [row.id, row]));
-      for (const tool of [...github, ...slack, ...microsoftTeams, ...voice]) {
+      for (const tool of [...github, ...slack, ...microsoftTeams, ...discord, ...telegram, ...voice]) {
         const entry = tool.catalogEntryId && channelEntries.get(tool.catalogEntryId);
         if (!entry || entry.connectionId !== tool.connectionId || !isModelVisibleTool(tool)) continue;
         if (guestBot && (guestBot !== tool.connectionId || tool.providerType !== "paperclip_github_chat")) continue;
         tools.push({ ...tool, versionHash: entry.versionHash, schemaHash: entry.schemaHash });
       }
-      return tools;
+      return guestBot ? tools : [...tools, ...legacyTools];
     });
     const visible = candidates.filter(tool => mode === "standard" || tool.risk === "read");
     if (purpose === "invocation") return visible;
@@ -5325,9 +5446,77 @@ export function createToolGatewayService(
         throw error;
       }
     }
+    if (tool.providerType === "paperclip_discord_chat") {
+      if (!session.agentId || !session.runId || !session.issueId) throw new ToolGatewayHttpError(403, "Discord task binding required", "discord_task_required");
+      try {
+        const data = await executeDiscordTool(db, { companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId, endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""), identityContextId: session.identityContextId, approvedInvocationId: session.approvedSlackInvocationId }, tool.upstreamToolName ?? "", parameters, { fetchImpl: fetch, invocationId, approvedByPolicy: true });
+        return { content: JSON.stringify(data), data };
+      } catch (error) {
+        if (error instanceof HttpError) {
+          const details = asRecord(error.details) ?? {};
+          throw new ToolGatewayHttpError(error.status, error.message, typeof details.code === "string" ? details.code : "discord_operation_rejected", details);
+        }
+        throw error;
+      }
+    }
+    if (tool.providerType === "paperclip_telegram_chat") {
+      if (!session.agentId || !session.runId || !session.issueId) throw new ToolGatewayHttpError(403, "Telegram task binding required", "telegram_task_required");
+      try {
+        const data = await executeTelegramTool(db, { companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId, endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""), identityContextId: session.identityContextId, approvedInvocationId: session.approvedSlackInvocationId }, tool.upstreamToolName ?? "", (asRecord(parameters) ?? {}), fetch, invocationId);
+        return { content: JSON.stringify(data), data };
+      } catch (error) {
+        if (error instanceof HttpError) {
+          const details = asRecord(error.details) ?? {};
+          throw new ToolGatewayHttpError(error.status, error.message, typeof details.code === "string" ? details.code : "telegram_operation_rejected", details);
+        }
+        if (
+          error instanceof Error &&
+          error.name === "TelegramBotApiError"
+        ) {
+          const apiErr = error as Error & {
+            status?: number;
+            errorCode?: number;
+            retryAfterSeconds?: number;
+          };
+          const status =
+            typeof apiErr.status === "number" && apiErr.status >= 400 && apiErr.status < 600
+              ? apiErr.status
+              : typeof apiErr.errorCode === "number" && apiErr.errorCode >= 400 && apiErr.errorCode < 600
+                ? apiErr.errorCode
+                : 502;
+          const code =
+            status === 429
+              ? "telegram_rate_limited"
+              : status === 403
+                ? "telegram_forbidden"
+                : status === 400
+                  ? "telegram_bad_request"
+                  : "telegram_api_error";
+          throw new ToolGatewayHttpError(status, apiErr.message, code, {
+            ...(typeof apiErr.errorCode === "number" ? { errorCode: apiErr.errorCode } : {}),
+            ...(typeof apiErr.retryAfterSeconds === "number"
+              ? { retryAfterSeconds: apiErr.retryAfterSeconds }
+              : {}),
+          });
+        }
+        throw error;
+      }
+    }
     if (tool.providerType === "paperclip_github_chat") {
       try {
-        const data = await githubChatReviewService(db, fetch, options.stopSupersededGitHubReviewRun)
+        const data = await githubChatReviewService(db, fetch, options.stopSupersededGitHubReviewRun, scope =>
+          reviewExpiry.expirePending({
+            ...scope,
+            providerType: "paperclip_github_chat",
+            matches: ({ signedArguments, invocationId, toolName }) => {
+              const payload = readSignedToolArgumentsPayload({
+                signedArguments, invocationId, toolName, signingSecret: options.toolActionSigningSecret,
+              });
+              return scope.matchesArguments(payload?.arguments);
+            },
+            errorCode: "github_review_superseded",
+            errorMessage: "The pull request closed or its review target changed.",
+          }))
           .execute(session, tool.upstreamToolName ?? "", parameters, invocationId);
         return { content: JSON.stringify(data), data };
       } catch (error) {
@@ -6952,6 +7141,23 @@ export function createToolGatewayService(
    * and credential for this one call. The run context comes only from the
    * session, never from tool arguments.
    */
+  async function executeLegacyPluginTool(
+    session: ToolGatewaySession,
+    tool: ToolGatewayDescriptor,
+    parameters: unknown,
+    executionTimeoutMs: number,
+  ) {
+    if (!session.agentId || !session.runId) {
+      throw new ToolGatewayHttpError(403, "Plugin tools require an agent run context", "agent_context_required");
+    }
+    return runWithTimeout(
+      pluginToolDispatcher!.executeTool(tool.name, parameters, {
+        agentId: session.agentId, runId: session.runId, companyId: session.companyId, projectId: session.projectId ?? "",
+      }),
+      executionTimeoutMs,
+    );
+  }
+
   async function executePluginConnectionTool(
     session: ToolGatewaySession,
     tool: ToolGatewayDescriptor,
@@ -8775,6 +8981,16 @@ export function createToolGatewayService(
     if (tool.providerType === "paperclip_microsoft_teams_chat") {
       if (!session.agentId || !session.runId || !session.issueId) throw new ToolGatewayHttpError(403, "Microsoft Teams task binding required", "teams_task_required");
       const authority = await resolveMicrosoftTeamsTaskAuthority(db, { companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId, endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""), identityContextId: session.identityContextId, approvedInvocationId: session.approvedSlackInvocationId });
+      return { endpointId: authority.endpoint.id, userId: authority.userId, revision: authority.revision, identityContextId: authority.identityContextId };
+    }
+    if (tool.providerType === "paperclip_discord_chat") {
+      if (!session.agentId || !session.runId || !session.issueId) throw new ToolGatewayHttpError(403, "Discord task binding required", "discord_task_required");
+      const authority = await resolveDiscordTaskAuthority(db, { companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId, endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""), identityContextId: session.identityContextId, approvedInvocationId: session.approvedSlackInvocationId });
+      return { endpointId: authority.endpoint.id, userId: authority.userId, revision: authority.revision, identityContextId: authority.identityContextId };
+    }
+    if (tool.providerType === "paperclip_telegram_chat") {
+      if (!session.agentId || !session.runId || !session.issueId) throw new ToolGatewayHttpError(403, "Telegram task binding required", "telegram_task_required");
+      const authority = await resolveTelegramTaskAuthority(db, { companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId, endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""), identityContextId: session.identityContextId, approvedInvocationId: session.approvedSlackInvocationId });
       return { endpointId: authority.endpoint.id, userId: authority.userId, revision: authority.revision, identityContextId: authority.identityContextId };
     }
     if (
@@ -12649,24 +12865,80 @@ export function createToolGatewayService(
     }
   }
 
+  type ApproveActionRequestResult = typeof toolActionRequests.$inferSelect & {
+    resultSummary?: string | null;
+    error?: string | null;
+    autoApprovedActionRequestIds?: string[];
+  };
+
   async function actionRequestResolution(
     actionRequest: typeof toolActionRequests.$inferSelect,
-  ) {
+    prefetchedInvocation?: typeof toolInvocations.$inferSelect,
+  ): Promise<ApproveActionRequestResult> {
     if (
       actionRequest.status !== "executed" &&
       actionRequest.status !== "failed"
     )
       return actionRequest;
-    const [invocation] = await db
-      .select()
-      .from(toolInvocations)
-      .where(eq(toolInvocations.id, actionRequest.invocationId))
-      .limit(1);
+    const invocation =
+      prefetchedInvocation && prefetchedInvocation.id === actionRequest.invocationId
+        ? prefetchedInvocation
+        : (
+            await db
+              .select()
+              .from(toolInvocations)
+              .where(eq(toolInvocations.id, actionRequest.invocationId))
+              .limit(1)
+          )[0];
     return {
       ...actionRequest,
       resultSummary: invocation?.resultSummary?.summary ?? null,
       error: invocation?.errorMessage ?? null,
     };
+  }
+
+  async function dispatchApprovedExecution(input: {
+    actionRequest: typeof toolActionRequests.$inferSelect;
+    invocation: typeof toolInvocations.$inferSelect;
+    signedPayload: NonNullable<ReturnType<typeof readSignedToolArgumentsPayload>>;
+    defer: boolean;
+    markTestInvocationApproved?: boolean;
+  }): Promise<boolean> {
+    const { actionRequest, invocation, signedPayload, defer, markTestInvocationApproved } = input;
+    const triggerRecoveryOnDeferredError = (message: string) => (error: unknown) => {
+      logger.warn({ err: error, actionRequestId: actionRequest.id }, message);
+      void notifyDeliveryWork(db, DELIVERY_QUEUES.toolReviewRecovery, actionRequest.companyId).catch(() => {});
+    };
+
+    if (isTestOriginInvocation(invocation)) {
+      const targetInvocation = markTestInvocationApproved
+        ? { ...invocation, approvalState: "approved" as const }
+        : invocation;
+      const run = runApprovedTestInvocation(targetInvocation, signedPayload, actionRequest.id);
+      if (defer) {
+        void run.catch(triggerRecoveryOnDeferredError("Deferred approved test tool execution failed"));
+      } else {
+        await run;
+      }
+      return true;
+    }
+
+    if (signedPayload.executionOnApprove === true) {
+      const run = executeApprovedAgentInvocation({ actionRequest, invocation });
+      if (defer) {
+        void run.catch(triggerRecoveryOnDeferredError("Deferred approved tool execution failed"));
+      } else {
+        try {
+          await run;
+        } catch {
+          // Persisted failure is the approval result; accepting the card itself
+          // remains successful and the agent wake receives the failure context.
+        }
+      }
+      return true;
+    }
+
+    return false;
   }
 
   /**
@@ -12924,7 +13196,8 @@ export function createToolGatewayService(
   async function findApprovedTool(session: ToolGatewaySession, invocation: typeof toolInvocations.$inferSelect) {
     const digest = invocation.policyExplanation?.runOperationDigest;
     if (digest === undefined) return findToolForSession(session, invocation.toolName);
-    const { companyId, agentId, runId, issueId, catalogEntryId } = invocation;
+    const { companyId, agentId, runId, issueId } = invocation;
+    const catalogEntryId = invocation.catalogEntryId ?? stringValue(invocation.policyExplanation?.runCatalogEntryId);
     if (!agentId || !runId || !catalogEntryId) {
       throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
     }
@@ -13221,13 +13494,7 @@ export function createToolGatewayService(
               executeBuiltinTool(session, tool, parameters, invocation.id),
               executionTimeoutMs,
             )
-          : (() => {
-              throw new ToolGatewayHttpError(
-                409,
-                "Plugin actions cannot execute outside their originating run",
-                "approved_execution_unsupported",
-              );
-            })();
+          : await executeLegacyPluginTool(session, tool, parameters, executionTimeoutMs);
       const resultValidation = await validateToolContent({
         value: result,
         direction: "result",
@@ -13235,7 +13502,8 @@ export function createToolGatewayService(
         promptInjectionMode: "block", classifier: resultClassifier(session, tool, invocation.id, { approvedAction: true }),
         preserveNotionUploadGrant: isNotionFileUploadTool(tool, connectedMcpExecution?.sourceTemplateKey),
       });
-      const resultRecord = asRecord(resultValidation.value);
+      const outerRecord = asRecord(resultValidation.value);
+      const resultRecord = tool.providerType === "paperclip_plugin" ? asRecord(outerRecord?.result) : outerRecord;
       if (resultRecord?.error) {
         const githubCode = isGitHubAccessErrorCode(resultRecord.errorCode) ? resultRecord.errorCode : null;
         throw new ToolGatewayHttpError(
@@ -13677,6 +13945,23 @@ export function createToolGatewayService(
   const reviewExpiry = toolReviewExpiryService(db, async expired => {
     void emitConnectionInvoked(db, expired.invocationId);
     await reflectToolActionInteractionLifecycle(expired);
+  }, async (rows, { companyId, issueId }) => {
+    // Expiry already committed. A retry cannot rediscover these settled rows.
+    try {
+      await logActivity(db, {
+        companyId, actorType: "system", actorId: "tool-gateway",
+        action: "issue.thread_interaction_updated", entityType: "issue", entityId: issueId,
+        details: { executionStatus: "expired", interactions: rows.map(({ interactionId, actionRequestId }) =>
+          ({ interactionId, actionRequestId })) },
+      });
+    } catch {
+      logger.warn({ companyId, issueId }, "Could not log expired review approvals");
+    }
+    await Promise.all(rows.map(({ actionRequestId, invocationId }) => {
+      void emitConnectionInvoked(db, invocationId);
+      return options.onToolActionSettled?.(actionRequestId).catch(() =>
+        logger.warn({ actionRequestId }, "Tool review continuation will be retried"));
+    }));
   });
 
   return {
@@ -15447,9 +15732,15 @@ export function createToolGatewayService(
       companyId: string;
       recoveringApprovedReview?: boolean;
       rememberAction?: boolean;
+      deferExecution?: boolean;
+      requirePolicyAllowed?: boolean;
       issueId?: string;
       interactionId?: string;
       actionRequestId: string;
+      preloadedContext?: ToolReviewContext & {
+        actionRequest: typeof toolActionRequests.$inferSelect;
+        supportSessionGoogleChecked?: boolean;
+      };
       /** `supportSession`: a Paperclip support session, which never runs Google Workspace calls. */
       actor: {
         agentId?: string | null;
@@ -15457,18 +15748,24 @@ export function createToolGatewayService(
         supportSession?: boolean;
         canApproveFormalApproval?: boolean;
       };
-    }) {
+    }): Promise<ApproveActionRequestResult> {
       if (input.actor.agentId)
         throw new ToolGatewayHttpError(
           403,
           "Only a human can resolve a tool review",
           "human_review_required",
         );
-      const [actionRequest] = await db
-        .select()
-        .from(toolActionRequests)
-        .where(eq(toolActionRequests.id, input.actionRequestId))
-        .limit(1);
+      const actionRequest =
+        input.preloadedContext?.actionRequest &&
+        input.preloadedContext.actionRequest.id === input.actionRequestId
+          ? input.preloadedContext.actionRequest
+          : (
+              await db
+                .select()
+                .from(toolActionRequests)
+                .where(eq(toolActionRequests.id, input.actionRequestId))
+                .limit(1)
+            )[0];
       if (!actionRequest || actionRequest.companyId !== input.companyId) {
         throw new ToolGatewayHttpError(
           404,
@@ -15476,12 +15773,24 @@ export function createToolGatewayService(
           "action_request_not_found",
         );
       }
-      if (!input.recoveringApprovedReview) await assertHumanMayActOnToolReview(actionRequest, input.actor.userId);
-      const [invocation] = await db
-        .select()
-        .from(toolInvocations)
-        .where(eq(toolInvocations.id, actionRequest.invocationId))
-        .limit(1);
+      const reviewContext = input.preloadedContext
+        ? input.preloadedContext
+        : await loadToolReviewContext(actionRequest, input.companyId, {
+            includeInvocation: true,
+            includeFormalApproval: true,
+          });
+      const {
+        invocation,
+        interaction: preloadedInteraction,
+        issue: preloadedIssue,
+        formalApproval: preloadedFormalApproval,
+      } = reviewContext;
+      if (!input.recoveringApprovedReview) {
+        await assertHumanMayActOnToolReview(actionRequest, input.actor.userId, {
+          interaction: preloadedInteraction,
+          issue: preloadedIssue,
+        });
+      }
       if (!invocation || invocation.companyId !== input.companyId) {
         throw new ToolGatewayHttpError(
           404,
@@ -15489,7 +15798,11 @@ export function createToolGatewayService(
           "invocation_not_found",
         );
       }
-      if (input.actor.supportSession && (await googleConnectionIdsAmong(db, input.companyId, [invocation.connectionId])).size > 0) {
+      if (
+        input.actor.supportSession &&
+        !input.preloadedContext?.supportSessionGoogleChecked &&
+        (await googleConnectionIdsAmong(db, input.companyId, [invocation.connectionId])).size > 0
+      ) {
         throw new ToolGatewayHttpError(
           403,
           supportSessionGoogleDataRestricted().message,
@@ -15510,18 +15823,7 @@ export function createToolGatewayService(
             "action_context_mismatch",
           );
         }
-        const [originatingInteraction] = await db
-          .select({ id: issueThreadInteractions.id })
-          .from(issueThreadInteractions)
-          .where(
-            and(
-              eq(issueThreadInteractions.id, input.interactionId),
-              eq(issueThreadInteractions.companyId, input.companyId),
-              eq(issueThreadInteractions.issueId, input.issueId),
-            ),
-          )
-          .limit(1);
-        if (!originatingInteraction) {
+        if (!preloadedInteraction) {
           throw new ToolGatewayHttpError(
             409,
             "Tool action request does not belong to this interaction",
@@ -15533,8 +15835,17 @@ export function createToolGatewayService(
         ["executing", "executed", "failed"].includes(actionRequest.status) &&
         actionRequest.decidedAt
       ) {
+        if (input.deferExecution) {
+          void options.onToolActionSettled?.(actionRequest.id).catch((error) =>
+            logger.warn(
+              { err: error, actionRequestId: actionRequest.id },
+              "Tool review continuation will be retried",
+            ),
+          );
+          return actionRequestResolution(actionRequest, invocation);
+        }
         await options.onToolActionSettled?.(actionRequest.id);
-        return actionRequestResolution(actionRequest);
+        return actionRequestResolution(actionRequest, invocation);
       }
       if (
         actionRequest.status !== "pending" &&
@@ -15585,21 +15896,7 @@ export function createToolGatewayService(
         );
       }
       if (actionRequest.approvalId) {
-        const [formalApproval] = await db
-          .select({
-            id: approvals.id,
-            status: approvals.status,
-            type: approvals.type,
-            requestedByAgentId: approvals.requestedByAgentId,
-          })
-          .from(approvals)
-          .where(
-            and(
-              eq(approvals.id, actionRequest.approvalId),
-              eq(approvals.companyId, input.companyId),
-            ),
-          )
-          .limit(1);
+        const formalApproval = preloadedFormalApproval;
         if (!formalApproval) {
           throw new ToolGatewayHttpError(
             409,
@@ -15706,30 +16003,33 @@ export function createToolGatewayService(
           !await toolApprovalConnectionCanResume(db, invocation.companyId, invocation.connectionId,
             signedPayload.approvalSnapshot, invocation.policyExplanation?.approvalConnectionWait))
           return actionRequest;
+        if (input.deferExecution) {
+          await dispatchApprovedExecution({
+            actionRequest,
+            invocation,
+            signedPayload,
+            defer: true,
+            markTestInvocationApproved: true,
+          });
+          return actionRequest;
+        }
         await reflectToolActionInteractionLifecycle({
           actionRequestId: actionRequest.id,
           status: "approved",
         });
-        if (isTestOriginInvocation(invocation)) {
-          await runApprovedTestInvocation(invocation, signedPayload, actionRequest.id);
-          const [settled] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.id, actionRequest.id));
-          return actionRequestResolution(settled ?? actionRequest);
-        }
-        if (signedPayload.executionOnApprove === true) {
-          try {
-            await executeApprovedAgentInvocation({ actionRequest, invocation });
-          } catch {
-            // The execution outcome is persisted on the invocation/request and
-            // reflected onto the accepted interaction for the continuation wake.
-          }
-          const [settled] = await db
-            .select()
-            .from(toolActionRequests)
-            .where(eq(toolActionRequests.id, actionRequest.id))
-            .limit(1);
-          return actionRequestResolution(settled ?? actionRequest);
-        }
-        return actionRequest;
+        const dispatched = await dispatchApprovedExecution({
+          actionRequest,
+          invocation,
+          signedPayload,
+          defer: false,
+        });
+        if (!dispatched) return actionRequest;
+        const [settled] = await db
+          .select()
+          .from(toolActionRequests)
+          .where(eq(toolActionRequests.id, actionRequest.id))
+          .limit(1);
+        return actionRequestResolution(settled ?? actionRequest);
       }
       if (actionRequest.expiresAt && actionRequest.expiresAt <= new Date())
         throw new ToolGatewayHttpError(
@@ -15738,20 +16038,35 @@ export function createToolGatewayService(
           "action_expired",
         );
       if (
+        input.requirePolicyAllowed &&
+        (isTestOriginInvocation(invocation) || signedPayload.executionOnApprove !== true)
+      ) {
+        throw new ToolGatewayHttpError(
+          409,
+          "Tool action request is not eligible for cascade auto-approval",
+          "cascade_policy_not_allowed",
+        );
+      }
+      if (
         !isTestOriginInvocation(invocation) &&
         signedPayload.executionOnApprove === true
       ) {
         try {
-          const [issue] = await db
-            .select()
-            .from(issues)
-            .where(
-              and(
-                eq(issues.id, invocation.issueId!),
-                eq(issues.companyId, input.companyId),
-              ),
-            )
-            .limit(1);
+          const issue =
+            preloadedIssue && invocation.issueId === actionRequest.issueId
+              ? preloadedIssue
+              : (
+                  await db
+                    .select()
+                    .from(issues)
+                    .where(
+                      and(
+                        eq(issues.id, invocation.issueId!),
+                        eq(issues.companyId, input.companyId),
+                      ),
+                    )
+                    .limit(1)
+                )[0];
           if (!issue || issue.status === "done" || issue.status === "cancelled")
             throw new ToolGatewayHttpError(
               409,
@@ -15808,46 +16123,209 @@ export function createToolGatewayService(
               access.explanation,
               access.reasonCode,
             );
+          if (input.requirePolicyAllowed && !access.allowed)
+            throw new ToolGatewayHttpError(
+              409,
+              "Tool action request is not covered by policy",
+              "cascade_policy_not_allowed",
+            );
         } catch (error) {
           // Save the human decision even if the existing authorization needs
           // repair. Dispatch revalidates the signed target after reconnection.
-          if (!isToolApprovalConnectionError(error)) throw error;
+          if (input.requirePolicyAllowed || !isToolApprovalConnectionError(error)) throw error;
         }
       }
+      let createdTrustRule: typeof toolPolicies.$inferSelect | null = null;
       const updated = await commitToolActionReview(db, {
         ...input,
         decision: "approved",
+        prefetchedActionRequest: actionRequest,
+        onTrustRuleCreated: (policy) => {
+          createdTrustRule = policy;
+        },
       });
-      await reflectToolActionInteractionLifecycle({
-        actionRequestId: updated.id,
-        status: "approved",
-      });
+      const cascadeAutoApprove = async (
+        trustRule: typeof toolPolicies.$inferSelect,
+      ): Promise<string[]> => {
+        const selectors = (trustRule.selectors ?? {}) as Record<string, unknown>;
+        const agentId = typeof selectors.agentId === "string" ? selectors.agentId : null;
+        const connectionId = typeof selectors.connectionId === "string" ? selectors.connectionId : null;
+        const toolName = typeof selectors.toolName === "string" ? selectors.toolName : null;
+        const applicationId = typeof selectors.applicationId === "string" ? selectors.applicationId : null;
+        const projectId = typeof selectors.projectId === "string" ? selectors.projectId : null;
+        if (!agentId || !connectionId || !toolName) return [];
+
+        if (
+          input.actor.supportSession &&
+          (await googleConnectionIdsAmong(db, input.companyId, [connectionId])).size > 0
+        ) {
+          return [];
+        }
+
+        const trustRuleMeta = (
+          trustRule.config as {
+            trustRule?: { catalogVersionHash?: string | null; schemaHash?: string | null };
+          } | null
+        )?.trustRule ?? null;
+        const expectedCatalogVersionHash =
+          typeof trustRuleMeta?.catalogVersionHash === "string" ? trustRuleMeta.catalogVersionHash : null;
+        const expectedSchemaHash =
+          typeof trustRuleMeta?.schemaHash === "string" ? trustRuleMeta.schemaHash : null;
+
+        const conditions = [
+          eq(toolActionRequests.companyId, input.companyId),
+          eq(toolActionRequests.status, "pending"),
+          ne(toolActionRequests.id, updated.id),
+          isNull(toolActionRequests.approvalId),
+          eq(toolInvocations.companyId, input.companyId),
+          eq(toolInvocations.agentId, agentId),
+          eq(toolInvocations.connectionId, connectionId),
+          eq(toolInvocations.toolName, toolName),
+          eq(toolInvocations.policyDecision, "require_approval"),
+        ];
+        if (applicationId) {
+          conditions.push(eq(toolInvocations.applicationId, applicationId));
+        }
+        if (projectId) {
+          conditions.push(eq(issues.projectId, projectId));
+        }
+
+        // Batch-load actionRequest, invocation, issue, and interaction in one
+        // query so each cascade candidate reuses preloaded context instead of
+        // repeating per-item DB lookups.
+        const candidates = await db
+          .select({
+            actionRequest: toolActionRequests,
+            invocation: toolInvocations,
+            issue: issues,
+            interaction: issueThreadInteractions,
+          })
+          .from(toolActionRequests)
+          .innerJoin(toolInvocations, eq(toolInvocations.id, toolActionRequests.invocationId))
+          .leftJoin(
+            issues,
+            and(
+              eq(issues.id, toolActionRequests.issueId),
+              eq(issues.companyId, input.companyId),
+            ),
+          )
+          .leftJoin(
+            issueThreadInteractions,
+            and(
+              eq(issueThreadInteractions.id, toolActionRequests.interactionId),
+              eq(issueThreadInteractions.companyId, input.companyId),
+              eq(issueThreadInteractions.issueId, toolActionRequests.issueId),
+            ),
+          )
+          .where(and(...conditions))
+          .orderBy(asc(toolActionRequests.createdAt));
+
+        const now = new Date();
+        const eligible = candidates.filter((candidate) => {
+          const req = candidate.actionRequest;
+          const inv = candidate.invocation;
+          if (!req.signedArguments) return false;
+          if (req.expiresAt && req.expiresAt <= now) return false;
+          if (isTestOriginInvocation(inv)) return false;
+          if (
+            req.issueId &&
+            (!candidate.issue || candidate.issue.status === "done" || candidate.issue.status === "cancelled")
+          ) {
+            return false;
+          }
+          if (expectedCatalogVersionHash && inv.catalogVersionHash && inv.catalogVersionHash !== expectedCatalogVersionHash) {
+            return false;
+          }
+          if (expectedSchemaHash && inv.catalogSchemaHash && inv.catalogSchemaHash !== expectedSchemaHash) {
+            return false;
+          }
+          return true;
+        });
+
+        // Always defer remote execution for cascade candidates so one Always
+        // allow click never blocks the HTTP response on N external tool calls.
+        const CASCADE_CONCURRENCY = 4;
+        const autoApprovedIds: string[] = [];
+        for (let offset = 0; offset < eligible.length; offset += CASCADE_CONCURRENCY) {
+          const batch = eligible.slice(offset, offset + CASCADE_CONCURRENCY);
+          const outcomes = await Promise.allSettled(
+            batch.map(async (candidate) => {
+              await this.approveActionRequest({
+                companyId: input.companyId,
+                actionRequestId: candidate.actionRequest.id,
+                rememberAction: false,
+                deferExecution: true,
+                requirePolicyAllowed: true,
+                preloadedContext: {
+                  actionRequest: candidate.actionRequest,
+                  invocation: candidate.invocation,
+                  issue: candidate.issue ?? undefined,
+                  interaction: candidate.interaction ?? undefined,
+                  supportSessionGoogleChecked: true,
+                },
+                actor: input.actor,
+              });
+              return candidate.actionRequest.id;
+            }),
+          );
+          for (let i = 0; i < outcomes.length; i += 1) {
+            const outcome = outcomes[i]!;
+            if (outcome.status === "fulfilled") {
+              autoApprovedIds.push(outcome.value);
+            } else {
+              logger.debug(
+                {
+                  err: outcome.reason,
+                  sourceActionRequestId: updated.id,
+                  candidateActionRequestId: batch[i]!.actionRequest.id,
+                },
+                "Skipped cascade auto-approval for pending tool action request",
+              );
+            }
+          }
+        }
+        return autoApprovedIds;
+      };
+      if (input.deferExecution) {
+        await dispatchApprovedExecution({
+          actionRequest: updated,
+          invocation,
+          signedPayload,
+          defer: true,
+          markTestInvocationApproved: true,
+        });
+        const resolved = await actionRequestResolution(updated, invocation);
+        if (input.rememberAction) {
+          const autoApprovedActionRequestIds = createdTrustRule
+            ? await cascadeAutoApprove(createdTrustRule)
+            : [];
+          return { ...resolved, autoApprovedActionRequestIds };
+        }
+        return resolved;
+      }
       // A test-tab ask-first request has no agent run to carry out the parked
       // call, so approving it is what runs it. Execute against the signed
       // arguments and record the result on the invocation for the live panel.
-      if (isTestOriginInvocation(invocation)) {
-        await runApprovedTestInvocation(
-          { ...invocation, approvalState: "approved" },
-          signedPayload,
-          updated.id,
-        );
-      } else if (signedPayload.executionOnApprove === true) {
-        try {
-          await executeApprovedAgentInvocation({
-            actionRequest: updated,
-            invocation,
-          });
-        } catch {
-          // Persisted failure is the approval result; accepting the card itself
-          // remains successful and the agent wake receives the failure context.
-        }
-      }
+      await dispatchApprovedExecution({
+        actionRequest: updated,
+        invocation,
+        signedPayload,
+        defer: false,
+        markTestInvocationApproved: true,
+      });
+      const autoApprovedActionRequestIds =
+        input.rememberAction && createdTrustRule
+          ? await cascadeAutoApprove(createdTrustRule)
+          : [];
       const [settled] = await db
         .select()
         .from(toolActionRequests)
         .where(eq(toolActionRequests.id, updated.id))
         .limit(1);
-      return actionRequestResolution(settled ?? updated);
+      const resolved = await actionRequestResolution(settled ?? updated);
+      return input.rememberAction
+        ? { ...resolved, autoApprovedActionRequestIds }
+        : resolved;
     },
 
     async declineActionRequest(input: {
@@ -15856,18 +16334,21 @@ export function createToolGatewayService(
       interactionId?: string;
       actionRequestId: string;
       reason?: string;
+      deferExecution?: boolean;
       actor: {
         agentId?: string | null;
         userId?: string | null;
         canApproveFormalApproval?: boolean;
       };
     }) {
+      let prefetchedActionRequest: typeof toolActionRequests.$inferSelect | undefined;
       if (!input.actor.agentId) {
         const [actionRequest] = await db
           .select()
           .from(toolActionRequests)
           .where(and(eq(toolActionRequests.id, input.actionRequestId), eq(toolActionRequests.companyId, input.companyId)))
           .limit(1);
+        prefetchedActionRequest = actionRequest;
         if (actionRequest) {
           await assertHumanMayActOnToolReview(actionRequest, input.actor.userId);
           if (actionRequest.approvalId) {
@@ -15881,8 +16362,9 @@ export function createToolGatewayService(
       const updated = await commitToolActionReview(db, {
         ...input,
         decision: "rejected",
+        prefetchedActionRequest,
       });
-      await options
+      const settlePromise = options
         .onToolActionSettled?.(updated.id)
         .catch((error) =>
           logger.warn(
@@ -15890,6 +16372,9 @@ export function createToolGatewayService(
             "Tool review continuation will be retried",
           ),
         );
+      if (!input.deferExecution) {
+        await settlePromise;
+      }
       return updated;
     },
 
@@ -16014,6 +16499,30 @@ export function createToolGatewayService(
           const [prior] = await db.select().from(toolInvocations).where(and(eq(toolInvocations.companyId, session.companyId), eq(toolInvocations.idempotencyKey, key)));
           const currentHash = toolRequestIdentityHash(args, options.toolActionSigningSecret);
           if (prior && (prior.toolName !== tool.name || prior.argumentsHash !== currentHash)) throw new ToolGatewayHttpError(409, "Idempotency key belongs to a different Microsoft Teams operation", "teams_idempotency_conflict");
+          input = { ...input, idempotencyKey: key };
+        }
+      }
+      if (tool.providerType === "paperclip_discord_chat") {
+        const definition = DISCORD_TOOLS.find(t => t.name === tool.upstreamToolName);
+        const args = definition?.schema.parse(input.parameters ?? {}) as Record<string, unknown> | undefined;
+        if (!args) throw new ToolGatewayHttpError(403, "Unknown Discord operation", "discord_task_required");
+        if (typeof args.idempotencyKey === "string") {
+          const key = `discord:${tool.connectionId}:${session.issueId}:${session.responsibleUserId}:${args.idempotencyKey}`;
+          const [prior] = await db.select().from(toolInvocations).where(and(eq(toolInvocations.companyId, session.companyId), eq(toolInvocations.idempotencyKey, key)));
+          const currentHash = toolRequestIdentityHash(args, options.toolActionSigningSecret);
+          if (prior && (prior.toolName !== tool.name || prior.argumentsHash !== currentHash)) throw new ToolGatewayHttpError(409, "Idempotency key belongs to a different Discord operation", "discord_idempotency_conflict");
+          input = { ...input, idempotencyKey: key };
+        }
+      }
+      if (tool.providerType === "paperclip_telegram_chat") {
+        const definition = TELEGRAM_TOOLS.find(t => t.name === tool.upstreamToolName);
+        const args = definition?.schema.parse(input.parameters ?? {}) as Record<string, unknown> | undefined;
+        if (!args) throw new ToolGatewayHttpError(403, "Unknown Telegram operation", "telegram_task_required");
+        if (typeof args.idempotencyKey === "string") {
+          const key = `telegram:${tool.connectionId}:${session.issueId}:${session.responsibleUserId}:${args.idempotencyKey}`;
+          const [prior] = await db.select().from(toolInvocations).where(and(eq(toolInvocations.companyId, session.companyId), eq(toolInvocations.idempotencyKey, key)));
+          const currentHash = toolRequestIdentityHash(args, options.toolActionSigningSecret);
+          if (prior && (prior.toolName !== tool.name || prior.argumentsHash !== currentHash)) throw new ToolGatewayHttpError(409, "Idempotency key belongs to a different Telegram operation", "telegram_idempotency_conflict");
           input = { ...input, idempotencyKey: key };
         }
       }
@@ -16196,7 +16705,8 @@ export function createToolGatewayService(
         prior.agentId === session.agentId && prior.runId === session.runId && prior.issueId === session.issueId &&
         prior.actorType === decisionInput.actor.actorType && prior.actorId === decisionInput.actor.actorId &&
         prior.gatewayId === null && sessionOpenerFromInvocation(prior) === null &&
-        prior.connectionId === tool.connectionId && prior.catalogEntryId === tool.catalogEntryId &&
+        prior.connectionId === (decisionInput.request.connectionId ?? null) &&
+        prior.catalogEntryId === (decisionInput.request.catalogEntryId ?? null) &&
         prior.policyExplanation?.runOperationDigest === runDigest &&
         prior.toolName === tool.name && (readHash
           ? prior.policyExplanation?.runReadRequestHash === readHash
@@ -16683,6 +17193,7 @@ export function createToolGatewayService(
         }
         if (runDigest) {
           accessDecision.policyExplanation = { ...accessDecision.policyExplanation, runOperationDigest: runDigest,
+            ...(tool.providerType === "paperclip_plugin" && { runCatalogEntryId: tool.catalogEntryId }),
             ...(tool.requiredInstructions && { runGuidanceDigest: hashToolValue(tool.requiredInstructions) }),
           };
         }
@@ -16694,6 +17205,12 @@ export function createToolGatewayService(
         }
         if (accessDecision.allowed && tool.providerType === "paperclip_microsoft_teams_chat" && MICROSOFT_TEAMS_TOOLS.some(t => t.name === tool.upstreamToolName && t.risk === "approval")) {
           accessDecision = { ...accessDecision, allowed: false, decision: "require_approval", reasonCode: "requires_approval_policy", explanation: "Deleting Microsoft Teams bot messages requires approval." };
+        }
+        if (accessDecision.allowed && tool.providerType === "paperclip_discord_chat" && DISCORD_TOOLS.some(t => t.name === tool.upstreamToolName && t.risk === "approval")) {
+          accessDecision = { ...accessDecision, allowed: false, decision: "require_approval", reasonCode: "requires_approval_policy", explanation: "Deleting Discord bot messages and unpinning messages require approval." };
+        }
+        if (accessDecision.allowed && tool.providerType === "paperclip_telegram_chat" && TELEGRAM_TOOLS.some(t => t.name === tool.upstreamToolName && t.risk === "approval")) {
+          accessDecision = { ...accessDecision, allowed: false, decision: "require_approval", reasonCode: "requires_approval_policy", explanation: "Deleting, pinning, or unpinning Telegram messages requires approval." };
         }
         const unreachableGitHubTarget = accessDecision.decision === "require_approval" && tool.risk !== "read"
           ? await checkManagedGitHubWriteReachability(session, governedRemote, effectiveParameters)
@@ -16756,6 +17273,9 @@ export function createToolGatewayService(
         const retryingMicrosoftTeamsRateLimit = retryCandidate && accessDecision.allowed && tool.providerType === "paperclip_microsoft_teams_chat" && teamsGatewayBinding
           ? await claimMicrosoftTeamsRateLimitRetry(db, teamsGatewayBinding, invocationId)
           : false;
+        const retryingDiscordRateLimit = retryCandidate && accessDecision.allowed && tool.providerType === "paperclip_discord_chat" && session.agentId && session.runId && session.issueId
+          ? await claimDiscordRateLimitRetry(db, { companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId, endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""), identityContextId: session.identityContextId }, invocationId)
+          : false;
         const teamsPendingUploadReplay = retryCandidate && !retryingMicrosoftTeamsRateLimit && tool.providerType === "paperclip_microsoft_teams_chat" && tool.upstreamToolName === "teams_upload_file" && teamsGatewayBinding
           ? await hasPendingMicrosoftTeamsUploadStage(db, teamsGatewayBinding, invocationId)
           : false;
@@ -16769,7 +17289,10 @@ export function createToolGatewayService(
         const retryingMicrosoftTeamsPendingUpload = teamsPendingUploadReplay && teamsPendingUploadPolicyAllowed && teamsGatewayBinding
           ? await claimMicrosoftTeamsPendingUploadRetry(db, teamsGatewayBinding, invocationId)
           : false;
-        const retryingChatRateLimit = retryingSlackRateLimit || retryingMicrosoftTeamsRateLimit || retryingMicrosoftTeamsPendingUpload;
+        const retryingTelegramRateLimit = retryCandidate && accessDecision.allowed && tool.providerType === "paperclip_telegram_chat" && session.agentId && session.runId && session.issueId
+          ? await claimTelegramRateLimitRetry(db, { companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId, endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""), identityContextId: session.identityContextId }, invocationId)
+          : false;
+        const retryingChatRateLimit = retryingSlackRateLimit || retryingMicrosoftTeamsRateLimit || retryingDiscordRateLimit || retryingMicrosoftTeamsPendingUpload || retryingTelegramRateLimit;
         const gitHubPublicationReplay = retryCandidate &&
           tool.providerType === "paperclip_github_chat" &&
           (tool.upstreamToolName === "begin_review" ||
@@ -16983,16 +17506,6 @@ export function createToolGatewayService(
       try {
         await assertCurrentGatewayIssuer(session, tool, effectiveParameters, invocationId, !!input.approvedActionRequestId);
         const executionTimeoutMs = timeoutMs(input.timeoutMs, tool);
-        if (
-          tool.providerType === "paperclip_plugin" &&
-          (!session.agentId || !session.runId)
-        ) {
-          throw new ToolGatewayHttpError(
-            403,
-            "Plugin tools require an agent run context",
-            "agent_context_required",
-          );
-        }
         const connectedMcpExecution =
           (tool.providerType === "mcp_remote_http" || tool.providerType === "provider_rest")
             ? await executeRemoteHttpTool(
@@ -17026,19 +17539,7 @@ export function createToolGatewayService(
           : tool.providerType === "paperclip_plugin_connection"
             ? await executePluginConnectionTool(session, tool, effectiveParameters, input.timeoutMs)
           : tool.providerType === "paperclip_plugin"
-            ? await runWithTimeout(
-                pluginToolDispatcher!.executeTool(
-                  tool.name,
-                  effectiveParameters,
-                  {
-                    agentId: session.agentId!,
-                    runId: session.runId!,
-                    companyId: session.companyId,
-                    projectId: session.projectId ?? "",
-                  },
-                ),
-                executionTimeoutMs,
-              )
+            ? await executeLegacyPluginTool(session, tool, effectiveParameters, executionTimeoutMs)
             : await runWithTimeout(
                 executeBuiltinTool(session, tool, effectiveParameters, invocationId),
                 executionTimeoutMs,

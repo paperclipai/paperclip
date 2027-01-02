@@ -2,12 +2,13 @@ import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { resolveCompletionContinuation } from "../completion-continuation.js";
 import { createHash, randomUUID } from "node:crypto";
 import { resolve } from "node:path";
+import { waitPollDelay } from "../../live/poll-backoff.js";
 import type { HarnessRuntimeRequest, HarnessRuntimeRequestHandoff, HarnessRuntimeRequestResolution, HarnessDriver, HarnessDriverDescriptor, HarnessSession, OpenHarnessSessionInput, PersistedHarnessSession } from "../../contracts/harness-driver.js";
 import type { NativeExecutionInputV6, NativeExecutionInputV8 } from "../../contracts/native-execution.js";
-import type { ExternalProviderPort } from "../../contracts/external-provider.js";
+import { DUET_BRIDGE_REVISION, type ExternalProviderPort, type ExternalBotProviderKind } from "../../contracts/external-provider.js";
 import type { PrpEvent } from "../../protocol/replay-contract.js";
 import { validatePrpStructuredRunResult } from "../../protocol/replay-contract.js";
-import { DurablePrpControlPlane, spawnRunner, type RunnerProcessHandle, type DurablePrpControlPlaneOptions } from "../../control-plane/durable-prp-control-plane.js";
+import { DurablePrpControlPlane, spawnRunner, waitForProcess, type RunnerProcessHandle, type DurablePrpControlPlaneOptions } from "../../control-plane/durable-prp-control-plane.js";
 import type { DurableRecoveryIdentity } from "../../contracts/durable-recovery.js";
 import { authorizedToolSetForProvider, defaultCapabilityRunnerdBinary, readRunnerdArtifactBinding, type CapabilityRunnerdCodexTransportOptions } from "../../live/runnerd-codex-transport.js";
 import { codexSemanticToolSpecs } from "../codex/codex-driver-values.js";
@@ -37,13 +38,14 @@ export interface RunnerdExternalDriverOptions {
 }
 
 export interface ExternalProviderCodec {
-  provider: "openai_dot" | "grok_bot" | "muse";
-  driverKind: "openai_dot_mcp" | "grok_bot_mcp" | "muse_external";
+  provider: ExternalBotProviderKind | "muse";
+  driverKind: `${ExternalBotProviderKind}_mcp` | "muse_external";
   displayName: string;
-  revision: "dot-mcp-v1" | "grok-bot-mcp-v1" | "muse-v1";
+  revision: "dot-mcp-v1" | "grok-bot-mcp-v1" | typeof DUET_BRIDGE_REVISION | "muse-v1";
   checkpointFile: string;
   checkpointSchema: string;
   commandPrefix: "dot" | "muse";
+  combinedStartup?: boolean;
   completionGuidance: string;
   acceptedReportInstructions?: string;
   runtimeRequestResolution: boolean;
@@ -51,18 +53,23 @@ export interface ExternalProviderCodec {
 export const DOT_EXTERNAL_CODEC: ExternalProviderCodec = {
   provider: "openai_dot", driverKind: "openai_dot_mcp", displayName: "OpenAI Dot", revision: "dot-mcp-v1",
   checkpointFile: "dot-provider-state.json", checkpointSchema: "paperclip.runner.dot-provider-state.v1", commandPrefix: "dot",
-  completionGuidance: "paperclip_dot_finish", runtimeRequestResolution: false,
+  completionGuidance: "paperclip_dot_finish", runtimeRequestResolution: false, combinedStartup: true,
 };
 export const GROK_EXTERNAL_CODEC: ExternalProviderCodec = {
   provider: "grok_bot", driverKind: "grok_bot_mcp", displayName: "Grok Bot", revision: "grok-bot-mcp-v1",
   checkpointFile: "dot-provider-state.json", checkpointSchema: "paperclip.runner.dot-provider-state.v1", commandPrefix: "dot",
-  completionGuidance: "paperclip_grok_finish", runtimeRequestResolution: false,
+  completionGuidance: "paperclip_grok_finish", runtimeRequestResolution: false, combinedStartup: true,
   acceptedReportInstructions: "Before replying, call paperclip_grok_finish. Set reportRequestId to the accepted report tool requestId when supported, or pass the exact completionReport as result. Use one stable finish requestId distinct from the report requestId. If you already sent the finish, check paperclip_grok_operation_status with that finish requestId before retrying.",
+};
+export const DUET_EXTERNAL_CODEC: ExternalProviderCodec = {
+  provider: "claude_duet", driverKind: "claude_duet_mcp", displayName: "Claude Duet", revision: DUET_BRIDGE_REVISION,
+  checkpointFile: "dot-provider-state.json", checkpointSchema: "paperclip.runner.dot-provider-state.v1", commandPrefix: "dot",
+  completionGuidance: "paperclip_duet_finish", runtimeRequestResolution: false, combinedStartup: true,
 };
 export const MUSE_EXTERNAL_CODEC: ExternalProviderCodec = {
   provider: "muse", driverKind: "muse_external", displayName: "Muse", revision: "muse-v1",
   checkpointFile: "muse-provider-state.json", checkpointSchema: "paperclip.runner.muse-provider-state.v1", commandPrefix: "muse",
-  completionGuidance: "the private client's finish command", runtimeRequestResolution: true,
+  completionGuidance: "the private client's finish command", runtimeRequestResolution: true, combinedStartup: true,
 };
 const capabilities = {
   resume: false, typedEvents: true, steering: false, interruption: false,
@@ -144,10 +151,13 @@ class RunnerdExternalSession implements HarnessSession {
   #process: RunnerProcessHandle | null = null;
   #events: PrpEvent[] = [];
   #waiters = new Set<() => void>();
+  #unsubscribeCoreState: (() => void) | null = null;
   #release: (() => Promise<void> | void) | null = null;
   #detachPort: (() => Promise<void>) | null = null;
   #closed = false;
   #failure: Error | null = null;
+  #dispatchRefusal: Error | null = null;
+  #refusalClose: Promise<void> | null = null;
   #resolvingRequests = new Set<string>();
   readonly handoffRuntimeRequest?: NonNullable<HarnessSession["handoffRuntimeRequest"]>;
   constructor(readonly options: RunnerdExternalDriverOptions, readonly codec: ExternalProviderCodec) {
@@ -219,7 +229,25 @@ class RunnerdExternalSession implements HarnessSession {
       connectionLeaseTtlMs: Math.min(7_200_000, Math.max(60_000, o.execution.provider.binding.expiresAtUnixMs - Date.now())),
       onProtocolIntegrityError: error => { this.#failure = error; this.#wake(); },
       onCommittedEvent: async event => {
-        if (event.eventType === "external_provider.dispatch_requested") await o.port.dispatch(event);
+        if (event.eventType === "external_provider.dispatch_requested") {
+          if (this.#dispatchRefusal && event.payload.kind !== "authority_revoked") throw this.#dispatchRefusal;
+          const cancel = this.#cancelCommand;
+          try {
+            const decision = await o.port.dispatch({
+              sourceEventId: event.sourceEventId, payload: event.payload,
+              cancellationJournaled: core.getCommand(cancel.id)?.type === cancel.type,
+            });
+            if (decision === "cancel") core.queueCommand(cancel.type, cancel.payload, cancel.id, true);
+          } catch (error) {
+            if (this.codec.provider === "openai_dot" && error instanceof Error &&
+                "code" in error && error.code === "configuration_incomplete") {
+              this.#dispatchRefusal = error;
+              this.#failure ??= error;
+              this.#wake();
+            }
+            throw error;
+          }
+        }
         if (event.eventType === "external_provider.operation_settled") await o.port.settle(event);
         if (event.eventType === "external_provider.input_available") {
           if (!o.port.inputAvailable) throw new Error("external_input_delivery_unavailable");
@@ -235,6 +263,7 @@ class RunnerdExternalSession implements HarnessSession {
     });
     // Rehydrate the projection from the authenticated transport journal. Broker
     // persistence happens before ACK, so these events have durable projections.
+    this.#unsubscribeCoreState = core.onReadableStateChange(() => this.#wake());
     this.#events = core.store.state.committedEvents.map(e => e.envelope.payload as unknown as PrpEvent);
     const registration = o.controlPlaneRegistration ? await o.controlPlaneRegistration(core, o.identity, signal) : null;
     this.#release = registration?.release ?? null;
@@ -289,14 +318,34 @@ class RunnerdExternalSession implements HarnessSession {
     this.#detachPort = await o.port.attach(async operation => {
       await this.#command("external_provider.operation", { ...operation }, `${this.codec.commandPrefix}_operation_${operation.requestId}`);
     }, () => this.interrupt(), !!checkpoint, () => !this.#closed && !this.#failure && core.activeRunnerConnectionCount() > 0);
-    await this.#command("run.prepare", {
+    const prefix = this.codec.commandPrefix;
+    const attachId = `${prefix}_attach`;
+    const prepareId = `${prefix}_prepare`;
+    const openId = `${prefix}_open`;
+    const savedAttach = core.getCommand(attachId);
+    const savedPrepare = core.getCommand(prepareId);
+    const useAttach = this.codec.combinedStartup && (savedAttach !== undefined
+      || (!checkpoint && !o.adoptExistingRunner && !savedPrepare && !core.getCommand(openId)));
+    const startupType = useAttach ? "run.attach" : "run.prepare";
+    const savedStartup = useAttach ? savedAttach : savedPrepare;
+    const currentTools = [...o.dynamicTools ?? [], ...codexSemanticToolSpecs()];
+    const startupTools = (checkpoint || o.adoptExistingRunner) && savedStartup?.type === startupType
+      ? withJournaledToolDescriptions(currentTools, savedStartup.payload.authorizedTools)
+      : currentTools;
+    const preparation = {
       provider: { kind: this.codec.provider, ...o.execution.provider.binding,
         instructions: `${nativeSystemInstructions(o.execution)}\n\nAccept the assignment before calling tools. Invoke paperclip_finish or paperclip_block, then submit the same structured result with ${this.codec.completionGuidance}. Keep request IDs stable across retries.` },
-      authorizedTools: authorizedToolSetForProvider(undefined, [...o.dynamicTools ?? [], ...codexSemanticToolSpecs()]),
+      authorizedTools: authorizedToolSetForProvider(undefined, startupTools),
       completionContract: { revision: o.execution.completionContract.contract.revision,
         criterionIds: o.execution.completionContract.contract.criteria.map(c => c.id) },
-    }, `${this.codec.commandPrefix}_prepare`);
-    await this.#command("session.open", {}, `${this.codec.commandPrefix}_open`);
+    };
+    try {
+      await this.#command(startupType, preparation, useAttach ? attachId : prepareId);
+      if (!useAttach) await this.#command("session.open", {}, openId);
+    } catch (error) {
+      if (error !== this.#dispatchRefusal) throw error;
+      return;
+    }
     await core.recoverPendingSemanticInputs();
     signal?.throwIfAborted();
   }
@@ -307,6 +356,7 @@ class RunnerdExternalSession implements HarnessSession {
     const deadline = Date.now() + 30_000;
     while (Date.now() < deadline) {
       if (this.#failure) throw this.#failure;
+      if (this.#closed) throw new Error("dot_runner_unavailable");
       const command = this.#core.getCommand(id);
       if (command?.status === "completed") return (command.result?.result ?? {}) as Record<string, unknown>;
       if (command && ["failed", "rejected"].includes(command.status)) {
@@ -315,11 +365,23 @@ class RunnerdExternalSession implements HarnessSession {
         throw error;
       }
       if (command?.status === "indeterminate") throw new Error("dot_runner_operation_unknown_reconcile_required");
-      await new Promise(r => setTimeout(r, 20));
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) break;
+      await new Promise<void>(resolve => {
+        const wake = () => {
+          clearTimeout(timer);
+          this.#waiters.delete(wake);
+          resolve();
+        };
+        const timer = setTimeout(wake, Math.min(remainingMs, 50));
+        timer.unref?.();
+        this.#waiters.add(wake);
+      });
     }
     throw new Error("dot_runner_command_pending_reconcile_with_same_request_id");
   }
   async startTurn(input: { message: { text: string } }) {
+    if (this.#dispatchRefusal) throw this.#dispatchRefusal;
     await this.#command("turn.start", { text: input.message.text }, `${this.codec.commandPrefix}_start`);
     return { turnId: this.options.identity.turnId };
   }
@@ -368,7 +430,14 @@ class RunnerdExternalSession implements HarnessSession {
   async read() { return await this.#command("session.snapshot", {}, `${this.codec.commandPrefix}_snapshot_${randomUUID()}`); }
   async reconcile() { return { ...await this.read(), externalStopConfirmed: false, usage: null, cost: null }; }
   async usage() { return null; }
-  async interrupt() { await this.#command("run.cancel", {}, `${this.codec.commandPrefix}_cancel`); }
+  get #cancelCommand() { return { type: "run.cancel", payload: {}, id: `${this.codec.commandPrefix}_cancel` }; }
+  async interrupt() {
+    const cancel = this.#cancelCommand;
+    await this.#command(cancel.type, cancel.payload, cancel.id);
+  }
+  checkProtocolIntegrityIfIdle(): boolean {
+    return this.#core?.checkProtocolIntegrityIfIdle() === true && !this.#closed && this.#failure === null;
+  }
   async snapshot(): Promise<PersistedHarnessSession> {
     const state = await this.read();
     // Target-owned state is authoritative. Also retain the controller's recovery
@@ -390,18 +459,81 @@ class RunnerdExternalSession implements HarnessSession {
       lastSourceSequence: this.#events.at(-1)?.sourceSeq ?? 0 };
   }
   async detachControllerForRestart() {
-    this.#closed = true; this.#wake();
+    this.#closed = true;
+    this.#unsubscribeCoreState?.();
+    this.#unsubscribeCoreState = null;
+    this.#wake();
     await this.#detachPort?.(); await this.#release?.(); await this.#core?.stop();
     await this.#core?.drainPendingConnectionProcessing();
     this.#core?.retireSemanticToolCallbacks();
   }
+  async #closeRefusedDispatch() {
+    if (this.#process) {
+      if (this.#process.child.exitCode === null && !this.#process.child.signalCode && !this.#process.isExitConfirmed?.()) {
+        this.#process.child.kill("SIGTERM");
+      }
+      await waitForProcess(this.#process);
+    } else {
+      const adopted = this.options.adoptExistingRunner;
+      if (!adopted) throw new Error("dot_runner_refused_offer_exit_unconfirmed");
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let timedOut = false;
+      const verifyExit = async () => {
+        if (!await adopted.isAlive()) return;
+        if (timedOut) return;
+        const signaled = await adopted.signal?.("SIGTERM");
+        if (!signaled) {
+          if (!await adopted.isAlive()) return;
+          throw new Error("dot_runner_refused_offer_exit_unconfirmed");
+        }
+        while (!timedOut && await adopted.isAlive()) await waitPollDelay(50);
+      };
+      try {
+        await Promise.race([
+          verifyExit(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              reject(new Error("dot_runner_refused_offer_exit_unconfirmed"));
+            }, 15_000);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+    await this.detachControllerForRestart();
+  }
   async close(input: { reason: string; force?: boolean }) {
     if (this.#closed) return;
+    if (this.#dispatchRefusal) {
+      return this.#refusalClose ??= this.#closeRefusedDispatch().catch(error => {
+        this.#refusalClose = null;
+        throw error;
+      });
+    }
     if (input.force) await this.interrupt();
     await this.#command("session.close", {}, `${this.codec.commandPrefix}_close`);
     await this.#command("runner.shutdown", {}, `${this.codec.commandPrefix}_shutdown`);
     await this.detachControllerForRestart();
   }
+}
+
+function withJournaledToolDescriptions(tools: readonly Readonly<Record<string, unknown>>[], savedCatalog: unknown) {
+  const operations = runtimeRequestPayload(savedCatalog)?.operations;
+  if (!Array.isArray(operations)) return tools;
+  const descriptions = new Map<string, string>();
+  for (const value of operations) {
+    const operation = runtimeRequestPayload(value);
+    if (typeof operation?.operationId === "string" && typeof operation.description === "string") {
+      descriptions.set(operation.operationId, operation.description);
+    }
+  }
+  return tools.map(tool => {
+    const description = descriptions.get(String(tool.name ?? ""));
+    return description === undefined || description === tool.description ? tool : { ...tool, description };
+  });
 }
 
 function runtimeRequestPayload(value: unknown): Record<string, unknown> | null {

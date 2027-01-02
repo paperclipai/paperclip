@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
+import { parseIdleCapabilities } from "../idle-incoming-wake-capability.js";
 import { authorizeMcpWakeAdmission, createMcpWakeAdmission, matchesMcpWakeClaim, parseMcpWakeAdmission } from "./wake-admission.js";
 const context = { stackId: "mcp-vector-stack", ownerId: "00000000-0000-4000-8000-000000000001", capabilityGeneration: "a".repeat(64), challenge: "c".repeat(64) };
 const token = "pcmcp_at_" + "x".repeat(43);
@@ -9,6 +10,18 @@ const make = () => createMcpWakeAdmission({ ...context, tokens: [{ profile: "per
 const request = { stackId: context.stackId, token, now: Date.parse("2098-01-01"), profile: "personal-mcp" as const, tokenKind: "access" as const };
 
 describe("MCP OAuth sleep admission", () => {
+  it("accepts only the supported Grok extension to the MCP challenge", () => {
+    const parse = (extension: object) => parseIdleCapabilities({ incomingWake: {
+      version: 1, ownerId: context.ownerId, generation: context.capabilityGeneration, routes: ["mcp-oauth-http-v1"],
+      mcpOAuthProof: { version: 1, challenge: context.challenge, ...extension },
+    } });
+    expect(parse({}).incomingWake?.mcpOAuthProof?.grokBot).toBeUndefined();
+    const grokBot = "runner-access-refresh-v1";
+    expect(parse({ grokBot }).incomingWake?.mcpOAuthProof?.grokBot).toBe(grokBot);
+    for (const invalid of [{ grokBot: true }, { grokBot: "access" }, { grokBot, unknown: true }]) {
+      expect(() => parse(invalid)).toThrow("Invalid MCP OAuth wake challenge");
+    }
+  });
   it("admits only the bound stack, lane and token before expiry without exporting credentials", () => {
     const receipt = make();
     const claim = authorizeMcpWakeAdmission(receipt, request)!;

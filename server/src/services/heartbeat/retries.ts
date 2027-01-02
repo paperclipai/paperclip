@@ -1,4 +1,6 @@
+import { externalChatPreparationProof, isExternalChatPreparationFailure, requiresExternalRetryFence } from "../../modules/external-agents/index.js";
 import { isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
+import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
@@ -12,6 +14,7 @@ import { deriveTaskKeyWithHeartbeatFallback } from "./run-state.js";
 import { infrastructureRetryDelayMs } from "../system-recovery-state.js";
 import { isProviderAccessActionRequired } from "../ai-auth-failure.js";
 import { isProviderQuotaActionRequired } from "../provider-quota-reset.js";
+import { isProviderInputLimitError, PROVIDER_INPUT_LIMIT_ERROR_CODE } from "../provider-input-limit.js";
 import {
   WORKSPACE_VALIDATION_FAILURE_CODE,
   isWorkspaceValidationFailedRun,
@@ -42,7 +45,7 @@ import { REPOSITORY_CATALOG_UNAVAILABLE_CODE } from "../repository-catalog-unava
 import { REVIEWED_CHAT_BINDING_NOT_READY } from "../reviewed-chat-binding-diagnostics.js";
 import { RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY, RUNNER_REVISION_WAIT_RETRY_REASON } from "../runner-revision-mismatch.js";
 import { STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_RETRY, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../../storage/storage-unavailable.js";
-import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY } from "../workspace-provider-failure.js";
+import { WORKSPACE_RUNTIME_CAPACITY_RETRY, WORKSPACE_RUNTIME_UPDATING_RETRY, workspaceRuntimeWaitRetry } from "../workspace-provider-failure.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE } from "../legacy-controller-lease.js";
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitFor, environmentProviderWaitRetry } from "../environment-provider-wait.js";
 import { randomUUID } from "node:crypto";
@@ -92,6 +95,7 @@ import {
   workspaceBusyWaitKey,
   type WorkspaceBusyWait,
   isNonAssigneeWorkspaceBusyRetry,
+  wasAdmittedAsNonAssignee,
   isResolvedInteractionContinuationWakeContext,
   isPreparationWaitRetryReason,
 } from "../../modules/run-dispatch/index.js";
@@ -210,13 +214,13 @@ export function failedRunRetryBudgetSpent(run: Parameters<typeof executionFailur
   // A restart or replacement is not a failure: only its own bound applies
   // (the same lane choice as scheduleBoundedRetryForRun).
   if (usesServerRestartLane(run)) return serverRestartBudgetSpent(run, now);
+  const runtimeWait = workspaceRuntimeWaitRetry(run.errorCode);
+  if (runtimeWait) return executionRetryAttemptCount(run, runtimeWait.retryReason) >= runtimeWait.maxAttempts;
   return run.errorCode === RUNNER_REVISION_MISMATCH_CODE
     ? executionRetryAttemptCount(run, RUNNER_REVISION_WAIT_RETRY_REASON) >= RUNNER_REVISION_MISMATCH_RETRY.maxAttempts
     : run.errorCode === STORAGE_UNAVAILABLE_CODE
       ? executionRetryAttemptCount(run, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON) >= STORAGE_UNAVAILABLE_RETRY.maxAttempts
-      : run.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE
-        ? executionRetryAttemptCount(run, WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason) >= WORKSPACE_RUNTIME_UPDATING_RETRY.maxAttempts
-        : executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS
+      : executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS
         || executionRetryAttemptCount(run, INTERRUPTED_PREPARATION_RETRY_REASON) >= INTERRUPTED_PREPARATION_RETRY_MAX_ATTEMPTS;
 }
 
@@ -597,6 +601,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       forceFreshSession?: boolean;
     },
   ) {
+    if (isProviderInputLimitError(run.errorCode, run.error)) return { outcome: "not_scheduled" as const,
+      reason: "Reduce the input before retrying because it exceeded the provider's limit.",
+      errorCode: PROVIDER_INPUT_LIMIT_ERROR_CODE, issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     if (isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
       reason: "Review the provider account's billing and usage allowance before retrying.",
       issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
@@ -619,7 +626,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     }
     if (!opts?.retryReason && run.errorCode === RUNNER_REVISION_MISMATCH_CODE) opts = { ...RUNNER_REVISION_MISMATCH_RETRY, ...opts };
     if (!opts?.retryReason && run.errorCode === STORAGE_UNAVAILABLE_CODE) opts = { ...STORAGE_UNAVAILABLE_RETRY, ...opts };
-    if (!opts?.retryReason && run.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE) opts = { ...WORKSPACE_RUNTIME_UPDATING_RETRY, ...opts };
+    const runtimeWait = workspaceRuntimeWaitRetry(run.errorCode);
+    if (!opts?.retryReason && runtimeWait) opts = { ...runtimeWait, ...opts };
     if (!opts?.retryReason && run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
         && (run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
           || executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS)) {
@@ -630,15 +638,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       return { outcome: "not_scheduled" as const, reason: REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
         errorCode: REMOTE_WORKSPACE_WRITER_PENDING_CODE, issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     }
-    // Pre-turn runner revision mismatches settle before any external Dot/Muse
-    // provider turn starts, so waiting for the Runner update cannot duplicate
-    // external work. Keep refusing all other outcomes and unconfirmed stops.
     const executionRecovery = parseObject(run.resultJson?.executionRecovery);
-    const externalExecutionProvider =
-      ["openai_dot", "muse"].includes(String(parseObject(agent.adapterConfig).provider)) ||
-      ["openai_dot", "muse"].includes(
-        String(parseObject(parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput).provider).kind),
-      );
+    const externalExecutionProvider = requiresExternalRetryFence(run, agent);
     const preTurnRunnerRevisionWait =
       externalExecutionProvider &&
       run.errorCode === RUNNER_REVISION_MISMATCH_CODE &&
@@ -648,7 +649,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         (executionRecovery.kind == null &&
           executionRecovery.providerWorkStarted == null &&
           (await isPreTurnNativeRunnerRevisionMismatch(db, run))));
-    if (externalExecutionProvider && !preTurnRunnerRevisionWait) {
+    const retryExternalChatSetup = externalExecutionProvider && isExternalChatPreparationFailure(run)
+      && opts?.retryReason == null && opts?.wakeReason == null && opts?.maxAttempts == null && opts?.delayMs == null
+      && !opts?.forceFreshSession && !opts?.preserveWakeContext;
+    if (externalExecutionProvider && !preTurnRunnerRevisionWait && !retryExternalChatSetup) {
       return { outcome: "not_scheduled" as const, reason: "Dot external execution must be reconciled before a new assignment; Paperclip cannot confirm its external stop.", issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     }
     if (run.errorCode === NATIVE_SANDBOX_DISK_FULL) {
@@ -790,7 +794,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       });
       // An answered interaction whose preparation wait ran out gets the same handoff as an exhausted interaction retry.
       if (retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON || ((retryReason === STORAGE_UNAVAILABLE_WAIT_RETRY_REASON
-          || retryReason === WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason)
+          || retryReason === WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason
+          || retryReason === WORKSPACE_RUNTIME_CAPACITY_RETRY.retryReason)
           && isResolvedInteractionContinuationWakeContext(run.contextSnapshot))) {
         await escalatePlanApprovalResumeFailureNeedsAttention({
           run,
@@ -939,6 +944,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           : { wakeReason, retryReason }),
         ...(opts?.forceFreshSession ? { forceFreshSession: true } : {}),
         ...(interactionRunnerWait ? { mutation: "interaction" } : {}),
+        ...(isPreparationWaitRetryReason(retryReason)
+          ? { preparationWaitDeferredWhileAssignee: !wasAdmittedAsNonAssignee(run) } : {}),
         ...(retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
           ? { [ENVIRONMENT_PROVIDER_WAIT_KEY]: environmentProviderWaitFor(run, now) }
           : {}),
@@ -1022,6 +1029,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             | "issue_terminal_status"
             | "issue_not_in_progress"
             | "continuation_user_authorization_missing"
+            | "external_chat_preparation_unconfirmed"
             | "workspace_verification_cleanup_pending"
             | "issue_execution_lock_changed";
           issueId: string | null;
@@ -1030,6 +1038,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
 
     const scheduleResult = await db.transaction(
       async (tx): Promise<ScheduledRetryTransactionResult> => {
+        let chatRetry: Awaited<ReturnType<typeof externalChatPreparationProof>> = null;
         // All automatic failure paths share the same predecessor claim. A
         // duplicate monitor, restart sweep or wake must reuse its successor.
         if (
@@ -1060,6 +1069,16 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               run: existing,
               reusedExisting: true,
             };
+          if (retryExternalChatSetup && responsibleUserId === run.responsibleUserId) {
+            chatRetry = await externalChatPreparationProof(db, tx, run, agent);
+          }
+          if (retryExternalChatSetup && !chatRetry) {
+            return {
+              outcome: "not_scheduled", issueId, errorCode: "external_chat_preparation_unconfirmed",
+              reason: "Paperclip could not confirm that this chat still needs a retry and no external work started.",
+              details: {},
+            };
+          }
           if (transientIssueId !== null) {
             if (transientIssueId !== issueId)
               await tx.execute(
@@ -1353,6 +1372,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             payload: withRecoveryContext(
               {
                 ...(issueId ? { issueId } : {}),
+                ...(retryExternalChatSetup ? withQueuedCommentIdsInWakePayload({}, queuedCommentIdsFromRunContext(contextSnapshot)) : {}),
                 retryOfRunId: run.id,
                 ...interactionContinuationPayload,
                 retryReason,
@@ -1402,6 +1422,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             status: "scheduled_retry",
             wakeupRequestId: wakeupRequest.id,
             contextSnapshot: retryContextSnapshot,
+            ...(chatRetry ? { runnerProfileJson: { externalChatRetry: chatRetry } } : {}),
             ...(hasConversationContinuationPolicy(run.resultJson)
               ? { resultJson: { conversationContinuation: CONVERSATION_CONTINUATION_POLICY } } : {}),
             responsibleUserId,
@@ -1839,8 +1860,6 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     if (executionRetryAttemptCount(run, AGENT_DIRECTORY_BUSY_RETRY_REASON) >= AGENT_DIRECTORY_BUSY_MAX_DEFERRALS) return false;
     const now = new Date();
     const runContext = parseObject(run.contextSnapshot);
-    const admittedNonAssignee = parseObject(run.runnerProfileJson).aiConnectionNonAssigneeCommentWake === true
-      || isNonAssigneeWorkspaceBusyRetry(run.scheduledRetryReason, runContext);
     const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
       error: deferral.message, errorCode: AGENT_DIRECTORY_BUSY_ERROR_CODE, finishedAt: now,
       resultJson: {
@@ -1853,7 +1872,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           recordedAt: now.toISOString(),
         },
       },
-      contextSnapshot: { ...runContext, preparationWaitDeferredWhileAssignee: !admittedNonAssignee },
+      contextSnapshot: { ...runContext, preparationWaitDeferredWhileAssignee: !wasAdmittedAsNonAssignee(run) },
     });
     if (!cancelled.updated) return true;
     await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: now, error: deferral.message }).catch(() => undefined);

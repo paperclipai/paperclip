@@ -879,6 +879,17 @@ describe("native status authority", () => {
     }
   });
 
+  it.each(["external", "system", "agent", "unspecified"] as const)("leaves a chat waiting for the person after a %s blocker, without waking the agent that already replied", (ownerKind) => {
+    const action = "Ask me to retry when the notes app accepts writes.";
+    const blocked = assessment({ reportedDisposition: "blocked", objectiveSatisfied: false, allCriteriaSatisfied: false,
+      blocker: { unblockAction: action, boardOwned: false, ownerKind, scope: "task_wide" } });
+    expect(arbitrate({ assessment: blocked, isConversation: true, agentBlockerRecoverable: true })).toMatchObject({
+      toStatus: "blocked", reasonCode: "task_wide_blocker_bound", unblockDescriptor: { owner: "board", action },
+      effects: [{ kind: "bind_blocker", owner: "board", action }],
+    });
+    expect(arbitrate({ assessment: blocked }).unblockDescriptor).toEqual({ owner: { agentId: "agent" }, action });
+  });
+
   it.each(["current_track", "task_wide"] as const)("falls back to board without reassigning when a non-dependency %s blocker names another agent", (scope) => {
     const action = "Review the release notes draft.";
     const decision = arbitrate({

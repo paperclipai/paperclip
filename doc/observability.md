@@ -148,6 +148,50 @@ for `fs`, `dns`, and `net` are disabled by default because they are too chatty
 for this workload; everything else from
 `@opentelemetry/auto-instrumentations-node` is on (HTTP, Express, PG, etc.).
 
+### Agent MCP tool calls
+
+Filter `mcp.agent.call` spans by `paperclip.mcp.tool`. The
+`paperclip.mcp.agent_hash` field correlates authenticated calls under both
+normal ingress sampling and standalone sampling. When a Grok or Dot tool
+authorizes an assignment, `paperclip.task.run.run_id` can link it to Runner
+with the same truncated SHA-256. For example, a Grok wake that loads an
+inline offer and its combined reply share the run hash. A verification wake
+or a call denied before assignment authorization carries no run hash.
+
+For a recognized Grok or Dot tool, `paperclip.mcp.request_to_call_ms`
+measures time from the agent MCP POST route to the start of the tool span.
+It includes the enablement check, authentication, protocol handling and tool
+lookup. It excludes earlier middleware, gateway and network time, and the
+tool itself. Subtract this duration from the tool start time to estimate
+when the request entered the route, even if the HTTP parent was unsampled.
+
+The `paperclip.mcp.outcome` value for Dot is `completed`, `pending`,
+`rejected`, `unknown`, or `failed`. The last three also set span
+status to error. Pending operation receipts and requests for updated feedback
+remain pending. These attributes contain no raw IDs, tool inputs, results, or
+error messages. Standalone spans use the configured root sampler.
+
+### External agent startup
+
+For a fresh Dot, Grok Bot or Claude Duet assignment, `runner.turn.submit`
+measures the time between Runner's `session.started` and its first assignment
+offer. The span and its existing run event can include these server durations
+in milliseconds. In traces, prefix the field names with `paperclip.native.span.`.
+
+| Field | Server interval |
+| --- | --- |
+| `sessionAdmissionMs` | Publish the session and check Stop and admission |
+| `initialSnapshotMs` | End of admission to the start of the first checkpoint write, including the authenticated snapshot and any remote state read |
+| `initialCheckpointMs` | Checkpoint entry through the return of its persistence call, including any pending flush |
+| `checkpointToInputsMs` | Checkpoint return to input preparation, including the fresh history handoff |
+| `firstTurnInputsMs` | First input read through the last of attachment preparation and queued input sealing |
+| `sessionAppendMs`, `dispatchAppendMs` | Server time to append each event, including validation and persistence |
+
+Compare the first five intervals with the span duration. The remainder includes
+command transport and scheduling at both ends. The two append timings can
+overlap other work or follow the offer. Keep them separate. Each duration uses
+one machine's clock. A missing field means the boundary was unavailable.
+
 ## Other diagnostic switches
 
 - **OpenCode company traces.** When output capture is enabled, the Runner
@@ -228,7 +272,26 @@ sends events to an external ingest origin, declare that origin via
 
 ### Task execution attempts
 
-When an operator enables OTLP, the root `task.execution_attempt` span has three
+With OTLP enabled, schema 4 groups attempts under `Process task run`.
+Core exports the root after the terminal write, using the saved creation and
+finish times. A queued cancellation can have no children. A pending retry
+leaves the root open. The first terminal transition sets the root outcome.
+A later status repair does not export a second root. Look for attempts
+before the root arrives. Workers must
+use the same sampler configuration. Sampling can omit the entire run.
+
+Filter by service and `paperclip.task.run.run_id` as before. Group by trace
+and the nearest `task.execution_attempt` ancestor. Use `native.session.execute`
+for actual runtime work. For historical session duration, read
+`paperclip.task.run.wall_ms` on the zero-duration `Session history start`
+marker. Add that duration to the marker timestamp to recover the close time.
+History can begin before its attempt. Older traces use linked
+`task.provider_session` spans. Keep those queries for older data.
+For `execution.dispatch_admission`, filter `paperclip.task.run.dispatch_boundary`
+by `callback` for dispatch entry or `wrapper` for admission return. The
+callback measurement may be absent. Do not add the two durations.
+
+Each `task.execution_attempt` span has three
 independent attributes. They default to `unknown`, including on early failures.
 
 * `paperclip.task.run.input_class` is `first` for the earliest recorded task run

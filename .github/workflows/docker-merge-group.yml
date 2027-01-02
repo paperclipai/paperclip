@@ -15,6 +15,10 @@ on:
 
 permissions: {}
 
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+  GIT_HTTP_LOW_SPEED_TIME: "25"
+
 # Each merge group has its own ref; a group that the queue rebuilt replaces the
 # older run for that ref.
 concurrency:

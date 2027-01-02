@@ -24,10 +24,17 @@ describe("Paperclip's Google sign-in by deployment", () => {
       .map((method) => method.key)).toEqual(["customer-workspace-oauth"]);
   });
 
-  it("leaves every app unchanged on Paperclip Cloud", () => {
+  it("leaves every app unchanged when an OAuth broker is available", () => {
     for (const app of CONNECTABLE_APP_DEFINITIONS) {
+      expect(appDefinitionForDeployment(app, { oauthBrokerAvailable: true })).toBe(app);
       expect(appDefinitionForDeployment(app, { cloudHosted: true })).toBe(app);
     }
+  });
+
+  it("strips broker-only Google sign-in when oauthBrokerAvailable is false", () => {
+    const workspace = getConnectableAppDefinition("google-workspace")!;
+    expect(appDefinitionForDeployment(workspace, { oauthBrokerAvailable: false }).methods
+      .map((method) => method.key)).toEqual(["customer-workspace-oauth"]);
   });
 
   it("leaves other providers' Paperclip sign-in on a self-hosted instance", () => {

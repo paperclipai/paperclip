@@ -30,8 +30,8 @@ describe("provider runtime descriptor", () => {
     expect(validatePrpEvent(event).ok).toBe(true);
     expect(validatePrpEvent({ ...event, payload: { ...event.payload, turnControls: { steering: "true" } } }).ok).toBe(false);
   });
-  it.each(["openai_dot", "grok_bot"] as const)("accepts the real %s external-session descriptor and rejects native-process claims", provider => {
-    const descriptor = { provider, driver: provider === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp", service: provider,
+  it.each(["openai_dot", "grok_bot", "claude_duet"] as const)("accepts the real %s external-session descriptor and rejects native-process claims", provider => {
+    const descriptor = { provider, driver: `${provider}_mcp`, service: provider,
       executionKind: "remote_service", model: null, providerSessionId: null, processId: null, providerVersion: "unknown" };
     expect(validate(descriptor), JSON.stringify(validate.errors)).toBe(true);
     for (const changed of [

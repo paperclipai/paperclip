@@ -317,15 +317,15 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
 
     const MAX_MATCH_WORK = chatCount * 3;
     let matchWorkCount = 0;
-    const originalFuzzy = searchableSelect.fuzzyTextMatchesQuery;
+    const originalScoreFields = searchableSelect.scoreFuzzyTextFields;
     const matchSpy = vi
-      .spyOn(searchableSelect, "fuzzyTextMatchesQuery")
-      .mockImplementation((text, query) => {
+      .spyOn(searchableSelect, "scoreFuzzyTextFields")
+      .mockImplementation((fields, query) => {
         matchWorkCount += 1;
         if (matchWorkCount > MAX_MATCH_WORK) {
           throw new Error(`Runaway chat picker match work: ${matchWorkCount} > ${MAX_MATCH_WORK}`);
         }
-        return originalFuzzy(text, query);
+        return originalScoreFields(fields, query);
       });
 
     const harness = mountElement(<ProjectContextSection project={projectFixture} />);
@@ -613,15 +613,15 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
 
     const MAX_MATCH_WORK = itemCount * 4;
     let matchWorkCount = 0;
-    const originalFuzzy = searchableSelect.fuzzyTextMatchesQuery;
+    const originalScoreFields = searchableSelect.scoreFuzzyTextFields;
     const matchSpy = vi
-      .spyOn(searchableSelect, "fuzzyTextMatchesQuery")
-      .mockImplementation((text, query) => {
+      .spyOn(searchableSelect, "scoreFuzzyTextFields")
+      .mockImplementation((fields, query) => {
         matchWorkCount += 1;
         if (matchWorkCount > MAX_MATCH_WORK) {
           throw new Error(`Runaway picker match work: ${matchWorkCount} > ${MAX_MATCH_WORK}`);
         }
-        return originalFuzzy(text, query);
+        return originalScoreFields(fields, query);
       });
 
     const chatsHarness = mountElement(
@@ -654,6 +654,7 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
       });
       expect(matchWorkCount).toBeLessThanOrEqual(itemCount);
       expect(document.body.textContent).toContain("Thread 240");
+      await chatsHarness.unmount();
 
       await artifactsHarness.mount();
       const beforeArtifactSearch = matchWorkCount;
@@ -1148,6 +1149,76 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
     }
   });
 
+  it("forces a live repository refresh when clicking the refresh button in the repository picker", async () => {
+    vi.mocked(projectsApi.repositoryOptions)
+      .mockResolvedValueOnce({
+        connectionCount: 1,
+        failedConnectionCount: 0,
+        repositories: [
+          {
+            id: "101",
+            fullName: "cryppadotta/existing",
+            url: "https://github.com/cryppadotta/existing",
+            private: true,
+            connections: ["GitHub"],
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        connectionCount: 1,
+        failedConnectionCount: 0,
+        repositories: [
+          {
+            id: "101",
+            fullName: "cryppadotta/existing",
+            url: "https://github.com/cryppadotta/existing",
+            private: true,
+            connections: ["GitHub"],
+          },
+          {
+            id: "102",
+            fullName: "cryppadotta/paperclip-ceo",
+            url: "https://github.com/cryppadotta/paperclip-ceo",
+            private: true,
+            connections: ["GitHub"],
+          },
+        ],
+      });
+
+    const harness = mountElement(
+      <ProjectContextSection project={{ ...projectFixture, workspaces: [] } as Project} includeRepositories />,
+    );
+    try {
+      await harness.mount();
+
+      const addContextBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Add project context"]')!;
+      await act(async () => {
+        addContextBtn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+        addContextBtn.click();
+      });
+      const addRepoItem = [...document.querySelectorAll('[role="menuitem"]')].find((el) =>
+        el.textContent?.includes("Add repository"),
+      ) as HTMLElement;
+      await act(async () => {
+        addRepoItem.click();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+
+      const refreshBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Refresh repositories"]')!;
+      await act(async () => {
+        refreshBtn.click();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+
+      expect(projectsApi.repositoryOptions).toHaveBeenLastCalledWith("company-1", { refresh: true });
+      await vi.waitFor(() => {
+        expect(document.body.textContent).toContain("cryppadotta/paperclip-ceo");
+      });
+    } finally {
+      await harness.unmount();
+    }
+  });
+
   it("renders navigable artifact links both for server-synthesized hrefs and missing-href fallback", async () => {
     vi.mocked(projectsApi.listContextPage).mockResolvedValue({
       items: [
@@ -1264,12 +1335,12 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
     });
 
     let matchWorkCount = 0;
-    const originalFuzzy = searchableSelect.fuzzyTextMatchesQuery;
+    const originalScoreRepo = searchableSelect.scorePreparedProjectRepository;
     const matchSpy = vi
-      .spyOn(searchableSelect, "fuzzyTextMatchesQuery")
-      .mockImplementation((text, query) => {
+      .spyOn(searchableSelect, "scorePreparedProjectRepository")
+      .mockImplementation((prepared, query) => {
         matchWorkCount += 1;
-        return originalFuzzy(text, query);
+        return originalScoreRepo(prepared, query);
       });
 
     const harness = mountElement(

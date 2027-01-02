@@ -1,5 +1,10 @@
 import { useEffect, useState } from "react";
-import { loadLocalAppBrandAssets, type LocalAppBrandAssets } from "@/lib/app-brand-assets";
+import {
+  getCachedAppBrandManifest,
+  loadLocalAppBrandAssets,
+  resolveLocalAppBrandAssets,
+  type LocalAppBrandAssets,
+} from "@/lib/app-brand-assets";
 import { cn } from "@/lib/utils";
 
 const TILE_COLORS = [
@@ -50,7 +55,10 @@ export function AppLogo({
   const [localAssetResult, setLocalAssetResult] = useState<{
     lookupKey: string;
     assets: LocalAppBrandAssets | null;
-  } | null>(null);
+  } | null>(() => {
+    const cached = getCachedAppBrandManifest();
+    return cached ? { lookupKey, assets: resolveLocalAppBrandAssets(cached, lookupKey) } : null;
+  });
   const localLookupComplete = localAssetResult?.lookupKey === lookupKey;
   const localAssets = localLookupComplete ? localAssetResult.assets : null;
   const letter = (name.trim()[0] ?? "?").toUpperCase();
@@ -78,6 +86,12 @@ export function AppLogo({
   const fallbackLogoUrl = lightLogoUrlForRender ?? darkLogoUrlForRender;
 
   useEffect(() => {
+    if (localAssetResult?.lookupKey === lookupKey) return;
+    const cached = getCachedAppBrandManifest();
+    if (cached) {
+      setLocalAssetResult({ lookupKey, assets: resolveLocalAppBrandAssets(cached, lookupKey) });
+      return;
+    }
     let active = true;
     void loadLocalAppBrandAssets(lookupKey)
       .then((assets) => {
@@ -89,7 +103,7 @@ export function AppLogo({
     return () => {
       active = false;
     };
-  }, [lookupKey]);
+  }, [lookupKey, localAssetResult?.lookupKey]);
 
   useEffect(() => {
     setFailedLogoUrls(new Set());

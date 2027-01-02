@@ -44,7 +44,7 @@ import { agentService } from "./agents.js";
 import { projectService } from "./projects.js";
 import { executionWorkspaceService } from "./execution-workspaces.js";
 import { instanceSettingsService } from "./instance-settings.js";
-import { notFound } from "../errors.js";
+import { forbidden, notFound } from "../errors.js";
 import { issueService } from "./issues.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { goalService } from "./goals.js";
@@ -79,6 +79,7 @@ import {
   writePluginLocalFolderTextAtomic,
 } from "./plugin-local-folders.js";
 import { createPluginSecretsHandler } from "./plugin-secrets-handler.js";
+import { companyStorageBackendsService } from "./company-storage-backends.js";
 import { logActivity } from "./activity-log.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
@@ -710,12 +711,16 @@ export function buildHostServices(
     manifest?: import("@paperclipai/shared").PaperclipPluginManifestV1;
     heartbeatRuntimeEnv?: Record<string, string | undefined>;
     httpFetchGuard?: PluginHttpFetchGuardOverrides;
+    allowInsecureStorageLoopbackForTest?: boolean;
   } = {},
 ): HostServices & { dispose(): void } {
   const registry = pluginRegistryService(db);
   const stateStore = pluginStateStore(db);
   const pluginDb = pluginDatabaseService(db);
   const secretsHandler = createPluginSecretsHandler({ db, pluginId });
+  const storageBackendsSvc = companyStorageBackendsService(db, {
+    allowInsecureLoopbackForTest: options.allowInsecureStorageLoopbackForTest,
+  });
   const companies = companyService(db);
   const agents = agentService(db);
   const agentsLifecycle = createAgentLifecycle(db);
@@ -1751,6 +1756,24 @@ export function buildHostServices(
       },
     },
 
+    storageBackends: {
+      async get(params) {
+        const companyId = ensureCompanyId(params.companyId);
+        await ensurePluginAvailableForCompany(companyId);
+        return storageBackendsSvc.getStatus(companyId, getStorageService().provider);
+      },
+      async prepareSnapshotTarget(params) {
+        const companyId = ensureCompanyId(params.companyId);
+        await ensurePluginAvailableForCompany(companyId);
+        return storageBackendsSvc.prepareSnapshotTarget({
+          companyId,
+          snapshotKey: params.snapshotKey,
+          contentType: params.contentType,
+          expiresInSeconds: params.expiresInSeconds,
+        });
+      },
+    },
+
     environmentTasks: {
       async reportStartupStage(params) {
         // Display only: the tracker accepts it during this plugin's own task operation.
@@ -2770,6 +2793,20 @@ export function buildHostServices(
           status: issue.status,
         };
         if (params.action === "accept") {
+          if (
+            current.kind === "request_confirmation" &&
+            current.payload &&
+            typeof current.payload === "object" &&
+            "secretProposal" in current.payload &&
+            current.payload.secretProposal &&
+            typeof current.payload.secretProposal === "object" &&
+            "proposalId" in current.payload.secretProposal &&
+            typeof current.payload.secretProposal.proposalId === "string"
+          ) {
+            throw forbidden(
+              "Secret proposal confirmations must be approved in the Paperclip web app",
+            );
+          }
           const result = await interactions.acceptInteraction(
             {
               id: issue.id,

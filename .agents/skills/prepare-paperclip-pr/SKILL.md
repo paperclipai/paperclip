@@ -60,6 +60,10 @@ each one).
 
 ## 5. Review loops
 
+* Before the first push, and before each later push, run `pnpm verify` and the
+  typecheck of each package you changed.
+* Each push restarts CI and the Greptile review. Wait until both finish on the
+  current head, fix all their findings together, and push once.
 * Run the **/greploop** company skill: trigger Greptile review, address its
   comments, push, and repeat until Greptile gives **5/5 with zero unresolved
   comments** (max 20 turns). Do not stop early while turns remain.

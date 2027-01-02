@@ -31,7 +31,7 @@ export const searchTasksAction = {
   },
   "documentation": {
     "title": "Search company tasks",
-    "description": "Search tasks by text and status within the run company in ascending task-ID order. Returns tasks, effective limit, returnedCount, hasMore and nextCursor. Follow nextCursor with the same query and statuses until null before treating an inventory as complete. Each page checks current access; concurrent task changes require a fresh scan.",
+    "description": "Search tasks by words and status within the run company in ascending task-ID order. A task matches when its identifier, title or description has every word of the query, in any order. Without statuses, finished tasks are included. Returns tasks, effective limit, returnedCount, hasMore and nextCursor. Follow nextCursor with the same query and statuses until null before treating an inventory as complete. Each page checks current access; concurrent task changes require a fresh scan.",
     "note": null
   },
   "examples": {
@@ -52,7 +52,7 @@ export const searchTasksAction = {
       "operationId": "search_tasks",
       "version": 1,
       "title": "Search company tasks",
-      "description": "Search tasks by text and status within the run company in ascending task-ID order. Returns tasks, effective limit, returnedCount, hasMore and nextCursor. Follow nextCursor with the same query and statuses until null before treating an inventory as complete. Each page checks current access; concurrent task changes require a fresh scan.",
+      "description": "Search tasks by words and status within the run company in ascending task-ID order. A task matches when its identifier, title or description has every word of the query, in any order. Without statuses, finished tasks are included. Returns tasks, effective limit, returnedCount, hasMore and nextCursor. Follow nextCursor with the same query and statuses until null before treating an inventory as complete. Each page checks current access; concurrent task changes require a fresh scan.",
       "exposure": "optional",
       "requiredClaims": [
         "discovery:tasks:read"

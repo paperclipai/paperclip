@@ -374,7 +374,11 @@ const support = await getEmbeddedPostgresTestSupport();
         workspaceProvider: { ...plugin.manifestJson.workspaceProvider!, supportsMergeAncestry: false } } }).where(eq(plugins.id, f.pluginId));
       await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, f.issueId));
       await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.runId));
-      const svc = executionWorkspaceService(db, { pluginWorkerManager: f.workers, workspaceReaperCooldownDays: 0 });
+      const svc = executionWorkspaceService(db, {
+        pluginWorkerManager: f.workers,
+        workspaceReaperCooldownDays: 0,
+        pluginWorkspaceIdleExpirationMs: null,
+      });
       await svc.sweepTerminalWorkspaces(100);
       expect(await svc.nextTerminalWorkspaceSweepAt()).toBeNull();
       expect(f.calls.some(call => call.operation.kind === "inspect")).toBe(false);
@@ -435,8 +439,12 @@ const support = await getEmbeddedPostgresTestSupport();
       await db.insert(issueWorkProducts).values({ companyId: f.companyId, issueId: f.issueId,
         type: "pull_request", provider: "github", title: "Work", status: "active",
         url: "https://github.com/example/repo/pull/1" });
-      const options = { pluginWorkerManager: f.workers, workspaceReaperCooldownDays: 0,
-        resolveWorkspaceDelivery: async () => { throw new Error("No delivery lookup without a completion HEAD"); } };
+      const options = {
+        pluginWorkerManager: f.workers,
+        workspaceReaperCooldownDays: 0,
+        pluginWorkspaceIdleExpirationMs: null,
+        resolveWorkspaceDelivery: async () => { throw new Error("No delivery lookup without a completion HEAD"); },
+      };
       const svc = executionWorkspaceService(db, options);
       await svc.sweepTerminalWorkspaces(100);
       expect(f.calls.some(call => call.operation.kind === "inspect")).toBe(false);
@@ -2513,6 +2521,453 @@ const support = await getEmbeddedPostgresTestSupport();
           lifecycleGeneration: 1,
         }),
       });
+    });
+
+    it("idle-expires a 7d+ clean plugin workspace on a non-terminal issue and restores it on reopen", async () => {
+      const f = await fixture();
+      const workspace = (await preparePluginWorkspace(db, f.workers, f.input))!;
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+      await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, f.issueId));
+      const baseNow = Date.now();
+      const eightDaysAgo = new Date(baseNow - 8 * 24 * 60 * 60 * 1000);
+      await db
+        .update(executionWorkspaces)
+        .set({ lastUsedAt: eightDaysAgo, updatedAt: eightDaysAgo })
+        .where(eq(executionWorkspaces.id, workspace.id));
+
+      const svc = executionWorkspaceService(db, {
+        pluginWorkerManager: f.workers,
+        now: () => new Date(baseNow),
+      });
+      const sweep = await svc.sweepTerminalWorkspaces(100, undefined, {
+        targets: { workspaceIds: [workspace.id], issueIds: [] },
+      });
+      expect(sweep).toMatchObject({ eligible: 1, archived: 1, cleanupFailed: 0 });
+      expect(f.calls.some((call) => call.operation.kind === "inspect")).toBe(true);
+      expect(f.calls.some((call) => call.operation.kind === "remove")).toBe(true);
+
+      const [archived] = await db
+        .select()
+        .from(executionWorkspaces)
+        .where(eq(executionWorkspaces.id, workspace.id));
+      expect(archived.status).toBe("archived");
+      expect(archived.cleanupReason).toBe("idle_expired");
+      expect(archived.metadata?.workspaceProviderRemoved).toBe(true);
+
+      // Reopening the idle-expired plugin workspace cleanly restores it from its recorded branch/source.
+      f.relocate();
+      const reopened = await svc.reopenClosedIsolatedExecutionWorkspaceForIssue({
+        workspaceId: workspace.id,
+        issue: { id: f.issueId, companyId: f.companyId, projectId: f.input.projectId },
+        actor: { agentId: f.input.agentId, actorType: "agent" },
+        authorizationActor: {
+          type: "board",
+          source: "local_implicit",
+          userId: "local-board",
+          companyIds: [f.companyId],
+          isInstanceAdmin: true,
+        },
+      });
+      expect(reopened).toMatchObject({ ok: true, reopened: true });
+      const [restored] = await db
+        .select()
+        .from(executionWorkspaces)
+        .where(eq(executionWorkspaces.id, workspace.id));
+      expect(restored.status).toBe("active");
+      expect(restored.cleanupReason).toBeNull();
+      expect(restored.providerRef).toBe(`checkout:${workspace.id}:restored`);
+      expect(restored.metadata?.workspaceProviderRemoved).toBe(false);
+
+      // Verify selectHeartbeatEnvironment also auto-reopens an idle_expired plugin workspace.
+      await db
+        .update(executionWorkspaces)
+        .set({
+          status: "archived",
+          closedAt: new Date(baseNow),
+          cleanupReason: "idle_expired",
+          metadata: { ...restored.metadata, workspaceProviderRemoved: true },
+        })
+        .where(eq(executionWorkspaces.id, workspace.id));
+      const [agentRow] = await db.select().from(agents).where(eq(agents.id, f.input.agentId));
+      const [issueRow] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      const [projectRow] = await db.select().from(projects).where(eq(projects.id, f.input.projectId!));
+      const [nextRun] = await db
+        .insert(heartbeatRuns)
+        .values({
+          companyId: f.companyId,
+          agentId: f.input.agentId,
+          issueId: f.issueId,
+          invocationSource: "manual",
+          status: "running",
+        })
+        .returning();
+      const selection = await selectHeartbeatEnvironment(db, {
+        run: {
+          id: nextRun.id,
+          runtimeMode: "legacy",
+          runnerProfileJson: null,
+          scheduledRetryReason: null,
+          scheduledRetryAttempt: 0,
+          contextSnapshot: {},
+        },
+        agent: {
+          id: agentRow.id,
+          companyId: agentRow.companyId,
+          adapterType: agentRow.adapterType,
+          adapterConfig: {},
+          defaultEnvironmentId: agentRow.defaultEnvironmentId,
+        },
+        task: {
+          freshWorkspace: null,
+          issueRef: {
+            id: issueRow.id,
+            projectWorkspaceId: issueRow.projectWorkspaceId,
+            executionWorkspaceId: issueRow.executionWorkspaceId,
+            executionWorkspacePreference: issueRow.executionWorkspacePreference,
+          },
+          issueContext: {
+            assigneeAgentId: issueRow.assigneeAgentId,
+            executionWorkspaceSettings: issueRow.executionWorkspaceSettings,
+          },
+          issueId: issueRow.id,
+          context: { issueId: issueRow.id },
+          executionProjectId: projectRow.id,
+          workspaceProjectContext: { hasWorkspace: true },
+          boundSourceWorkspace: null,
+          hasSelectedWorkspaceSource: true,
+          taskWorkspaceIntent: issueRow.workspaceSelection,
+          responsibleUserId: null,
+        },
+        policy: {
+          trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
+          requestedExecutionWorkspaceMode: "isolated_workspace",
+          isolatedWorkspacesEnabled: true,
+          projectExecutionWorkspacePolicy: projectRow.executionWorkspacePolicy as never,
+          issueExecutionWorkspaceSettings: null,
+        },
+        config: {
+          config: {},
+          sourceWorkspaceConfig: {},
+          issueAssigneeOverrides: null,
+        },
+        services: {
+          executionWorkspacesSvc: svc,
+          environmentsSvc: environmentService(db),
+          instanceSettings: instanceSettingsService(db),
+          findSharedWorkspaceHolder: async () => null,
+          findExecutionWorkspaceHolder: async () => null,
+        },
+      });
+      expect(selection.reusableExistingExecutionWorkspace).toMatchObject({
+        id: workspace.id,
+        status: "active",
+        cleanupReason: null,
+      });
+    });
+
+    it("does not touch a plugin workspace younger than the idle expiration threshold", async () => {
+      const f = await fixture();
+      const workspace = (await preparePluginWorkspace(db, f.workers, f.input))!;
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+      await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, f.issueId));
+      const baseNow = Date.now();
+      const sixDaysAgo = new Date(baseNow - 6 * 24 * 60 * 60 * 1000);
+      await db
+        .update(executionWorkspaces)
+        .set({ lastUsedAt: sixDaysAgo, updatedAt: sixDaysAgo })
+        .where(eq(executionWorkspaces.id, workspace.id));
+
+      const svc = executionWorkspaceService(db, {
+        pluginWorkerManager: f.workers,
+        now: () => new Date(baseNow),
+      });
+      const sweep = await svc.sweepTerminalWorkspaces(100, undefined, {
+        targets: { workspaceIds: [workspace.id], issueIds: [] },
+      });
+      expect(sweep).toMatchObject({ eligible: 0, archived: 0, skippedNonTerminalTree: 1 });
+      expect(f.calls.some((call) => call.operation.kind === "inspect")).toBe(false);
+      expect(await svc.nextTerminalWorkspaceSweepAt()).toBe(sixDaysAgo.getTime() + 7 * 24 * 60 * 60 * 1000);
+    });
+
+    it("does not destroy a 7d+ dirty or unpushed plugin workspace and backs off re-inspection for 24h", async () => {
+      const f = await fixture();
+      const workspace = (await preparePluginWorkspace(db, f.workers, f.input))!;
+      f.dirty();
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+      await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
+      let clock = Date.now();
+      const fifteenDaysAgo = new Date(clock - 15 * 24 * 60 * 60 * 1000);
+      await db
+        .update(executionWorkspaces)
+        .set({ lastUsedAt: fifteenDaysAgo, updatedAt: fifteenDaysAgo })
+        .where(eq(executionWorkspaces.id, workspace.id));
+
+      const svc = executionWorkspaceService(db, {
+        pluginWorkerManager: f.workers,
+        now: () => new Date(clock),
+      });
+      const first = await svc.sweepTerminalWorkspaces(100, undefined, {
+        targets: { workspaceIds: [workspace.id], issueIds: [] },
+      });
+      expect(first).toMatchObject({ eligible: 0, archived: 0, skippedUndelivered: 1 });
+      expect(f.calls.filter((call) => call.operation.kind === "inspect")).toHaveLength(1);
+      expect(f.calls.some((call) => call.operation.kind === "remove")).toBe(false);
+
+      const [kept] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id));
+      expect(kept.status).toBe("active");
+      expect(kept.metadata?.terminalInspectionHold).toMatchObject({
+        reason: "local_data",
+        recheckAt: new Date(clock + 24 * 60 * 60 * 1000).toISOString(),
+      });
+
+      // Immediate second sweep skips without hammering the plugin provider.
+      const second = await svc.sweepTerminalWorkspaces(100, undefined, {
+        targets: { workspaceIds: [workspace.id], issueIds: [] },
+      });
+      expect(second).toMatchObject({ skippedBackoff: 1, archived: 0 });
+      expect(f.calls.filter((call) => call.operation.kind === "inspect")).toHaveLength(1);
+      expect(await svc.nextTerminalWorkspaceSweepAt()).toBe(clock + 24 * 60 * 60 * 1000);
+
+      // After 24h, it re-inspects once.
+      clock += 24 * 60 * 60 * 1000;
+      await svc.sweepTerminalWorkspaces(100, undefined, {
+        targets: { workspaceIds: [workspace.id], issueIds: [] },
+      });
+      expect(f.calls.filter((call) => call.operation.kind === "inspect")).toHaveLength(2);
+    });
+
+    it.each(["active_run", "active_lease", "running_operation"] as const)(
+      "does not idle-prune a 7d+ plugin workspace when %s is present",
+      async (holder) => {
+        const f = await fixture();
+        const workspace = (await preparePluginWorkspace(db, f.workers, f.input))!;
+        await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
+        if (holder !== "active_run") {
+          await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+        }
+        if (holder === "active_lease") {
+          await db.insert(environmentLeases).values({
+            companyId: f.companyId,
+            issueId: f.issueId,
+            heartbeatRunId: f.runId,
+            provider: "plugin:test:tasks",
+            executionWorkspaceId: workspace.id,
+            leasePolicy: "ephemeral",
+            status: "active",
+            releasedAt: null,
+          });
+        }
+        if (holder === "running_operation") {
+          await db.insert(workspaceOperations).values({
+            companyId: f.companyId,
+            executionWorkspaceId: workspace.id,
+            heartbeatRunId: f.runId,
+            phase: "prepare",
+            status: "running",
+          });
+        }
+        const baseNow = Date.now();
+        const tenDaysAgo = new Date(baseNow - 10 * 24 * 60 * 60 * 1000);
+        await db
+          .update(executionWorkspaces)
+          .set({ lastUsedAt: tenDaysAgo, updatedAt: tenDaysAgo })
+          .where(eq(executionWorkspaces.id, workspace.id));
+
+        const svc = executionWorkspaceService(db, {
+          pluginWorkerManager: f.workers,
+          now: () => new Date(baseNow),
+        });
+        const sweep = await svc.sweepTerminalWorkspaces(100, undefined, {
+          targets: { workspaceIds: [workspace.id], issueIds: [] },
+        });
+        expect(sweep).toMatchObject({ eligible: 0, archived: 0, skippedActiveRun: 1 });
+        expect(f.calls.some((call) => call.operation.kind === "inspect")).toBe(false);
+        expect(f.calls.some((call) => call.operation.kind === "remove")).toBe(false);
+      },
+    );
+
+    it("enforces the per-sweep batch limit for idle plugin workspace pruning", async () => {
+      const baseNow = Date.now();
+      const tenDaysAgo = new Date(baseNow - 10 * 24 * 60 * 60 * 1000);
+      const fixtures = [await fixture()];
+      for (let i = 1; i < 4; i += 1) {
+        fixtures.push(await fixture(fixtures[0]!.companyId));
+      }
+      const workersByPluginId = new Map<string, WorkspaceWorkers>(fixtures.map((item) => [item.pluginId, item.workers]));
+      const multiWorkers: WorkspaceWorkers = {
+        getWorker: (id) => workersByPluginId.get(id)?.getWorker(id),
+        call: (id, method, params, timeoutMs) => workersByPluginId.get(id)!.call(id, method, params, timeoutMs),
+      };
+      const workspaceIds: string[] = [];
+      for (let i = 0; i < fixtures.length; i += 1) {
+        const item = fixtures[i]!;
+        const ws = (await preparePluginWorkspace(db, item.workers, {
+          ...item.input,
+          branchName: `idle-branch-${i}`,
+        }))!;
+        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, item.runId));
+        await db
+          .update(executionWorkspaces)
+          .set({ lastUsedAt: tenDaysAgo, updatedAt: tenDaysAgo })
+          .where(eq(executionWorkspaces.id, ws.id));
+        workspaceIds.push(ws.id);
+      }
+
+      const svc = executionWorkspaceService(db, {
+        pluginWorkerManager: multiWorkers,
+        pluginWorkspaceIdlePrunePerSweep: 2,
+        now: () => new Date(baseNow),
+      });
+      const pass1 = await svc.sweepTerminalWorkspaces(100, undefined, {
+        targets: { workspaceIds, issueIds: [] },
+      });
+      expect(pass1.archived).toBe(2);
+
+      const pass2 = await svc.sweepTerminalWorkspaces(100, undefined, {
+        targets: { workspaceIds, issueIds: [] },
+      });
+      expect(pass2.archived).toBe(2);
+    });
+
+    it("retries cleanup_failed idle-expired plugin workspaces with escalating exponential backoff", async () => {
+      const f = await fixture();
+      const workspace = (await preparePluginWorkspace(db, f.workers, f.input))!;
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+      await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, f.issueId));
+      let clock = Date.now();
+      const tenDaysAgo = new Date(clock - 10 * 24 * 60 * 60 * 1000);
+      await db
+        .update(executionWorkspaces)
+        .set({ lastUsedAt: tenDaysAgo, updatedAt: tenDaysAgo })
+        .where(eq(executionWorkspaces.id, workspace.id));
+
+      const baseCall = f.workers.call.bind(f.workers);
+      let removeAttempts = 0;
+      const flakyWorkers = {
+        getWorker: f.workers.getWorker,
+        call: async (...args: Parameters<WorkspaceWorkers["call"]>) => {
+          if ((args[2] as any).operation.kind === "remove" && ++removeAttempts <= 2) {
+            throw new Error("transient storage timeout");
+          }
+          return baseCall(...args);
+        },
+      } as unknown as WorkspaceWorkers;
+
+      const svc = executionWorkspaceService(db, {
+        pluginWorkerManager: flakyWorkers,
+        now: () => new Date(clock),
+      });
+      const sweep = () =>
+        svc.sweepTerminalWorkspaces(100, undefined, {
+          targets: { workspaceIds: [workspace.id], issueIds: [] },
+        });
+
+      // Attempt 1: remove fails -> cleanup_failed with failures=1, retryAt=+5m
+      expect(await sweep()).toMatchObject({ cleanupFailed: 1 });
+      const [after1] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id));
+      expect(after1.status).toBe("cleanup_failed");
+      expect(after1.cleanupReason).toMatch(/^idle_expired \| /);
+      expect(after1.metadata?.terminalCleanupRetry).toMatchObject({
+        failures: 1,
+        retryAt: new Date(clock + 5 * 60 * 1000).toISOString(),
+      });
+
+      // Before retryAt: backed off
+      expect(await sweep()).toMatchObject({ skippedBackoff: 1 });
+
+      // Attempt 2 (+5m): remove fails again -> failures escalates to 2, retryAt=+10m
+      clock += 5 * 60 * 1000;
+      expect(await sweep()).toMatchObject({ cleanupFailed: 1 });
+      const [after2] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id));
+      expect(after2.status).toBe("cleanup_failed");
+      expect(after2.metadata?.terminalCleanupRetry).toMatchObject({
+        failures: 2,
+        retryAt: new Date(clock + 10 * 60 * 1000).toISOString(),
+      });
+
+      // Before +10m: still backed off
+      clock += 5 * 60 * 1000;
+      expect(await sweep()).toMatchObject({ skippedBackoff: 1 });
+
+      // Attempt 3 (+10m total): remove succeeds -> archived with idle_expired, retry cleared
+      clock += 5 * 60 * 1000;
+      expect(await sweep()).toMatchObject({ archived: 1, cleanupFailed: 0 });
+      const [settled] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id));
+      expect(settled.status).toBe("archived");
+      expect(settled.cleanupReason).toBe("idle_expired");
+      expect(settled.metadata?.workspaceProviderRemoved).toBe(true);
+      expect(settled.metadata).not.toHaveProperty("terminalCleanupRetry");
+    });
+
+    it("honors a saved 24h inspection hold on closed idle-expired retries before recheckAt", async () => {
+      const f = await fixture();
+      const workspace = (await preparePluginWorkspace(db, f.workers, f.input))!;
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+      await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, f.issueId));
+      let clock = Date.now();
+      const tenDaysAgo = new Date(clock - 10 * 24 * 60 * 60 * 1000);
+      await db
+        .update(executionWorkspaces)
+        .set({
+          status: "cleanup_failed",
+          closedAt: tenDaysAgo,
+          cleanupReason: "idle_expired | transient error",
+          lastUsedAt: tenDaysAgo,
+          updatedAt: tenDaysAgo,
+        })
+        .where(eq(executionWorkspaces.id, workspace.id));
+
+      let inspectCalls = 0;
+      const dirtyWorkers = {
+        getWorker: f.workers.getWorker,
+        call: async (...args: Parameters<WorkspaceWorkers["call"]>) => {
+          if ((args[2] as any).operation.kind === "inspect") {
+            inspectCalls += 1;
+            const base = await f.workers.call(...args);
+            return {
+              ...(base as Record<string, unknown>),
+              hasDirtyTrackedFiles: true,
+              hasLocalOnlyData: true,
+            };
+          }
+          return f.workers.call(...args);
+        },
+      } as unknown as WorkspaceWorkers;
+
+      const svc = executionWorkspaceService(db, {
+        pluginWorkerManager: dirtyWorkers,
+        now: () => new Date(clock),
+      });
+      const sweep = () =>
+        svc.sweepTerminalWorkspaces(100, undefined, {
+          targets: { workspaceIds: [workspace.id], issueIds: [] },
+        });
+
+      expect(await sweep()).toMatchObject({ skippedUndelivered: 1, archived: 0 });
+      expect(inspectCalls).toBe(1);
+
+      // A subsequent sweep (even from a fresh service instance) before recheckAt
+      // must honor the saved hold without calling inspect again.
+      clock += 60 * 60 * 1000;
+      const restartedSvc = executionWorkspaceService(db, {
+        pluginWorkerManager: dirtyWorkers,
+        now: () => new Date(clock),
+      });
+      expect(
+        await restartedSvc.sweepTerminalWorkspaces(100, undefined, {
+          targets: { workspaceIds: [workspace.id], issueIds: [] },
+        }),
+      ).toMatchObject({ skippedBackoff: 1, archived: 0 });
+      expect(inspectCalls).toBe(1);
+
+      // After 24h, it re-inspects.
+      clock += 24 * 60 * 60 * 1000;
+      expect(
+        await restartedSvc.sweepTerminalWorkspaces(100, undefined, {
+          targets: { workspaceIds: [workspace.id], issueIds: [] },
+        }),
+      ).toMatchObject({ skippedUndelivered: 1, archived: 0 });
+      expect(inspectCalls).toBe(2);
     });
   },
 );
