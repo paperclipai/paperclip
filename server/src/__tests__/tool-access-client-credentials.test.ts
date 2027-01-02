@@ -245,6 +245,56 @@ describe("client credentials protocol", () => {
     expect(headers.get("authorization")).toBeNull();
   });
 
+  it("retries client credentials once with raw Basic credentials when form encoding is rejected", async () => {
+    const clientId = "sb-my-app!t12345";
+    const clientSecret = "s$cret=with+specials";
+    const authorizations: Array<string | null> = [];
+    const { exchangeOAuthToken } = createOAuthClientProtocol({
+      assertOAuthEndpointUrl: (_kind, value) => String(value),
+      fetchRemoteHttpUrl: async (_url, init) => {
+        const authorization = new Headers(init?.headers).get("authorization");
+        authorizations.push(authorization);
+        return authorization === `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString("base64")}`
+          ? json({ access_token: "machine-token", token_type: "Bearer", expires_in: 3600 })
+          : json({ error: "invalid_client" }, 401);
+      },
+    });
+    const result = await exchangeOAuthToken({
+      tokenUrl: TOKEN_URL, clientId, clientSecret,
+      tokenEndpointAuthMethod: "client_secret_basic", grantType: "client_credentials",
+    });
+    expect(result.accessToken).toBe("machine-token");
+    expect(authorizations).toEqual([
+      `Basic ${Buffer.from("sb-my-app%21t12345:s%24cret%3Dwith%2Bspecials").toString("base64")}`,
+      `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString("base64")}`,
+    ]);
+  });
+
+  it("does not retry Basic credentials outside the raw-encoding fallback", async () => {
+    const cases = [
+      { clientId: CLIENT_ID, grantType: "client_credentials" as const, error: "invalid_client" },
+      { clientId: "sb-my-app!t12345", grantType: "authorization_code" as const, error: "invalid_client" },
+      { clientId: "sb-my-app!t12345", grantType: "client_credentials" as const, error: "invalid_scope" },
+      { clientId: "sb:my-app!t12345", grantType: "client_credentials" as const, error: "invalid_client" },
+    ];
+    for (const testCase of cases) {
+      let requests = 0;
+      const { exchangeOAuthToken } = createOAuthClientProtocol({
+        assertOAuthEndpointUrl: (_kind, value) => String(value),
+        fetchRemoteHttpUrl: async () => {
+          requests += 1;
+          return json({ error: testCase.error }, 401);
+        },
+      });
+      await expect(exchangeOAuthToken({
+        tokenUrl: TOKEN_URL, clientId: testCase.clientId, clientSecret: CLIENT_SECRET,
+        tokenEndpointAuthMethod: "client_secret_basic", grantType: testCase.grantType,
+        code: "code", redirectUri: "https://paperclip.example.test/callback", codeVerifier: "verifier",
+      })).rejects.toThrow();
+      expect(requests).toBe(1);
+    }
+  });
+
   it("declares the extension only when a connection uses machine sign-in", () => {
     expect(JSON.stringify(mcpClientCapabilities("2026-07-28"))).not.toContain(MCP_OAUTH_CLIENT_CREDENTIALS_EXTENSION_ID);
     expect(mcpClientCapabilities("2026-07-28", { declareClientCredentials: true })).toMatchObject({

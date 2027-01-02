@@ -391,6 +391,7 @@ export function createOAuthClientProtocol({ fetchRemoteHttpUrl, assertOAuthEndpo
       // Some providers otherwise return a legacy form-encoded token response.
       accept: "application/json",
     };
+    let rawBasicAuthorization: string | null = null;
     if (tokenEndpointAuthMethod === "client_secret_basic") {
       if (!input.clientSecret) {
         throw unprocessable(
@@ -402,18 +403,43 @@ export function createOAuthClientProtocol({ fetchRemoteHttpUrl, assertOAuthEndpo
       }
       const formEncode = (value: string) =>
         new URLSearchParams({ value }).toString().slice("value=".length);
+      const encodedClientId = formEncode(input.clientId);
+      const encodedClientSecret = formEncode(input.clientSecret);
       headers.Authorization = `Basic ${Buffer.from(
-        `${formEncode(input.clientId)}:${formEncode(input.clientSecret)}`,
+        `${encodedClientId}:${encodedClientSecret}`,
         "utf8",
       ).toString("base64")}`;
+      if (
+        input.grantType === "client_credentials" &&
+        !input.clientId.includes(":") &&
+        (encodedClientId !== input.clientId ||
+          encodedClientSecret !== input.clientSecret)
+      ) {
+        rawBasicAuthorization = `Basic ${Buffer.from(
+          `${input.clientId}:${input.clientSecret}`,
+          "utf8",
+        ).toString("base64")}`;
+      }
     }
-    const response = await fetchRemoteHttpUrl(tokenUrl, {
-      method: "POST",
-      headers,
-      body,
-    });
-    const payload = (await response.json().catch(() => ({}))) as unknown;
-    const record = asRecord(payload);
+    const requestToken = async (authorization?: string) => {
+      const response = await fetchRemoteHttpUrl(tokenUrl, {
+        method: "POST",
+        headers: authorization
+          ? { ...headers, Authorization: authorization }
+          : headers,
+        body,
+      });
+      const payload = (await response.json().catch(() => ({}))) as unknown;
+      return { response, record: asRecord(payload) };
+    };
+    let { response, record } = await requestToken(headers.Authorization);
+    if (
+      rawBasicAuthorization &&
+      (!response.ok || record.ok === false) &&
+      normalizeOAuthProviderError(record.error) === "invalid_client"
+    ) {
+      ({ response, record } = await requestToken(rawBasicAuthorization));
+    }
     if (!response.ok || record.ok === false) {
       const providerError = normalizeOAuthProviderError(record.error);
       const message = oauthProviderErrorMessage(
