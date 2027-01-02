@@ -1114,6 +1114,77 @@ async function refreshRemoteTrackingBaseRefWithDiagnostic(
   }
 }
 
+type ExistingBranchFetchDetail = "no_remote" | "remote_ref_not_found" | "fetch_failed";
+
+/**
+ * Fetch a pinned branch that exists only at the remote into a local branch.
+ * The fetch lands in a private staging ref first, and the local branch is
+ * created only when it is still absent, so a branch another task created in
+ * the meantime is never moved. The caller keeps `branchCreatedByRuntime`
+ * false: the branch pre-existed at the remote.
+ */
+async function fetchExistingBranchFromRemote(
+  repoRoot: string,
+  branchName: string,
+  baseRef: string | null,
+  resolveGitAuth?: GitRemoteAuthProvider | null,
+): Promise<{ fetched: true } | { fetched: false; detail: ExistingBranchFetchDetail }> {
+  const candidates = [...new Set([
+    parseRemoteTrackingRef(baseRef ?? "")?.remote,
+    "origin",
+  ].filter((remote): remote is string => Boolean(remote)))];
+  let remote: string | null = null;
+  let remoteUrl: string | null = null;
+  for (const candidate of candidates) {
+    remoteUrl = await runGit(["remote", "get-url", candidate], repoRoot)
+      .then((value) => value.trim() || null)
+      .catch(ifGitFails(() => null));
+    if (remoteUrl) { remote = candidate; break; }
+  }
+  if (!remote || !remoteUrl) return { fetched: false, detail: "no_remote" };
+
+  const auth = resolveGitAuth
+    ? await resolveGitAuth(remoteUrl).catch(() => null)
+    : null;
+  const stagingRef = `refs/paperclip/existing-branch/${randomUUID()}`;
+  try {
+    await runGit([
+      ...(auth?.configArgs ?? []),
+      "fetch",
+      "--refmap=",
+      remote,
+      `+refs/heads/${branchName}:${stagingRef}`,
+    ], repoRoot, {
+      network: true,
+      ...(auth ? { env: { ...process.env, ...auth.env } } : {}),
+    });
+    const commit = await runGit(["rev-parse", "--verify", `${stagingRef}^{commit}`], repoRoot);
+    try {
+      // Create the branch only when it is still absent.
+      await runGit(["update-ref", `refs/heads/${branchName}`, commit, "0".repeat(commit.length)], repoRoot);
+    } catch (error) {
+      const raced = await runGit(
+        ["rev-parse", "--verify", "--quiet", `refs/heads/${branchName}`], repoRoot,
+      ).catch(ifGitFails(() => null));
+      if (!raced) throw error;
+    }
+    return { fetched: true };
+  } catch (error) {
+    // A busy or unreadable repository is transient: preserve it so the
+    // caller keeps the automatic retry instead of failing validation.
+    throwIfRepositoryUnavailable(error);
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      fetched: false,
+      detail: message.includes(`couldn't find remote ref refs/heads/${branchName}`)
+        ? "remote_ref_not_found"
+        : "fetch_failed",
+    };
+  } finally {
+    await runGit(["update-ref", "-d", stagingRef], repoRoot).catch(ifGitFails(() => ""));
+  }
+}
+
 async function resolveBaseRefSha(repoRoot: string, baseRef: string, diagnostic?: WorkspaceBaseRefDiagnostic): Promise<string | null> {
   return await runGit(["rev-parse", "--verify", `${baseRef}^{commit}`], repoRoot, diagnostic ? {
     observe: (proc) => {
@@ -3544,7 +3615,8 @@ export async function realizeExecutionWorkspace(input: {
   let branchName: string;
   if (requestedExistingBranch) {
     // Exact-branch mode: attach the requested pre-existing branch verbatim.
-    // The branch must already exist; realization never creates, renames, or
+    // The branch must already exist locally or at the remote; realization
+    // never creates it from a base ref, renames, or
     // resets it, and any mismatch below fails closed instead of falling back
     // to a derived branch or the shared checkout.
     const existingBranchSha = await runGit(
@@ -3552,16 +3624,27 @@ export async function realizeExecutionWorkspace(input: {
       repoRoot,
     ).catch(ifGitFails(() => null));
     if (!existingBranchSha) {
-      throw new WorkspaceRuntimeValidationFailure(
-        `Workspace strategy pins existing branch "${requestedExistingBranch}", but no local branch with that name exists in "${repoRoot}". Create or fetch the branch first, or remove workspaceStrategy.existingBranch; exact-branch realization never creates a branch.`,
-        {
-          workspaceValidation: {
-            reason: "existing_branch_not_found",
-            requestedExistingBranch,
-            repoRoot,
-          },
-        },
+      // The branch may exist only at the remote, for example when it was
+      // pushed from another machine. Fetch it before refusing the pin.
+      const configuredBaseRef = typeof rawStrategy.baseRef === "string" && rawStrategy.baseRef.length > 0
+        ? rawStrategy.baseRef
+        : input.base.repoRef ?? null;
+      const fetched = await fetchExistingBranchFromRemote(
+        repoRoot, requestedExistingBranch, configuredBaseRef, input.resolveGitAuth,
       );
+      if (!fetched.fetched) {
+        throw new WorkspaceRuntimeValidationFailure(
+          `Workspace strategy pins existing branch "${requestedExistingBranch}", but no local branch with that name exists in "${repoRoot}" and it could not be fetched from the remote (${fetched.detail}). Create the branch first, or remove workspaceStrategy.existingBranch; exact-branch realization never creates a branch from a base ref.`,
+          {
+            workspaceValidation: {
+              reason: "existing_branch_not_found",
+              detail: fetched.detail,
+              requestedExistingBranch,
+              repoRoot,
+            },
+          },
+        );
+      }
     }
     branchName = requestedExistingBranch;
   } else {

@@ -10030,6 +10030,55 @@ describe("realizeExecutionWorkspace with an exact existing branch", () => {
     ).toBe(false);
   });
 
+  it("fetches and attaches a pinned branch that exists only at the remote", async () => {
+    const repoRoot = await createTempRepo();
+    const remoteRoot = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-worktree-remote-"));
+    const otherRoot = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-worktree-other-"));
+    await runGit(remoteRoot, ["init", "--bare", "--initial-branch", "main"]);
+    await runGit(repoRoot, ["remote", "add", "origin", remoteRoot]);
+    await runGit(repoRoot, ["push", "origin", "main"]);
+    await runGit(otherRoot, ["clone", remoteRoot, "."]);
+    await runGit(otherRoot, ["config", "user.email", "paperclip@example.com"]);
+    await runGit(otherRoot, ["config", "user.name", "Paperclip Test"]);
+    await runGit(otherRoot, ["checkout", "-b", "feature/remote-only"]);
+    await fs.writeFile(path.join(otherRoot, "remote.txt"), "remote\n", "utf8");
+    await runGit(otherRoot, ["add", "remote.txt"]);
+    await runGit(otherRoot, ["commit", "-m", "Remote work"]);
+    await runGit(otherRoot, ["push", "origin", "feature/remote-only"]);
+    const branchTip = await readGit(otherRoot, ["rev-parse", "HEAD"]);
+    expect(await readGit(repoRoot, ["branch", "--list", "feature/remote-only"])).toBe("");
+
+    const workspace = await realizeExistingBranch(repoRoot, "feature/remote-only");
+
+    expect(workspace.branchName).toBe("feature/remote-only");
+    expect(workspace.branchCreatedByRuntime).toBe(false);
+    expect(await readGit(workspace.cwd, ["branch", "--show-current"])).toBe("feature/remote-only");
+    expect(await readGit(workspace.cwd, ["rev-parse", "HEAD"])).toBe(branchTip);
+    expect(await readGit(repoRoot, ["rev-parse", "feature/remote-only"])).toBe(branchTip);
+    // The private staging ref does not stay behind.
+    expect(await readGit(repoRoot, ["for-each-ref", "--format=%(refname)", "refs/paperclip/"])).toBe("");
+  });
+
+  it("fails closed with a remote detail when the pinned branch is absent at the remote too", async () => {
+    const repoRoot = await createTempRepo();
+    const remoteRoot = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-worktree-remote-"));
+    await runGit(remoteRoot, ["init", "--bare", "--initial-branch", "main"]);
+    await runGit(repoRoot, ["remote", "add", "origin", remoteRoot]);
+    await runGit(repoRoot, ["push", "origin", "main"]);
+
+    await expect(realizeExistingBranch(repoRoot, "feature/nowhere")).rejects.toMatchObject({
+      code: "workspace_validation_failed",
+      resultJson: {
+        workspaceValidation: expect.objectContaining({
+          reason: "existing_branch_not_found",
+          requestedExistingBranch: "feature/nowhere",
+          detail: "remote_ref_not_found",
+        }),
+      },
+    });
+    expect(await readGit(repoRoot, ["branch", "--list", "feature/nowhere"])).toBe("");
+  });
+
   it("fails closed instead of reconciling when the managed worktree path holds another branch", async () => {
     const repoRoot = await createTempRepo();
     const branchTip = await createBranchWithCommit(repoRoot, "feature/pinned", "pinned.txt");
