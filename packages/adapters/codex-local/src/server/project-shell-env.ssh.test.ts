@@ -448,5 +448,84 @@ describe("codex_local SSH project shell_environment_policy.set guard", () => {
     expect(executeCodexAcp).toHaveBeenCalledTimes(1);
     expect(result.exitCode).toBe(0);
     expect(result.errorCode).toBeUndefined();
+
+    // Unlike SSH staging, sandbox staging copies a subdirectory without creating
+    // a `.git` boundary, so a poisoned remote parent checkout must still be rejected.
+    executeCodexAcp.mockClear();
+    const sandboxResult = await execute({
+      runId: "run-acp-sandbox-subdir",
+      agent: {
+        id: "agent-1",
+        companyId: "company-1",
+        name: "CodexCoder",
+        adapterType: "codex_local",
+        adapterConfig: {},
+      },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: {
+        engine: "acp",
+        command: "codex",
+      },
+      context: {
+        paperclipWorkspace: {
+          cwd: localSubdir,
+          source: "project_primary",
+        },
+      },
+      executionTarget: {
+        kind: "remote",
+        transport: "sandbox",
+        providerKey: "fixture",
+        remoteCwd: remoteRoot,
+        runner: {
+          execute: vi.fn(
+            async (input: {
+              command: string;
+              args?: string[];
+              cwd?: string;
+              env?: Record<string, string>;
+            }) => {
+              try {
+                const { stdout, stderr } = await promisify(execFile)(
+                  input.command,
+                  input.args ?? [],
+                  { cwd: input.cwd, env: input.env },
+                );
+                return {
+                  exitCode: 0,
+                  signal: null,
+                  timedOut: false,
+                  stdout,
+                  stderr,
+                  pid: null,
+                  startedAt: new Date().toISOString(),
+                };
+              } catch (error) {
+                const execErr = error as NodeJS.ErrnoException & {
+                  stdout?: string;
+                  stderr?: string;
+                };
+                return {
+                  exitCode: typeof execErr.code === "number" ? execErr.code : 1,
+                  signal: null,
+                  timedOut: false,
+                  stdout: execErr.stdout ?? "",
+                  stderr: execErr.stderr ?? "",
+                  pid: null,
+                  startedAt: new Date().toISOString(),
+                };
+              }
+            },
+          ),
+        },
+      },
+      onLog: async () => {},
+    });
+
+    expect(executeCodexAcp).not.toHaveBeenCalled();
+    expect(sandboxResult.errorCode).toBe("configuration_incomplete");
+    expect(sandboxResult.errorMessage).toContain(remoteParentConfig);
+    expect(sandboxResult.errorMessage).toContain("PAPERCLIP_API_KEY");
+    expect(sandboxResult.errorMessage).not.toContain("unrelated-parent-secret");
   });
 });

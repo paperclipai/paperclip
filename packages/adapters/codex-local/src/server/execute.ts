@@ -727,11 +727,14 @@ function splitRemoteCopyInspectionDirectories(input: {
   };
 }
 
+async function hasDirectGitMarker(directory: string): Promise<boolean> {
+  return fs.lstat(path.join(path.resolve(directory), ".git")).then(() => true, () => false);
+}
+
 async function hasEnclosingGitMarker(directory: string): Promise<boolean> {
   let current = path.resolve(directory);
   while (true) {
-    const found = await fs.lstat(path.join(current, ".git")).then(() => true, () => false);
-    if (found) return true;
+    if (await hasDirectGitMarker(current)) return true;
     const parent = path.dirname(current);
     if (parent === current) return false;
     current = parent;
@@ -835,14 +838,18 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     }
     // ACP does not forward CLI `--cd` overrides and stages remote copy runs
     // under `remoteBaseCwd/.paperclip-runtime/runs/<session-key>/workspace`.
-    // Only probe `remoteBaseCwd` for ACP copy runs when the local workspace has
-    // no `.git` marker, in which case Codex walks up into `remoteBaseCwd` and
-    // its ancestors.
+    // SSH staging creates a `.git` boundary for any subdirectory of a local Git
+    // repository, whereas sandbox staging only creates one when `cwd` itself is
+    // a Git root; otherwise Codex walks up into `remoteBaseCwd` and its ancestors.
+    const localCopyCreatesRemoteGitBoundary =
+      executionTarget?.kind === "remote" && executionTarget.transport === "ssh"
+        ? await hasEnclosingGitMarker(cwd)
+        : await hasDirectGitMarker(cwd);
     const acpCopyInheritsRemoteAncestors =
       engineSelection.engine === "acp"
       && !checkoutIsRemoteOnly
       && Boolean(remoteBaseCwd)
-      && !(await hasEnclosingGitMarker(cwd));
+      && !localCopyCreatesRemoteGitBoundary;
     const upfrontRemoteDirs = acpCopyInheritsRemoteAncestors
       ? [...new Set([...remoteInspectionDirs, remoteBaseCwd])]
       : remoteInspectionDirs;
