@@ -697,6 +697,7 @@ async function dispatch(
     if (!tools.delete(callId))
       throw new Error("tool call lost its settlement race");
     pending.cleanup();
+    activeStalledToolWatchdog?.observeProgress();
     if (request.params.error) {
       pending.reject(
         new Error(
@@ -1223,7 +1224,9 @@ function publishWorkflow(activeHost: AcpxRuntimeHost, event: CanonicalProviderEv
   if (turnId === null && !providerTurnArmed && providerTurnOffer === null) return;
   try {
     validateAcpxRichEvent(event);
-    emit("runtime.rich_event", { ...event }, turnId);
+    if (emit("runtime.rich_event", { ...event }, turnId) && turnId !== null) {
+      activeStalledToolWatchdog?.observeProgress();
+    }
   } catch {
     // Display-only progress must never fail the provider turn.
   }
@@ -1395,6 +1398,7 @@ async function waitForTool(call: RunnerToolCall, internal = false): Promise<unkn
       activeTurnId,
     );
     if (!forwarded) throw new Error("ACPX semantic tool call exceeds the sidecar frame limit");
+    activeStalledToolWatchdog?.observeProgress();
     return await new Promise((settle, reject) => {
       const abort = () => {
         const pending = tools.get(callId);
@@ -1431,6 +1435,7 @@ async function waitForTool(call: RunnerToolCall, internal = false): Promise<unkn
   if (!emit("runtime.tool_called", toolCall, activeTurnId)) {
     throw new Error("ACPX tool call exceeds the sidecar frame limit");
   }
+  activeStalledToolWatchdog?.observeProgress();
   return await new Promise((settle, reject) => {
     const abort = () => {
       const pending = tools.get(callId);

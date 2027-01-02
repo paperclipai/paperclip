@@ -26,6 +26,12 @@ import { createAcpxSidecarHostEnvironment, createSanitizedAcpxSpawnInput } from 
 import { createKimiMessageProjection } from "../drivers/acpx/kimi-message-boundary.js";
 import { classifyClaudeStatusBanner, createClaudeCompactionTracker } from "../drivers/acpx/claude-status-banners.js";
 import { acpxGoalProjection } from "../drivers/acpx/session-goals.js";
+import {
+  ACPX_STALLED_TOOL_ERROR_CODE,
+  createAcpxStalledToolWatchdog,
+  type AcpxStalledToolTrip,
+  type AcpxStalledToolWatchdog,
+} from "../drivers/acpx/stalled-tool-watchdog.js";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { initializeRequest, SidecarProcess } from "../test-support/acpx-sidecar-process.js";
@@ -2768,6 +2774,7 @@ function loadWaitForTool(input: {
   emit?: (eventType: string, payload: unknown) => boolean;
   callIdNamespace?: string | null;
   toolUseAdmission?: ClaudeToolUseAdmission | null;
+  activeStalledToolWatchdog?: AcpxStalledToolWatchdog | null;
 }): (call: RunnerToolCall) => Promise<unknown> {
   const source = readFileSync(
     fileURLToPath(new URL("./acpx-runtime-sidecar.ts", import.meta.url)),
@@ -2781,7 +2788,7 @@ function loadWaitForTool(input: {
     "boundedIdentity", "tools", "abortedTools", "turnId", "emit", "PRP_COMPLETION_TOOL_NAME",
     "PRP_BLOCK_TOOL_NAME", "validatePrpStructuredRunResult", "boundedSidecarValue", "record", "MAX_PENDING_TOOLS", "stringifyAcpxSidecarFrame",
     "resolveCompletionContinuation", "runId", "normalizingTools", "randomUUID", "callIdNamespace", "toolUseAdmission", "MAX_EVENT_PAYLOAD_BYTES",
-    "providerCycles", "assertSemanticInputJsonBounds",
+    "providerCycles", "assertSemanticInputJsonBounds", "activeStalledToolWatchdog",
     `return (${functionSource});`,
   );
   return factory(
@@ -2809,6 +2816,7 @@ function loadWaitForTool(input: {
     256 * 1024,
     null,
     assertSemanticInputJsonBounds,
+    input.activeStalledToolWatchdog ?? null,
   );
 }
 
@@ -2837,6 +2845,7 @@ function loadActualSidecarWriter(mode: "normal" | "backpressure" | "throws" = "n
 function loadActualToolCommands(
   tools: Map<string, unknown>,
   abortedTools = new Map<string, string>(),
+  activeStalledToolWatchdog: AcpxStalledToolWatchdog | null = null,
 ): {
   resolve: (params: Record<string, unknown>) => Promise<Record<string, unknown>>;
   setTurn: (turnId: string | null) => void;
@@ -2845,7 +2854,7 @@ function loadActualToolCommands(
   const start = source.indexOf("async function dispatch("), end = source.indexOf("\nasync function pumpTurn(", start);
   const safeStart = source.indexOf("function safeText("), safeEnd = source.indexOf("\nfunction safeMessage(", safeStart);
   if (start < 0 || end < 0 || safeStart < 0 || safeEnd < 0) throw new Error("Actual sidecar command dispatcher not found");
-  const dispatcher = new Function("tools", "abortedTools", "boundedIdentity", "record", "text", "parseAcpxSidecarRequest", "ACPX_SIDECAR_PROTOCOL_VERSION", "redactObservabilityDiagnostic", `
+  const dispatcher = new Function("tools", "abortedTools", "activeStalledToolWatchdog", "boundedIdentity", "record", "text", "parseAcpxSidecarRequest", "ACPX_SIDECAR_PROTOCOL_VERSION", "redactObservabilityDiagnostic", `
     let turnId="test-turn", requestId=0;
     ${stripTypeScriptTypes(source.slice(safeStart, safeEnd))}
     ${stripTypeScriptTypes(source.slice(start, end))}
@@ -2853,6 +2862,104 @@ function loadActualToolCommands(
       resolve: params => dispatch(parseAcpxSidecarRequest({ protocolVersion: ACPX_SIDECAR_PROTOCOL_VERSION, id: ++requestId, command: "tool.resolve", params })),
       setTurn: value => { turnId=value; }
     };
-  `)(tools, abortedTools, boundedIdentity, record, text, parseAcpxSidecarRequest, ACPX_SIDECAR_PROTOCOL_VERSION, redactObservabilityDiagnostic);
+  `)(tools, abortedTools, activeStalledToolWatchdog, boundedIdentity, record, text, parseAcpxSidecarRequest, ACPX_SIDECAR_PROTOCOL_VERSION, redactObservabilityDiagnostic);
   return dispatcher;
 }
+
+describe("ACPX stalled-tool watchdog progress from sidecar tool calls", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("resets the stalled-tool silence window on active Paperclip MCP tool calls and resolutions, while still tripping on genuine silence", async () => {
+    vi.useFakeTimers();
+    const trips: AcpxStalledToolTrip[] = [];
+    const watchdog = createAcpxStalledToolWatchdog({
+      timeoutMs: 60_000,
+      onStall: (trip) => trips.push(trip),
+    });
+    const tools = new Map<string, unknown>();
+    const emitted: unknown[] = [];
+    const waitForTool = loadWaitForTool({
+      tools,
+      emitted,
+      activeStalledToolWatchdog: watchdog,
+    });
+    const commands = loadActualToolCommands(tools, new Map<string, string>(), watchdog);
+
+    // Parent ACP tool (e.g. run_workflow) starts and stays pending without intermediate ACP updates.
+    watchdog.observe({ type: "tool_call", toolCallId: "call_workflow", kind: "other", status: "in_progress" });
+    vi.advanceTimersByTime(40_000);
+
+    // A child workflow step invokes a Paperclip MCP tool through the sidecar bridge.
+    const toolPromise = waitForTool({
+      tool: "query_records",
+      callId: "ms.child:1",
+      arguments: { database: "marketing/tweets" },
+      signal: new AbortController().signal,
+    });
+    expect(emitted).toHaveLength(1);
+
+    // 75s after run_workflow started (35s after MCP tool started): still active, must not trip.
+    vi.advanceTimersByTime(35_000);
+    expect(trips).toEqual([]);
+    expect(watchdog.tripped).toBeNull();
+
+    // Resolving the MCP tool call also records turn progress.
+    await expect(commands.resolve({ turnId: "test-turn", callId: "ms.child:1", result: { records: [] } }))
+      .resolves.toEqual({ resolved: true });
+    await expect(toolPromise).resolves.toEqual({ records: [] });
+
+    // 45s after tool.resolve (80s after tool start, 120s after run_workflow start): still not tripped.
+    vi.advanceTimersByTime(45_000);
+    expect(trips).toEqual([]);
+    expect(watchdog.tripped).toBeNull();
+
+    // Genuine silence for the remaining 15s (60s since tool.resolve): now trips as acpx_stalled_tool.
+    vi.advanceTimersByTime(15_000);
+    expect(trips).toHaveLength(1);
+    expect(trips[0]).toMatchObject({
+      code: ACPX_STALLED_TOOL_ERROR_CODE,
+      toolKind: "other",
+    });
+    watchdog.dispose();
+  });
+
+  it("does not reset the stalled-tool watchdog when tool.resolve is stale or waitForTool is rejected", async () => {
+    vi.useFakeTimers();
+    const trips: AcpxStalledToolTrip[] = [];
+    const watchdog = createAcpxStalledToolWatchdog({
+      timeoutMs: 60_000,
+      onStall: (trip) => trips.push(trip),
+    });
+    const tools = new Map<string, unknown>();
+    const waitForTool = loadWaitForTool({
+      tools,
+      emitted: [],
+      emit: () => false,
+      activeStalledToolWatchdog: watchdog,
+    });
+    const commands = loadActualToolCommands(tools, new Map<string, string>(), watchdog);
+
+    watchdog.observe({ type: "tool_call", toolCallId: "call_workflow", kind: "other", status: "in_progress" });
+    vi.advanceTimersByTime(40_000);
+
+    // Rejected tool call (frame limit) and stale tool.resolve must not extend the deadline.
+    await expect(waitForTool({
+      tool: "query_records",
+      callId: "ms.child:rejected",
+      arguments: { database: "marketing/tweets" },
+      signal: new AbortController().signal,
+    })).rejects.toThrow("sidecar frame limit");
+    await expect(commands.resolve({ turnId: "other-turn", callId: "missing", result: { ok: true } }))
+      .rejects.toThrow("tool call is stale or unknown");
+
+    vi.advanceTimersByTime(20_000);
+    expect(trips).toHaveLength(1);
+    expect(trips[0]).toMatchObject({
+      code: ACPX_STALLED_TOOL_ERROR_CODE,
+      toolKind: "other",
+    });
+    watchdog.dispose();
+  });
+});
