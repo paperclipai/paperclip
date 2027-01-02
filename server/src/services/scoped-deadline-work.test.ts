@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { installDatabaseWorkSignals } from "@paperclipai/db/work-signals";
+import { installDatabaseWorkSignals, publishDatabaseWorkSettled } from "@paperclipai/db/work-signals";
 import { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { createAdmissionIndex, registerScopedDeadlineWork } from "./scoped-deadline-work.js";
@@ -576,5 +576,138 @@ describe("registerScopedDeadlineWork concurrent admission", () => {
     slow.resolve(null);
     await stopPromise;
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("registerScopedDeadlineWork scope matching and draining", () => {
+  it("avoids O(entries * scopes) matches in run() and next() when due entries fill a batch", async () => {
+    const owner = createTestOwner();
+    const onError = vi.fn();
+    const coordinator = createDeliveryWorkCoordinator({ owner, canRun: () => true, onError });
+    try {
+      const now = Date.now();
+      const entries: Entry[] = [];
+      for (let i = 0; i < 1000; i++) {
+        entries.push({
+          id: `due-${String(i).padStart(4, "0")}`,
+          companyId: `c${i % 3}`,
+          dueAt: now - 10_000 + i,
+          keys: [],
+        });
+      }
+      for (let i = 0; i < 1000; i++) {
+        entries.push({
+          id: `future-${String(i).padStart(4, "0")}`,
+          companyId: `c${i % 3}`,
+          dueAt: now + 60_000 + i,
+          keys: [],
+        });
+      }
+
+      let matchCalls = 0;
+      const checked: string[] = [];
+      const batchDone = deferred();
+      let initialLoaded = false;
+
+      const worker = registerScopedDeadlineWork<Entry, { scopeId: string }>(
+        coordinator,
+        {
+          queue: DELIVERY_QUEUES.nativeHarnessBackupExpiration,
+          batchSize: 10,
+          minimumPassIntervalMs: 1000,
+          decodeScope: (hint) => (hint === "*" ? undefined : { scopeId: hint }),
+          matches: (entry, scope) => {
+            if (!scope) return true;
+            matchCalls += 1;
+            return entry.id.endsWith(scope.scopeId);
+          },
+          load: async (scope) => {
+            if (scope) return [];
+            if (!initialLoaded) {
+              initialLoaded = true;
+              // Enqueue 50 deferred dirty scopes before the first batch finishes.
+              for (let i = 0; i < 50; i++) {
+                publishDatabaseWorkSettled(owner, DELIVERY_QUEUES.nativeHarnessBackupExpiration, `s${i}`);
+              }
+              return entries;
+            }
+            return [];
+          },
+          check: async (entry) => {
+            checked.push(entry.id);
+            if (checked.length === 10) batchDone.resolve();
+            return null;
+          },
+        },
+        () => true,
+      );
+
+      await batchDone.promise;
+      await worker.ready;
+
+      expect(checked).toHaveLength(10);
+      expect(onError).not.toHaveBeenCalled();
+      // Without lazy matching in takeCompanyWorkBatch and early cutoff in next(),
+      // 2000 entries x 50 scopes would be 100,000+ matches() calls per pass.
+      expect(matchCalls).toBeGreaterThan(0);
+      expect(matchCalls).toBeLessThan(2_000);
+    } finally {
+      await coordinator.stop();
+    }
+  });
+
+  it("drains up to maxScopesPerPass scopes while yielding every 25 scopes and bounding excess work", async () => {
+    const owner = createTestOwner();
+    const onError = vi.fn();
+    const coordinator = createDeliveryWorkCoordinator({ owner, canRun: () => true, onError });
+    try {
+      const loadedScopes: string[] = [];
+      let yieldedDuringPass = false;
+      let passCount = 0;
+      const firstPassDone = deferred();
+
+      const worker = registerScopedDeadlineWork<Entry, { scopeId: string }>(
+        coordinator,
+        {
+          queue: DELIVERY_QUEUES.nativeHarnessBackupExpiration,
+          batchSize: 5,
+          minimumPassIntervalMs: 50,
+          maxScopesPerPass: 60,
+          beforePass: async () => {
+            passCount += 1;
+          },
+          decodeScope: (hint) => (hint === "*" ? undefined : { scopeId: hint }),
+          matches: () => true,
+          load: async (scope) => {
+            if (!scope) {
+              for (let i = 0; i < 80; i++) {
+                publishDatabaseWorkSettled(owner, DELIVERY_QUEUES.nativeHarnessBackupExpiration, `scope-${i}`);
+              }
+              return [];
+            }
+            if (loadedScopes.length === 0) {
+              setImmediate(() => {
+                yieldedDuringPass = true;
+              });
+            }
+            loadedScopes.push(scope.scopeId);
+            if (loadedScopes.length === 60) firstPassDone.resolve();
+            return [];
+          },
+          check: async () => null,
+        },
+        () => true,
+      );
+
+      await firstPassDone.promise;
+      await worker.ready;
+
+      expect(passCount).toBe(2);
+      expect(loadedScopes).toHaveLength(60);
+      expect(yieldedDuringPass).toBe(true);
+      expect(onError).not.toHaveBeenCalled();
+    } finally {
+      await coordinator.stop();
+    }
   });
 });

@@ -240,6 +240,10 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
     queue: DeliveryQueue;
     batchSize?: number;
     minimumPassIntervalMs?: number;
+    /** Maximum ready scopes to process per pass (defaults to 25); yields every 25 scopes. */
+    maxScopesPerPass?: number;
+    /** Optional wall-clock budget (ms) for scope reconstruction within a single pass. */
+    scopePassBudgetMs?: number;
     /** Whether throttled/deferred dirty hints keep the coordinator's idle hold active. Defaults to true. */
     holdIdleWhileDeferred?: boolean;
     concurrentChecks?: {
@@ -343,8 +347,11 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
     const take = (at: number) => { nextAt = nextAt === null ? at : Math.min(nextAt, at); };
     for (const hint of dirty) take(Math.max(earliest, gate(hint), scopeFailures.get(hint)?.retryAt ?? 0));
     const unavailable = matcher(dirtyScopes());
-    for (const entry of entries.values()) if (!unavailable(entry))
-      take(Math.max(earliest, entry.dueAt, failures.get(entry.id)?.retryAt ?? 0));
+    for (const entry of entries.values()) {
+      const at = Math.max(earliest, entry.dueAt, failures.get(entry.id)?.retryAt ?? 0);
+      if (nextAt !== null && at >= nextAt) continue;
+      if (!unavailable(entry)) take(at);
+    }
     return nextAt;
   }
   const worker = coordinator.register(options.queue, {
@@ -370,9 +377,11 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
           throw error;
         }
         const errors: unknown[] = [];
-        const requested = ready.includes("*")
-          ? ["*", ...ready.filter(hint => hint !== "*")].slice(0, 25)
-          : ready.slice(0, 25);
+        const maxScopes = Math.max(1, Math.floor(options.maxScopesPerPass ?? 25));
+        const orderedReady = ready.includes("*")
+          ? ["*", ...ready.filter(hint => hint !== "*")]
+          : ready;
+        const requested = orderedReady.slice(0, maxScopes);
         for (const hint of requested) dirty.delete(hint);
         // Entries by scope key for this pass, built on first use, so a keyed
         // scope visits only its own entries when it drops vanished ones.
@@ -389,7 +398,15 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
           if (!byKey) { byKey = new Map(); for (const entry of entries.values()) indexEntry(entry); }
           return [...(byKey.get(key) ?? [])].flatMap(id => entries.get(id) ?? []);
         };
+        const scopePassStartedAt = Date.now();
         for (let index = 0; index < requested.length; index++) {
+          if (index > 0 && index % 25 === 0) {
+            if (options.scopePassBudgetMs !== undefined && Date.now() - scopePassStartedAt >= options.scopePassBudgetMs) {
+              for (const hint of requested.slice(index)) dirty.add(hint);
+              break;
+            }
+            await new Promise<void>(resolve => setImmediate(resolve));
+          }
           if (signal.aborted || !canRun()) { for (const hint of requested.slice(index)) dirty.add(hint); return; }
           const hint = requested[index];
           let scope: Scope | undefined;
@@ -429,11 +446,11 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
         forgetDecoded();
         const unavailable = matcher(dirtyScopes());
         const dueNow = Date.now();
-        const due = [...entries.values()].filter(entry => !unavailable(entry)
-          && Math.max(entry.dueAt, failures.get(entry.id)?.retryAt ?? 0) <= dueNow)
+        const due = [...entries.values()].filter(entry => Math.max(entry.dueAt, failures.get(entry.id)?.retryAt ?? 0) <= dueNow)
           .sort((a, b) => (options.priority?.(b) ?? 0) - (options.priority?.(a) ?? 0)
             || a.dueAt - b.dueAt || a.id.localeCompare(b.id));
-        const batch = takeCompanyWorkBatch(due, options.batchSize ?? 25, lastCompany); lastCompany = batch.lastCompany;
+        const batch = takeCompanyWorkBatch(due, options.batchSize ?? 25, lastCompany, entry => !unavailable(entry));
+        lastCompany = batch.lastCompany;
         options.beforeChecks?.(batch.entries);
         const configuredKey = options.concurrentChecks?.key;
         const keysOf = (entry: Entry): readonly string[] => {
