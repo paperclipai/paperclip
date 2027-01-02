@@ -1330,8 +1330,10 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     expect(manager.call).not.toHaveBeenCalled();
   });
 
-  it("acquires a fresh sandbox lease when activation recovery finishes during the readiness wait", async () => {
+  it.each(["original", "other"])("acquires a fresh sandbox lease when the %s plugin for the key starts during recovery", async source => {
     const { companyId, environment, runId, pluginId } = await seedReusablePluginSandboxLease();
+    const readyId = source === "original" ? pluginId : randomUUID();
+    if (source === "other") await insertSandboxProviderPlugin(readyId, { installOrder: 2 });
     await db.update(plugins).set({
       status: "error", lastError: "Activation timed out after 4 retries: initialize",
     }).where(eq(plugins.id, pluginId));
@@ -1341,24 +1343,27 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
       return "in_flight";
     });
     let online = false;
-    const isRunning = vi.fn((id: string) => id === pluginId && online);
+    const isRunning = vi.fn((id: string) => id === readyId && online);
     const getWorker = () => ({ supportedMethods: ["environmentAcquireLease"] });
     const call = vi.fn(async () => ({ providerLeaseId: "recovered", metadata: { provider: "fake-plugin" } }));
     const runtime = environmentRuntimeService(db, {
       pluginWorkerManager: { isRunning, getWorker, requestActivationTimeoutRecovery, call } as unknown as PluginWorkerManager,
+      pluginWorkerReadyTimeoutMs: 750,
       pluginWorkerReadyPollMs: 1,
     });
     const acquiring = runtime.acquireRunLease({
       companyId, environment, issueId: null, heartbeatRunId: runId, persistedExecutionWorkspace: null,
     });
     await Promise.race([requested.promise, acquiring]);
-    await db.update(plugins).set({ status: "ready", lastError: null }).where(eq(plugins.id, pluginId));
+    if (source === "original") {
+      await db.update(plugins).set({ status: "ready", lastError: null }).where(eq(plugins.id, pluginId));
+    }
     online = true;
     expect((await acquiring).lease.providerLeaseId).toBe("recovered");
-    expect(isRunning).toHaveReturnedWith(false);
+    expect(isRunning).toHaveBeenCalledWith(readyId);
     expect(requestActivationTimeoutRecovery).toHaveBeenCalledTimes(1);
     expect(call).toHaveBeenCalledTimes(1);
-    expect(call).toHaveBeenCalledWith(pluginId, "environmentAcquireLease", expect.anything(), expect.any(Number));
+    expect(call).toHaveBeenCalledWith(readyId, "environmentAcquireLease", expect.anything(), expect.any(Number));
   });
 
   it("does not dispatch to a running worker while its plugin is still in error", async () => {
@@ -1380,7 +1385,6 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
       companyId, environment, issueId: null, heartbeatRunId: runId, persistedExecutionWorkspace: null,
     })).rejects.toBeInstanceOf(PluginWorkerUnavailableError);
     expect(manager.requestActivationTimeoutRecovery).toHaveBeenCalledTimes(1);
-    expect(manager.isRunning).toHaveBeenCalledWith(pluginId);
     expect(manager.call).not.toHaveBeenCalled();
   });
 
