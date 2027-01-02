@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { createReadStream } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -16,7 +17,7 @@ import {
   isCompanyStorageRouter,
   resolveEffectiveStorageProvider,
 } from "../../storage/company-storage-router.js";
-import type { StorageService } from "../../storage/types.js";
+import type { PutFileResult, StorageService } from "../../storage/types.js";
 import { authorizationService } from "../authorization.js";
 import { issueService } from "../issues.js";
 import { prepareExternalDeliverablePublication, readExternalDeliverablePublication } from "../native-runtime/external-deliverable-publication.js";
@@ -280,7 +281,20 @@ export function createPublicMcpTransfers(db: Db, oauth: PublicMcpOAuth, api: Api
         if (upload.expiresAt <= new Date() || upload.cleanedAt || upload.cleanupVerifiedAt) throw unavailable();
         if (upload.sha256 !== digest || upload.byteSize !== byteSize || req.get("Content-Type")?.split(";")[0]?.trim().toLowerCase() !== upload.contentType) throw new McpCapabilityError("Upload bytes, size or Content-Type do not match the requested file.");
         await taskAccess(principal, upload.taskId, principal.grant.purpose !== "agent", tx as unknown as Db, row.workSessionId ?? undefined);
-        const stored = upload.attachmentId ? null : await storage.putFile({ companyId: upload.companyId, namespace: "mcp-transfers", objectKey: upload.objectKey, originalFilename: upload.originalFilename, contentType: upload.contentType, body: createReadStream(spoolPath), byteSize, sha256: digest, sourceFile: spoolPath });
+        let stored: PutFileResult | null = null;
+        if (!upload.attachmentId) {
+          const body = createReadStream(spoolPath);
+          try {
+            await once(body, "open");
+            stored = await storage.putFile({
+              companyId: upload.companyId, namespace: "mcp-transfers", objectKey: upload.objectKey,
+              originalFilename: upload.originalFilename, contentType: upload.contentType,
+              body, byteSize, sha256: digest, sourceFile: spoolPath,
+            });
+          } finally {
+            await new Promise<void>(resolve => body.close(() => resolve()));
+          }
+        }
         await workSession(principal, row.workSessionId ?? undefined, upload.taskId, true, tx as unknown as Db);
         const [grant] = await tx.select().from(mcpOauthGrants).where(eq(mcpOauthGrants.id, row.grantId)).for("update");
         if (!grant || grant.revokedAt || row.expiresAt <= new Date()) throw unavailable();

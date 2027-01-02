@@ -258,6 +258,7 @@ export interface DocumentRevision {
   changeSummary: string | null;
   createdByAgentId: string | null;
   createdByUserId: string | null;
+  contributorUserIds?: string[] | null;
   /** Writer provenance; reading a revision does not grant access to the run. */
   createdByRunId?: string | null;
   createdAt: Date;
@@ -964,6 +965,8 @@ export type IssueSummary = Pick<
 };
 
 export interface Issue {
+  /** Number of posted, non-deleted comments when includeCommentCount=true is requested. */
+  commentCount?: number;
   /** Read-only status for task presentation; never use it for execution admission. */
   displayStatus?: IssueDisplayStatus;
   /** Collection projections omit task bodies and cannot seed the detail cache. */
@@ -1214,12 +1217,13 @@ export interface IssueComment {
   replyToCommentId?: string | null;
   reactions?: CommentReaction[];
   /**
-   * Server-resolved metadata for `/api/attachments/<id>/content` links inside
-   * `body` that the requesting actor is authorized to read (including
-   * attachments owned by handed-off or linked tasks).
+   * Server-resolved metadata for `/api/attachments/<id>/content` and
+   * `/api/assets/<id>/content` links inside `body` that the requesting actor
+   * is authorized to read (including cross-task and record attachments).
    */
   referencedAttachments?: IssueCommentReferencedAttachment[];
   conversationSessionGeneration?: number | null;
+  conversationSessionStartedAt?: Date | null;
   id: string;
   companyId: string;
   issueId: string;
@@ -1379,11 +1383,13 @@ export interface MinichatPageContextPayload {
   entityTitle: string;
   entityId?: string;
   pageUrl: string;
+  documentCommentId?: string;
   params: MinichatContextParam[];
 }
 
 export interface IssueCommentMetadata {
   version: 1;
+  duetReset?: { bindingId: string; generation: number; operatorId: string };
   onboardingWelcomeAgentId?: string;
   /** Informational UI navigation context attached from Minichat; untrusted, never grants authority. */
   pageContext?: MinichatPageContextPayload;
@@ -1495,7 +1501,8 @@ export interface ConversationTaskHandoff {
   reportCommentIds?: string[];
   checkInCommentIds?: string[];
   reportingRunId?: string | null;
-  origin?: "created" | "followed";
+  /** "asked": this chat did not start the task or send it work, but the task asked the person something here. */
+  origin?: "created" | "followed" | "asked";
   sentMessages?: { commentId: string; runId: string }[];
   sourceCommentId?: string | null;
   group?: TaskGroup;
@@ -1514,6 +1521,8 @@ export interface ProjectChatTask {
   title: string;
   status: IssueStatus;
   assigneeAgentId?: string | null;
+  /** Set when a chat of this project works on a task that belongs to another project. */
+  otherProjectName?: string | null;
   group?: TaskGroup;
   groupReason?: string;
   createdAt: string;
@@ -1725,10 +1734,17 @@ export interface RequestConfirmationToolActionPayload {
 export interface RequestConfirmationSecretProposalPayload {
   version: 1;
   proposalId: string;
+  /** "secret" for a newly suggested company secret, "binding" (default for legacy rows) for binding an existing secret. */
+  proposalKind?: "secret" | "binding";
   sourceSecretLabel: string;
-  configPath: string;
-  targetAgentId: string;
-  targetAgentName: string;
+  proposedKey?: string | null;
+  proposedDescription?: string | null;
+  selfEnvVarName?: string | null;
+  configPath?: string | null;
+  targetAgentId?: string | null;
+  targetAgentName?: string | null;
+  proposedByAgentId?: string | null;
+  proposedByAgentName?: string | null;
   justification: string;
   expiresAt: string;
 }
@@ -2171,6 +2187,7 @@ export interface UndoIssueMessageResult {
 /** Bounded cold-open window; the complete chronological feed stays paginated. */
 export interface IssueRecentComments {
   latestCommentId: string | null;
+  conversationBoundaryCommentId?: string | null;
   oldestCommentId?: string | null;
   comments: IssueComment[];
   hasMore: boolean;

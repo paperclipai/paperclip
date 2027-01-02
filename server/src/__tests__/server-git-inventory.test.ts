@@ -69,7 +69,7 @@ const REPORTS_THE_ERROR: Record<string, number> = {
   "packages/adapter-utils/src/remote-managed-runtime.ts": 2,
   "server/src/routes/execution-workspaces.ts": 1,
   "server/src/services/agent-directory-working-copies.ts": 3,
-  "server/src/services/execution-workspaces.ts": 9,
+  "server/src/services/execution-workspaces.ts": 11,
   "server/src/services/git-credentials.ts": 2,
   "server/src/services/git-workspace-contents.ts": 1,
   "server/src/services/git-workspace-expiration.ts": 3,

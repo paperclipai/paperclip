@@ -1,16 +1,15 @@
 import { createHash } from "node:crypto";
-import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { parseObject } from "../../adapters/utils.js";
 import { GROK_CHAT_OFFER_MARKDOWN_KEY } from "../../lib/task-markdown-context.js";
 import {
   buildNativeModelEnvelope,
-  NATIVE_EXECUTION_INPUT_SCHEMA_V6,
-  NATIVE_MODEL_ENVELOPE_SCHEMA,
-  parseNativeExecutionInput,
+  PAPERCLIP_EXECUTION_PROMPT,
+  type NativeRuntimeContextSnapshot,
 } from "../../vendor/paperclip-runner/index.js";
+import { isGrokRunnerReconnecting } from "../../services/public-mcp/contracts.js";
 import { McpOAuthError } from "../../services/public-mcp/oauth.js";
-import { directChatReplyReportSchema } from "./direct-chat-reply.js";
+import { DIRECT_CHAT_TOOLS, directChatReplyReportSchema, splitDirectChatTools } from "./direct-chat-reply.js";
+import { readAdmittedChatOffer } from "./chat-offer-model.js";
 
 type GrokWakeReceipt = {
   assignmentId?: string | null;
@@ -21,23 +20,6 @@ type GrokAssignment = {
   status: string;
   [key: string]: unknown;
 };
-
-const GROK_DIRECT_CHAT_TOOLS = new Set([
-  "get_task_context", "get_task_history", "paperclip_block", "paperclip_finish", "report_progress",
-]);
-
-function splitGrokTools<T extends { operationId: string }>(tools: readonly T[], immediateIds: ReadonlySet<string>) {
-  const available = new Set(tools.map(tool => tool.operationId));
-  if ([...GROK_DIRECT_CHAT_TOOLS].some(id => !available.has(id))) return undefined;
-  const immediate = tools.filter(tool => immediateIds.has(tool.operationId));
-  const deferredToolIds = tools.filter(tool => !immediateIds.has(tool.operationId)).map(tool => tool.operationId);
-  return { tools: immediate, deferredToolIds };
-}
-
-export function previewGrokDirectChatTools<T extends { operationId: string }>(tools: readonly T[]) {
-  const preview = splitGrokTools(tools, GROK_DIRECT_CHAT_TOOLS);
-  return preview?.deferredToolIds.length ? preview : undefined;
-}
 
 const COMPACT_CHAT_CONTEXT_TOOLS = new Set(["get_task_context", "get_task_history"]);
 
@@ -147,6 +129,26 @@ export function expandGrokShortReply(
   });
 }
 
+const GROK_SEPARATE_FINISH =
+  "Accept the assignment before calling tools. Invoke paperclip_finish or paperclip_block, then submit the same structured result with paperclip_grok_finish. Keep request IDs stable across retries.";
+
+function compactGrokInstructions(instructions: unknown, context: NativeRuntimeContextSnapshot) {
+  if (typeof instructions !== "string" || context.prompt.revision !== "paperclip-execution.v10" ||
+    context.prompt.text !== PAPERCLIP_EXECUTION_PROMPT) return undefined;
+  const prefix = context.prompt.text + "\n\n";
+  const skills = context.skills.map(skill => skill.runtimeName).join(", ") || "none";
+  const suffix = "\n\n" + GROK_SEPARATE_FINISH;
+  if (!instructions.startsWith(prefix) || !instructions.endsWith(`\n\nAssigned Paperclip skills: ${skills}.${suffix}`)) {
+    return undefined;
+  }
+  return [
+    "Follow the agent instructions and assigned skills. Never change your own permissions, approve your own actions or bypass a restriction.",
+    instructions.slice(prefix.length, -suffix.length),
+    "For self-contained text, replyCall accepts, reports and finishes together. Follow completionInstructions. " +
+      "Otherwise follow toolUsageInstructions for paperclip_grok_read.",
+  ].join("\n\n");
+}
+
 export function compactGrokChatOffer<T extends { operationId: string }>(input: {
   projection: Record<string, unknown>;
   context: Record<string, unknown> | null | undefined;
@@ -158,26 +160,14 @@ export function compactGrokChatOffer<T extends { operationId: string }>(input: {
   const fullNote = context?.paperclipTaskMarkdownAssignment;
   const compactNote = context?.[GROK_CHAT_OFFER_MARKDOWN_KEY];
   const noteStart = runnerProfile?.nativeGrokChatNoteStart;
-  if (typeof projection.text !== "string" || typeof fullNote !== "string" || !fullNote.trim()
+  if (typeof fullNote !== "string" || !fullNote.trim()
     || typeof compactNote !== "string" || !compactNote.trim()
     || typeof noteStart !== "number" || !Number.isSafeInteger(noteStart) || noteStart < 0) return undefined;
 
-  let execution: ReturnType<typeof parseNativeExecutionInput>;
-  let admitted: Record<string, unknown>;
-  try {
-    execution = parseNativeExecutionInput(runnerProfile?.nativeExecutionInput);
-    admitted = parseObject(JSON.parse(projection.text));
-  } catch {
-    return undefined;
-  }
-  if (execution.schema !== NATIVE_EXECUTION_INPUT_SCHEMA_V6
-    || execution.provider.kind !== "grok_bot" || execution.completionSources) return undefined;
-  const model = buildNativeModelEnvelope(execution);
-  const admittedTask = parseObject(admitted.task);
-  const admittedPrompt = admittedTask.prompt;
-  if (model.schema !== NATIVE_MODEL_ENVELOPE_SCHEMA || typeof admittedPrompt !== "string"
-    || !admittedPrompt.endsWith(model.task.prompt)
-    || !isDeepStrictEqual({ ...admitted, task: { ...admittedTask, prompt: model.task.prompt } }, model)) return undefined;
+  const admitted = readAdmittedChatOffer(projection, runnerProfile, "grok_bot");
+  if (!admitted) return undefined;
+  const { execution, model, admittedPrompt, revision, criterionIds } = admitted;
+  if (!admittedPrompt.endsWith(model.task.prompt)) return undefined;
   const runnerHandoff = admittedPrompt.slice(0, admittedPrompt.length - model.task.prompt.length);
   if (runnerHandoff && !runnerHandoff.endsWith("\n\n")) return undefined;
 
@@ -185,25 +175,25 @@ export function compactGrokChatOffer<T extends { operationId: string }>(input: {
   const noteEnd = noteStart + fullNote.trim().length;
   if (taskPrompt.slice(noteStart, noteEnd) !== fullNote.trim()) return undefined;
   const prompt = taskPrompt.slice(0, noteStart) + compactNote.trim() + taskPrompt.slice(noteEnd);
-  const { revision, criteria } = model.completionContract;
-  const criterionIds = criteria.map(criterion => criterion.id);
-  if (!criterionIds.length || !isDeepStrictEqual(projection.completionContract, { revision, criterionIds })) return undefined;
-
-  const preview = splitGrokTools(tools, COMPACT_CHAT_CONTEXT_TOOLS);
+  const preview = splitDirectChatTools(tools, COMPACT_CHAT_CONTEXT_TOOLS);
   if (!preview) return undefined;
   const compactModel = buildNativeModelEnvelope({ ...execution, task: { ...execution.task, prompt } });
   compactModel.task.prompt = runnerHandoff + compactModel.task.prompt;
+  const instructions = compactGrokInstructions(projection.instructions, execution.runtimeContext);
 
   return {
     offerView: "compact_direct_chat" as const,
+    ...(instructions ? { instructions } : {}),
     text: JSON.stringify(compactModel),
     ...preview,
-    completionInstructions: "For a text reply with no other actions, send replyCall (paperclip_grok_accept_and_reply) to paperclip_grok_tool. Set only arguments.summary to the exact answer. " +
+    completionInstructions: "For text with no other actions, send replyCall (paperclip_grok_accept_and_reply) to paperclip_grok_tool. Fill only arguments.summary with the exact answer. " +
+      "It checks for corrections. Skip separate accept, inbox, post, report and finish calls. " +
       "Use satisfiedContract only if the objective and ALL criteria are met with no remaining work, evidence or verification. " +
-      "On feedback_required, page nextCursor via arguments.feedbackCursor. Apply all corrections, remove feedbackCursor, add arguments.feedbackReceipt and retry with the revised answer. Read history only on request. " +
-      "Only for pending or lost calls, check paperclip_grok_operation_status with replyCall.requestId. Repeat unchanged only if no finish exists. Keep IDs. Stop on completion.",
+      "On feedback_required, follow its message. Page any nextCursor via arguments.feedbackCursor. Apply all corrections, remove feedbackCursor and echo arguments.feedbackReceipt if supplied. Read history only on request. " +
+      "If pending, check paperclip_grok_operation_status with the returned requestId. Repeat the identical reply call after acceptance succeeds or the report is accepted. " +
+      "If the response was lost, check replyCall.requestId first and retry unchanged only if no finish exists. For unknown outcomes, stop and reconcile the returned requestId. Keep IDs. Stop on completion.",
     toolUsageInstructions: GROK_DECLINE_INSTRUCTIONS +
-      " For other work, use paperclip_grok_accept then paperclip_grok_read once. Honor permissions and approvals.",
+      " For skills, tools, approvals, handoffs or other actions, use paperclip_grok_accept then paperclip_grok_read once for full instructions before acting. Honor permissions and approvals. Reuse IDs on retry.",
     replyReport: grokReplyReportTemplate(revision, criterionIds),
   };
 }
@@ -218,6 +208,23 @@ async function readCurrentOffer(
   } catch (error) {
     if (error instanceof McpOAuthError && error.code === "access_denied" && error.status === 409) return null;
     throw error;
+  }
+}
+
+export async function acknowledgeGrokWake(
+  acknowledge: () => Promise<{ receipt: GrokWakeReceipt; compactOfferCandidate: boolean }>,
+  includeAssignment: boolean | undefined,
+  readAssignment: (id: string) => Promise<GrokAssignment>,
+) {
+  try {
+    const { receipt, compactOfferCandidate } = await acknowledge();
+    return await maybeIncludeGrokWakeOffer(receipt, includeAssignment ?? (compactOfferCandidate ? "compact" : false), readAssignment);
+  } catch (error) {
+    if (!(error instanceof McpOAuthError) || !isGrokRunnerReconnecting(error)) throw error;
+    throw new McpOAuthError(error.code,
+      "Paperclip is reconnecting. Wait 5 seconds, then retry paperclip_grok_ack_wake with the same arguments. " +
+      "Retry at most twice for this wake. While waiting, do not start work or check the inbox. Stop if offerAvailable is false.",
+      error.status, error.reason);
   }
 }
 
@@ -244,7 +251,7 @@ export function grokAssignmentInboxInstructions(after?: number) {
 }
 
 const GROK_INTAKE_TOOLS = new Set([
-  ...GROK_DIRECT_CHAT_TOOLS, "search_tasks", "get_task", "create_task", "create_coordinated_tasks",
+  ...DIRECT_CHAT_TOOLS, "search_tasks", "get_task", "create_task", "create_coordinated_tasks",
   "list_agents", "get_agent", "search_api", "call_api",
 ]);
 
@@ -252,7 +259,7 @@ function previewConversationOffer(offer: GrokAssignment) {
   const { tools, toolUsageInstructions } = offer;
   if (offer.requestOrigin !== "grok_conversation" || typeof toolUsageInstructions !== "string"
     || !Array.isArray(tools) || !tools.every(tool => typeof tool?.operationId === "string")) return;
-  const preview = splitGrokTools(tools, GROK_INTAKE_TOOLS);
+  const preview = splitDirectChatTools(tools, GROK_INTAKE_TOOLS);
   if (!preview) return;
   if (!preview.deferredToolIds.length) return offer;
   const canLookUpTask = ["search_tasks", "get_task"].every(id => preview.tools.some(tool => tool.operationId === id));

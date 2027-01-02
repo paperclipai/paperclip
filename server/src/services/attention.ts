@@ -20,6 +20,7 @@ import {
   chatEndpoints,
   chatGitHubReviews,
   companies,
+  chatTaskFollows,
   chatTaskHandoffs,
   companyMemberships,
   decisionBundles,
@@ -82,10 +83,7 @@ import { withoutSqlStatementText } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
-import {
-  BLOCKER_ATTENTION_MAX_DEPTH,
-  BLOCKER_ATTENTION_MAX_NODES,
-} from "./issues.js";
+import { blockedWorkCountMap } from "./attention-blocked-work-counts.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { isProspectiveBlockedTransition } from "./routable-blocked.js";
 import {
@@ -186,7 +184,8 @@ import {
 } from "./attention-summary-enrichment.js";
 import {
   invalidateAttentionSummaryCache,
-  readAttentionSummaryWithSwr,
+  readAttentionTaskIndexWithSwr,
+  readSharedAttentionSummaryWithSwr,
   type AttentionSummaryCacheStore,
 } from "./attention-summary-cache.js";
 
@@ -717,11 +716,6 @@ type AttentionListOptions = AttentionFeedQuery & {
   excludeSources?: readonly AttentionSourceKind[];
   /** Count the canonical complete set without card bodies or presentation reads. */
   summaryOnly?: boolean;
-  /**
-   * `summaryOnly` for a caller that reads the counts and not the items: it
-   * also skips the reads that only say which task a card belongs to.
-   */
-  countsOnly?: boolean;
   /** Optional request-scoped OTel + Server-Timing collector. */
   timing?: AttentionReadTiming;
   /** Optional precomputed actor read predicate when the caller already built it. */
@@ -1110,94 +1104,6 @@ export async function dismissalByKey(db: Db, companyId: string, userId: string |
   }]));
 }
 
-type BlockedWorkEdge = {
-  fromIssueId: string | null;
-  issueId: string;
-};
-
-/**
- * Counts open work held behind each blocker. The walk starts with explicit
- * dependents, then follows both further dependency edges and issue children.
- * Per-root visited sets make corrupt cycles harmless; the blocker analyzer's
- * existing traversal caps bound unusually large graphs.
- */
-async function blockedWorkCountMap(db: Db, companyId: string, blockerIssueIds: string[]) {
-  const rootIds = [...new Set(blockerIssueIds)];
-  const seenByRoot = new Map(rootIds.map((rootId) => [rootId, new Set<string>()]));
-  if (rootIds.length === 0) return new Map<string, number>();
-
-  const loadEdges = async (fromIssueIds: string[], includeChildren: boolean) => {
-    const rows: BlockedWorkEdge[] = [];
-    for (const chunk of chunkValues(fromIssueIds, ATTENTION_GRAPH_QUERY_CHUNK_SIZE)) {
-      const dependentRowsPromise: Promise<BlockedWorkEdge[]> = db
-        .select({
-          fromIssueId: issueRelations.issueId,
-          issueId: issues.id,
-        })
-        .from(issueRelations)
-        .innerJoin(issues, eq(issueRelations.relatedIssueId, issues.id))
-        .where(and(
-          eq(issueRelations.companyId, companyId),
-          eq(issueRelations.type, "blocks"),
-          inArray(issueRelations.issueId, chunk),
-          eq(issues.companyId, companyId),
-          isNull(issues.hiddenAt),
-          notInArray(issues.status, ["done", "cancelled"]),
-        ));
-      const childRowsPromise: Promise<BlockedWorkEdge[]> = includeChildren
-        ? db
-          .select({
-            fromIssueId: issues.parentId,
-            issueId: issues.id,
-          })
-          .from(issues)
-          .where(and(
-            eq(issues.companyId, companyId),
-            inArray(issues.parentId, chunk),
-            isNull(issues.hiddenAt),
-            notInArray(issues.status, ["done", "cancelled"]),
-          ))
-        : Promise.resolve([]);
-      const [dependentRows, childRows] = await Promise.all([dependentRowsPromise, childRowsPromise]);
-      rows.push(...dependentRows, ...childRows);
-    }
-    return rows;
-  };
-
-  let rootsByFrontierId = new Map<string, Set<string>>();
-  for (const edge of await loadEdges(rootIds, false)) {
-    if (!edge.fromIssueId || edge.issueId === edge.fromIssueId) continue;
-    const seen = seenByRoot.get(edge.fromIssueId);
-    if (!seen || seen.size >= BLOCKER_ATTENTION_MAX_NODES || seen.has(edge.issueId)) continue;
-    seen.add(edge.issueId);
-    const roots = rootsByFrontierId.get(edge.issueId) ?? new Set<string>();
-    roots.add(edge.fromIssueId);
-    rootsByFrontierId.set(edge.issueId, roots);
-  }
-
-  for (let depth = 1; rootsByFrontierId.size > 0 && depth < BLOCKER_ATTENTION_MAX_DEPTH; depth += 1) {
-    const nextRootsByFrontierId = new Map<string, Set<string>>();
-    const edges = await loadEdges([...rootsByFrontierId.keys()], true);
-    for (const edge of edges) {
-      if (!edge.fromIssueId) continue;
-      const roots = rootsByFrontierId.get(edge.fromIssueId);
-      if (!roots) continue;
-      for (const rootId of roots) {
-        if (edge.issueId === rootId) continue;
-        const seen = seenByRoot.get(rootId);
-        if (!seen || seen.size >= BLOCKER_ATTENTION_MAX_NODES || seen.has(edge.issueId)) continue;
-        seen.add(edge.issueId);
-        const nextRoots = nextRootsByFrontierId.get(edge.issueId) ?? new Set<string>();
-        nextRoots.add(rootId);
-        nextRootsByFrontierId.set(edge.issueId, nextRoots);
-      }
-    }
-    rootsByFrontierId = nextRootsByFrontierId;
-  }
-
-  return new Map([...seenByRoot].map(([rootId, seen]) => [rootId, seen.size]));
-}
-
 /**
  * The task that blocks `issue` — never `issue` itself.
  *
@@ -1478,13 +1384,14 @@ export async function resolveIssueAudienceContextMap(
   const chatUserByTaskId = new Map<string, string>();
   if (handoffTaskIds.length > 0) {
     const chat = alias(issues, "audience_handoff_chat");
-    const handoffBatches = await Promise.all(
-      chunkValues(handoffTaskIds, 1_000).map((chunk) =>
+    const chunks = chunkValues(handoffTaskIds, 1_000);
+    const handoffBatches = await Promise.all([chatTaskHandoffs, chatTaskFollows].flatMap((links) =>
+      chunks.map((chunk) =>
         db
-          .select({ taskId: chatTaskHandoffs.taskId, userId: chat.conversationUserId })
-          .from(chatTaskHandoffs)
+          .select({ taskId: links.taskId, userId: chat.conversationUserId })
+          .from(links)
           .innerJoin(chat, and(
-            eq(chat.id, chatTaskHandoffs.conversationId),
+            eq(chat.id, links.conversationId),
             eq(chat.companyId, companyId),
             isNotNull(chat.conversationAgentId),
           ))
@@ -1495,11 +1402,12 @@ export async function resolveIssueAudienceContextMap(
             eq(companyMemberships.status, "active"),
           ))
           .where(and(
-            eq(chatTaskHandoffs.companyId, companyId),
-            sql`${chatTaskHandoffs.taskId} = any(${sql.param(chunk)}::uuid[])`,
+            eq(links.companyId, companyId),
+            sql`${links.taskId} = any(${sql.param(chunk)}::uuid[])`,
+            links === chatTaskFollows ? eq(links.origin, "created") : undefined,
           )),
       ),
-    );
+    ));
     for (const rows of handoffBatches) {
       for (const row of rows) if (row.userId) chatUserByTaskId.set(row.taskId, row.userId);
     }
@@ -1557,14 +1465,35 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       if (options.all && !options.queue && !options.allowUnscopedAll) {
         throw badRequest("all requires a queue filter");
       }
+      const activitySince = parseActivityBoundary(options.activitySince, "activitySince");
+      const activityUntil = parseActivityBoundary(options.activityUntil, "activityUntil");
+      if (activitySince != null && activityUntil != null && activitySince > activityUntil) {
+        throw badRequest("activitySince must be before or equal to activityUntil");
+      }
+      const summaryOnly = options.summaryOnly === true;
+      const requestedSort = options.sort;
+      let effectiveLimit = ATTENTION_PAGE_DEFAULT_LIMIT;
+      if (!summaryOnly) {
+        if (requestedSort !== undefined && requestedSort !== "activity" && requestedSort !== "decide" && requestedSort !== "priority") {
+          throw badRequest("sort must be 'activity', 'decide', or 'priority'");
+        }
+        if (options.all) {
+          if (options.cursor || options.limit !== undefined) {
+            throw badRequest("all cannot be combined with cursor or limit");
+          }
+        } else {
+          effectiveLimit = options.limit ?? ATTENTION_PAGE_DEFAULT_LIMIT;
+          if (!Number.isInteger(effectiveLimit) || effectiveLimit < 1 || effectiveLimit > ATTENTION_PAGE_MAX_LIMIT) {
+            throw badRequest(`limit must be an integer between 1 and ${ATTENTION_PAGE_MAX_LIMIT}`);
+          }
+        }
+      }
       const includeDismissed = options.includeDismissed === true;
       const now = serviceOptions.now?.() ?? Date.now();
-      const countsOnly = options.countsOnly === true;
-      const summaryOnly = options.summaryOnly === true || countsOnly;
       const includeQueues = !summaryOnly || Boolean(options.queue?.trim());
       const view: AttentionFeedView = options.view ?? "all";
       const timing = options.timing ?? createAttentionReadTiming();
-      const readMode = countsOnly ? "summary" : summaryOnly ? "task_index" : "feed";
+      const readMode = summaryOnly ? "task_index" : "feed";
 
       return timing.run(
         {
@@ -1639,6 +1568,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           recoveryRows,
           reviewRows,
           companyAgentMap,
+          preloadedAgents,
           visibleInteractionRows,
           pendingApprovalByIssueId,
           holdRuns,
@@ -1668,7 +1598,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         dismissals,
         timing,
         summaryOnly,
-        countsOnly,
         includeQueues,
         includeApprovals,
         includeAllSources,
@@ -1958,7 +1887,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           const humanOwnerMatches = descriptor?.owner === "board"
             || (descriptor?.owner && "userId" in descriptor.owner && descriptor.owner.userId === options.userId);
           if (descriptor && humanOwnerMatches && isProspectiveBlockedTransition(issue)) {
-            const issueSummary = countsOnly ? null : getExecutionIssue(issue.id);
+            const issueSummary = getExecutionIssue(issue.id);
             const ownerDedupKey = `blocked-owner:${issue.id}:${issue.blockedTransitionAt.toISOString()}`;
             if (!summaryOnly) {
               if (issueSummary) contextIssueIdByDedupKey.set(ownerDedupKey, issueSummary.id);
@@ -2003,11 +1932,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           }
           const blockerAttention = blockerAttentionOf(issue);
           if (!terminalBlockerRequiresAttention(blockerAttention)) continue;
-          const issueSummary = countsOnly ? null : getExecutionIssue(issue.id);
+          const issueSummary = getExecutionIssue(issue.id);
           const terminalIssueId = blockerAttention.terminalBlockerIssueId ?? issue.id;
-          const terminalSummary = (countsOnly && terminalIssueId === issue.id
-            ? issue
-            : getExecutionIssue(terminalIssueId))
+          const terminalSummary = getExecutionIssue(terminalIssueId)
             ?? (terminalIssueId === issue.id ? issueSummary ?? issue : null);
           if (!terminalSummary) continue;
           const candidateEntry = {
@@ -2021,8 +1948,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             terminalCandidates.set(terminalIssueId, candidateEntry);
             tiedTerminalCandidates.delete(terminalIssueId);
           } else if (
-            !countsOnly
-            && usedFastBlockedOrder
+            usedFastBlockedOrder
             && issue.updatedAt.getTime() === current.issue.updatedAt.getTime()
           ) {
             const tied = tiedTerminalCandidates.get(terminalIssueId) ?? [current];
@@ -2440,11 +2366,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         return resolvedItems;
       });
 
-      const activitySince = parseActivityBoundary(options.activitySince, "activitySince");
-      const activityUntil = parseActivityBoundary(options.activityUntil, "activityUntil");
-      if (activitySince != null && activityUntil != null && activitySince > activityUntil) {
-        throw badRequest("activitySince must be before or equal to activityUntil");
-      }
       const queueKey = options.queue?.trim() || null;
       const hiddenForViewer = (item: AttentionItem) => item.dismissal?.isActive === true;
       const automatic = (item: AttentionItem) => Boolean(item.providerLimit && item.providerLimit.state !== "needs_retry");
@@ -2569,10 +2490,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         return { ...summary, nextCursor: null, items: visibleItems };
       }
 
-      const requestedSort = options.sort;
-      if (requestedSort !== undefined && requestedSort !== "activity" && requestedSort !== "decide" && requestedSort !== "priority") {
-        throw badRequest("sort must be 'activity', 'decide', or 'priority'");
-      }
       const prioritizationSvc = options.userId && (requestedSort === "priority" || options.view === "mine")
         ? decisionPrioritizationService(db)
         : null;
@@ -2584,17 +2501,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       let prioritization = attachedPrioritization?.meta;
       const sort: AttentionSortMode = requestedSort
         ?? (options.view === "mine" && prioritization?.active ? "priority" : "activity");
-      let effectiveLimit = ATTENTION_PAGE_DEFAULT_LIMIT;
-      if (options.all) {
-        if (options.cursor || options.limit !== undefined) {
-          throw badRequest("all cannot be combined with cursor or limit");
-        }
-      } else {
-        effectiveLimit = options.limit ?? ATTENTION_PAGE_DEFAULT_LIMIT;
-        if (!Number.isInteger(effectiveLimit) || effectiveLimit < 1 || effectiveLimit > ATTENTION_PAGE_MAX_LIMIT) {
-          throw badRequest(`limit must be an integer between 1 and ${ATTENTION_PAGE_MAX_LIMIT}`);
-        }
-      }
 
       const loadPresentationFor = (targetItems: readonly AttentionItem[]) =>
         timing.time("presentation", () =>
@@ -2708,7 +2614,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           readMetadataRequesterUserId,
         });
         if (options.actor) {
-          await redactUnreadablePrivateAgentsOnAttentionItems(readDb, companyId, options.actor, items);
+          await redactUnreadablePrivateAgentsOnAttentionItems(readDb, companyId, options.actor, items, preloadedAgents);
         }
       }
 
@@ -2740,6 +2646,35 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       );
 
   }
+
+  type SharedAttentionReadOptions = Pick<AttentionListOptions, "userId" | "actor" | "timing" | "excludeSources">;
+
+  async function loadColdTaskIndex(
+    companyId: string,
+    options: SharedAttentionReadOptions,
+    { background }: { background: boolean },
+  ): Promise<AttentionTaskIndex> {
+    const { items, nextCursor: _cursor, ...summary } = await list(companyId, {
+      ...options,
+      timing: background ? undefined : options.timing,
+      all: true,
+      allowUnscopedAll: true,
+      summaryOnly: true,
+    });
+    const taskIds = [
+      ...new Set(
+        items.flatMap((item) =>
+          item.relatedIssue
+            ? [item.relatedIssue.id]
+            : item.subject.kind === "issue"
+              ? [item.subject.id]
+              : [],
+        ),
+      ),
+    ];
+    return { ...summary, taskIds };
+  }
+
   return {
     list: (companyId: string, options: AttentionListOptions = {}) => list(companyId, options),
     taskQuestions: (
@@ -2763,26 +2698,16 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           issueImages,
         },
       ),
-    summary: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor" | "timing" | "excludeSources"> = {}): Promise<AttentionSummary> => {
-      const loadColdSummary = async ({ background }: { background: boolean }): Promise<AttentionSummary> => {
-        const { items: _items, nextCursor: _cursor, ...summary } = await list(companyId, {
-          ...options,
-          timing: background ? undefined : options.timing,
-          all: true,
-          allowUnscopedAll: true,
-          countsOnly: true,
-        });
-        return summary;
-      };
+    summary: async (companyId: string, options: SharedAttentionReadOptions = {}): Promise<AttentionSummary> => {
       const runWithCache = () =>
-        readAttentionSummaryWithSwr({
+        readSharedAttentionSummaryWithSwr({
           db: rootDb,
           companyId,
           options,
           now: serviceOptions.now,
           onStoreCreate: installAttentionSummaryMutationHooks,
           onForegroundLoad: (clearCauses) => options.timing?.noteCleared(clearCauses),
-          loadColdSummary,
+          loadColdTaskIndex: (callOptions) => loadColdTaskIndex(companyId, options, callOptions),
         });
       const timing = options.timing;
       if (!timing) {
@@ -2798,6 +2723,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         async (setRootAttrs) => {
           const summary = await runWithCache();
           setRootAttrs({
+            "attention.read.mode": "summary",
             "attention.read.total_count": summary.totalCount,
             "attention.read.item_count": summary.totalCount,
           });
@@ -2805,12 +2731,38 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         },
       );
     },
-    taskIndex: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor" | "timing" | "excludeSources"> = {}): Promise<AttentionTaskIndex> => {
-      const { items, nextCursor: _cursor, ...summary } = await list(companyId, {
-        ...options, all: true, allowUnscopedAll: true, summaryOnly: true,
-      });
-      return { ...summary, taskIds: [...new Set(items.flatMap(item => item.relatedIssue
-        ? [item.relatedIssue.id] : item.subject.kind === "issue" ? [item.subject.id] : []))] };
+    taskIndex: async (companyId: string, options: SharedAttentionReadOptions = {}): Promise<AttentionTaskIndex> => {
+      const runWithCache = () =>
+        readAttentionTaskIndexWithSwr({
+          db: rootDb,
+          companyId,
+          options,
+          now: serviceOptions.now,
+          onStoreCreate: installAttentionSummaryMutationHooks,
+          onForegroundLoad: (clearCauses) => options.timing?.noteCleared(clearCauses),
+          loadColdTaskIndex: (callOptions) => loadColdTaskIndex(companyId, options, callOptions),
+        });
+      const timing = options.timing;
+      if (!timing) {
+        return runWithCache();
+      }
+      return timing.run(
+        {
+          "attention.read.mode": "task_index",
+          "attention.read.view": "all",
+          "attention.read.all": true,
+          "attention.read.include_queues": false,
+        },
+        async (setRootAttrs) => {
+          const taskIndex = await runWithCache();
+          setRootAttrs({
+            "attention.read.mode": "task_index",
+            "attention.read.total_count": taskIndex.totalCount,
+            "attention.read.item_count": taskIndex.totalCount,
+          });
+          return taskIndex;
+        },
+      );
     },
 
     /**

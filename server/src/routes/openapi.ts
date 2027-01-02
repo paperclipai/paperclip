@@ -1,4 +1,4 @@
-import { createAgentSetupProgressSchema, createComputerFileUploadSessionSchema, setAgentSetupChecklistSchema, submitAgentSetupGitHubAppSchema, submitAgentSetupOAuthClientSchema, updateAgentSetupItemSchema, finishAgentSetupSchema } from "@paperclipai/shared";
+import { createAgentSetupProgressSchema, createComputerFileUploadSessionSchema, setAgentSetupChecklistSchema, submitAgentSetupDiscordBotSchema, submitAgentSetupGitHubAppSchema, submitAgentSetupOAuthClientSchema, updateAgentSetupItemSchema, finishAgentSetupSchema } from "@paperclipai/shared";
 import {
   agentIdentityPolicySchema,
   BatchCreateIssuesSchema,
@@ -19,12 +19,12 @@ import {
   writableKvLabelsRecordSchema,
 } from "@paperclipai/shared";
 import { catalogTeamInstallSchema, catalogTeamPreviewSchema, updateWorkspacePreferenceSchema, issueDocumentBatchQuerySchema } from "@paperclipai/shared";
-import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestationSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
+import { MUSE_ASSET_VERSION, MUSE_TASK_ACCESS_ASSET_VERSION, musePairingInputSchema, museStopBoundarySchema, museDetectorCleanupAttestationSchema, musePickupTargetSchema, musePickupSchema, museReconcileReadsSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
 import { createDuetInvitationSchema, pairDuetBindingSchema, revokeDuetBindingSchema } from "@paperclipai/shared";
 import { slackTestMessageSchema, slackTestMessageResultSchema, slackManagerAuthorizationSchema, slackSetupOptionsSchema, slackManagedProvisionSchema, slackManagedResultSchema, slackRegistrationSchema, slackSetupActionSchema, slackInstallAuthorizationSchema, slackRegistrationStateSchema, slackAppConfigurationSchema, slackAvatarStateSchema, slackAccountStateSchema } from "@paperclipai/shared";
 import { experimentalApiMetadata } from "./experimental-api-metadata.js";
 import { pullRequestWorkProductsQuerySchema } from "./pull-request-work-product-query.js";
-import { LINK_PREVIEW_BATCH_LIMIT, ATTENTION_SOURCE_KINDS } from "@paperclipai/shared";
+import { AGENT_LIFECYCLE_STATES, LINK_PREVIEW_BATCH_LIMIT, ATTENTION_SOURCE_KINDS } from "@paperclipai/shared";
 import {
   experimentalApiDocs,
   experimentalApiPaths,
@@ -84,6 +84,8 @@ import {
   slackToolCallSchema,
   slackSearchConfigSchema,
   microsoftTeamsToolCallSchema,
+  discordToolCallSchema,
+  telegramToolCallSchema,
   // Agent
   submitAgentCommentarySchema,
   sendChatMessageSchema,
@@ -358,6 +360,10 @@ import {
   finalizeOAuthAccessSchema,
   finishToolAppSchema,
   reconnectToolAppSchema,
+  gitHubToolsetSelectionSchema,
+  githubAdvisoryAccessSchema,
+  githubAdvisoryGrantSchema,
+  TOOL_CATALOG_ENTRY_STATUSES,
   startToolOAuthSchema,
   completeToolOAuthCodeSchema,
   updateToolConnectionSchema,
@@ -564,6 +570,7 @@ function zodToOpenApiSchema(schema: z.ZodTypeAny): JsonSchema {
   }
 
   if (typeName === "boolean") return { type: "boolean" };
+  if (typeName === "null") return { type: "string", nullable: true, enum: [null] };
   if (typeName === "date") return { type: "string", format: "date-time" };
   if (typeName === "any" || typeName === "unknown") return {};
 
@@ -1467,6 +1474,7 @@ const AGENT_SETUP_TOKEN_OPERATIONS = new Set([
   "POST /api/agent-setup-progress/{id}/finish",
   "POST /api/agent-setup-progress/{id}/oauth-client",
   "POST /api/agent-setup-progress/{id}/github-app",
+  "POST /api/agent-setup-progress/{id}/discord-bot",
 ]);
 
 const PUBLIC_OPERATIONS = new Set([
@@ -1548,6 +1556,8 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/agent-setup-progress/{id}",
   "GET /api/agent-setup-progress/{id}/oauth-client",
   "GET /api/agent-setup-progress/{id}/github-app",
+  "GET /api/agent-setup-progress/{id}/discord-bot",
+  "DELETE /api/agent-setup-progress/{id}/discord-bot",
   "POST /api/companies/{companyId}/chats/{agentRef}/onboarding",
   "POST /api/companies/{companyId}/chats/{agentRef}/onboarding/greeting",
   "PATCH /api/agents/{id}/permission-grants",
@@ -1698,6 +1708,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "POST /api/companies/{companyId}/tools/stdio-templates",
   "POST /api/companies/{companyId}/tools/stdio-templates/{templateId}/disable",
   "POST /api/companies/{companyId}/tools/mcp/import-json",
+  "PUT /api/tool-connections/{connectionId}/catalog/{catalogEntryId}/github-advisory-access",
   "POST /api/tool-gateway/action-requests/{id}/approve",
   "POST /api/tool-gateway/action-requests/{id}/decline",
   "POST /api/companies/{companyId}/email/deliveries/{publicationId}/resolve",
@@ -1849,7 +1860,7 @@ function resolveOperationAuthLevel(
   if (path === "/api/companies/{companyId}/duet-invitations"
       || path === "/api/companies/{companyId}/agents/{agentId}/duet-binding") return "board";
   if (path === "/api/companies/{companyId}/muse-invitations"
-      || /^\/api\/companies\/\{companyId\}\/agents\/\{agentId\}\/muse-binding(?:\/(?:verify|revoke|attest-stop|attest-detector-cleanup|qualification))?$/.test(path)) return "board";
+      || /^\/api\/companies\/\{companyId\}\/agents\/\{agentId\}\/muse-binding(?:\/(?:verify|revoke|pickup|attest-stop|attest-detector-cleanup|reconcile-reads|qualification))?$/.test(path)) return "board";
   if (path === "/api/companies/{companyId}/grok-invitations"
       || /^\/api\/companies\/\{companyId\}\/agents\/\{agentId\}\/grok-binding(?:\/(?:routine|verify|retry|stop|recover))?$/.test(path)) return "board";
   if (PUBLIC_OPERATIONS.has(key)) return "public";
@@ -1860,7 +1871,7 @@ function resolveOperationAuthLevel(
   if (key === "GET /api/agents/me/mcp-skills/{skillId}/files") return "agent_heartbeat";
   // Agents may read their own commentary, or all of it with commentary:view; the routes enforce that.
   if (method.toUpperCase() === "GET" && path.startsWith("/api/companies/{companyId}/agent-commentary")) return "authenticated";
-  if (key === "POST /api/mcp/project-tools" || key === "POST /api/companies/{companyId}/slack/tasks/{issueId}/tools" || key === "POST /api/companies/{companyId}/microsoft-teams/tasks/{issueId}/tools") return "agent_run";
+  if (key === "POST /api/mcp/project-tools" || key === "POST /api/companies/{companyId}/slack/tasks/{issueId}/tools" || key === "POST /api/companies/{companyId}/microsoft-teams/tasks/{issueId}/tools" || key === "POST /api/companies/{companyId}/telegram/tasks/{issueId}/tools") return "agent_run";
   if (RUNTIME_TOOLS_OPERATIONS.has(key)) return "runtime_tools";
   if (INSTANCE_ADMIN_OPERATIONS.has(key)) return "instance_admin";
   if (
@@ -1966,7 +1977,7 @@ function applyDocumentFixups(document: any): any {
                 ? { actor: "board_or_agent" }
                 : { actor: "public" };
 
-      if (isVoiceSessionOperation(path)) {
+      if (isVoiceSessionOperation(path) || path === `${museBindingPath}/pickup` || path === `${museBindingPath}/reconcile-reads`) {
         operation.security = [{[BOARD_SESSION_AUTH_SCHEME]: []}];
         operation["x-paperclip-authorization"] = {actor: "board", sessionBound: true};
       }
@@ -2782,6 +2793,29 @@ for (const [method, path, summary, body] of [
   });
 }
 
+for (const [method, path, summary, body] of [
+  ["get", "/api/companies/{companyId}/discord/endpoints/{endpointId}/capabilities", "Inspect Discord bot capabilities and channel permissions", undefined],
+  ["post", "/api/companies/{companyId}/discord/tasks/{issueId}/tools", "Execute a task-bound Discord bot tool", discordToolCallSchema],
+] as const) {
+  registry.registerPath({ method, path, tags: ["chat-channels"], summary,
+    description: "Discord task tools. Current company, endpoint, linked Discord requester, live guild/channel permissions, private-source taint boundary, and action permissions are revalidated on every call. Bot credentials remain server-side.",
+    request: { params: z.object(Object.fromEntries([...path.matchAll(/\{([^}]+)\}/g)].map(match => [match[1], z.string().uuid()]))), ...(body ? { body: jsonBody(body) } : {}) },
+    responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+  });
+}
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/telegram/tasks/{issueId}/tools",
+  tags: ["chat-channels"],
+  summary: "Execute a task-bound Telegram bot tool",
+  description: "Task-bound Telegram bot tools. Current company, endpoint, linked Telegram requester, task/run authority, private-source taint, and action permissions are revalidated on every call. Bot tokens remain server-side.",
+  request: {
+    params: z.object({ companyId: z.string().uuid(), issueId: z.string().uuid() }),
+    body: jsonBody(telegramToolCallSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+});
+
 // ─── Chat Channels ─────────────────────────────────────────────────────────
 
 registry.registerPath({
@@ -3088,6 +3122,26 @@ registry.registerPath({
   responses: { 200: r.ok(slackTestMessageResultSchema), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable, 429: { description: "Wait before sending another test message" } },
 });
 
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:test",
+  method: "post", path: "/api/chat-endpoints/{endpointId}/telegram/test-message", tags: ["chat-channels"],
+  summary: "Send a one-off test DM to the caller's linked Telegram account",
+  description: "Requires a signed-in connection manager with an active linked Telegram account and direct messages enabled. Idempotent per requestId and rate-limited.",
+  request: { params: z.object({ endpointId: z.string().uuid() }), body: jsonBody(z.object({ requestId: z.string().uuid() }).strict()) },
+  responses: { 200: r.ok(z.object({ status: z.literal("sent"), telegramUrl: z.string().nullable().optional() })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable, 429: { description: "Wait before sending another test message" } },
+});
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post", path: "/api/chat-endpoints/{endpointId}/telegram/sync-avatar", tags: ["chat-channels"],
+  summary: "Upload the assigned agent's avatar to Telegram via setMyProfilePhoto",
+  description: "Renders the assigned agent's 512x512 PNG avatar and uploads it to the connected Telegram bot, persisting avatarSyncedAt.",
+  request: { params: z.object({ endpointId: z.string().uuid() }) },
+  responses: { 200: r.ok(z.object({ avatarSyncedAt: z.string() })), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
+});
+
 for (const action of ["registration", "install", "resume"] as const) {
   registry.registerPath({
     method: "post", path: `/api/chat-endpoints/{endpointId}/slack/${action}`, "x-paperclip-transport": "rest", "x-paperclip-connection-management": "connections:configure", tags: ["chat-channels"],
@@ -3182,6 +3236,68 @@ registry.registerPath({
     403: r.forbidden,
     404: r.notFound,
     409: r.conflict,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post",
+  path: "/api/chat-endpoints/{endpointId}/discord/channels/refresh",
+  tags: ["chat-channels"],
+  summary: "Re-discover permission-verified Discord channels for an endpoint",
+  description:
+    "Requires connection-management access for the endpoint's company. Queries Discord for the bot's accessible text channels in the configured server, reconciles the saved resource list, and returns the refreshed resources.",
+  request: { params: z.object({ endpointId: z.string().uuid() }) },
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post",
+  path: "/api/chat-endpoints/{endpointId}/discord/avatar",
+  tags: ["chat-channels"],
+  summary: "Sync the assigned agent avatar to the connected Discord bot user",
+  description:
+    "Requires connection-management access for the endpoint's company. Renders the assigned agent's 512x512 PNG avatar on Paperclip's dark background and uploads it to Discord via PATCH /users/@me.",
+  request: { params: z.object({ endpointId: z.string().uuid() }) },
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:read",
+  method: "get",
+  path: "/api/chat-endpoints/{endpointId}/discord/avatar.png",
+  tags: ["chat-channels"],
+  summary: "Download the assigned agent's 512x512 Discord bot avatar PNG",
+  description:
+    "Requires connection-management access for the endpoint's company. Renders the assigned agent's avatar as an opaque 512x512 PNG on Paperclip's #171717 dark background for Discord bot icon upload.",
+  request: { params: z.object({ endpointId: z.string().uuid() }) },
+  responses: {
+    200: {
+      description: "Downloadable 512x512 PNG avatar image",
+      content: { "image/png": { schema: z.string() } },
+    },
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
     422: r.unprocessable,
   },
 });
@@ -3989,9 +4105,12 @@ const createAgentSecretProposalSchema = z
     z.object({
       kind: z.literal("secret"),
       name: z.string().min(1),
+      key: z.string().min(1).optional(),
       description: z.string().optional().nullable(),
       value: z.string().min(1),
       justification: z.string().min(1),
+      grantSelfAccess: z.boolean().optional(),
+      envVarName: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).max(200).optional(),
     }),
     z.object({
       kind: z.literal("binding"),
@@ -4004,6 +4123,13 @@ const createAgentSecretProposalSchema = z
     }),
   ])
   .superRefine((value, ctx) => {
+    if (value.kind === "secret" && value.grantSelfAccess === false && value.envVarName) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["envVarName"],
+        message: "envVarName cannot be provided when grantSelfAccess is false",
+      });
+    }
     if (
       value.kind === "binding" &&
       [value.secretId, value.sourceConfigPath, value.secretProposalId].filter(
@@ -4037,7 +4163,7 @@ registry.registerPath({
   tags: ["secrets"],
   summary: "Bind an existing company secret to an agent's environment variable, or propose a new company secret, for approval",
   description:
-    "This is how an agent gives itself or an agent in its reporting line (targetAgentId) access to a company secret: send kind \"binding\" with the secret's id from the secrets catalog and the agent configuration path (configPath, e.g. env.DEPLOY_API_KEY). Agents cannot PATCH agent configuration with secret refs; an authorized user approves the proposal, which applies the binding. Send kind \"secret\" to propose storing a new value.",
+    "This is how an agent gives itself or an agent in its reporting line (targetAgentId) access to a company secret: send kind \"binding\" with the secret's id from the secrets catalog and the agent configuration path (configPath, e.g. env.DEPLOY_API_KEY). Agents cannot PATCH agent configuration with secret refs; an authorized user approves the proposal, which applies the binding. Send kind \"secret\" to propose storing a new value; optionally pass grantSelfAccess: true (and optional envVarName) to also grant the proposing agent itself access as an environment variable in the same single approval (self-only; other agents are rejected).",
   request: { body: jsonBody(createAgentSecretProposalSchema) },
   responses: {
     201: r.ok(),
@@ -5088,7 +5214,13 @@ registry.registerPath({
   path: "/api/issues/{id}",
   tags: ["issues"],
   summary: "Get an issue",
-  request: { params: z.object({ id: z.string() }), query: z.object({ view: z.literal("core").optional().describe("Task fields with saved document and work-product cards, without recovery or related-task enrichment and without provider refresh.") }) },
+  request: {
+    params: z.object({ id: z.string() }),
+    query: z.object({
+      view: z.literal("core").optional().describe("Task fields with saved document and work-product cards, without recovery or related-task enrichment and without provider refresh."),
+      includeCommentCount: z.enum(["true", "false"]).optional().describe("Set to true to include commentCount, the total number of posted task comments excluding deleted comments."),
+    }),
+  },
   responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
 });
 
@@ -6129,7 +6261,7 @@ registry.registerPath({
   tags: ["projects"],
   summary: "List project tasks with server-computed chat sidebar groups",
   description:
-    "Requires a signed-in user with project and issue read access. Returns a cursor-paginated ProjectChatTaskPage of non-hidden, non-conversation tasks in the project ordered by most recently updated, with canonical server-computed task groups (pending questions, blockers, runs, retries, monitors, subtasks). Supports cursor, limit (1-100, default 50), and q search across title and identifier.",
+    "Requires a signed-in user with project and issue read access. Returns a cursor-paginated ProjectChatTaskPage of non-hidden, non-conversation tasks ordered by most recently updated: the tasks in the project, and the tasks elsewhere that a chat in this project started, reopened or sent work to (otherProjectName names their project), with canonical server-computed task groups (pending questions, blockers, runs, retries, monitors, subtasks). Supports cursor, limit (1-100, default 50), and q search across title and identifier.",
   request: {
     params: z.object({ id: z.string() }),
     query: z.object({
@@ -8194,7 +8326,7 @@ registerCurrentRoute({
   method: "put",
   path: "/api/companies/{companyId}/workspace-preferences/me",
   tags: ["workspace-preferences"],
-  summary: "Update your personal workspace or time zone; active company membership provides audit context",
+  summary: "Update your personal workspace, time zone or send shortcut; active company membership provides audit context",
   body: updateWorkspacePreferenceSchema,
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
@@ -10790,6 +10922,8 @@ const agentSetupProgressDoc = z.object({
   id: z.string().uuid(), companyId: z.string().uuid(), purpose: z.string(), subjectId: z.string().nullable(),
   status: z.enum(["waiting", "in_progress", "done", "failed"]), items: z.array(agentSetupItem), summary: z.string().nullable(),
   hasOAuthClient: z.boolean().optional(),
+  hasGitHubApp: z.boolean().optional(),
+  hasDiscordBot: z.boolean().optional(),
   expiresAt: z.string().datetime(), createdAt: z.string().datetime(), updatedAt: z.string().datetime(),
 }).strict();
 const agentSetupProgressId = z.object({ id: z.string().uuid() });
@@ -10805,7 +10939,18 @@ registry.registerPath({
   description: "Users only. For aws_connection, subjectId must be a connection of this company that the caller may configure. Creates an empty checklist and returns it with a bearer token (shown once; only its hash is kept) and the URLs the agent uses to set the checklist, update items and finish. The token works for six hours and can only write to this checklist.",
   request: { params: z.object({ companyId: z.string().uuid() }), body: { content: { "application/json": { schema: createAgentSetupProgressSchema } } } },
   responses: {
-    201: r.ok(z.object({ progress: agentSetupProgressDoc, token: z.string(), urls: z.object({ checklist: z.string().url(), item: z.string(), finish: z.string().url(), oauthClient: z.string().url().optional() }).strict() }).strict()),
+    201: r.ok(z.object({
+      progress: agentSetupProgressDoc,
+      token: z.string(),
+      urls: z.object({
+        checklist: z.string().url(),
+        item: z.string(),
+        finish: z.string().url(),
+        oauthClient: z.string().url().optional(),
+        githubApp: z.string().url().optional(),
+        discordBot: z.string().url().optional(),
+      }).strict(),
+    }).strict()),
     400: r.badRequest, 401: r.unauthorized, 403: r.forbidden,
   },
 });
@@ -10845,7 +10990,7 @@ registry.registerPath({
 registry.registerPath({
   method: "post", path: "/api/agent-setup-progress/{id}/oauth-client", tags: ["agent-setup-progress"],
   summary: "Submit OAuth client credentials from the setup agent",
-  description: "Called by the person's own agent with Authorization: Bearer <token> for google_oauth_connection setups. Encrypts and stores the OAuth Client ID and optional Client secret without exposing them in progress responses.",
+  description: "Called by the person's own agent with Authorization: Bearer <token> for google_oauth_connection or oauth_connection setups. Encrypts and stores the OAuth Client ID and optional Client secret without exposing them in progress responses.",
   request: { params: agentSetupProgressId, body: { content: { "application/json": { schema: submitAgentSetupOAuthClientSchema } } } },
   responses: { 200: r.ok(agentSetupProgressDoc), ...agentSetupAgentErrors },
 });
@@ -10853,7 +10998,7 @@ registry.registerPath({
 registry.registerPath({
   method: "get", path: "/api/agent-setup-progress/{id}/oauth-client", tags: ["agent-setup-progress"],
   summary: "Read submitted OAuth client credentials for a setup checklist",
-  description: "Users only, for the person who started the google_oauth_connection setup; anyone else gets 404. Returns the decrypted OAuth Client ID and optional Client secret with Cache-Control: no-store.",
+  description: "Users only, for the person who started the google_oauth_connection or oauth_connection setup; anyone else gets 404. Returns the decrypted OAuth Client ID and optional Client secret with Cache-Control: no-store.",
   request: { params: agentSetupProgressId },
   responses: {
     200: r.ok(z.object({ clientId: z.string(), clientSecret: z.string().nullable() }).strict()),
@@ -10876,6 +11021,36 @@ registry.registerPath({
   request: { params: agentSetupProgressId },
   responses: {
     200: r.ok(z.object({ appId: z.string(), installationId: z.string().nullable(), privateKey: z.string() }).strict()),
+    401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "post", path: "/api/agent-setup-progress/{id}/discord-bot", tags: ["agent-setup-progress"],
+  summary: "Submit Discord bot credentials from the setup agent",
+  description: "Called by the person's own agent with Authorization: Bearer <token> for discord_bot_connection setups. Encrypts and stores the Application ID, Server ID, and Bot Token without exposing bot tokens in progress responses.",
+  request: { params: agentSetupProgressId, body: { content: { "application/json": { schema: submitAgentSetupDiscordBotSchema } } } },
+  responses: { 200: r.ok(agentSetupProgressDoc), ...agentSetupAgentErrors },
+});
+
+registry.registerPath({
+  method: "get", path: "/api/agent-setup-progress/{id}/discord-bot", tags: ["agent-setup-progress"],
+  summary: "Read submitted Discord bot credentials for a setup checklist",
+  description: "Users only, for the person who started the discord_bot_connection setup; anyone else gets 404. Returns the decrypted Application ID, Server ID, and Bot Token with Cache-Control: no-store.",
+  request: { params: agentSetupProgressId },
+  responses: {
+    200: r.ok(z.object({ applicationId: z.string(), guildId: z.string(), botToken: z.string() }).strict()),
+    401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "delete", path: "/api/agent-setup-progress/{id}/discord-bot", tags: ["agent-setup-progress"],
+  summary: "Clear consumed Discord bot credentials from a setup checklist",
+  description: "Users only, for the person who started the discord_bot_connection setup; anyone else gets 404. Deletes the temporary encrypted Discord bot credentials once the connection has saved them.",
+  request: { params: agentSetupProgressId },
+  responses: {
+    200: r.ok(z.object({ ok: z.boolean() }).strict()),
     401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
   },
 });
@@ -14443,12 +14618,76 @@ registerCurrentRoute({
 
 registerCurrentRoute({
   "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "patch",
+  path: "/api/tool-connections/{connectionId}/github-toolsets",
+  tags: ["tool-access"],
+  summary: "Save the toolsets for an existing GitHub connection and discover actions",
+  description: "Requires an active built-in GitHub connection. Basic and All use an empty additionalToolsets array. Custom adds at least one toolset to Basic. Newly discovered actions require review before use.",
+  body: gitHubToolsetSelectionSchema,
+  responses: {
+    200: r.ok(z.object({
+      connection: z.object({
+        id: z.string().uuid(),
+        config: z.object({ githubToolsets: gitHubToolsetSelectionSchema }),
+      }),
+      catalog: z.array(z.object({
+        id: z.string().uuid(),
+        toolName: z.string(),
+        status: z.enum(TOOL_CATALOG_ENTRY_STATUSES),
+      })),
+      discoveredCount: z.number().int().nonnegative(),
+      quarantinedCount: z.number().int().nonnegative(),
+    })),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
   "x-paperclip-connection-management": "connections:read",
   method: "get",
   path: "/api/tool-connections/{connectionId}/catalog",
   tags: ["tool-access"],
   summary: "List a tool connection catalog",
   description: QUARANTINED_ACTION_REVIEW,
+});
+
+const githubAdvisoryAccessResponse = r.ok(z.object({ grant: githubAdvisoryGrantSchema.nullable() }));
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:profiles",
+  method: "get",
+  path: "/api/tool-connections/{connectionId}/catalog/{catalogEntryId}/github-advisory-access",
+  tags: ["tool-access"],
+  summary: "Read the GitHub repository security advisory grant",
+  description: "Returns the current agent and owner/repo scope, or a null grant when the action is Off.",
+  responses: { 200: githubAdvisoryAccessResponse, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  method: "put",
+  path: "/api/tool-connections/{connectionId}/catalog/{catalogEntryId}/github-advisory-access",
+  tags: ["tool-access"],
+  summary: "Set or clear the GitHub repository security advisory grant",
+  description: "A board user with connection management access can grant one assigned agent read access to one owner/repo. Off clears the grant and uses null for agentId and repository.",
+  body: githubAdvisoryAccessSchema,
+  responses: {
+    200: githubAdvisoryAccessResponse,
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    422: r.unprocessable,
+  },
 });
 
 registerCurrentRoute({
@@ -15168,16 +15407,26 @@ registerCurrentRoute({
   responses: { 200: r.ok(), ...museManagementErrors },
 });
 registerCurrentRoute({
+  method: "get", path: `${museBindingPath}/pickup`, tags: ["agents"],
+  summary: "Check if the signed-in Muse owner can offer this queued task or direct message",
+  query: musePickupTargetSchema, responses: { 200: r.ok(), ...museManagementErrors },
+});
+registerCurrentRoute({
+  method: "post", path: `${museBindingPath}/pickup`, tags: ["agents"],
+  summary: "Submit one confirmed task or direct message for a Muse offer without accepting it",
+  body: musePickupSchema, responses: { 200: r.ok(), ...museManagementErrors },
+});
+registerCurrentRoute({
   method: "get", path: museBindingPath, tags: ["agents"],
   summary: "Read personal Muse connection, receiver, verified reply, and stop health",
   responses: { 200: r.ok(), ...museManagementErrors },
 });
 registerCurrentRoute({
   method: "post", path: museBindingPath, tags: ["agents"],
-  summary: "Create a short-lived single-use personal Muse pairing ticket",
-  body: z.object({ replaceBindingId: z.uuid().optional(), expectedRevision: z.number().int().positive().optional() }).strict(),
+  summary: "Create a single-use Muse pairing ticket. Fresh v11 tests require the configured owner’s board session.",
+  body: musePairingInputSchema,
   responses: { 201: r.ok(z.object({ bindingId: z.uuid(), generation: z.number().int().positive(), revision: z.number().int().positive(),
-    ticket: z.string(), expiresAt: z.string().datetime(), setupInstruction: z.string(), assetVersion: z.literal(MUSE_ASSET_VERSION) })), ...museManagementErrors },
+    ticket: z.string(), expiresAt: z.string().datetime(), setupInstruction: z.string(), assetVersion: z.literal([MUSE_ASSET_VERSION, MUSE_TASK_ACCESS_ASSET_VERSION]) })), ...museManagementErrors },
 });
 registerCurrentRoute({
   method: "post", path: `${museBindingPath}/verify`, tags: ["agents"],
@@ -15201,6 +15450,12 @@ registerCurrentRoute({
   responses: { 200: r.ok(), ...museManagementErrors },
 });
 registerCurrentRoute({
+  method: "post", path: `${museBindingPath}/reconcile-reads`, tags: ["agents"],
+  summary: "Close a company owner's review of pending native reads after a Muse Stop attestation",
+  body: museReconcileReadsSchema,
+  responses: { 204: { description: "Review closed. Eligible queued work can start. Read results remain unknown." }, ...museManagementErrors },
+});
+registerCurrentRoute({
   method: "post", path: `${museBindingPath}/qualification`, tags: ["agents"],
   summary: "Begin a bounded 24-hour personal Muse qualification with an immutable deadline",
   body: museQualificationIdentitySchema.extend({ generation: z.number().int().positive(), expectedRevision: z.number().int().positive() }).strict(),
@@ -15221,8 +15476,17 @@ const dotInvitationResponseSchema = z.object({
   agent: z.object({ id: z.string().uuid(), name: z.string(), status: z.string() }),
   approvalId: z.string().uuid().nullable(),
   binding: z.object({
-    id: z.string().uuid(), status: z.string(), connected: z.boolean(),
+    id: z.string().uuid(), companyId: z.string().uuid().optional(), agentId: z.string().uuid().optional(),
+    generation: z.number().int().positive().optional(), status: z.string(), connected: z.boolean(),
     subscriptionVerified: z.boolean(), subscriptionExpired: z.boolean().optional(), hasPendingChallenge: z.boolean(),
+    pairingOperatorId: z.string().optional(),
+    setupVerification: z.enum(["available", "operator_required", "reconnect"]).optional(),
+    subscriptionExpiresInMs: z.number().int().positive().nullable().optional(),
+    assignment: z.object({ status: z.string(), attentionRequired: z.boolean() }).nullable().optional(),
+    chatOperatorId: z.string().optional(),
+    subscriptionRenewalOperatorId: z.string().optional(),
+    pickupOffer: z.object({ assignmentId: z.string().uuid(), runId: z.string().uuid(),
+      operatorId: z.string(), expiresInMs: z.number().int().positive() }).optional(),
     pairingExpiresAt: z.string().datetime().nullable(), challengeExpiresAt: z.string().datetime().nullable(),
   }).nullable(),
 });
@@ -15241,7 +15505,11 @@ registerCurrentRoute({
 registerCurrentRoute({
   method: "get", path: "/api/companies/{companyId}/agents/{agentId}/dot-binding", tags: ["agents"],
   summary: "Read the experimental Dot agent connection and event readiness",
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+  responses: { 200: r.ok(z.object({
+    enabled: z.boolean(), resourceUrl: z.string().nullable(), agentStatus: z.string(),
+    agentLifecycleState: z.enum(AGENT_LIFECYCLE_STATES), canConfigureConnection: z.boolean(),
+    binding: dotInvitationResponseSchema.shape.binding,
+  })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 registerCurrentRoute({
   method: "post", path: "/api/companies/{companyId}/agents/{agentId}/dot-binding", tags: ["agents"],
@@ -15259,8 +15527,10 @@ registerCurrentRoute({
 registerCurrentRoute({
   method: "delete", path: "/api/companies/{companyId}/agents/{agentId}/dot-binding", tags: ["agents"],
   summary: "Revoke a Dot connection and fence its active Paperclip assignments",
+  description: "Supply expectedBindingId to revoke only the displayed binding. A missing or different binding returns 409. Omit the parameter to revoke the current binding.",
+  query: z.object({ expectedBindingId: z.string().uuid().optional() }),
   responses: { 204: { description: "Dot connection revoked; external stop is unconfirmed" },
-    400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+    400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });
 
 registerCurrentRoute({
@@ -15277,7 +15547,16 @@ registerCurrentRoute({
 registerCurrentRoute({
   method: "get", path: "/api/companies/{companyId}/agents/{agentId}/duet-binding", tags: ["agents"],
   summary: "Check Claude connector authorization and confirmed tool access",
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+  description: "Only the operator who started a pending setup can replace its code. The binding includes pairingOperatorId only for that operator with configuration access.",
+  responses: { 200: r.ok(z.object({
+    enabled: z.boolean(), resourceUrl: z.string().nullable(), agentStatus: z.string(),
+    agentLifecycleState: z.enum(AGENT_LIFECYCLE_STATES), canConfigureConnection: z.boolean(), canManageBinding: z.boolean(),
+    binding: dotInvitationResponseSchema.shape.binding.unwrap().pick({
+      id: true, companyId: true, agentId: true, generation: true, status: true, connected: true,
+      subscriptionVerified: true, assignment: true, hasPendingChallenge: true,
+      pairingOperatorId: true, pairingExpiresAt: true, challengeExpiresAt: true,
+    }).extend({ providerKind: z.literal("claude_duet"), wakeVerified: z.literal(false) }).nullable(),
+  })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 registerCurrentRoute({
   method: "post", path: "/api/companies/{companyId}/agents/{agentId}/duet-binding", tags: ["agents"],
@@ -15527,7 +15806,11 @@ registerCurrentRoute({
   tags: ["tool-gateway"],
   summary: "Approve a deferred tool gateway action request",
   query: toolGatewayCompanyQuerySchema,
-  body: z.object({ companyId: z.string().optional() }),
+  body: z.object({
+    companyId: z.string().optional(),
+    rememberAction: z.boolean().optional(),
+    deferExecution: z.boolean().optional(),
+  }),
 });
 
 registerCurrentRoute({
@@ -15536,7 +15819,11 @@ registerCurrentRoute({
   tags: ["tool-gateway"],
   summary: "Decline a deferred tool gateway action request",
   query: toolGatewayCompanyQuerySchema,
-  body: z.object({ companyId: z.string().optional() }),
+  body: z.object({
+    companyId: z.string().optional(),
+    reason: z.string().max(4000).optional(),
+    deferExecution: z.boolean().optional(),
+  }),
 });
 
 registerCurrentRoute({

@@ -48,6 +48,7 @@ export function hasConnectorFlagDiff(
     before.enablePublicMcp !== after.enablePublicMcp
     || before.enableChatConnectors !== after.enableChatConnectors
     || before.enableMicrosoftTeamsBot !== after.enableMicrosoftTeamsBot
+    || before.enableTelegramBot !== after.enableTelegramBot
   );
 }
 

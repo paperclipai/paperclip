@@ -12,6 +12,18 @@ import { GOALS_INTERVIEW_DIRECTIVE, ONBOARDING_CAPABILITIES_DIRECTIVE, ONBOARDIN
 export const NATIVE_PLAN_REVIEW_DIRECTIVE =
   "Paperclip asks the user to approve the plan once it is saved as this task's Plan document (key \"plan\"), so do not open your own approval or confirmation card for it.";
 
+export function renderPaperclipChatModeDirective(companyPrefix: string | null, mode: string,
+  { grokChatOffer, compactReference }: { grokChatOffer?: "full" | "compact"; compactReference?: string } = {},
+) {
+  const { text, reference } = renderAgentChatDirective(companyPrefix);
+  const directive = grokChatOffer === "compact"
+    ? "Answer a clear self-contained chat request directly. If you need an app, tool, change, handoff, approval, question card, or deliverable, read the full assignment after acceptance before proceeding. Follow existing authority and approval rules. Keep this chat's task separate from delegated work."
+    : grokChatOffer === "full"
+      ? text.replace("a PAPERCLIP_API_KEY set in that terminal", "a value for `PAPERCLIP_API_KEY` in that terminal")
+      : compactReference === undefined ? text : compactReference + text.slice(reference.length);
+  return ["Chat mode directive:", directive, `Current composer mode: ${mode}.`].join("\n");
+}
+
 export function buildPaperclipTaskMarkdown(input: {
   companyPrefix?: string | null;
   onboardingChat?: boolean;
@@ -284,7 +296,8 @@ export function buildPaperclipTaskMarkdown(input: {
         "",
         "Task clarification directive:",
         "A task may begin with only a description. Inspect the available task description, plan, conversation, prior answers, and relevant references before asking for more context. If the outcome and success criteria are clear enough to act, proceed without a setup checklist or ritual questions. Do not invent material user intent or success criteria that the available context does not establish.",
-        'When a missing decision materially changes the outcome, scope, or what counts as success, ask one focused question at a time in this task using request_human_input with interactionKind: "questions", payload.questions, continuationPolicy: "wake_assignee", a concise title and prompt, and a stable idempotencyKey (omit resolverPolicy). This creates an ask_user_questions card here; do not send the user to a separate chat or create a replacement task. Offer useful choices or a recommended default when appropriate, while letting the user supply their own answer.',
+        'When a missing decision materially changes the outcome, scope, or what counts as success, ask one focused question at a time in this task using request_human_input with interactionKind: "questions", payload.questionSet, continuationPolicy: "wake_assignee", a concise title and prompt, and a stable idempotencyKey (omit resolverPolicy). This creates an ask_user_questions card here; do not send the user to a separate chat or create a replacement task. Offer useful choices or a recommended default when appropriate, while letting the user supply their own answer.',
+        'Set payload.version to 1 and payload.questionSet.schema to "paperclip.question_set.v1". Put the question in payload.questionSet.questions. For a written answer, use answerMode: "text" with no options or customAnswer. For a choice, use answerMode: "single_select" or "multi_select" with options.',
         "Reuse an existing relevant pending question instead of creating another. Follow the task question guidance above for answered, historical, or dismissed requests. Continue independent work, but wait for the missing answer before dependent work; an unanswered question is not consent to your proposed default. When the answer arrives, incorporate it into this task and continue without asking for the same information again.",
       );
     }
@@ -327,12 +340,7 @@ export function buildPaperclipTaskMarkdown(input: {
       );
     }
     if (issue.conversationAgentId) {
-      const chatDirective = renderAgentChatDirective(companyPagePrefix).text;
-      lines.push("", "Chat mode directive:", compactGrokChatOffer
-        ? "Answer a clear self-contained chat request directly. If you need an app, tool, change, handoff, approval, question card, or deliverable, read the full assignment after acceptance before proceeding. Follow existing authority and approval rules. Keep this chat's task separate from delegated work."
-        : input.grokChatOffer === "full"
-          ? chatDirective.replace("a PAPERCLIP_API_KEY set in that terminal", "a value for `PAPERCLIP_API_KEY` in that terminal")
-          : chatDirective, `Current composer mode: ${issue.workMode ?? "standard"}.`);
+      lines.push("", renderPaperclipChatModeDirective(companyPagePrefix, issue.workMode ?? "standard", { grokChatOffer: input.grokChatOffer }));
       if (companyPagePrefix && !compactGrokChatOffer) {
         lines.push(`Company link prefix: ${companyPagePrefix}. Use it as is; no lookup is needed.`);
       }

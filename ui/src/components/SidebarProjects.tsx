@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { NavLink, useLocation } from "@/lib/router";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { FolderOpen, Lock, Loader2, LogOut, MoreHorizontal, Plus } from "lucide-react";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
@@ -35,6 +35,10 @@ import {
 import type { Project } from "@paperclipai/shared";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
+import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
+import { prefetchCanonicalProjectTasks } from "./CanonicalTasksView";
+
+const PROJECT_HOVER_PREFETCH_DELAY_MS = 65;
 
 type ProjectSidebarSlot = ReturnType<typeof usePluginSlots>["slots"][number];
 
@@ -49,6 +53,7 @@ type ProjectItemProps = {
   activeProjectRef: string | null;
   companyId: string | null;
   companyPrefix: string | null;
+  viewerUserId: string | null;
   isMobile: boolean;
   project: Project;
   projectSidebarSlots: ProjectSidebarSlot[];
@@ -103,6 +108,7 @@ function ProjectItem({
   activeProjectRef,
   companyId,
   companyPrefix,
+  viewerUserId,
   isMobile,
   project,
   projectSidebarSlots,
@@ -111,13 +117,37 @@ function ProjectItem({
   leaving = false,
   isDragging = false,
 }: ProjectItemProps) {
+  const queryClient = useQueryClient();
   const routeRef = projectRouteRef(project);
   const { summary: externalObjectsSummary } = useProjectExternalObjectSummary(project.id);
+  const prefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const cancelPrefetch = useCallback(() => {
+    if (prefetchTimerRef.current !== null) {
+      clearTimeout(prefetchTimerRef.current);
+      prefetchTimerRef.current = null;
+    }
+  }, []);
+
+  const schedulePrefetch = useCallback(() => {
+    cancelPrefetch();
+    if (!companyId) return;
+    prefetchTimerRef.current = setTimeout(() => {
+      prefetchTimerRef.current = null;
+      void prefetchCanonicalProjectTasks(queryClient, companyId, project.id, viewerUserId);
+    }, PROJECT_HOVER_PREFETCH_DELAY_MS);
+  }, [cancelPrefetch, companyId, project.id, queryClient, viewerUserId]);
+
+  useEffect(() => cancelPrefetch, [cancelPrefetch]);
 
   const link = (
     <NavLink
       to={`/projects/${routeRef}/issues`}
       state={SIDEBAR_SCROLL_RESET_STATE}
+      onPointerEnter={schedulePrefetch}
+      onPointerLeave={cancelPrefetch}
+      onFocus={schedulePrefetch}
+      onBlur={cancelPrefetch}
       onClick={(e) => {
         if (isDragging) {
           e.preventDefault();
@@ -245,6 +275,7 @@ export function SidebarProjects() {
     enabled: !!selectedCompanyId && chatChromeReady,
   });
 
+  const { userId: viewerUserId } = useResolvedViewerId();
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
   const sortModeStorageKey = useMemo(() => {
     if (!selectedCompanyId) return null;
@@ -341,6 +372,7 @@ export function SidebarProjects() {
       activeProjectRef={activeProjectRef}
       companyId={selectedCompanyId}
       companyPrefix={selectedCompany?.issuePrefix ?? null}
+      viewerUserId={viewerUserId}
       isMobile={isMobile}
       project={project}
       projectSidebarSlots={projectSidebarSlots}

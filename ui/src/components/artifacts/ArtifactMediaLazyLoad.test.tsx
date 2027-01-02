@@ -238,9 +238,15 @@ describe("Artifact media lazy loading and video viewport gating", () => {
       expect(video?.getAttribute("preload")).toBe("none");
 
       trigger(records[0]!, true);
-      expect(video?.getAttribute("src")).toBe("/api/attachments/vid-1/content");
-      expect(video?.getAttribute("preload")).toBe("none");
+      expect(video?.getAttribute("src")).toBe("/api/attachments/vid-1/content#t=0.1");
+      expect(video?.getAttribute("preload")).toBe("metadata");
+      expect(video?.getAttribute("data-frame-ready")).toBe("false");
       expect(records[0]?.disconnect).toHaveBeenCalled();
+
+      act(() => {
+        video!.dispatchEvent(new Event("loadeddata"));
+      });
+      expect(video?.getAttribute("data-frame-ready")).toBe("true");
 
       act(() => {
         root.render(<ArtifactPrint key="second" subject={subject} />);
@@ -266,12 +272,13 @@ describe("Artifact media lazy loading and video viewport gating", () => {
       });
 
       const video = container.querySelector("video");
-      expect(video?.getAttribute("src")).toBe("/api/attachments/vid-fallback/content");
-      expect(video?.getAttribute("preload")).toBe("none");
+      expect(video?.getAttribute("src")).toBe("/api/attachments/vid-fallback/content#t=0.1");
+      expect(video?.getAttribute("preload")).toBe("metadata");
     });
 
-    it("gates ArtifactRow video src/preload behind IntersectionObserver and disconnects on unmount", () => {
+    it("gates ArtifactRow video src/preload behind IntersectionObserver, reveals decoded frames with a subtle play overlay, and disconnects on unmount", () => {
       const { records, trigger } = installMockIntersectionObserver();
+      const onClick = vi.fn();
       const subject = testSubject({
         kind: "video",
         title: "clip.mp4",
@@ -280,20 +287,55 @@ describe("Artifact media lazy loading and video viewport gating", () => {
       });
 
       act(() => {
-        root.render(<ArtifactRow subject={subject} onClick={() => {}} />);
+        root.render(<ArtifactRow subject={subject} onClick={onClick} />);
       });
 
-      const video = container.querySelector("video");
+      const video = container.querySelector("video") as HTMLVideoElement | null;
+      const playOverlay = container.querySelector('[data-testid="artifact-row-play-overlay"]');
       expect(video).not.toBeNull();
       expect(video?.getAttribute("src")).toBeNull();
       expect(video?.getAttribute("preload")).toBe("none");
+      expect(video?.hasAttribute("autoplay")).toBe(false);
+      expect(video?.getAttribute("data-frame-ready")).toBe("false");
+      expect(playOverlay?.getAttribute("data-overlay-mode")).toBe("placeholder");
       expect(records).toHaveLength(1);
       expect(records[0]?.options?.rootMargin).toBe("200px");
 
       trigger(records[0]!, true);
-      expect(video?.getAttribute("src")).toBe("/api/attachments/vid-2/content");
-      expect(video?.getAttribute("preload")).toBe("none");
+      expect(video?.getAttribute("src")).toBe("/api/attachments/vid-2/content#t=0.1");
+      expect(video?.getAttribute("preload")).toBe("metadata");
       expect(records[0]?.disconnect).toHaveBeenCalled();
+
+      Object.defineProperty(video!, "duration", { configurable: true, value: 8 });
+      let currentTimeValue = 0;
+      const setCurrentTime = vi.fn((value: number) => {
+        currentTimeValue = value;
+      });
+      Object.defineProperty(video!, "currentTime", {
+        configurable: true,
+        get: () => currentTimeValue,
+        set: setCurrentTime,
+      });
+
+      act(() => {
+        video!.dispatchEvent(new Event("loadedmetadata"));
+      });
+      expect(setCurrentTime).toHaveBeenCalledWith(0.1);
+
+      act(() => {
+        video!.dispatchEvent(new Event("seeked"));
+      });
+      expect(video?.getAttribute("data-frame-ready")).toBe("true");
+      expect(video?.classList.contains("duration-(--motion-duration-fast)")).toBe(true);
+      const readyOverlay = container.querySelector<HTMLElement>('[data-testid="artifact-row-play-overlay"]');
+      expect(readyOverlay?.getAttribute("data-overlay-mode")).toBe("thumbnail");
+      expect(readyOverlay?.style.width).toBe("var(--artifact-row-play-overlay-size)");
+
+      // Clicking the row still opens the video gallery.
+      act(() => {
+        container.querySelector<HTMLButtonElement>('button[data-testid="artifact-v1-row-open"]')?.click();
+      });
+      expect(onClick).toHaveBeenCalledTimes(1);
 
       act(() => {
         root.render(<ArtifactRow key="second" subject={subject} onClick={() => {}} />);
@@ -303,6 +345,62 @@ describe("Artifact media lazy loading and video viewport gating", () => {
         root.unmount();
       });
       expect(records[1]?.disconnect).toHaveBeenCalled();
+    });
+
+    it("falls back cleanly to the play icon placeholder in ArtifactRow when video metadata fails to load", () => {
+      const { records, trigger } = installMockIntersectionObserver();
+      const onClick = vi.fn();
+      const subject = testSubject({
+        kind: "video",
+        title: "broken-codec.mp4",
+        contentType: "video/mp4",
+        videoUrl: "/api/attachments/vid-broken/content",
+      });
+
+      act(() => {
+        root.render(
+          <ArtifactRow
+            subject={subject}
+            onClick={onClick}
+            trailing={
+              <>
+                <a href="/api/attachments/vid-broken/content" target="_blank" rel="noreferrer" aria-label="Open raw broken-codec.mp4">
+                  Open
+                </a>
+                <a href="/api/attachments/vid-broken/content?download=1" download="broken-codec.mp4" aria-label="Download broken-codec.mp4">
+                  Download
+                </a>
+              </>
+            }
+          />,
+        );
+      });
+
+      trigger(records[0]!, true);
+      const video = container.querySelector("video");
+      expect(video).not.toBeNull();
+
+      act(() => {
+        video!.dispatchEvent(new Event("error"));
+      });
+
+      expect(container.querySelector("video")).toBeNull();
+      expect(container.querySelector('[data-video-fallback="true"]')).not.toBeNull();
+      const playOverlay = container.querySelector('[data-testid="artifact-row-play-overlay"]');
+      expect(playOverlay).not.toBeNull();
+      expect(playOverlay?.getAttribute("data-overlay-mode")).toBe("placeholder");
+
+      // Click and open/download actions remain intact after fallback.
+      act(() => {
+        container.querySelector<HTMLButtonElement>('button[data-testid="artifact-v1-row-open"]')?.click();
+      });
+      expect(onClick).toHaveBeenCalledTimes(1);
+      expect(container.querySelector('a[aria-label="Open raw broken-codec.mp4"]')?.getAttribute("href")).toBe(
+        "/api/attachments/vid-broken/content",
+      );
+      expect(container.querySelector('a[aria-label="Download broken-codec.mp4"]')?.getAttribute("href")).toBe(
+        "/api/attachments/vid-broken/content?download=1",
+      );
     });
 
     it("gates ArtifactCard VideoPreview src/preload and thumbnail seek behind IntersectionObserver", () => {
@@ -340,8 +438,8 @@ describe("Artifact media lazy loading and video viewport gating", () => {
       expect(setCurrentTime).not.toHaveBeenCalled();
 
       trigger(records[0]!, true);
-      expect(video?.getAttribute("src")).toBe("/api/attachments/vid-3/content");
-      expect(video?.getAttribute("preload")).toBe("none");
+      expect(video?.getAttribute("src")).toBe("/api/attachments/vid-3/content#t=0.1");
+      expect(video?.getAttribute("preload")).toBe("metadata");
       expect(records[0]?.disconnect).toHaveBeenCalled();
 
       act(() => {

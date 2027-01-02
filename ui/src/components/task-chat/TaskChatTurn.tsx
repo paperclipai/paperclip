@@ -13,7 +13,7 @@ import type {
   TaskChatTurnChildItem,
 } from "./task-chat-model";
 import { TaskChatStatusPill } from "./TaskChatStatusPill";
-import { TaskChatRunnerHeader, TaskChatRunnerReply } from "./TaskChatRunnerTurn";
+import { runnerTerminalLabel, TaskChatRunnerHeader, TaskChatRunnerReply } from "./TaskChatRunnerTurn";
 
 interface TaskChatTurnProps {
   item: TaskChatTurnItem;
@@ -33,6 +33,8 @@ interface TaskChatTurnProps {
    * stable right edge, outside the expandable fold.
    */
   leading?: ReactNode;
+  /** Emoji reactions rendered inline on the summary row so they never shift the turn vertically. */
+  reactions?: ReactNode;
   attachments?: IssueAttachment[];
 }
 
@@ -86,11 +88,13 @@ export function TaskChatTurn({
   reportedTasks,
   replyTo,
   leading,
+  reactions,
   attachments,
 }: TaskChatTurnProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
   const parentRow = !item.settled && item.liveStatus != null;
   if (item.standaloneHeader) {
+    const status = item.runStatus ?? (item.summary.failed ? "cancelled" : "succeeded");
     const continuation = Boolean(item.finalResponse?.fastReplyText);
     const completed = Boolean(item.finalResponse || item.hasSavedReply) && !item.summary.failed;
     const timeline = <TaskChatRunnerTimeline key={item.id} turnId={item.id} rows={item.items} completed={completed} keepText={item.continuedAfterSteering}
@@ -110,15 +114,12 @@ export function TaskChatTurn({
             agent={item.agent}
             reportedTasks={reportedTasks ?? item.finalResponse?.reportedTasks}
             replyTo={replyTo ?? item.finalResponse?.replyTo}
-            status={item.summary.failed ? "failed" : "succeeded"}
+            status={status}
             startedAtMs={null}
             statusContent={!item.historical && !item.runActive && <span className="min-w-0 truncate text-sm text-muted-foreground">
               {item.continuedAfterSteering && (completed ? "Continued after steering" : "Continued after steering · ")}
-              {completed ? null : item.summary.durationLabel
-                ? `${item.summary.failed ? "Stopped" : "Worked"} for ${item.summary.durationLabel}`
-                : item.summary.failed
-                  ? "Stopped"
-                  : "Worked"}
+              {!completed && runnerTerminalLabel(status)}
+              {!completed && item.summary.durationLabel && ` ${item.summary.failed ? "after" : "for"} ${item.summary.durationLabel}`}
             </span>}
           />
         </div> : null}
@@ -173,11 +174,10 @@ export function TaskChatTurn({
       onClick={() => setOpen((o) => !o)}
       aria-expanded={open}
       className={cn(
-        "group flex w-full items-center gap-2 px-1 text-muted-foreground transition-colors hover:text-foreground",
+        "group flex min-w-0 items-center gap-2 px-1 text-muted-foreground transition-colors hover:text-foreground",
         item.standaloneHeader
-          ? "border-b border-border/70 py-2 text-sm"
+          ? "w-full border-b border-border/70 py-2 text-sm"
           : "py-0.5 text-xs",
-        streamlined && "min-w-0",
       )}
       data-testid="task-chat-turn-summary"
     >
@@ -239,16 +239,20 @@ export function TaskChatTurn({
       data-testid="task-chat-turn"
       data-settled={item.settled ? "true" : "false"}
     >
-      {leading ? (
+      {showSettledHeader || leading || reactions ? (
         streamlined ? (
-          <div className="flex w-full items-center justify-between gap-2">
-            <div className="min-w-0">{header}</div>
-            <div className="shrink-0">{leading}</div>
+          <div className="flex min-h-7 w-full items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              {header ? <div className="min-w-0">{header}</div> : null}
+              {reactions}
+            </div>
+            {leading ? <div className="shrink-0">{leading}</div> : null}
           </div>
         ) : (
-          <div className="flex items-center gap-1">
-            {leading}
-            {header}
+          <div className="flex min-h-7 w-full items-center gap-1.5">
+            {leading ? <div className="shrink-0">{leading}</div> : null}
+            {header ? <div className="min-w-0">{header}</div> : null}
+            {reactions}
           </div>
         )
       ) : (

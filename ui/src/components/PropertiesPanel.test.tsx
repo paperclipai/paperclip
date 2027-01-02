@@ -107,7 +107,6 @@ describe("PropertiesPanel layout row fitting", () => {
     mockSandbox.enabled = false;
     mockInstanceSettingsApi.getExperimental.mockResolvedValue({
       enableStreamlinedUi: true,
-      enableClassicTaskInterface: false,
     });
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   });
@@ -127,6 +126,27 @@ describe("PropertiesPanel layout row fitting", () => {
     vi.clearAllMocks();
     vi.restoreAllMocks();
     document.documentElement.style.removeProperty("--sz-420px");
+  });
+
+  it("waits to maximize until the hidden page is shown", async () => {
+    const resized: Array<() => void> = [];
+    globalThis.ResizeObserver = class {
+      constructor(callback: () => void) { resized.push(callback); }
+      observe() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    let isShown = false;
+    Element.prototype.checkVisibility = () => isShown;
+    try {
+      mockPanelState.panelMaximizeRequested = true;
+      await renderPanel();
+      expect(mockClearPanelMaximizeRequest).not.toHaveBeenCalled();
+      isShown = true;
+      await act(async () => resized.forEach((notify) => notify()));
+      expect(mockClearPanelMaximizeRequest).toHaveBeenCalled();
+    } finally {
+      delete (Element.prototype as Partial<Element>).checkVisibility;
+    }
   });
 
   it("fits the pane to its layout row so it is never clipped at the right edge", async () => {

@@ -65,6 +65,37 @@ describe("agent dispatch passes", () => {
     expect(isAgentDispatchActive(agentId)).toBe(false);
   });
 
+  it("gives a waiting request its own pass without merging a competing selection", async () => {
+    const agentId = randomUUID();
+    const { stats, spec } = meter();
+    const first = gate();
+    const selected = gate();
+    const active = dispatchForAgent(agentId, spec(false, () => first.opened));
+    const a = dispatchForAgent(agentId, { ...spec(false, () => selected.opened), waitForIdleMs: 2_000 });
+    const b = dispatchForAgent(agentId, { ...spec(true, async () => undefined), waitForIdleMs: 2_000 });
+    first.open();
+    await active;
+    selected.open();
+    expect(await Promise.all([a, b])).toEqual([2, -1]);
+    expect(stats).toMatchObject({ peak: 1, requests: [false, false] });
+    expect(isAgentDispatchActive(agentId)).toBe(false);
+  });
+
+  it("never starts a timed-out request after the active pass releases", async () => {
+    vi.useFakeTimers();
+    const agentId = randomUUID();
+    const { stats, spec } = meter();
+    const first = gate();
+    const active = dispatchForAgent(agentId, spec(false, () => first.opened));
+    const waiting = dispatchForAgent(agentId, { ...spec(true, async () => undefined), waitForIdleMs: 50 });
+    await vi.advanceTimersByTimeAsync(50);
+    first.open();
+    expect(await waiting).toBe(-1);
+    await active;
+    expect(stats.requests).toEqual([false]);
+    expect(isAgentDispatchActive(agentId)).toBe(false);
+  });
+
   it("keeps a second pass out while a slow pass runs past the old 30 second stale limit", async () => {
     vi.useFakeTimers();
     const agentId = randomUUID();

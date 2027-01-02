@@ -51,6 +51,7 @@ import {
   provesNoRunProviderWorkInDb,
   replayPersistedPrpEvents,
 } from "./paperclip-control-plane-completion.js";
+import { tryFastCheckpointNativeSession } from "./paperclip-control-plane-checkpoint-fast.js";
 
 export interface PaperclipControlPlaneBinding {
   companyId: string;
@@ -108,9 +109,10 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
   #bindingVerificationPromise: Promise<void> | null = null;
   readonly #assertControllerActive?: () => void;
   readonly #assertRunAdmissionActive?: () => void;
+  readonly #initialCheckpointTiming?: { startedAt?: number };
   readonly #onResultCommitted?: () => Promise<void>;
   readonly #onEventPersistence?: (event: PrpEvent, startedAtMs: number, endedAtMs: number) => Promise<void>;
-  readonly #onCommittedEvent?: (event: PrpEvent, cursor: number) => Promise<void>;
+  readonly #onCommittedEvent?: (event: PrpEvent, cursor: number, appendMs: number) => Promise<void>;
   readonly #onDuplicateEvent?: (event: PrpEvent, cursor: number) => Promise<void>;
   readonly #materializeInlineImages?: (text: string) => Promise<string>;
   readonly #nativeRecovery?: { compatibility: NativeControllerCompatibility; owner: NativeRunnerCheckpointOwner };
@@ -155,9 +157,10 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       assertControllerActive?: () => void;
       /** Read-only admission may finish an existing startup solely for restart detachment. */
       assertRunAdmissionActive?: () => void;
+      initialCheckpointTiming?: { startedAt?: number };
       onResultCommitted?: () => Promise<void>;
       onEventPersistence?: (event: PrpEvent, startedAtMs: number, endedAtMs: number) => Promise<void>;
-      onCommittedEvent?: (event: PrpEvent, cursor: number) => Promise<void>;
+      onCommittedEvent?: (event: PrpEvent, cursor: number, appendMs: number) => Promise<void>;
       onDuplicateEvent?: (event: PrpEvent, cursor: number) => Promise<void>;
       materializeInlineImages?: (text: string) => Promise<string>;
       nativeRecovery?: { compatibility: NativeControllerCompatibility; owner: NativeRunnerCheckpointOwner };
@@ -175,6 +178,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     this.#binding = structuredClone(binding);
     this.#onCommittedEvent = options.onCommittedEvent;
     this.#onEventPersistence = options.onEventPersistence;
+    this.#initialCheckpointTiming = options.initialCheckpointTiming;
     this.#onResultCommitted = options.onResultCommitted;
     this.#onDuplicateEvent = options.onDuplicateEvent;
     this.#materializeInlineImages = options.materializeInlineImages;
@@ -359,6 +363,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
 
   async checkpointSession(snapshot: PersistedNativeSession, options?: { signal: AbortSignal }): Promise<void> {
     this.#assertActive(options);
+    if (this.#initialCheckpointTiming) this.#initialCheckpointTiming.startedAt ??= performance.now();
     if (this.#streamingEventsPending > 0) await this.#flushStreamingEvents();
     if (this.#deferredEventObservers.size > 0 || this.#deferredObserverFailure) await this.#settleDeferredObservers(options);
     if ((snapshot.semanticResult || snapshot.terminal) && hasPendingNativeProviderPackAdmission(this.#binding.runId)) {
@@ -376,6 +381,20 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     const publication = this.#taskSessionPublication && eligibleNativeTaskSessionPublication(snapshot)
       ? this.#taskSessionPublication : null;
     if (publication && !this.#taskSessionPublicationOwner) throw new Error("native_task_session_publication_owner_required");
+    if (
+      !publication &&
+      !snapshot.semanticResult &&
+      (await tryFastCheckpointNativeSession({
+        db: this.#db,
+        binding: this.#binding,
+        snapshot,
+        nativeRecovery: this.#nativeRecovery,
+        signal: options?.signal,
+        assertActive: () => this.#assertActive(options),
+      }))
+    ) {
+      return;
+    }
     await this.#db.transaction(async (tx) => {
       const recovery = this.#nativeRecovery;
       const owner = recovery?.owner ?? (publication ? this.#taskSessionPublicationOwner : undefined);
@@ -665,7 +684,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         });
       } catch {
       }
-      await this.#onCommittedEvent?.(event, persisted.row.seq);
+      await this.#onCommittedEvent?.(event, persisted.row.seq, persistenceEndedAt - persistenceStartedAt);
       const diagnosticCodes = extractRunPlatformDiagnosticsFromEvent(
         persisted.row.eventType,
         persisted.row.message,

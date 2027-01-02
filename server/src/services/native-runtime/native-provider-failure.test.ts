@@ -761,6 +761,78 @@ describe("an accepted finish followed by a provider refusal", () => {
       providerExplanation: null,
     })).toBeNull();
   });
+
+  // The Codex notification facade that carries runnerd ACPX events to the
+  // control plane forwards only `{ status, error }` of a failed turn. The
+  // runner's top-level `providerTerminalObserved: false` does not survive it,
+  // so this is the exact shape the control plane persists.
+  const facadeRetiredToolTurn = (error: Record<string, unknown>, extra: Record<string, unknown> = {}): PrpEvent => ({
+    ...event,
+    payload: { status: "failed", ...extra, error },
+  });
+  const retiredMessage =
+    "ACPX sidecar command tool.resolve was rejected (retryable=false, classification=provider_tool_call_retired)";
+
+  it("preserves an accepted done finish for a runner transport failure that crossed the Codex facade", () => {
+    const observed = createNativeProviderFailureObservation(
+      { kind: "acpx", agent: "antigravity", model: "gemini-4-neon-high" },
+      { antigravityRoute: "subscription" },
+    );
+    observed.observe(facadeRetiredToolTurn({
+      code: "acpx_provider_transport_failed",
+      message: retiredMessage,
+      recoverable: false,
+    }));
+
+    const providerFailure = observed.forTerminal("turn", done);
+    expect(providerFailure).toEqual({
+      errorCode: "provider_tool_call_retired",
+      errorMessage: retiredMessage,
+      diagnostic: {
+        provider: "acpx",
+        category: "provider_tool_call_retired",
+        agent: "antigravity",
+        command: "tool.resolve",
+      },
+    });
+    expect(observed.unclassifiedTurnFailure("turn", done)).toBeNull();
+    expect(deriveNativeAcceptedOutcome({ terminal: done, providerFailure, providerExplanation: null })).toMatchObject({
+      runTerminalState: "succeeded",
+      turnTerminalState: "completed",
+      providerFailure: { provider: "acpx", category: "provider_tool_call_retired" },
+    });
+    // Unfinished work still fails, now under its own code instead of a generic native failure.
+    const needsReview: PrpTerminalState = { ...done, reportedWorkDisposition: "needs_review" };
+    expect(observed.forTerminal("turn", needsReview)?.errorCode).toBe("provider_tool_call_retired");
+    expect(deriveNativeAcceptedOutcome({ terminal: needsReview, providerFailure, providerExplanation: null })).toBeNull();
+  });
+
+  it("does not trust the retired-tool text without the runner transport-failure code", () => {
+    for (const error of [
+      { message: retiredMessage, recoverable: false },
+      { code: "RUNTIME", message: retiredMessage },
+      { code: "provider_error", message: retiredMessage, recoverable: false },
+    ]) {
+      const observed = createNativeProviderFailureObservation({ kind: "acpx", agent: "antigravity", model: "gemini-4-neon-high" });
+      observed.observe(facadeRetiredToolTurn(error));
+      expect(observed.forTerminal("turn", done)).toBeNull();
+    }
+    // A provider-observed terminal keeps rejecting the classification even with the runner code.
+    const observed = createNativeProviderFailureObservation({ kind: "acpx", agent: "antigravity", model: "gemini-4-neon-high" });
+    observed.observe(facadeRetiredToolTurn(
+      { code: "acpx_provider_transport_failed", message: retiredMessage, recoverable: false },
+      { providerTerminalObserved: true },
+    ));
+    expect(observed.forTerminal("turn", done)).toBeNull();
+    // Another runner transport failure is not a retired tool call.
+    const other = createNativeProviderFailureObservation({ kind: "acpx", agent: "antigravity", model: "gemini-4-neon-high" });
+    other.observe(facadeRetiredToolTurn({
+      code: "acpx_provider_transport_failed",
+      message: "ACPX sidecar command prompt.send was rejected (retryable=false, classification=provider_tool_call_retired)",
+      recoverable: false,
+    }));
+    expect(other.forTerminal("turn", done)).toBeNull();
+  });
 });
 
 describe("acpx stalled tool terminal classification", () => {
@@ -816,5 +888,32 @@ describe("acpx stalled tool terminal classification", () => {
       },
     });
     expect(JSON.stringify(fallback)).not.toContain("secret-detail");
+  });
+
+  it("classifies message-only stalled tool errors when error code is generic provider_turn_failed", () => {
+    const observed = createNativeProviderFailureObservation({ kind: "acpx", agent: "grok", model: "grok-4.7" });
+    observed.observe({
+      ...event,
+      payload: {
+        status: "failed",
+        error: {
+          code: "provider_turn_failed",
+          message: "A pending tool call (kind execute) had no update and the turn remained silent for 2000s; Paperclip ended the hung turn.",
+          retryable: false,
+        },
+      },
+    });
+    const result = observed.forTerminal("turn", terminal);
+    expect(result).toEqual({
+      errorCode: "acpx_stalled_tool",
+      errorMessage: "A pending tool call (kind execute) had no update and the turn remained silent for 2000s; Paperclip ended the hung turn.",
+      diagnostic: {
+        provider: "acpx",
+        category: "stalled_tool",
+        agent: "grok",
+        toolKind: "execute",
+        silentSeconds: 2000,
+      },
+    });
   });
 });

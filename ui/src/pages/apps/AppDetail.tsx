@@ -12,16 +12,22 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { EmailConnectionAccess } from "@/components/EmailConnectionAccess";
 import { EmailConnectionInboxes } from "./chat/EmailEndpointSetup";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Check, Loader2, Pencil } from "lucide-react";
+import { ArrowLeft, Check, ExternalLink, Loader2, Pencil } from "lucide-react";
 import type {
+  Agent,
+  ToolCatalogRefreshResult,
   ToolConnection,
   ToolPolicy,
   ToolProfileConfiguration,
 } from "@paperclipai/shared";
 import {
   connectionDisplaySecondaryHint,
+  gitHubAppConfigureUrl,
   humanizeConnectionDisplayName,
   aiSubscriptionNeedsIsolatedLogin,
+  GITHUB_REPOSITORY_ADVISORY_ACTION,
+  isAgentStatusAssignableToWork,
+  isHostedGitHubToolsetConnection,
   isToolConnectionAttentionHealth as isAttentionHealthStatus,
 } from "@paperclipai/shared";
 import { Link, Navigate, useParams, useNavigate, useSearchParams } from "@/lib/router";
@@ -46,6 +52,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
+import { getTrustPreset } from "@/lib/trust-policy-ui";
 import { AppLogo } from "./AppLogo";
 import { UnverifiedServerBadge } from "./UnverifiedServerBadge";
 import {
@@ -69,9 +76,11 @@ import { ConnectedAggregatorApps } from "./app-detail/ConnectedAggregatorApps";
 import { isAppAggregator } from "@paperclipai/shared/aggregator-apps";
 import { useConnectionPermissionSave } from "./app-detail/useConnectionPermissionSave";
 import { accessFrom, accessIncludingInstalls, askFirstCatalogIds, connectionRequiresInstall, enabledCatalogIds, formattedExtraApprovalsByCatalogId } from "./app-detail/saved-permissions";
-import { actionPermissionMutation } from "./app-detail/action-permissions";
+import { actionPermissionMutation, quarantinedReviewMutation } from "./app-detail/action-permissions";
 import { RailwayAccessPanel } from "./app-detail/RailwayAccessPanel";
 import { ReviewPanel } from "./app-detail/ReviewPanel";
+import { GitHubToolsetsControl, gitHubToolsetsSummary } from "./app-detail/GitHubToolsetsControl";
+import { GitHubAdvisoryActionControls, GitHubAdvisoryActionReview } from "./app-detail/GitHubAdvisoryAction";
 import { AccessRetryBanner } from "./app-detail/AccessRetryBanner";
 import { CatalogErrorActions, FinishSetupCard } from "./app-detail/DraftAndErrorCards";
 import { StoredContentDeletionRow } from "./app-detail/StoredContentDeletion";
@@ -99,6 +108,7 @@ import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 const APP_OAUTH_OUTCOME_CHANNEL = "paperclip.app-oauth-outcome";
 const OAUTH_POLL_TIMEOUT_MS = 5 * 60 * 1000;
 const OAUTH_MAX_CONSECUTIVE_POLL_ERRORS = 3;
+const EMPTY_AGENTS: Agent[] = [];
 
 type PendingOAuthAttempt =
   | { kind: "activate_connection"; startedAt: number }
@@ -190,6 +200,16 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
+  const configuredConnection = connectionQuery.data;
+  const isHostedGitHubConnection = Boolean(
+    configuredConnection
+    && configuredConnection.connectionPurpose !== "ai"
+    && isHostedGitHubToolsetConnection({ ...configuredConnection, config: configuredConnection.config ?? {} }),
+  );
+  const hasGitHubToolsets = Boolean(
+    isHostedGitHubConnection && configuredConnection?.status === "active" && configuredConnection.enabled,
+  );
+  const needsAgentAccess = activeTab === "permissions" || (activeTab === "review" && hasGitHubToolsets);
   const applicationsQuery = useQuery({
     ...toolApplicationsQuery(selectedCompanyId ?? "__none__"),
     enabled: !!selectedCompanyId && !!activeTab,
@@ -197,7 +217,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   const installsQuery = useQuery({
     queryKey: queryKeys.tools.connectionInstalls(connectionId),
     queryFn: ({ signal }) => toolsApi.getConnectionInstalls(connectionId, { signal, fresh: true }),
-    enabled: !!connectionId && activeTab === "permissions",
+    enabled: !!connectionId && needsAgentAccess,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
@@ -229,7 +249,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   const agentsQuery = useQuery({
     queryKey: queryKeys.agents.list(selectedCompanyId ?? "__none__"),
     queryFn: () => agentsApi.list(selectedCompanyId!),
-    enabled: !!selectedCompanyId && activeTab === "permissions",
+    enabled: !!selectedCompanyId && needsAgentAccess,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
@@ -380,6 +400,13 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
       canChange: active.filter(entry => !entry.isReadOnly),
     };
   }, [catalogQuery.data]);
+  const scopedAdvisoryEntry = isHostedGitHubConnection
+    ? catalog.find((entry) => entry.toolName === GITHUB_REPOSITORY_ADVISORY_ACTION
+      && (entry.status === "active" || entry.status === "quarantined"))
+    : undefined;
+  const unscopedQuarantined = scopedAdvisoryEntry
+    ? quarantined.filter((entry) => entry.id !== scopedAdvisoryEntry.id)
+    : quarantined;
   const { draft: permissionDraft, pending, save: savePermissions } = useConnectionPermissionSave({
     companyId: selectedCompanyId,
     connectionId,
@@ -412,7 +439,21 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   const askFirstIds = permissionDraft?.askFirst ?? savedAskFirstIds;
   const access = permissionDraft?.access ?? savedAccess;
   const managesRemoteMcpAccess = isRemoteMcpConnectorMethod(connection?.config?.sourceTemplateKey, connection?.config?.connectionMethodKey);
-  const agents = agentsQuery.data ?? [];
+  const agents = agentsQuery.data ?? EMPTY_AGENTS;
+  const canConfigureConnection = grantsQuery.data?.capabilities.canConfigure === true;
+  const editableAgentIds = grantsQuery.data?.capabilities.editableAgentIds;
+  const canConfigureScopedAdvisory = hasGitHubToolsets && canConfigureConnection && scopedAdvisoryEntry !== undefined;
+  const scopedAdvisoryAgents = useMemo(() => {
+    if (!canConfigureScopedAdvisory) return EMPTY_AGENTS;
+    const editableAgentIdSet = editableAgentIds ? new Set(editableAgentIds) : null;
+    return agents.filter((agent) => (
+      isAgentStatusAssignableToWork(agent.status)
+      && (!editableAgentIdSet || editableAgentIdSet.has(agent.id))
+      && (access.mode === "specific"
+        ? access.agentIds.has(agent.id)
+        : getTrustPreset(agent.permissions) !== "low_trust_review" || install.agentIds.has(agent.id))
+    ));
+  }, [canConfigureScopedAdvisory, agents, editableAgentIds, access, install.agentIds]);
   const extraApprovalById = useMemo(
     () => formattedExtraApprovalsByCatalogId({
       connectionId, applicationId: connection?.applicationId, catalog: active,
@@ -794,25 +835,25 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
       setAudienceError(describeError(error).body),
   });
 
+  const handleCatalogRefresh = (result: ToolCatalogRefreshResult) => {
+    queryClient.invalidateQueries({ queryKey: queryKeys.tools.profiles(selectedCompanyId!) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.tools.policies(selectedCompanyId!) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.tools.testAgentAccessesForConnection(connectionId) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.tools.connection(connectionId) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.tools.catalog(connectionId) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.tools.connections(selectedCompanyId!) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.apps.attention(selectedCompanyId!) });
+    pushToast({
+      title: `Found ${result.discoveredCount} ${result.discoveredCount === 1 ? "action" : "actions"}`,
+      body: result.quarantinedCount > 0
+        ? `${result.quarantinedCount} new ${result.quarantinedCount === 1 ? "action needs" : "actions need"} your OK.`
+        : undefined,
+      tone: "success",
+    });
+  };
   const refreshTools = useMutation({
     mutationFn: () => toolsApi.refreshCatalog(connectionId),
-    onSuccess: (result) => {
-      // Discovery extends the app profile for new actions as well as the catalog.
-      queryClient.invalidateQueries({ queryKey: queryKeys.tools.profiles(selectedCompanyId!) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.tools.policies(selectedCompanyId!) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.tools.testAgentAccessesForConnection(connectionId) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.tools.connection(connectionId) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.tools.catalog(connectionId) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.tools.connections(selectedCompanyId!) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.apps.attention(selectedCompanyId!) });
-      pushToast({
-        title: `Found ${result.discoveredCount} ${result.discoveredCount === 1 ? "action" : "actions"}`,
-        body: result.quarantinedCount > 0
-          ? `${result.quarantinedCount} new ${result.quarantinedCount === 1 ? "action needs" : "actions need"} your OK.`
-          : undefined,
-        tone: "success",
-      });
-    },
+    onSuccess: handleCatalogRefresh,
     onError: (error) =>
       pushToast({
         title: "Couldn't refresh actions",
@@ -862,10 +903,16 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   }, [apply, enabledIds, askFirstIds]);
 
   const reviewQuarantined = (allowedIds: string[]) => {
-    const quarantinedIds = new Set(quarantined.map((entry) => entry.id));
-    const nextEnabled = new Set([...enabledIds].filter((id) => !quarantinedIds.has(id)));
-    for (const id of allowedIds) nextEnabled.add(id);
-    apply({ enabled: nextEnabled, reviewed: quarantinedIds });
+    apply(quarantinedReviewMutation({
+      quarantined: unscopedQuarantined,
+      allowedIds,
+      enabledIds,
+      askFirstIds,
+      appSlug: brandKey,
+      methodKey: typeof connection?.config?.connectionMethodKey === "string"
+        ? connection.config.connectionMethodKey
+        : null,
+    }));
   };
 
   // Keep old bookmarks and OAuth return URLs working after Setup and Test were
@@ -1002,13 +1049,43 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   const reviewViews = [catalogView, profilesView, policiesView];
   const permissionsCoreViews = [profilesView, policiesView, installsView, agentsView];
   const reviewLoading = catalogQuery.isLoading || profilesQuery.isLoading || policiesQuery.isLoading
+    || (hasGitHubToolsets && (agentsQuery.isLoading || installsQuery.isLoading || grantsPending))
     || reviewViews.some((view) => view.kind === "reconnecting");
   const permissionsLoading = (!isSetupIncomplete && catalogQuery.isLoading)
     || profilesQuery.isLoading || policiesQuery.isLoading || installsQuery.isLoading || agentsQuery.isLoading
     || permissionsCoreViews.some((view) => view.kind === "reconnecting");
   // Only a real failure in core permissions data replaces the panel; catalog errors stay scoped to Actions.
-  const reviewFailure = reviewViews.find((view) => view.kind === "error");
+  const reviewFailure = [...reviewViews, ...(hasGitHubToolsets ? [agentsView, installsView, grantsView] : [])]
+    .find((view) => view.kind === "error");
   const permissionsFailure = permissionsCoreViews.find((view) => view.kind === "error");
+  const manageToolsets = hasGitHubToolsets && canConfigureConnection ? (
+    <GitHubToolsetsControl connection={connection} appName={appName} disabled={pending || refreshTools.isPending}
+      onSaved={(result) => {
+        queryClient.setQueryData(queryKeys.tools.catalog(connectionId), { catalog: result.catalog });
+        queryClient.setQueryData<ToolConnection>(queryKeys.tools.connection(connectionId), (current) => (
+          current ? { ...current, config: result.connection.config } : result.connection
+        ));
+        handleCatalogRefresh(result);
+        if (result.quarantinedCount > 0 || result.catalog.some(entry => entry.status === "quarantined")) {
+          navigate(appTabHref(connection.id, "review"));
+        }
+      }}
+    />
+  ) : undefined;
+  const scopedAdvisoryControls = canConfigureScopedAdvisory ? (
+    <GitHubAdvisoryActionControls
+      entry={scopedAdvisoryEntry}
+      connectionId={connectionId}
+      appName={appName}
+      agents={scopedAdvisoryAgents}
+      disabled={pending || refreshTools.isPending}
+    />
+  ) : scopedAdvisoryEntry && !hasGitHubToolsets ? (
+    <span className="text-xs text-muted-foreground">This connection must be active to change advisory access.</span>
+  ) : null;
+  const scopedAdvisoryReview = scopedAdvisoryEntry ? (
+    <GitHubAdvisoryActionReview entry={scopedAdvisoryEntry} controls={scopedAdvisoryControls} />
+  ) : undefined;
 
   return (
     <div className="mx-auto flex w-full max-w-3xl flex-col gap-8 pb-12">
@@ -1121,14 +1198,21 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
               void catalogQuery.refetch();
               void profilesQuery.refetch();
               void policiesQuery.refetch();
+              if (hasGitHubToolsets) {
+                void agentsQuery.refetch();
+                void installsQuery.refetch();
+                void grantsQuery.refetch();
+              }
             }} />
           : reviewLoading
           ? <ToolsLoading />
           : <ReviewPanel
               connectionId={connectionId}
-              quarantined={quarantined}
+              quarantined={unscopedQuarantined}
               pending={pending}
-              onReviewQuarantined={reviewQuarantined}
+              onReviewQuarantined={canConfigureConnection || !hasGitHubToolsets ? reviewQuarantined : undefined}
+              scopedAction={scopedAdvisoryReview}
+              actionsToolbar={manageToolsets}
             />
       )}
       {activeTab === "permissions" && (
@@ -1233,12 +1317,16 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
                 install={connection.connectionPurpose === "ai" || connection.connectionPurpose === "tool" ? installStateFrom([]) : install}
                 readOnly={readOnly}
                 canChange={canChange}
-                quarantined={quarantined}
+                quarantined={unscopedQuarantined}
                 enabledIds={enabledIds}
                 askFirstIds={askFirstIds}
                 extraApprovalById={extraApprovalById}
                 pending={pending}
                 refreshPending={refreshTools.isPending}
+                actionsToolbar={manageToolsets}
+                actionsSummary={hasGitHubToolsets ? <>Toolsets <span className="font-label text-foreground">{gitHubToolsetsSummary(connection.config)}</span></> : undefined}
+                scopedAction={scopedAdvisoryEntry ? { entryId: scopedAdvisoryEntry.id, content: scopedAdvisoryControls } : undefined}
+                scopedActionReview={scopedAdvisoryEntry?.status === "quarantined" ? scopedAdvisoryReview : undefined}
                 permissionChangeWarning={
                   connection.credentialPolicy === "per_agent" && managedIdentityGrant?.providerTenant?.github
                     ? "Shell Git and gh use this account for the run and are not constrained by per-tool Ask-first controls."
@@ -1343,67 +1431,82 @@ export function AppDetailHeader({
 }) {
   const unverifiedHost = unverifiedRemoteHost(connection);
   const hint = connectionDisplaySecondaryHint(connection);
+  const githubConfigureUrl = gitHubAppConfigureUrl(connection);
   return (
-    <header className="flex flex-wrap items-center gap-4">
-      <AppLogo
-        name={appName}
-        brandKey={brandKey}
-        logoUrl={appDefinitionLogoUrl(logoEntry)}
-        darkLogoUrl={appDefinitionDarkLogoUrl(logoEntry)}
-        allowRemoteFallback={allowRemoteLogo}
-        size={64}
-        className="rounded-2xl"
-      />
-      <div className="flex min-w-0 flex-1 flex-col gap-1">
-        {renaming ? (
-          <form
-            className="flex items-center gap-2"
-            onSubmit={(event) => {
-              event.preventDefault();
-              onRenameSubmit(nameDraft.trim());
-            }}
-          >
-            <Input
-              aria-label="App name"
-              value={nameDraft}
-              onChange={(event) => onNameDraftChange(event.target.value)}
-              className="h-9 w-64 text-lg font-semibold"
-              autoFocus
-            />
-            <Button type="submit" size="sm" disabled={renamePending || !nameDraft.trim()}>
-              {renamePending ? <Loader2 className="size-3.5 animate-spin" /> : "Save"}
-            </Button>
-            <Button type="button" size="sm" variant="ghost" onClick={onRenameCancel} disabled={renamePending}>
-              Cancel
-            </Button>
-          </form>
-        ) : (
-          <div className="flex min-w-0 items-center gap-1.5">
-            <h1 className={cn("truncate text-2xl leading-8 font-semibold tracking-tight text-foreground", ANALYTICS_MASK_CLASS)}>{appName}</h1>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              className="shrink-0 text-muted-foreground"
-              aria-label="Rename app"
-              disabled={!canRename}
-              onClick={onRenameStart}
+    <header className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+      <div className="flex min-w-0 flex-1 items-center gap-4">
+        <AppLogo
+          name={appName}
+          brandKey={brandKey}
+          logoUrl={appDefinitionLogoUrl(logoEntry)}
+          darkLogoUrl={appDefinitionDarkLogoUrl(logoEntry)}
+          allowRemoteFallback={allowRemoteLogo}
+          size={64}
+          className="shrink-0 rounded-2xl"
+        />
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          {renaming ? (
+            <form
+              className="flex items-center gap-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                onRenameSubmit(nameDraft.trim());
+              }}
             >
-              <Pencil aria-hidden />
-            </Button>
-          </div>
-        )}
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
-          <StatusBadge status={status} />
-          {connection.config?.provider !== "agentmail" && actionCount !== null && (
-            <span className="tabular-nums">
-              {actionCount} {actionCount === 1 ? "action" : "actions"} available
-            </span>
+              <Input
+                aria-label="App name"
+                value={nameDraft}
+                onChange={(event) => onNameDraftChange(event.target.value)}
+                className="h-9 w-64 text-lg font-semibold"
+                autoFocus
+              />
+              <Button type="submit" size="sm" disabled={renamePending || !nameDraft.trim()}>
+                {renamePending ? <Loader2 className="size-3.5 animate-spin" /> : "Save"}
+              </Button>
+              <Button type="button" size="sm" variant="ghost" onClick={onRenameCancel} disabled={renamePending}>
+                Cancel
+              </Button>
+            </form>
+          ) : (
+            <div className="flex min-w-0 items-center gap-1.5">
+              <h1 className={cn("truncate text-2xl leading-8 font-semibold tracking-tight text-foreground", ANALYTICS_MASK_CLASS)}>{appName}</h1>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className="shrink-0 text-muted-foreground"
+                aria-label="Rename app"
+                disabled={!canRename}
+                onClick={onRenameStart}
+              >
+                <Pencil aria-hidden />
+              </Button>
+            </div>
           )}
-          {hint ? <span>{hint}</span> : null}
-          {unverifiedHost ? <UnverifiedServerBadge host={unverifiedHost} /> : null}
-          <ConnectionProvenanceChip connection={connection} />
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
+            <StatusBadge status={status} />
+            {connection.config?.provider !== "agentmail" && actionCount !== null && (
+              <span className="tabular-nums">
+                {actionCount} {actionCount === 1 ? "action" : "actions"} available
+              </span>
+            )}
+            {hint ? <span>{hint}</span> : null}
+            {unverifiedHost ? <UnverifiedServerBadge host={unverifiedHost} /> : null}
+            <ConnectionProvenanceChip connection={connection} />
+          </div>
         </div>
       </div>
+      {githubConfigureUrl ? (
+        <Button asChild variant="outline" size="sm" className="shrink-0 self-start sm:self-center">
+          <a
+            href={githubConfigureUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Configure on GitHub
+            <ExternalLink className="size-3.5" aria-hidden="true" />
+          </a>
+        </Button>
+      ) : null}
     </header>
   );
 }

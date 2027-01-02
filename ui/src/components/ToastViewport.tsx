@@ -202,8 +202,18 @@ function AnimatedToast({
     >
       <div className="flex items-start gap-3 px-3 py-2.5">
         {!avatarInTopRight && (
-          actorAvatar ?? (
-            <span className={cn("mt-1 h-2 w-2 shrink-0 rounded-full", toneDotClasses[toast.tone])} />
+          actorAvatar ? (
+            <span data-slot="toast-leading" className="flex w-6 shrink-0 items-center justify-center">
+              {actorAvatar}
+            </span>
+          ) : (
+            <span
+              data-slot="toast-leading"
+              aria-hidden="true"
+              className="flex h-5 w-6 shrink-0 items-center justify-center"
+            >
+              <span className={cn("h-2 w-2 rounded-full", toneDotClasses[toast.tone])} />
+            </span>
           )
         )}
         <div className={cn("min-w-0 flex-1 wrap-anywhere", ANALYTICS_MASK_CLASS)}>

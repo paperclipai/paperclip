@@ -4,7 +4,7 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getConnectableAppDefinition, type ConnectionGrantsResponse, type ToolConnection } from "@paperclipai/shared";
+import { GITHUB_REPOSITORY_ADVISORY_ACTION, getConnectableAppDefinition, type Agent, type ConnectionGrantsResponse, type ToolCatalogEntry, type ToolConnection } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
 import { toolsApi } from "@/api/tools";
 import { agentsApi } from "@/api/agents";
@@ -293,6 +293,100 @@ describe("AppDetail custom MCP draft setup and error recovery", () => {
     container = null;
     root = null;
     vi.restoreAllMocks();
+  });
+
+  it("bounds the GitHub advisory agent picker and keeps an existing grant selectable in a large roster", async () => {
+    const { storybookAgents } = await vi.importActual<typeof import("../../../storybook/fixtures/paperclipData")>("../../../storybook/fixtures/paperclipData");
+    const agentCount = 600;
+    const agents: Agent[] = Array.from({ length: agentCount }, (_, index) => ({
+      ...storybookAgents[0]!,
+      id: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+      companyId: "company-1",
+      name: index === agentCount - 1 ? "Plain Support" : index < 4 ? `Restricted agent ${index}` : `Agent ${index}`,
+      urlKey: `agent-${index}`,
+      status: index === 1 ? "terminated" : index === 2 ? "pending_approval" : "idle",
+      permissions: { canCreateAgents: false, trustPreset: index === 3 || index === agentCount - 1 ? "low_trust_review" : "standard" },
+    }));
+    let editableIdReads = 0;
+    const editableIdReadLimit = agentCount * 12;
+    const editableAgentIds = new Proxy(agents.slice(1).map(({ id }) => id), {
+      get(target, key, receiver) {
+        if (typeof key === "string" && /^\d+$/.test(key) && ++editableIdReads > editableIdReadLimit) {
+          throw new Error("The advisory picker exceeded the editable agent lookup budget");
+        }
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const plainSupport = agents.at(-1)!;
+    const config = { sourceTemplateKey: "github", connectionMethodKey: "github-app", url: "https://api.githubcopilot.com/mcp/" };
+    const connection = makeCustomMcpConnection({
+      id: "github-connection", name: "GitHub", status: "active", enabled: true, firstSignInPending: false,
+      healthStatus: "ok", healthMessage: null, config,
+    });
+    const entry: ToolCatalogEntry = {
+      id: "github-advisory", companyId: connection.companyId, applicationId: connection.applicationId, connectionId: connection.id,
+      entryKind: "tool", toolName: GITHUB_REPOSITORY_ADVISORY_ACTION, title: "List repository security advisories",
+      description: null, inputSchema: null, outputSchema: null, annotations: null, riskLevel: "read", isReadOnly: true,
+      isWrite: false, isDestructive: false, status: "active", addedAt: connection.createdAt, version: null, schemaHash: null,
+      firstSeenAt: connection.createdAt, lastSeenAt: connection.updatedAt, reviewedAt: connection.updatedAt,
+      reviewedByAgentId: null, reviewedByUserId: "user-1", createdAt: connection.createdAt, updatedAt: connection.updatedAt,
+    };
+    const grants = makeGrantsResponse();
+    setupDefaultMocks(connection, { grants: { ...grants, capabilities: { ...grants.capabilities, editableAgentIds } } });
+    vi.mocked(agentsApi.list).mockResolvedValue(agents);
+    vi.mocked(toolsApi.listCatalog).mockResolvedValue({ catalog: [entry] });
+    const install = {
+      companyId: connection.companyId, connectionId: connection.id,
+      createdByAgentId: null, createdByUserId: "user-1", createdAt: connection.createdAt,
+    };
+    vi.mocked(toolsApi.getConnectionInstalls).mockResolvedValue({
+      connectionId: connection.id,
+      installs: [
+        { ...install, id: "install-company", targetType: "company", targetId: connection.companyId },
+        { ...install, id: "install-plain", targetType: "agent", targetId: plainSupport.id },
+      ],
+    });
+    vi.spyOn(toolsApi, "listActionRequests").mockResolvedValue({ actionRequests: [] });
+    const grant = { mode: "allowed" as const, agentId: plainSupport.id, repository: "paperclipai/paperclip" };
+    vi.spyOn(toolsApi, "getGitHubAdvisoryAccess").mockResolvedValue({ grant });
+    const save = vi.spyOn(toolsApi, "saveGitHubAdvisoryAccess").mockImplementation(async (_connectionId, _entryId, updated) => ({ grant: updated }));
+
+    const el = await renderAppDetail(`/apps/${connection.id}/review`);
+    const configure = [...el.querySelectorAll("button")].find((button) => button.textContent === "Configure access");
+    expect(configure).toBeDefined();
+    await act(() => configure!.click());
+    const dialog = document.body.querySelector<HTMLDivElement>('[role="dialog"]')!;
+    const options = () => [...dialog.querySelectorAll<HTMLButtonElement>('[role="radiogroup"][aria-label="Agent"] [role="radio"]')];
+    expect(options()).toHaveLength(13);
+    expect(options()[0]?.getAttribute("aria-label")).toBe("Plain Support");
+    expect(options()[0]?.getAttribute("aria-checked")).toBe("true");
+    expect(options()[0]?.textContent).toContain("Low Trust");
+    const saveButton = [...dialog.querySelectorAll("button")].find((button) => button.textContent === "Save access")!;
+    expect(saveButton.disabled).toBe(false);
+    const readsAtOpen = editableIdReads;
+    expect(readsAtOpen).toBeGreaterThanOrEqual(editableAgentIds.length);
+    expect(readsAtOpen).toBeLessThanOrEqual(editableIdReadLimit);
+
+    await act(() => dialog.querySelector<HTMLButtonElement>('button[aria-label="Next agents"]')!.click());
+    expect(options()).toHaveLength(13);
+    expect(options().map((option) => option.getAttribute("aria-label"))).toContain("Agent 16");
+
+    const search = dialog.querySelector<HTMLInputElement>('input[aria-label="Search agents"]')!;
+    const searchFor = (value: string) => act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, value);
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await searchFor("Restricted agent");
+    expect(options()).toHaveLength(0);
+    expect(dialog.textContent).toContain("No agents match.");
+    await searchFor("AGENT 450");
+    expect(options()).toHaveLength(1);
+    expect(options()[0]?.getAttribute("aria-label")).toBe("Agent 450");
+    expect(editableIdReads).toBe(readsAtOpen);
+    await act(() => options()[0]!.click());
+    await act(() => saveButton.click());
+    await flush();
+    expect(save).toHaveBeenCalledWith(connection.id, entry.id, { ...grant, agentId: agents[450]!.id });
   });
 
   it("renders Setup incomplete with Sign in, Change sign-in method, and Remove for a shared custom MCP OAuth draft", async () => {
@@ -767,5 +861,130 @@ describe("AppDetail custom MCP draft setup and error recovery", () => {
       /^Reconnect$/i.test((button.textContent ?? "").trim()),
     );
     expect(managedSettingsReconnectButtons).toHaveLength(0);
+  });
+
+  it("renders a Configure on GitHub header link on dedicated GitHub App bot pages across tabs and omits it for non-GitHub-App connections", async () => {
+    const githubEntry = getConnectableAppDefinition("github")!;
+    const botWithMetadata = makeCustomMcpConnection({
+      id: "conn-gh-bot-1",
+      name: "Paperclip Support Bot",
+      authKind: "api_key",
+      credentialPolicy: "per_agent",
+      status: "active",
+      enabled: true,
+      firstSignInPending: false,
+      healthStatus: "ok",
+      healthMessage: "Remote MCP server responded to tools/list.",
+      lastError: null,
+      config: {
+        sourceTemplateKey: "github",
+        connectionMethodKey: "github-app",
+        methodConfig: { appId: "6343789", installationId: "196060544" },
+        githubApp: {
+          appSlug: "paperclip-support-bot",
+          appOwnerLogin: "paperclipai",
+          appOwnerType: "organization",
+          appSettingsUrl: "https://github.com/organizations/paperclipai/settings/apps/paperclip-support-bot",
+          installationId: "196060544",
+          installationAccountLogin: "paperclipai",
+          installationAccountType: "organization",
+          installationSettingsUrl: "https://github.com/organizations/paperclipai/settings/installations/196060544",
+        },
+      },
+      transportConfig: { sourceTemplateKey: "github" },
+    });
+    setupDefaultMocks(botWithMetadata, { galleryApps: [githubEntry] });
+
+    const permissionsEl = await renderAppDetail(`/apps/${botWithMetadata.id}/permissions`);
+    const headerLink = Array.from(permissionsEl.querySelectorAll("header a")).find((link) =>
+      /Configure on GitHub/i.test(link.textContent ?? ""),
+    );
+    expect(headerLink?.getAttribute("href")).toBe(
+      "https://github.com/organizations/paperclipai/settings/installations/196060544",
+    );
+    expect(headerLink?.getAttribute("target")).toBe("_blank");
+    expect(headerLink?.getAttribute("rel")).toBe("noopener noreferrer");
+
+    await act(async () => {
+      root?.unmount();
+    });
+    permissionsEl.remove();
+    root = null;
+    container = null;
+
+    // Also renders on sibling Review tab sharing AppDetailHeader
+    const reviewEl = await renderAppDetail(`/apps/${botWithMetadata.id}/review`);
+    const reviewHeaderLink = Array.from(reviewEl.querySelectorAll("header a")).find((link) =>
+      /Configure on GitHub/i.test(link.textContent ?? ""),
+    );
+    expect(reviewHeaderLink?.getAttribute("href")).toBe(
+      "https://github.com/organizations/paperclipai/settings/installations/196060544",
+    );
+
+    await act(async () => {
+      root?.unmount();
+    });
+    reviewEl.remove();
+    root = null;
+    container = null;
+
+    // Fallback when only methodConfig.installationId is stored (no cached githubApp metadata)
+    const botFallback = makeCustomMcpConnection({
+      id: "conn-gh-bot-2",
+      name: "Paperclip Support Bot",
+      authKind: "api_key",
+      credentialPolicy: "per_agent",
+      status: "active",
+      enabled: true,
+      firstSignInPending: false,
+      healthStatus: "ok",
+      lastError: null,
+      config: {
+        sourceTemplateKey: "github",
+        connectionMethodKey: "github-app",
+        methodConfig: { appId: "6343789", installationId: "196060544" },
+      },
+      transportConfig: { sourceTemplateKey: "github" },
+    });
+    setupDefaultMocks(botFallback, { galleryApps: [githubEntry] });
+
+    const fallbackEl = await renderAppDetail(`/apps/${botFallback.id}/permissions`);
+    const fallbackLink = Array.from(fallbackEl.querySelectorAll("header a")).find((link) =>
+      /Configure on GitHub/i.test(link.textContent ?? ""),
+    );
+    expect(fallbackLink?.getAttribute("href")).toBe(
+      "https://github.com/settings/installations/196060544",
+    );
+
+    await act(async () => {
+      root?.unmount();
+    });
+    fallbackEl.remove();
+    root = null;
+    container = null;
+
+    // Omitted for non-GitHub-App connections (e.g. managed GitHub OAuth)
+    const managedGitHub = makeCustomMcpConnection({
+      id: "conn-gh-managed-1",
+      name: "GitHub",
+      authKind: "oauth",
+      status: "active",
+      enabled: true,
+      firstSignInPending: false,
+      healthStatus: "ok",
+      lastError: null,
+      config: {
+        sourceTemplateKey: "github",
+        connectionMethodKey: "managed",
+      },
+      transportConfig: { sourceTemplateKey: "github" },
+    });
+    setupDefaultMocks(managedGitHub, { galleryApps: [githubEntry] });
+
+    const managedEl = await renderAppDetail(`/apps/${managedGitHub.id}/permissions`);
+    const omittedLink = Array.from(managedEl.querySelectorAll("header a")).find((link) =>
+      /Configure on GitHub/i.test(link.textContent ?? ""),
+    );
+    expect(omittedLink).toBeUndefined();
   });
 });

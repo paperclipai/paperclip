@@ -24,7 +24,7 @@ const meta = {
   component: RecordsStorybookHost,
   parameters: {
     layout: "fullscreen",
-    initialEntries: ["/PAP/records/hiring/candidates"],
+    initialEntries: ["/PAP/databases/hiring/candidates"],
     recordsFixture: PRIVATE_CANDIDATES_FIXTURE,
     paperclip: {
       capabilities: ["records/permissions-and-sharing"],
@@ -99,7 +99,7 @@ export const PrivateDatabaseShareDialog: Story = {
 
 export const DatabasesIndexPrivacyAndOpenConfirmation: Story = {
   parameters: {
-    initialEntries: ["/PAP/records"],
+    initialEntries: ["/PAP/databases"],
     recordsFixture: {
       privateDatabasePaths: {
         "hiring/candidates": {
@@ -153,7 +153,7 @@ export const DatabasesIndexPrivacyAndOpenConfirmation: Story = {
 
 export const SharedAgentMemoryCaution: Story = {
   parameters: {
-    initialEntries: ["/PAP/records/hiring/candidates"],
+    initialEntries: ["/PAP/databases/hiring/candidates"],
     recordsFixture: PRIVATE_CANDIDATES_FIXTURE,
   },
   play: async ({ canvasElement }) => {
@@ -187,7 +187,7 @@ export const SharedAgentMemoryCaution: Story = {
 
 export const ViewOnlyTeammateAccess: Story = {
   parameters: {
-    initialEntries: ["/PAP/records/hiring/candidates"],
+    initialEntries: ["/PAP/databases/hiring/candidates"],
     recordsFixture: {
       ...PRIVATE_CANDIDATES_FIXTURE,
       viewerRole: "view_only",
@@ -229,7 +229,7 @@ export const ViewOnlyTeammateAccess: Story = {
 
 export const RedactedPrivateDatabaseRelations: Story = {
   parameters: {
-    initialEntries: [`/PAP/records/item/${AUTONOMOUS_COMPANY_POST_RECORD_ID}`],
+    initialEntries: [`/PAP/databases/item/${AUTONOMOUS_COMPANY_POST_RECORD_ID}`],
     recordsFixture: {
       privateDatabasePaths: {
         "aeo/search-queries": { grants: [] },

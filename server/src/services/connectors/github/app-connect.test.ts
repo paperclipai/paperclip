@@ -1,4 +1,5 @@
 import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
@@ -114,6 +115,27 @@ describeEmbeddedPostgres("connectApp GitHub App under existing GitHub applicatio
           { status: 201, headers: { "content-type": "application/json" } },
         );
       }
+      if (target === "https://api.github.com/app") {
+        return new Response(
+          JSON.stringify({
+            id: 6343789,
+            slug: "paperclip-support-bot",
+            owner: { login: "paperclipai", type: "Organization" },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (target === "https://api.github.com/app/installations/196060544") {
+        return new Response(
+          JSON.stringify({
+            id: 196060544,
+            app_slug: "paperclip-support-bot",
+            html_url: "https://github.com/organizations/paperclipai/settings/installations/196060544",
+            account: { login: "paperclipai", type: "Organization" },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
       if (target === "https://api.githubcopilot.com/mcp/") {
         const body = JSON.parse(String(init?.body ?? "{}")) as { id?: number; method?: string };
         if (body.method === "initialize") {
@@ -187,7 +209,120 @@ describeEmbeddedPostgres("connectApp GitHub App under existing GitHub applicatio
       expect(result.connection.authKind).toBe("api_key");
       expect(result.connection.credentialPolicy).toBe("per_agent");
       expect(result.connection.healthStatus).toBe("ok");
+      expect(result.connection.config?.githubApp).toEqual({
+        appId: "6343789",
+        appSlug: "paperclip-support-bot",
+        appOwnerLogin: "paperclipai",
+        appOwnerType: "organization",
+        appSettingsUrl: "https://github.com/organizations/paperclipai/settings/apps/paperclip-support-bot",
+        installationId: "196060544",
+        installationAccountLogin: "paperclipai",
+        installationAccountType: "organization",
+        installationSettingsUrl: "https://github.com/organizations/paperclipai/settings/installations/196060544",
+        fetchedAt: expect.any(String),
+      });
       expect(result.actions.readOnly.length + result.actions.canMakeChanges.length).toBeGreaterThan(0);
+
+      // Scheduled health sweep skips redundant GitHub metadata API calls when cached metadata is fresh
+      let metadataFetchCount = 0;
+      fetchSpy.mockImplementation(async (url, init) => {
+        const target = typeof url === "string" ? url : url.toString();
+        if (target === "https://api.github.com/app" || target.startsWith("https://api.github.com/app/installations/")) {
+          metadataFetchCount += 1;
+        }
+        return handleMcpFetch(url, init);
+      });
+      await toolAccessService(db, {
+        remoteHttpRequest: (url, init) => handleMcpFetch(url, init),
+      }).checkHealth(result.connection.id, {
+        actorType: "system",
+        actorId: "tool_health_sweep",
+      });
+      expect(metadataFetchCount).toBe(0);
+
+      // Transient GitHub metadata failure on manual health check preserves existing cached metadata
+      fetchSpy.mockImplementation(async (url, init) => {
+        const target = typeof url === "string" ? url : url.toString();
+        if (target === "https://api.github.com/app" || target === "https://api.github.com/app/installations/196060544") {
+          return new Response(JSON.stringify({ message: "unavailable" }), {
+            status: 503,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return handleMcpFetch(url, init);
+      });
+      const afterTransientFailure = await toolAccessService(db, {
+        remoteHttpRequest: (url, init) => handleMcpFetch(url, init),
+      }).checkHealth(result.connection.id, {
+        actorType: "user",
+        actorId: "owner-user",
+        actorSource: "session",
+      });
+      expect(afterTransientFailure.connection.config?.githubApp).toEqual({
+        appId: "6343789",
+        appSlug: "paperclip-support-bot",
+        appOwnerLogin: "paperclipai",
+        appOwnerType: "organization",
+        appSettingsUrl: "https://github.com/organizations/paperclipai/settings/apps/paperclip-support-bot",
+        installationId: "196060544",
+        installationAccountLogin: "paperclipai",
+        installationAccountType: "organization",
+        installationSettingsUrl: "https://github.com/organizations/paperclipai/settings/installations/196060544",
+        fetchedAt: expect.any(String),
+      });
+
+      // If methodConfig.appId changes while a health check's metadata lookup is in flight,
+      // the stale metadata from the old App is discarded under the FOR UPDATE lock.
+      let mutatedDuringFetch = false;
+      fetchSpy.mockImplementation(async (url, init) => {
+        const target = typeof url === "string" ? url : url.toString();
+        if (target === "https://api.github.com/app" && !mutatedDuringFetch) {
+          mutatedDuringFetch = true;
+          const [row] = await db
+            .select({ config: toolConnections.config })
+            .from(toolConnections)
+            .where(eq(toolConnections.id, result.connection.id))
+            .limit(1);
+          const nextConfig = {
+            ...(row?.config as Record<string, unknown>),
+            methodConfig: { appId: "9999999", installationId: "196060544" },
+            githubApp: {
+              appId: "9999999",
+              appSlug: "new-reconnected-bot",
+              appOwnerLogin: "new-org",
+              appOwnerType: "organization",
+              appSettingsUrl: "https://github.com/organizations/new-org/settings/apps/new-reconnected-bot",
+              installationId: "196060544",
+              installationAccountLogin: "new-org",
+              installationAccountType: "organization",
+              installationSettingsUrl: "https://github.com/organizations/new-org/settings/installations/196060544",
+            },
+          };
+          await db
+            .update(toolConnections)
+            .set({ config: nextConfig })
+            .where(eq(toolConnections.id, result.connection.id));
+        }
+        return handleMcpFetch(url, init);
+      });
+      const afterConcurrentReconnect = await toolAccessService(db, {
+        remoteHttpRequest: (url, init) => handleMcpFetch(url, init),
+      }).checkHealth(result.connection.id, {
+        actorType: "user",
+        actorId: "owner-user",
+        actorSource: "session",
+      });
+      expect(afterConcurrentReconnect.connection.config?.githubApp).toEqual({
+        appId: "9999999",
+        appSlug: "new-reconnected-bot",
+        appOwnerLogin: "new-org",
+        appOwnerType: "organization",
+        appSettingsUrl: "https://github.com/organizations/new-org/settings/apps/new-reconnected-bot",
+        installationId: "196060544",
+        installationAccountLogin: "new-org",
+        installationAccountType: "organization",
+        installationSettingsUrl: "https://github.com/organizations/new-org/settings/installations/196060544",
+      });
     } finally {
       fetchSpy.mockRestore();
     }

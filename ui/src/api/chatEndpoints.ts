@@ -132,6 +132,8 @@ export interface ChatEndpoint {
   lastError?: string | null;
   lastActivityAt?: string | null;
   activatedAt?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
   resources?: ChatEndpointResource[];
   identityLinks?: ChatIdentityLink[];
   conversations?: ChatConversation[];
@@ -143,6 +145,8 @@ export interface ChatEndpoint {
     testSkipped?: boolean;
     authorizationUrl?: string | null;
     providerUrl?: string | null;
+    avatarSyncedAt?: string | null;
+    canReadAllGroupMessages?: boolean | null;
     webhookUrl?: string | null;
     messagingEndpoint?: string | null;
     command?: string | null;
@@ -237,6 +241,10 @@ export const chatEndpointsApi = {
   ) => api.post<ChatEndpoint>(`/chat-endpoints/${endpointId}/setup`, input),
   sendSlackTestMessage: (endpointId: string, input: import("@paperclipai/shared").SlackTestMessageInput) =>
     api.post<import("@paperclipai/shared").SlackTestMessageResult>(`/chat-endpoints/${endpointId}/slack/test-message`, input),
+  sendTelegramTestMessage: (endpointId: string, input: import("@paperclipai/shared").TelegramTestMessageInput) =>
+    api.post<import("@paperclipai/shared").TelegramTestMessageResult>(`/chat-endpoints/${endpointId}/telegram/test-message`, input),
+  syncTelegramAvatar: (endpointId: string) =>
+    api.post<import("@paperclipai/shared").TelegramSyncAvatarResult>(`/chat-endpoints/${endpointId}/telegram/sync-avatar`, {}),
   slackSetupOptions: (companyId: string) => api.get<SlackSetupOptions>(`/companies/${companyId}/chat-slack/setup-options`),
   authorizeSlackManager: (endpointId: string) => api.post<import("@paperclipai/shared").SlackManagerAuthorization>(`/chat-endpoints/${endpointId}/slack/managed/authorize`, {}),
   provisionManagedSlack: (endpointId: string, input: SlackManagedProvisionInput) => api.post<SlackManagedResult>(`/chat-endpoints/${endpointId}/slack/managed/provision`, input),
@@ -248,6 +256,15 @@ export const chatEndpointsApi = {
     api.post<ChatEndpoint>(`/chat-endpoints/${endpointId}/slack/resume`, {}),
   inspectPhoton: (endpointId: string, input: { projectId: string; projectSecret: string }) =>
     api.post<PhotonProjectInspection>(`/chat-endpoints/${endpointId}/photon/inspect`, input),
+  refreshDiscordChannels: (endpointId: string) =>
+    api.post<ChatEndpointResource[]>(
+      `/chat-endpoints/${endpointId}/discord/channels/refresh`,
+      {},
+    ),
+  syncDiscordAvatar: (endpointId: string) =>
+    api.post<ChatEndpoint>(`/chat-endpoints/${endpointId}/discord/avatar`, {}),
+  discordAvatarDownloadUrl: (endpointId: string) =>
+    `/api/chat-endpoints/${endpointId}/discord/avatar.png`,
   generateSetupSecret: (endpointId: string) =>
     api.post<ChatEndpointSetupSecret>(
       `/chat-endpoints/${endpointId}/setup-secret`,

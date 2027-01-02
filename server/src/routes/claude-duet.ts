@@ -7,7 +7,7 @@ import { canConfigureAgentConnection } from "../modules/agent-lifecycle/index.js
 import { accessService } from "../services/access.js";
 import { canActorReadPrivateAgent } from "../services/agent-privacy.js";
 import { agentService } from "../services/agents.js";
-import { assertSupportSessionMayMintCredentials } from "../services/cloud-support-session.js";
+import { assertSupportSessionMayMintCredentials, isCloudSupportSession } from "../services/cloud-support-session.js";
 import { dotInvitationService } from "../services/dot-invitations.js";
 import { dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { authorizeExternalBotOperator } from "../services/external-bot-authority.js";
@@ -72,13 +72,15 @@ export function claudeDuetRoutes(db: Db, resource: LiveOrigin) {
     res.set("Cache-Control", "no-store").status(201).json(await invitations.create(companyId, operatorId, details));
   });
   router.get(path, async (req, res) => {
-    const { companyId, agentId, agent, canManageBinding } = await scope(req);
-    const [enabled, binding] = await Promise.all([broker.enabled(provider), broker.bindingForAgent(companyId, agentId)]);
+    const { companyId, agentId, operatorId, agent, canManageBinding } = await scope(req);
+    const canConfigureConnection = canConfigureAgentConnection(agent);
+    const viewer = canManageBinding && canConfigureConnection && !isCloudSupportSession(req.actor) ? { operatorId } : undefined;
+    const [enabled, binding] = await Promise.all([broker.enabled(provider), broker.bindingForAgent(companyId, agentId, viewer)]);
     const resourceUrl = resolveLiveOrigin(resource);
     res.set("Cache-Control", "no-store").json({
       enabled, resourceUrl: supportsDuetResource(resourceUrl) ? resourceUrl : null,
       agentStatus: agent.status, agentLifecycleState: agent.lifecycleState,
-      canConfigureConnection: canConfigureAgentConnection(agent), canManageBinding,
+      canConfigureConnection, canManageBinding,
       binding: binding?.providerKind === provider ? binding : null,
     });
   });

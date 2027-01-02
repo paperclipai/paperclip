@@ -357,7 +357,7 @@ function startSimulatedRemoteRunnerd(
         return "continue";
       }
 
-      if (commandType === "session.open") {
+      if (commandType === "session.open" || (options.external && commandType === "run.attach")) {
         if (!options.external) {
           sourceSeq += 1;
           sendSecure(
@@ -2097,7 +2097,7 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
         expect(warmTurnStartDispatches).toBe(1);
         expect(retainedFenceSession).not.toBeNull();
 
-        let takenOverDuringInputPrep = false;
+        let takenOverWhileOnSessionPending = false;
         let run2Checkpoints = 0;
         const exec2 = buildExecutionInput(
           "codex",
@@ -2114,19 +2114,44 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
         });
         let sessionPublished = false;
         let sessionPublishedBeforeAttachmentPrep = false;
+        let onSessionResolved = false;
+        let inputsSettledWhileOnSessionPending = false;
+        let resolveInputsSettled!: () => void;
+        const inputsSettled = new Promise<void>((resolve) => {
+          resolveInputsSettled = resolve;
+        });
+        let attachmentsDone = false;
+        let queuedInputDone = false;
+        const noteInputDone = () => {
+          if (attachmentsDone && queuedInputDone) {
+            inputsSettledWhileOnSessionPending = !onSessionResolved;
+            resolveInputsSettled();
+          }
+        };
         await expect(
           executeNativeSession({
             input: exec2,
             backend: backend2,
             existingSession: retainedFenceSession!,
             keepSessionOpen: true,
-            onSession: (next) => {
+            onSession: async (next) => {
               retainedFenceSession = next;
               sessionPublished = next !== null;
+              if (next !== null) {
+                await inputsSettled;
+                takenOverWhileOnSessionPending = true;
+                onSessionResolved = true;
+              }
+            },
+            getFirstTurnQueuedInput: async () => {
+              queuedInputDone = true;
+              noteInputDone();
+              return null;
             },
             prepareWakeAttachmentPrompt: async () => {
               sessionPublishedBeforeAttachmentPrep = sessionPublished;
-              takenOverDuringInputPrep = true;
+              attachmentsDone = true;
+              noteInputDone();
               return "";
             },
             resolveMissingResult: async () => makeStructuredRunResult("Should not submit"),
@@ -2134,7 +2159,7 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
               async openRun() {},
               async checkpointSession() {
                 run2Checkpoints += 1;
-                if (takenOverDuringInputPrep) {
+                if (takenOverWhileOnSessionPending) {
                   throw new Error("native_runner_checkpoint_owner_lost");
                 }
               },
@@ -2163,7 +2188,8 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
           }),
         ).rejects.toThrow("native_runner_checkpoint_owner_lost");
         expect(sessionPublishedBeforeAttachmentPrep).toBe(true);
-        expect(takenOverDuringInputPrep).toBe(true);
+        expect(inputsSettledWhileOnSessionPending).toBe(true);
+        expect(takenOverWhileOnSessionPending).toBe(true);
         expect(run2Checkpoints).toBe(1);
         // The stale owner NEVER submitted `turn.start` to the warm runner!
         expect(warmTurnStartDispatches).toBe(1);
@@ -2205,6 +2231,7 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
       turnId: "turn-ext-1",
       itemId: "item-ext-1",
     };
+    const commands: string[] = [];
     const driver = new RunnerdExternalDriver(
       {
         stateDirectory: root,
@@ -2256,7 +2283,7 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
         } as unknown as RunnerdExternalDriver["options"]["execution"],
         port: {
           attach: async () => async () => undefined,
-          dispatch: async () => undefined,
+          dispatch: async () => "acknowledge" as const,
           settle: async () => undefined,
         },
         readProviderState: async () => null,
@@ -2273,7 +2300,7 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
             harness: "codex",
             commandDelayMs: 2,
             external: true,
-            onRemoteCommandRpc: async () => undefined,
+            onRemoteCommandRpc: async type => { commands.push(type); },
           }),
       },
       DOT_EXTERNAL_CODEC,
@@ -2286,6 +2313,7 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
         normalizedSessionId: identity.normalizedSessionId,
         workingDirectory: root,
       });
+      expect(commands).toEqual(["run.attach"]);
       const turnStartedAt = performance.now();
       await session.startTurn({ message: { role: "user", text: "Hello Dot" } });
       const turnStartElapsedMs = performance.now() - turnStartedAt;

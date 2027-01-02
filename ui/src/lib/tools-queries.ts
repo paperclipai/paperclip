@@ -7,6 +7,7 @@ export const TOOL_PROFILES_STALE_TIME_MS = 30_000;
 export const TOOL_APPLICATIONS_STALE_TIME_MS = 60_000;
 export const TOOL_CONNECTIONS_STALE_TIME_MS = 30_000;
 export const TOOL_CATALOG_STALE_TIME_MS = 60_000;
+export const EFFECTIVE_AGENT_CONNECTIONS_STALE_TIME_MS = 60_000;
 export const COMPANY_ROUTINES_STALE_TIME_MS = 30_000;
 
 function matchesExactKey(key: QueryKey, expected: QueryKey): boolean {
@@ -67,6 +68,15 @@ export function toolCatalogQuery(connectionId: string) {
     queryKey: queryKeys.tools.catalog(connectionId),
     queryFn: ({ signal }) => toolsApi.listCatalog(connectionId, { signal }),
     staleTime: TOOL_CATALOG_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
+  });
+}
+
+export function effectiveAgentConnectionsQuery(companyId: string, agentId: string) {
+  return queryOptions({
+    queryKey: [...queryKeys.tools.effectiveProfilesForAgent(companyId, agentId), "connections"] as const,
+    queryFn: ({ signal }) => toolsApi.getEffectiveProfileConnectionsForAgent(companyId, agentId, { signal }),
+    staleTime: EFFECTIVE_AGENT_CONNECTIONS_STALE_TIME_MS,
     refetchOnWindowFocus: false,
   });
 }

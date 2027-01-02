@@ -198,7 +198,19 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
   async function bindingApprovalDecision(req: Parameters<typeof assertBoard>[0], proposal: {
     kind: string;
     targetId: string | null;
+    proposedByAgentId?: string | null;
+    selfEnvVarName?: string | null;
   }) {
+    if (proposal.kind === "secret") {
+      if (!proposal.selfEnvVarName) return null;
+      if (!proposal.proposedByAgentId) throw unprocessable("Secret proposal agent is missing");
+      return access.decide({
+        actor: req.actor,
+        action: "agent_config:update",
+        resource: { type: "agent", companyId: req.params.companyId as string, agentId: proposal.proposedByAgentId },
+        scope: { requiresChangeGrant: true },
+      });
+    }
     if (proposal.kind !== "binding") return null;
     if (!proposal.targetId) throw unprocessable("Binding proposal target is missing");
     return access.decide({
@@ -227,6 +239,17 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
   router.post("/agents/me/secret-proposals", async (req, res) => {
     const context = await proposalAgentContext(req);
     const body = req.body ?? {};
+    if (
+      body.kind === "secret" &&
+      (
+        body.targetAgentIds !== undefined ||
+        body.agentIds !== undefined ||
+        body.grantAgentIds !== undefined ||
+        body.targetType !== undefined
+      )
+    ) {
+      throw forbidden("Secret proposals can only request env var access for the proposing agent itself");
+    }
     const proposal = body.kind === "secret"
       ? await proposals.createSecret({
           companyId: context.companyId,
@@ -238,6 +261,9 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
           description: body.description,
           value: body.value,
           justification: body.justification,
+          grantSelfAccess: body.grantSelfAccess,
+          envVarName: body.envVarName,
+          targetAgentId: body.targetAgentId,
         })
       : body.kind === "binding"
         ? await proposals.createBinding({ companyId: context.companyId, heartbeatRunId: context.heartbeatRunId }, {
@@ -274,7 +300,12 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     assertBoard(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const status = typeof req.query.status === "string" ? req.query.status : null;
+    const rawStatus = typeof req.query.status === "string" ? req.query.status : null;
+    const status = rawStatus === "all" ? null : rawStatus;
+    const rawOriginIssueId = typeof req.query.originIssueId === "string" ? req.query.originIssueId.trim() : null;
+    if (rawOriginIssueId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawOriginIssueId)) {
+      throw unprocessable("originIssueId must be a valid UUID");
+    }
     const page = proposalListPage(req.query);
     if (req.query.order !== undefined && req.query.order !== "created" && req.query.order !== "resolved") {
       throw unprocessable("order must be created or resolved");
@@ -283,6 +314,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       limit: page.limit + 1,
       offset: page.offset,
       order: req.query.order === "resolved" ? "resolved" : "created",
+      originIssueId: rawOriginIssueId,
     });
     const hasMore = rows.length > page.limit;
     setProposalPaginationHeaders(res, page, hasMore);

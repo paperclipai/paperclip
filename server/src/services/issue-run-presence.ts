@@ -5,6 +5,7 @@ import { executionProjectionsForRuns, executionProjectionForRun } from "./execut
 import {
   buildPreloadedExecutionProjectionRun,
   executionProjectionExtraScalarColumns,
+  liveRunInputContext,
   singlePassLiveRunContextSnapshotSql,
   singlePassLiveRunResultJsonSql,
   stripLiveRunProjectionInternals,
@@ -183,8 +184,7 @@ export function issueRunPresenceService(
       return {
         ...publicFields,
         queuedCommentSourceWakeIds: (ctx.queuedCommentSourceWakeIds as string[] | null | undefined) ?? null,
-        contextCommentId: typeof ctx.commentId === "string" ? ctx.commentId : null,
-        contextWakeCommentId: typeof ctx.wakeCommentId === "string" ? ctx.wakeCommentId : null,
+        ...liveRunInputContext(ctx),
       };
     });
     const preloadedRuns = rawRows.map(buildPreloadedExecutionProjectionRun);
@@ -341,8 +341,7 @@ export function issueRunPresenceService(
           run: {
             ...publicFields,
             queuedCommentSourceWakeIds: (ctx.queuedCommentSourceWakeIds as string[] | null | undefined) ?? null,
-            contextCommentId: typeof ctx.commentId === "string" ? ctx.commentId : null,
-            contextWakeCommentId: typeof ctx.wakeCommentId === "string" ? ctx.wakeCommentId : null,
+            ...liveRunInputContext(ctx),
           },
         };
       });

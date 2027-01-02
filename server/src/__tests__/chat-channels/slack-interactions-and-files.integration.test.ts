@@ -3291,11 +3291,11 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
       try {
         const channel = makeThread({
           channelId:
-            provider === "slack" ? "C-PARTIAL-FILES" : "333333333333332811",
+            provider === "slack" ? "C-PARTIAL-FILES" : "333333333333333333",
           id:
             provider === "slack"
               ? "slack:C-PARTIAL-FILES:4400.81"
-              : "discord:1457808928258658549:333333333333332811:555555555555552811",
+              : "discord:1457808928258658549:333333333333333333:555555555555552811",
           name: "partial-files-restart",
         });
         await deliverMessage({
@@ -3312,6 +3312,13 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
         });
         await qualifySetupRoundTrip(service, endpoint.id);
         await service.test(endpoint.id);
+        if (provider === "discord") {
+          await linkLifecycleFixtureActor({
+            companyId: fixture.companyId,
+            endpointId: endpoint.id,
+            externalId: "U-EXTERNAL",
+          });
+        }
         const [conversation] = await service.listConversations(endpoint.id);
         if (!conversation)
           throw new Error("Expected partial-file conversation");
@@ -3385,7 +3392,7 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
         ).toEqual([[], ...attachmentIds.map((id) => [id])]);
         expect(initialBatch[2]!.id).toBe(blocked.id);
         expect(initialRuntime.posts).toEqual([
-          { threadId: channel.thread.id, text: provider === "slack" ? `**Owner User (via Paperclip)**\n\n${text}` : text },
+          { threadId: channel.thread.id, text: `**Owner User (via Paperclip)**\n\n${text}` },
           {
             threadId: channel.thread.id,
             text: provider === "slack" ? "" : "Shared selected-1.txt.",
@@ -4534,7 +4541,7 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
       if (!attachmentRow) throw new Error("Expected attachment metadata");
       await db
         .update(assets)
-        .set({ contentType: "application/x-executable" })
+        .set({ contentType: "not-a-valid-mime" })
         .where(eq(assets.id, attachmentRow.assetId));
       await db
         .update(chatPublications)

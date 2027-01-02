@@ -15,6 +15,7 @@ import { withSkillPackageReadScope } from "../skill-package-store.js";
 import { prepareRuntimeContextSource } from "./runtime-context.js";
 import { readLocalManifest } from "./runtime-skill-preservation.js";
 import { stageMissingSkillPackages, type AuthorizedSkillPackage } from "./remote-skill-delivery.js";
+import type { PrefetchedPluginAssetRun } from "./warm-plugin-skill-access.js";
 
 type Prepare = Extract<PluginEnvironmentTaskOperation, { kind: "prepare" }>;
 type DirectoryDescription = Awaited<ReturnType<typeof loadDirectory>>;
@@ -92,6 +93,8 @@ function offerMatchesAuthorizedStaging(
   return true;
 }
 
+export type { PrefetchedPluginAssetRun };
+
 /** Called only after the host has bound the worker, lease, run and project scope.
  * Keep the same requirements (and digest) on both calls. Only delivery changes. */
 export async function preparePluginAssets(
@@ -99,10 +102,11 @@ export async function preparePluginAssets(
   binding: { companyId: string; runId: string; agentId: string },
   taskId: string,
   operation: Prepare,
-  { version, deadline, cancellation }: {
+  { version, deadline, cancellation, prefetchedRun }: {
     version?: 1 | 2;
     deadline: number;
     cancellation?: AbortSignal;
+    prefetchedRun?: PrefetchedPluginAssetRun;
   },
   dispatch: (request: Prepare, remainingMs: number) => Promise<unknown>,
 ) {
@@ -138,6 +142,18 @@ export async function preparePluginAssets(
       // Same-task warm turn: overlap the current-run skill access DB check with
       // the plugin prepare RPC, and fail closed before returning if access was revoked.
       const accessCheckPromise = (async () => {
+        if (prefetchedRun !== undefined) {
+          const { verifyCachedOfferSkillAccessFast } = await import("./warm-plugin-skill-access.js");
+          const fastStaged = await verifyCachedOfferSkillAccessFast(
+            db,
+            binding,
+            context,
+            prefetchedRun,
+            packages,
+          );
+          if (fastStaged !== null) return fastStaged;
+          packages.clear();
+        }
         const source = await prepareRuntimeContextSource(db, binding, context, {
           deferUntilStaged: false,
           remoteLaunch: true,

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
-import type { InstanceExperimentalSettings, InstanceGeneralSettings, Issue, IssueComment } from "@paperclipai/shared";
+import type { InstanceGeneralSettings, Issue, IssueComment } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
 import { getIssueRecentCommentsQueryOptions } from "./issue-comment-window-query";
 import {
@@ -172,6 +172,16 @@ function mergeIssueSnapshots(existing: Issue | undefined, incoming: Issue): Issu
 
 export function getIssueDetailCacheRefs(issue: Pick<Issue, "id" | "identifier">): string[] {
   return collectIssueRefs(null, issue);
+}
+
+export function invalidateIssueDetails(queryClient: QueryClient, issueId: string): Promise<void> {
+  const [scope, detail] = queryKeys.issues.detail(issueId);
+  return queryClient.invalidateQueries({
+    predicate: ({ queryKey, state }) =>
+      queryKey[0] === scope
+      && queryKey[1] === detail
+      && (queryKey[2] === issueId || (state.data as Partial<Issue> | undefined)?.id === issueId),
+  });
 }
 
 export function getCachedIssueDetail(
@@ -485,8 +495,7 @@ export function prefetchIssueDetailForNavigation(
   issueRef: string,
   options?: { issue?: Issue | null; history?: boolean },
 ) {
-  const fullHistory = queryClient.getQueryData(["issues", "history-expanded", issueRef]) === true
-    || queryClient.getQueryData<InstanceExperimentalSettings>(queryKeys.instance.experimentalSettings)?.enableClassicTaskInterface === true;
+  const fullHistory = queryClient.getQueryData(["issues", "history-expanded", issueRef]) === true;
   if (fullHistory) {
     return Promise.all([
       prefetchIssueDetail(queryClient, issueRef, options),

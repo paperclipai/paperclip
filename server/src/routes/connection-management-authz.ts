@@ -136,6 +136,7 @@ export function connectionManagementGuard(db: Db, purpose: "tool" | "chat" | "ai
       };
       const addSelectors = (selected: Record<string, unknown>[]) => selected.forEach(addSelector);
       addSelectors([body, body.access && typeof body.access === "object" ? body.access : {}, body.selectors ?? {}, ...(Array.isArray(body.entries) ? body.entries : [])]);
+      if (req.params.catalogEntryId) addSelector({ catalogEntryId: req.params.catalogEntryId });
       const lookupCache = new Map<string, Promise<unknown>>();
       const lookup = <T,>(key: string, read: () => PromiseLike<T>): Promise<T> => {
         let pending = lookupCache.get(key);

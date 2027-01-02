@@ -25,6 +25,7 @@ import {
   APP_STORE_DEFINITIONS,
   isConnectorFeatureEnabled,
   GITHUB_CONNECTOR_PROFILES,
+  gitHubToolsetSelectionSchema,
   GOOGLE_WORKSPACE_CONNECTOR_PROFILES,
   isAgentStatusAssignableToWork,
   isGitHubConnectorProfileId,
@@ -54,6 +55,7 @@ import {
   createToolProfileBindingForProfileSchema,
   createToolProfileEntryForProfileSchema,
   createToolProfileWithEntriesSchema,
+  githubAdvisoryAccessSchema,
   deleteToolProfileSchema,
   duplicateToolPolicySchema,
   disableToolStdioCommandTemplateSchema,
@@ -103,6 +105,7 @@ import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-
 import { authorizationService } from "../services/authorization.js";
 import { mcpAppViewsService } from "../services/mcp-app-views.js";
 import { createConnectionContentDeletion } from "../services/tool-access/connections/content-deletion.js";
+import { githubAdvisoryAccessService } from "../services/connectors/github/advisory-access.js";
 import { logger } from "../middleware/logger.js";
 import { getRunLogStore } from "../services/run-log-store.js";
 import { listCompanyProviderToolIcons } from "../services/tool-access/catalog/icons.js";
@@ -2163,7 +2166,7 @@ export function toolAccessRoutes(
     const status = (TOOL_ACTION_REQUEST_STATUSES as readonly string[]).includes(statusRaw)
       ? (statusRaw as (typeof TOOL_ACTION_REQUEST_STATUSES)[number])
       : "pending";
-    res.json({ actionRequests: await filterConnectionManagementRows(db, req, "connections:read", await svc.listActionRequests(companyId, status), row => ({ connectionId: row.connectionId, issueId: row.request.issueId })) });
+    res.json({ actionRequests: await filterConnectionManagementRows(db, req, "connections:read", await svc.listActionRequests(companyId, status, { actor: req.actor }), row => ({ connectionId: row.connectionId, issueId: row.request.issueId })) });
   });
 
   router.post("/companies/:companyId/tools/examples/:id/install", managementGuard("connections:configure", "POST /companies/:companyId/tools/examples/:id/install", { personal: true }), async (req, res) => {
@@ -3101,6 +3104,28 @@ export function toolAccessRoutes(
     res.json(result);
   });
 
+  router.patch("/tool-connections/:connectionId/github-toolsets", managementGuard("connections:configure", "PATCH /tool-connections/:connectionId/github-toolsets", { personal: true }), validate(gitHubToolsetSelectionSchema), async (req, res) => {
+    const existing = await getAccessibleResource(req, res, svc.getConnection(req.params.connectionId as string), "Tool connection not found");
+    if (!existing) return;
+    await assertToolConnectionConfigureAccess(req, existing);
+    const actor = connectionRequestActor(req);
+    const result = await svc.refreshCatalog(existing.id, actor, { githubToolsets: req.body });
+    await logActivity(db, {
+      companyId: existing.companyId,
+      ...actor,
+      action: "tool_connection.github_toolsets_updated",
+      entityType: "tool_connection",
+      entityId: existing.id,
+      details: {
+        mode: req.body.mode,
+        additionalToolsets: req.body.additionalToolsets,
+        discoveredCount: result.discoveredCount,
+        quarantinedCount: result.quarantinedCount,
+      },
+    });
+    res.json(result);
+  });
+
   router.get("/tool-connections/:connectionId/catalog", managementGuard("connections:read", "GET /tool-connections/:connectionId/catalog", { personal: true }), async (req, res) => {
     assertBoardOrAgent(req);
     const ref = resolveAuthorizedConnectionRef(req);
@@ -3115,6 +3140,37 @@ export function toolAccessRoutes(
         }),
       }),
     });
+  });
+
+  const githubAdvisories = githubAdvisoryAccessService(db);
+
+  router.get("/tool-connections/:connectionId/catalog/:catalogEntryId/github-advisory-access", managementGuard("connections:profiles", "GET /tool-connections/:connectionId/catalog/:catalogEntryId/github-advisory-access", { personal: true }), async (req, res) => {
+    const connection = await getAccessibleResource(req, res, svc.getConnectionRow(req.params.connectionId as string), "Tool connection not found");
+    if (!connection) return;
+    await assertToolConnectionConfigureAccess(req, connection);
+    const entryId = req.params.catalogEntryId as string;
+    if (!isUuidLike(entryId)) throw notFound("Repository security advisory action not found");
+    res.json(await githubAdvisories.get(connection, entryId));
+  });
+
+  router.put("/tool-connections/:connectionId/catalog/:catalogEntryId/github-advisory-access", managementGuard("connections:profiles", "PUT /tool-connections/:connectionId/catalog/:catalogEntryId/github-advisory-access", { personal: true }), validate(githubAdvisoryAccessSchema), async (req, res) => {
+    assertBoard(req);
+    const connection = await getAccessibleResource(req, res, svc.getConnectionRow(req.params.connectionId as string), "Tool connection not found");
+    if (!connection) return;
+    await assertToolConnectionConfigureAccess(req, connection);
+    const entryId = req.params.catalogEntryId as string;
+    if (!isUuidLike(entryId)) throw notFound("Repository security advisory action not found");
+    const actor = connectionRequestActor(req);
+    const result = await githubAdvisories.save(connection, entryId, req.body, actor);
+    await logActivity(db, {
+      companyId: connection.companyId,
+      ...actor,
+      action: "tool_connection.github_advisory_access_updated",
+      entityType: "tool_connection",
+      entityId: connection.id,
+      details: { catalogEntryId: entryId, ...req.body },
+    });
+    res.json(result);
   });
 
   // Provider tool icons for the task chat's tool rows. Same gate and

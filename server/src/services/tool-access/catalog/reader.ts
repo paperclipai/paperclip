@@ -6,7 +6,7 @@ import { restConnectorFor } from "../../connectors/rest-registry.js";
 import { desc, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { toolCatalogEntries, toolConnections } from "@paperclipai/db";
-import type { ToolCatalogEntry } from "@paperclipai/shared";
+import { isHostedGitHubOrgAdvisoryAction, type ToolCatalogEntry } from "@paperclipai/shared";
 
 import { logger } from "../../../middleware/logger.js";
 import { isIdleTaskDrainActive, trackIdleWork } from "../../task-admission.js";
@@ -126,7 +126,12 @@ export function createToolCatalogReader(db: Db, options: { catalogCacheTtlMs?: n
         .filter((row) => !nativeRest || (row.status !== "removed" && (
           nativeProvider ? nativeProvider.isToolName(row.toolName) : restConnector!.tools.some(tool => tool.name === row.toolName)
         )))
-        .map((row) => toCatalogEntryForConnection(row, connection));
+        .map((row) => toCatalogEntryForConnection(
+          isHostedGitHubOrgAdvisoryAction(connection, row.toolName)
+            ? { ...row, status: "disabled", quarantineReason: null, quarantinedAt: null }
+            : row,
+          connection,
+        ));
     }
   };
 }

@@ -318,7 +318,6 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
         onUnlinkRelation={vi.fn()}
         onLinkTask={vi.fn()}
         onUnlinkTask={vi.fn()}
-        onSaveDocumentBody={vi.fn()}
         onToggleArchive={vi.fn()}
       />,
     );
@@ -397,7 +396,6 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
         onUnlinkRelation={vi.fn()}
         onLinkTask={vi.fn()}
         onUnlinkTask={vi.fn()}
-        onSaveDocumentBody={vi.fn()}
         onToggleArchive={vi.fn()}
       />,
     );
@@ -438,7 +436,6 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
         onUnlinkRelation={vi.fn()}
         onLinkTask={vi.fn()}
         onUnlinkTask={vi.fn()}
-        onSaveDocumentBody={vi.fn()}
         onToggleArchive={vi.fn()}
       />,
     );
@@ -565,7 +562,6 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
         onUnlinkRelation={vi.fn()}
         onLinkTask={vi.fn()}
         onUnlinkTask={vi.fn()}
-        onSaveDocumentBody={vi.fn()}
         onToggleArchive={vi.fn()}
       />,
     );
@@ -598,7 +594,6 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
         onUnlinkRelation={vi.fn()}
         onLinkTask={vi.fn()}
         onUnlinkTask={vi.fn()}
-        onSaveDocumentBody={vi.fn()}
         onToggleArchive={vi.fn()}
       />,
     );
@@ -631,7 +626,6 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
         onUnlinkRelation={vi.fn()}
         onLinkTask={vi.fn()}
         onUnlinkTask={vi.fn()}
-        onSaveDocumentBody={vi.fn()}
         onToggleArchive={vi.fn()}
       />,
     );
@@ -690,7 +684,6 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
         onUnlinkRelation={vi.fn()}
         onLinkTask={vi.fn()}
         onUnlinkTask={vi.fn()}
-        onSaveDocumentBody={vi.fn()}
         onToggleArchive={vi.fn()}
       />,
     );
@@ -715,7 +708,6 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
         onUnlinkRelation={vi.fn()}
         onLinkTask={vi.fn()}
         onUnlinkTask={vi.fn()}
-        onSaveDocumentBody={vi.fn()}
         onToggleArchive={vi.fn()}
       />,
     );
@@ -860,7 +852,7 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
     expect(headerLink).not.toBeNull();
     const href = headerLink!.getAttribute("href") ?? "";
     const parsed = new URL(href, "https://example.test");
-    expect(parsed.pathname).toBe("/PAP/records/marketing/waves");
+    expect(parsed.pathname).toBe("/PAP/databases/marketing/waves");
     expect(parsed.searchParams.getAll("filter")).toEqual([
       `campaign:eq:${CAMPAIGN_RECORD.id}`,
     ]);
@@ -884,7 +876,7 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
     const headerLink = container.querySelector("h3 a") as HTMLAnchorElement | null;
     expect(headerLink).not.toBeNull();
     const parsed = new URL(headerLink!.getAttribute("href") ?? "", "https://example.test");
-    expect(parsed.pathname).toBe("/PAP/records/marketing/waves");
+    expect(parsed.pathname).toBe("/PAP/databases/marketing/waves");
     expect(parsed.searchParams.getAll("filter")).toEqual([
       `col-wave-campaign:eq:${CAMPAIGN_RECORD.id}`,
     ]);

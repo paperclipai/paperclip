@@ -771,7 +771,7 @@ describeEmbedded("warm PRP attach & pre-turn statement/RPC budgets (meterDatabas
     expect(postOpenAndFlush.statements - postPrefetch.statements).toBe(0);
     expect(postOpenAndFlush.waits - postPrefetch.waits).toBe(0);
 
-    // 2. Pre-result checkpointSession() runs in 1 cancellation-safe transaction (BEGIN + SELECT FOR UPDATE + UPDATE + COMMIT = 4 statements)
+    // 2. Unowned pre-result checkpointSession() runs in 1 cancellation-safe transaction (BEGIN + SELECT FOR UPDATE + UPDATE + COMMIT = 4 statements)
     //    and 0 runEvents statements, and recovery_only appendHeartbeatRunEvent runs 1 runEvents statement/wait (0 primary statements).
     const preSessionCpPrimary = primaryMeter.read();
     const preSessionCpEvents = runEventsMeter.read();

@@ -295,7 +295,7 @@ describe("codex remote execution", () => {
       const invocation = runChildProcess.mock.calls[0] as unknown as [string, string, string[], { env: Record<string, string> }];
       expect(invocation[3].env).toMatchObject({ CODEX_HOME: "/tmp/paperclip-ssh-runtime.selected/home", HOME: "/tmp/paperclip-ssh-runtime.selected", OPENAI_API_KEY: "" });
       expect(await readFile(path.join(home, "auth.json"), "utf8")).toBe(refreshed);
-      expect(runSshCommand).toHaveBeenCalledWith(expect.anything(), "rm -rf -- '/tmp/paperclip-ssh-runtime.selected'", expect.anything());
+      expect(runSshCommand).toHaveBeenCalledWith(expect.anything(), expect.stringContaining("rm -rf -- '/tmp/paperclip-ssh-runtime.selected'"), expect.anything());
     } finally {
       runSshCommand.mockReset().mockResolvedValue({ stdout: Buffer.from("{}").toString("base64"), stderr: "" });
     }

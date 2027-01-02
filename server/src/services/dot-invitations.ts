@@ -1,7 +1,6 @@
-import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { activityLog, agents, companies, dotAgentBindings, type Db } from "@paperclipai/db";
 import { agentService } from "./agents.js";
-import { filterReadableAgentsForPrivacy } from "./agent-privacy.js";
 import { createAgentLifecycle, scheduleAgentLifecycle } from "./agent-lifecycle.js";
 import { withSingleAdvisoryLock } from "./session-advisory-lock.js";
 import { approvalService } from "./approvals.js";
@@ -11,6 +10,7 @@ import { loadDefaultAgentInstructionsBundle } from "./default-agent-instructions
 import { logActivity } from "./activity-log.js";
 import { dotRunnerBroker } from "./dot-runner-broker.js";
 import { resolveExternalRunnerEnvironmentId } from "./agent-runner-selection.js";
+import { firstReadablePersonalInvitation, invitationCanRecoverHire, invitationCanRemainVisible, isInvitationTeardown } from "./personal-agent-invitation-state.js";
 import { notFound, unprocessable } from "../errors.js";
 
 const invitationProviders = {
@@ -26,21 +26,16 @@ export function dotInvitationService(db: Db, provider: keyof typeof invitationPr
     const rows = await database.select({ agent: agents, binding: dotAgentBindings })
       .from(agents).leftJoin(dotAgentBindings, and(eq(dotAgentBindings.agentId, agents.id),
         eq(dotAgentBindings.companyId, agents.companyId), eq(dotAgentBindings.providerKind, provider), isNull(dotAgentBindings.revokedAt)))
-      .where(and(eq(agents.companyId, companyId), ne(agents.status, "terminated"),
+      .where(and(eq(agents.companyId, companyId), invitationCanRemainVisible,
         eq(agents.adapterType, "paperclip_runner"), sql`${agents.adapterConfig}->>'provider' = ${provider}`,
-        sql`((${recoverIncomplete} and ${agents.metadata}->${invitationKey}->>'operatorId' = ${operatorId}
+        sql`((${recoverIncomplete} and ${invitationCanRecoverHire} and ${agents.metadata}->${invitationKey}->>'operatorId' = ${operatorId}
           and ${agents.lifecycleOperation}->>'responsibleUserId' = ${operatorId}) or exists (select 1 from ${activityLog} where ${activityLog.companyId} = ${agents.companyId}
           and ${activityLog.entityId} = ${agents.id}::text and ${activityLog.entityType} = 'agent'
           and ${activityLog.actorType} = 'user' and ${activityLog.actorId} = ${operatorId}
           and ${activityLog.action} = 'agent.hire_created' and ${activityLog.details}->>'source' = ${source}))`)).orderBy(desc(agents.createdAt));
     const unfinished = rows.filter(row => row.binding?.status !== "ready" || row.agent.lifecycleState !== "ready")
       .map(row => row.agent);
-    if (provider !== "claude_duet") return unfinished[0] ?? null;
-    // An invitation can become private after it was issued. Do not disclose or
-    // resume it through the original operator's invite history after access ends.
-    const readable = await filterReadableAgentsForPrivacy(database, companyId,
-      { type: "board", source: "session", userId: operatorId }, unfinished);
-    return readable[0] ?? null;
+    return firstReadablePersonalInvitation(database, companyId, operatorId, unfinished);
   }
   async function describe(agent: Pick<typeof agents.$inferSelect, "id" | "name" | "companyId" | "status" | "role" | "reportsTo" | "metadata">, database: Db = db) {
     const approval = await approvalService(database).findOpenHireApprovalForAgent(agent.companyId, agent.id);
@@ -64,6 +59,7 @@ export function dotInvitationService(db: Db, provider: keyof typeof invitationPr
         if (company.status !== "active") throw unprocessable(`Activate this company before inviting ${providerName}.`);
         const existing = await pending(database, companyId, operatorId, true);
         if (existing) {
+          if (isInvitationTeardown(existing.lifecycleState)) return describe(existing, database);
           const [completed] = await database.select({ id: activityLog.id }).from(activityLog).where(and(
             eq(activityLog.companyId, companyId), eq(activityLog.entityId, existing.id),
             eq(activityLog.action, "agent.hire_created"), eq(activityLog.actorId, operatorId),

@@ -9,6 +9,7 @@ import {
   createAgentSetupProgressSchema,
   finishAgentSetupSchema,
   setAgentSetupChecklistSchema,
+  submitAgentSetupDiscordBotSchema,
   submitAgentSetupGitHubAppSchema,
   submitAgentSetupOAuthClientSchema,
   updateAgentSetupItemSchema,
@@ -58,6 +59,10 @@ export function agentSetupProgressAgentRoutes(db: Db) {
   router.post("/api/agent-setup-progress/:id/github-app", validate(submitAgentSetupGitHubAppSchema), async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     res.json(await service.submitGitHubApp(progressId(req), req.header("authorization"), req.body));
+  });
+  router.post("/api/agent-setup-progress/:id/discord-bot", validate(submitAgentSetupDiscordBotSchema), async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json(await service.submitDiscordBot(progressId(req), req.header("authorization"), req.body));
   });
   return router;
 }
@@ -166,6 +171,53 @@ export function agentSetupProgressBoardRoutes(db: Db) {
       installationId: githubApp.installationId,
       privateKey: githubApp.privateKey,
     });
+  });
+  router.get("/agent-setup-progress/:id/discord-bot", async (req, res) => {
+    assertBoard(req);
+    const id = idSchema.safeParse(req.params.id);
+    const discordBot = await getAccessibleResource(
+      req,
+      res,
+      id.success ? service.getDiscordBot(id.data) : null,
+      "Setup progress Discord bot not found",
+    );
+    if (!discordBot) return;
+    const { actorId } = getActorInfo(req);
+    const unrestricted = req.actor.source === "local_implicit" || req.actor.isInstanceAdmin;
+    if (!unrestricted && discordBot.createdByUserId !== actorId) {
+      res.status(404).json({ error: "Setup progress Discord bot not found" });
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Pragma", "no-cache");
+    res.json({
+      applicationId: discordBot.applicationId,
+      guildId: discordBot.guildId,
+      botToken: discordBot.botToken,
+    });
+  });
+  router.delete("/agent-setup-progress/:id/discord-bot", async (req, res) => {
+    assertBoard(req);
+    const id = idSchema.safeParse(req.params.id);
+    const existing = await getAccessibleResource(
+      req,
+      res,
+      id.success ? service.get(id.data) : null,
+      "Setup progress Discord bot not found",
+    );
+    if (!existing || existing.purpose !== "discord_bot_connection") {
+      if (existing) res.status(404).json({ error: "Setup progress Discord bot not found" });
+      return;
+    }
+    const { actorId } = getActorInfo(req);
+    const unrestricted = req.actor.source === "local_implicit" || req.actor.isInstanceAdmin;
+    if (!unrestricted && existing.createdByUserId !== actorId) {
+      res.status(404).json({ error: "Setup progress Discord bot not found" });
+      return;
+    }
+    await service.consumeDiscordBot(existing.id);
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ ok: true });
   });
   return router;
 }

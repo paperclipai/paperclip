@@ -216,9 +216,11 @@ no results yet, both keys leave the draft unchanged. Hover over a task chip
 to see its title, status and assignee.
 
 Task reply and new-task composers submit with Enter by default; Shift+Enter
-adds a new line. Settings → Experimental → **Command/Ctrl+Enter to Submit**
-restores the previous behavior, where Enter adds a new line and Command/Ctrl+Enter
-submits.
+adds a new line. Each person can turn on **Use ⌘+Return to send** (Ctrl+Enter on
+Windows and Linux) in Settings → Profile. Enter then adds a new line in every
+multiline input that sends on Enter. On mobile, Return always adds a new line and
+the send button sends. The instance setting `enableLegacyComposerSubmit` is only
+the default for people who have not chosen.
 
 New-task submission closes the composer immediately and saves in the background.
 The person can start another task while earlier requests are pending. A failed
@@ -503,6 +505,13 @@ own chat. It never carries the person's authority, and agent comment permissions
 still apply.
 
 Coordinator is the standard workspace for everyone. Settings → Experimental offers a personal **Classic workspace** opt-in, off by default. Historical Coordinator experiment settings do not enable Classic. Agent Chat is available to everyone on new and existing instances. The retired `enableAgentChat` key remains accepted for compatibility; stored and managed off values are ignored. Each person has one persistent task-backed conversation per agent and company, with ordinary company task visibility. The shared task composer, transcript, tools, files, and document panel remain the interaction surface. Agents clarify goals and hand substantial execution to linked, assigned tasks; a reply ends a turn without completing the conversation. `/new` starts fresh provider context in the same conversation while preserving visible history and artifacts. Healthy idle conversations wait for a message and do not count as unfinished execution work. See `doc/plans/2026-09-10-agent-chat.md` for the implementation contract.
+
+When an attempt ends, Paperclip can briefly keep the task in Working while it
+checks for automatic recovery. The interruption response can include
+`recheckAfterMs`, the remaining time before chat should refresh that state.
+The refresh checks for a successor or a final outcome without starting another
+run. Chat keeps a saved failure or timeout visible during that wait. The check
+alone does not add a new turn or a Stop button. Cancelled turns show Stopped.
 
 Document links labeled to open in the sidebar keep the conversation on screen
 and show the requested document revision. **Open source task** in the sidebar

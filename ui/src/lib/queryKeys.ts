@@ -86,6 +86,8 @@ export const queryKeys = {
     connectionStoredContentDeletion: (connectionId: string) =>
       ["tools", "connection", connectionId, "stored-content", "deletion"] as const,
     catalog: (connectionId: string) => ["tools", "connection", connectionId, "catalog"] as const,
+    githubAdvisoryAccess: (connectionId: string, entryId: string) =>
+      ["tools", "connection", connectionId, "github-advisory-access", entryId] as const,
     connectionActivity: (connectionId: string) =>
       ["tools", "connection", connectionId, "activity"] as const,
     testAgents: (connectionId: string) =>
@@ -312,6 +314,11 @@ export const queryKeys = {
     history: (companyId: string, recordId: string, filters?: object) =>
       ["records", companyId, "history", recordId, filters ?? {}] as const,
     forIssue: (issueId: string) => ["records", "for-issue", issueId] as const,
+    documentAnnotations: (
+      recordId: string,
+      key: "notes",
+      status: "open" | "resolved" | "all" = "all",
+    ) => ["records", "document-annotations", recordId, key, status] as const,
   },
   mcpApps: {
     views: (issueId: string) => ["mcp-app-views", issueId] as const,
@@ -653,6 +660,8 @@ export const queryKeys = {
       q?: string,
       groupBy?: string,
       groupIssueId?: string,
+      projectId?: string,
+      agentId?: string,
     ) =>
       [
         "artifacts",
@@ -661,9 +670,13 @@ export const queryKeys = {
         q ?? "",
         groupBy ?? "none",
         groupIssueId ?? "",
+        projectId ?? "",
+        agentId ?? "",
       ] as const,
     byAgent: (companyId: string, agentId: string) =>
       ["artifacts", companyId, "by-agent", agentId] as const,
+    byProject: (companyId: string, projectId: string) =>
+      ["artifacts", companyId, "by-project", projectId] as const,
   },
   budgets: {
     overview: (companyId: string) =>
@@ -748,6 +761,8 @@ export const queryKeys = {
       ["my-user-secrets", companyId] as const,
     proposals: (companyId: string, status: string = "pending") =>
       ["secret-proposals", companyId, status] as const,
+    proposalsForIssue: (companyId: string, issueId: string) =>
+      ["secret-proposals", companyId, "issue", issueId] as const,
   },
   companySearch: {
     search: (
@@ -819,6 +834,8 @@ export const queryKeys = {
   heartbeats: (companyId: string, agentId?: string) =>
     ["heartbeats", companyId, agentId] as const,
   runDetail: (runId: string) => ["heartbeat-run", runId] as const,
+  runReplacementCheck: (runId: string, companyId: string, agentId: string) =>
+    ["run-replacement-check", companyId, agentId, runId] as const,
   providerTraceMetadata: (companyId: string, runIds: readonly string[]) =>
     ["provider-trace-metadata", companyId, [...runIds].sort()] as const,
   runWorkspaceOperations: (runId: string) =>

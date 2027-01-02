@@ -341,8 +341,19 @@ export function readNativeTurnFailureDiagnostic(value: unknown): NativeTurnFailu
 export const ACPX_STALLED_TOOL_ERROR_CODE = "acpx_stalled_tool";
 export const ACPX_STALLED_TOOL_FALLBACK_MESSAGE =
   "A pending tool call had no update and Paperclip ended the hung turn.";
-const ACPX_STALLED_TOOL_MESSAGE_PATTERN =
+export const ACPX_STALLED_TOOL_MESSAGE_PATTERN =
   /^A pending tool call \(kind (read|edit|delete|move|search|execute|think|fetch|switch_mode|other|unknown)\) had no update and the turn remained silent for (\d{1,7})s; Paperclip ended the hung turn\.$/;
+
+export function isAcpxStalledToolMessage(message: unknown): boolean {
+  if (typeof message !== "string") return false;
+  return (
+    ACPX_STALLED_TOOL_MESSAGE_PATTERN.test(message) ||
+    message === ACPX_STALLED_TOOL_FALLBACK_MESSAGE ||
+    /\bA pending tool call(?: \(kind [^)]+\))? had no update and (?:the turn remained silent for \d+s; )?Paperclip ended the hung turn\b/.test(
+      message,
+    )
+  );
+}
 const ACPX_STALLED_TOOL_KINDS = new Set([
   "read", "edit", "delete", "move", "search", "execute", "think", "fetch", "switch_mode", "other", "unknown",
 ]);
@@ -420,6 +431,8 @@ function buildAcpxStalledToolClassification(
 }
 
 export const ACPX_TOOL_CALL_RETIRED_ERROR_CODE = "provider_tool_call_retired";
+/** Runnerd's own code for an ACPX turn it failed after a sidecar command was rejected. */
+const ACPX_PROVIDER_TRANSPORT_FAILED_CODE = "acpx_provider_transport_failed";
 export const ACPX_TOOL_CALL_RETIRED_FALLBACK_MESSAGE =
   "A pending tool call was retired after turn completion.";
 const ACPX_TOOL_CALL_RETIRED_MESSAGE_PATTERN =
@@ -555,15 +568,20 @@ export function createNativeProviderFailureObservation(
           overloadedTurnId = event.turnId;
         }
         const errorRecord = record(event.payload.error);
-        if (provider.kind === "acpx" && errorRecord.code === ACPX_STALLED_TOOL_ERROR_CODE) {
+        if (provider.kind === "acpx" && (errorRecord.code === ACPX_STALLED_TOOL_ERROR_CODE || isAcpxStalledToolMessage(errorRecord.message))) {
           stalledToolTurns.set(event.turnId, buildAcpxStalledToolClassification(errorRecord.message, provider.agent));
         }
         if (provider.kind === "acpx") {
           const payload = record(event.payload);
-          // A retired tool call failure is only valid when runner synthesized the failure event
-          // (providerTerminalObserved === false). An error object from a provider-observed terminal
-          // cannot authenticate command rejection or retired tool classification.
-          const isRunnerSynthesized = payload.providerTerminalObserved === false;
+          // A retired tool call failure is only valid when runner synthesized the failure event.
+          // An error object from a provider-observed terminal cannot authenticate command
+          // rejection or retired tool classification. Runnerd marks its own failure with
+          // providerTerminalObserved === false, but the Codex notification facade that carries
+          // runnerd ACPX events forwards only { status, error }. Its runner-owned transport code
+          // survives that facade; ACPX provider terminals never carry it.
+          const isRunnerSynthesized = payload.providerTerminalObserved === false ||
+            (payload.providerTerminalObserved === undefined &&
+              errorRecord.code === ACPX_PROVIDER_TRANSPORT_FAILED_CODE && errorRecord.recoverable === false);
           if (isRunnerSynthesized) {
             const sidecarRejection = record(errorRecord.sidecarRejection ?? payload.sidecarRejection);
             const commandRejection = record(errorRecord.commandRejection ?? payload.commandRejection);

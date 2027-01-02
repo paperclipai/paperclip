@@ -280,6 +280,30 @@ describe("AgentConversationSidebar row kebab menu", () => {
     expect(trigger?.textContent).not.toContain("7");
   });
 
+  it("renders a discoverable Configure agent link in mobileSwitcher pointing to agent configuration", () => {
+    const onConfigureAgent = vi.fn();
+    renderSidebar({
+      mobileSwitcher: true,
+      agents: [
+        makeAgent({ id: "agent-1", name: "Antigravity", urlKey: "antigravity" }),
+      ],
+      activeId: "agent-1",
+      onConfigureAgent,
+    });
+
+    const configureLink = container.querySelector<HTMLAnchorElement>('[data-mobile-chat-configure="true"]');
+    expect(configureLink).not.toBeNull();
+    expect(configureLink?.getAttribute("aria-label")).toBe("Configure Antigravity");
+    expect(configureLink?.getAttribute("href")).toBe("/PAP/agents/antigravity/runtime");
+
+    act(() => {
+      configureLink!.click();
+    });
+    expect(onConfigureAgent).toHaveBeenCalledTimes(1);
+    expect(onConfigureAgent.mock.calls[0]?.[0]?.id).toBe("agent-1");
+    expect(container.querySelector('[data-testid="location"]')?.textContent).toBe("/PAP/agents/antigravity/runtime");
+  });
+
   it("keeps pinned unread rows readable on touch pointers by anchoring the badge to the avatar", () => {
     renderSidebar({
       pinnedAgentIds: ["agent-1"],

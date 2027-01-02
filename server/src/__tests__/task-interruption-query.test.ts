@@ -595,31 +595,38 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     const companyId = randomUUID(), otherId = randomUUID(), agentId = randomUUID();
     await db.insert(companies).values([companyId, otherId].map(id => ({ id, name: "Selectors", issuePrefix: `S${id.slice(0, 7)}` })));
     await db.insert(agents).values({ id: agentId, companyId, name: "Selector agent", adapterType: "process" });
-    const input = await db.insert(issues).values(Array.from({ length: 10 }, (_, n) => ({ companyId, title: `Selector ${n}`, status: "in_progress", assigneeAgentId: agentId }))).returning();
+    const input = await db.insert(issues).values(Array.from({ length: 10 }, (_, n) => ({
+      id: n === 3 || n === 4 ? `a${randomUUID().slice(1)}` : undefined,
+      companyId, title: `Selector ${n}`, status: "in_progress", assigneeAgentId: agentId,
+    }))).returning();
     const base = { companyId, agentId, status: "failed", createdAt: new Date("2026-10-27T00:00:00Z") };
     const winnerIds = Array.from({ length: 7 }, () => randomUUID());
-    await db.$client.unsafe("alter table heartbeat_runs disable trigger heartbeat_runs_set_scope_kind");
-    await db.insert(heartbeatRuns).values([
-      { ...base, id: winnerIds[0], nativeIssueId: input[0]!.id, issueId: input[1]!.id, scopeKind: "issue", contextSnapshot: { issueId: input[2]!.id } },
-      { ...base, id: winnerIds[1], issueId: input[1]!.id, scopeKind: "issue", contextSnapshot: { issueId: input[2]!.id } },
-      { ...base, id: winnerIds[2], contextSnapshot: { issueId: input[2]!.id } },
-      { ...base, nativeIssueId: randomUUID(), contextSnapshot: { issueId: input[3]!.id } },
-      { ...base, nativeIssueId: null, issueId: input[9]!.id, scopeKind: "issue", contextSnapshot: { issueId: input[3]!.id } },
-      { ...base, contextSnapshot: { issueId: input[3]!.id.toUpperCase() } },
-      ...[null, "", [], 5, { issueId: "" }, { issueId: {} }, { issueId: [] }].map(contextSnapshot => ({ ...base, contextSnapshot: contextSnapshot as never })),
-      { ...base, id: winnerIds[3], nativeIssueId: input[4]!.id, contextSnapshot: null },
-      { ...base, id: winnerIds[4], issueId: input[5]!.id, scopeKind: "issue", contextSnapshot: [input[3]!.id] as never },
-      { ...base, id: "00000000-0000-0000-0000-000000000001", contextSnapshot: { issueId: input[6]!.id } },
-      { ...base, id: "ffffffff-ffff-ffff-ffff-ffffffffffff", nativeIssueId: input[6]!.id, contextSnapshot: { issueId: "" } },
-      { ...base, companyId: otherId, nativeIssueId: input[3]!.id, createdAt: new Date("2026-10-28T00:00:00Z") },
-    ]);
-    await db.$client.unsafe("alter table heartbeat_runs enable trigger heartbeat_runs_set_scope_kind");
+    const tieRunIdPrefix = randomUUID().slice(0, -1);
+    const earlierTieRunId = `${tieRunIdPrefix}0`, laterTieRunId = `${tieRunIdPrefix}1`;
+    await db.transaction(async tx => {
+      await tx.execute(sql`alter table heartbeat_runs disable trigger heartbeat_runs_set_scope_kind`);
+      await tx.insert(heartbeatRuns).values([
+        { ...base, id: winnerIds[0], nativeIssueId: input[0]!.id, issueId: input[1]!.id, scopeKind: "issue", contextSnapshot: { issueId: input[2]!.id } },
+        { ...base, id: winnerIds[1], issueId: input[1]!.id, scopeKind: "issue", contextSnapshot: { issueId: input[2]!.id } },
+        { ...base, id: winnerIds[2], contextSnapshot: { issueId: input[2]!.id } },
+        { ...base, nativeIssueId: randomUUID(), contextSnapshot: { issueId: input[3]!.id } },
+        { ...base, nativeIssueId: null, issueId: input[9]!.id, scopeKind: "issue", contextSnapshot: { issueId: input[3]!.id } },
+        { ...base, contextSnapshot: { issueId: input[3]!.id.toUpperCase() } },
+        ...[null, "", [], 5, { issueId: "" }, { issueId: {} }, { issueId: [] }].map(contextSnapshot => ({ ...base, contextSnapshot: contextSnapshot as never })),
+        { ...base, id: winnerIds[3], nativeIssueId: input[4]!.id, contextSnapshot: null },
+        { ...base, id: winnerIds[4], issueId: input[5]!.id, scopeKind: "issue", contextSnapshot: [input[3]!.id] as never },
+        { ...base, id: earlierTieRunId, contextSnapshot: { issueId: input[6]!.id } },
+        { ...base, id: laterTieRunId, nativeIssueId: input[6]!.id, contextSnapshot: { issueId: "" } },
+        { ...base, companyId: otherId, nativeIssueId: input[3]!.id, createdAt: new Date("2026-10-28T00:00:00Z") },
+      ]);
+      await tx.execute(sql`alter table heartbeat_runs enable trigger heartbeat_runs_set_scope_kind`);
+    });
     const result = await taskInterruptionPresentations(db, companyId, [...input, input[0]!, { ...input[0]!, companyId: otherId }]);
     for (let n = 0; n < 3; n++) expect(result.get(input[n]!.id)?.observedRunId).toBe(winnerIds[n]);
     expect(result.get(input[3]!.id)).toBeNull();
     expect(result.get(input[4]!.id)?.observedRunId).toBe(winnerIds[3]);
     expect(result.get(input[5]!.id)?.observedRunId).toBe(winnerIds[4]);
-    expect(result.get(input[6]!.id)?.observedRunId).toBe("ffffffff-ffff-ffff-ffff-ffffffffffff");
+    expect(result.get(input[6]!.id)?.observedRunId).toBe(laterTieRunId);
     expect(result.get(input[7]!.id)).toBeNull();
     expect(result.get(input[8]!.id)).toBeNull();
     const upper = { ...input[4]!, id: input[4]!.id.toUpperCase() };
@@ -662,6 +669,30 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     expect(result.get(input[3]!.id)?.state).toBe("retry_scheduled");
     for (const n of [4, 5]) expect(result.get(input[n]!.id)?.state).toBe("resolved");
     for (const n of [6, 8]) expect(result.get(input[n]!.id)?.responsibility).toBe("user");
+  });
+
+  it("reports a failed promoted retry but leaves a confirmed operator Stop resolved despite the old deadline", async () => {
+    const companyId = randomUUID(), agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Stopped retry", issuePrefix: `R${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "process" });
+    const input = await db.insert(issues).values(["Stopped", "Failed"].map(title => ({
+      companyId, title, status: "in_progress", assigneeAgentId: agentId,
+    }))).returning();
+    const now = new Date();
+    const attempts = await db.insert(heartbeatRuns).values(input.map((issue, n) => ({
+      companyId, agentId, issueId: issue.id, runtimeMode: "legacy", status: n ? "failed" : "cancelled",
+      scheduledRetryReason: "transient_failure", scheduledRetryAt: new Date(now.getTime() + 30_000),
+      startedAt: n ? now : null, finishedAt: now, errorCode: n ? "setup_failed" : "cancelled",
+      resultJson: n ? null : {
+        cancellation: { source: "operator", expected: true, initiator: { type: "user" }, reason: "Stop", recordedAt: now.toISOString() },
+        executionCancellation: { state: "acknowledged", proof: "cancelled_before_start" },
+      },
+    }))).returning();
+    captureTaskInterruptionFailure.mockClear();
+    const result = await taskInterruptionPresentations(db, companyId, input);
+    expect(result.get(input[0]!.id)).toMatchObject({ state: "resolved", retryStoppedBeforeStart: true, nextRetryAt: null });
+    expect(result.get(input[1]!.id)).toMatchObject({ state: "failed", nextRetryAt: null });
+    expect(captureTaskInterruptionFailure).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ runId: attempts[1]!.id }));
   });
 
   it("reports a retained failure once at its state change, not on every later process's read", async () => {

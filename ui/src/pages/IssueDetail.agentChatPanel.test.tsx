@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Issue, MinichatPageContextPayload } from "@paperclipai/shared";
+import { grokBotApi } from "../api/grokBot";
 import { BreadcrumbBar } from "../components/BreadcrumbBar";
 import { BreadcrumbProvider } from "../context/BreadcrumbContext";
 import { PanelProvider } from "../context/PanelContext";
@@ -14,6 +15,8 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { DialogProvider } from "../context/DialogContext";
 import { PropertiesPanel } from "../components/PropertiesPanel";
 import { TaskDetailSurface } from "./IssueDetail";
+import { recentIssueRunWindowQueryKey } from "../lib/issue-chat-history-queries";
+import { queryKeys } from "../lib/queryKeys";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -111,7 +114,12 @@ const testState = vi.hoisted(() => ({
   userId: "user-1",
   comments: [] as Array<Record<string, unknown>>,
   liveRuns: [] as Array<Record<string, unknown>>,
+  activeRun: null as Record<string, unknown> | null,
+  runs: [] as Array<Record<string, unknown>>,
   cancelledRunIds: [] as string[],
+  onCancel: null as ((id: string) => Response | undefined) | null,
+  verifiedStopIds: [] as string[],
+  stopVerification: null as Promise<void> | null,
   postCommentDelay: null as (() => Promise<void>) | null,
 }));
 
@@ -158,10 +166,6 @@ vi.mock("../context/DesignSandboxContext", () => ({
 
 vi.mock("../hooks/useStreamlinedUiEnabled", () => ({
   useStreamlinedUiEnabled: () => ({ enabled: true, loaded: true }),
-}));
-
-vi.mock("../hooks/useClassicTaskInterfaceEnabled", () => ({
-  useClassicTaskInterfaceEnabled: () => ({ enabled: false, loaded: true }),
 }));
 
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
@@ -255,6 +259,13 @@ vi.mock("@/lib/router", async () => {
   };
 });
 
+function nativeStop(runId: string, dispatchState: "pending" | "acknowledged") {
+  return {
+    id: runId, companyId: COMPANY_ID, agentId: AGENT.id, status: "cancelled", runtimeMode: "native",
+    resultJson: { nativeCancellation: { schema: "paperclip.native-cancellation.v1", runId, companyId: COMPANY_ID, dispatchState } },
+  };
+}
+
 function installMockFetch() {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -288,7 +299,11 @@ function installMockFetch() {
     if (method === "POST" && /^\/api\/heartbeat-runs\/([^/]+)\/cancel$/.test(pathname)) {
       const runId = pathname.split("/")[3]!;
       testState.cancelledRunIds.push(runId);
-      testState.liveRuns = [];
+      const response = testState.onCancel?.(runId);
+      if (response) return response;
+      const cancelled = testState.liveRuns.find(run => run.id === runId);
+      testState.liveRuns = testState.liveRuns.filter((run) => run.id !== runId);
+      if (cancelled?.runtimeMode === "native") return json(nativeStop(runId, "pending"));
       return json({
         id: runId,
         companyId: COMPANY_ID,
@@ -298,9 +313,19 @@ function installMockFetch() {
         resultJson: { executionCancellation: { state: "acknowledged" } },
       });
     }
+    if (method === "GET" && /^\/api\/heartbeat-runs\/[^/]+$/.test(pathname)) {
+      const runId = pathname.split("/")[3]!;
+      if (testState.cancelledRunIds.includes(runId)) {
+        testState.verifiedStopIds.push(runId);
+        await testState.stopVerification;
+        return json(nativeStop(runId, "acknowledged"));
+      }
+    }
     if (/^\/api\/issues\/[^/]+\/live-runs$/.test(pathname)) {
       return json(testState.liveRuns);
     }
+    if (/^\/api\/issues\/[^/]+\/active-run$/.test(pathname)) return json(testState.activeRun);
+    if (/^\/api\/issues\/[^/]+\/runs$/.test(pathname)) return json(testState.runs);
 
     if (pathname === "/api/auth/get-session") {
       return json({
@@ -351,7 +376,7 @@ function installMockFetch() {
         headers: { "Content-Type": "application/json" },
       });
     }
-    if (/^\/api\/issues\/[^/]+\/(active-run|runner-goal)$/.test(pathname)) {
+    if (/^\/api\/issues\/[^/]+\/runner-goal$/.test(pathname)) {
       return json(null);
     }
     if (/^\/api\/companies\/[^/]+\/email\/tasks\/[^/]+$/.test(pathname)) {
@@ -386,7 +411,12 @@ describe("AgentChat desktop side panel toggle", () => {
     testState.userId = "user-1";
     testState.comments = [];
     testState.liveRuns = [];
+    testState.activeRun = null;
+    testState.runs = [];
     testState.cancelledRunIds = [];
+    testState.onCancel = null;
+    testState.verifiedStopIds = [];
+    testState.stopVerification = null;
     testState.postCommentDelay = null;
     localStorage.clear();
     restoreFetch = installMockFetch();
@@ -460,6 +490,7 @@ describe("AgentChat desktop side panel toggle", () => {
       reload?: boolean;
       projectId?: string | null;
       pageContext?: MinichatPageContextPayload | null;
+      initialEntry?: string;
     },
   ) {
     const targetAgent = options?.agent ?? AGENT;
@@ -472,7 +503,7 @@ describe("AgentChat desktop side panel toggle", () => {
     }
     await act(async () => {
       root.render(
-        <Harness initialEntry={`/PAP/chats/${targetAgent.urlKey}`}>
+        <Harness initialEntry={options?.initialEntry ?? `/PAP/chats/${targetAgent.urlKey}`}>
           <BreadcrumbBar showPropertiesToggle />
           <TaskDetailSurface
             key={`${targetAgent.id}:${targetUserId ?? ""}`}
@@ -528,6 +559,356 @@ describe("AgentChat desktop side panel toggle", () => {
     }
   });
 
+  it.each(["muse", "openai_dot", "claude_duet"])("offers a fresh Stop during %s retry backoff after a late Stop", async (provider) => {
+    const agent: Agent = { ...AGENT, adapterType: "paperclip_runner", adapterConfig: { provider } };
+    testState.agent = agent;
+    const createdAt = new Date().toISOString();
+    const first = { id: "preparing", status: "running", runtimeMode: "legacy", startedAt: createdAt, createdAt,
+      agentId: agent.id, agentName: agent.name, adapterType: agent.adapterType };
+    const retry = { runId: "retry", status: "scheduled_retry" as const, retryOfRunId: first.id, agentId: agent.id,
+      agentName: agent.name, scheduledRetryReason: "transient_failure", scheduledRetryAttempt: 1,
+      scheduledRetryAt: new Date(Date.now() + 30_000).toISOString() };
+    const stop = () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]');
+    testState.liveRuns = [first];
+    testState.issue = { ...CHAT_ISSUE, executionRunId: first.id };
+    testState.onCancel = id => {
+      if (id === first.id) {
+        testState.issue = { ...CHAT_ISSUE, executionRunId: retry.runId, scheduledRetry: retry };
+        testState.liveRuns = [];
+        testState.runs = [
+          { ...retry, createdAt, startedAt: null, runtimeMode: "legacy", adapterType: agent.adapterType,
+            execution: { phase: "retry_scheduled", label: "Retry scheduled", canStop: true } },
+          { ...first, runId: first.id, status: "failed", finishedAt: createdAt, errorCode: "plugin_worker_unavailable" },
+        ];
+        return Response.json({ error: "This attempt ended before Stop arrived.", code: "chat_retry_stop_target_changed",
+          details: { runId: id, retryRunId: retry.runId } }, { status: 409 });
+      }
+      testState.runs[0] = { ...testState.runs[0], status: "cancelled", finishedAt: createdAt, execution: null };
+      testState.issue = { ...CHAT_ISSUE, executionRunId: null, scheduledRetry: null, interruption: {
+        intentId: null, observedRunId: id, observedRunStatus: "cancelled", sourceRunIds: [id], responsibility: "system",
+        state: "resolved", retryStoppedBeforeStart: true, nextRetryAt: null, canRetry: false, userAction: null,
+      } };
+      return undefined;
+    };
+    await renderChat(testState.issue, { agent });
+    await vi.waitFor(() => expect(stop()).not.toBeNull());
+    await act(async () => stop()!.click());
+    await flush();
+    await vi.waitFor(() => expect(container.textContent).toContain("This attempt ended before Stop arrived."));
+    expect(testState.cancelledRunIds).toEqual([first.id]);
+    await vi.waitFor(() => expect(stop()).not.toBeNull());
+    if (provider === "openai_dot") await renderChat(testState.issue, { agent, reload: true });
+    await vi.waitFor(() => expect(stop()).not.toBeNull());
+    if (provider === "claude_duet") {
+      testState.onCancel!(retry.runId);
+      await act(async () => { await client.invalidateQueries(); });
+    } else {
+      await act(async () => stop()!.click());
+    }
+    await flush();
+    expect(testState.cancelledRunIds).toEqual(provider === "claude_duet" ? [first.id] : [first.id, retry.runId]);
+    await vi.waitFor(() => expect(stop()).toBeNull());
+    await vi.waitFor(() => expect(container.textContent).toContain("Retry stopped before it started."));
+    await vi.waitFor(() => expect(container.textContent).not.toContain("This attempt ended before Stop arrived."));
+    await vi.waitFor(() => expect(container.textContent).not.toContain("Resumes in"));
+    expect(container.querySelector('[data-testid="task-execution-retry"]')).toBeNull();
+  });
+
+  it("targets the unstarted Grok retry from task chat through Grok Stop", async ({ onTestFinished }) => {
+    const agent: Agent = { ...AGENT, adapterType: "paperclip_runner", adapterConfig: { provider: "grok_bot" } };
+    testState.agent = agent;
+    const runId = "scheduled-grok";
+    const stopGrok = vi.spyOn(grokBotApi, "stop").mockImplementation(async () => {
+      testState.runs[0] = { ...testState.runs[0], status: "cancelled", finishedAt: new Date().toISOString(), execution: null };
+      testState.issue = { ...BASE_ISSUE, executionRunId: null, scheduledRetry: null, interruption: {
+        intentId: null, observedRunId: runId, observedRunStatus: "cancelled", sourceRunIds: [runId], responsibility: "system",
+        state: "resolved", retryStoppedBeforeStart: true, nextRetryAt: null, canRetry: false, userAction: null,
+      } };
+      return { stopped: true, remoteTerminationConfirmed: false };
+    });
+    onTestFinished(() => stopGrok.mockRestore());
+    testState.issue = { ...BASE_ISSUE, executionRunId: runId, interruption: {
+      intentId: null, observedRunId: runId, observedRunStatus: "scheduled_retry", sourceRunIds: [runId], responsibility: "system",
+      state: "retry_scheduled", nextRetryAt: new Date(Date.now() + 60_000).toISOString(), canRetry: false, userAction: null,
+    } };
+    testState.runs = [{ runId, status: "scheduled_retry", agentId: agent.id, adapterType: agent.adapterType, startedAt: null,
+      createdAt: new Date().toISOString(), scheduledRetryReason: "transient_failure", retryOfRunId: "failed-grok",
+      execution: { phase: "retry_scheduled", label: "Retry scheduled", canStop: true } }];
+    await act(async () => root.render(
+      <Harness initialEntry={`/PAP/issues/${BASE_ISSUE.identifier}`}>
+        <Routes><Route path="/:companyPrefix/issues/:issueId" element={<TaskDetailSurface />} /></Routes>
+      </Harness>,
+    ));
+    await flush();
+    const stop = () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]');
+    await vi.waitFor(() => expect(stop()).not.toBeNull());
+    await vi.waitFor(() => expect(container.textContent).toContain("Trying again in"));
+    await vi.waitFor(() => expect(client.isFetching()).toBe(0));
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    await act(async () => stop()!.click());
+    await flush();
+    expect(stopGrok).toHaveBeenCalledExactlyOnceWith(COMPANY_ID, agent.id, runId);
+    expect(testState.cancelledRunIds).toEqual([]);
+    for (const ref of [BASE_ISSUE.identifier!, BASE_ISSUE.id]) {
+      for (const key of ["detail", "runs", "liveRuns", "activeRun"] as const) {
+        expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues[key](ref) });
+      }
+    }
+    await vi.waitFor(() => expect(container.textContent).toContain("Retry stopped before it started."));
+    expect(container.textContent).not.toContain("Trying again in");
+    expect(stop()).toBeNull();
+  });
+
+  function duetQueue() {
+    const agent: Agent = { ...AGENT, adapterType: "paperclip_runner", adapterConfig: { provider: "claude_duet" } };
+    testState.agent = agent;
+    const queued = (position: number) => ({
+      id: `duet-${position}-run`, status: "queued", runtimeMode: "native", invocationSource: "assignment",
+      triggerDetail: null, startedAt: null, finishedAt: null, createdAt: `2026-12-04T15:00:0${position}Z`,
+      agentId: agent.id, agentName: agent.name, adapterType: agent.adapterType,
+      execution: {
+        phase: "queued", manualPickup: "claude_duet", label: "Waiting for Claude Duet pickup", cause: "agent_at_capacity",
+        agentQueue: { agentId: agent.id, agentName: agent.name, position, queuedCount: 2, runningCount: 1, maxConcurrentRuns: 1 },
+        nextAction: `Collect Duet turn ${position}.`,
+      },
+    });
+    return { agent, first: queued(1), second: queued(2) };
+  }
+
+  it("shows the active Duet warning over a stale queue until a fresh live read restores pickup", async () => {
+    const { agent, first } = duetQueue();
+    const offer = { ...first, status: "running", startedAt: first.createdAt, execution: {
+      phase: "waiting_for_provider", manualPickup: "claude_duet", lastConfirmedActivityAt: first.createdAt,
+      label: "Waiting for Claude Duet", nextAction: "Collect this assignment.",
+    } };
+    const lost = { ...offer, execution: { phase: "waiting_for_provider", cause: "duet_assignment_unavailable",
+      lastConfirmedActivityAt: first.createdAt, label: "Claude Duet assignment unavailable", nextAction: "Wait for this run to end." } };
+    testState.issue = { ...CHAT_ISSUE, executionRunId: null };
+    testState.activeRun = lost;
+    testState.liveRuns = [first];
+    const copy = () => container.querySelector('button[aria-label="Copy pickup prompt"]');
+    await renderChat(testState.issue, { agent });
+    await vi.waitFor(() => expect(container.textContent).toContain(lost.execution.nextAction));
+    expect(container.querySelector(`a[href$="/runs/${first.id}"]`)?.textContent).toContain("View run");
+    expect(copy()).toBeNull();
+    const active = client.getQueryState(queryKeys.issues.activeRun(CHAT_ISSUE.id));
+    expect(active?.data).toMatchObject({ id: first.id, execution: { cause: "duet_assignment_unavailable" } });
+    testState.liveRuns = [offer];
+    await act(async () => {
+      client.setQueryData(queryKeys.issues.liveRuns(CHAT_ISSUE.id), [offer], { updatedAt: active!.dataUpdatedAt + 1 });
+    });
+    await vi.waitFor(() => expect(copy()).not.toBeNull());
+    expect(container.textContent).toContain(offer.execution.nextAction);
+    expect(container.textContent).not.toContain(lost.execution.nextAction);
+  });
+
+  it("retires a stopped retry notice when fresh pickup arrives before issue detail", async () => {
+    const { agent, first } = duetQueue();
+    const stopped = "cancelled-retry";
+    testState.issue = { ...CHAT_ISSUE, executionRunId: null, scheduledRetry: null, interruption: {
+      intentId: null, observedRunId: stopped, observedRunStatus: "cancelled", sourceRunIds: [stopped], responsibility: "system",
+      state: "resolved", retryStoppedBeforeStart: true, nextRetryAt: null, canRetry: false, userAction: null,
+    } };
+    testState.runs = [{ ...first, runId: stopped, status: "cancelled", execution: null, finishedAt: first.createdAt }];
+    await renderChat(testState.issue, { agent });
+    await vi.waitFor(() => expect(container.textContent).toContain("Retry stopped before it started."));
+    testState.liveRuns = [first];
+    await act(async () => {
+      client.setQueryData(queryKeys.issues.liveRuns(CHAT_ISSUE.id), [first]);
+    });
+    await flush();
+    await vi.waitFor(() => expect(container.textContent).toContain("Collect Duet turn 1."));
+    expect(container.textContent).not.toContain("Retry stopped before it started.");
+  });
+
+  it.each([true, false])("stops the displayed Duet turn when a newer queued run appears first (execution lock %s)", async (hasLock) => {
+    const { agent, first, second } = duetQueue();
+    testState.issue = { ...CHAT_ISSUE, executionRunId: hasLock ? first.id : null };
+    testState.liveRuns = [second, first];
+    await renderChat(testState.issue, { agent });
+    await vi.waitFor(() => expect(container.textContent).toContain("Collect Duet turn 1."));
+    expect(container.textContent).toContain("Collect Duet turn 2.");
+    const stop = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]');
+    expect(stop).not.toBeNull();
+    await act(async () => stop!.click());
+    await flush();
+    expect(testState.cancelledRunIds).toEqual([first.id]);
+    expect(testState.verifiedStopIds).toContain(first.id);
+    expect(container.textContent).not.toContain("Collect Duet turn 1.");
+    expect(container.textContent).toContain("Collect Duet turn 2.");
+  });
+
+  it.each([
+    ["queued", "both", "paperclip_runner"],
+    ["running", "both", "paperclip_runner"],
+    ["queued", "active", "paperclip_runner"],
+    ["queued", "live", "paperclip_runner"],
+    ["running", "live", ""],
+  ])("shows a recorded Duet Stop on reload while the run is still %s (%s)", async (status, source, adapterType) => {
+    const { agent, first, second } = duetQueue();
+    testState.isMobile = source === "live";
+    testState.issue = { ...CHAT_ISSUE, executionRunId: first.id };
+    testState.activeRun = {
+      ...first, status, adapterType, startedAt: status === "running" ? first.createdAt : null,
+      execution: {
+        phase: "finishing", label: "Stopping in Paperclip", canStop: false, cause: "duet_stopping",
+        nextAction: "Paperclip is stopping this run. Check Claude Duet for work that may still be running.",
+      },
+    };
+    testState.liveRuns = [source === "active" ? first : testState.activeRun];
+    if (source === "live") testState.activeRun = first;
+    await renderChat(testState.issue, { agent });
+    await vi.waitFor(() => expect(container.textContent).toContain("Stopping in Paperclip"));
+    expect(container.querySelector('button[aria-label="Copy pickup prompt"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).toBeNull();
+    expect(container.textContent).not.toContain("Working");
+    expect(container.textContent?.match(/Stopping in Paperclip/g)).toHaveLength(1);
+    const guidance = container.querySelector('[role="status"] a[href="https://claude.ai/duet"]');
+    expect(guidance?.parentElement?.textContent).toContain("Check Claude Duet for work that may still be running.");
+    if (source !== "live") return;
+    testState.issue = { ...CHAT_ISSUE, executionRunId: second.id };
+    testState.activeRun = second;
+    testState.liveRuns = [second];
+    await act(async () => {
+      client.setQueryData(queryKeys.issues.liveRuns(CHAT_ISSUE.id), [second]);
+      client.setQueryData(queryKeys.issues.activeRun(CHAT_ISSUE.id), second);
+    });
+    await renderChat(testState.issue, { agent });
+    await vi.waitFor(() => expect(container.textContent).toContain("Collect Duet turn 2."));
+    expect(container.querySelector('button[aria-label="Copy pickup prompt"]')).not.toBeNull();
+    expect(container.textContent).not.toContain("Check Claude Duet");
+    expect(container.textContent).not.toContain("Stopping in Paperclip");
+  });
+
+  it("shows Runtime guidance for a recorded Muse Stop on reload", async () => {
+    const agent: Agent = { ...AGENT, adapterType: "paperclip_runner", adapterConfig: { provider: "muse" } };
+    testState.agent = agent;
+    testState.issue = { ...CHAT_ISSUE, executionRunId: "muse-run" };
+    testState.liveRuns = [{
+      id: "muse-run", status: "running", runtimeMode: "native", invocationSource: "assignment", triggerDetail: null,
+      startedAt: "2026-12-04T15:00:00Z", finishedAt: null, createdAt: "2026-12-04T15:00:00Z",
+      agentId: agent.id, agentName: agent.name, adapterType: agent.adapterType,
+      execution: { phase: "finishing", label: "Stopping in Paperclip", canStop: false, cause: "muse_stopping",
+        nextAction: "Wait for the run to end. Check Runtime for any outstanding worker review." },
+    }];
+    await renderChat(testState.issue, { agent });
+    await vi.waitFor(() => expect(container.textContent).toContain("Stopping in Paperclip"));
+    expect(container.textContent?.match(/Stopping in Paperclip/g)).toHaveLength(1);
+    const guidance = container.querySelector('[role="status"] a[href$="/agents/chief-of-staff/runtime"]');
+    expect(guidance?.parentElement?.textContent).toContain("Check Runtime for any outstanding worker review.");
+    expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).toBeNull();
+    expect(container.querySelector('a[href="https://muse.ai"]')).toBeNull();
+  });
+
+  it("hides only the stopping Duet pickup and its open preview during native stop verification", async ({ onTestFinished }) => {
+    const { agent, first, second } = duetQueue();
+    testState.issue = CHAT_ISSUE;
+    testState.liveRuns = [second, first];
+    testState.activeRun = first;
+    let confirm!: () => void;
+    testState.stopVerification = new Promise<void>(resolve => { confirm = resolve; });
+    onTestFinished(() => confirm());
+    const write = vi.spyOn(await import("../lib/clipboard"), "copyTextToClipboard").mockResolvedValue(undefined);
+    onTestFinished(() => write.mockRestore());
+    await renderChat(testState.issue, { agent });
+    const copy = () => container.querySelectorAll<HTMLButtonElement>('button[aria-label="Copy pickup prompt"]');
+    await vi.waitFor(() => expect(copy()).toHaveLength(2));
+    await act(async () => copy()[0]!.click());
+    expect(document.body.textContent).toContain(`Only work on run ${first.id}`);
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]')!.click());
+    await flush();
+    expect(testState.verifiedStopIds).toContain(first.id);
+    expect(copy()).toHaveLength(1);
+    expect(document.body.textContent).not.toContain(`Only work on run ${first.id}`);
+    expect(container.textContent).toContain("Collect Duet turn 2.");
+    // Both live projections can lag behind the confirmed cancellation.
+    testState.liveRuns = [second, first];
+    await act(async () => confirm());
+    await flush();
+    expect(copy()).toHaveLength(1);
+    expect(container.textContent).not.toContain("Collect Duet turn 1.");
+    testState.activeRun = null;
+    testState.liveRuns = [second];
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]')!.click());
+    await flush();
+    expect(testState.cancelledRunIds).toEqual([first.id, second.id]);
+  });
+
+  it("copies the same Duet run as Stop when the active run refreshes before the live list", async ({ onTestFinished }) => {
+    const { agent, first, second } = duetQueue();
+    const execution = { ...first.execution, cause: "manual_pickup", agentQueue: undefined, nextAction: null };
+    testState.issue = { ...CHAT_ISSUE, executionRunId: second.id };
+    testState.activeRun = { ...second, execution };
+    testState.liveRuns = [{ ...first, execution }];
+    const write = vi.spyOn(await import("../lib/clipboard"), "copyTextToClipboard").mockResolvedValue(undefined);
+    onTestFinished(() => write.mockRestore());
+    await renderChat(testState.issue, { agent });
+    const copy = () => container.querySelectorAll<HTMLButtonElement>('button[aria-label="Copy pickup prompt"]');
+    await vi.waitFor(() => expect(copy()).toHaveLength(2));
+    await act(async () => copy()[0]!.click());
+    testState.liveRuns = [testState.activeRun];
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]')!.click());
+    await flush();
+    expect(testState.cancelledRunIds).toEqual([second.id]);
+    expect(write).toHaveBeenCalledWith(expect.stringContaining(`Only work on run ${second.id}`));
+  });
+
+  it("keeps the front Duet turn ahead of an unranked task-access warning", async () => {
+    const { agent, first, second } = duetQueue();
+    testState.issue = CHAT_ISSUE;
+    testState.liveRuns = [{
+      ...second,
+      execution: { phase: "queued", cause: "duet_task_access", nextAction: "Check Duet task access." },
+    }, first];
+    await renderChat(testState.issue, { agent });
+    await vi.waitFor(() => expect(container.textContent).toContain("Check Duet task access."));
+    const text = container.textContent ?? "";
+    expect(text).toContain("Collect Duet turn 1.");
+    expect(text.match(/Copy pickup prompt/g)).toHaveLength(1);
+    const stop = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]');
+    expect(stop).not.toBeNull();
+    await act(async () => stop!.click());
+    await flush();
+    expect(testState.cancelledRunIds).toEqual([first.id]);
+    expect(text.indexOf("Collect Duet turn 1.")).toBeLessThan(text.indexOf("Check Duet task access."));
+    expect(container.textContent).toContain("Check Duet task access.");
+  });
+
+  it.each([false, true])("drops a cancelled Duet pickup when active-run lags behind saved history (stale live list %s)", async (staleLiveList) => {
+    const { agent, first, second } = duetQueue();
+    testState.issue = CHAT_ISSUE;
+    testState.activeRun = first;
+    testState.liveRuns = staleLiveList ? [second, first] : [second];
+    testState.runs = [{ ...first, ...nativeStop(first.id, "acknowledged"), runId: first.id, finishedAt: "2026-12-04T15:00:03Z", execution: null }];
+    await renderChat(testState.issue, { agent });
+    await vi.waitFor(() => expect(container.textContent).toContain("Collect Duet turn 2."));
+    await vi.waitFor(() => expect(container.textContent).not.toContain("Collect Duet turn 1."));
+    expect(container.textContent?.match(/Copy pickup prompt/g)).toHaveLength(1);
+  });
+
+  it("keeps a cancelled Duet pickup hidden when expanded task history misses the recent cancellation", async () => {
+    const { first, second } = duetQueue();
+    testState.activeRun = first;
+    testState.liveRuns = [second, first];
+    const cancelled = { ...first, ...nativeStop(first.id, "acknowledged"), runId: first.id, finishedAt: "2026-12-04T15:00:03Z", execution: null };
+    for (const ref of [BASE_ISSUE.id, BASE_ISSUE.identifier!]) {
+      client.setQueryData(["issues", "history-expanded", ref], true);
+      client.setQueryData(recentIssueRunWindowQueryKey(ref), { runs: [], omittedRecentRuns: [cancelled], hasEarlierRuns: true });
+      client.setQueryData(queryKeys.issues.runs(ref), []);
+    }
+    await act(async () => {
+      root.render(
+        <Harness initialEntry={`/PAP/issues/${BASE_ISSUE.identifier}`}>
+          <Routes><Route path="/:companyPrefix/issues/:issueId" element={<TaskDetailSurface />} /></Routes>
+        </Harness>,
+      );
+    });
+    await flush();
+    await vi.waitFor(() => expect(container.textContent).toContain("Collect Duet turn 2."));
+    expect(container.textContent).not.toContain("Collect Duet turn 1.");
+    expect(container.textContent?.match(/Copy pickup prompt/g)).toHaveLength(1);
+  });
+
   it("opens the drawer for a saved chat and closes it again", async () => {
     localStorage.setItem("paperclip:panel-visible", "false");
     testState.issue = CHAT_ISSUE;
@@ -576,19 +957,47 @@ describe("AgentChat desktop side panel toggle", () => {
     expect(panelText()).toContain("Tasks created from this conversation will appear here.");
   });
 
+  const setEditorValue = async (value: string) => {
+    await vi.waitFor(() => expect(container.querySelector('[data-testid="mock-markdown-editor"]')).not.toBeNull());
+    const editor = container.querySelector<HTMLTextAreaElement>('[data-testid="mock-markdown-editor"]')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    await act(async () => {
+      setter.call(editor, value);
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  };
+
+  it("keeps separate chat rows while an identical second /new is being saved", async () => {
+    testState.issue = CHAT_ISSUE;
+    const sent = new Date(Date.now() - 300).toISOString();
+    testState.comments = [{
+      id: "first-reset", companyId: COMPANY_ID, issueId: CHAT_ISSUE.id, authorType: "user", authorAgentId: null,
+      authorUserId: testState.userId, body: "/new", clientRequestId: "first", createdAt: sent, updatedAt: sent,
+    }];
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    testState.postCommentDelay = () => pending;
+    const anchors = () => Array.from(container.querySelectorAll('[data-thread-anchor]'))
+      .filter(row => row.textContent?.includes("/new")).map(row => row.getAttribute("data-thread-anchor"));
+    await renderChat(CHAT_ISSUE);
+    expect(anchors()).toEqual(["first-reset"]);
+    await setEditorValue("/new");
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click());
+    const waiting = anchors();
+    try {
+      expect(waiting).toEqual(["first-reset", expect.stringMatching(/^optimistic-/)]);
+    } finally {
+      await act(async () => release());
+    }
+    await flush();
+    expect(anchors().sort()).toEqual(waiting.sort());
+  });
+
   it("lets the user stop a just-sent chat message before liveRuns arrives while typing a follow-up draft", async () => {
     let releaseCommentPost!: () => void;
     testState.issue = CHAT_ISSUE;
     testState.postCommentDelay = () => new Promise<void>((resolve) => { releaseCommentPost = resolve; });
     await renderChat(CHAT_ISSUE);
-    const setEditorValue = async (value: string) => {
-      const editor = container.querySelector<HTMLTextAreaElement>('[data-testid="mock-markdown-editor"]')!;
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
-      await act(async () => {
-        setter.call(editor, value);
-        editor.dispatchEvent(new Event("input", { bubbles: true }));
-      });
-    };
     await setEditorValue("That's so ineffective. It");
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click();
@@ -634,14 +1043,6 @@ describe("AgentChat desktop side panel toggle", () => {
 
     // Render an unsaved draft conversation (issue=null => agentChatDraft with id="chat:<agentId>").
     await renderChat(null);
-    const setEditorValue = async (value: string) => {
-      const editor = container.querySelector<HTMLTextAreaElement>('[data-testid="mock-markdown-editor"]')!;
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
-      await act(async () => {
-        setter.call(editor, value);
-        editor.dispatchEvent(new Event("input", { bubbles: true }));
-      });
-    };
     await setEditorValue("Half-finished first message");
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click();
@@ -863,5 +1264,26 @@ describe("AgentChat desktop side panel toggle", () => {
         pageContext: projectContext,
       }),
     );
+  });
+
+  it("opens the chat side panel automatically when navigating directly to a ?tab= deep link even if saved closed", async () => {
+    testState.coordinator = true;
+    testState.issue = CHAT_ISSUE;
+    testState.isMobile = false;
+
+    // First verify the panel starts closed by default in coordinator chat.
+    await renderChat(CHAT_ISSUE, { agent: AGENT, userId: "user-1" });
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
+
+    // Direct navigation to ?tab=artifacts opens the side panel with Artifacts active.
+    await renderChat(CHAT_ISSUE, {
+      agent: AGENT,
+      userId: "user-1",
+      reload: true,
+      initialEntry: `/PAP/chats/${AGENT.urlKey}?tab=artifacts`,
+    });
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).not.toBe("true");
+    const activeTab = container.querySelector('[role="tab"][aria-selected="true"]');
+    expect(activeTab?.textContent).toBe("Artifacts");
   });
 });

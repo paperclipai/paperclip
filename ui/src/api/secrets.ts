@@ -251,13 +251,15 @@ export const secretsApi = {
   // approve or reject them here. Values are never returned by these routes.
   listProposals: (
     companyId: string,
-    status: SecretProposalStatus = "pending",
-    options: { order?: "created" | "resolved"; limit?: number } = {},
+    status: SecretProposalStatus | "all" = "pending",
+    options: { order?: "created" | "resolved"; limit?: number; originIssueId?: string } = {},
   ) =>
     api.get<SecretProposalView[]>(
       `/companies/${companyId}/secret-proposals?status=${encodeURIComponent(status)}${
         options.order ? `&order=${options.order}` : ""
-      }${options.limit ? `&limit=${options.limit}` : ""}`,
+      }${options.limit ? `&limit=${options.limit}` : ""}${
+        options.originIssueId ? `&originIssueId=${encodeURIComponent(options.originIssueId)}` : ""
+      }`,
     ),
   approveProposal: (companyId: string, proposalId: string, data: ApproveSecretProposalInput = {}) =>
     api.post<SecretProposalView>(

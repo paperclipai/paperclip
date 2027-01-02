@@ -1,5 +1,6 @@
 import { writeToolConnectionHealthChange } from "../../tool-connection-health-notifications.js";
 import { connectorToolPolicy } from "../../connectors/tool-policy.js";
+import { GITHUB_ORGANIZATION_ADVISORY_ACTION } from "@paperclipai/shared";
 
 function pluginDeclaredRisk(descriptor: { annotations?: Record<string, unknown> | null }) {
   const declared = descriptor.annotations?.paperclipRisk;
@@ -8,8 +9,8 @@ function pluginDeclaredRisk(descriptor: { annotations?: Record<string, unknown> 
 import { ADD_APP_URL, CREDENTIAL_DESTINATION_CHANGED } from "../../connection-credential-destination.js";
 import { connectionSetupUrl, connectionReconnectUrl } from "../identifiers.js";
 import { createToolRuntimeSlots } from "../runtime/slots.js";
-import type { ActorInfo, ToolAccessMutationDb } from "../types.js";
-import { connectionMethodForConnection } from "../connection-methods.js";
+import type { ActorInfo, DbTransaction, ToolAccessMutationDb } from "../types.js";
+import { connectionMethodForConnection, remoteEndpointValue } from "../connection-methods.js";
 import { stableHash, descriptorHash } from "../../tool-catalog-hash.js";
 import { nativeProviderCatalogFor } from "../../native-provider-catalogs.js";
 import { restConnectorFor } from "../../connectors/rest-registry.js";
@@ -18,7 +19,7 @@ import {
   paperclipDefinedTool,
   shippedPaperclipSchemaHashes,
 } from "../../connectors/paperclip-defined-tools.js";
-import { googleWorkspaceToolTarget, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted, isGoogleWorkspaceUnifiedSlug } from "@paperclipai/shared";
+import { GITHUB_REPOSITORY_ADVISORY_ACTION, gitHubToolsetHeader, googleWorkspaceToolTarget, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted, isGoogleWorkspaceUnifiedSlug, isHostedGitHubToolsetConnection, readGitHubToolsetSelection, type GitHubToolsetSelection } from "@paperclipai/shared";
 import { retainMcpConnectionFailure } from "../../mcp-connection-failure.js";
 import { isRemoteMcpConnectorMethod } from "@paperclipai/shared";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -28,7 +29,7 @@ import type { ToolCatalogRefreshResult } from "@paperclipai/shared";
 import { getConnectableAppDefinition, isGoogleWorkspaceConnectorProfileId } from "@paperclipai/shared";
 import { isGoogleWorkspaceConnection } from "../connections/google-content-retention.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
-import { HttpError, unprocessable } from "../../../errors.js";
+import { conflict, HttpError, unprocessable } from "../../../errors.js";
 import { logger } from "../../../middleware/logger.js";
 import { mcpSkillsService } from "../../mcp-skills.js";
 import { isRailwayEndpoint, isRailwayToolBlocked } from "../../railway.js";
@@ -62,6 +63,15 @@ type PublicationDependencies = {
   enableCatalogEntriesByDefault: CatalogDefaultAccess["enableCatalogEntriesByDefault"];
 };
 
+type CatalogRefreshOptions = {
+  enableAllByDefault?: boolean;
+  restoreDraftDefaults?: boolean;
+  quarantineManagedOAuthDraft?: boolean;
+  skipDefaultProfileSync?: boolean;
+  credentialHeaders?: Record<string, string>;
+  githubToolsets?: GitHubToolsetSelection;
+};
+
 export function createToolCatalogPublication(db: Db, { now, audit, getConnectionRow, discoverTools, discoverSkills, assertConnectorConnectionSetupEnabled, updateConnectionHealth, vaultGrantForConnection, ensureRuntimeSlot, enableCatalogEntriesByDefault }: PublicationDependencies) {
   /**
    * MCP Skills: list the skills a server publishes and reconcile them. A
@@ -83,19 +93,19 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
   async function refreshCatalog(
     connectionId: string,
     actor?: ActorInfo,
-    refreshOptions: {
-      enableAllByDefault?: boolean;
-      restoreDraftDefaults?: boolean;
-      /** Keep first managed OAuth discovery quarantined without changing generic draft refresh semantics. */
-      quarantineManagedOAuthDraft?: boolean;
-      skipDefaultProfileSync?: boolean;
-      credentialHeaders?: Record<string, string>;
-    } = {},
+    refreshOptions: CatalogRefreshOptions = {},
   ): Promise<ToolCatalogRefreshResult> {
     await actor?.managementContext?.reauthorize();
     const connection = await getConnectionRow(connectionId);
     if (connection.connectionPurpose === "ai") throw unprocessable("AI connections do not have a tool catalog");
     await assertConnectorConnectionSetupEnabled(connection);
+    const hostedGitHub = isHostedGitHubToolsetConnection(connection);
+    if (refreshOptions.githubToolsets && (!hostedGitHub || connection.status !== "active" || !connection.enabled)) {
+      throw unprocessable("Toolset selection is available on active GitHub connections");
+    }
+    const savedGitHubToolsets = hostedGitHub ? readGitHubToolsetSelection(connection.config.githubToolsets) : undefined;
+    const savedGitHubEndpoint = hostedGitHub ? remoteEndpointValue(connection.config) : undefined;
+    const selectedGitHubToolsets = refreshOptions.githubToolsets ?? savedGitHubToolsets;
     const refreshedAt = now();
     const unavailableServices: string[] = [];
     let descriptors: McpToolDescriptor[];
@@ -105,6 +115,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
         refreshOptions.credentialHeaders,
         actor,
         unavailableServices,
+        { live: Boolean(refreshOptions.githubToolsets), githubToolsets: selectedGitHubToolsets },
       );
     } catch (error) {
       if (isCallerAuthorizationFailure(error, actor)) throw error;
@@ -114,11 +125,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
       )
         throw error;
       const failure = sanitizeHttpFailure(error);
-      const updated = await updateConnectionHealth(
-        connection,
-        failure.status,
-        failure.message,
-      );
+      if (!refreshOptions.githubToolsets) await updateConnectionHealth(connection, failure.status, failure.message);
       await audit({
         companyId: connection.companyId,
         connectionId: connection.id,
@@ -136,6 +143,55 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
       }));
     }
 
+    const commitCatalog = (database: Db | DbTransaction, storedConnection: typeof connection) =>
+      publishDiscoveredCatalog(database, storedConnection, descriptors, unavailableServices, hostedGitHub ? now() : refreshedAt, refreshOptions, actor);
+    const published = savedGitHubToolsets
+      ? await db.transaction(async tx => {
+          await actor?.managementContext?.reauthorize();
+          await tx.select({ id: toolApplications.id }).from(toolApplications)
+            .where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, connection.companyId)))
+            .for("update");
+          const [current] = await tx.select().from(toolConnections)
+            .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId)))
+            .for("update");
+          if (!current || !isHostedGitHubToolsetConnection(current)
+            || remoteEndpointValue(current.config) !== savedGitHubEndpoint
+            || current.status !== connection.status || current.enabled !== connection.enabled
+            || gitHubToolsetHeader(readGitHubToolsetSelection(current.config.githubToolsets)) !== gitHubToolsetHeader(savedGitHubToolsets)) {
+            throw conflict("The GitHub connection changed while discovering actions. Refresh and try again.", {
+              code: "github_toolsets_changed",
+            });
+          }
+          return commitCatalog(tx, current);
+        })
+      : await commitCatalog(db, connection);
+    await refreshSkills(published.updatedConnection, actor);
+    await audit({
+      companyId: connection.companyId,
+      connectionId: connection.id,
+      action: "tool_connection.catalog_refresh",
+      outcome: "success",
+      details: { discoveredCount: published.updatedEntries.length, quarantinedCount: published.quarantinedCount },
+      actor,
+    });
+
+    return {
+      connection: toConnection(published.updatedConnection),
+      catalog: [...published.updatedEntries, ...published.disabledGitHubEntries],
+      discoveredCount: published.updatedEntries.length,
+      quarantinedCount: published.quarantinedCount,
+    };
+  }
+
+  async function publishDiscoveredCatalog(
+    db: Db | DbTransaction,
+    connection: typeof toolConnections.$inferSelect,
+    descriptors: McpToolDescriptor[],
+    unavailableServices: string[],
+    refreshedAt: Date,
+    refreshOptions: CatalogRefreshOptions,
+    actor?: ActorInfo,
+  ) {
     const publish = <T>(write: (client: ToolAccessMutationDb) => Promise<T>): Promise<T> => db.transaction(async tx => {
       await tx.select({ id: toolApplications.id }).from(toolApplications)
         .where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, connection.companyId)))
@@ -145,7 +201,9 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
         .for("update");
       return write(tx);
     });
-    descriptors = [...new Map(descriptors.map(descriptor => [descriptor.name, descriptor])).values()];
+    const hostedGitHub = isHostedGitHubToolsetConnection(connection);
+    descriptors = [...new Map(descriptors.map(descriptor => [descriptor.name, descriptor])).values()]
+      .filter(descriptor => !hostedGitHub || descriptor.name !== GITHUB_ORGANIZATION_ADVISORY_ACTION);
     const existingRows = await db
       .select()
       .from(toolCatalogEntries)
@@ -153,9 +211,21 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
     const existingByName = new Map(
       existingRows.map((entry) => [entry.toolName, entry]),
     );
+    const blockedGitHubEntries = hostedGitHub
+      ? existingRows.filter(entry => entry.toolName === GITHUB_ORGANIZATION_ADVISORY_ACTION)
+      : [];
+    const blockedGitHubEntryIds = new Set(blockedGitHubEntries.map(entry => entry.id));
+    const newlyBlockedGitHubEntryIds = blockedGitHubEntries.filter(entry => entry.status !== "disabled" || entry.quarantineReason !== null)
+      .map(entry => entry.id);
+    if (newlyBlockedGitHubEntryIds.length) await publish(tx => tx.update(toolCatalogEntries)
+      .set({ status: "disabled", quarantineReason: null, quarantinedAt: null, updatedAt: refreshedAt })
+      .where(and(eq(toolCatalogEntries.companyId, connection.companyId), eq(toolCatalogEntries.connectionId, connection.id),
+        inArray(toolCatalogEntries.id, newlyBlockedGitHubEntryIds))));
+    const reviewGitHubDiscoveries = hostedGitHub
+      && (refreshOptions.githubToolsets !== undefined || connection.config.githubToolsets !== undefined);
     const nativeProvider = Boolean(nativeProviderCatalogFor(connection) || restConnectorFor(connection));
     if (isGoogleWorkspaceUnifiedSlug(connection.config.sourceTemplateKey) || connection.transport === "plugin"
-      || nativeProvider || isRemoteMcpConnectorMethod(connection.config.sourceTemplateKey, connection.config.connectionMethodKey)) {
+      || nativeProvider || reviewGitHubDiscoveries || isRemoteMcpConnectorMethod(connection.config.sourceTemplateKey, connection.config.connectionMethodKey)) {
       const discoveredNames = new Set(descriptors.map((descriptor) => descriptor.name));
       // The catalog is shared, but discovery uses only the caller's grant. A
       // narrower personal consent must not remove actions another active grant
@@ -174,7 +244,8 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
       // Preserve only consent-filtered actions, not failed-service catalogs or
       // tools a successful, sufficiently authorized discovery actually removed.
       const removedStatus = nativeProvider ? "removed" : "disabled";
-      const removedIds = existingRows.filter((entry) => !discoveredNames.has(entry.toolName) && entry.status !== removedStatus
+      const removedIds = existingRows.filter((entry) => !blockedGitHubEntryIds.has(entry.id)
+        && !discoveredNames.has(entry.toolName) && entry.status !== removedStatus
         && !(otherWorkspaceGrants.some((scopes) => isGoogleWorkspaceToolGranted(entry.toolName, scopes))
           && !isGoogleWorkspaceToolGranted(entry.toolName, selectedWorkspaceScopes)
           && !unavailableServices.includes(googleWorkspaceToolTarget(entry.toolName)?.service ?? ""))).map((entry) => entry.id);
@@ -218,14 +289,16 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
         ? googleProfileValue
         : null;
     const connectorPolicy = connectorToolPolicy(sourceTemplateKey, connection);
-    const preserveReviewedCatalog = connectorPolicy.quarantineNewEntries && existingRows.length > 0;
-    const quarantineOnRefresh =
+    const preserveReviewedCatalog =
+      connectorPolicy.quarantineNewEntries &&
+      (existingRows.length > 0 || connectorPolicy.quarantineInitialDiscovery);
+    const quarantineOnRefresh = reviewGitHubDiscoveries || (
       (!refreshOptions.enableAllByDefault || preserveReviewedCatalog) &&
       (connectorPolicy.quarantineNewEntries || shouldQuarantineNewEntries(connection)) &&
       (connection.status === "active" ||
         preserveReviewedCatalog ||
         sourceTemplateKey === "posthog" ||
-        refreshOptions.quarantineManagedOAuthDraft === true);
+        refreshOptions.quarantineManagedOAuthDraft === true));
     const safeDefault = asRecord(connection.config).safeDefault === true;
     for (const descriptor of descriptors) {
       // A plugin-served connection's tools carry the risk its plugin declared
@@ -263,13 +336,17 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
       if (paperclipDefined && existing?.status === "quarantined") releasedNames.add(descriptor.name);
       const leavingPaperclipDefinition = Boolean(!paperclipDefined && existing?.schemaHash
         && shippedPaperclipSchemaHashes(connection, descriptor.name).includes(existing.schemaHash));
+      const restrictedGitHubAdvisory = hostedGitHub && descriptor.name === GITHUB_REPOSITORY_ADVISORY_ACTION;
+      const returningGitHubAction = (reviewGitHubDiscoveries || restrictedGitHubAdvisory)
+        && existing?.quarantineReason === "mcp_tool_removed";
+      const returningUnreviewed = returningGitHubAction && existing.quarantinedAt !== null;
       const shouldQuarantine =
-        quarantineOnRefresh &&
+        (quarantineOnRefresh || restrictedGitHubAdvisory) &&
         !paperclipDefined &&
         !leavingPaperclipDefinition &&
-        (!existing || changed) &&
-        existing?.status !== "disabled" &&
-        (!safeDefault || riskLevel !== "read" || nativeProvider);
+        (!existing || changed || returningUnreviewed) &&
+        (existing?.status !== "disabled" || returningGitHubAction) &&
+        (!safeDefault || riskLevel !== "read" || nativeProvider || reviewGitHubDiscoveries || restrictedGitHubAdvisory);
       const providerPermanentlyBlocked = Boolean(
         googleProfile &&
         !isGoogleWorkspaceToolAllowed(googleProfile, descriptor),
@@ -280,7 +357,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
           ? "quarantined"
           : existing?.status === "disabled" && existing.quarantineReason !== "mcp_tool_removed"
             ? "disabled"
-            : quarantineOnRefresh && existing?.status === "quarantined" && !paperclipDefined
+            : (quarantineOnRefresh || restrictedGitHubAdvisory) && existing?.status === "quarantined" && !paperclipDefined
               ? "quarantined"
               : "active";
       if (shouldQuarantine && !providerPermanentlyBlocked) quarantinedCount += 1;
@@ -345,13 +422,19 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
       const healthStatusChanged = !current || current.healthStatus !== "ok";
       const currentConfig = current?.config ?? connection.config;
       const currentTransportConfig = current?.transportConfig ?? connection.transportConfig;
-      const configChanged = desiredQuarantine !== undefined && currentConfig.quarantineNewEntries !== desiredQuarantine;
-      const transportConfigChanged = desiredQuarantine !== undefined && currentTransportConfig.quarantineNewEntries !== desiredQuarantine;
+      const configPatch = {
+        ...(desiredQuarantine !== undefined ? { quarantineNewEntries: desiredQuarantine } : {}),
+        ...(refreshOptions.githubToolsets ? { githubToolsets: refreshOptions.githubToolsets } : {}),
+      };
+      const configChanged = refreshOptions.githubToolsets !== undefined
+        || (desiredQuarantine !== undefined && currentConfig.quarantineNewEntries !== desiredQuarantine);
+      const transportConfigChanged = refreshOptions.githubToolsets !== undefined
+        || (desiredQuarantine !== undefined && currentTransportConfig.quarantineNewEntries !== desiredQuarantine);
       return tx
       .update(toolConnections)
       .set({
-        ...(configChanged ? { config: { ...currentConfig, quarantineNewEntries: desiredQuarantine } } : {}),
-        ...(transportConfigChanged ? { transportConfig: { ...currentTransportConfig, quarantineNewEntries: desiredQuarantine } } : {}),
+        ...(configChanged ? { config: { ...currentConfig, ...configPatch } } : {}),
+        ...(transportConfigChanged ? { transportConfig: { ...currentTransportConfig, ...configPatch } } : {}),
         ...(healthStatusChanged ? { healthStatus: "ok" } : {}),
         healthMessage: unavailableServices.length > 0
           ? `Actions refreshed. Google services unavailable: ${unavailableServices.join(", ")}. Other services remain available; retry refreshing actions.`
@@ -382,14 +465,15 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
     }
 
     const activeEntries = updatedEntries.filter(
-      (entry) => entry.status === "active",
+      (entry) => entry.status === "active" &&
+        (!hostedGitHub || entry.toolName !== GITHUB_REPOSITORY_ADVISORY_ACTION),
     );
     const preserveMcpAccess = connection.config.mcpPreserveAccess === true
       && (
         isRemoteMcpConnectorMethod(connection.config.sourceTemplateKey, connection.config.connectionMethodKey)
         || (connection.transport === "mcp_remote" && !connection.config.sourceTemplateKey)
       );
-    if (!refreshOptions.skipDefaultProfileSync || preserveMcpAccess) {
+    if (!reviewGitHubDiscoveries && (!refreshOptions.skipDefaultProfileSync || preserveMcpAccess)) {
       await publish(tx => enableCatalogEntriesByDefault({
         connection: updatedConnection,
         // Discovery must not re-enable actions the operator turned Off,
@@ -402,22 +486,10 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
         actor,
       }, tx));
     }
-    await refreshSkills(updatedConnection, actor);
-    await audit({
-      companyId: connection.companyId,
-      connectionId: connection.id,
-      action: "tool_connection.catalog_refresh",
-      outcome: "success",
-      details: { discoveredCount: descriptors.length, quarantinedCount },
-      actor,
-    });
-
-    return {
-      connection: toConnection(updatedConnection),
-      catalog: updatedEntries,
-      discoveredCount: descriptors.length,
-      quarantinedCount,
-    };
+    const disabledGitHubEntries = refreshOptions.githubToolsets
+      ? blockedGitHubEntries.map(entry => toCatalogEntry({ ...entry, status: "disabled", quarantineReason: null, quarantinedAt: null }))
+      : [];
+    return { updatedConnection, updatedEntries, quarantinedCount, disabledGitHubEntries };
   }
   return refreshCatalog;
 }

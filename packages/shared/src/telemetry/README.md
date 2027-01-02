@@ -141,6 +141,13 @@ Every path that writes a run into a terminal state — including legacy heartbea
 finalization, native session failure settlement, native restart recovery,
 execution-control reconciliation, and operator-contained native owner release —
 must emit `agent.task_run` once after commit without blocking run settlement.
+When a pre-turn `native_predecessor_retirement_unproven` probe run on a reused
+sandbox did no provider work and its bounded fresh-sandbox replacement retry is
+pending or scheduled (`resultJson.predecessorRetirementRetry` is `"pending"` or
+`"scheduled"`), the probe run still closes its local OpenTelemetry trace and
+platform diagnostics once, while suppressing `agent.task_run` so the replacement
+run emits the task's terminal `agent.task_run` event. An unscheduled or
+exhausted retry emits `agent.task_run` (`platform_error`).
 
 The event's `task_id` dimension is optional and privacy-protected. Never emit
 the raw task id. Pass the raw id to `trackAgentTaskRun()` in `events.ts`. The
@@ -155,10 +162,17 @@ picks this code from the run's stored error code and its provider failure
 category, in `server/src/services/agent-task-run-telemetry.ts`. The code is a
 fixed enum. It never contains error text, provider messages, or SQL. An error
 code that the mapping does not know is sent as `unknown`. The provider failure
-category decides the code only for the generic `adapter_failed` and
-`provider_failed` codes, or when there is no error code. The mapping reuses the
-run failure code sets in `server/src/services/continuation-cause.ts`, and a
-test fails when a code in those sets has no telemetry code.
+category decides the code when there is no error code, or when the error code is
+one of the provider-category-attributed codes (`adapter_failed`,
+`provider_failed`, `provider_session_open_rejected`,
+`provider_session_open_timeout`, `native_provider_startup_rejected`,
+`paperclip_runner_provider_failed`, or `remote_workspace_restore_failed`); when
+`providerFailure.category` is absent on those codes, the error-code table
+supplies the fallback cause (for example, `platform_error` for uncategorized
+`provider_session_open_timeout` and `remote_workspace_restore_failed`). The
+mapping reuses the run failure code sets in
+`server/src/services/continuation-cause.ts`, and a test fails when a code in
+those sets has no telemetry code.
 
 The `adapter_type` dimension on `agent.task_run` and `agent.task_completed`
 reports the harness the agent runs, as `agentHarnessType()` resolves it. A

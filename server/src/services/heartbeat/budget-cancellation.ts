@@ -12,6 +12,12 @@ export function pendingBudgetRunCancellationPredicate() {
   );
 }
 
+export function sameBudgetEnforcementSql(delivery: Record<string, unknown>) {
+  const current = sql`${heartbeatRuns.resultJson}->'startupCancellation'->'budgetEnforcement'`;
+  return and(pendingBudgetRunCancellationPredicate(),
+    sql`(${current}) - 'lastAttemptAt' = ${JSON.stringify(delivery)}::jsonb - 'lastAttemptAt' - 'deliveredAt'`);
+}
+
 export function budgetCancellationScopePredicate(scope: Pick<BudgetEnforcementScope, "companyId" | "scopeType" | "scopeId">) {
   return and(eq(heartbeatRuns.companyId, scope.companyId),
     sql`${heartbeatRuns.resultJson}->'startupCancellation'->'budgetEnforcement'->>'companyId' = ${scope.companyId}`,

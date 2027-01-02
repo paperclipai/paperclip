@@ -3,6 +3,7 @@ import { AnnouncementVisitProvider } from "./context/AnnouncementVisitContext";
 import { useCoordinatorWorkspaceEnabled } from "./hooks/useCoordinatorWorkspaceEnabled";
 import { lazy, Suspense, useContext, useEffect, type ReactNode } from "react";
 import { Navigate, Outlet, Route, Routes, useActiveCompanyPrefix, useLocation, useParams } from "@/lib/router";
+import { extractCompanyPrefixFromPath, toCompanyRelativePath } from "./lib/company-routes";
 import { Button } from "@/components/ui/button";
 import { useTranslation } from "@/i18n";
 import { Layout } from "./components/Layout";
@@ -322,9 +323,14 @@ function boardRoutes() {
       ) : null}
       <Route path="routines" element={<Routines />} />
       <Route path="routines/directory" element={<RoutinesDirectory />} />
-      <Route path="records" element={<RecordDatabases />} />
-      <Route path="records/item/:recordId" element={<RecordDetail />} />
-      <Route path="records/*" element={<RecordPathRoute />} />
+      <Route path="databases" element={<RecordDatabases />} />
+      <Route path="databases/item/:recordId" element={<RecordDetail />} />
+      <Route path="databases/*" element={<RecordPathRoute />} />
+      {/* Temporary redirect from /records to /databases so existing bookmarks and
+          links keep working. We can remove this redirect in the future if we ever
+          want /records back or no longer need the redirect. */}
+      <Route path="records" element={<LegacyRecordsRedirect />} />
+      <Route path="records/*" element={<LegacyRecordsRedirect />} />
       <Route path="requirements/:requirementId" element={<RequirementDetail />} />
       {/* One routine page in both shells; older section addresses redirect inside it. */}
       <Route path="routines/:routineId" element={<RoutineDetail />} />
@@ -655,6 +661,29 @@ function AuditCompatibilityRedirect({
   return <Navigate to={`${to}${search ? `?${search}` : ""}${location.hash}`} replace />;
 }
 
+/**
+ * Temporary redirect from legacy `/records` (and `/records/*`) routes to
+ * `/databases` (and `/databases/*`), preserving subpaths, query strings, and
+ * hashes. Safe to remove in the future if we ever want `/records` back or no
+ * longer need the redirect.
+ */
+export function resolveLegacyRecordsRedirectPath(location: {
+  pathname: string;
+  search?: string;
+  hash?: string;
+}): string {
+  const companyPrefix = extractCompanyPrefixFromPath(location.pathname);
+  const relativePathname = toCompanyRelativePath(location.pathname);
+  const nextPathname = relativePathname.replace(/^\/records(?=\/|$)/i, "/databases");
+  const prefixedPathname = companyPrefix ? `/${companyPrefix}${nextPathname}` : nextPathname;
+  return `${prefixedPathname}${location.search ?? ""}${location.hash ?? ""}`;
+}
+
+export function LegacyRecordsRedirect() {
+  const location = useLocation();
+  return <Navigate to={resolveLegacyRecordsRedirectPath(location)} replace />;
+}
+
 function UnprefixedBoardRedirect() {
   const location = useLocation();
   const { companies, selectedCompany, loading } = useCompany();
@@ -846,6 +875,10 @@ export function App() {
           <Route path="routines" element={<UnprefixedBoardRedirect />} />
           <Route path="routines/directory" element={<UnprefixedBoardRedirect />} />
           <Route path="routines/:routineId" element={<UnprefixedBoardRedirect />} />
+          <Route path="databases" element={<UnprefixedBoardRedirect />} />
+          <Route path="databases/*" element={<UnprefixedBoardRedirect />} />
+          {/* Temporary redirect for unprefixed /records URLs; can be removed in the
+              future if we ever want /records back or no longer need the redirect. */}
           <Route path="records" element={<UnprefixedBoardRedirect />} />
           <Route path="records/*" element={<UnprefixedBoardRedirect />} />
           <Route path="requirements/:requirementId" element={<UnprefixedBoardRedirect />} />

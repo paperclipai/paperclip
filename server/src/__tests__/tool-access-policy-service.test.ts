@@ -35,6 +35,8 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { toolAccessPolicyService } from "../services/tool-access-policy.js";
+import { GITHUB_ORGANIZATION_ADVISORY_ACTION, GITHUB_REPOSITORY_ADVISORY_ACTION } from "@paperclipai/shared";
+import { githubAdvisoryAccessService } from "../services/connectors/github/advisory-access.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { createToolGatewayService, ToolGatewayHttpError } from "../services/tool-gateway.js";
 import { canonicalToolArguments, signToolArguments } from "../services/tool-content-guards.js";
@@ -2064,6 +2066,136 @@ describeEmbeddedPostgres("tool access policy service", () => {
     );
   }
 
+  it("blocks previously enabled organization advisories only on the built-in hosted GitHub connection", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { application, connection, catalogEntry } = await createTool(db, company.id, {
+      riskLevel: "read", toolName: GITHUB_ORGANIZATION_ADVISORY_ACTION,
+    });
+    const [globalEntry] = await db.insert(toolCatalogEntries).values({
+      companyId: company.id, applicationId: application.id, connectionId: connection.id,
+      name: "list_global_security_advisories", toolName: "list_global_security_advisories", riskLevel: "read",
+      versionHash: "global-advisory-test",
+    }).returning();
+    await toolAccessService(db).finishGalleryAppConnection(company.id, connection.id, {
+      enabledCatalogEntryIds: [catalogEntry.id, globalEntry!.id], askFirstCatalogEntryIds: [], access: { agentIds: [agent.id] },
+    });
+    const policy = toolAccessPolicyService(db);
+    await policy.createPolicy(company.id, {
+      name: "Broad allow on the advisory connection", policyType: "allow", enabled: true,
+      priority: 1, selectors: { connectionId: connection.id },
+    });
+    const input = {
+      companyId: company.id,
+      actor: { actorType: "agent" as const, actorId: agent.id, agentId: agent.id },
+      request: { connectionId: connection.id, catalogEntryId: catalogEntry.id, toolName: catalogEntry.toolName, arguments: { org: "paperclipai" } },
+    };
+    expect(await policy.decide(input)).toMatchObject({ allowed: true });
+
+    await db.update(toolConnections).set({
+      config: { sourceTemplateKey: "github", url: "https://api.githubcopilot.com/mcp/" },
+    }).where(eq(toolConnections.id, connection.id));
+    expect(await policy.decide(input)).toMatchObject({ allowed: false, reasonCode: "deny_policy_block" });
+    expect(await policy.decide(input, { forListing: true })).toMatchObject({ allowed: false });
+    expect(await policy.decide({ ...input, actor: { actorType: "user", actorId: "board", agentId: agent.id } }, { forConnectionTest: true }))
+      .toMatchObject({ allowed: false, reasonCode: "deny_policy_block" });
+    expect(await policy.decide({ ...input, request: { ...input.request, catalogEntryId: globalEntry!.id, toolName: globalEntry!.toolName, arguments: {} } }))
+      .toMatchObject({ allowed: true });
+  });
+
+  it("limits an expanded GitHub advisory action to its installed agent and repository", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id, { trustPreset: "low_trust_review" });
+    const other = await createAgent(db, company.id);
+    const toolName = GITHUB_REPOSITORY_ADVISORY_ACTION;
+    const { connection, catalogEntry } = await createTool(db, company.id, { riskLevel: "read", toolName });
+    const [github] = await db.update(toolConnections).set({
+      config: { sourceTemplateKey: "github", connectionMethodKey: "github-app", url: "https://api.githubcopilot.com/mcp/" },
+    }).where(eq(toolConnections.id, connection.id)).returning();
+    await db.update(toolCatalogEntries).set({ status: "quarantined" }).where(eq(toolCatalogEntries.id, catalogEntry.id));
+    await toolAccessService(db).finishGalleryAppConnection(company.id, connection.id, {
+      enabledCatalogEntryIds: [],
+      askFirstCatalogEntryIds: [],
+      access: { agentIds: [agent.id, other.id] },
+    });
+    const policy = toolAccessPolicyService(db);
+    const advisory = githubAdvisoryAccessService(db);
+    const actor = { actorType: "user" as const, actorId: "board" };
+    const call = (agentId: string, args: Record<string, unknown>, listing = false) => policy.decide({
+      companyId: company.id,
+      actor: { actorType: "agent", actorId: agentId, agentId },
+      request: { connectionId: connection.id, catalogEntryId: catalogEntry.id, toolName, arguments: args },
+    }, { forListing: listing });
+    const repo = { owner: "paperclipai", repo: "paperclip" };
+    const broadAllow = await policy.createPolicy(company.id, {
+      name: "Broad allow on this shared connection",
+      policyType: "allow",
+      enabled: true,
+      priority: 1,
+      selectors: { connectionId: connection.id },
+    });
+    expect(await call(agent.id, repo)).toMatchObject({ allowed: false });
+    const grant = { agentId: agent.id, repository: "paperclipai/paperclip" };
+    await advisory.save(github!, catalogEntry.id, { ...grant, mode: "allowed" }, actor);
+    expect(await advisory.get(github!, catalogEntry.id)).toEqual({ grant: { ...grant, mode: "allowed" } });
+    expect(await call(agent.id, {}, true)).toMatchObject({ allowed: true });
+    expect(await call(agent.id, repo)).toMatchObject({ allowed: true });
+    expect(await call(agent.id, {})).toMatchObject({ allowed: false });
+    expect(await call(agent.id, { ...repo, repo: "paperclip-cloud" })).toMatchObject({ allowed: false });
+    expect(await call(other.id, repo)).toMatchObject({ allowed: false });
+    expect(await call(other.id, {}, true)).toMatchObject({ allowed: false });
+
+    const testInput = {
+      companyId: company.id,
+      actor: { ...actor, agentId: agent.id },
+      request: { connectionId: connection.id, catalogEntryId: catalogEntry.id, toolName, arguments: repo },
+    };
+    expect(await policy.decide(testInput)).toMatchObject({ allowed: false });
+    expect(await policy.decide(testInput, { forConnectionTest: true })).toMatchObject({ allowed: true });
+
+    const boardApproval = await policy.createPolicy(company.id, {
+      name: "Approval required before reading repository advisories",
+      policyType: "require_approval",
+      enabled: true,
+      priority: 200,
+      selectors: { catalogEntryId: catalogEntry.id },
+    });
+    expect(await call(agent.id, repo)).toMatchObject({ decision: "require_approval", matchedPolicyIds: [boardApproval.id] });
+    expect(await policy.decide(testInput, { forConnectionTest: true })).toMatchObject({ decision: "require_approval" });
+    await policy.deletePolicy({ companyId: company.id, policyId: boardApproval.id });
+
+    const rateLimit = await policy.createPolicy(company.id, {
+      name: "One advisory read per minute",
+      policyType: "rate_limit",
+      enabled: true,
+      priority: 200,
+      selectors: { catalogEntryId: catalogEntry.id },
+      config: { limit: 1, windowSeconds: 60, keyBy: ["agent", "tool"] },
+    });
+    const meteredInput = { ...testInput, actor: { actorType: "agent" as const, actorId: agent.id, agentId: agent.id }, consumeRateLimit: true };
+    expect(await policy.decide(meteredInput)).toMatchObject({ allowed: true });
+    expect(await policy.decide(meteredInput)).toMatchObject({ decision: "rate_limited", matchedPolicyIds: [rateLimit.id] });
+    await policy.deletePolicy({ companyId: company.id, policyId: rateLimit.id });
+
+    await policy.deletePolicy({ companyId: company.id, policyId: broadAllow.id });
+    await db.update(toolConnections).set({ config: { ...github!.config, url: "https://api.githubcopilot.com/mcp/x/repos" } })
+      .where(eq(toolConnections.id, connection.id));
+    expect(await call(agent.id, repo)).toMatchObject({ decision: "deny" });
+    await db.update(toolConnections).set({ config: github!.config }).where(eq(toolConnections.id, connection.id));
+
+    await advisory.save(github!, catalogEntry.id, { ...grant, mode: "ask_first" }, actor);
+    await expect(advisory.save(github!, catalogEntry.id, { ...grant, mode: "allowed" }, {
+      actorType: "agent", actorId: other.id,
+    })).rejects.toMatchObject({ status: 403 });
+    expect(await advisory.get(github!, catalogEntry.id)).toEqual({ grant: { ...grant, mode: "ask_first" } });
+    expect(await call(agent.id, repo)).toMatchObject({ decision: "require_approval" });
+    expect(await policy.decide(testInput, { forConnectionTest: true })).toMatchObject({ decision: "require_approval" });
+    await db.update(toolCatalogEntries).set({ versionHash: randomUUID() }).where(eq(toolCatalogEntries.id, catalogEntry.id));
+    expect(await call(agent.id, repo)).toMatchObject({ allowed: false, decision: "deny" });
+    await advisory.save(github!, catalogEntry.id, { mode: "off", agentId: null, repository: null }, actor);
+    expect(await advisory.get(github!, catalogEntry.id)).toEqual({ grant: null });
+  });
+
   it.each([
     { label: "remote MCP", transport: "mcp_remote" as const, appType: "mcp_http" as const },
     { label: "OAuth REST API", transport: "rest_api" as const, appType: "rest_api" as const },
@@ -2957,6 +3089,327 @@ describeEmbeddedPostgres("tool access policy service", () => {
       allowed: false,
       decision: "deny",
       reasonCode: "deny_connection_not_installed",
+    });
+  });
+
+  it("allows task-scoped paperclip_github_chat review/comment tools for low_trust_review agents while keeping formal_review and generic write tools gated", async () => {
+    const company = await createCompany(db);
+    const lowTrustAgent = await createAgent(db, company.id, {
+      trustPreset: "low_trust_review",
+      authorizationPolicy: {
+        trustPreset: "low_trust_review",
+        reviewPreset: {
+          id: "low_trust_review",
+          version: 1,
+          rawOutputDisposition: "quarantine",
+        },
+        trustBoundary: {
+          mode: "low_trust_review",
+          companyId: company.id,
+          projectIds: [randomUUID()],
+        },
+      },
+    });
+    const allowedToolNames = [
+      "begin_review",
+      "submit_review",
+      "comment",
+      "update_comment",
+      "publish_artifact",
+    ] as const;
+    const allowedGitHubTools = await Promise.all(
+      allowedToolNames.map((toolName) => createTool(db, company.id, { toolName, riskLevel: "write" })),
+    );
+    const formalReviewTool = await createTool(db, company.id, { toolName: "formal_review", riskLevel: "write" });
+    const uninstalledGitHubTool = await createTool(db, company.id, { toolName: "begin_review", riskLevel: "write" });
+    const externalMcpCommentTool = await createTool(db, company.id, { toolName: "comment", riskLevel: "write" });
+
+    const accessSvc = toolAccessService(db);
+    const policySvc = toolAccessPolicyService(db);
+
+    for (const tool of [...allowedGitHubTools, formalReviewTool, externalMcpCommentTool]) {
+      await accessSvc.finishGalleryAppConnection(company.id, tool.connection.id, {
+        enabledCatalogEntryIds: [tool.catalogEntry.id],
+        askFirstCatalogEntryIds: [],
+        access: { agentIds: [lowTrustAgent.id] },
+      });
+    }
+    await accessSvc.finishGalleryAppConnection(company.id, uninstalledGitHubTool.connection.id, {
+      enabledCatalogEntryIds: [uninstalledGitHubTool.catalogEntry.id],
+      askFirstCatalogEntryIds: [],
+      access: "all_agents",
+    });
+
+    for (const tool of allowedGitHubTools) {
+      expect(await policySvc.decide({
+        companyId: company.id,
+        actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+        request: {
+          connectionId: tool.connection.id,
+          catalogEntryId: tool.catalogEntry.id,
+          toolName: `github_bot:${tool.catalogEntry.toolName}`,
+          upstreamToolName: tool.catalogEntry.toolName,
+          providerType: "paperclip_github_chat",
+          riskLevel: "write",
+          sideEffecting: true,
+        },
+      })).toMatchObject({
+        allowed: true,
+        decision: "allow",
+        reasonCode: "allow_profile",
+      });
+    }
+
+    expect(await policySvc.decide({
+      companyId: company.id,
+      actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+      request: {
+        connectionId: formalReviewTool.connection.id,
+        catalogEntryId: formalReviewTool.catalogEntry.id,
+        toolName: "github_bot:formal_review",
+        upstreamToolName: "formal_review",
+        providerType: "paperclip_github_chat",
+        riskLevel: "write",
+        sideEffecting: true,
+      },
+    })).toMatchObject({
+      allowed: false,
+      decision: "require_approval",
+      reasonCode: "requires_approval_policy",
+    });
+
+    expect(await policySvc.decide({
+      companyId: company.id,
+      actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+      request: {
+        connectionId: externalMcpCommentTool.connection.id,
+        catalogEntryId: externalMcpCommentTool.catalogEntry.id,
+        toolName: "comment",
+        upstreamToolName: "comment",
+        providerType: "mcp_remote_http",
+        riskLevel: "write",
+        sideEffecting: true,
+      },
+    })).toMatchObject({
+      allowed: false,
+      decision: "require_approval",
+      reasonCode: "requires_approval_policy",
+    });
+
+    expect(await policySvc.decide({
+      companyId: company.id,
+      actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+      request: {
+        connectionId: uninstalledGitHubTool.connection.id,
+        catalogEntryId: uninstalledGitHubTool.catalogEntry.id,
+        toolName: "github_bot:begin_review",
+        upstreamToolName: "begin_review",
+        providerType: "paperclip_github_chat",
+        riskLevel: "write",
+        sideEffecting: true,
+      },
+    })).toMatchObject({
+      allowed: false,
+      decision: "deny",
+      reasonCode: "deny_connection_not_installed",
+    });
+
+    const notebookCreatePageTool = await createTool(db, company.id, { toolName: "notebook_create_page", riskLevel: "write" });
+    const notebookTrustRuleTool = await createTool(db, company.id, { toolName: "notebook_update_page", riskLevel: "write" });
+    const broadPolicyTool = await createTool(db, company.id, { toolName: "notebook_delete_page", riskLevel: "write" });
+    const agentAuthoredPolicyTool = await createTool(db, company.id, { toolName: "notebook_publish_page", riskLevel: "write" });
+    for (const tool of [notebookCreatePageTool, notebookTrustRuleTool, broadPolicyTool, agentAuthoredPolicyTool]) {
+      await accessSvc.finishGalleryAppConnection(company.id, tool.connection.id, {
+        enabledCatalogEntryIds: [tool.catalogEntry.id],
+        askFirstCatalogEntryIds: [],
+        access: { agentIds: [lowTrustAgent.id] },
+      });
+    }
+
+    await db.insert(toolPolicies).values([
+      {
+        companyId: company.id,
+        name: "Human agent-tool allow",
+        policyType: "allow",
+        enabled: true,
+        priority: 40,
+        createdByUserId: "human-owner-1",
+        selectors: {
+          agentId: lowTrustAgent.id,
+          connectionId: notebookCreatePageTool.connection.id,
+          catalogEntryId: notebookCreatePageTool.catalogEntry.id,
+        },
+      },
+      {
+        companyId: company.id,
+        name: "Human agent-tool trust rule",
+        policyType: "trust_rule",
+        enabled: true,
+        priority: 40,
+        createdByUserId: "human-owner-1",
+        selectors: {
+          agentId: lowTrustAgent.id,
+          connectionId: notebookTrustRuleTool.connection.id,
+          catalogEntryId: notebookTrustRuleTool.catalogEntry.id,
+        },
+        config: {
+          trustRule: {
+            catalogVersionHash: notebookTrustRuleTool.catalogEntry.versionHash,
+            schemaHash: notebookTrustRuleTool.catalogEntry.schemaHash,
+          },
+        },
+      },
+      {
+        companyId: company.id,
+        name: "Human connection-wide allow without tool pin",
+        policyType: "allow",
+        enabled: true,
+        priority: 40,
+        createdByUserId: "human-owner-1",
+        selectors: {
+          agentId: lowTrustAgent.id,
+          connectionId: broadPolicyTool.connection.id,
+        },
+      },
+      {
+        companyId: company.id,
+        name: "Agent-authored allow",
+        policyType: "allow",
+        enabled: true,
+        priority: 40,
+        createdByAgentId: lowTrustAgent.id,
+        selectors: {
+          agentId: lowTrustAgent.id,
+          connectionId: agentAuthoredPolicyTool.connection.id,
+          catalogEntryId: agentAuthoredPolicyTool.catalogEntry.id,
+        },
+      },
+    ]);
+
+    expect(await policySvc.decide({
+      companyId: company.id,
+      actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+      request: {
+        connectionId: notebookCreatePageTool.connection.id,
+        catalogEntryId: notebookCreatePageTool.catalogEntry.id,
+        toolName: "notebook_create_page",
+        upstreamToolName: "notebook_create_page",
+        providerType: "mcp_remote_http",
+        riskLevel: "write",
+        sideEffecting: true,
+      },
+    })).toMatchObject({
+      allowed: true,
+      decision: "allow",
+      reasonCode: "allow_policy",
+    });
+
+    expect(await policySvc.decide({
+      companyId: company.id,
+      actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+      request: {
+        connectionId: notebookTrustRuleTool.connection.id,
+        catalogEntryId: notebookTrustRuleTool.catalogEntry.id,
+        toolName: "notebook_update_page",
+        upstreamToolName: "notebook_update_page",
+        providerType: "mcp_remote_http",
+        riskLevel: "write",
+        sideEffecting: true,
+      },
+    })).toMatchObject({
+      allowed: true,
+      decision: "allow",
+      reasonCode: "allow_trust_rule",
+    });
+
+    expect(await policySvc.decide({
+      companyId: company.id,
+      actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+      request: {
+        connectionId: broadPolicyTool.connection.id,
+        catalogEntryId: broadPolicyTool.catalogEntry.id,
+        toolName: "notebook_delete_page",
+        upstreamToolName: "notebook_delete_page",
+        providerType: "mcp_remote_http",
+        riskLevel: "write",
+        sideEffecting: true,
+      },
+    })).toMatchObject({
+      allowed: false,
+      decision: "require_approval",
+      reasonCode: "requires_approval_policy",
+    });
+
+    expect(await policySvc.decide({
+      companyId: company.id,
+      actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+      request: {
+        connectionId: agentAuthoredPolicyTool.connection.id,
+        catalogEntryId: agentAuthoredPolicyTool.catalogEntry.id,
+        toolName: "notebook_publish_page",
+        upstreamToolName: "notebook_publish_page",
+        providerType: "mcp_remote_http",
+        riskLevel: "write",
+        sideEffecting: true,
+      },
+    })).toMatchObject({
+      allowed: false,
+      decision: "require_approval",
+      reasonCode: "requires_approval_policy",
+    });
+
+    const [humanPolicyForAgentEdit] = await db.insert(toolPolicies).values({
+      companyId: company.id,
+      name: "Human allow before agent edit",
+      policyType: "allow",
+      enabled: true,
+      priority: 40,
+      createdByUserId: "human-owner-1",
+      selectors: {
+        agentId: lowTrustAgent.id,
+        connectionId: broadPolicyTool.connection.id,
+      },
+    }).returning();
+
+    const editedByAgent = await policySvc.updatePolicy({
+      companyId: company.id,
+      policyId: humanPolicyForAgentEdit!.id,
+      body: {
+        selectors: {
+          agentId: lowTrustAgent.id,
+          connectionId: broadPolicyTool.connection.id,
+          catalogEntryId: broadPolicyTool.catalogEntry.id,
+        },
+      },
+      managementContext: {
+        actor: { type: "agent", agentId: lowTrustAgent.id, companyId: company.id },
+        responsibleUserId: null,
+        resource: { companyId: company.id, operation: "PATCH /companies/:companyId/tools/policies/:policyId" },
+        workContext: { runId: null, issueId: null, projectId: null },
+        decision: { allowed: true, reason: "test" },
+        audit: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+        reauthorize: async () => {},
+      } as never,
+    });
+    expect(editedByAgent.createdByUserId).toBeNull();
+    expect(editedByAgent.createdByAgentId).toBe(lowTrustAgent.id);
+
+    expect(await policySvc.decide({
+      companyId: company.id,
+      actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+      request: {
+        connectionId: broadPolicyTool.connection.id,
+        catalogEntryId: broadPolicyTool.catalogEntry.id,
+        toolName: "notebook_delete_page",
+        upstreamToolName: "notebook_delete_page",
+        providerType: "mcp_remote_http",
+        riskLevel: "write",
+        sideEffecting: true,
+      },
+    })).toMatchObject({
+      allowed: false,
+      decision: "require_approval",
+      reasonCode: "requires_approval_policy",
     });
   });
 });

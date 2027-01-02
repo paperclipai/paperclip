@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { IssueChatComment } from "@/lib/issue-chat-messages";
+import { chatCommentPositions } from "@/lib/chat-session-order";
 import {
   commentsToTaskChatItems,
   formatTaskChatTimestamp,
@@ -8,6 +9,42 @@ import {
 } from "./task-chat-adapter";
 
 describe("commentsToTaskChatItems", () => {
+  it("preserves explicit batch order ahead of a correction that waited for the same pickup", () => {
+    const input = { companyId: "company", issueId: "chat", authorType: "user" as const, authorUserId: "board",
+      authorAgentId: null, metadata: null, presentation: null, updatedAt: new Date(1), body: "Question" };
+    const batch = { ...input, consumedByRunId: "run", conversationAnchorAt: new Date(4) };
+    const positions = chatCommentPositions([
+      { ...batch, id: "a", createdAt: new Date(1), conversationAnchorSequence: 1 },
+      { ...batch, id: "b", createdAt: new Date(2), conversationAnchorSequence: 0 },
+      { ...input, id: "c", createdAt: new Date(3) },
+    ], "conversation");
+    expect(positions.get("c")?.ms).toBe(4);
+    expect(positions.get("b")!.order).toBeLessThan(positions.get("a")!.order);
+    expect(positions.get("a")!.order).toBeLessThan(positions.get("c")!.order);
+  });
+
+  it("orders queued session inputs and receipts across pages with one timestamp read per message", () => {
+    let reads = 0;
+    const comments = Array.from({ length: 600 }, (_, i): IssueChatComment => ({
+      id: String(i).padStart(3, "0"), companyId: "company", issueId: "chat", body: "Question",
+      authorType: "user", authorUserId: "board", authorAgentId: null, metadata: null, presentation: null,
+      get createdAt() {
+        if (++reads > 600) throw new Error("Repeated timestamp conversion");
+        return new Date(i);
+      },
+      updatedAt: new Date(i),
+      ...(i % 300 === 0 ? { conversationSessionGeneration: i / 300 + 1, conversationSessionStartedAt: new Date(i + 200) } : {}),
+      ...(i === 302 ? { origin: "fast_response", fastResponseSourceCommentId: "301", conversationSessionGeneration: 2 } : {}),
+    })).reverse();
+    const positions = chatCommentPositions(comments, "conversation");
+    expect(positions.get("001")?.ms).toBe(200);
+    expect(positions.get("299")?.ms).toBe(299);
+    expect(positions.get("303")?.ms).toBe(500);
+    const order = ["300", "301", "302", "303"].map(id => positions.get(id)!.order);
+    expect(order).toEqual([...new Set(order)].sort((a, b) => a - b));
+    expect(comments[0]?.id).toBe("599");
+  });
+
   it("preserves distinct human IDs, photos and viewer ownership, including after a profile refresh", () => {
     const comments = ["alex", "sam"].map(authorUserId => ({
       id: `comment-${authorUserId}`, authorType: "user", authorUserId,

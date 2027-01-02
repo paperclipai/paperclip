@@ -29,6 +29,26 @@ function pairs(value: string | undefined): Record<string, string> {
   }));
 }
 
+const bashCommands = [
+  "bash", "cat", "cd", "cp", "curl", "echo", "find", "git", "grep", "head", "ls", "mkdir",
+  "mv", "node", "npm", "pnpm", "printf", "pwd", "python", "python3", "rg", "rm", "sed", "sh", "tail",
+] as const;
+
+export interface OpenCodeObservationOptions {
+  toolStop?: OpenCodeToolStop;
+  toolStartedAt?: string;
+  bashInput?: { command: typeof bashCommands[number] | "other"; hasArguments: boolean };
+}
+
+export function bashDiagnostics(part: Record<string, unknown>): OpenCodeObservationOptions["bashInput"] {
+  const command = record(record(part.state).input).command;
+  if (typeof command !== "string") return;
+  const source = command.trim();
+  if (!source) return;
+  const [word] = source.split(/\s+/, 1);
+  return { command: bashCommands.find(name => name === word) ?? "other", hasArguments: word !== source };
+}
+
 function argumentDiagnostics(value: unknown): string {
   const type = (entry: unknown) => entry === null ? "null" : Array.isArray(entry) ? "array" : typeof entry;
   const fields = record(value);
@@ -187,7 +207,7 @@ export function createOpenCodeCompanyObservability(input: {
     void job.finally(() => pending.delete(job));
   };
   return {
-    observe(event: PrpEvent, stop?: OpenCodeToolStop, toolStartedAt?: string) {
+    observe(event: PrpEvent, { toolStop: stop, toolStartedAt, bashInput }: OpenCodeObservationOptions = {}) {
       if (closed) return;
       const time = Date.parse(event.emittedAt);
       if (!Number.isFinite(time)) return;
@@ -266,6 +286,9 @@ export function createOpenCodeCompanyObservability(input: {
                 span.attributes["braintrust.output"] = cleanOutput(delegationChild.result);
               }
             } else {
+              if (canonicalTool && payload.name === "bash" && bashInput) {
+                span.attributes["braintrust.input"] = JSON.stringify({ command: bashInput.command, hasArguments: bashInput.hasArguments });
+              }
               span.attributes["braintrust.output"] = cleanOutput(dynamic ? outputText(item.result ?? item.error) : payload.output);
             }
             if (!dynamic && !delegation && payload.outputTruncated === true) turn.truncated = true;

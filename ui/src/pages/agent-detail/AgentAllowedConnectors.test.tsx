@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "@/lib/router";
 import { queryKeys } from "@/lib/queryKeys";
+import { resetAppBrandManifestCacheForTests } from "@/lib/app-brand-assets";
 import { AgentAllowedConnectors } from "./AgentAllowedConnectors";
 import { AgentConnectionInstructions } from "@/features/connections/ConnectionInstructions";
 
@@ -50,6 +51,8 @@ describe("Agent Identity connections view widgets", () => {
       });
     }
     document.body.innerHTML = "";
+    resetAppBrandManifestCacheForTests();
+    vi.unstubAllGlobals();
     vi.clearAllMocks();
   });
 
@@ -198,5 +201,119 @@ describe("Agent Identity connections view widgets", () => {
     expect(container.textContent).toContain("Honcho Incomplete");
     expect(container.textContent).toContain("Complete this connection’s configuration before agents receive its instructions.");
     expect(container.textContent).not.toContain("Should stay hidden until workspaceId is set.");
+  });
+
+  it("renders real connector icons for app-gallery keys and deeplinks to the agent-filtered Apps tab", async () => {
+    const companyId = "company-1";
+    const agentId = "agent-1";
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            schemaVersion: 1,
+            providers: [
+              { slug: "plain", provider: "Plain", localAsset: "/brands/apps/plain.png" },
+              {
+                slug: "github",
+                provider: "GitHub",
+                localAsset: "/brands/apps/github.svg",
+                darkAsset: "/brands/apps/github-dark.svg",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      ),
+    );
+
+    mockToolsApi.getEffectiveProfileConnectionsForAgent.mockResolvedValue({
+      agentId,
+      profileIds: ["profile-1"],
+      allowedConnectionIds: ["conn-plain", "conn-github", "conn-custom"],
+      installedConnections: [],
+    });
+    mockToolsApi.listConnections.mockResolvedValue({
+      connections: [
+        {
+          id: "conn-plain",
+          applicationId: "app-plain",
+          name: "Plain",
+          config: { sourceTemplateKey: "plain" },
+          transportConfig: {},
+        },
+        {
+          id: "conn-github",
+          applicationId: "app-github",
+          name: "GitHub",
+          config: { sourceTemplateKey: "github" },
+          transportConfig: {},
+        },
+        {
+          id: "conn-custom",
+          applicationId: "app-custom",
+          name: "Internal Tool",
+          config: {},
+          transportConfig: {},
+        },
+      ],
+    });
+    mockToolsApi.listApplications.mockResolvedValue({
+      applications: [
+        {
+          id: "app-plain",
+          name: "Plain",
+          applicationKey: "app-gallery:plain:11111111-1111-4111-8111-111111111111",
+          metadata: null,
+        },
+        {
+          id: "app-github",
+          name: "GitHub",
+          applicationKey: "app-gallery:github:22222222-2222-4222-8222-222222222222",
+          metadata: null,
+        },
+        {
+          id: "app-custom",
+          name: "Internal Tool",
+          applicationKey: "app-gallery:link:33333333-3333-4333-8333-333333333333",
+          metadata: null,
+        },
+      ],
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 30_000 } },
+    });
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <AgentAllowedConnectors companyId={companyId} agentId={agentId} agentUrlKey="plain-support" />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    const manageLink = container.querySelector<HTMLAnchorElement>('a[aria-label="Manage connectors"]');
+    expect(manageLink?.getAttribute("href")).toBe("/ACME/apps?source=installed&agent=plain-support");
+
+    const plainItem = container.querySelector('li[title="Plain"]');
+    expect(plainItem?.querySelector('img[src="/brands/apps/plain.png"]')).not.toBeNull();
+
+    const githubItem = container.querySelector('li[title="GitHub"]');
+    expect(githubItem?.querySelector('img[src="/brands/apps/github.svg"]')).not.toBeNull();
+    expect(githubItem?.querySelector('img[src="/brands/apps/github-dark.svg"]')).not.toBeNull();
+
+    const customItem = container.querySelector('li[title="Internal Tool"]');
+    expect(customItem?.querySelector("img")).toBeNull();
+    expect(customItem?.textContent?.trim()).toBe("I");
   });
 });

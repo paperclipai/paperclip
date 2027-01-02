@@ -14,7 +14,13 @@ import { enqueueNativeRuntimeResponse } from "../services/native-runtime/native-
 import { agentConfigurationSpec } from "@paperclipai/shared";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
 import { assertAgentAuthorizedSecretRefs } from "../services/agent-secret-bindings.js";
-import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
+import {
+  CEO_HIRING_DENIAL_KEY,
+  assertHumanOnlyRecordDatabasePermissionGrant,
+  ceoHiringDenial,
+  hasExplicitTaskAssignDenial,
+  normalizeAgentPermissions,
+} from "../lib/agent-permissions.js";
 import {
   clearUnsupportedThinkingEffortsOnModelChange,
   prepareRuntimeSettingsPatch,
@@ -1559,7 +1565,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       };
     }
 
-    if (membership?.status === "active") {
+    if (membership?.status === "active" && !hasExplicitTaskAssignDenial(agent.permissions)) {
       return {
         canAssignTasks: true,
         taskAssignSource: "simple_default" as const,
@@ -1663,8 +1669,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
     companyId: string,
     agentId: string,
     grantedByUserId: string | null,
+    options?: { permissions?: unknown },
   ) {
     await access.ensureMembership(companyId, "agent", agentId, "member", "active");
+    if (hasExplicitTaskAssignDenial(options?.permissions)) {
+      return;
+    }
     await access.setPrincipalPermission(
       companyId,
       "agent",
@@ -5440,6 +5450,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
       }
     }
     const hiredAgentId = setupAgentId ?? randomUUID();
+    assertHumanOnlyRecordDatabasePermissionGrant({
+      actorType: req.actor.type,
+      requestedPermissions: req.body.permissions,
+    });
     const requestedHireConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;
     assertProviderTraceSettingTransition(req, hireInput.runtimeConfig);
     assertNoAgentAdapterConfigMutation(req, requestedHireConfig);
@@ -5789,6 +5803,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         companyId,
         agent.id,
         actor.actorType === "user" ? actor.actorId : null,
+        { permissions: agent.permissions },
       );
 
       if (approval) {
@@ -5827,6 +5842,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const companyId = req.params.companyId as string;
     await assertCanCreateAgentsForCompany(req, companyId, { hiring: true });
     if (req.body.budgetMonthlyCents > 0) assertBoard(req, COMPANY_BUDGETS_PAGE);
+    assertHumanOnlyRecordDatabasePermissionGrant({
+      actorType: req.actor.type,
+      requestedPermissions: req.body.permissions,
+    });
 
     const company = await db
       .select()
@@ -6074,6 +6093,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       companyId,
       agent.id,
       req.actor.type === "board" ? (req.actor.userId ?? null) : null,
+      { permissions: agent.permissions },
     );
     await builtInAgentService(db).ensureCompanyDefaultAgentGrants(companyId);
     await importAgentEnvironmentSkillsBestEffort(db, agent, "agent creation");
@@ -6090,6 +6110,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!existing) return;
     if (!(await assertAgentReadAllowed(req, res, existing))) return;
 
+    const savedPermissions = normalizeAgentPermissions(existing.permissions, { role: existing.role });
+    let actorCanCreateSkills: boolean | undefined;
     if (req.actor.type === "agent") {
       const actorAgent = req.actor.agentId ? await svc.getById(req.actor.agentId) : null;
       if (!actorAgent || actorAgent.companyId !== existing.companyId) {
@@ -6108,9 +6130,26 @@ function inlineAgentFileMimeType(filename: string): string | null {
       // Hiring authority is granted only by an actor that holds it. A CEO the
       // board denied hiring must not restore it for itself or pass it to
       // another agent to hire through.
-      const savedCanCreateAgents = normalizeAgentPermissions(existing.permissions, { role: existing.role }).canCreateAgents;
-      if (typeof req.body.canCreateAgents === "boolean" && req.body.canCreateAgents !== savedCanCreateAgents) {
+      if (typeof req.body.canCreateAgents === "boolean" && req.body.canCreateAgents !== savedPermissions.canCreateAgents) {
         await assertCanCreateAgentsForCompany(req, existing.companyId, { hiring: true });
+      }
+      assertHumanOnlyRecordDatabasePermissionGrant({
+        actorType: req.actor.type,
+        requestedPermissions: req.body,
+        savedPermissions: existing.permissions,
+        role: existing.role,
+      });
+      // Skill-creation authority is granted only by an actor that holds it. A
+      // CEO whose skills:create grant was revoked must not restore it for
+      // itself or grant it to another agent on a false-to-true transition.
+      if (req.body.canCreateSkills === true) {
+        actorCanCreateSkills =
+          normalizeAgentPermissions(actorAgent.permissions, { role: actorAgent.role }).canCreateSkills &&
+          (await access.hasPermission(existing.companyId, "agent", actorAgent.id, "skills:create"));
+        if (!savedPermissions.canCreateSkills && !actorCanCreateSkills) {
+          res.status(403).json({ error: "Only an actor with skill creation authority can enable skill creation" });
+          return;
+        }
       }
     } else {
       await assertBoardCanManageAgentsForCompany(req, existing.companyId);
@@ -6126,7 +6165,17 @@ function inlineAgentFileMimeType(filename: string): string | null {
           at: new Date().toISOString(),
         } }
       : req.body;
-    const agent = await svc.updatePermissions(id, permissionsPatch, { actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null });
+    const grantedByUserId = req.actor.type === "board" ? (req.actor.userId ?? null) : null;
+    const agent = await svc.updatePermissions(id, permissionsPatch, {
+      actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null,
+      syncGrants: {
+        grantedByUserId,
+        canCreateAgents: req.body.canCreateAgents,
+        canCreateSkills: req.body.canCreateSkills,
+        canAssignTasks: req.body.canAssignTasks,
+        ...(actorCanCreateSkills !== undefined ? { actorCanCreateSkills } : {}),
+      },
+    });
     if (!agent) {
       res.status(404).json({ error: "Agent not found" });
       return;
@@ -6134,21 +6183,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
     const effectiveCanAssignTasks =
       agent.role === "ceo" || Boolean(agent.permissions?.canCreateAgents) || req.body.canAssignTasks;
-    await access.ensureMembership(agent.companyId, "agent", agent.id, "member", "active");
-    // The toggle is the visible hiring control: turning it off also removes an
-    // explicit agents:create grant that would otherwise still allow hiring.
-    if (req.body.canCreateAgents === false) {
-      await access.setPrincipalPermission(agent.companyId, "agent", agent.id, "agents:create", false, null);
-    }
-    await access.setPrincipalPermission(
-      agent.companyId,
-      "agent",
-      agent.id,
-      "tasks:assign",
-      effectiveCanAssignTasks,
-      req.actor.type === "board" ? (req.actor.userId ?? null) : null,
-    );
-
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId: agent.companyId,
@@ -6163,6 +6197,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       details: {
         canCreateAgents: agent.permissions?.canCreateAgents ?? false,
         canCreateSkills: agent.permissions?.canCreateSkills ?? true,
+        canManageRecordDatabases: agent.permissions?.canManageRecordDatabases ?? false,
         canAssignTasks: effectiveCanAssignTasks,
         trustPreset: agent.permissions?.trustPreset ?? "standard",
       },

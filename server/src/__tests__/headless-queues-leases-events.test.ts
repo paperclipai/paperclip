@@ -22,6 +22,7 @@ import {
   companySchemas,
   createDb,
   executionWorkspaces,
+  heartbeatRuns,
   issueAccessGrants,
   issueComments,
   issueRelations,
@@ -37,6 +38,7 @@ import {
   workspaceOperations,
   type Db,
 } from "@paperclipai/db";
+import { databaseWorkPending, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import {
   type BoardEventView,
   type HeadlessIssueView,
@@ -230,6 +232,121 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
     }
     return issue!;
   }
+
+  it("signals the Dot mailbox after headless issue comments commit", async () => {
+    const { company, channel } = await seedCompanyAndChannel();
+    const issue = await seedTask(company.id, company.issuePrefix, { channelId: channel.id });
+    const required = await seedTask(company.id, company.issuePrefix, { channelId: channel.id });
+    const confirm = await seedTask(company.id, company.issuePrefix, { channelId: channel.id });
+    const commits: Array<Promise<{ hints: string[]; comments: number }>> = [];
+    const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.dotEvents, (event, hints) => {
+      if (event !== "settled" || !hints) return;
+      commits.push(db.select({ id: issueComments.id }).from(issueComments).where(eq(issueComments.companyId, company.id))
+        .then(rows => ({ hints: [...hints], comments: rows.length })));
+    });
+    const post = async (path: string, body: Record<string, unknown>, status: number) => {
+      const start = commits.length;
+      const response = await fetch(`${baseUrl}/api${path}`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+      });
+      const payload = await response.json();
+      expect(response.status, JSON.stringify(payload)).toBe(status);
+      return Promise.all(commits.slice(start));
+    };
+    try {
+      const comments = `/issues/${issue.id}/comments`;
+      const explicit = { text: "One idempotent note", idempotencyKey: "explicit-headless-note" };
+      const results = {
+        ordinary: await post(comments, { text: "A task note" }, 201),
+        serialized: await post(comments, explicit, 201),
+        replay: await post(comments, explicit, 200),
+        channel: await post(`/companies/${company.id}/channels/posts`, { channel: channel.path, text: "A channel-only note" }, 201),
+        ask: await post(`/issues/${issue.id}/ask`, { question: "Which path?", choices: ["A", "B"] }, 200),
+        answer: await post(`/issues/${issue.id}/approve`, { note: "A" }, 200),
+        confirm: await post(`/issues/${confirm.id}/confirm`, { prompt: "Confirm the synthetic action?" }, 200),
+        dependency: await post(`/issues/${issue.id}/dependencies`, { add: [required.identifier], comment: "A dependency note" }, 200),
+      };
+      const companyWake = (comments: number) => [{ hints: [`company:${company.id}`], comments }];
+      expect(results).toEqual({ ordinary: companyWake(1), serialized: companyWake(2), replay: [], channel: [],
+        ask: companyWake(3), answer: companyWake(4), confirm: companyWake(5), dependency: companyWake(6) });
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it.each(["grouped", "serialized"] as const)("registers Dot scan work before the %s issue comment write", async kind => {
+    const { company, channel } = await seedCompanyAndChannel();
+    const issue = await seedTask(company.id, company.issuePrefix, { channelId: channel.id });
+    const locked = Promise.withResolvers<number>();
+    const release = Promise.withResolvers<void>();
+    const transaction = db.transaction(async tx => {
+      await tx.execute(sql`lock table ${issueComments} in share mode`);
+      const [backend] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+      locked.resolve(backend!.pid);
+      await release.promise;
+    });
+    let writing: Promise<Response> | undefined;
+    try {
+      const pid = await locked.promise;
+      writing = fetch(`${baseUrl}/api/issues/${issue.id}/comments`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text: "A locked comment write",
+          ...(kind === "serialized" ? { idempotencyKey: "serialized-locked-comment" } : {}) }),
+      });
+      await vi.waitFor(async () => {
+        const [row] = await db.execute<{ waiting: boolean }>(sql`select exists (
+          select 1 from pg_stat_activity where ${pid} = any(pg_blocking_pids(pid)) and query like '%insert into "issue_comments"%'
+        ) as waiting`);
+        expect(row?.waiting).toBe(true);
+      }, { interval: 10, timeout: 2500 });
+      expect(databaseWorkPending(db, DELIVERY_QUEUES.dotEvents)).toBe(true);
+    } finally {
+      release.resolve();
+      const [, response] = await Promise.all([transaction, writing]);
+      if (response) expect(response.status).toBe(201);
+    }
+    expect(databaseWorkPending(db, DELIVERY_QUEUES.dotEvents)).toBe(false);
+  });
+
+  it("notifies Dot for a completion note when the headless action leaves its native checkout live", async () => {
+    const { company, channel, agent } = await seedCompanyAndChannel();
+    const active = await seedTask(company.id, company.issuePrefix, { channelId: channel.id, assigneeAgentId: agent.id, status: "in_progress" });
+    const idle = await seedTask(company.id, company.issuePrefix, { channelId: channel.id });
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id, status: "running",
+      runtimeMode: "native", driverKind: "openai_dot_mcp", nativeIssueId: active.id, nativePhase: "turn_running" }).returning();
+    await db.update(issues).set({ checkoutRunId: run!.id, executionRunId: run!.id }).where(eq(issues.id, active.id));
+    const wakes = vi.fn();
+    const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.dotEvents, (event, hints) => {
+      if (event === "settled" && hints?.has(`company:${company.id}`)) wakes();
+    });
+    try {
+      const complete = async (id: string) => {
+        const result = await fetch(`${baseUrl}/api/issues/${id}/claim/complete`, {
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: "A completion note" }),
+        });
+        expect(result.status).toBe(200);
+      };
+      await complete(idle.id);
+      expect(wakes).not.toHaveBeenCalled();
+      await complete(active.id);
+      const readCheckout = () => db.select({ status: issues.status, executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId })
+        .from(issues).where(eq(issues.id, active.id));
+      const [current] = await readCheckout();
+      expect(current).toEqual({ status: "done", executionRunId: run!.id, checkoutRunId: run!.id });
+      expect((await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id)))[0])
+        .toEqual({ status: "running" });
+      expect(wakes).toHaveBeenCalledOnce();
+      const reopened = await fetch(`${baseUrl}/api/issues/${active.id}/reopen`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ status: "backlog", comment: "A reopen note" }),
+      });
+      expect(reopened.status).toBe(200);
+      expect(await readCheckout()).toEqual([{ status: "backlog", executionRunId: null, checkoutRunId: null }]);
+      expect(wakes).toHaveBeenCalledOnce();
+    } finally {
+      unsubscribe();
+    }
+  });
 
   it("1. atomically pops distinct tasks under concurrent FOR UPDATE SKIP LOCKED claims", async () => {
     const { company, channel } = await seedCompanyAndChannel("workers");

@@ -88,6 +88,14 @@ import { getTelemetryClient } from "../telemetry.js";
 import { withTelemetryCompany } from "../telemetry-company-scope.js";
 import { getConfiguredSecretProvider } from "../secrets/configured-provider.js";
 import { issueService } from "./issues.js";
+import { normalizeIssueExecutionPolicy } from "./issue-execution-policy.js";
+import { assertLowTrustTaskCreationAllowed } from "./low-trust-privacy.js";
+import {
+  isRoutineTriggerableForTrust,
+  LOW_TRUST_ROUTINE_TRIGGER_FORBIDDEN_MESSAGE,
+  resolveAgentTrustForCompany,
+  type TrustPresetResolution,
+} from "./trust-preset-resolver.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { secretService } from "./secrets.js";
@@ -188,6 +196,8 @@ type Actor = {
   userId?: string | null;
   actorResponsibleUserId?: string | null;
   runId?: string | null;
+  responsibleUserIds?: readonly string[];
+  resolvedTrust?: TrustPresetResolution;
 };
 /** For calls that can create a webhook secret, which a support session doesn't get. */
 export type RoutineActor = Actor & {
@@ -1979,6 +1989,88 @@ export function routineService(
     return value;
   }
 
+  async function authorizeLowTrustRoutineTrigger(
+    routine: typeof routines.$inferSelect,
+    input: RunRoutine,
+    actor?: Actor,
+  ): Promise<{
+    executionPolicy: ReturnType<typeof normalizeIssueExecutionPolicy>;
+    forcePrivateIssue: boolean;
+  }> {
+    if (!actor?.agentId || actor.userId) {
+      return { executionPolicy: null, forcePrivateIssue: false };
+    }
+    const trust =
+      actor.resolvedTrust ??
+      (await resolveAgentTrustForCompany(db, {
+        companyId: routine.companyId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+      }));
+    if (trust.kind === "standard") {
+      return { executionPolicy: null, forcePrivateIssue: false };
+    }
+    if (
+      !isRoutineTriggerableForTrust(trust, actor.agentId, routine, {
+        assigneeAgentId: input.assigneeAgentId,
+        projectId: input.projectId,
+        executionWorkspaceId: input.executionWorkspaceId,
+        projectWorkspaceId: input.projectWorkspaceId,
+        executionWorkspacePreference: input.executionWorkspacePreference,
+        executionWorkspaceSettings: input.executionWorkspaceSettings,
+      })
+    ) {
+      throw forbidden(LOW_TRUST_ROUTINE_TRIGGER_FORBIDDEN_MESSAGE);
+    }
+    const visibilityActor: RoutineVisibilityActor = {
+      subjectType: "agent",
+      subjectId: actor.agentId,
+      ...(actor.responsibleUserIds && actor.responsibleUserIds.length > 0
+        ? { responsibleUserIds: actor.responsibleUserIds }
+        : {}),
+    };
+    if (!(await canActorAccessRoutine(routine, visibilityActor))) {
+      throw forbidden(LOW_TRUST_ROUTINE_TRIGGER_FORBIDDEN_MESSAGE);
+    }
+    if (
+      input.projectId &&
+      input.projectId !== routine.projectId &&
+      !(await canActorAccessRoutine({ ...routine, projectId: input.projectId }, visibilityActor))
+    ) {
+      throw forbidden(LOW_TRUST_ROUTINE_TRIGGER_FORBIDDEN_MESSAGE);
+    }
+    const lowTrustExecutionPolicy =
+      trust.kind === "low_trust_review"
+        ? normalizeIssueExecutionPolicy({
+            authorizationPolicy: {
+              trustPreset: trust.preset,
+              trustBoundary: trust.boundary,
+            },
+          })
+        : null;
+    const effectiveProjectId = input.projectId ?? routine.projectId ?? null;
+    const effectiveAssigneeAgentId = input.assigneeAgentId ?? routine.assigneeAgentId ?? null;
+    const lowTrustCreation = await assertLowTrustTaskCreationAllowed(
+      db,
+      routine.companyId,
+      {
+        assigneeAgentId: effectiveAssigneeAgentId,
+        parentId: routine.parentIssueId,
+        projectId: effectiveProjectId,
+        executionPolicy: lowTrustExecutionPolicy,
+      },
+      {
+        type: "agent",
+        agentId: actor.agentId,
+        runId: actor.runId ?? undefined,
+      },
+    );
+    return {
+      executionPolicy: lowTrustExecutionPolicy,
+      forcePrivateIssue: lowTrustCreation?.visibility === "private" || trust.kind === "low_trust_review",
+    };
+  }
+
   async function dispatchRoutineRun(input: {
     routine: typeof routines.$inferSelect;
     trigger: typeof routineTriggers.$inferSelect | null;
@@ -1997,6 +2089,8 @@ export function routineService(
     executionWorkspaceId?: string | null;
     executionWorkspacePreference?: string | null;
     executionWorkspaceSettings?: Record<string, unknown> | null;
+    executionPolicy?: ReturnType<typeof normalizeIssueExecutionPolicy>;
+    forcePrivateIssue?: boolean;
     descriptionAppendix?: string | null;
     nextRunAtOverride?: Date | null;
     actor?: Actor;
@@ -2231,6 +2325,8 @@ export function routineService(
         }
 
         try {
+          const shouldCreatePrivateIssue =
+            input.routine.visibility === "private" || input.forcePrivateIssue === true;
           createdIssue = await issueSvc.create(input.routine.companyId, {
             projectId,
             projectWorkspaceId,
@@ -2257,7 +2353,10 @@ export function routineService(
             executionWorkspaceId: input.executionWorkspaceId ?? null,
             executionWorkspacePreference: input.executionWorkspacePreference ?? null,
             executionWorkspaceSettings: input.executionWorkspaceSettings ?? null,
-            ...(input.routine.visibility === "private" ? { visibility: "private" as const } : {}),
+            ...(input.executionPolicy
+              ? { executionPolicy: input.executionPolicy as unknown as Record<string, unknown> }
+              : {}),
+            ...(shouldCreatePrivateIssue ? { visibility: "private" as const } : {}),
           });
           if (input.routine.visibility === "private" && createdIssue) {
             const grantValues: Array<{
@@ -2268,7 +2367,7 @@ export function routineService(
               grantedByUserId: string | null;
             }> = [];
             const seenKeys = new Set<string>();
-            if (input.routine.ownerTeamId) {
+            if (input.routine.ownerTeamId && !input.forcePrivateIssue) {
               seenKeys.add(`team:${input.routine.ownerTeamId}`);
               grantValues.push({
                 issueId: createdIssue.id,
@@ -2291,6 +2390,10 @@ export function routineService(
                 ),
               );
             for (const member of accessMembers) {
+              // When a low-trust agent triggers a private routine, keep the created
+              // execution issue isolated from standard-trust agent/team readers; the
+              // low-trust assignee and responsible human already receive grants from issueSvc.create.
+              if (input.forcePrivateIssue && member.subjectType !== "user") continue;
               const key = `${member.subjectType}:${member.subjectId}`;
               if (seenKeys.has(key)) continue;
               seenKeys.add(key);
@@ -4385,6 +4488,7 @@ export function routineService(
       const routine = await getRoutineById(id);
       if (!routine) throw notFound("Routine not found");
       if (routine.status === "archived") throw conflict("Routine is archived");
+      const lowTrustTriggerAuth = await authorizeLowTrustRoutineTrigger(routine, input, actor);
       await assertProject(routine.companyId, input.projectId ?? null);
       const assigneeAgentId = input.assigneeAgentId ?? routine.assigneeAgentId ?? null;
       if (
@@ -4421,6 +4525,10 @@ export function routineService(
         executionWorkspacePreference: input.executionWorkspacePreference ?? null,
         executionWorkspaceSettings:
           (input.executionWorkspaceSettings as Record<string, unknown> | null | undefined) ?? null,
+        ...(lowTrustTriggerAuth.executionPolicy
+          ? { executionPolicy: lowTrustTriggerAuth.executionPolicy }
+          : {}),
+        ...(lowTrustTriggerAuth.forcePrivateIssue ? { forcePrivateIssue: true } : {}),
         actor,
       });
     },

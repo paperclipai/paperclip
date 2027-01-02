@@ -1,11 +1,17 @@
 import { useId, useState } from "react";
-import { Download, ExternalLink, Loader2 } from "lucide-react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { Check, Download, ExternalLink, Loader2, RefreshCw } from "lucide-react";
+import { chatEndpointsApi } from "@/api/chatEndpoints";
+import { describeError } from "@/api/errors";
 import { Button } from "@/components/ui/button";
+import { queryKeys } from "@/lib/queryKeys";
 
 export interface TelegramAvatarProps {
+  endpointId?: string;
   agentName: string;
   botUsername?: string | null;
   avatarUrl: string;
+  avatarSyncedAt?: string | null;
 }
 
 /** Manual BotFather avatar download shared by Telegram setup and Settings. */
@@ -153,12 +159,60 @@ export function TelegramAvatarContent({
 }
 
 export function TelegramAvatarSettings(props: TelegramAvatarProps) {
+  const queryClient = useQueryClient();
+  const [syncedAt, setSyncedAt] = useState<string | null>(
+    props.avatarSyncedAt ?? null,
+  );
+  const syncMutation = useMutation({
+    mutationFn: () => chatEndpointsApi.syncTelegramAvatar(props.endpointId!),
+    onSuccess: (result) => {
+      setSyncedAt(result.avatarSyncedAt);
+      if (props.endpointId) {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.chatEndpoints.detail(props.endpointId),
+        });
+      }
+    },
+  });
+
   return (
     <details className="space-y-4 rounded-lg border border-border p-4">
       <summary className="cursor-pointer text-sm font-semibold">
         Bot avatar
       </summary>
-      <div className="pt-3">
+      <div className="space-y-4 pt-3">
+        {props.endpointId && (
+          <div className="flex flex-wrap items-center gap-3">
+            <Button
+              variant="outline"
+              disabled={syncMutation.isPending}
+              onClick={() => syncMutation.mutate()}
+            >
+              {syncMutation.isPending ? (
+                <Loader2 className="size-4 animate-spin" />
+              ) : syncMutation.isSuccess ? (
+                <Check className="size-4" />
+              ) : (
+                <RefreshCw className="size-4" />
+              )}
+              {syncMutation.isPending
+                ? "Syncing…"
+                : syncMutation.isSuccess
+                  ? "Avatar synced"
+                  : "Sync avatar to Telegram"}
+            </Button>
+            {syncedAt && (
+              <span className="text-xs text-muted-foreground">
+                Synced to Telegram
+              </span>
+            )}
+          </div>
+        )}
+        {syncMutation.error && (
+          <p role="alert" className="text-sm text-destructive">
+            {describeError(syncMutation.error).body}
+          </p>
+        )}
         <TelegramAvatarContent {...props} compact />
       </div>
     </details>

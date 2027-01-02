@@ -46,7 +46,7 @@ import type {
 
 import { acpxProfileClientCapabilities, bindAcpxExtensionTurn, validateAcpxRichEvent, createAcpxProfileExtensionAdapter, type AcpxExtensionInput } from "../drivers/acpx/profile-extensions.js";
 import type { PaperclipQuestionSet } from "../contracts/question-set.js";
-import { acpxToolDetailFromRuntimeEvent, acpxToolInputPath, boundedAcpMeta, canonicalProviderEventsFromAcpxRuntimeEvent, claudePlanProposalEvent, type AcpRuntimeEventShape, createAcpxToolBoundaryMessageNormalizer, createAcpxToolEventNormalizer, createGrokMessageNormalizer } from "../provider-events.js";
+import { acpxToolDetailFromRuntimeEvent, acpxToolInputPath, boundedAcpMeta, canonicalProviderEventsFromAcpxRuntimeEvent, claudePlanProposalEvent, type AcpRuntimeEventShape, type CanonicalProviderEvent, createAcpxToolBoundaryMessageNormalizer, createAcpxToolEventNormalizer, createGrokMessageNormalizer } from "../provider-events.js";
 import { acpxOpaqueToolItemId, createClaudeSubagentLineageTracker } from "../claude-subagent-lineage.js";
 import { createAntigravitySubagentLineageTracker } from "../drivers/acpx/antigravity-subagent-lineage.js";
 import { createGrokSubagentLineageTracker } from "../grok-subagent-lineage.js";
@@ -446,6 +446,7 @@ async function dispatch(
     if (params.agent === "claude") {
       const cycles = openedHost.providerCycles?.() ?? null;
       providerCycles = cycles;
+      cycles?.onWorkflow?.((event) => publishWorkflow(openedHost, event));
       if (cycles) void consumeProviderCycles(openedHost, cycles);
     }
     callIdNamespace = params.expectedIdentity === undefined
@@ -696,6 +697,7 @@ async function dispatch(
     if (!tools.delete(callId))
       throw new Error("tool call lost its settlement race");
     pending.cleanup();
+    activeStalledToolWatchdog?.observeProgress();
     if (request.params.error) {
       pending.reject(
         new Error(
@@ -1212,6 +1214,24 @@ async function adoptProviderCycle(activeHost: AcpxRuntimeHost, cycles: AcpxProvi
   return true;
 }
 
+/**
+ * A workflow keeps running after its turn. Between turns runnerd admits its
+ * updates only while it waits for Claude's own next turn, so send nothing when
+ * no such wait is offered or armed.
+ */
+function publishWorkflow(activeHost: AcpxRuntimeHost, event: CanonicalProviderEvent): void {
+  if (host !== activeHost || runId === null || closing) return;
+  if (turnId === null && !providerTurnArmed && providerTurnOffer === null) return;
+  try {
+    validateAcpxRichEvent(event);
+    if (emit("runtime.rich_event", { ...event }, turnId) && turnId !== null) {
+      activeStalledToolWatchdog?.observeProgress();
+    }
+  } catch {
+    // Display-only progress must never fail the provider turn.
+  }
+}
+
 function providerTurnsLost(activeHost: AcpxRuntimeHost): void {
   if (host !== activeHost || !providerTurnArmed || turnId !== null) return;
   disarmProviderTurn();
@@ -1378,6 +1398,7 @@ async function waitForTool(call: RunnerToolCall, internal = false): Promise<unkn
       activeTurnId,
     );
     if (!forwarded) throw new Error("ACPX semantic tool call exceeds the sidecar frame limit");
+    activeStalledToolWatchdog?.observeProgress();
     return await new Promise((settle, reject) => {
       const abort = () => {
         const pending = tools.get(callId);
@@ -1414,6 +1435,7 @@ async function waitForTool(call: RunnerToolCall, internal = false): Promise<unkn
   if (!emit("runtime.tool_called", toolCall, activeTurnId)) {
     throw new Error("ACPX tool call exceeds the sidecar frame limit");
   }
+  activeStalledToolWatchdog?.observeProgress();
   return await new Promise((settle, reject) => {
     const abort = () => {
       const pending = tools.get(callId);

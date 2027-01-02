@@ -1,7 +1,9 @@
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { dotAgentBindings, agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
+import { currentChatMessageCondition } from "../current-chat-message.js";
 import { queuedCommentIdsFromWakePayload } from "../issue-queued-comment-queue.js";
+import { beforePendingChatResetCondition } from "../current-chat-message.js";
 
 const GROK_OUTBOX_CARRYOVER_CONTEXT_KEY = "grokOutboxCarryover";
 
@@ -16,7 +18,7 @@ export async function readGrokOutboxCarryover(db: Pick<Db, "selectDistinctOn">,
     )).innerJoin(issueComments, and(
       eq(issueComments.issueId, issues.id), eq(issueComments.companyId, issues.companyId),
       eq(issueComments.authorUserId, issues.conversationUserId), isNull(issueComments.deletedAt),
-      sql`coalesce(${issueComments.conversationSessionGeneration}, 0) = ${issues.conversationSessionGeneration}`,
+      currentChatMessageCondition(issues.conversationSessionGeneration),
       sql`(${carryover})->'outboxCommentIds' @> jsonb_build_array(${issueComments.id})`,
     )).innerJoin(dotAgentBindings, and(
       eq(dotAgentBindings.companyId, heartbeatRuns.companyId), eq(dotAgentBindings.agentId, agentId),
@@ -29,6 +31,7 @@ export async function readGrokOutboxCarryover(db: Pick<Db, "selectDistinctOn">,
       eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.driverKind, "grok_bot_mcp"),
       inArray(issueComments.id, commentIds),
       sql`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration' = to_jsonb(${issues.conversationSessionGeneration})`,
+      beforePendingChatResetCondition(heartbeatRuns.createdAt, heartbeatRuns.id),
     )).orderBy(issueComments.id, desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
   return new Map(rows.map(row => [row.id, queuedCommentIdsFromRunContext(row.carryover)]));
 }

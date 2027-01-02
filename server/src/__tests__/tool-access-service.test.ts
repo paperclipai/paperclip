@@ -80,7 +80,9 @@ import {
   getAvailableConnectionMethod,
   getConnectableAppDefinition,
   createToolConnectionSchema,
+  isCatalogEntryOffered,
   type CreateToolConnection,
+  type ToolCatalogEntry,
   type GoogleWorkspaceConnectorProfileId,
 } from "@paperclipai/shared";
 import {
@@ -17958,6 +17960,289 @@ describeEmbeddedPostgres("tool access service", () => {
       expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer github-actions-test-token");
     }
     expect(JSON.stringify(connected)).not.toContain("github-actions-test-token");
+  });
+
+  it("updates GitHub toolsets only after discovery and keeps new actions outside the default grant", async () => {
+    const company = await createCompany(db);
+    const otherCompany = await createCompany(db);
+    const service = createTestToolAccessService(db);
+    const defaultTool = readTool("list_pull_requests", "List pull requests.");
+    const offTool = readTool("list_issues", "List issues.");
+    const advisoryTool = readTool("list_repository_security_advisories", "List repository security advisories.");
+    const organizationAdvisoryTool = readTool("list_org_repository_security_advisories", "List organization repository security advisories.");
+    const globalAdvisoryTool = readTool("list_global_security_advisories", "List global security advisories.");
+    let failDiscovery = false;
+    const requests: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (body.method === "initialize") {
+        return mcpHttpResponse({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-06-18" } });
+      }
+      if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+      const toolsets = new Headers(init?.headers).get("X-MCP-Toolsets") ?? "";
+      requests.push(toolsets);
+      if (failDiscovery) return new Response(null, { status: 503 });
+      const includesAdvisories = toolsets.includes("security_advisories") || toolsets === "all";
+      return mcpHttpResponse({
+        jsonrpc: "2.0", id: body.id,
+        result: { tools: [defaultTool, offTool, ...(includesAdvisories ? [advisoryTool, organizationAdvisoryTool, globalAdvisoryTool] : [])] },
+      });
+    });
+    const connection = await service.createConnection(company.id, connectionInput({
+      name: "GitHub toolset fixture",
+      transport: "mcp_remote",
+      status: "active",
+      enabled: true,
+      config: { sourceTemplateKey: "github", url: "https://api.githubcopilot.com/mcp/" },
+    }));
+    const base = await service.refreshCatalog(connection.id);
+    expect(base.catalog).toEqual([
+      expect.objectContaining({ toolName: defaultTool.name, status: "active" }),
+      expect.objectContaining({ toolName: offTool.name, status: "active" }),
+    ]);
+    const basicRequests = [...requests];
+    expect(new Set(basicRequests)).toEqual(new Set(["default,actions"]));
+    const legacyToolId = base.catalog[0]!.id;
+    const offToolId = base.catalog[1]!.id;
+    const profile = await db.query.toolProfiles.findFirst({ where: eq(toolProfiles.profileKey, `app:${connection.id}`) });
+    expect(profile).toBeDefined();
+    await db.delete(toolProfileEntries).where(and(
+      eq(toolProfileEntries.profileId, profile!.id),
+      eq(toolProfileEntries.catalogEntryId, offToolId),
+    ));
+    const firstSeenAt = new Date("2099-01-01T00:00:00Z");
+    const [legacyOrganizationAdvisory] = await db.insert(toolCatalogEntries).values({
+      companyId: company.id, applicationId: connection.applicationId, connectionId: connection.id,
+      name: organizationAdvisoryTool.name, toolName: organizationAdvisoryTool.name, status: "active", riskLevel: "read",
+      versionHash: "legacy-organization-advisory", firstSeenAt,
+    }).returning();
+    await db.insert(toolProfileEntries).values({
+      companyId: company.id, profileId: profile!.id, applicationId: connection.applicationId,
+      connectionId: connection.id, selectorType: "catalog_entry", effect: "include", catalogEntryId: legacyOrganizationAdvisory!.id,
+    });
+    await db.update(toolCatalogEntries).set({ firstSeenAt }).where(eq(toolCatalogEntries.id, offToolId));
+    const disabledAdvisory = expect.objectContaining({ id: legacyOrganizationAdvisory!.id, toolName: organizationAdvisoryTool.name, status: "disabled" });
+    const app = createRouteApp(db);
+    const beforeExpansion = await request(app).get(`/api/tool-connections/${connection.id}/catalog`).expect(200);
+    expect(beforeExpansion.body.catalog).toContainEqual(disabledAdvisory);
+    expect((await service.listProfileNewTools(profile!.id, company.id)).tools.map(entry => entry.toolName)).toEqual([offTool.name]);
+    await expect(service.finishGalleryAppConnection(company.id, connection.id, {
+      enabledCatalogEntryIds: [legacyOrganizationAdvisory!.id], askFirstCatalogEntryIds: [], access: "all_agents",
+    })).rejects.toThrow(/Disabled actions cannot be enabled/);
+    await expect(service.addProfileEntry(profile!.id, {
+      selectorType: "catalog_entry", effect: "include", catalogEntryId: legacyOrganizationAdvisory!.id,
+    })).rejects.toThrow(/Disabled actions cannot be enabled/);
+    const endpoint = `/api/tool-connections/${connection.id}/github-toolsets`;
+    const selection = { mode: "custom", additionalToolsets: ["security_advisories"] };
+    await request(createRouteApp(db, boardSessionActor(otherCompany.id, "owner"))).patch(endpoint).send(selection).expect(404);
+    await request(createRouteApp(db, boardSessionActor(company.id, "viewer"))).patch(endpoint).send(selection).expect(403);
+    await request(app).patch(endpoint).send({ mode: "custom", additionalToolsets: ["all"] }).expect(400);
+    expect(requests).toEqual(basicRequests);
+
+    const expanded = await request(app).patch(endpoint).send(selection).expect(200);
+    expect(expanded.body.connection.config.githubToolsets).toEqual(selection);
+    expect(expanded.body.catalog).toEqual([
+      expect.objectContaining({ id: legacyToolId, toolName: defaultTool.name, status: "active" }),
+      expect.objectContaining({ id: offToolId, toolName: offTool.name, status: "active" }),
+      expect.objectContaining({ toolName: advisoryTool.name, status: "quarantined" }),
+      expect.objectContaining({ toolName: globalAdvisoryTool.name, status: "quarantined" }),
+      disabledAdvisory,
+    ]);
+    expect(expanded.body.discoveredCount).toBe(4);
+    expect(await db.query.toolCatalogEntries.findFirst({ where: eq(toolCatalogEntries.id, legacyOrganizationAdvisory!.id) }))
+      .toMatchObject({ status: "disabled", quarantineReason: null });
+    const advisoryId = expanded.body.catalog[2].id;
+    const initialProfileEntries = () => db.select({ catalogEntryId: toolProfileEntries.catalogEntryId }).from(toolProfileEntries)
+      .where(eq(toolProfileEntries.profileId, profile!.id));
+    const savedEntries = await initialProfileEntries();
+    expect(savedEntries).toHaveLength(2);
+    expect(savedEntries).toContainEqual({ catalogEntryId: legacyOrganizationAdvisory!.id });
+    const unavailable = new Set((expanded.body.catalog as ToolCatalogEntry[])
+      .filter(entry => !isCatalogEntryOffered(entry)).map(entry => entry.id));
+    const permissionSave = await request(app).post(`/api/companies/${company.id}/tools/apps/${connection.id}/finish`).send({
+      enabledCatalogEntryIds: savedEntries.map(entry => entry.catalogEntryId).filter(id => id && !unavailable.has(id)),
+      askFirstCatalogEntryIds: [legacyToolId], access: "all_agents",
+    }).expect(200);
+    expect(permissionSave.body.policies).toContainEqual(expect.objectContaining({
+      policyType: "require_approval", selectors: expect.objectContaining({ catalogEntryId: legacyToolId }),
+    }));
+    expect(await initialProfileEntries()).toEqual([{ catalogEntryId: legacyToolId }]);
+
+    failDiscovery = true;
+    const failed = await request(app).patch(endpoint).send({ mode: "all", additionalToolsets: [] });
+    expect(failed.status).toBeGreaterThanOrEqual(400);
+    expect(requests.at(-1)).toBe("all");
+    expect((await service.getConnection(connection.id)).config?.githubToolsets).toEqual(selection);
+    expect((await service.getConnection(connection.id)).healthStatus).toBe("ok");
+
+    failDiscovery = false;
+    await request(app).patch(`/api/tool-connections/${connection.id}`).send({
+      config: { sourceTemplateKey: "github", url: "https://api.githubcopilot.com/mcp/", githubToolsets: { mode: "all", additionalToolsets: [] } },
+    }).expect(400);
+    await request(app).patch(`/api/tool-connections/${connection.id}`).send({
+      config: { sourceTemplateKey: "github", url: "https://api.githubcopilot.com/mcp/", fixtureSetting: "saved" },
+    }).expect(200);
+    expect((await service.getConnection(connection.id)).config?.githubToolsets).toEqual(selection);
+    const narrowed = await request(app).patch(endpoint).send({ mode: "basic", additionalToolsets: [] }).expect(200);
+    expect(narrowed.body.catalog).toEqual([
+      expect.objectContaining({ id: legacyToolId, status: "active" }),
+      expect.objectContaining({ id: offToolId, status: "active" }),
+      disabledAdvisory,
+    ]);
+    expect(await db.query.toolCatalogEntries.findFirst({ where: eq(toolCatalogEntries.id, advisoryId) }))
+      .toMatchObject({ status: "disabled", quarantineReason: "mcp_tool_removed" });
+    const allSelection = { mode: "all", additionalToolsets: [] };
+    const restored = await request(app).patch(endpoint).send(allSelection).expect(200);
+    expect(restored.body.connection.config.githubToolsets).toEqual(allSelection);
+    expect(restored.body.catalog[2]).toMatchObject({ id: advisoryId, status: "quarantined" });
+    expect(await initialProfileEntries()).toEqual([{ catalogEntryId: legacyToolId }]);
+  });
+
+  it.each(["toolsets", "endpoint", "remoteUrl"] as const)("rejects a stale GitHub catalog refresh after a change to %s", async changedField => {
+    const company = await createCompany(db);
+    const service = createTestToolAccessService(db);
+    const baseline = readTool("list_pull_requests", "List pull requests.");
+    const extra = readTool("list_dependabot_alerts", "List Dependabot alerts.");
+    const waiting = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (body.method === "initialize") {
+        return mcpHttpResponse({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-06-18" } });
+      }
+      if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+      const toolsets = new Headers(init?.headers).get("X-MCP-Toolsets");
+      if (toolsets === "default,actions") {
+        waiting.resolve();
+        await release.promise;
+      }
+      return mcpHttpResponse({
+        jsonrpc: "2.0", id: body.id, result: { tools: toolsets?.includes("dependabot") ? [baseline, extra] : [baseline] },
+      });
+    });
+    const config = { sourceTemplateKey: "github", [changedField === "toolsets" ? "url" : changedField]: "https://api.githubcopilot.com/mcp/" };
+    const connection = await service.createConnection(company.id, connectionInput({
+      name: "GitHub concurrent fixture",
+      transport: "mcp_remote",
+      status: "active",
+      enabled: true,
+      config,
+    }));
+    const staleRefresh = service.refreshCatalog(connection.id).catch((error: unknown) => error);
+    await waiting.promise;
+    try {
+      if (changedField === "toolsets") {
+        const updated = await service.refreshCatalog(connection.id, undefined, {
+          githubToolsets: { mode: "custom", additionalToolsets: ["dependabot"] },
+        });
+        expect(updated.catalog).toContainEqual(expect.objectContaining({ toolName: extra.name, status: "quarantined" }));
+      } else {
+        const updatedConfig = { ...config, [changedField]: "https://api.githubcopilot.com/mcp" };
+        await db.update(toolConnections).set({ config: updatedConfig, transportConfig: updatedConfig })
+          .where(eq(toolConnections.id, connection.id));
+      }
+    } finally {
+      release.resolve();
+    }
+    expect(await staleRefresh).toMatchObject({ status: 409, details: { code: "github_toolsets_changed" } });
+    const catalog = await db.select().from(toolCatalogEntries).where(eq(toolCatalogEntries.connectionId, connection.id));
+    expect(catalog.map(entry => entry.toolName).sort()).toEqual(changedField === "toolsets" ? [extra.name, baseline.name] : []);
+    if (changedField !== "toolsets") {
+      expect((await service.getConnection(connection.id)).config).not.toHaveProperty("mcpProtocolVersion");
+    }
+  });
+
+  it("reserves GitHub toolset changes for discovery across generic connection creation and endpoint updates", async () => {
+    const company = await createCompany(db);
+    const app = createRouteApp(db);
+    const fetchMock = mockToolsList([readTool("list_pull_requests", "List pull requests.")]);
+    const createPath = `/api/companies/${company.id}/tools/connections`;
+    const input = { name: "GitHub settings fixture", transport: "mcp_remote", status: "active", enabled: true };
+    const hosted = { sourceTemplateKey: "github", url: "https://api.githubcopilot.com/mcp/" };
+    const other = { url: PUBLIC_MCP_FIXTURE_URL };
+    const selection = { mode: "custom", additionalToolsets: ["security_advisories"] };
+    const hostedWithSelection = { ...hosted, githubToolsets: selection };
+
+    await request(app).post(createPath).send({ ...input, config: hostedWithSelection }).expect(400);
+    await request(app).post(createPath).send({ ...input, config: hosted, transportConfig: hostedWithSelection }).expect(400);
+    const created = await request(app).post(createPath).send({ ...input, config: other }).expect(201);
+    const connectionPath = `/api/tool-connections/${created.body.id}`;
+    await request(app).patch(connectionPath).send({ config: hostedWithSelection }).expect(400);
+    await request(app).patch(connectionPath).send({ config: hosted, transportConfig: hostedWithSelection }).expect(400);
+    const converted = await request(app).patch(connectionPath).send({ config: { url: hosted.url }, transportConfig: hosted }).expect(200);
+    expect(projectedConnectionHeaders(converted.body)["X-MCP-Toolsets"]).toBe("default,actions");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await request(app).patch(`${connectionPath}/github-toolsets`).send(selection).expect(200);
+    const renamed = await request(app).patch(connectionPath).send({ name: "GitHub settings edited" }).expect(200);
+    expect(renamed.body.config.githubToolsets).toEqual(selection);
+    expect(renamed.body.transportConfig.sourceTemplateKey).toBe("github");
+    expect(renamed.body.transportConfig.githubToolsets).toEqual(selection);
+    await request(app).patch(connectionPath).send({ config: hostedWithSelection }).expect(200);
+    await request(app).patch(connectionPath).send({ config: { ...other, githubToolsets: selection } }).expect(400);
+
+    const moved = await request(app).patch(connectionPath).send({ config: other }).expect(200);
+    expect(moved.body.config).not.toHaveProperty("githubToolsets");
+    expect(moved.body.transportConfig).not.toHaveProperty("githubToolsets");
+    const returned = await request(app).patch(connectionPath).send({ config: hosted }).expect(200);
+    expect(returned.body.config).not.toHaveProperty("githubToolsets");
+    expect(returned.body.transportConfig).not.toHaveProperty("githubToolsets");
+    expect(projectedConnectionHeaders(returned.body)["X-MCP-Toolsets"]).toBe("default,actions");
+  });
+
+  it("preserves a GitHub toolset change when connection settings are saved concurrently", async () => {
+    const company = await createCompany(db);
+    const service = createTestToolAccessService(db);
+    mockToolsList([readTool("list_pull_requests", "List pull requests.")]);
+    const connection = await service.createConnection(company.id, connectionInput({
+      name: "GitHub concurrent settings",
+      transport: "mcp_remote",
+      status: "active",
+      enabled: true,
+      config: { sourceTemplateKey: "github", url: "https://api.githubcopilot.com/mcp/" },
+    }));
+    const selection = { mode: "custom" as const, additionalToolsets: ["dependabot" as const] };
+    const selectionStaged = Promise.withResolvers<number>();
+    const commitSelection = Promise.withResolvers<void>();
+    const discovery = db.transaction(async tx => {
+      const [backend] = await tx.execute<{ pid: number }>(sql`SELECT pg_backend_pid() AS pid`);
+      await createTestToolAccessService(tx as unknown as Db).refreshCatalog(connection.id, undefined, {
+        githubToolsets: selection,
+      });
+      selectionStaged.resolve(backend!.pid);
+      await commitSelection.promise;
+    });
+    const name = "GitHub settings edited concurrently";
+    let rename: ReturnType<typeof service.updateConnection> | undefined;
+    try {
+      const discoveryPid = await Promise.race([selectionStaged.promise, discovery.then(() => null)]);
+      expect(discoveryPid).not.toBeNull();
+      let renamePid: number | undefined;
+      rename = db.transaction(async tx => {
+        await tx.execute(sql`SET LOCAL lock_timeout = '8s'`);
+        const [backend] = await tx.execute<{ pid: number }>(sql`SELECT pg_backend_pid() AS pid`);
+        renamePid = backend!.pid;
+        return createTestToolAccessService(tx as unknown as Db).updateConnection(connection.id, { name });
+      });
+      const completed = Promise.allSettled([rename]);
+      await vi.waitFor(async () => {
+        if (renamePid === undefined) throw new Error("The connection update has not started");
+        const [waiting] = await db.execute<{ blockers: number[] }>(sql`SELECT pg_blocking_pids(${renamePid}) AS blockers`);
+        expect(waiting!.blockers).toContain(discoveryPid);
+      }, { timeout: 5000 });
+      commitSelection.resolve();
+      await discovery;
+      const [result] = await completed;
+      if (result.status === "rejected") throw result.reason;
+    } finally {
+      commitSelection.resolve();
+      await Promise.allSettled([discovery, rename]);
+    }
+    expect(await service.getConnection(connection.id)).toMatchObject({
+      name,
+      config: { githubToolsets: selection },
+      transportConfig: { githubToolsets: selection },
+    });
   });
 
   it("connects gallery apps and finishes access profiles, bindings, and ask-first policies", async () => {

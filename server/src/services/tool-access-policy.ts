@@ -51,7 +51,13 @@ import type {
   ToolTrustRuleArgumentFilters,
   ToolRiskLevel,
 } from "@paperclipai/shared";
-import { toolPolicyConditionsSchema } from "@paperclipai/shared";
+import { GITHUB_ORGANIZATION_ADVISORY_ACTION, GITHUB_REPOSITORY_ADVISORY_ACTION, isHostedGitHubToolsetConnection, toolPolicyConditionsSchema } from "@paperclipai/shared";
+import {
+  githubAdvisoryAccessFromPolicy,
+  githubAdvisoryRepositoryFromArguments,
+  isManagedGitHubAdvisoryPolicy,
+  unmanagedGitHubAdvisoryPolicy,
+} from "./connectors/github/advisory-access.js";
 import { badRequest, conflict, notFound, unprocessable } from "../errors.js";
 import {
   assertAgentAllowPolicyDoesNotPrecedeRestrictivePolicies,
@@ -113,6 +119,7 @@ export type ToolAccessContext = {
   catalogStatus: string | null;
   catalogVersionHash: string | null;
   catalogSchemaHash: string | null;
+  githubAdvisoryAccessRequired?: boolean;
   providerType: string | null;
   connectionTransport: string | null;
   agentAccessConfigured: boolean;
@@ -848,12 +855,60 @@ function riskRank(value: ToolRiskLevel | null): number {
   return 0;
 }
 
+const LOW_TRUST_ALLOWED_GITHUB_CHAT_TOOLS = new Set([
+  "begin_review",
+  "submit_review",
+  "comment",
+  "update_comment",
+  "publish_artifact",
+]);
+
 function isLowTrustReadOnlyTool(
   riskLevel: ToolRiskLevel | null,
   sideEffecting?: boolean,
 ): boolean {
   if (sideEffecting === true) return false;
   return riskLevel === "read" || riskLevel === "low";
+}
+
+function isLowTrustAutoAllowedTool(
+  ctx: Pick<ToolAccessContext, "riskLevel" | "providerType" | "upstreamToolName">,
+  sideEffecting?: boolean,
+): boolean {
+  if (isLowTrustReadOnlyTool(ctx.riskLevel, sideEffecting)) return true;
+  return (
+    ctx.providerType === "paperclip_github_chat"
+    && ctx.riskLevel === "write"
+    && typeof ctx.upstreamToolName === "string"
+    && LOW_TRUST_ALLOWED_GITHUB_CHAT_TOOLS.has(ctx.upstreamToolName)
+  );
+}
+
+function isExplicitHumanAgentToolPolicy(
+  policy: Pick<typeof toolPolicies.$inferSelect, "createdByUserId" | "createdByAgentId" | "selectors">,
+  ctx: Pick<ToolAccessContext, "agentId" | "connectionId" | "catalogEntryId" | "toolName" | "upstreamToolName">,
+): boolean {
+  if (!policy.createdByUserId || policy.createdByAgentId) return false;
+  if (!ctx.agentId || !ctx.connectionId) return false;
+  const s = policy.selectors ?? {};
+  const agentTargeted =
+    s.agentId === ctx.agentId
+    || listValues(s.agentIds).includes(ctx.agentId);
+  if (!agentTargeted) return false;
+  const connectionTargeted =
+    s.connectionId === ctx.connectionId
+    || listValues(s.connectionIds).includes(ctx.connectionId);
+  if (!connectionTargeted) return false;
+  const catalogTargeted =
+    Boolean(ctx.catalogEntryId) && (
+      s.catalogEntryId === ctx.catalogEntryId
+      || listValues(s.catalogEntryIds).includes(ctx.catalogEntryId!)
+    );
+  const toolNames = [ctx.toolName, ctx.upstreamToolName].filter((v): v is string => Boolean(v));
+  const toolNameTargeted =
+    (typeof s.toolName === "string" && toolNames.includes(s.toolName))
+    || listValues(s.toolNames).some((name) => toolNames.includes(name));
+  return catalogTargeted || toolNameTargeted;
 }
 
 function boolCondition(value: unknown): boolean | null {
@@ -1037,7 +1092,8 @@ export function matchEnabledToolPolicies(
   index: PolicySelectorIndex<EnabledToolPolicy>,
   ctx: ToolAccessContext,
 ): EnabledToolPolicyMatch {
-  const selected = index.candidates(ctx).filter((entry) => entry.selector.matches(ctx));
+  const selected = index.candidates(ctx).filter((entry) =>
+    !isManagedGitHubAdvisoryPolicy(entry.policy.config) && entry.selector.matches(ctx));
   for (const entry of selected) {
     if (!entry.conditions) continue;
     entry.conditionsCheck ??= toolPolicyConditionsSchema.safeParse(entry.conditions);
@@ -1510,6 +1566,9 @@ function assertSupportedGenericPolicyShape(
 ) {
   assertGenericPolicyType(policyType);
   assertSupportedPolicyConditions(conditions);
+  if (isManagedGitHubAdvisoryPolicy(config)) {
+    throw unprocessable("Repository advisory access must be configured on the GitHub connection");
+  }
   if (policyType !== "rate_limit" && hasConfig(config)) {
     throw unprocessable(`Tool policy type '${policyType}' does not support config`);
   }
@@ -1531,6 +1590,7 @@ async function getGenericPolicyRow(db: Pick<Db, "select">, companyId: string, po
       eq(toolPolicies.id, policyId),
       eq(toolPolicies.companyId, companyId),
       ne(toolPolicies.policyType, "trust_rule"),
+      unmanagedGitHubAdvisoryPolicy,
     ))
     .limit(1);
   if (!policy) throw notFound("Tool policy not found");
@@ -1656,7 +1716,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     return db
       .select()
       .from(toolPolicies)
-      .where(and(eq(toolPolicies.companyId, companyId), ne(toolPolicies.policyType, "trust_rule")))
+      .where(and(eq(toolPolicies.companyId, companyId), ne(toolPolicies.policyType, "trust_rule"), unmanagedGitHubAdvisoryPolicy))
       .orderBy(asc(toolPolicies.priority), desc(toolPolicies.updatedAt));
   }
 
@@ -1681,6 +1741,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         .where(and(
           eq(toolPolicies.companyId, companyId),
           ne(toolPolicies.policyType, "trust_rule"),
+          unmanagedGitHubAdvisoryPolicy,
         ))
         .orderBy(toolPolicies.id)
         .for("no key update");
@@ -1709,7 +1770,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       return tx
         .select()
         .from(toolPolicies)
-        .where(and(eq(toolPolicies.companyId, companyId), ne(toolPolicies.policyType, "trust_rule")))
+        .where(and(eq(toolPolicies.companyId, companyId), ne(toolPolicies.policyType, "trust_rule"), unmanagedGitHubAdvisoryPolicy))
         .orderBy(asc(toolPolicies.priority), desc(toolPolicies.updatedAt));
     });
   }
@@ -1825,6 +1886,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         managementContext: input.managementContext,
       });
       const now = new Date();
+      const agentEdited = input.managementContext?.actor.type === "agent";
       const [policy] = await tx
         .update(toolPolicies)
         .set({
@@ -1836,6 +1898,12 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           ...(input.body.selectors !== undefined ? { selectors: input.body.selectors ?? {} } : {}),
           ...(input.body.conditions !== undefined ? { conditions: input.body.conditions ?? null } : {}),
           ...(input.body.config !== undefined ? { config: input.body.config ?? null } : {}),
+          ...(agentEdited
+            ? {
+                createdByUserId: null,
+                createdByAgentId: input.managementContext?.actor.agentId ?? existing.createdByAgentId,
+              }
+            : {}),
           updatedAt: now,
         })
         .where(eq(toolPolicies.id, existing.id))
@@ -2092,6 +2160,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     let catalogStatus: string | null = null;
     let catalogVersionHash: string | null = null;
     let catalogSchemaHash: string | null = null;
+    let catalogToolName: string | null = null;
     let providerType = typeof input.request.providerType === "string" ? input.request.providerType : null;
     let applicationKey = typeof input.request.applicationKey === "string" ? input.request.applicationKey : null;
     let upstreamToolName = typeof input.request.upstreamToolName === "string" ? input.request.upstreamToolName : null;
@@ -2142,6 +2211,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       riskLevel = entry.riskLevel;
       upstreamToolName = upstreamToolName ?? entry.toolName;
       catalogStatus = entry.status;
+      catalogToolName = entry.toolName;
       catalogVersionHash = entry.versionHash;
       catalogSchemaHash = entry.schemaHash;
     } else if (connectionId) {
@@ -2171,6 +2241,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         riskLevel = entry.riskLevel;
         upstreamToolName = upstreamToolName ?? entry.toolName;
         catalogStatus = entry.status;
+        catalogToolName = entry.toolName;
         catalogVersionHash = entry.versionHash;
         catalogSchemaHash = entry.schemaHash;
       }
@@ -2273,6 +2344,25 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         ? "mcp_local_stdio"
         : null);
 
+    const hostedGitHubAdvisory = (catalogToolName === GITHUB_REPOSITORY_ADVISORY_ACTION || catalogToolName === GITHUB_ORGANIZATION_ADVISORY_ACTION)
+      && connectionTransport === "mcp_remote" && connectionId !== null
+      && await cachedRead(cache, cacheState, `github-advisory-scope:${connectionId}`, async () => {
+        const [connection] = await db.select({
+          transport: toolConnections.transport,
+          config: toolConnections.config,
+          transportConfig: toolConnections.transportConfig,
+        }).from(toolConnections).where(and(
+          eq(toolConnections.companyId, input.companyId),
+          eq(toolConnections.id, connectionId!),
+        )).limit(1);
+        return Boolean(connection && isHostedGitHubToolsetConnection(connection));
+      });
+    if (hostedGitHubAdvisory && catalogToolName === GITHUB_ORGANIZATION_ADVISORY_ACTION) {
+      return { ok: false, redaction, decision: decision("deny", "deny_policy_block",
+        "Organization-wide repository security advisories are unavailable on this GitHub connection.", [], [], { redactionPlan: redaction.redactionPlan }) };
+    }
+    const githubAdvisoryAccessRequired = hostedGitHubAdvisory && catalogToolName === GITHUB_REPOSITORY_ADVISORY_ACTION;
+
     const trustResolution = input.actor.actorType === "agent"
       ? resolveCoreTrustPreset({
           companyId: input.companyId,
@@ -2304,6 +2394,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         catalogStatus,
         catalogVersionHash,
         catalogSchemaHash,
+        ...(githubAdvisoryAccessRequired && { githubAdvisoryAccessRequired }),
         providerType,
         connectionTransport,
         agentAccessConfigured,
@@ -2954,6 +3045,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     input: ToolAccessDecisionInput,
     options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: Pick<ToolAccessDecision, "policyExplanation">;
       connectionRulesOnly?: boolean;
+      forListing?: boolean;
+      forConnectionTest?: boolean;
       /** Receives the context of each uncached decision this call makes. */
       captureContext?: (context: DecidedToolAccessContext) => void } = {},
   ): Promise<ToolAccessDecision> {
@@ -2968,6 +3061,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     input: ToolAccessDecisionInput,
     options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: Pick<ToolAccessDecision, "policyExplanation">;
       connectionRulesOnly?: boolean;
+      forListing?: boolean;
+      forConnectionTest?: boolean;
       captureContext?: (context: DecidedToolAccessContext) => void },
     consumedRateAdmissions: ConsumedRateAdmission[],
   ): Promise<ToolAccessDecision> {
@@ -2983,8 +3078,21 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       return decision("deny", "deny_policy_block", "Tool invocation no longer matches this admission.", [], []);
     }
     if (input.consumeRateLimit === true) consumedRateAdmissions.push(...(admittedRates ?? []));
+    let advisoryTestContext: ToolAccessContext | null = null;
+    if (options.forConnectionTest && ctx.githubAdvisoryAccessRequired && ctx.actorType === "user" && ctx.agentId) {
+      const [agent] = await db.select({ permissions: agents.permissions }).from(agents)
+        .where(and(eq(agents.companyId, ctx.companyId), eq(agents.id, ctx.agentId)));
+      if (agent) {
+        const trust = resolveCoreTrustPreset({ companyId: ctx.companyId, agent: { companyId: ctx.companyId, permissions: agent.permissions } });
+        advisoryTestContext = { ...ctx, actorType: "agent", actorId: ctx.agentId, lowTrust: trust.kind !== "standard" };
+      }
+    }
+    const accessSubject = advisoryTestContext ?? ctx;
+    const lowTrust = Boolean(accessSubject.lowTrust);
     let connectionBoundary: ConnectionAccessBoundary | null;
-    if (ctx.actorType !== "agent" || !ctx.connectionId) {
+    if (advisoryTestContext) {
+      connectionBoundary = await connectionAccessBoundary(advisoryTestContext, cache, cacheState);
+    } else if (ctx.actorType !== "agent" || !ctx.connectionId) {
       connectionBoundary = null;
     } else if (
       cacheState
@@ -3012,7 +3120,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       return decision("deny", "deny_connection_not_installed",
         "This connection is not installed for this agent.", [], [], { redactionPlan: redaction.redactionPlan });
     }
-    const blockedByConnectionInstall = isConnectionBlockedForAgent(connectionBoundary, ctx.lowTrust);
+    const blockedByConnectionInstall = isConnectionBlockedForAgent(connectionBoundary, lowTrust);
     let profileState: EffectiveProfileState | undefined;
     let effectiveProfileKey: string | undefined;
     if (
@@ -3025,12 +3133,12 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       && cacheState.lastEffIssueId === ctx.issueId
       && cacheState.lastEffGatewayId === ctx.gatewayId
       && cacheState.lastEffConnectionId === ctx.connectionId
-      && cacheState.lastEffLowTrust === Boolean(ctx.lowTrust)
+      && cacheState.lastEffLowTrust === lowTrust
       && cacheState.lastEffState !== undefined
     ) {
       profileState = cacheState.lastEffState;
     } else if (cacheState) {
-      effectiveProfileKey = `${ctx.companyId}\0${ctx.agentId ?? "\x01"}\0${ctx.responsibleUserId ?? "\x01"}\0${ctx.projectId ?? "\x01"}\0${ctx.routineId ?? "\x01"}\0${ctx.issueId ?? "\x01"}\0${ctx.gatewayId ?? "\x01"}\0${ctx.connectionId ?? "\x01"}\0${ctx.lowTrust ? "lt" : "std"}`;
+      effectiveProfileKey = `${ctx.companyId}\0${ctx.agentId ?? "\x01"}\0${ctx.responsibleUserId ?? "\x01"}\0${ctx.projectId ?? "\x01"}\0${ctx.routineId ?? "\x01"}\0${ctx.issueId ?? "\x01"}\0${ctx.gatewayId ?? "\x01"}\0${ctx.connectionId ?? "\x01"}\0${lowTrust ? "lt" : "std"}`;
       profileState = cacheState.effectiveProfilesResolved.get(effectiveProfileKey);
     }
     const enabledPoliciesKey = `enabled-policies:${ctx.companyId}`;
@@ -3044,7 +3152,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       const [resolvedProfileState, resolvedEnabledPolicies] = await Promise.all([
         profileState !== undefined
           ? Promise.resolve(profileState)
-          : effectiveProfiles(ctx, cache, cacheState, effectiveProfileKey),
+          : effectiveProfiles(accessSubject, cache, cacheState, effectiveProfileKey),
         enabledPolicies !== undefined
           ? Promise.resolve(enabledPolicies)
           : cachedRead(cache, cacheState, enabledPoliciesKey, async () => indexEnabledToolPolicies(
@@ -3063,7 +3171,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         cacheState.lastEffIssueId = ctx.issueId;
         cacheState.lastEffGatewayId = ctx.gatewayId;
         cacheState.lastEffConnectionId = ctx.connectionId;
-        cacheState.lastEffLowTrust = Boolean(ctx.lowTrust);
+        cacheState.lastEffLowTrust = lowTrust;
         cacheState.lastEffState = profileState;
       }
       if (cacheState.lastCompanyId !== ctx.companyId) {
@@ -3075,11 +3183,33 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const effectiveProfileIds = profileState.effectiveProfileIds.slice();
     const permittingProfiles = blockedByConnectionInstall
       ? []
-      : selectPermittingProfiles(profileState.profiles, profileState.entriesByProfile, ctx);
+      : selectPermittingProfiles(profileState.profiles, profileState.entriesByProfile, accessSubject);
     const permittedByProfile = permittingProfiles.length > 0;
+    let scopedAdvisoryPolicy: typeof toolPolicies.$inferSelect | undefined;
+    if (ctx.githubAdvisoryAccessRequired) {
+      const { connectionId, catalogEntryId } = ctx;
+      const repository = options.forListing ? null : githubAdvisoryRepositoryFromArguments(ctx.arguments);
+      const scopedMatch = accessSubject.actorType === "agent" && connectionId && catalogEntryId
+        ? enabledPolicies.candidates(accessSubject).find(({ policy, selector }) => {
+            if (!selector.matches(accessSubject)) return false;
+            const grant = githubAdvisoryAccessFromPolicy(policy, connectionId, catalogEntryId, ctx.catalogVersionHash);
+            return grant && grant.agentId === ctx.agentId && (options.forListing || grant.repository === repository);
+          })
+        : undefined;
+      if (!scopedMatch || !connectionBoundary?.installedForAgent || blockedByConnectionInstall
+        || ctx.catalogStatus !== "active" || !isLowTrustReadOnlyTool(ctx.riskLevel, input.request.sideEffecting)) {
+        return decision("deny", "deny_policy_block",
+          "This agent needs repository-scoped permission to list security advisories.",
+          effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
+      }
+      scopedAdvisoryPolicy = scopedMatch.policy;
+    }
     const policyMatch = matchEnabledToolPolicies(enabledPolicies, ctx);
-    if ("unsupportedConditions" in policyMatch) {
-      const { policy, issues } = policyMatch.unsupportedConditions;
+    const advisoryTestMatch = advisoryTestContext && matchEnabledToolPolicies(enabledPolicies, advisoryTestContext);
+    const invalidMatch = "unsupportedConditions" in policyMatch ? policyMatch
+      : advisoryTestMatch && "unsupportedConditions" in advisoryTestMatch ? advisoryTestMatch : null;
+    if (invalidMatch) {
+      const { policy, issues } = invalidMatch.unsupportedConditions;
       return decision(
         "deny",
         "deny_policy_block",
@@ -3097,10 +3227,20 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         },
       );
     }
-    const matchingPolicies = policyMatch.matching;
+    const viewerPolicies = "matching" in policyMatch ? policyMatch.matching : [];
+    const matchingPolicies = advisoryTestMatch && "matching" in advisoryTestMatch
+      ? [...new Map([...viewerPolicies, ...advisoryTestMatch.matching].map((match) => [match.policy.id, match])).values()]
+        .sort((left, right) => left.policy.priority - right.policy.priority || left.policy.createdAt.getTime() - right.policy.createdAt.getTime())
+      : viewerPolicies;
     if (matchingPolicies.length > 0) {
       const explicitBlock = matchingPolicies.find(({ policy }) => policy.policyType === "block");
+      if (ctx.githubAdvisoryAccessRequired && explicitBlock) {
+        return decision("deny", "deny_policy_block",
+          explicitBlock.policy.description ?? "Tool access is blocked by policy.",
+          effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
+      }
       for (const { policy, conditionEvaluation } of matchingPolicies) {
+        if (scopedAdvisoryPolicy && (policy.policyType === "allow" || policy.policyType === "trust_rule")) continue;
         const policyExplanation = {
           policyId: policy.id,
           policyType: policy.policyType,
@@ -3165,7 +3305,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
               { redactionPlan: redaction.redactionPlan, policyExplanation },
             );
           }
-          if (ctx.lowTrust && !isLowTrustReadOnlyTool(ctx.riskLevel, input.request.sideEffecting)) {
+          if (
+            ctx.lowTrust
+            && !isLowTrustAutoAllowedTool(ctx, input.request.sideEffecting)
+            && !isExplicitHumanAgentToolPolicy(policy, ctx)
+          ) {
             return decision(
               "require_approval",
               "requires_approval_policy",
@@ -3210,7 +3354,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         }
         if (policy.policyType === "allow") {
           if (ctx.lowTrust && blockedByConnectionInstall) continue;
-          if (ctx.lowTrust && !isLowTrustReadOnlyTool(ctx.riskLevel, input.request.sideEffecting)) {
+          if (
+            ctx.lowTrust
+            && !isLowTrustAutoAllowedTool(ctx, input.request.sideEffecting)
+            && !isExplicitHumanAgentToolPolicy(policy, ctx)
+          ) {
             return decision(
               "require_approval",
               "requires_approval_policy",
@@ -3223,6 +3371,14 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           return decision("allow", "allow_policy", "Tool access allowed by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
       }
+    }
+    if (scopedAdvisoryPolicy) {
+      const policy = scopedAdvisoryPolicy;
+      const policyExplanation = { policyId: policy.id, policyType: policy.policyType, selectorMatched: true };
+      const details = { redactionPlan: redaction.redactionPlan, policyExplanation };
+      return policy.policyType === "require_approval"
+        ? decision("require_approval", "requires_approval_policy", "Tool access requires approval.", effectiveProfileIds, [policy.id], details)
+        : decision("allow", "allow_policy", "Tool access allowed by policy.", effectiveProfileIds, [policy.id], details);
     }
     if (ctx.lowTrust && blockedByConnectionInstall) {
       return decision("deny", "deny_connection_not_installed",
@@ -3272,7 +3428,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       }
     }
     if (grantedExplicitly) {
-      if (ctx.lowTrust && !isLowTrustReadOnlyTool(ctx.riskLevel, input.request.sideEffecting)) {
+      if (ctx.lowTrust && !isLowTrustAutoAllowedTool(ctx, input.request.sideEffecting)) {
         return decision(
           "require_approval",
           "requires_approval_policy",
@@ -3293,7 +3449,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       ? selectPermittingProfiles(profileState.profiles, profileState.entriesByProfile, ctx).length > 0
       : permittedByProfile;
     if (allowedByProfile) {
-      if (ctx.lowTrust && !isLowTrustReadOnlyTool(ctx.riskLevel, input.request.sideEffecting)) {
+      if (ctx.lowTrust && !isLowTrustAutoAllowedTool(ctx, input.request.sideEffecting)) {
         return decision(
           "require_approval",
           "requires_approval_policy",

@@ -21,6 +21,8 @@ import type {
   ToolPolicy,
   ToolConnectionHealthCheckResult,
   ToolCatalogRefreshResult,
+  GitHubAdvisoryAccess,
+  GitHubToolsetSelection,
   ToolAccessDecision,
   ToolAccessDecisionInput,
   CreateToolPolicy,
@@ -60,6 +62,7 @@ import type {
   ToolActionRequest,
   ToolActionRequestStatus,
   ToolActionRequestsResponse,
+  ApproveToolActionRequestResponse,
   ToolMcpGatewayWithTokens,
   ToolMcpGatewayTokenCreated,
   ToolMcpGatewayToken,
@@ -493,6 +496,12 @@ export const toolsApi = {
     }),
   refreshCatalog: (connectionId: string) =>
     api.post<ToolCatalogRefreshResult>(`/tool-connections/${connectionId}/catalog/refresh`, {}),
+  updateGitHubToolsets: (connectionId: string, selection: GitHubToolsetSelection) =>
+    api.patch<ToolCatalogRefreshResult>(`/tool-connections/${connectionId}/github-toolsets`, selection),
+  getGitHubAdvisoryAccess: (connectionId: string, entryId: string, options?: RequestOptions) =>
+    api.get<{ grant: GitHubAdvisoryAccess | null }>(`/tool-connections/${connectionId}/catalog/${entryId}/github-advisory-access`, options),
+  saveGitHubAdvisoryAccess: (connectionId: string, entryId: string, access: GitHubAdvisoryAccess) =>
+    api.put<{ grant: GitHubAdvisoryAccess | null }>(`/tool-connections/${connectionId}/catalog/${entryId}/github-advisory-access`, access),
   listProviderToolIcons: (companyId: string) =>
     providerToolIconsApi.list(companyId),
   listCatalog: (connectionId: string, options?: RequestOptions) =>
@@ -651,14 +660,41 @@ export const toolsApi = {
     api.post<ToolPolicyTestResponse>(`/companies/${companyId}/tools/policy/test`, input),
 
   // --- Review queue (Ask first) ---
-  listActionRequests: (companyId: string, status: ToolActionRequestStatus = "pending") =>
-    api.get<ToolActionRequestsResponse>(
-      `/companies/${companyId}/tools/action-requests?status=${encodeURIComponent(status)}`,
-    ),
-  approveActionRequest: (companyId: string, actionRequestId: string, rememberAction = false) =>
-    api.post<ToolActionRequest>(`/tool-gateway/action-requests/${actionRequestId}/approve`, { companyId, rememberAction }),
-  declineActionRequest: (companyId: string, actionRequestId: string, reason?: string) =>
-    api.post<ToolActionRequest>(`/tool-gateway/action-requests/${actionRequestId}/decline`, { companyId, reason }),
+  listActionRequests: (
+    companyId: string,
+    status: ToolActionRequestStatus = "pending",
+    options?: RequestOptions,
+  ) =>
+    options
+      ? api.get<ToolActionRequestsResponse>(
+          `/companies/${companyId}/tools/action-requests?status=${encodeURIComponent(status)}`,
+          options,
+        )
+      : api.get<ToolActionRequestsResponse>(
+          `/companies/${companyId}/tools/action-requests?status=${encodeURIComponent(status)}`,
+        ),
+  approveActionRequest: (
+    companyId: string,
+    actionRequestId: string,
+    rememberAction = false,
+    options?: { deferExecution?: boolean },
+  ) =>
+    api.post<ApproveToolActionRequestResponse>(`/tool-gateway/action-requests/${actionRequestId}/approve`, {
+      companyId,
+      rememberAction,
+      ...(options?.deferExecution ? { deferExecution: true } : {}),
+    }),
+  declineActionRequest: (
+    companyId: string,
+    actionRequestId: string,
+    reason?: string,
+    options?: { deferExecution?: boolean },
+  ) =>
+    api.post<ToolActionRequest>(`/tool-gateway/action-requests/${actionRequestId}/decline`, {
+      companyId,
+      reason,
+      ...(options?.deferExecution ? { deferExecution: true } : {}),
+    }),
   createTrustRuleFromActionRequest: (
     companyId: string,
     actionRequestId: string,

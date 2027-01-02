@@ -18,6 +18,8 @@ export const CACHE_INVALIDATION_SCOPES = [
   "cost_events",
   "agent_instructions",
   "plugins",
+  "agent_interaction_permissions",
+  "environment_leases",
 ] as const;
 
 export type CacheInvalidationScope = (typeof CACHE_INVALIDATION_SCOPES)[number];

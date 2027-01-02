@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import express from "express";
+import request from "supertest";
+import { SpanStatusCode, trace } from "@opentelemetry/api";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agents,
@@ -8,17 +11,34 @@ import {
   authUsers,
   companies,
   createDb,
+  documentRevisions,
+  documents,
   fastResponseRequests,
+  heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
+  issueDocuments,
   issues,
+  issueWorkProducts,
+  workspaceOperations,
 } from "@paperclipai/db";
+import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY } from "@paperclipai/shared";
+import { apiServerTiming } from "../middleware/api-server-timing.js";
+import { errorHandler } from "../middleware/error-handler.js";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
+import { activityRoutes } from "../routes/activity.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import { activityService } from "../services/activity.js";
 import { loadAntigravitySwarmCommentMarkersForIssues } from "../services/antigravity-swarm.js";
 import { readRecentCommentWindowsWithSidecarsForIssues } from "../services/issue-chat-bootstrap.js";
+import { createIssueRunsTiming } from "../services/issue-runs-timing.js";
+import {
+  backfillMissingRunLivenessForIssue,
+  missingRunLivenessCandidatesQuery,
+} from "../services/run-liveness-backfill-query.js";
+import { classifyRunLiveness } from "../services/run-liveness.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -57,17 +77,21 @@ function makeIncompressibleBlob(kb: number): string {
 describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Postgres read cost and parity", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
   let db: ReturnType<typeof createDb>;
+  let meter: ReturnType<typeof meterDatabaseStatements>;
   let capture = false;
   const queries: Array<{ query: string; parameters: unknown[] }> = [];
+  const originalOtelEndpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
 
   beforeAll(async () => {
     if (external) await applyPendingMigrations(external);
     else temporary = await startEmbeddedPostgresTestDatabase("cb-runs-comments-perf-");
-    db = createDb(external ?? temporary!.connectionString, {
+    const connectionString = external ?? temporary!.connectionString;
+    db = createDb(connectionString, {
       maxConnections: 6,
       idleTimeoutSeconds: 0,
       maxLifetimeSeconds: 0,
     });
+    meter = meterDatabaseStatements(db, connectionString);
     db.$client.options.onnotice = () => {};
     db.$client.options.debug = (_connection, query, parameters) => {
       if (capture && /^select /i.test(query.trim()) && !/pg_catalog\.pg_type/i.test(query)) {
@@ -79,11 +103,18 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
   afterEach(async () => {
     capture = false;
     queries.length = 0;
+    vi.restoreAllMocks();
+    if (originalOtelEndpoint === undefined) {
+      delete process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+    } else {
+      process.env.OTEL_EXPORTER_OTLP_ENDPOINT = originalOtelEndpoint;
+    }
     await db.$client.unsafe("SET plan_cache_mode = auto");
     await db.execute(sql`truncate companies, "user" cascade`);
   });
 
   afterAll(async () => {
+    meter?.uninstall();
     await db?.$client.end({ timeout: 1 });
     await temporary?.cleanup();
   });
@@ -987,5 +1018,950 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
     const tiedNamed = await actSvc.listWithActorNames({ companyId, limit: 10, dashboardUserId: userId });
     expect(tiedList.slice(0, 4).map((row) => row.id)).toEqual([tieHigh, tieMid, tieLow, subMsAfter]);
     expect(tiedNamed.slice(0, 4).map((row) => row.id)).toEqual([tieHigh, tieMid, tieLow, subMsAfter]);
+  }, 60_000);
+
+  it("batches run liveness backfill in O(1) waves with issue-scoped generic-plan indexes, deferred scheduling, and exact classification parity", async () => {
+    const companyId = randomUUID();
+    const otherCompanyId = randomUUID();
+    const agentId = randomUUID();
+    const otherAgentId = randomUUID();
+    await db.insert(companies).values([
+      { id: companyId, name: "BackfillPerfCo", issuePrefix: "BPC" },
+      { id: otherCompanyId, name: "OtherBackfillCo", issuePrefix: "OBC" },
+    ]);
+    await db.insert(agents).values([
+      {
+        id: agentId,
+        companyId,
+        name: "BackfillAgent",
+        role: "engineer",
+        status: "active",
+        adapterType: "paperclip_runner",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+      {
+        id: otherAgentId,
+        companyId: otherCompanyId,
+        name: "OtherAgent",
+        role: "engineer",
+        status: "active",
+        adapterType: "paperclip_runner",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+    ]);
+    const [targetIssue] = await db.insert(issues).values({
+      companyId,
+      title: "Backfill target issue",
+      description: "Verify batched liveness backfill parity and index usage.",
+      status: "in_progress",
+      assigneeAgentId: agentId,
+    }).returning();
+    const noiseIssues = await db.insert(issues).values(
+      Array.from({ length: 40 }, (_, idx) => ({
+        companyId,
+        title: `Noise issue ${idx}`,
+        status: "in_progress" as const,
+        assigneeAgentId: agentId,
+      })),
+    ).returning();
+    const noiseIssueIds = noiseIssues.map((iss) => iss.id);
+    const ctxBlob = makeIncompressibleBlob(20);
+    const resBlob = makeIncompressibleBlob(12);
+
+    // 2,000 unrelated company runs with liveness_state IS NULL and 20 KB TOASTed context_snapshot.
+    await db.execute(sql`
+      with noise_ids as (
+        select array_agg(x::uuid) as ids from unnest(${sql.param(noiseIssueIds)}::text[]) as x
+      )
+      insert into heartbeat_runs (company_id, agent_id, scope_kind, issue_id, native_issue_id, runtime_mode, status, liveness_state, created_at, context_snapshot, result_json)
+      select
+        ${companyId}::uuid,
+        ${agentId}::uuid,
+        'issue',
+        noise_ids.ids[1 + (n % 40)],
+        noise_ids.ids[1 + (n % 40)],
+        'native',
+        case when n % 3 = 0 then 'cancelled' else 'failed' end,
+        null,
+        '2026-01-01T00:00:00Z'::timestamptz + n * interval '1 second',
+        jsonb_build_object('issueId', (noise_ids.ids[1 + (n % 40)])::text, 'prompt', ${ctxBlob} || n::text),
+        jsonb_build_object('summary', 'Noise summary', 'transcript', ${resBlob} || n::text)
+      from generate_series(1, 2000) n, noise_ids
+    `);
+
+    // 180 already-classified TOASTed runs on targetIssue (must not be detoasted during candidate lookup).
+    await db.execute(sql`
+      insert into heartbeat_runs (company_id, agent_id, scope_kind, issue_id, native_issue_id, runtime_mode, status, liveness_state, created_at, context_snapshot, result_json)
+      select
+        ${companyId}::uuid,
+        ${agentId}::uuid,
+        'issue',
+        ${targetIssue!.id}::uuid,
+        ${targetIssue!.id}::uuid,
+        'native',
+        'succeeded',
+        'advanced',
+        '2026-02-01T00:00:00Z'::timestamptz + n * interval '1 minute',
+        jsonb_build_object('issueId', ${targetIssue!.id}::text, 'prompt', ${ctxBlob} || n::text),
+        jsonb_build_object('summary', 'Classified summary', 'transcript', ${resBlob} || n::text)
+      from generate_series(1, 180) n
+    `);
+
+    // Insert 20 unclassified candidate runs covering all 4 issue-association arms + diverse evidence & statuses,
+    // plus 1 running run and 1 cross-company run (both excluded).
+    const evidenceAt = new Date("2026-02-10T12:00:00.000Z");
+    const runNativeOnly = randomUUID();
+    const runIssueOnly = randomUUID();
+    const runCtxPlanDoc = randomUUID();
+    const runActivityContinuationDoc = randomUUID();
+    const runWorkProduct = randomUUID();
+    const runWorkspaceOpOnly = randomUUID();
+    const runEventsAndComments = randomUUID();
+    const runInterrupted = randomUUID();
+    const runFailed = randomUUID();
+    const runEmpty = randomUUID();
+    const extraCandidateIds = Array.from({ length: 10 }, () => randomUUID());
+    const runningExcludedId = randomUUID();
+    const crossCompanyExcludedId = randomUUID();
+
+    await db.insert(heartbeatRuns).values([
+      {
+        id: runNativeOnly,
+        companyId,
+        agentId,
+        runtimeMode: "native",
+        nativeIssueId: targetIssue!.id,
+        status: "succeeded",
+        livenessState: null,
+        contextSnapshot: { continuationAttempt: 2, prompt: ctxBlob },
+        resultJson: { summary: "Completed native turn." },
+        createdAt: new Date("2026-02-10T11:01:00.000Z"),
+      },
+      {
+        id: runIssueOnly,
+        companyId,
+        agentId,
+        scopeKind: "issue",
+        issueId: targetIssue!.id,
+        status: "succeeded",
+        livenessState: null,
+        contextSnapshot: { livenessContinuationAttempt: 1 },
+        resultJson: { summary: "Next steps:\n- run pnpm test" },
+        createdAt: new Date("2026-02-10T11:02:00.000Z"),
+      },
+      {
+        id: runCtxPlanDoc,
+        companyId,
+        agentId,
+        status: "succeeded",
+        livenessState: null,
+        contextSnapshot: { issueId: targetIssue!.id },
+        resultJson: { summary: "Saved plan revision." },
+        createdAt: new Date("2026-02-10T11:03:00.000Z"),
+      },
+      {
+        id: runActivityContinuationDoc,
+        companyId,
+        agentId,
+        status: "succeeded",
+        livenessState: null,
+        contextSnapshot: {},
+        resultJson: { summary: "Next steps:\n- inspect files" },
+        createdAt: new Date("2026-02-10T11:04:00.000Z"),
+      },
+      {
+        id: runWorkProduct,
+        companyId,
+        agentId,
+        scopeKind: "issue",
+        issueId: targetIssue!.id,
+        status: "succeeded",
+        livenessState: null,
+        contextSnapshot: { issueId: targetIssue!.id },
+        resultJson: { summary: "Opened pull request." },
+        createdAt: new Date("2026-02-10T11:05:00.000Z"),
+      },
+      {
+        id: runWorkspaceOpOnly,
+        companyId,
+        agentId,
+        scopeKind: "issue",
+        issueId: targetIssue!.id,
+        status: "succeeded",
+        livenessState: null,
+        contextSnapshot: { issueId: targetIssue!.id },
+        resultJson: { summary: "Next steps:\n- run pnpm build" },
+        createdAt: new Date("2026-02-10T11:06:00.000Z"),
+      },
+      {
+        id: runEventsAndComments,
+        companyId,
+        agentId,
+        scopeKind: "issue",
+        issueId: targetIssue!.id,
+        runtimeMode: "native",
+        nativeIssueId: targetIssue!.id,
+        status: "succeeded",
+        livenessState: null,
+        contextSnapshot: { issueId: targetIssue!.id },
+        resultJson: { summary: "Posted answer." },
+        createdAt: new Date("2026-02-10T11:07:00.000Z"),
+      },
+      {
+        id: runInterrupted,
+        companyId,
+        agentId,
+        scopeKind: "issue",
+        issueId: targetIssue!.id,
+        status: "interrupted",
+        errorCode: "process_lost",
+        livenessState: null,
+        contextSnapshot: { issueId: targetIssue!.id },
+        createdAt: new Date("2026-02-10T11:08:00.000Z"),
+      },
+      {
+        id: runFailed,
+        companyId,
+        agentId,
+        scopeKind: "issue",
+        issueId: targetIssue!.id,
+        status: "failed",
+        errorCode: "adapter_failed",
+        error: "boom",
+        livenessState: null,
+        contextSnapshot: { issueId: targetIssue!.id },
+        createdAt: new Date("2026-02-10T11:09:00.000Z"),
+      },
+      {
+        id: runEmpty,
+        companyId,
+        agentId,
+        scopeKind: "issue",
+        issueId: targetIssue!.id,
+        status: "succeeded",
+        livenessState: null,
+        contextSnapshot: { issueId: targetIssue!.id },
+        resultJson: {},
+        createdAt: new Date("2026-02-10T11:10:00.000Z"),
+      },
+      ...extraCandidateIds.map((id, idx) => ({
+        id,
+        companyId,
+        agentId,
+        scopeKind: "issue" as const,
+        issueId: targetIssue!.id,
+        nativeIssueId: targetIssue!.id,
+        runtimeMode: "native" as const,
+        status: "succeeded",
+        livenessState: null,
+        contextSnapshot: { issueId: targetIssue!.id },
+        resultJson: { summary: `Completed step ${idx}` },
+        createdAt: new Date(Date.UTC(2026, 1, 10, 11, 20 + idx)),
+      })),
+      {
+        id: runningExcludedId,
+        companyId,
+        agentId,
+        scopeKind: "issue",
+        issueId: targetIssue!.id,
+        status: "running",
+        livenessState: null,
+        contextSnapshot: { issueId: targetIssue!.id },
+      },
+      {
+        id: crossCompanyExcludedId,
+        companyId: otherCompanyId,
+        agentId: otherAgentId,
+        status: "succeeded",
+        livenessState: null,
+        contextSnapshot: { issueId: targetIssue!.id },
+      },
+    ]);
+
+    // Attach evidence across all 6 evidence tables.
+    await db.insert(issueComments).values({
+      companyId,
+      issueId: targetIssue!.id,
+      authorAgentId: agentId,
+      createdByRunId: runEventsAndComments,
+      body: "Posted update",
+      createdAt: evidenceAt,
+      updatedAt: evidenceAt,
+    });
+    const planDocId = randomUUID();
+    const planRevId = randomUUID();
+    const contDocId = randomUUID();
+    const contRevId = randomUUID();
+    await db.insert(documents).values([
+      {
+        id: planDocId,
+        companyId,
+        title: "Plan",
+        format: "markdown",
+        latestBody: "# Plan",
+        latestRevisionId: planRevId,
+        latestRevisionNumber: 1,
+        createdByAgentId: agentId,
+        updatedByAgentId: agentId,
+      },
+      {
+        id: contDocId,
+        companyId,
+        title: "Continuation",
+        format: "markdown",
+        latestBody: "# Continuation",
+        latestRevisionId: contRevId,
+        latestRevisionNumber: 1,
+        createdByAgentId: agentId,
+        updatedByAgentId: agentId,
+      },
+    ]);
+    await db.insert(documentRevisions).values([
+      {
+        id: planRevId,
+        companyId,
+        documentId: planDocId,
+        revisionNumber: 1,
+        title: "Plan",
+        format: "markdown",
+        body: "# Plan",
+        createdByAgentId: agentId,
+        createdByRunId: runCtxPlanDoc,
+        createdAt: evidenceAt,
+      },
+      {
+        id: contRevId,
+        companyId,
+        documentId: contDocId,
+        revisionNumber: 1,
+        title: "Continuation",
+        format: "markdown",
+        body: "# Continuation",
+        createdByAgentId: agentId,
+        createdByRunId: runActivityContinuationDoc,
+        createdAt: evidenceAt,
+      },
+    ]);
+    await db.insert(issueDocuments).values([
+      { companyId, issueId: targetIssue!.id, documentId: planDocId, key: "plan" },
+      { companyId, issueId: targetIssue!.id, documentId: contDocId, key: ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY },
+    ]);
+    await db.insert(issueWorkProducts).values({
+      companyId,
+      issueId: targetIssue!.id,
+      type: "pull_request",
+      provider: "github",
+      title: "PR 1",
+      status: "open",
+      createdByRunId: runWorkProduct,
+      createdAt: evidenceAt,
+      updatedAt: evidenceAt,
+    });
+    await db.insert(workspaceOperations).values({
+      companyId,
+      issueId: targetIssue!.id,
+      heartbeatRunId: runWorkspaceOpOnly,
+      phase: "provision",
+      status: "succeeded",
+      startedAt: evidenceAt,
+    });
+    // Link runActivityContinuationDoc ONLY via activity_log (no issueId / nativeIssueId / contextSnapshot.issueId).
+    await db.insert(activityLog).values({
+      companyId,
+      actorType: "agent",
+      actorId: agentId,
+      action: "issue.updated",
+      entityType: "issue",
+      entityId: targetIssue!.id,
+      runId: runActivityContinuationDoc,
+      createdAt: evidenceAt,
+    });
+    await db.insert(heartbeatRunEvents).values([
+      {
+        companyId,
+        runId: runEventsAndComments,
+        agentId,
+        seq: 1,
+        eventType: "tool.execution.completed",
+        payload: { ok: true },
+        createdAt: new Date("2026-02-10T12:05:00.000Z"),
+      },
+      {
+        companyId,
+        runId: runNativeOnly,
+        agentId,
+        seq: 1,
+        eventType: "lifecycle",
+        payload: { phase: "end" },
+        createdAt: evidenceAt,
+      },
+    ]);
+
+    await db.execute(sql`analyze`);
+
+    // 1. Verify missingRunLivenessCandidatesQuery uses issue-scoped indexes (no Seq Scan, no company_liveness_idx, no activity_log_run_id_idx) under auto and force_generic_plan.
+    const candSql = missingRunLivenessCandidatesQuery(db, companyId, targetIssue!.id, 20).toSQL();
+    for (const mode of ["auto", "force_generic_plan"] as const) {
+      const plan = await explainJson(candSql.sql, candSql.params, mode);
+      const nodes = collectPlanNodes(plan);
+      expect(
+        nodes.some((node) => node["Node Type"] === "Seq Scan" && node["Relation Name"] === "heartbeat_runs"),
+        `unexpected Seq Scan on heartbeat_runs in missingRunLivenessCandidatesQuery under ${mode}`,
+      ).toBe(false);
+      expect(
+        nodes.some((node) => node["Index Name"] === "heartbeat_runs_company_liveness_idx"),
+        `unexpected company-wide liveness index scan under ${mode}`,
+      ).toBe(false);
+      expect(
+        nodes.some((node) => node["Index Name"] === "activity_log_run_id_idx"),
+        `unexpected activity_log_run_id_idx scan under ${mode}`,
+      ).toBe(false);
+      const buffers = (plan["Shared Hit Blocks"] ?? 0) + (plan["Shared Read Blocks"] ?? 0);
+      expect(
+        buffers,
+        `expected bounded candidate lookup buffers (< 400 vs 14,462 TOAST-detoasting baseline) under ${mode}, got ${buffers}`,
+      ).toBeLessThan(400);
+    }
+
+    // 2. Meter backfillMissingRunLivenessForIssue across all 20 candidates: <= 10 statements, <= 3 waits (vs 123+ serial statements).
+    const beforeBackfill = meter.read();
+    const backfilledCount = await backfillMissingRunLivenessForIssue(db, companyId, targetIssue!.id, 20);
+    const afterBackfill = meter.read();
+    expect(backfilledCount).toBe(20);
+    expect(afterBackfill.statements - beforeBackfill.statements).toBeLessThanOrEqual(10);
+    expect(afterBackfill.waits - beforeBackfill.waits).toBeLessThanOrEqual(3);
+
+    // 3. Verify 100% classification parity on every distinct run scenario and non-candidate exclusion.
+    const allCandidateIds = [
+      runNativeOnly,
+      runIssueOnly,
+      runCtxPlanDoc,
+      runActivityContinuationDoc,
+      runWorkProduct,
+      runWorkspaceOpOnly,
+      runEventsAndComments,
+      runInterrupted,
+      runFailed,
+      runEmpty,
+      ...extraCandidateIds,
+    ];
+    const persistedRows = await db
+      .select({
+        id: heartbeatRuns.id,
+        livenessState: heartbeatRuns.livenessState,
+        livenessReason: heartbeatRuns.livenessReason,
+        continuationAttempt: heartbeatRuns.continuationAttempt,
+        lastUsefulActionAt: heartbeatRuns.lastUsefulActionAt,
+        nextAction: heartbeatRuns.nextAction,
+      })
+      .from(heartbeatRuns)
+      .where(sql`${heartbeatRuns.id} = any(${sql.param([...allCandidateIds, runningExcludedId, crossCompanyExcludedId])}::uuid[])`);
+    const byId = new Map(persistedRows.map((row) => [row.id, row]));
+
+    expect(byId.get(runningExcludedId)?.livenessState).toBeNull();
+    expect(byId.get(crossCompanyExcludedId)?.livenessState).toBeNull();
+
+    // Native-only run had only a 'lifecycle' event (filtered out of concrete tool/action evidence) and continuationAttempt=2.
+    expect(byId.get(runNativeOnly)).toMatchObject({
+      livenessState: "needs_followup",
+      continuationAttempt: 2,
+      lastUsefulActionAt: null,
+    });
+    // Issue-only run had runnable next steps and livenessContinuationAttempt=1.
+    expect(byId.get(runIssueOnly)).toMatchObject({
+      livenessState: "plan_only",
+      continuationAttempt: 1,
+      nextAction: "run pnpm test",
+    });
+    // Plan document revision counts as concrete evidence.
+    expect(byId.get(runCtxPlanDoc)).toMatchObject({
+      livenessState: "advanced",
+      livenessReason: "Run produced concrete action evidence: 1 document revision(s)",
+      lastUsefulActionAt: evidenceAt,
+    });
+    // Continuation summary document is excluded from document evidence, while the linking activity_log row counts as activity evidence.
+    expect(byId.get(runActivityContinuationDoc)).toMatchObject({
+      livenessState: "advanced",
+      livenessReason: "Run produced concrete action evidence: 1 activity event(s)",
+      lastUsefulActionAt: evidenceAt,
+    });
+    expect(byId.get(runWorkProduct)).toMatchObject({
+      livenessState: "advanced",
+      livenessReason: "Run produced concrete action evidence: 1 work product(s)",
+      lastUsefulActionAt: evidenceAt,
+    });
+    // Workspace operation alone is setup evidence, not concrete progress, so runnable next steps classify as plan_only.
+    const expectedWorkspaceOp = classifyRunLiveness({
+      runStatus: "succeeded",
+      issue: {
+        status: targetIssue!.status,
+        title: targetIssue!.title,
+        description: targetIssue!.description,
+        workMode: targetIssue!.workMode,
+      },
+      resultJson: { summary: "Next steps:\n- run pnpm build" },
+      continuationAttempt: 0,
+      evidence: { workspaceOperationsCreated: 1, latestEvidenceAt: evidenceAt },
+    });
+    expect(byId.get(runWorkspaceOpOnly)).toMatchObject({
+      livenessState: expectedWorkspaceOp.livenessState,
+      livenessReason: expectedWorkspaceOp.livenessReason,
+      nextAction: expectedWorkspaceOp.nextAction,
+      lastUsefulActionAt: expectedWorkspaceOp.lastUsefulActionAt,
+    });
+    expect(byId.get(runEventsAndComments)).toMatchObject({
+      livenessState: "advanced",
+      livenessReason: "Run produced concrete action evidence: 1 issue comment(s), 1 tool/action event(s)",
+      lastUsefulActionAt: new Date("2026-02-10T12:05:00.000Z"),
+    });
+    expect(byId.get(runInterrupted)).toMatchObject({
+      livenessState: "needs_followup",
+      livenessReason: "Run interrupted (process_lost)",
+    });
+    expect(byId.get(runFailed)).toMatchObject({
+      livenessState: "failed",
+      livenessReason: "Run ended with failed (adapter_failed)",
+    });
+    expect(byId.get(runEmpty)).toMatchObject({
+      livenessState: "empty_response",
+    });
+
+    // 4. Now that targetIssue is clean (0 missing runs, 200 classified TOASTed runs + 2,000 unclassified noise runs),
+    // backfillMissingRunLivenessForIssue must execute exactly 1 statement / 1 wait with zero TOAST reads.
+    const cleanBefore = meter.read();
+    const cleanCount = await backfillMissingRunLivenessForIssue(db, companyId, targetIssue!.id, 20);
+    const cleanAfter = meter.read();
+    expect(cleanCount).toBe(0);
+    expect(cleanAfter.statements - cleanBefore.statements).toBe(1);
+    expect(cleanAfter.waits - cleanBefore.waits).toBe(1);
+    for (const mode of ["auto", "force_generic_plan"] as const) {
+      const cleanPlan = await explainJson(candSql.sql, candSql.params, mode);
+      const cleanBuffers = (cleanPlan["Shared Hit Blocks"] ?? 0) + (cleanPlan["Shared Read Blocks"] ?? 0);
+      expect(cleanBuffers, `expected zero TOAST reads on clean issue under ${mode}, got ${cleanBuffers}`).toBeLessThan(250);
+    }
+
+    // 5. Verify runsForIssue defers background backfill until after foreground read queries complete.
+    const deferredRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: deferredRunId,
+      companyId,
+      agentId,
+      scopeKind: "issue",
+      issueId: targetIssue!.id,
+      nativeIssueId: targetIssue!.id,
+      runtimeMode: "native",
+      status: "succeeded",
+      livenessState: null,
+      contextSnapshot: { issueId: targetIssue!.id },
+      resultJson: { summary: "Deferred backfill check" },
+    });
+    const svc = activityService(db);
+    meter.startLog();
+    const fgRuns = await svc.runsForIssue(companyId, targetIssue!.id);
+    const logAtForegroundReturn = meter.stopLog();
+    expect(fgRuns.some((r) => r.runId === deferredRunId)).toBe(true);
+    // At the synchronous point where runsForIssue resolves, no UPDATE heartbeat_runs statement has executed yet.
+    expect(logAtForegroundReturn.some((entry) => /^\s*update\s+"heartbeat_runs"/i.test(entry.sql))).toBe(false);
+
+    // Wait briefly for the deferred background pass to classify deferredRunId.
+    const deadline = performance.now() + 900;
+    let deferredState: string | null = null;
+    while (performance.now() < deadline) {
+      const [row] = await db
+        .select({ livenessState: heartbeatRuns.livenessState })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, deferredRunId));
+      deferredState = row?.livenessState ?? null;
+      if (deferredState !== null) break;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    expect(deferredState).toBe("needs_followup");
+  }, 60_000);
+
+  it("keeps unbounded GET /api/issues/:id/runs generic-plan-safe across 250 settled native runs across multi-tenant noise and emits Server-Timing + endpoint-gated foldable OTel spans", async () => {
+    const companyIds = Array.from({ length: 12 }, () => randomUUID());
+    const companyId = companyIds[0]!;
+    const userId = "perf-runs-route-user";
+    await db.insert(companies).values(
+      companyIds.map((id, idx) => ({ id, name: `Tenant${idx}`, issuePrefix: `TN${String(idx).padStart(2, "0")}` })),
+    );
+    await db.insert(authUsers).values({
+      id: userId,
+      name: "Runs Route User",
+      email: "runs-route@example.com",
+      emailVerified: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    const agentRows = await db.insert(agents).values(
+      companyIds.map((cid, idx) => ({
+        id: randomUUID(),
+        companyId: cid,
+        name: `TenantAgent${idx}`,
+        role: "engineer",
+        status: "active",
+        adapterType: "paperclip_runner",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      })),
+    ).returning();
+    const agentId = agentRows[0]!.id;
+
+    const [convIssue] = await db.insert(issues).values({
+      companyId,
+      title: "250-run native conversation",
+      status: "in_progress",
+      assigneeAgentId: agentId,
+      conversationAgentId: agentId,
+      conversationUserId: userId,
+      conversationState: "active",
+    }).returning();
+    const noiseIssues = await db.insert(issues).values([
+      ...Array.from({ length: 30 }, (_, idx) => ({
+        companyId,
+        title: `Same-company noise ${idx}`,
+        status: "in_progress" as const,
+        assigneeAgentId: agentId,
+      })),
+      ...companyIds.slice(1).map((cid, idx) => ({
+        companyId: cid,
+        title: `Other-company noise ${idx + 1}`,
+        status: "in_progress" as const,
+        assigneeAgentId: agentRows[idx + 1]!.id,
+      })),
+    ]).returning();
+    const sameCompanyNoiseIds = noiseIssues.slice(0, 30).map((iss) => iss.id);
+    const otherCompanyIssues = noiseIssues.slice(30);
+
+    const ctxBlob = makeIncompressibleBlob(16);
+    const resBlob = makeIncompressibleBlob(10);
+
+    // 1,800 same-company noise runs across 30 issues + 1,100 cross-company runs across 11 other companies.
+    await db.execute(sql`
+      with noise_ids as (
+        select array_agg(x::uuid) as ids from unnest(${sql.param(sameCompanyNoiseIds)}::text[]) as x
+      )
+      insert into heartbeat_runs (company_id, agent_id, scope_kind, issue_id, native_issue_id, runtime_mode, status, liveness_state, created_at)
+      select
+        ${companyId}::uuid,
+        ${agentId}::uuid,
+        'issue',
+        noise_ids.ids[1 + (n % 30)],
+        noise_ids.ids[1 + (n % 30)],
+        'native',
+        'succeeded',
+        'advanced',
+        '2026-01-01T00:00:00Z'::timestamptz + n * interval '1 second'
+      from generate_series(1, 1800) n, noise_ids
+    `);
+    for (let i = 1; i < companyIds.length; i++) {
+      await db.execute(sql`
+        insert into heartbeat_runs (company_id, agent_id, scope_kind, issue_id, native_issue_id, runtime_mode, status, liveness_state, created_at)
+        select
+          ${companyIds[i]!}::uuid,
+          ${agentRows[i]!.id}::uuid,
+          'issue',
+          ${otherCompanyIssues[i - 1]!.id}::uuid,
+          ${otherCompanyIssues[i - 1]!.id}::uuid,
+          'native',
+          'succeeded',
+          'advanced',
+          '2026-01-10T00:00:00Z'::timestamptz + n * interval '10 seconds'
+        from generate_series(1, 100) n
+      `);
+    }
+
+    // 250 settled native runs on convIssue with TOASTed context_snapshot + result_json.
+    await db.execute(sql`
+      insert into heartbeat_runs (company_id, agent_id, scope_kind, issue_id, native_issue_id, runtime_mode, status, liveness_state, created_at, started_at, finished_at, context_snapshot, result_json, usage_json)
+      select
+        ${companyId}::uuid,
+        ${agentId}::uuid,
+        'issue',
+        ${convIssue!.id}::uuid,
+        ${convIssue!.id}::uuid,
+        'native',
+        case when n % 20 = 0 then 'cancelled' else 'succeeded' end,
+        'advanced',
+        '2026-02-01T00:00:00Z'::timestamptz + n * interval '1 minute',
+        '2026-02-01T00:00:00Z'::timestamptz + n * interval '1 minute',
+        '2026-02-01T00:00:30Z'::timestamptz + n * interval '1 minute',
+        jsonb_build_object('issueId', ${convIssue!.id}::text, 'wakeReason', 'issue_commented', 'wakeCommentId', 'cmt-' || n::text, 'prompt', ${ctxBlob} || n::text),
+        jsonb_build_object('stopReason', 'completed', 'costUsd', 0.04, 'transcript', ${resBlob} || n::text),
+        jsonb_build_object('inputTokens', 4000, 'outputTokens', 900)
+      from generate_series(1, 250) n
+    `);
+
+    // Populate environment_leases, native_run_finalizations, and heartbeat_run_events (with item.delta noise) across companies.
+    await db.execute(sql`
+      insert into environment_leases (company_id, environment_id, heartbeat_run_id, status, last_used_at)
+      select hr.company_id, (select id from environments limit 1), hr.id, 'released', now()
+      from heartbeat_runs hr
+    `);
+    await db.execute(sql`
+      insert into native_run_finalizations (run_id, company_id, issue_id, phase, attempt)
+      select id, company_id, native_issue_id, 'committed', 1
+      from heartbeat_runs
+      where native_issue_id is not null
+    `);
+    await db.execute(sql`
+      insert into heartbeat_run_events (company_id, run_id, agent_id, seq, event_type, payload)
+      select
+        hr.company_id,
+        hr.id,
+        hr.agent_id,
+        n,
+        case when n in (10, 50) then 'tool.execution.started'
+             when n in (11, 51) then 'tool.execution.completed'
+             else 'item.delta' end,
+        case when n in (10, 11, 50, 51) then
+          jsonb_build_object('prpEvent', jsonb_build_object(
+            'schema', 'paperclip.prp.event.v1',
+            'schemaVersion', 1,
+            'runId', hr.id::text,
+            'eventType', case when n % 2 = 0 then 'tool.execution.started' else 'tool.execution.completed' end,
+            'payload', jsonb_build_object('schema', 'paperclip.tool.execution.v1', 'executionId', 'exec-' || (n / 10), 'name', 'Read')
+          ))
+        else
+          '{"prpEvent":{"schema":"paperclip.prp.event.v1","payload":{"channel":"final","text":"delta"}}}'::jsonb
+        end
+      from (select id, company_id, agent_id from heartbeat_runs where company_id = ${companyId}::uuid and issue_id = ${convIssue!.id}::uuid) hr
+      cross join generate_series(1, 120) n
+    `);
+
+    await db.execute(sql`analyze`);
+
+    const svc = activityService(db);
+    // Warm prepared statements once so metering reflects steady-state reads.
+    await svc.runsForIssue(companyId, convIssue!.id, userId, undefined, undefined, {
+      skipLivenessBackfill: true,
+      conversationIssueIds: new Set([convIssue!.id]),
+    });
+
+    queries.length = 0;
+    capture = true;
+    const beforeWarm = meter.read();
+    const warmRuns = await svc.runsForIssue(companyId, convIssue!.id, userId, undefined, undefined, {
+      skipLivenessBackfill: true,
+      conversationIssueIds: new Set([convIssue!.id]),
+    });
+    const afterWarm = meter.read();
+    capture = false;
+
+    expect(warmRuns).toHaveLength(250);
+    expect(warmRuns[0]!.workPreview).toHaveLength(2);
+    expect(warmRuns[0]!.environmentLease?.status).toBe("released");
+    expect(warmRuns[0]!.execution?.phase).toBe("completed");
+    expect(afterWarm.statements - beforeWarm.statements).toBeLessThanOrEqual(7);
+    expect(afterWarm.waits - beforeWarm.waits).toBe(2);
+
+    // Zero standalone external-provider / queue-wait queries when all runs are settled.
+    expect(
+      queries.some(({ query }) =>
+        !/from "native_run_finalizations"/i.test(query)
+        && /\bfrom\s+"(?:dot_runner_assignments|muse_runner_assignments|dot_agent_bindings|muse_agent_bindings)"/i.test(query),
+      ),
+    ).toBe(false);
+
+    const mainRunsQuery = queries.find(({ query }) => /as "heartbeat_runs"/i.test(query));
+    const workPreviewQuery = queries.find(({ query }) => /from heartbeat_run_events/i.test(query));
+    const leaseQuery = queries.find(({ query }) => /from "environment_leases"/i.test(query));
+    const coordinatorQuery = queries.find(({ query }) => /from "native_run_finalizations"/i.test(query));
+    expect(mainRunsQuery).toBeDefined();
+    expect(workPreviewQuery).toBeDefined();
+    expect(leaseQuery).toBeDefined();
+    expect(coordinatorQuery).toBeDefined();
+
+    for (const mode of ["auto", "force_generic_plan"] as const) {
+      const mainPlan = await explainJson(mainRunsQuery!.query, mainRunsQuery!.parameters, mode);
+      const mainNodes = collectPlanNodes(mainPlan);
+      expect(
+        mainNodes.some((node) => node["Node Type"] === "Seq Scan" && node["Relation Name"] === "heartbeat_runs"),
+        `unexpected Seq Scan on heartbeat_runs in unbounded runsForIssue under ${mode}`,
+      ).toBe(false);
+      expect(
+        mainNodes.some((node) => node["Index Name"] === "heartbeat_runs_company_id_agent_responsible_user_idx"),
+        `unexpected company-wide agent index scan in unbounded runsForIssue under ${mode}`,
+      ).toBe(false);
+
+      const previewPlan = await explainJson(workPreviewQuery!.query, workPreviewQuery!.parameters, mode);
+      const previewNodes = collectPlanNodes(previewPlan);
+      expect(
+        previewNodes.some((node) => node["Index Name"] === "heartbeat_run_events_work_preview_run_idx"),
+        `expected work_preview partial index under ${mode}`,
+      ).toBe(true);
+      expect(
+        previewNodes.some((node) => node["Index Name"] === "heartbeat_run_events_company_run_idx"),
+        `unexpected full-event company_run_idx scan under ${mode}`,
+      ).toBe(false);
+
+      const leasePlan = await explainJson(leaseQuery!.query, leaseQuery!.parameters, mode);
+      const leaseNodes = collectPlanNodes(leasePlan);
+      expect(
+        leaseNodes.some((node) => node["Index Name"] === "environment_leases_company_last_used_idx"),
+        `unexpected company-wide environment_leases_company_last_used_idx BitmapAnd under ${mode}`,
+      ).toBe(false);
+
+      const coordPlan = await explainJson(coordinatorQuery!.query, coordinatorQuery!.parameters, mode);
+      const coordNodes = collectPlanNodes(coordPlan);
+      expect(
+        coordNodes.some((node) => node["Index Name"] === "native_run_finalizations_company_issue_idx"),
+        `unexpected company-wide native_run_finalizations_company_issue_idx BitmapAnd under ${mode}`,
+      ).toBe(false);
+    }
+
+    // Route-level Server-Timing + endpoint-gated foldable OTel spans + auth-before-400 precedence.
+    const buildApp = (actor: Express.Request["actor"]) => {
+      const app = express();
+      app.use(express.json());
+      app.use("/api", apiServerTiming());
+      app.use((req, _res, next) => {
+        req.actor = actor;
+        next();
+      });
+      app.use("/api", activityRoutes(db));
+      app.use(errorHandler);
+      return app;
+    };
+
+    const boardActor: Express.Request["actor"] = {
+      type: "board",
+      userId,
+      source: "local_implicit",
+      isInstanceAdmin: true,
+      companyIds: [companyId],
+    };
+    const app = buildApp(boardActor);
+
+    // Endpoint OFF -> strict OTel no-op + compact content-free Server-Timing header.
+    delete process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+    const getTracerSpy = vi.spyOn(trace, "getTracer");
+    const allRes = await request(app).get(`/api/issues/${convIssue!.id}/runs`);
+    expect(allRes.status).toBe(200);
+    expect(allRes.body).toHaveLength(250);
+    expect(getTracerSpy).not.toHaveBeenCalled();
+
+    const stHeader = String(allRes.headers["server-timing"] ?? "");
+    expect(stHeader).toContain("paperclip_issue_runs;dur=");
+    expect(stHeader).toContain("runs_access;dur=");
+    expect(stHeader).toContain("runs_query;dur=");
+    expect(stHeader).toContain("runs_enrich;dur=");
+    expect(stHeader).toContain("runs_redact;dur=");
+    expect(stHeader).toContain("paperclip_api;dur=");
+    expect(stHeader.length).toBeLessThan(255);
+    expect(stHeader).not.toContain(companyId);
+    expect(stHeader).not.toContain(convIssue!.id);
+    expect(stHeader).not.toContain(warmRuns[0]!.runId);
+
+    // Cross-tenant caller with invalid runIds must receive 404 (concealed authz) rather than 400 validation error.
+    const crossTenantApp = buildApp({
+      type: "board",
+      userId: "other-user",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: [companyIds[1]!],
+    });
+    const crossTenantInvalidRes = await request(crossTenantApp).get(
+      `/api/issues/${convIssue!.id}/runs?runIds=not-a-uuid`,
+    );
+    expect(crossTenantInvalidRes.status).toBe(404);
+
+    // Endpoint ON -> foldable root + active child spans for all, recent, and selected views + ERROR status on failure.
+    process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://127.0.0.1:4318";
+    const recordedSpans: Array<{
+      name: string;
+      parent: string | null;
+      attributes: Record<string, unknown>;
+      ended: boolean;
+      status?: unknown;
+    }> = [];
+    const activeStack: string[] = [];
+    vi.spyOn(trace, "getTracer").mockReturnValue({
+      startActiveSpan: (
+        name: string,
+        options: { attributes?: Record<string, unknown> },
+        fn: (span: {
+          setAttribute: (k: string, v: unknown) => void;
+          setStatus: (s: unknown) => void;
+          end: () => void;
+        }) => unknown,
+      ) => {
+        const record = {
+          name,
+          parent: activeStack.at(-1) ?? null,
+          attributes: { ...(options?.attributes ?? {}) },
+          ended: false,
+          status: undefined as unknown,
+        };
+        recordedSpans.push(record);
+        activeStack.push(name);
+        const pop = () => {
+          const idx = activeStack.lastIndexOf(name);
+          if (idx >= 0) activeStack.splice(idx, 1);
+        };
+        try {
+          const res = fn({
+            setAttribute: (k, v) => {
+              record.attributes[k] = v;
+            },
+            setStatus: (s) => {
+              record.status = s;
+            },
+            end: () => {
+              record.ended = true;
+            },
+          });
+          return Promise.resolve(res).finally(pop);
+        } catch (err) {
+          pop();
+          throw err;
+        }
+      },
+    } as never);
+
+    const recentRes = await request(app).get(`/api/issues/${convIssue!.id}/runs?view=recent`);
+    expect(recentRes.status).toBe(200);
+    expect(recentRes.body).toHaveLength(2);
+    expect(recordedSpans.map((s) => ({ name: s.name, parent: s.parent }))).toEqual([
+      { name: "issue_runs.read", parent: null },
+      { name: "issue_runs.read.access", parent: "issue_runs.read" },
+      { name: "issue_runs.read.query", parent: "issue_runs.read" },
+      { name: "issue_runs.read.enrich", parent: "issue_runs.read" },
+      { name: "issue_runs.read.redact", parent: "issue_runs.read" },
+    ]);
+    expect(recordedSpans[0]?.attributes).toEqual({
+      "issue_runs.view": "recent",
+      "issue_runs.is_conversation": true,
+      "issue_runs.count": 2,
+    });
+    expect(recordedSpans.every((s) => s.ended)).toBe(true);
+
+    recordedSpans.length = 0;
+    const selectedId = warmRuns[0]!.runId;
+    const selectedRes = await request(app).get(`/api/issues/${convIssue!.id}/runs?runIds=${selectedId}`);
+    expect(selectedRes.status).toBe(200);
+    expect(selectedRes.body).toHaveLength(1);
+    expect(recordedSpans[0]?.attributes).toEqual({
+      "issue_runs.view": "selected",
+      "issue_runs.is_conversation": true,
+      "issue_runs.count": 1,
+    });
+
+    recordedSpans.length = 0;
+    const failingTiming = createIssueRunsTiming({ "issue_runs.view": "all" });
+    await expect(
+      failingTiming.run(async () => {
+        await failingTiming.time("query", async () => {
+          throw new Error("simulated query failure");
+        });
+      }),
+    ).rejects.toThrow("simulated query failure");
+    expect(recordedSpans.every((s) => s.ended)).toBe(true);
+    expect(recordedSpans.every((s) => (s.status as { code?: number } | undefined)?.code === SpanStatusCode.ERROR)).toBe(true);
   }, 60_000);
 });

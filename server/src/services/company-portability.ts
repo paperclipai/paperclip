@@ -1,4 +1,5 @@
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { portableCommentMetadata } from "@paperclipai/shared/validators/company-portability";
 import { reconcileAgentsBudgetHolds } from "./budgets.js";
 import { logger } from "../middleware/logger.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
@@ -127,7 +128,11 @@ import {
   validatePaperclipRunnerMuseConfig,
 } from "./native-runtime/provider-profile.js";
 import { managedAgentProfileService } from "./managed-agent-profiles.js";
-import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial } from "../lib/agent-permissions.js";
+import {
+  CEO_HIRING_DENIAL_KEY,
+  assertHumanOnlyRecordDatabasePermissionGrant,
+  ceoHiringDenial,
+} from "../lib/agent-permissions.js";
 import { remoteAgentProfileService } from "./remote-agent-profiles.js";
 
 const EXPORT_READ_CONCURRENCY = 8;
@@ -607,8 +612,10 @@ function normalizePortableProjectEnv(value: unknown): AgentEnvConfig | null {
   return parsed.success ? parsed.data : null;
 }
 
+const PROJECT_ICON_NAME_SET = new Set<string>(PROJECT_ICON_NAMES);
+
 function normalizeProjectIconName(value: string | null | undefined): string | null {
-  return value && PROJECT_ICON_NAMES.includes(value as typeof PROJECT_ICON_NAMES[number]) ? value : null;
+  return value && PROJECT_ICON_NAME_SET.has(value) ? value : null;
 }
 
 function omittedSecretWarning(warningPrefix: string, key: string) {
@@ -955,7 +962,7 @@ function readPortableIssueComments(
       authorAgentSlug: asString(entry.authorAgentSlug),
       authorUserId: asString(entry.authorUserId),
       presentation: presentation ? presentation.data : null,
-      metadata: metadata ? metadata.data : null,
+      metadata: portableCommentMetadata(metadata ? metadata.data : null),
       createdAt: createdAt && Number.isNaN(Date.parse(createdAt)) ? null : createdAt,
     });
   }
@@ -4638,7 +4645,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               // Portable bundles preserve author kind, but not raw board user ids.
               authorUserId: null,
               presentation: comment.presentation,
-              metadata: comment.metadata,
+              metadata: portableCommentMetadata(comment.metadata),
               createdAt: comment.createdAt instanceof Date
                 ? comment.createdAt.toISOString()
                 : new Date(comment.createdAt).toISOString(),
@@ -5859,6 +5866,14 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             : {};
 
           if (planAgent.action === "update" && planAgent.existingAgentId) {
+            if (actorAgentId) {
+              assertHumanOnlyRecordDatabasePermissionGrant({
+                actorType: "agent",
+                requestedPermissions: manifestAgent.permissions,
+                savedPermissions: existingImportAgent?.permissions,
+                role: existingImportAgent?.role ?? manifestAgent.role,
+              });
+            }
             if (pauseAutomations) await agentsLifecycle().pauseAgent(planAgent.existingAgentId, "import");
             let updated = await updateImportedAgent(planAgent.existingAgentId, {
               ...patch,
@@ -6377,7 +6392,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               authorAgentId: authorAgentId ?? null,
               authorUserId: authorType === "user" ? actorUserId ?? null : null,
               presentation: comment.presentation ?? null,
-              metadata: comment.metadata ?? null,
+              metadata: portableCommentMetadata(comment.metadata ?? null),
               createdAt: comment.createdAt ?? null,
             });
             createdCommentIds.push(commentId);
