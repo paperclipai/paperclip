@@ -11,14 +11,17 @@ export type DeferredReceiptRecoveryOptions = {
 };
 
 const ASSIGNMENT_WAKE_REASON = "issue_assigned";
+const EXECUTION_STAGE_SOURCE = "issue.execution_stage";
 
 export const assignmentWakePayloadSql =
-  sql`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,wakeReason}' = ${ASSIGNMENT_WAKE_REASON}`;
+  sql`(${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,wakeReason}' = ${ASSIGNMENT_WAKE_REASON}
+    or ${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,source}' = ${EXECUTION_STAGE_SOURCE})`;
 
 export function isAssignmentWakePayload(payload: Record<string, unknown> | null | undefined): boolean {
   const context = payload?._paperclipWakeContext;
-  return context !== null && typeof context === "object" && !Array.isArray(context)
-    && (context as Record<string, unknown>).wakeReason === ASSIGNMENT_WAKE_REASON;
+  if (!context || typeof context !== "object" || Array.isArray(context)) return false;
+  const { wakeReason, source } = context as Record<string, unknown>;
+  return wakeReason === ASSIGNMENT_WAKE_REASON || source === EXECUTION_STAGE_SOURCE;
 }
 
 function hint(scope: DeferredExecutionScope) {

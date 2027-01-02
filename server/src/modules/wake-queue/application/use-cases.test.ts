@@ -151,6 +151,50 @@ function createFakeRecovery(): RecoveryEscalationPort {
 }
 
 describe("releaseIssueExecution", () => {
+  it.each(["current", "new attempt", "new decision", "reassigned", "completed"])(
+    "checks the stage under the issue lock before promotion (%s)", async scenario => {
+      const changes = scenario === "new decision";
+      const reason = changes ? "execution_changes_requested" : "execution_review_requested";
+      const queue = [wakeCandidate({ source: "assignment", reason, deferredContextSeed: {
+        source: "issue.execution_stage", wakeReason: reason, executionStage: { stageId: "review" },
+        ...(changes ? { stageDecisionId: "old" } : { stageAttemptId: "attempt" }),
+      } })];
+      const transaction = createFakeTransaction({ findNextDeferredWake: vi.fn(async () => queue.shift() ?? null) });
+      const issue = { ...ISSUE, assigneeAgentId: scenario === "reassigned" ? "other" : AGENT.id,
+        executionState: {
+          status: changes ? "changes_requested" : scenario === "completed" ? "completed" : "pending",
+          currentStageId: "review", currentStageAttemptId: scenario === "new attempt" ? "next" : "attempt",
+          currentParticipant: { type: "agent", agentId: AGENT.id }, lastDecisionId: "new",
+        },
+      };
+      const release = createReleaseIssueExecution({
+        issueLock: createFakeIssueLock(createFakeHost(), transaction, issue), recovery: createFakeRecovery(),
+      });
+      const result = await release({ companyId: RUN.companyId, runId: RUN.id, now: new Date(), suppressImmediateRecovery: true });
+      expect(result.outcome.kind).toBe(scenario === "current" ? "promoted" : "released");
+      expect(transaction.cancelDeferredWake).toHaveBeenCalledTimes(scenario === "current" ? 0 : 1);
+      expect(transaction.finalizePromotedWake).toHaveBeenCalledTimes(scenario === "current" ? 1 : 0);
+    },
+  );
+
+  it("checks unread comments on a legacy mixed receipt even after the stage ends", async () => {
+    const queue = [wakeCandidate({
+      queuedCommentIds: ["unread"], deferredCommentIds: ["unread"],
+      deferredContextSeed: { source: "issue.execution_stage", wakeCommentIds: ["unread"] },
+    })];
+    const transaction = createFakeTransaction({
+      findNextDeferredWake: vi.fn(async () => queue.shift() ?? null),
+      getQueuedCommentLiveness: vi.fn(async () => ({ liveNonSelfCommentIds: ["unread"], containedSelfAuthoredComment: false })),
+    });
+    const release = createReleaseIssueExecution({
+      issueLock: createFakeIssueLock(createFakeHost(), transaction, { ...ISSUE, assigneeAgentId: AGENT.id }),
+      recovery: createFakeRecovery(),
+    });
+    const result = await release({ companyId: RUN.companyId, runId: RUN.id, now: new Date() });
+    expect(transaction.getQueuedCommentLiveness).toHaveBeenCalledOnce();
+    expect(result.outcome.kind).toBe("promoted");
+  });
+
   const original = "original-comment";
   const earlier = "earlier-correction";
   const correction = "target-correction";
@@ -1199,6 +1243,25 @@ describe("admitWakeBehindIssueExecution", () => {
       );
     },
   );
+
+  it.each(["incoming", "deferred"])("keeps the %s stage assignment separate from saved comments", async location => {
+    const stage = { source: "issue.execution_stage", wakeReason: "execution_review_requested", stageAttemptId: "attempt" };
+    const comment = { wakeReason: "issue_commented", wakeCommentIds: ["unread"] };
+    const contextSnapshot = location === "incoming" ? stage : comment;
+    const reader = createFakeAdmissionReader({
+      isSameExecutionAgent: vi.fn(async () => false),
+      findExistingDeferredWake: vi.fn(async () => ({
+        id: "existing", payload: {}, coalescedCount: 0, deferredContext: location === "incoming" ? comment : stage,
+      })),
+    });
+    const writer = createFakeAdmissionWriter();
+    const admit = createAdmitWakeBehindIssueExecution({ reader, writer, helpers: createFakeAdmissionHelpers() });
+    await admit(admissionInput({ contextSnapshot, reason: contextSnapshot.wakeReason }));
+    expect(writer.mergeIntoExistingDeferredWake).not.toHaveBeenCalled();
+    expect(writer.insertNewDeferredWake).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      payload: expect.objectContaining({ [DEFERRED_WAKE_CONTEXT_KEY]: contextSnapshot }),
+    }));
+  });
 
   it.each(["incoming", "queued", "deferred"])("does not coalesce a %s interaction with comments", async (location) => {
     const writer = createFakeAdmissionWriter();

@@ -5,6 +5,7 @@ import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { publishActivity, type ActivityPublication } from "./activity-log.js";
+import { assignmentWakePayloadSql, isAssignmentWakePayload } from "./deferred-execution-notifications.js";
 import { writeDeferredExecutionWait } from "./deferred-execution-wait.js";
 import { subscribeCompanyLiveEvents } from "./live-events.js";
 
@@ -28,6 +29,21 @@ describe.skipIf(!support.supported)("deferred execution wait live refresh", () =
       reason: "task_retry", status: "deferred_issue_execution", payload: { issueId } }).returning();
     return { companyId, agentId, issueId, requestId: request!.id };
   }
+
+  it("selects stage handoffs and ordinary assignments for recovery without picking up unrelated waits", async () => {
+    const { companyId, agentId, issueId } = await deferredRetry();
+    const assignments = [
+      { source: "issue.execution_stage", wakeReason: "execution_review_requested" },
+      { wakeReason: "issue_assigned" },
+    ].map(context => ({ companyId, agentId, source: "assignment", status: "deferred_issue_execution",
+      reason: context.wakeReason, payload: { issueId, _paperclipWakeContext: context } }));
+    await db.insert(agentWakeupRequests).values(assignments);
+    const recovered = await db.select().from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.companyId, companyId), assignmentWakePayloadSql));
+    expect(recovered.map(row => row.reason).sort()).toEqual(["execution_review_requested", "issue_assigned"]);
+    expect(recovered.every(row => isAssignmentWakePayload(row.payload))).toBe(true);
+    expect(isAssignmentWakePayload({ issueId })).toBe(false);
+  });
 
   function listen(companyId: string) {
     const events: LiveEvent[] = [];

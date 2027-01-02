@@ -37,7 +37,9 @@ export function createWakeRecoveryDeferral<Publication>(
       const saved = await store.updateWait({ requestId: existingRequestId, agentId: request.agentId, condition, publications });
       return saved ? { kind: "deferred", admitted: true } : { kind: "deferred" };
     }
-    if (durableChat || commentId || hasInteractionContinuationWakeContext(contextSnapshot) ||
+    // Stage assignments have no comment to carry them through ownership cleanup.
+    const stageHandoff = contextSnapshot.source === "issue.execution_stage" && !condition.recoveryActionId;
+    if (durableChat || commentId || stageHandoff || hasInteractionContinuationWakeContext(contextSnapshot) ||
       readNonEmptyString(contextSnapshot.nativeStatusWakeIntentId)) {
       const commentIds = [...new Set([...queuedCommentIdsFromRunContext(contextSnapshot), ...(commentId ? [commentId] : [])])];
       await store.insertDeferred({

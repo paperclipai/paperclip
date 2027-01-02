@@ -13,6 +13,7 @@ import {
   EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
   isConfigurationIncompleteFailedRun,
   isWorkspaceValidationFailedRun,
+  parseObject,
   readNonEmptyString,
 } from "../domain/values.js";
 import type {
@@ -72,6 +73,23 @@ function didAutomaticRecoveryFail(
   const latestRetryReason = readNonEmptyString(run.contextSnapshot.retryReason);
   return (latestRetryReason === expectedRetryReason || latestRetryReason === INTERRUPTED_PREPARATION_RETRY_REASON)
     && UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES.has(run.status);
+}
+
+function isStaleStageWake(issue: IssueSnapshot, candidate: DeferredWakeCandidate): boolean {
+  const context = candidate.deferredContextSeed;
+  if (context.source !== "issue.execution_stage") return false;
+  // Older receipts can also carry unread input. Leave those to the comment liveness checks.
+  if (candidate.queuedCommentIds.length || candidate.deferredCommentIds.length) return false;
+  const state = issue.executionState;
+  if (!state || candidate.agentId !== issue.assigneeAgentId ||
+    parseObject(context.executionStage).stageId !== state.currentStageId) return true;
+  // A stage can return to the same agent. Changes clear the attempt and carry a decision instead.
+  if (context.wakeReason === "execution_changes_requested") {
+    return state.status !== "changes_requested" ||
+      (context.stageDecisionId != null && context.stageDecisionId !== state.lastDecisionId);
+  }
+  return currentAgentParticipant(issue)?.agentId !== candidate.agentId ||
+    (context.stageAttemptId != null && context.stageAttemptId !== state.currentStageAttemptId);
 }
 
 function currentAgentParticipant(issue: IssueSnapshot): { agentId: string } | null {
@@ -163,6 +181,14 @@ async function drainDeferredWakesForIssue(
       );
     }
     processedWakeIds.add(candidate.id);
+
+    if (isStaleStageWake(issue, candidate)) {
+      await ports.transaction.cancelDeferredWake({
+        companyId: issue.companyId, wakeId: candidate.id, agentId: candidate.agentId,
+        reason: "Execution stage assignment changed", now: input.now,
+      });
+      continue;
+    }
 
     if (options.handoffAssigneeAgentId && candidate.agentId !== options.handoffAssigneeAgentId) {
       preservedWakeIds.push(candidate.id);
@@ -1044,8 +1070,9 @@ export function createAdmitWakeBehindIssueExecution(deps: {
       if (run) return { kind: "coalesced", run };
     }
 
+    // A stage may expire before promotion. Keep it separate from other work in both arrival orders.
     const existingDeferred =
-      (interactionReceipt || input.allowRunCoalescing === false)
+      (interactionReceipt || input.contextSnapshot.source === "issue.execution_stage" || input.allowRunCoalescing === false)
         ? null
         : await deps.reader.findExistingDeferredWake({
             companyId: input.companyId,
@@ -1062,7 +1089,8 @@ export function createAdmitWakeBehindIssueExecution(deps: {
               : {}),
           });
 
-    if (existingDeferred && !existingDeferred.payload?.interactionId && !existingDeferred.deferredContext.interactionId) {
+    if (existingDeferred && existingDeferred.deferredContext.source !== "issue.execution_stage" &&
+      !existingDeferred.payload?.interactionId && !existingDeferred.deferredContext.interactionId) {
       const mergedDeferredContext = withMergedWakeReasons(
         deps.helpers.mergeCoalescedContextSnapshot(
           existingDeferred.deferredContext,
