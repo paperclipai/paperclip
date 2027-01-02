@@ -3,8 +3,13 @@ import { isIP } from "node:net";
 import { classifyRemoteConnectionError, markRemoteConnectionFailure, readRemoteConnectionFailure } from "./remote-connection-failure.js";
 
 const DEFAULT_DNS_TIMEOUT_MS = 5_000;
+const DEFAULT_DNS_CACHE_TTL_MS = 60_000;
+const DEFAULT_DNS_CACHE_MAX_ENTRIES = 256;
 
 type LookupResult = { address: string; family: number };
+type CachedLookup = { expiresAt: number; results: LookupResult[] };
+
+const defaultLookupCache = new Map<string, CachedLookup>();
 
 export type RemoteHttpEndpointLookup = (hostname: string) => Promise<LookupResult[]>;
 
@@ -12,6 +17,12 @@ export type RemoteHttpEndpointGuardOptions = {
   allowPrivateNetwork?: boolean;
   dnsTimeoutMs?: number;
   lookup?: RemoteHttpEndpointLookup;
+  /**
+   * Cache default `dns.lookup` results by hostname for 60 s to avoid starving
+   * the libuv thread pool during heavy file I/O (callers that require a fresh
+   * DNS check on every request leave this unset / false).
+   */
+  useDnsCache?: boolean;
 };
 
 export type RemoteHttpEndpointErrorFactory = (message: string, code: string) => Error;
@@ -79,11 +90,12 @@ export async function resolveApprovedRemoteHttpAddresses(
 
   let results: LookupResult[];
   try {
-    results = await lookupWithTimeout(
-      hostname,
-      options.lookup ?? defaultLookup,
-      options.dnsTimeoutMs ?? DEFAULT_DNS_TIMEOUT_MS,
-    );
+    const timeoutMs = options.dnsTimeoutMs ?? DEFAULT_DNS_TIMEOUT_MS;
+    results = options.lookup
+      ? await lookupWithTimeout(hostname, options.lookup, timeoutMs)
+      : options.useDnsCache
+        ? await cachedDefaultLookup(hostname, timeoutMs)
+        : await lookupWithTimeout(hostname, defaultLookup, timeoutMs);
   } catch (cause) {
     const failure = error("Remote MCP connection hostname could not be resolved", "remote_http_dns_failed");
     const reason = readRemoteConnectionFailure(cause) ?? classifyRemoteConnectionError(cause);
@@ -118,6 +130,28 @@ export function normalizeIpAddress(address: string): string {
 
 function defaultLookup(hostname: string): Promise<LookupResult[]> {
   return dnsLookup(hostname, { all: true, verbatim: true });
+}
+
+async function cachedDefaultLookup(hostname: string, timeoutMs: number): Promise<LookupResult[]> {
+  const now = Date.now();
+  const cached = defaultLookupCache.get(hostname);
+  if (cached && cached.expiresAt > now) {
+    return cached.results;
+  }
+  if (cached) {
+    defaultLookupCache.delete(hostname);
+  }
+  const results = await lookupWithTimeout(hostname, defaultLookup, timeoutMs);
+  if (results.length > 0) {
+    if (defaultLookupCache.size >= DEFAULT_DNS_CACHE_MAX_ENTRIES) {
+      defaultLookupCache.clear();
+    }
+    defaultLookupCache.set(hostname, {
+      expiresAt: Date.now() + DEFAULT_DNS_CACHE_TTL_MS,
+      results: results.map((entry) => ({ address: entry.address, family: entry.family })),
+    });
+  }
+  return results;
 }
 
 async function lookupWithTimeout(hostname: string, lookup: RemoteHttpEndpointLookup, timeoutMs: number) {

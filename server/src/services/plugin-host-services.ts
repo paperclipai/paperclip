@@ -231,6 +231,7 @@ async function executePluginGuardedFetch(
         socketFactory,
         allowPrivateNetwork: false,
         dnsTimeoutMs: DNS_LOOKUP_TIMEOUT_MS,
+        useDnsCache: true,
         responseTimeoutMs: PLUGIN_FETCH_TIMEOUT_MS,
         error: (message, code) => Object.assign(new Error(message), { code }),
       },
