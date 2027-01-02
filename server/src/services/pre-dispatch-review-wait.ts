@@ -26,8 +26,12 @@ const staleDispatchReconciliationExemptions = {
   // This code requires its own executionWait receipt in pre-dispatch-execution-wait.ts.
   execution_reconciliation_required: false,
 } satisfies Record<QueuedRunStalenessErrorCode, boolean>;
-const staleDispatchErrorCodes = Object.entries(staleDispatchReconciliationExemptions)
-  .filter(([, exempt]) => exempt).map(([errorCode]) => errorCode);
+// Dispatch policy refuses a queued disposition repair before it starts when the
+// task changed or gained a durable path. Like a stale dispatch, it ran nothing;
+// task Retry already treats these runs as non-attempts (task-retry-eligibility).
+const suppressedRepairDispatchErrorCodes = ["issue_disposition_repair_superseded", "legacy_disposition_repair_suppressed"];
+const staleDispatchErrorCodes = [...Object.entries(staleDispatchReconciliationExemptions)
+  .filter(([, exempt]) => exempt).map(([errorCode]) => errorCode), ...suppressedRepairDispatchErrorCodes];
 
 /** A dispatch cancellation is not an interrupted provider attempt. Historical
  * rows need no new receipt, but every retained execution reference must agree. */

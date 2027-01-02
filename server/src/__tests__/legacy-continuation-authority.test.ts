@@ -86,6 +86,28 @@ describe("legacy continuation persisted authority", () => {
     expect(await legacyExecutionNeedsReconciliationWithEvidence(db, run)).toBe(true);
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).not.toBeNull();
   });
+  it("does not hold a task on a disposition repair that dispatch suppressed before it started", async () => {
+    // ADV-4 (2026-12-12): the queued disposition repair was refused at dispatch
+    // and never started, yet its reconciliation hold blocked every wake,
+    // including the automatic continuation and the board's Retry.
+    for (const errorCode of ["issue_disposition_repair_superseded", "legacy_disposition_repair_suppressed"]) {
+      const f = await fixture();
+      const suppressed = { status: "cancelled", errorCode, startedAt: null, finishedAt: new Date(), resultJson: null,
+        error: "Scheduled disposition repair suppressed because the source state changed or gained a durable path" } as const;
+      await db.update(heartbeatRuns).set(suppressed).where(eq(heartbeatRuns.id, f.runId));
+      const run = (await f.runs())[0];
+      expect(await legacyExecutionNeedsReconciliationWithEvidence(db, run)).toBe(false);
+      await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId,
+        kind: "active_run_watchdog", cause: "legacy_execution_requires_reconciliation", ownerType: "board",
+        fingerprint: `legacy-execution:${run.id}`, status: "active", nextAction: "Reconcile",
+        evidence: { runId: run.id, originalFailureCode: errorCode } });
+      expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+      // Any retained execution evidence still keeps the hold.
+      await db.update(heartbeatRuns).set({ startedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
+      expect(await legacyExecutionNeedsReconciliationWithEvidence(db, { ...run, startedAt: new Date() })).toBe(true);
+      expect(await getExecutionBlocker(db, f.companyId, f.issueId)).not.toBeNull();
+    }
+  });
   it("keeps historical holds for missing, foreign, or conflicting sources and workspace recovery", async () => {
     const f = await fixture(), foreign = await fixture();
     await db.update(issues).set({ status: "done" }).where(eq(issues.id, foreign.issueId));
