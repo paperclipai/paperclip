@@ -1,6 +1,7 @@
 import { types as utilTypes } from "node:util";
 import { and, eq, gte, inArray, lt, lte, sql } from "drizzle-orm";
 import { accountingDb, budgetPolicies, costEvents, type Db } from "@paperclipai/db";
+import type { ApiEquivalent } from "@paperclipai/shared";
 import {
   cacheInvalidationBus,
   installDrizzleTableSettlementHooks,
@@ -52,6 +53,10 @@ type CachedCompanyMonthlySpendEntry = CachedEntryBase & {
   monthSpend: number;
 };
 
+type CachedCompanyMonthlyApiEquivalentEntry = CachedEntryBase & {
+  value: ApiEquivalent;
+};
+
 type CachedAgentMonthlySpendEntry = CachedEntryBase & {
   spentMonthlyCents: number;
 };
@@ -69,6 +74,8 @@ type CostSpendReadCacheState = {
   budgetLedgerInFlight: Map<string, InFlightEntry<CachedBudgetLedgerSpend>>;
   companyMonthlySpendByKey: Map<string, CachedCompanyMonthlySpendEntry>;
   companyMonthlySpendInFlight: Map<string, InFlightEntry<number>>;
+  companyMonthlyApiEquivalentByKey: Map<string, CachedCompanyMonthlyApiEquivalentEntry>;
+  companyMonthlyApiEquivalentInFlight: Map<string, InFlightEntry<ApiEquivalent>>;
   agentMonthlySpendByKey: Map<string, CachedAgentMonthlySpendEntry>;
   agentMonthlySpendInFlight: Map<string, InFlightEntry<number>>;
 };
@@ -191,6 +198,8 @@ function invalidateCostEventsState(cache: CostSpendReadCacheState, companyId?: s
     cache.budgetLedgerInFlight.clear();
     cache.companyMonthlySpendByKey.clear();
     cache.companyMonthlySpendInFlight.clear();
+    cache.companyMonthlyApiEquivalentByKey.clear();
+    cache.companyMonthlyApiEquivalentInFlight.clear();
     cache.agentMonthlySpendByKey.clear();
     cache.agentMonthlySpendInFlight.clear();
     return;
@@ -218,6 +227,12 @@ function invalidateCostEventsState(cache: CostSpendReadCacheState, companyId?: s
   }
   for (const [key, entry] of cache.companyMonthlySpendInFlight) {
     if (entry.companyId === companyId) cache.companyMonthlySpendInFlight.delete(key);
+  }
+  for (const [key, entry] of cache.companyMonthlyApiEquivalentByKey) {
+    if (entry.companyId === companyId) cache.companyMonthlyApiEquivalentByKey.delete(key);
+  }
+  for (const [key, entry] of cache.companyMonthlyApiEquivalentInFlight) {
+    if (entry.companyId === companyId) cache.companyMonthlyApiEquivalentInFlight.delete(key);
   }
   for (const [key, entry] of cache.agentMonthlySpendByKey) {
     if (entry.companyId === companyId) cache.agentMonthlySpendByKey.delete(key);
@@ -265,6 +280,8 @@ function getCostSpendReadCache(db: unknown): CostSpendReadCacheState | null {
       budgetLedgerInFlight: new Map(),
       companyMonthlySpendByKey: new Map(),
       companyMonthlySpendInFlight: new Map(),
+      companyMonthlyApiEquivalentByKey: new Map(),
+      companyMonthlyApiEquivalentInFlight: new Map(),
       agentMonthlySpendByKey: new Map(),
       agentMonthlySpendInFlight: new Map(),
     };
@@ -533,6 +550,53 @@ export async function readCachedCompanyMonthlySpend(
 
   flightEntry = { companyId, promise: pending, stamp };
   cache.companyMonthlySpendInFlight.set(key, flightEntry);
+  return pending;
+}
+
+export async function readCachedCompanyMonthlyApiEquivalent(
+  db: Db,
+  companyId: string,
+  monthStart: Date,
+  fetchUncached: () => Promise<ApiEquivalent>,
+): Promise<ApiEquivalent> {
+  const cache = getCostSpendReadCache(db);
+  if (!cache) return fetchUncached();
+
+  const key = `${companyId}:${monthStart.toISOString()}`;
+  const cached = cache.companyMonthlyApiEquivalentByKey.get(key);
+  if (cached && isEntryFresh(cached, Date.now())) return cached.value;
+
+  const inFlight = getFreshInFlight(cache, cache.companyMonthlyApiEquivalentInFlight, key);
+  if (inFlight) return inFlight;
+
+  const stamp = captureStamp(cache, companyId);
+  let flightEntry: InFlightEntry<ApiEquivalent>;
+  const pending = fetchUncached()
+    .then((value) => {
+      if (isStampCurrent(cache, companyId, stamp)) {
+        setBoundedLruEntry(
+          cache.companyMonthlyApiEquivalentByKey,
+          key,
+          {
+            companyId,
+            value,
+            expiresAtMs: Date.now() + COST_SPEND_READ_CACHE_TTL_MS,
+            globalPeerEpoch: stamp.globalPeerEpoch,
+            companyPeerEpoch: stamp.companyPeerEpoch,
+          },
+          MAX_COMPANY_MONTHLY_SPEND_ENTRIES,
+        );
+      }
+      return value;
+    })
+    .finally(() => {
+      if (cache.companyMonthlyApiEquivalentInFlight.get(key) === flightEntry) {
+        cache.companyMonthlyApiEquivalentInFlight.delete(key);
+      }
+    });
+
+  flightEntry = { companyId, promise: pending, stamp };
+  cache.companyMonthlyApiEquivalentInFlight.set(key, flightEntry);
   return pending;
 }
 

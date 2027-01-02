@@ -4,6 +4,7 @@ import { SubscriptionCostCard, SubscriptionTokenUsage } from "../components/Subs
 import { subscriptionsApi } from "../api/subscriptions";
 import { useSearchParams } from "@/lib/router";
 import { CostEstimateLabel } from "../components/CostEstimateLabel";
+import { ApiEquivalentAmount, API_EQUIVALENT_TOOLTIP, formatApiEquivalent, hasApiEquivalent, unpricedTokensNote } from "../components/ApiEquivalentAmount";
 import { CostAmount } from "../components/CostAmount";
 import { CostByUserTable } from "../components/CostByUserTable";
 import { CostDataQualityNotice } from "../components/CostDataQualityNotice";
@@ -911,7 +912,7 @@ export function Costs({
           )}
           <div
             aria-busy={isUpdatingPeriod}
-            className={cn("grid gap-3 sm:grid-cols-2 xl:grid-cols-5 transition-opacity", isUpdatingPeriod && "opacity-70")}
+            className={cn("grid gap-3 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6 transition-opacity", isUpdatingPeriod && "opacity-70")}
           >
             <MetricTile
               label="API spend"
@@ -949,6 +950,15 @@ export function Costs({
                 </>
               ) : "Financial data unavailable"}
               icon={ReceiptText}
+            />
+            <MetricTile
+              label="API-equivalent"
+              value={formatApiEquivalent(costSummary?.apiEquivalent)}
+              subtitle={costSummary?.apiEquivalent ? <span title={API_EQUIVALENT_TOOLTIP}>
+                Estimated cost of all usage at API prices{unpricedTokensNote(costSummary.apiEquivalent.unpricedTokens, costSummary.apiEquivalent.unpricedEvents)
+                  ? ` · ${unpricedTokensNote(costSummary.apiEquivalent.unpricedTokens, costSummary.apiEquivalent.unpricedEvents)}` : ""}
+              </span> : costSummary ? "Not available" : "Cost data is loading"}
+              icon={DollarSign}
             />
             <MetricTile
               label="Finance events"
@@ -1061,6 +1071,11 @@ export function Costs({
                                         : "0 sub"}
                                     </div>
                                   ) : null}
+                                  {row.apiEquivalent && row.apiEquivalent.cents + row.apiEquivalent.unpricedTokens + (row.apiEquivalent.unpricedEvents ?? 0) > 0 ? (
+                                    <div className="text-xs text-muted-foreground">
+                                      {"at API prices: "}<ApiEquivalentAmount value={row.apiEquivalent} />
+                                    </div>
+                                  ) : null}
                                 </div>
                               </div>
 
@@ -1141,7 +1156,14 @@ export function Costs({
                             className="flex items-center justify-between gap-3 border border-border px-3 py-2 text-sm"
                           >
                             <span className="truncate">{row.projectName ?? row.projectId ?? "Unattributed"}</span>
-                            <CostAmount costCents={row.costCents} eventCount={row.eventCount} estimatedEventCount={row.estimatedEventCount} />
+                            <div className="text-right">
+                              <CostAmount costCents={row.costCents} eventCount={row.eventCount} estimatedEventCount={row.estimatedEventCount} />
+                              {hasApiEquivalent(row.apiEquivalent) ? (
+                                <div className="text-xs text-muted-foreground">
+                                  {"at API prices: "}<ApiEquivalentAmount value={row.apiEquivalent} />
+                                </div>
+                              ) : null}
+                            </div>
                           </div>
                         ))
                       )}

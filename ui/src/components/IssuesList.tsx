@@ -1,6 +1,7 @@
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { PERSONAL_ARCHIVE_QUERY_KEY } from "@/lib/inboxArchiveCache";
 import { QueryErrorState } from "./QueryView";
+import { ApiEquivalentAmount, hasApiEquivalent } from "./ApiEquivalentAmount";
 import { ToolbarSearch } from "./ToolbarSearch";
 import { ISSUE_SORT_FIELDS, sortIssues, type IssueSort, type IssueSortField } from "../lib/issue-sort";
 import { useIssueRowDetails } from "../hooks/useIssueRowDetails";
@@ -649,6 +650,11 @@ function SubIssueProgressSummaryStrip({
                 <span className="text-muted-foreground tabular-nums">
                   {formatDurationMs(costSummary.runtimeMs)} runtime
                 </span>
+                {hasApiEquivalent(costSummary.apiEquivalent) ? (
+                  <span className="text-muted-foreground tabular-nums">
+                    <ApiEquivalentAmount value={costSummary.apiEquivalent} /> at API prices
+                  </span>
+                ) : null}
               </>
             )}
           </div>

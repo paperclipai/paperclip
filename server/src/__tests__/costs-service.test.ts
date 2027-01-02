@@ -25,7 +25,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { hoistModuleGraph } from "./helpers/hoist-module-graph.js";
-import { captureClientQueries, explainGenericPlan, explainGenericPlanTree, flattenRawPlan } from "./helpers/query-plan.js";
+import { captureClientQueries, captureTransactionQueries, type CapturedQuery, explainGenericPlan, explainGenericPlanTree, flattenRawPlan } from "./helpers/query-plan.js";
 import { seedByProjectCompanyFixture } from "./helpers/costs-by-project-fixture.js";
 
 function makeDb(overrides: Record<string, unknown> = {}) {
@@ -137,6 +137,13 @@ function registerModuleMocks() {
   vi.doMock("../services/quota-windows.js", () => ({
     fetchAllQuotaWindows: mockFetchAllQuotaWindows,
   }));
+}
+
+/** Drops the snapshot's company check and the API-equivalent query that the cost reports also run. */
+function reportQueries(queries: readonly CapturedQuery[]): CapturedQuery[] {
+  return queries.filter(
+    ({ query }) => !/\bfinal_receipt\b/.test(query) && !/^\s*select "id" from "companies"/i.test(query),
+  );
 }
 
 describe("cost routes", () => {
@@ -547,7 +554,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       cachedInputTokens: 2_632_998, outputTokens: 32_644 });
   });
 
-  it("computes company cost summary in a single SQL statement with exact counts, rounding, date bounds, and 404 handling", async () => {
+  it("computes company cost summary in a single report statement with exact counts, rounding, date bounds, and 404 handling", async () => {
     const companyId = randomUUID();
     const emptyCompanyId = randomUUID();
     const otherCompanyId = randomUUID();
@@ -725,33 +732,13 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       },
     ]);
 
-    let executeCalls = 0;
-    let transactionCalls = 0;
-    const countedDb = new Proxy(db, {
-      get(target, key) {
-        if (key === "execute") {
-          return (...args: Parameters<typeof db.execute>) => {
-            executeCalls += 1;
-            return target.execute(...args);
-          };
-        }
-        if (key === "transaction") {
-          return (...args: Parameters<typeof db.transaction>) => {
-            transactionCalls += 1;
-            return target.transaction(...args);
-          };
-        }
-        const value = Reflect.get(target, key);
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    });
-
-    const windowed = await costService(countedDb).summary(companyId, {
-      from: new Date("2026-06-01T00:00:00.000Z"),
-      to: new Date("2026-06-30T23:59:59.999Z"),
-    });
-    expect(executeCalls).toBe(1);
-    expect(transactionCalls).toBe(0);
+    const { result: windowed, queries } = await captureTransactionQueries(db, (txDb) =>
+      costService(txDb).summary(companyId, {
+        from: new Date("2026-06-01T00:00:00.000Z"),
+        to: new Date("2026-06-30T23:59:59.999Z"),
+      }),
+    );
+    expect(reportQueries(queries)).toHaveLength(1);
     expect(windowed).toEqual({
       companyId,
       eventCount: 4,
@@ -764,6 +751,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       spendCentsExact: "100.3333333",
       budgetCents: 300,
       utilizationPercent: 33.44,
+      apiEquivalent: { cents: 100.3333333, reportedCents: 0, listPriceCents: 0, unpricedTokens: 0, unpricedEvents: 2, unpricedModels: [] },
     });
 
     const allTime = await costs.summary(companyId, { allTime: true });
@@ -779,6 +767,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       spendCentsExact: "150.3333333",
       budgetCents: 300,
       utilizationPercent: 50.11,
+      apiEquivalent: { cents: 150.3333333, reportedCents: 0, listPriceCents: 0, unpricedTokens: 0, unpricedEvents: 2, unpricedModels: [] },
     });
 
     const empty = await costs.summary(emptyCompanyId, { allTime: true });
@@ -794,6 +783,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       spendCentsExact: "0.0000000",
       budgetCents: 0,
       utilizationPercent: 0,
+      apiEquivalent: { cents: 0, reportedCents: 0, listPriceCents: 0, unpricedTokens: 0, unpricedEvents: 0, unpricedModels: [] },
     });
 
     await expect(costs.summary(randomUUID(), { allTime: true })).rejects.toThrow("Company not found");
@@ -834,16 +824,17 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
 
     const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
     try {
-      const { result: summary, queries } = await captureClientQueries(planDb, () =>
-        costService(planDb).summary(companyId, {
+      const { result: summary, queries } = await captureTransactionQueries(planDb, (txDb) =>
+        costService(txDb).summary(companyId, {
           from: new Date("2026-06-01T00:00:00.000Z"),
           to: now,
         }),
       );
       expect(summary.pendingRunCount).toBe(1);
-      expect(queries).toHaveLength(1);
-      expect(queries[0]!.query.toLowerCase()).not.toContain("cross join lateral");
-      const planNodes = await explainGenericPlan(planDb, queries[0]!);
+      const [summaryQuery, ...otherQueries] = reportQueries(queries);
+      expect(otherQueries).toHaveLength(0);
+      expect(summaryQuery!.query.toLowerCase()).not.toContain("cross join lateral");
+      const planNodes = await explainGenericPlan(planDb, summaryQuery!);
       expect(planNodes.some((node) => node.index === "heartbeat_runs_cost_data_quality_idx")).toBe(true);
       expect(planNodes.some((node) => node.index === "companies_pkey")).toBe(true);
       expect(planNodes.some((node) => node.type === "Seq Scan" && node.relation === "heartbeat_runs")).toBe(false);
@@ -1168,6 +1159,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       subscriptionInputTokens: 0,
       subscriptionCachedInputTokens: 0,
       subscriptionOutputTokens: 0,
+      apiEquivalent: { cents: 5, reportedCents: 0, listPriceCents: 0, unpricedTokens: 0, unpricedEvents: 0, unpricedModels: [] },
     });
 
     const allTimeRows = await costs.byAgent(companyId, { allTime: true });
@@ -1306,10 +1298,11 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
     try {
       const allTime = { allTime: true as const };
 
-      const byAgentCapture = await captureClientQueries(planDb, () => costService(planDb).byAgent(companyId, allTime));
+      const byAgentCapture = await captureTransactionQueries(planDb, (txDb) => costService(txDb).byAgent(companyId, allTime));
       expect(byAgentCapture.result).toHaveLength(20);
-      expect(byAgentCapture.queries).toHaveLength(1);
-      const byAgentTree = await explainGenericPlanTree(planDb, byAgentCapture.queries[0]!);
+      const byAgentQueries = reportQueries(byAgentCapture.queries);
+      expect(byAgentQueries).toHaveLength(1);
+      const byAgentTree = await explainGenericPlanTree(planDb, byAgentQueries[0]!);
       const byAgentRaw = flattenRawPlan(byAgentTree);
       const byAgentAggs = byAgentRaw.filter((node) => node["Node Type"] === "Aggregate");
       expect(byAgentAggs.length).toBeGreaterThanOrEqual(2);
@@ -1614,6 +1607,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       outputTokens: 12,
       runCount: 0,
       runtimeMs: 0,
+      apiEquivalent: expect.objectContaining({ cents: 600 }),
     });
   });
 
@@ -2244,13 +2238,14 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
 
     const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
     try {
-      const modernCapture = await captureClientQueries(planDb, () =>
-        costService(planDb).byProject(companyId, {
+      const modernCapture = await captureTransactionQueries(planDb, (txDb) =>
+        costService(txDb).byProject(companyId, {
           from: new Date("2026-06-01T00:00:00.000Z"),
           to: new Date("2026-06-30T23:59:59.999Z"),
         }),
       );
-      expect(modernCapture.queries).toHaveLength(1);
+      const modernQueries = reportQueries(modernCapture.queries);
+      expect(modernQueries).toHaveLength(1);
       expect(modernCapture.result).toEqual([
         {
           projectId: projectA,
@@ -2263,6 +2258,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
           inputTokens: 40000,
           cachedInputTokens: 4000,
           outputTokens: 8000,
+          apiEquivalent: { cents: 4000, reportedCents: 0, listPriceCents: 0, unpricedTokens: 0, unpricedEvents: 0, unpricedModels: [] },
         },
         {
           projectId: null,
@@ -2275,23 +2271,25 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
           inputTokens: 20000,
           cachedInputTokens: 2000,
           outputTokens: 4000,
+          apiEquivalent: { cents: 2000, reportedCents: 0, listPriceCents: 0, unpricedTokens: 0, unpricedEvents: 0, unpricedModels: [] },
         },
       ]);
 
-      const modernTree = await explainGenericPlanTree(planDb, modernCapture.queries[0]!);
+      const modernTree = await explainGenericPlanTree(planDb, modernQueries[0]!);
       const modernNodes = flattenRawPlan(modernTree);
       const activityNodes = modernNodes.filter((n) => n["Relation Name"] === "activity_log");
       expect(activityNodes.every((n) => Number(n["Actual Loops"] ?? 0) === 0)).toBe(true);
       const issueNodes = modernNodes.filter((n) => n["Relation Name"] === "issues");
       expect(issueNodes.every((n) => Number(n["Actual Loops"] ?? 0) === 0)).toBe(true);
 
-      const legacyCapture = await captureClientQueries(planDb, () =>
-        costService(planDb).byProject(companyId, {
+      const legacyCapture = await captureTransactionQueries(planDb, (txDb) =>
+        costService(txDb).byProject(companyId, {
           from: new Date("2026-05-01T00:00:00.000Z"),
           to: new Date("2026-05-31T23:59:59.999Z"),
         }),
       );
-      expect(legacyCapture.queries).toHaveLength(1);
+      const legacyQueries = reportQueries(legacyCapture.queries);
+      expect(legacyQueries).toHaveLength(1);
       expect(legacyCapture.result).toEqual([
         {
           projectId: projectA,
@@ -2304,6 +2302,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
           inputTokens: 80,
           cachedInputTokens: 20,
           outputTokens: 30,
+          apiEquivalent: { cents: 250, reportedCents: 0, listPriceCents: 0, unpricedTokens: 0, unpricedEvents: 0, unpricedModels: [] },
         },
         {
           projectId: projectB,
@@ -2316,6 +2315,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
           inputTokens: 40,
           cachedInputTokens: 5,
           outputTokens: 15,
+          apiEquivalent: { cents: 75, reportedCents: 0, listPriceCents: 0, unpricedTokens: 0, unpricedEvents: 0, unpricedModels: [] },
         },
         {
           projectId: null,
@@ -2328,10 +2328,11 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
           inputTokens: 50,
           cachedInputTokens: 0,
           outputTokens: 10,
+          apiEquivalent: { cents: 0, reportedCents: 0, listPriceCents: 0, unpricedTokens: 60, unpricedEvents: 0, unpricedModels: ["gpt-5"] },
         },
       ]);
 
-      const legacyNodes = await explainGenericPlan(planDb, legacyCapture.queries[0]!);
+      const legacyNodes = await explainGenericPlan(planDb, legacyQueries[0]!);
       expect(legacyNodes.some((n) => n.index === "activity_log_run_id_idx")).toBe(true);
       expect(
         legacyNodes.some((n) => n.index === "issues_pkey" || n.index === "issues_company_id_uq"),
@@ -3223,8 +3224,8 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
     const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
     try {
       const readTiming = createIssueCostSummaryReadTiming({ "cost_summary.exclude_root": false });
-      const fullCapture = await captureClientQueries(planDb, () =>
-        readTiming.run(() => costService(planDb).issueTreeSummary(companyId, rootIssueId)),
+      const fullCapture = await captureTransactionQueries(planDb, (txDb) =>
+        readTiming.run(() => costService(txDb).issueTreeSummary(companyId, rootIssueId)),
       );
       const timingHeader = readTiming.header();
       expect(timingHeader).toContain("paperclip_cost_summary;dur=");
@@ -3243,6 +3244,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
         outputTokens: 70,
         runCount: 4,
         runtimeMs: 255_000,
+        apiEquivalent: { cents: 175.5, reportedCents: 0, listPriceCents: 0, unpricedTokens: 0, unpricedEvents: 0, unpricedModels: [] },
       });
 
       const descendantsOnly = await costService(planDb).issueTreeSummary(companyId, rootIssueId, {
@@ -3259,10 +3261,11 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
         outputTokens: 40,
         runCount: 3,
         runtimeMs: 195_000,
+        apiEquivalent: { cents: 125.5, reportedCents: 0, listPriceCents: 0, unpricedTokens: 0, unpricedEvents: 0, unpricedModels: [] },
       });
 
-      const treeQuery = fullCapture.queries.find((q) => q.query.includes("issue_tree"));
-      const runQuery = fullCapture.queries.find((q) => q.query.includes("heartbeat_runs"));
+      const treeQuery = reportQueries(fullCapture.queries).find((q) => q.query.includes("issue_tree"));
+      const runQuery = reportQueries(fullCapture.queries).find((q) => q.query.includes("heartbeat_runs"));
       expect(treeQuery).toBeDefined();
       expect(runQuery).toBeDefined();
 

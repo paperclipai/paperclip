@@ -43,6 +43,16 @@ export interface CostSummary {
   spendCentsExact?: string;
   budgetCents: number;
   utilizationPercent: number;
+  apiEquivalent?: ApiEquivalent;
+}
+
+export interface ApiEquivalent {
+  cents: number;
+  reportedCents: number;
+  listPriceCents: number;
+  unpricedTokens: number;
+  unpricedEvents: number;
+  unpricedModels: string[];
 }
 
 export type CostDataQualityReason = "unknown_billing" | "missing_model" | "missing_price"
@@ -83,6 +93,8 @@ export interface IssueCostSummary {
   /** sum of wall-clock duration of each run in the tree (ms);
    * still-running runs contribute (now - startedAt) so this ticks up live */
   runtimeMs: number;
+  /** Cost of the tree's usage at API prices, worked out at read time (see CostSummary). */
+  apiEquivalent?: ApiEquivalent;
 }
 
 export interface CostByUser {
@@ -131,6 +143,7 @@ export interface CostByAgent {
   subscriptionCachedInputTokens: number;
   subscriptionInputTokens: number;
   subscriptionOutputTokens: number;
+  apiEquivalent?: ApiEquivalent;
 }
 
 export interface CostByProviderModel {
@@ -223,4 +236,5 @@ export interface CostByProject {
   inputTokens: number;
   cachedInputTokens: number;
   outputTokens: number;
+  apiEquivalent?: ApiEquivalent;
 }

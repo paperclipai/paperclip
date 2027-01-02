@@ -8,12 +8,13 @@ import { inTextArray, inUuidArray } from "../database-id-filter.js";
 import { notFound, unprocessable, conflict } from "../errors.js";
 import type { BudgetServiceHooks } from "./budgets.js";
 import { logActivity, type LogActivityInput, type ActivityPublication } from "./activity-log.js";
-import { withOperationAccountingTransaction } from "./accounting-transaction.js";
+import { withAccountingReadSnapshot, withOperationAccountingTransaction } from "./accounting-transaction.js";
 import { queueBudgetEvaluation } from "./budget-evaluation-work.js";
 import { ensureCostSpendReadCacheHooks } from "./cost-spend-read-cache.js";
 import { currentIssueCostSummaryTiming } from "./issue-cost-summary-timing.js";
 
 import { resolveCostDateRange, type CostDateRange } from "./cost-date-range.js";
+import { apiEquivalentByAgent, apiEquivalentByProject, apiEquivalentForIssues, emptyApiEquivalent, sumApiEquivalents } from "./api-equivalent-costs.js";
 export type { CostDateRange } from "./cost-date-range.js";
 
 const METERED_BILLING_TYPE = "metered_api";
@@ -150,7 +151,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       return event;
     },
 
-    summary: async (companyId: string, range?: CostDateRange) => {
+    summary: async (companyId: string, range?: CostDateRange) => withAccountingReadSnapshot(db, companyId, async (db) => {
       const resolvedRange = resolveCostDateRange(range);
       const eventFrom = resolvedRange?.from
         ? sql`and ${costEvents.occurredAt} >= ${resolvedRange.from.toISOString()}::timestamptz`
@@ -165,7 +166,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         ? sql`and coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.createdAt}) <= ${resolvedRange.to.toISOString()}::timestamptz`
         : sql``;
 
-      const rows = await db.execute<{
+      const rowsQuery = db.execute<{
         budgetMonthlyCents: number;
         eventCount: number;
         estimatedEventCount: number;
@@ -215,6 +216,10 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         cross join pending_runs p
       `);
 
+      const [rows, apiEquivalents] = await Promise.all([
+        rowsQuery,
+        apiEquivalentByAgent(db, companyId, resolvedRange),
+      ]);
       const row = Array.from(rows)[0];
       if (!row) throw notFound("Company not found");
 
@@ -242,14 +247,15 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         spendCentsExact: normalizeCents(row.totalExact),
         budgetCents,
         utilizationPercent: Number(utilization.toFixed(2)),
+        apiEquivalent: sumApiEquivalents(apiEquivalents.values()),
       };
-    },
+    }),
 
     issueTreeSummary: async (
       companyId: string,
       issueId: string,
       options: { excludeRoot?: boolean } = {},
-    ) => {
+    ) => withAccountingReadSnapshot(db, companyId, async (db) => {
       // Callers must resolve and authorize a visible root issue before invoking this.
       // The route does that so zero counts are not mistaken for a missing root.
       const childIssues = alias(issues, "child");
@@ -308,6 +314,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           outputTokens: 0,
           runCount: 0,
           runtimeMs: 0,
+          apiEquivalent: emptyApiEquivalent(),
         };
       }
 
@@ -344,7 +351,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       // Run cost-event aggregation and run-duration aggregation in parallel.
       // They're separate queries because cost_events fan out per-event and
       // joining heartbeat_runs through them would double-count run durations.
-      const [costRowResult, runRowResult] = await Promise.all([
+      const [costRowResult, runRowResult, apiEquivalent] = await Promise.all([
         timePhase("events", () =>
           db
             .select({
@@ -358,6 +365,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
             .where(and(eq(costEvents.companyId, companyId), inUuidArray(costEvents.issueId, treeIds))),
         ),
         timePhase("runs", () => db.execute(runSummarySql)),
+        apiEquivalentForIssues(db, companyId, treeIds),
       ]);
 
       const costRow = costRowResult[0];
@@ -376,8 +384,9 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         outputTokens: Number(costRow?.outputTokens ?? 0),
         runCount: Number(runRow?.runCount ?? 0),
         runtimeMs: Number(runRow?.runtimeMs ?? 0),
+        apiEquivalent,
       };
-    },
+    }),
 
     byUser: async (companyId: string, range?: CostDateRange): Promise<CostByUserReport> => {
       const bounds = resolveCostDateRange(range);
@@ -541,7 +550,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       return { activeUserCount, rows };
     },
 
-    byAgent: async (companyId: string, range?: CostDateRange) => {
+    byAgent: async (companyId: string, range?: CostDateRange) => withAccountingReadSnapshot(db, companyId, async (db) => {
       range = resolveCostDateRange(range);
       const conditions: ReturnType<typeof eq>[] = [eq(costEvents.companyId, companyId)];
       if (range?.from) conditions.push(gte(costEvents.occurredAt, range.from));
@@ -596,7 +605,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
 
       const costCentsExpr = sql<number>`${agg.costCentsNumeric}::double precision`;
 
-      const rows = await db
+      const rowsQuery = db
         .select({
           agentId: agg.agentId,
           agentName: agents.name,
@@ -623,12 +632,16 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         )
         .leftJoin(agents, eq(agg.agentId, agents.id))
         .orderBy(desc(costCentsExpr));
-
+      const [rows, apiEquivalents] = await Promise.all([
+        rowsQuery,
+        apiEquivalentByAgent(db, companyId, range),
+      ]);
       return rows.map(row => {
         const appearance = row.agentId ? resolveAgentAppearance(row.agentAppearance, row.agentId) : null;
-        return { ...row, agentAppearance: appearance, avatarUrl: appearance ? agentAvatarUrl(appearance, 512) : undefined };
+        return { ...row, agentAppearance: appearance, avatarUrl: appearance ? agentAvatarUrl(appearance, 512) : undefined,
+          apiEquivalent: apiEquivalents.get(row.agentId) ?? emptyApiEquivalent() };
       });
-    },
+    }),
 
     byProvider: async (companyId: string, range?: CostDateRange) => {
       range = resolveCostDateRange(range);
@@ -838,7 +851,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       });
     },
 
-    byProject: async (companyId: string, range?: CostDateRange) => {
+    byProject: async (companyId: string, range?: CostDateRange) => withAccountingReadSnapshot(db, companyId, async (db) => {
       const resolvedRange = resolveCostDateRange(range);
       const eventFrom = resolvedRange?.from
         ? sql`and ${costEvents.occurredAt} >= ${resolvedRange.from.toISOString()}::timestamptz`
@@ -849,7 +862,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
 
       const hasLegacyRunsInitPlanGuard = sql`EXISTS (SELECT 1 FROM legacy_run_ids)`;
 
-      const rows = await db.execute<{
+      const rowsQuery = db.execute<{
         projectId: string | null;
         projectName: string | null;
         eventCount: number;
@@ -955,6 +968,10 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         ORDER BY coalesce(sum(pr.cost_cents_numeric), 0)::double precision DESC
       `);
 
+      const [rows, apiEquivalents] = await Promise.all([
+        rowsQuery,
+        apiEquivalentByProject(db, companyId, resolvedRange),
+      ]);
       return Array.from(rows).map((row) => ({
         projectId: row.projectId ?? null,
         projectName: row.projectName ?? null,
@@ -966,7 +983,8 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         inputTokens: Number(row.inputTokens),
         cachedInputTokens: Number(row.cachedInputTokens),
         outputTokens: Number(row.outputTokens),
+        apiEquivalent: apiEquivalents.get(row.projectId ?? null) ?? emptyApiEquivalent(),
       }));
-    },
+    }),
   };
 }
