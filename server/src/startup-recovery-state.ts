@@ -1,19 +1,31 @@
 export type StartupRecoveryPhase = "starting" | "recovering" | "ready" | "draining";
+export type StartupOrphanRecoveryState =
+  | { status: "pending" }
+  | { status: "complete" }
+  | { status: "suppressed"; reason: string };
 
 let phase: StartupRecoveryPhase = "ready";
 let updatedAt = new Date().toISOString();
 let queuedRunPassPending = false;
+let orphanRecovery: StartupOrphanRecoveryState = { status: "complete" };
 
 export function setStartupRecoveryPhase(next: StartupRecoveryPhase): void {
   phase = next;
+  updatedAt = new Date().toISOString();
+  if (next === "starting") orphanRecovery = { status: "pending" };
+}
+
+export function setStartupOrphanRecoveryState(next: StartupOrphanRecoveryState): void {
+  orphanRecovery = next;
   updatedAt = new Date().toISOString();
 }
 
 export function getStartupRecoveryState(): {
   phase: StartupRecoveryPhase;
   updatedAt: string;
+  orphanRecovery: StartupOrphanRecoveryState;
 } {
-  return { phase, updatedAt };
+  return { phase, updatedAt, orphanRecovery };
 }
 
 /** The server reports ready before its first full queued-run dispatch pass
@@ -33,4 +45,5 @@ export function resetStartupRecoveryStateForTests(): void {
   phase = "ready";
   updatedAt = new Date().toISOString();
   queuedRunPassPending = false;
+  orphanRecovery = { status: "complete" };
 }
