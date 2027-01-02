@@ -321,8 +321,10 @@ call to continue. Stop when the finish succeeds. If an operation returns
 `unknown`, stop and reconcile that operation using its returned `requestId`.
 Do not replay an unknown operation.
 
-After a lost response, check the finish ID first. If no finish exists,
-repeat the identical call. A repeat of the short form without a feedback
+After a lost response, check the finish ID first. If operation status returns
+`operation_not_found` for that ID, repeat the identical call, including any
+correction and feedback receipt. A generic error cannot establish that the
+finish is missing. A repeat of the short form without a feedback
 receipt or cursor can also recover the recorded finish after settlement
 when all three operations match. After a definitive report rejection,
 use the separately accepted report flow with a new report ID. Never

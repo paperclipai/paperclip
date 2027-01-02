@@ -3,6 +3,7 @@ import { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { createPublicMcpTransfers } from "../services/public-mcp/file-transfers.js";
 import { externalObjectService } from "../services/external-objects.js";
+import { conflict } from "../errors.js";
 import { issueService } from "../services/issues.js";
 import { issueReferenceService } from "../services/issue-references.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
@@ -34,7 +35,7 @@ import * as dotFeedback from "../services/dot-assignment-follow-up.js";
 import { createQueuedCommentQueue } from "../modules/wake-queue/index.js";
 import { grokOperationRequestId } from "../modules/external-agents/grok-wake-offer.js";
 import { hasAcknowledgedExternalReplyDecline } from "../modules/external-agents/index.js";
-import { db, externalUrl, fixture, gateway, grokChatReplyInput, grokTestClient, holdGrokOperation, offeredWork, receiveGrokOffer, root, startGrokChatAssignment, startRunnerTestServer, temporary, uploadGrantUrl, useDotRunnerHarness, type DotBroker } from "./helpers/dot-runner-harness.js";
+import { db, externalUrl, fixture, gateway, grokChatReplyInput, grokTestClient, holdGrokOperation, offeredNativeReview, offeredWork, receiveGrokOffer, root, startGrokChatAssignment, startRunnerTestServer, temporary, uploadGrantUrl, useDotRunnerHarness, type DotBroker } from "./helpers/dot-runner-harness.js";
 
 describe("durable Dot Runner integration (part 2)", () => {
   useDotRunnerHarness("paperclip-dot-runner-p2-");
@@ -246,6 +247,106 @@ describe("durable Dot Runner integration (part 2)", () => {
         .where(and(eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, assignment.runId))))
         .toEqual([{ body: "42" }]);
     } finally {
+      held.release();
+      await close();
+    }
+  }, 30_000);
+
+  it.each([["grok_bot", "grok"], ["openai_dot", "dot"], ["claude_duet", "duet"]] as const)(
+    "reports only an authorized missing %s operation through MCP", async (provider, prefix) => {
+      const { f, run, assignment } = await offeredNativeReview(provider);
+      const client = grokTestClient(f);
+      const name = `paperclip_${prefix}_operation_status`;
+      const assignmentId = assignment.id, requestId = randomUUID();
+      const lookup = () => client.send(name, { assignmentId, requestId });
+      try {
+        expect((await lookup().unset("Authorization")).status).toBe(401);
+        const denied = await client.send(name, { assignmentId: randomUUID(), requestId });
+        expect(denied.body.result.isError).toBe(true);
+        expect(denied.body.result).not.toHaveProperty("structuredContent");
+        const unrelated = vi.spyOn(f.broker, "operationStatus").mockRejectedValueOnce(conflict("Operation does not exist."));
+        try {
+          const ambiguous = (await lookup()).body.result;
+          expect(ambiguous).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("could not confirm") }] });
+          expect(ambiguous).not.toHaveProperty("structuredContent");
+        } finally {
+          unrelated.mockRestore();
+        }
+        const missing = (await lookup()).body.result;
+        expect(missing).toMatchObject({
+          isError: true,
+          structuredContent: { outcome: "rejected", code: "operation_not_found", message: expect.stringContaining("Operation does not exist.") },
+        });
+        expect(JSON.parse(missing.content[0].text)).toEqual(missing.structuredContent);
+        expect(missing.structuredContent.message).toContain("same IDs and arguments");
+        const unknown = randomUUID();
+        await db.insert(dotRunnerOperations).values({
+          companyId: f.company.id, assignmentId, requestId: unknown, status: "unknown", command: {}, digest: "test",
+        });
+        expect(await client(name, { assignmentId, requestId: unknown })).toEqual({ status: "unknown", requestId: unknown });
+        await db.update(nativeRunFinalizations).set({
+          recoveryState: "awaiting_runner_reattach", leaseExpiresAt: new Date(Date.now() - 100),
+          recoveryHistory: [{ disposition: "restart_suspended", at: new Date().toISOString() }],
+        }).where(eq(nativeRunFinalizations.runId, run.id));
+        expect(await client(name, { assignmentId, requestId })).toMatchObject({ status: "pending", phase: "reconnecting" });
+        await db.update(heartbeatRuns).set({ resultJson: {
+          executionCancellation: { state: "requested", requestedAt: new Date().toISOString() },
+        } }).where(eq(heartbeatRuns.id, run.id));
+        const stopped = (await lookup()).body.result;
+        expect(stopped).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("execution authority") }] });
+        expect(stopped).not.toHaveProperty("structuredContent");
+        expect(await db.select({ requestId: dotRunnerOperations.requestId }).from(dotRunnerOperations)
+          .where(eq(dotRunnerOperations.assignmentId, assignmentId))).toEqual([{ requestId: unknown }]);
+      } finally {
+        await f.events.stop();
+      }
+    },
+  );
+
+  it("recovers a lost pending corrected Grok reply using only the advertised IDs", async () => {
+    let reportId = "";
+    const held = holdGrokOperation(() => reportId);
+    const { f, heartbeat, issueId, assignment, call, work, close } =
+      await startGrokChatAssignment("What is 17 plus 25?", { includeAssignment: "default", accept: false, install: held.install });
+    try {
+      const issue = (await issueService(db).getById(issueId))!;
+      const correction = "Use 17 plus 26 instead.";
+      await issueService(db).addComment(issueId, correction, { userId: f.userId }, { clientRequestId: randomUUID() });
+      await deliverConversationComments(db, issue, heartbeat.wakeup);
+      const { assignmentId, requestId } = work.replyCall;
+      const reply = (summary: string, feedbackReceipt?: string) => ({
+        ...work.replyCall, arguments: { ...work.replyCall.arguments, summary, feedbackReceipt },
+      });
+      const feedback = await call("paperclip_grok_tool", reply("42"));
+      expect(feedback).toMatchObject({ status: "feedback_required", feedbackReceipt: expect.any(String), comments: [{ body: correction }] });
+      const corrected = reply("43", feedback.feedbackReceipt);
+      reportId = grokOperationRequestId(`${assignmentId}:${requestId}`, "report");
+      const [lost] = await Promise.all([
+        call.send("paperclip_grok_tool", corrected).set("X-Test-Drop-Response", "1")
+          .then(() => null, (error: NodeJS.ErrnoException) => error.code),
+        held.waitForForward().then(() => held.setDisconnected(true)),
+      ]);
+      expect(lost).toBe("ECONNRESET");
+      const missing = await call.send("paperclip_grok_operation_status", { assignmentId, requestId });
+      expect(missing.body.result).toMatchObject({ isError: true, structuredContent: { code: "operation_not_found" } });
+      const pending = await call("paperclip_grok_tool", corrected);
+      expect(pending).toMatchObject({ phase: "report", status: "pending", assignmentId, requestId: reportId });
+      held.setDisconnected(false);
+      const poll = () => call("paperclip_grok_operation_status", { assignmentId, requestId: pending.requestId });
+      expect(["reserved", "admitted"]).toContain((await poll()).status);
+      held.release();
+      await vi.waitFor(async () => expect(await poll()).toMatchObject({
+        status: "completed", isError: false, result: { accepted: true },
+      }), { timeout: 5_000 });
+      expect(await call("paperclip_grok_tool", corrected)).toMatchObject({ phase: "finish", status: "completed" });
+      await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
+      expect(await heartbeat.getRun(assignment.runId)).toMatchObject({ status: "succeeded" });
+      expect(await db.select({ id: dotRunnerOperations.requestId }).from(dotRunnerOperations)
+        .where(eq(dotRunnerOperations.assignmentId, assignmentId))).toHaveLength(3);
+      expect(await db.select({ body: issueComments.body }).from(issueComments)
+        .where(and(eq(issueComments.issueId, issueId), eq(issueComments.authorAgentId, f.agent.id)))).toEqual([{ body: "43" }]);
+    } finally {
+      held.setDisconnected(false);
       held.release();
       await close();
     }
