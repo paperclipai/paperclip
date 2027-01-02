@@ -8249,4 +8249,90 @@ describe("host-tool callback orphaned by a server restart", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("replaces unpaired UTF-16 surrogates in queued semantic_tool.result commands and pre-upgrade checkpoints before wire delivery", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-surrogate-prp-"));
+    const core = new DurablePrpControlPlane({
+      stateDirectory: root,
+      identity,
+      expectedRunnerVersion,
+      expectedRunnerDigest,
+    });
+    try {
+      await core.start();
+      const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+      const queued = core.queueCommand(
+        "semantic_tool.result",
+        {
+          callId: "call-surrogate-1",
+          operationId: "run_paperclip_script",
+          result: {
+            slicedLow: "\udee1tail",
+            slicedHigh: "head\ud83d",
+            validEmoji: "🚀",
+            literalEscape: "\\udee1",
+          },
+          isError: false,
+        },
+        "cmd_surrogate_1",
+        true,
+      );
+      expect(queued.payload.result).toEqual({
+        slicedLow: "\ufffdtail",
+        slicedHigh: "head\ufffd",
+        validEmoji: "🚀",
+        literalEscape: "\\udee1",
+      });
+
+      const delivered1 = await receiveSecure(client);
+      expect(delivered1?.kind).toBe("command");
+      expect(JSON.stringify(delivered1)).not.toMatch(/(?<!\\)(?:\\\\)*\\ud[89a-f][0-9a-f]{2}/i);
+      const wireCmd1 = delivered1!.payload as { commandId: string; payload: { result: unknown } };
+      expect(wireCmd1.commandId).toBe("cmd_surrogate_1");
+
+      sendSecure(client, {
+        protocol: "paperclip.runner",
+        version: 1,
+        kind: "command_result",
+        payload: {
+          commandId: "cmd_surrogate_1",
+          commandType: "semantic_tool.result",
+          controllerSeq: queued.controllerSeq,
+          status: "completed",
+          result: { ok: true },
+        },
+      });
+      await vi.waitFor(() => expect(core.commandOutcome("cmd_surrogate_1")?.status).toBe("completed"));
+
+      // Simulate a pre-upgrade checkpoint command that still has an unpaired
+      // surrogate stored on disk before this fix rolled out, then reconnect so
+      // the control plane replays it over the encrypted wire.
+      const legacy = core.queueCommand(
+        "semantic_tool.result",
+        {
+          callId: "call-surrogate-legacy",
+          operationId: "run_paperclip_script",
+          result: { text: "placeholder" },
+          isError: false,
+        },
+        "cmd_surrogate_legacy",
+        false,
+      );
+      (legacy.payload.result as { text: string }).text = "\udee1legacy\ud83d";
+      // Re-trigger delivery of the existing pending command (without recreating it)
+      // to exercise AuthorityConnection.sendJson sanitization of pre-upgrade state.
+      core.queueCommand("semantic_tool.result", legacy.payload, "cmd_surrogate_legacy", true);
+
+      const delivered2 = await receiveSecure(client);
+      expect(delivered2?.kind).toBe("command");
+      expect(JSON.stringify(delivered2)).not.toMatch(/(?<!\\)(?:\\\\)*\\ud[89a-f][0-9a-f]{2}/i);
+      const wireCmd2 = delivered2!.payload as { commandId: string; payload: { result: { text: string } } };
+      expect(wireCmd2.commandId).toBe("cmd_surrogate_legacy");
+      expect(wireCmd2.payload.result.text).toBe("\ufffdlegacy\ufffd");
+      client.socket.destroy();
+    } finally {
+      await core.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

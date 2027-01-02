@@ -866,7 +866,7 @@ export async function executePaperclipScript(
       }
       if (frame.type === "return") {
         const { logs, logsTruncated } = capLogs(frame.logs, frame.logsTruncated);
-        const envelope: ScriptExecutionEnvelope = {
+        const rawEnvelope: ScriptExecutionEnvelope = {
           result: frame.result === undefined ? null : frame.result,
           logs,
           logsTruncated,
@@ -875,6 +875,7 @@ export async function executePaperclipScript(
             durationMs: Math.max(0, Date.now() - startedAt),
           },
         };
+        const envelope = sanitizeScriptJsonValue(rawEnvelope);
         const serializedBytes = Buffer.byteLength(JSON.stringify(envelope) ?? "", "utf8");
         if (serializedBytes > RUNNER_TOOL_RESULT_MAX_BYTES) {
           fail(
@@ -975,4 +976,17 @@ export async function executePaperclipScript(
       persistent: allowPersistent,
     });
   });
+}
+
+function sanitizeScriptJsonValue<T>(value: T): T {
+  const json = JSON.stringify(value);
+  if (json === undefined || !/(?<!\\)(?:\\\\)*\\u(?:0000|d[89a-f][0-9a-f]{2})/i.test(json)) {
+    return value;
+  }
+  return JSON.parse(
+    json.replace(
+      /(?<!\\)((?:\\\\)*)\\u(0000|d[89a-f][0-9a-f]{2})/gi,
+      (_match, backslashes: string, code: string) => `${backslashes}${code === "0000" ? "" : "\\ufffd"}`,
+    ),
+  ) as T;
 }

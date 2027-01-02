@@ -2589,6 +2589,16 @@ function secureAad(
   );
 }
 
+function sanitizeUnpairedSurrogatesJsonValue<T>(value: T): T {
+  const json = JSON.stringify(value);
+  if (json === undefined || !/(?<!\\)(?:\\\\)*\\ud[89a-f][0-9a-f]{2}/i.test(json)) {
+    return value;
+  }
+  return JSON.parse(
+    json.replace(/(?<!\\)((?:\\\\)*)\\ud[89a-f][0-9a-f]{2}/gi, "$1\\ufffd"),
+  ) as T;
+}
+
 function encryptSecureJson(
   channel: SecureChannel,
   value: unknown,
@@ -3306,10 +3316,11 @@ class AuthorityConnection {
 
   sendJson(value: unknown): void {
     if (this.#closed) return;
+    const safeValue = sanitizeUnpairedSurrogatesJsonValue(value);
     this.wire.sendJson(
       this.secureChannel === null
-        ? value
-        : encryptSecureJson(this.secureChannel, value),
+        ? safeValue
+        : encryptSecureJson(this.secureChannel, safeValue),
     );
   }
 
@@ -5369,7 +5380,9 @@ export class DurablePrpControlPlane {
       issuedAt: new Date().toISOString(),
       // The journal owns its copy: checkpoints reuse a command's JSON while
       // its fields keep the same values, so a caller must not edit it later.
-      payload: structuredClone(payload),
+      // Replace unpaired UTF-16 surrogates so Rust serde_json on runnerd never
+      // rejects a delivered command frame and loops reconnecting.
+      payload: sanitizeUnpairedSurrogatesJsonValue(structuredClone(payload)),
       status: "pending",
       result: null,
     };
