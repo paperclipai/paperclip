@@ -3,7 +3,7 @@ import type { McpClientMirrorReceipt } from "./client-mirror-contract.js";
 import type { McpDiscovery } from "./discovery.js";
 import { createHash } from "node:crypto";
 import { PUBLIC_MCP_SCOPES, DOT_RUNNER_MCP_SCOPES } from "@paperclipai/shared";
-import { and, asc, eq, gt, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
 import {
   agents, authUsers, companies, companyMemberships, dotAgentBindings,
   mcpOauthGrants, mcpOauthTokens, type Db,
@@ -211,7 +211,7 @@ export async function prepareIdleMcpBrokerIdentitySnapshot(
   const companyRows = await db
     .selectDistinct({ companyId: mcpOauthGrants.companyId })
     .from(mcpOauthGrants)
-    .innerJoin(companies, and(eq(companies.id, mcpOauthGrants.companyId), sql`${companies.status} <> 'archived'`))
+    .innerJoin(companies, and(eq(companies.id, mcpOauthGrants.companyId), notInArray(companies.status, ["archived", "deleting"])))
     .where(and(isNull(mcpOauthGrants.revokedAt), isNotNull(mcpOauthGrants.revocationIndexReceipt)))
     .orderBy(asc(mcpOauthGrants.companyId))
     .limit(1001);
@@ -254,7 +254,7 @@ export async function readIdleMcpWakeProof(tx: Pick<Db, "select">, input: IdleMc
     agentStatus: agents.status, membershipRole: companyMemberships.membershipRole,
   }).from(mcpOauthTokens)
     .innerJoin(mcpOauthGrants, and(eq(mcpOauthGrants.id, mcpOauthTokens.grantId), isNull(mcpOauthGrants.revokedAt)))
-    .innerJoin(companies, and(eq(companies.id, mcpOauthGrants.companyId), sql`${companies.status} <> 'archived'`))
+    .innerJoin(companies, and(eq(companies.id, mcpOauthGrants.companyId), notInArray(companies.status, ["archived", "deleting"])))
     .innerJoin(authUsers, eq(authUsers.id, mcpOauthGrants.userId))
     .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, mcpOauthGrants.companyId),
       eq(companyMemberships.principalId, mcpOauthGrants.userId), eq(companyMemberships.principalType, "user"), eq(companyMemberships.status, "active")))
@@ -276,7 +276,7 @@ export async function readIdleMcpWakeProof(tx: Pick<Db, "select">, input: IdleMc
     dotChallengeHash: dotAgentBindings.challengeHash, agentStatus: agents.status,
     membershipRole: companyMemberships.membershipRole,
   }).from(mcpOauthGrants)
-    .innerJoin(companies, and(eq(companies.id, mcpOauthGrants.companyId), sql`${companies.status} <> 'archived'`))
+    .innerJoin(companies, and(eq(companies.id, mcpOauthGrants.companyId), notInArray(companies.status, ["archived", "deleting"])))
     .innerJoin(authUsers, eq(authUsers.id, mcpOauthGrants.userId))
     .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, mcpOauthGrants.companyId),
       eq(companyMemberships.principalId, mcpOauthGrants.userId), eq(companyMemberships.principalType, "user"), eq(companyMemberships.status, "active")))

@@ -1077,7 +1077,7 @@ describe.skipIf(!external)("Photon normal configuration and retained receiver au
     // authenticated no-effect/ACK progress; this controlled status is not queue proof.
     c.finishRetirement();
     await expect(deleteCompany(db, f.companyId)).rejects.toThrow("Complete termination");
-    expect(await db.select().from(companies).where(eq(companies.id, f.companyId))).toHaveLength(1);
+    expect(await db.select().from(companies).where(eq(companies.id, f.companyId))).toMatchObject([{ status: "deleting" }]);
     expect((await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]?.lifecycleState).toBe("terminating");
     holdHost = false;
     await createAgentLifecycle(db).retry(f.agentId);

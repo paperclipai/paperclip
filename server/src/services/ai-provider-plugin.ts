@@ -1,4 +1,4 @@
-import { and, eq, inArray, ne, or } from "drizzle-orm";
+import { and, eq, inArray, ne, notInArray, or } from "drizzle-orm";
 import {
   companies,
   connectionGrantMembers,
@@ -461,7 +461,7 @@ export function aiProviderPluginService(
     const activeCompanies = await db
       .select({ id: companies.id })
       .from(companies)
-      .where(ne(companies.status, "archived"));
+      .where(notInArray(companies.status, ["archived", "deleting"]));
     for (const company of activeCompanies) {
       try {
         await ensureManagedConnection(company.id, plugin.pluginKey, descriptor, catalogState);

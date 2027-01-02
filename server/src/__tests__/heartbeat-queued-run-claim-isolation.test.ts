@@ -1,5 +1,9 @@
+import { createChatMilestoneFixtures } from "./helpers/chat-milestone-fixtures.js";
+import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
+import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import { randomUUID } from "node:crypto";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
@@ -182,6 +186,55 @@ describeEmbeddedPostgres("heartbeat queued-run claim isolation", () => {
       .from(heartbeatRuns)
       .where(sql`${heartbeatRuns.id} = ${runId}`)
       .then((rows) => rows[0] ?? null);
+  }
+
+  it("waits for the company before locking the issue during an automatic claim", async () => {
+    const fixtures = createChatMilestoneFixtures(db);
+    const f = await fixtures.create();
+    try {
+      await checkClaimLockOrder(f);
+    } finally {
+      await fixtures.cleanup();
+    }
+  });
+
+  async function checkClaimLockOrder(f: Awaited<ReturnType<ReturnType<typeof createChatMilestoneFixtures>["create"]>>) {
+    const [before] = await db.insert(heartbeatRuns).values({
+      id: randomUUID(), companyId: f.companyId, agentId: f.agentId, responsibleUserId: f.userId,
+      status: "queued", runtimeMode: "legacy", invocationSource: "automation",
+      contextSnapshot: { issueId: f.issueId, source: "chat:slack", endpointId: f.endpointId, wakeCommentId: f.commentId },
+    }).returning();
+    const dependencies = createHeartbeatQueueTestDependencies(db);
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    dependencies.getAgent.mockResolvedValue(agent);
+    dependencies.instanceSettings.getExperimental.mockImplementation(() => instanceSettingsService(db).getExperimental());
+    const service = createHeartbeatQueue(db, dependencies);
+    let release!: () => void;
+    let locked!: (pid: number) => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const ready = new Promise<number>(resolve => { locked = resolve; });
+    const holder = db.transaction(async tx => {
+      await tx.select().from(companies).where(eq(companies.id, f.companyId)).for("no key update");
+      const [row] = await tx.execute(sql`select pg_backend_pid() as pid`);
+      locked(Number(row.pid));
+      await gate;
+      await tx.select().from(issues).where(eq(issues.id, f.issueId)).for("update", { noWait: true });
+    });
+    const pid = await ready;
+    const claim = service.withChatControlRecoveryGate(before, "claim", async () => null);
+    try {
+      await vi.waitFor(async () => {
+        const [row] = await db.execute(sql`select count(*)::int as count from pg_stat_activity
+          where ${pid} = any(pg_blocking_pids(pid))`);
+        expect(Number(row.count)).toBeGreaterThan(0);
+      }, { timeout: 5_000, interval: 10 });
+      release();
+      await expect(holder).resolves.toBeUndefined();
+      await expect(claim).resolves.toBeNull();
+    } finally {
+      release();
+      await Promise.allSettled([holder, claim]);
+    }
   }
 
   it("cancels a queued run whose claim is rejected instead of failing recovery", async () => {

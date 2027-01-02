@@ -29,13 +29,17 @@ export function resolveArchivedCompanyBounce(params: {
   companies: BounceCandidateCompany[];
 }): BounceCandidateCompany | null {
   const { matchedCompany, selectedCompanyId, companies } = params;
-  if (!matchedCompany || matchedCompany.status !== "archived") return null;
+  if (!matchedCompany || isCompanyAvailable(matchedCompany)) return null;
   if (selectedCompanyId === matchedCompany.id) return null;
 
   const selectedActive = companies.find(
-    (company) => company.id === selectedCompanyId && company.status !== "archived",
+    (company) => company.id === selectedCompanyId && isCompanyAvailable(company),
   );
-  return selectedActive ?? companies.find((company) => company.status !== "archived") ?? null;
+  return selectedActive ?? companies.find((company) => isCompanyAvailable(company)) ?? null;
+}
+
+export function isCompanyAvailable(company: { status: string }) {
+  return company.status !== "archived" && company.status !== "deleting";
 }
 
 export type CompanyArchiveDeparture =
@@ -63,7 +67,7 @@ export function resolveCompanyArchiveDeparture(params: {
 }): CompanyArchiveDeparture {
   const { archivedCompanyId, companies, cloudPortfolioUrl } = params;
   const nextCompany = companies.find(
-    (company) => company.id !== archivedCompanyId && company.status !== "archived",
+    (company) => company.id !== archivedCompanyId && isCompanyAvailable(company),
   );
   if (nextCompany) return { kind: "company", company: nextCompany };
   if (cloudPortfolioUrl) return { kind: "cloud_portfolio", url: cloudPortfolioUrl };

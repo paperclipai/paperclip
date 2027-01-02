@@ -132,6 +132,7 @@ restore a company, `PATCH` its `status` to `active`. The same roles apply.
 
 ```
 DELETE /api/companies/{companyId}
+DELETE /api/companies/{companyId}?deleteFiles=true
 ```
 
 Permanently deletes a company and its data. This cannot be undone.
@@ -140,6 +141,22 @@ Requires the company `owner` role (`403` for other roles). The local board and
 instance administrators can also delete a company they can access. Agents cannot
 delete a company. If the server sets `PAPERCLIP_ENABLE_COMPANY_DELETION=false`,
 the request returns `403` with the code `company_deletion_disabled`.
+
+Managed local files are kept by default. To also
+remove Paperclip-managed local files, archive the company and allow its runs to
+finish before requesting cleanup. A company that fails these checks returns
+`409 Conflict` before agent termination begins.
+
+Once irreversible cleanup starts, the organization has status `deleting`.
+If cleanup or the final database transaction fails, the API returns
+`409 Conflict` with code `company_deletion_pending`. Keep the organization
+offline and retry this endpoint with the intended `deleteFiles` option to
+finish deletion. A status update or Emergency Resume cannot reopen it.
+
+A successful deletion returns `ok: true` with `fileCleanup` set to
+`not_requested`, `succeeded`, or `failed`. If activity is detected during
+agent termination and cannot be safely drained, Paperclip keeps the files and
+reports `failed` after deleting the company.
 
 ## Company Emergency STOP
 

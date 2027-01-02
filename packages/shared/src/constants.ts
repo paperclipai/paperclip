@@ -1,4 +1,4 @@
-export const COMPANY_STATUSES = ["active", "paused", "archived"] as const;
+export const COMPANY_STATUSES = ["active", "paused", "archived", "deleting"] as const;
 /**
  * IDs per `/issues/summaries` request. Large enough that a typical recent-task
  * list is one request; callers split longer lists into parallel chunks.

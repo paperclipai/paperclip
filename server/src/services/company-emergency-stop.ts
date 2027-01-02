@@ -11,6 +11,7 @@ import {
 } from "@paperclipai/db";
 import type { CompanyStatus, CompanyStopStatus, PauseReason } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
+import { assertCompanyDeletionNotPending } from "./company-deletion.js";
 import { finishRunTrace } from "../task-run-trace.js";
 import { logger } from "../middleware/logger.js";
 import { fenceActiveCompanyAgentStopsInTransaction } from "./agent-lifecycle.js";
@@ -221,6 +222,7 @@ export async function emergencyStopCompany(
       .where(eq(companies.id, companyId))
       .for("update");
     if (!existing) throw notFound("Company not found");
+    assertCompanyDeletionNotPending(existing.status);
     if (input.refuseIfArchived && existing.status === "archived") {
       throw conflict("This organization was archived. Reload and try again.", { code: "company_archived" });
     }
@@ -462,6 +464,7 @@ export async function emergencyResumeCompany(
       .where(eq(companies.id, companyId))
       .for("update");
     if (!existing) throw notFound("Company not found");
+    assertCompanyDeletionNotPending(existing.status);
     if (existing.status === "archived") {
       throw unprocessable("Archived companies cannot be resumed via Emergency Resume; use the normal company unarchive flow.");
     }

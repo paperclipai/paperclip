@@ -129,6 +129,7 @@ export async function retainCompanyStorageBackendForDeletion(
   tx: Db,
   companyId: string,
   presealedByVersion?: Record<string, CompanyStorageDeletionSecretMaterial> | null,
+  options: { validateOnly?: boolean } = {},
 ): Promise<void> {
   const [row] = await tx
     .select()
@@ -187,6 +188,8 @@ export async function retainCompanyStorageBackendForDeletion(
       materials[secretId] = presealed;
     }
   }
+
+  if (options.validateOnly) return;
 
   const now = new Date();
   await tx

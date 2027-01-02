@@ -775,9 +775,13 @@ export function composeRunLogStore(local: RunLogStore, external: RunLogStore | n
 
 let cachedStore: RunLogStore | null = null;
 
+export function resolveRunLogBasePath() {
+  return process.env.RUN_LOG_BASE_PATH ?? path.resolve(resolvePaperclipInstanceRoot(), "data", "run-logs");
+}
+
 export function getRunLogStore() {
   if (cachedStore) return cachedStore;
-  const basePath = process.env.RUN_LOG_BASE_PATH ?? path.resolve(resolvePaperclipInstanceRoot(), "data", "run-logs");
+  const basePath = resolveRunLogBasePath();
   const resolveCompanyBackend = async (companyId: string) => {
     const storage = getStorageService();
     return isCompanyStorageRouter(storage)

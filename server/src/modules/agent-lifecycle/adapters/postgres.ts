@@ -155,7 +155,7 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
     for (const policy of policies) if (await effects.policyBlocks(tx, policy)) budgetBlocked = true;
     holds = holds.filter(hold => hold !== "budget" && hold !== "company_archived" && hold !== "company_paused");
     if (budgetBlocked) holds.push("budget");
-    if (company.status === "archived") holds.push("company_archived");
+    if (company.status === "archived" || company.status === "deleting") holds.push("company_archived");
     if (company.status === "paused") holds.push("company_paused");
   }
   if (command === "pause") holds = [...new Set([...holds, reason])];
@@ -235,7 +235,7 @@ export async function applyAgentPolicyHoldsInTransaction(tx: Db, effects: Lifecy
   if (patch.companyStatus !== undefined) {
     holds = holds.filter(hold => hold !== "company_paused" && hold !== "company_archived");
     if (patch.companyStatus === "paused") holds.push("company_paused");
-    if (patch.companyStatus === "archived") holds.push("company_archived");
+    if (patch.companyStatus === "archived" || patch.companyStatus === "deleting") holds.push("company_archived");
   }
   return changeLockedAgent(tx, effects, agent, "reconcile", {}, holds, patch.restartPause);
 }

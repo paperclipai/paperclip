@@ -1530,12 +1530,15 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     if (options?.companyDeletionDisabled) {
       throw forbidden("Organization deletion is turned off on this server.", { code: "company_deletion_disabled" });
     }
-    const company = await svc.remove(companyId, req.actor.type === "board" ? req.actor.userId : undefined);
+    const company = await svc.remove(companyId, {
+      actorUserId: req.actor.type === "board" ? req.actor.userId : undefined,
+      deleteFiles: parseBooleanQuery(req.query.deleteFiles),
+    });
     if (!company) {
       res.status(404).json({ error: "Company not found" });
       return;
     }
-    res.json({ ok: true });
+    res.json({ ok: true, fileCleanup: company.fileCleanup });
   });
 
   return router;

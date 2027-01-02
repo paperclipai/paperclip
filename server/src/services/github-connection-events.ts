@@ -290,7 +290,7 @@ export function githubConnectionEventService(
         eq(connectionGrants.status, "active"),
         eq(toolConnections.status, "active"),
         eq(toolConnections.enabled, true),
-        sql`exists (select 1 from companies where id = ${connectionGrants.companyId} and status <> 'archived')`,
+        sql`exists (select 1 from companies where id = ${connectionGrants.companyId} and status not in ('archived', 'deleting'))`,
       ));
     return githubConnectionEventBindings(rows);
   }
@@ -608,13 +608,13 @@ export function githubConnectionEventService(
             eq(chatEndpoints.provider, "github"),
             sql`${chatEndpoints.setup}->'github'->>'cloudRegistrationId' is not null`,
             sql`${chatEndpoints.status} not in ('archived', 'disabled')`,
-            sql`exists (select 1 from companies where id = ${chatEndpoints.companyId} and status <> 'archived')`,
+            sql`exists (select 1 from companies where id = ${chatEndpoints.companyId} and status not in ('archived', 'deleting'))`,
           ));
           const allSlackBots = await db.select().from(chatEndpoints).where(and(
             eq(chatEndpoints.provider, "slack"),
             sql`${chatEndpoints.setup}->'slackCloudEvents' is not null`,
             sql`${chatEndpoints.status} in ('active','verifying','attention')`,
-            sql`exists (select 1 from companies where id = ${chatEndpoints.companyId} and status <> 'archived')`,
+            sql`exists (select 1 from companies where id = ${chatEndpoints.companyId} and status not in ('archived', 'deleting'))`,
           ));
           return { allBindings, allGithubBots, allSlackBots };
         })();

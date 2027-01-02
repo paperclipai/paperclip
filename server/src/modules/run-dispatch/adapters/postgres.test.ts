@@ -1820,6 +1820,23 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
       expect(row?.status).toBe("queued");
     });
 
+    it("leaves due retries parked while company deletion is pending", async () => {
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const issueId = randomUUID();
+      const runId = randomUUID();
+      const now = new Date();
+      await seedIssue({ companyId, issueId, status: "in_progress", assigneeAgentId: agentId });
+      await seedScheduledRetryRun({ runId, companyId, agentId, issueId, now });
+      await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+      await db.update(companies).set({ status: "deleting" }).where(eq(companies.id, companyId));
+
+      const outcome = await createPostgresRunDispatchAdapter(db).promoteOrCancelDueRetry({ runId, companyId, now });
+
+      expect(outcome.outcome).toBe("not_promoted");
+      const [row] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(row?.status).toBe("scheduled_retry");
+    });
+
     it("cancels a due retry a pause hold blocks", async () => {
       const { companyId, agentId } = await seedCompanyAndAgent();
       const issueId = randomUUID();

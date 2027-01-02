@@ -30,6 +30,7 @@ const COMPANIES_LIST_PATH = "/companies?scope=accessible";
 const COMPANIES_DIRECTORY_PATH = "/companies";
 
 export type CompanyStats = Record<string, { agentCount: number; issueCount: number }>;
+export type FileCleanupStatus = "not_requested" | "succeeded" | "failed";
 
 /**
  * Import fields for a zip package upload: everything the JSON request carries
@@ -126,7 +127,10 @@ export const companiesApi = {
   emergencyResume: (companyId: string, reason?: string | null) =>
     api.post<CompanyStopStatus>(`/companies/${companyId}/emergency-resume`, { reason: reason ?? null }),
   archive: (companyId: string) => api.post<Company>(`/companies/${companyId}/archive`, {}),
-  remove: (companyId: string) => api.delete<{ ok: true }>(`/companies/${companyId}`),
+  remove: (companyId: string, options: { deleteFiles?: boolean } = {}) =>
+    api.delete<{ ok: true; fileCleanup: FileCleanupStatus }>(
+      `/companies/${companyId}${options.deleteFiles ? "?deleteFiles=true" : ""}`,
+    ),
   exportBundle: (
     companyId: string,
     data: CompanyPortabilityExportRequest,
