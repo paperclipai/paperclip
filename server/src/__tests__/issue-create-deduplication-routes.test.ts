@@ -210,6 +210,62 @@ describeEmbeddedPostgres("issue create deduplication routes", () => {
     });
   });
 
+  it("logs an activity entry when a create is folded via recent_open_title", async () => {
+    const companyId = await seedCompany();
+    const parent = await seedParent(companyId);
+    const app = createApp();
+
+    const first = await request(app)
+      .post(`/api/companies/${companyId}/issues`)
+      .send({ parentId: parent.id, title: "Non profit" })
+      .expect(201);
+    await request(app)
+      .post(`/api/companies/${companyId}/issues`)
+      .send({ parentId: parent.id, title: "Non profit" })
+      .expect(200);
+
+    const rows = await db
+      .select()
+      .from(activityLog)
+      .where(eq(activityLog.action, "issue.create_deduplicated"));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      companyId,
+      entityType: "issue",
+      entityId: first.body.id,
+    });
+    expect(rows[0].details).toMatchObject({
+      requestedTitle: "Non profit",
+      reason: "recent_open_title",
+    });
+  });
+
+  it.each(["blocked", "in_review"] as const)(
+    "does not fold recent_open_title dedup onto a %s issue — those can sit open for days and would silently swallow the new create",
+    async (heldStatus) => {
+      const companyId = await seedCompany();
+      const parent = await seedParent(companyId);
+      const app = createApp();
+      const heldIssueId = randomUUID();
+      await db.insert(issues).values({
+        id: heldIssueId,
+        companyId,
+        parentId: parent.id,
+        title: "Non profit",
+        status: heldStatus,
+        priority: "medium",
+      });
+
+      const created = await request(app)
+        .post(`/api/companies/${companyId}/issues`)
+        .send({ parentId: parent.id, title: "Non profit" })
+        .expect(201);
+
+      expect(created.body.id).not.toBe(heldIssueId);
+      expect(await db.select().from(issues).where(eq(issues.parentId, parent.id))).toHaveLength(2);
+    },
+  );
+
   it("serializes keyed and title-only creates for the same issue", async () => {
     const companyId = await seedCompany();
     const parent = await seedParent(companyId);
