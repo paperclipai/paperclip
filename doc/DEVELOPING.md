@@ -533,6 +533,19 @@ lock, and the Runner crate's absolute-path dependency records would make one
 worktree's freshness check read another's files. The preflight disables the cache
 when `CARGO_TARGET_DIR` is set.
 
+If a Windows checkout reports a hand-edited Antigravity catalog or a stale
+provider failure or skill frontmatter contract, check the line endings first.
+
+```sh
+git ls-files --eol -- packages/shared/src/antigravity-models.generated.ts packages/shared/src/provider-failure.generated.ts
+git ls-files --eol -- packages/shared/src/frontmatter.ts packages/paperclip-runner/src/mock-core/skill-frontmatter.generated.ts
+```
+
+After a `.gitattributes` update, an existing file can still show `i/lf` and
+`w/crlf` with a clean Git diff. If it has `eol=lf`, save the file with LF in
+your editor, preserving any edits. Confirm `w/lf` and rerun the check before
+regenerating anything.
+
 ### Grok Bot integration checks
 
 After full worktree preflight, run `node scripts/test-grok-bot.mjs` for the local

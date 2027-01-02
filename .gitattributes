@@ -1,1 +1,6 @@
 patches/*.patch whitespace=-space-before-tab
+
+packages/paperclip-runner/src/mock-core/skill-frontmatter.generated.ts text eol=lf
+packages/shared/src/antigravity-models.generated.ts text eol=lf
+packages/shared/src/provider-failure.generated.ts text eol=lf
+packages/shared/src/frontmatter.ts text eol=lf
