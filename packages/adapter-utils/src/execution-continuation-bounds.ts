@@ -35,6 +35,18 @@ type RecoveryOutcome = NonNullable<ExecutionContinuationEnvelope["recoveryOutcom
 
 export type ContinuationPromptOmissions = NonNullable<ExecutionContinuationEnvelope["coverage"]["omitted"]>;
 
+/**
+ * How the agent reading a bounded history can retrieve what was omitted.
+ * Runner turns expose the get_task_context / get_task_history tools; legacy
+ * adapters (for example pi-local) start the agent with file and shell tools
+ * plus the Paperclip skill, so their prompts must name the REST route instead.
+ */
+export type ContinuationHistoryRetrieval = "runner-tools" | "paperclip-api";
+
+const omittedContentMarker = (retrieval: ContinuationHistoryRetrieval, what: string) => retrieval === "paperclip-api"
+  ? `[content omitted; read the full ${what} through the Paperclip API comments route for this issue]`
+  : `[content omitted; read the full ${what} with get_task_history]`;
+
 // Measure what the runner command carries. The renderer escapes every < and >
 // as a six-character unicode escape (five bytes more, and one more backslash)
 // and fences each block with a backtick run longer than any run inside it. The
@@ -50,18 +62,18 @@ const bytes = (value: unknown) => {
 // One element in a JSON array costs its own bytes plus a separator.
 const elementBytes = (value: unknown) => bytes(value) + 1;
 
-function clipBody(message: Message, maxChars: number): Message {
+function clipBody(message: Message, maxChars: number, retrieval: ContinuationHistoryRetrieval): Message {
   if (message.body.length <= maxChars) return message;
   const head = Math.floor(maxChars * 0.7);
   const tail = maxChars - head;
   return {
     ...message,
-    body: `${message.body.slice(0, head)}\n[content omitted; read the full message with get_task_history]\n${message.body.slice(-tail)}`,
+    body: `${message.body.slice(0, head)}\n${omittedContentMarker(retrieval, "message")}\n${message.body.slice(-tail)}`,
     bodyTruncated: true,
   };
 }
 
-function boundMessages(continuation: ExecutionContinuationEnvelope, maxBytes: number) {
+function boundMessages(continuation: ExecutionContinuationEnvelope, maxBytes: number, retrieval: ContinuationHistoryRetrieval) {
   const all = continuation.messages;
   const objectiveId = continuation.objectiveSource?.kind === "comment" ? continuation.objectiveSource.id : null;
   // Required messages in priority order: the current objective, the newest
@@ -95,18 +107,18 @@ function boundMessages(continuation: ExecutionContinuationEnvelope, maxBytes: nu
     // renderer never falls back to the separate objective field.
     tryKeep(index, [
       ...(id === objectiveId ? [message] : []),
-      clipBody(message, CONTINUATION_PROMPT_MESSAGE_BODY_MAX_CHARS),
-      clipBody(message, REQUIRED_MESSAGE_MIN_BODY_CHARS),
+      clipBody(message, CONTINUATION_PROMPT_MESSAGE_BODY_MAX_CHARS, retrieval),
+      clipBody(message, REQUIRED_MESSAGE_MIN_BODY_CHARS, retrieval),
       ...(id === objectiveId ? [
-        clipBody(message, 500),
-        clipBody(message, 100),
-        { ...message, body: "[content omitted; read the full message with get_task_history]", bodyTruncated: true },
+        clipBody(message, 500, retrieval),
+        clipBody(message, 100, retrieval),
+        { ...message, body: omittedContentMarker(retrieval, "message"), bodyTruncated: true },
       ] : []),
     ]);
   }
   for (let index = all.length - 1; index >= 0; index -= 1) {
     if (kept.has(index)) continue;
-    if (!tryKeep(index, [clipBody(all[index]!, CONTINUATION_PROMPT_MESSAGE_BODY_MAX_CHARS)])) break;
+    if (!tryKeep(index, [clipBody(all[index]!, CONTINUATION_PROMPT_MESSAGE_BODY_MAX_CHARS, retrieval)])) break;
   }
   const messages = [...kept.entries()].sort(([a], [b]) => a - b).map(([, message]) => message);
   return {
@@ -156,10 +168,11 @@ const compactAction = (action: CompletedAction): CompletedAction => ({
 /** Return the continuation that fits the prompt budget, with an exact omission record. */
 export function boundExecutionContinuationForPrompt(
   continuation: ExecutionContinuationEnvelope,
-  options: { maxBytes?: number } = {},
+  options: { maxBytes?: number; historyRetrieval?: ContinuationHistoryRetrieval } = {},
 ): ExecutionContinuationEnvelope {
   // Compact native input can omit history entirely; there is nothing to bound.
   if (!Array.isArray(continuation.messages)) return continuation;
+  const retrieval = options.historyRetrieval ?? "runner-tools";
   // The caller passes what remains of the runner turn after the task text.
   const scale = Math.min(1, Math.max(0, options.maxBytes ?? CONTINUATION_PROMPT_MAX_BYTES) / CONTINUATION_PROMPT_MAX_BYTES);
   const cap = (value: number) => Math.floor(value * scale);
@@ -193,7 +206,7 @@ export function boundExecutionContinuationForPrompt(
   }
   const messages = messagesFit
     ? { messages: continuation.messages, omitted: 0, clipped: 0, oldestIncludedMessageId: continuation.messages[0]?.id ?? null }
-    : boundMessages(continuation, caps.messages);
+    : boundMessages(continuation, caps.messages, retrieval);
   const boundedActions = actionsFit
     ? { items: actions, compacted: 0, dropped: 0 }
     : boundNewestFirst(actions, caps.actions, compactAction);
@@ -217,14 +230,16 @@ export function boundExecutionContinuationForPrompt(
     }));
   const objective = !objectiveFits && typeof continuation.objective === "string"
     ? `${continuation.objective.slice(0, Math.floor(objectiveMaxChars * 0.7))}
-[content omitted; read the full request with get_task_history]
+${omittedContentMarker(retrieval, "request")}
 ${continuation.objective.slice(-Math.ceil(objectiveMaxChars * 0.3))}`
     : continuation.objective;
   // A worst-case summary escapes every character to six bytes.
   const completedWorkMaxChars = Math.max(100, Math.floor(caps.completedWork / 6));
   const completedWork = completedWorkFits || typeof continuation.completedWork !== "string"
     ? continuation.completedWork
-    : `${continuation.completedWork.slice(0, Math.floor(completedWorkMaxChars * 0.7))} [summary shortened; the complete summary is in get_task_context with view=full] ${continuation.completedWork.slice(-Math.ceil(completedWorkMaxChars * 0.3))}`;
+    : `${continuation.completedWork.slice(0, Math.floor(completedWorkMaxChars * 0.7))} ${retrieval === "paperclip-api"
+      ? "[summary shortened]"
+      : "[summary shortened; the complete summary is in get_task_context with view=full]"} ${continuation.completedWork.slice(-Math.ceil(completedWorkMaxChars * 0.3))}`;
   const shownIds = new Set(messages.messages.map((message) => message.id));
   const originCommentIds = (continuation.originCommentIds ?? []).filter((id) => shownIds.has(id)).slice(-CONTINUATION_PROMPT_ORIGIN_IDS_MAX);
   return {
@@ -254,7 +269,10 @@ ${continuation.objective.slice(-Math.ceil(objectiveMaxChars * 0.3))}`
   };
 }
 
-export function continuationPromptOmissionNote(omitted: ContinuationPromptOmissions): string {
+export function continuationPromptOmissionNote(
+  omitted: ContinuationPromptOmissions,
+  retrieval: ContinuationHistoryRetrieval = "runner-tools",
+): string {
   const parts = [
     omitted.messages > 0 ? `${omitted.messages} older messages` : null,
     omitted.clippedMessages > 0 ? `the middle of ${omitted.clippedMessages} long messages` : null,
@@ -265,6 +283,12 @@ export function continuationPromptOmissionNote(omitted: ContinuationPromptOmissi
     (omitted.recoveryOutcomes ?? 0) > 0 ? `the decisions of ${omitted.recoveryOutcomes} older recovery actions` : null,
     (omitted.completedWork ?? 0) > 0 ? "the middle of the completed-work summary" : null,
   ].filter((part): part is string => part !== null);
+  if (retrieval === "paperclip-api") {
+    return `This history is bounded to fit one turn: ${parts.join(", ")} are omitted here. `
+      + "Earlier messages can be read through the Paperclip API: GET /api/issues/{issueId}/comments, with PAPERCLIP_TASK_ID as the issue id (the Paperclip skill has the base URL and auth details). "
+      + "Retrieve only what the current request needs. An omitted answer still applies to its own question; read the thread before acting on that question. "
+      + "An omitted action or result is still completed: do not repeat it.";
+  }
   return `This history is bounded to fit one turn: ${parts.join(", ")} are omitted here. `
     + "Earlier messages can be read with get_task_history (limit up to 200). The complete continuation, including every completed action, interaction, human answer and recovery decision with its recorded result, "
     + "is the executionContinuation field of get_task_context with view=full; read it in pages until nextOffset is null. "
