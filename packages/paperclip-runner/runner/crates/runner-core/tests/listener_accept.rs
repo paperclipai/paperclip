@@ -23,6 +23,8 @@ impl Drop for Runner {
 }
 
 const RUN_ID: &str = "run_accept";
+const RECONNECT_DELAY: Duration = Duration::from_secs(3);
+const ANSWER_BUDGET: Duration = Duration::from_secs(1);
 
 fn upgrade(stream: &mut TcpStream) -> Duration {
     let started = Instant::now();
@@ -98,6 +100,8 @@ fn spawn_listening_runner() -> (Runner, u16, TcpStream) {
                 &format!("sha256:{}", "a".repeat(64)),
                 "--max-runtime-ms",
                 "20000",
+                "--reconnect-delay-ms",
+                &RECONNECT_DELAY.as_millis().to_string(),
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -131,8 +135,5 @@ fn listener_answers_the_next_connection_without_waiting_out_the_reconnect_delay(
 
     let mut current = TcpStream::connect(("127.0.0.1", port)).unwrap();
     let waited = upgrade(&mut current);
-    assert!(
-        waited < Duration::from_millis(120),
-        "listener answered after {waited:?}"
-    );
+    assert!(waited < ANSWER_BUDGET, "listener answered after {waited:?}");
 }
