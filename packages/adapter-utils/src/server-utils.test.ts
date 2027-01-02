@@ -2149,6 +2149,27 @@ describe("renderPaperclipWakePrompt", () => {
     },
   );
 
+  it("keeps owner disposition repair focused on unfinished work", () => {
+    const instruction = "If the task is unfinished and nothing blocks it, continue the work in this run, then record the disposition.";
+    const wake = {
+      reason: "issue_disposition_repair",
+      issue: { id: "issue-1", identifier: "PAP-1", title: "Continue assigned work", status: "in_progress" },
+      recovery: { cause: "deliberate_wait_without_target", originalAssignee: { id: "agent-1", name: "Coder" } },
+      dispositionRepair: { attempt: 1, maxAttempts: 5, sourceRunId: "run-1", instruction },
+    };
+    const prompt = renderPaperclipWakePrompt(wake);
+    expect(prompt).toContain(instruction);
+    expect(prompt).not.toContain("Recovery contract: your job is to RECOVER this task, not to do the work.");
+    expect(prompt).not.toContain("Record the outcome in the resolve call's");
+    for (const protectedWake of [
+      { ...wake, reason: "source_scoped_recovery_action" },
+      { ...wake, recovery: { ...wake.recovery, cause: "process_lost" } },
+      { ...wake, dispositionRepair: undefined },
+    ]) {
+      expect(renderPaperclipWakePrompt(protectedWake)).toContain("Recovery contract: your job is to RECOVER this task, not to do the work.");
+    }
+  });
+
   it.each([
     [
       "process_lost",
