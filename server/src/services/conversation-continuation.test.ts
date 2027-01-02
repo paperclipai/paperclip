@@ -1,9 +1,12 @@
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { agents, companies, createDb, heartbeatRuns, issueComments, issues, issueRecoveryActions, type Db } from "@paperclipai/db";
+import { agents, companies, createDb, environmentLeases, heartbeatRuns, issueComments, issues, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
-import { CONVERSATION_CONTINUATION_POLICY, conversationRecoveryActionPredicate, getConversationOwnershipBlocker, isConversationAdapter, runUsedConversationAdapter } from "./conversation-continuation.js";
+import { CONVERSATION_CONTINUATION_POLICY, conversationRecoveryActionPredicate, getConversationOwnershipBlocker, isConversationAdapter, listConversationOwnershipBlockers, runUsedConversationAdapter } from "./conversation-continuation.js";
+import { currentProcessSpaceHash, observedProcessStartedAt } from "./controller-process-identity.js";
 import { deliverExecutionStatuses } from "./execution-status-delivery.js";
 import { admitExplicitNativeContinuation } from "./explicit-native-continuation.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
@@ -31,6 +34,45 @@ describePostgres("execution identity query contracts", () => {
       runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" } } }).returning();
     return row;
   }
+  it.runIf(process.platform === "linux" || process.platform === "darwin")("distinguishes a recycled group leader from a live owner without dropping a lease", async () => {
+    const f = await fixture();
+    const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], { detached: true, stdio: ["pipe", "ignore", "ignore"] });
+    await once(child, "spawn");
+    const exit = once(child, "exit");
+    try {
+      const pid = child.pid!;
+      const started = await observedProcessStartedAt(pid);
+      expect(started).not.toBeNull();
+      const row = await run(f, { issueId: f.issueId }, null, pid);
+      const owner = () => getConversationOwnershipBlocker(db, f.companyId, f.issueId);
+      const batch = async () => (await listConversationOwnershipBlockers(db, f.companyId, [f.issueId, f.otherIssueId])).get(f.issueId);
+      const held = { runId: row.id, cause: "execution_owner_active" };
+      await db.update(heartbeatRuns).set({
+        processGroupId: pid, processHostHash: currentProcessSpaceHash(), processStartedAt: new Date(started!),
+      }).where(eq(heartbeatRuns.id, row.id));
+      expect(await owner()).toMatchObject(held);
+      expect(await batch()).toMatchObject(held);
+
+      const [old] = await db.update(heartbeatRuns).set({
+        processStartedAt: new Date(started! - 60_000), finishedAt: new Date(started! - 30_000),
+      }).where(eq(heartbeatRuns.id, row.id)).returning();
+      expect(await owner()).toBeNull();
+      expect(await batch()).toBeUndefined();
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, row.id)))[0]).toEqual(old);
+
+      for (const processHostHash of [null, "unknown", "different-boot"]) {
+        await db.update(heartbeatRuns).set({ processHostHash }).where(eq(heartbeatRuns.id, row.id));
+        expect(await owner()).toMatchObject(held);
+      }
+      await db.update(heartbeatRuns).set({ processHostHash: currentProcessSpaceHash() }).where(eq(heartbeatRuns.id, row.id));
+      await db.insert(environmentLeases).values({ companyId: f.companyId, heartbeatRunId: row.id, issueId: f.issueId,
+        provider: "local", status: "active" });
+      expect(await owner()).toMatchObject(held);
+    } finally {
+      child.stdin.end();
+      await exit;
+    }
+  });
   it("matches only canonical evidence IDs and keeps source issue and company scope", async () => {
     const f = await fixture(), foreign = await fixture();
     const ours = await run(f, { issueId: f.issueId });
