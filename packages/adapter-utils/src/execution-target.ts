@@ -349,6 +349,8 @@ export interface AdapterExecutionTargetShellOptions {
   timeoutSec?: number;
   graceSec?: number;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
+  /** Local targets only: confine the shell like the agent's own process. */
+  localProcessSandbox?: LocalProcessSandboxOptions | null;
 }
 
 export interface AdapterExecutionTargetPaperclipBridgeHandle {
@@ -1157,6 +1159,7 @@ export async function runAdapterExecutionTargetShellCommand(
       timeoutSec: options.timeoutSec ?? 15,
       graceSec: options.graceSec ?? 5,
       onLog,
+      localProcessSandbox: options.localProcessSandbox ?? null,
     },
   );
 }

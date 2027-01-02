@@ -103,6 +103,30 @@ describe("local process sandbox", () => {
     expect(target.args.slice(-3)).toEqual([process.execPath, "-e", "console.log('ok')"]);
   });
 
+  it.runIf(process.platform === "linux")("mounts companion commands read-only like the outer executable", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-fs-companion-"));
+    cleanup.push(root);
+    const workspace = path.join(root, "workspace");
+    const toolDir = path.join(root, "opt", "tool", "bin");
+    await fs.mkdir(workspace);
+    await fs.mkdir(toolDir, { recursive: true });
+    const tool = path.join(toolDir, "tool");
+    await fs.writeFile(tool, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+    const target = await buildLocalProcessSandboxSpawnTarget({
+      executable: "/bin/sh",
+      args: ["-c", "true"],
+      cwd: workspace,
+      options: { workspaceDir: workspace, filesystemScope: "workspace", companionCommands: [tool] },
+    });
+
+    const bind = target.args.findIndex((arg, index) => arg === "--ro-bind" && target.args[index + 1] === toolDir);
+    expect(bind).toBeGreaterThan(-1);
+    const parentBound = target.args.some((arg, index) =>
+      arg.endsWith("bind") && target.args[index + 1] === path.join(root, "opt"));
+    expect(parentBound).toBe(false);
+  });
+
   it.runIf(process.platform === "linux")("mounts /usr before the compatibility symlink targets", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-fs-usr-order-"));
     cleanup.push(root);

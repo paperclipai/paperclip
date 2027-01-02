@@ -102,6 +102,7 @@ export const sessionCodec: AdapterSessionCodec = {
     const workspaceId = readNonEmptyString(record.workspaceId) ?? readNonEmptyString(record.workspace_id);
     const repoUrl = readNonEmptyString(record.repoUrl) ?? readNonEmptyString(record.repo_url);
     const repoRef = readNonEmptyString(record.repoRef) ?? readNonEmptyString(record.repo_ref);
+    const skillListingInSystemPrompt = record.skillListingInSystemPrompt === true;
     return {
       sessionId,
       ...remoteSessionMetadata(record),
@@ -111,6 +112,7 @@ export const sessionCodec: AdapterSessionCodec = {
       ...(workspaceId ? { workspaceId } : {}),
       ...(repoUrl ? { repoUrl } : {}),
       ...(repoRef ? { repoRef } : {}),
+      ...(skillListingInSystemPrompt ? { skillListingInSystemPrompt: true } : {}),
     };
   },
   serialize(params: Record<string, unknown> | null) {
@@ -128,6 +130,7 @@ export const sessionCodec: AdapterSessionCodec = {
     const workspaceId = readNonEmptyString(params.workspaceId) ?? readNonEmptyString(params.workspace_id);
     const repoUrl = readNonEmptyString(params.repoUrl) ?? readNonEmptyString(params.repo_url);
     const repoRef = readNonEmptyString(params.repoRef) ?? readNonEmptyString(params.repo_ref);
+    const skillListingInSystemPrompt = params.skillListingInSystemPrompt === true;
     return {
       sessionId,
       ...remoteSessionMetadata(params),
@@ -137,6 +140,7 @@ export const sessionCodec: AdapterSessionCodec = {
       ...(workspaceId ? { workspaceId } : {}),
       ...(repoUrl ? { repoUrl } : {}),
       ...(repoRef ? { repoRef } : {}),
+      ...(skillListingInSystemPrompt ? { skillListingInSystemPrompt: true } : {}),
     };
   },
   getDisplayId(params: Record<string, unknown> | null) {

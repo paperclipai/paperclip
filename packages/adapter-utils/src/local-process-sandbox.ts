@@ -29,6 +29,12 @@ export interface LocalProcessSandboxOptions {
   networkAllowlist?: string[];
   networkTrustedUrls?: string[];
   command?: string;
+  /**
+   * Programs the sandboxed process starts itself (a shell that runs a CLI,
+   * for example). The spawner resolves each on PATH like the main command;
+   * each resolved path gets the same read-only mounts as the outer executable.
+   */
+  companionCommands?: string[];
 }
 
 export interface LocalProcessSandboxSpawnTarget {
@@ -405,7 +411,10 @@ export async function buildLocalProcessSandboxSpawnTarget(input: {
       created.add(normalized);
     };
     for (const systemPath of SYSTEM_READ_PATHS) await mount(systemPath, "ro");
-    for (const executablePath of await executableReadPaths(input.executable)) await mount(executablePath, "ro");
+    for (const command of [input.executable, ...(input.options.companionCommands ?? [])]) {
+      if (!path.isAbsolute(command)) continue;
+      for (const executablePath of await executableReadPaths(command)) await mount(executablePath, "ro");
+    }
     if (networkScope === "allowlist") {
       for (const nodePath of await executableReadPaths(process.execPath)) await mount(nodePath, "ro");
     }

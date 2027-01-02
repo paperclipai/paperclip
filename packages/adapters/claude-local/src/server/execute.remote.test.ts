@@ -51,6 +51,15 @@ const {
   prepareAdapterExecutionTargetRuntimeSpy: vi.fn(),
 }));
 
+const { probeClaudeSkillListing } = vi.hoisted(() => ({
+  probeClaudeSkillListing: vi.fn(async (_input?: unknown): Promise<string | null> => null),
+}));
+
+vi.mock("./skill-listing-probe.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./skill-listing-probe.js")>();
+  return { ...actual, probeClaudeSkillListing };
+});
+
 vi.mock("./acp.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./acp.js")>();
   return { ...actual, createClaudeAcpExecutor: () => executeAcp };
@@ -628,6 +637,106 @@ describe("claude remote execution", () => {
     const call = runChildProcess.mock.calls.find(call => !call[2].includes("--version")) as unknown as [string, string, string[]] | undefined;
     expect(call?.[2]).toContain("--resume");
     expect(call?.[2]).toContain("12345678-1234-4abc-9def-123456789012");
+  });
+
+  describe("skill listing in the system prompt", () => {
+    const savedSessionId = "12345678-1234-4abc-9def-123456789012";
+    const managedRemoteWorkspace = "/remote/workspace/.paperclip-runtime/runs/run-skill-listing/workspace";
+
+    async function skillListingContext(sessionParams: Record<string, unknown> | null): Promise<Parameters<typeof execute>[0]> {
+      const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-claude-skill-listing-"));
+      cleanupDirs.push(rootDir);
+      const workspaceDir = path.join(rootDir, "workspace");
+      await mkdir(workspaceDir, { recursive: true });
+      return {
+        runId: "run-skill-listing",
+        agent: { id: "agent-1", companyId: "company-1", name: "Claude Coder", adapterType: "claude_local", adapterConfig: {} },
+        runtime: {
+          sessionId: sessionParams ? savedSessionId : null,
+          sessionParams: sessionParams
+            ? {
+                sessionId: savedSessionId,
+                cwd: managedRemoteWorkspace,
+                remoteExecution: { transport: "ssh", host: "127.0.0.1", port: 2222, username: "fixture", remoteCwd: managedRemoteWorkspace },
+                ...sessionParams,
+              }
+            : null,
+          sessionDisplayId: sessionParams ? savedSessionId : null,
+          taskKey: null,
+        },
+        config: { engine: "cli", command: "claude" },
+        context: { paperclipWorkspace: { cwd: workspaceDir, source: "project_primary" } },
+        executionTransport: {
+          remoteExecution: {
+            host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/remote/workspace",
+            remoteCwd: "/remote/workspace", privateKey: "PRIVATE KEY", knownHosts: "[127.0.0.1]:2222 ssh-ed25519 AAAA",
+            strictHostKeyChecking: true,
+          },
+        },
+        onLog: async () => {},
+      };
+    }
+
+    async function runOnce(sessionParams: Record<string, unknown> | null) {
+      const result = await execute(await skillListingContext(sessionParams));
+      const call = runChildProcess.mock.calls.find(call => !call[2].includes("--version")) as unknown as
+        [string, string, string[], { env: Record<string, string> }];
+      return { result, args: call[2], env: call[3].env };
+    }
+
+    it("puts the probed listing in the system prompt and hides Claude Code's descriptions", async () => {
+      probeClaudeSkillListing.mockResolvedValueOnce("- ralph-code: Use when ralph needs an issue implemented.");
+      const { result, args, env } = await runOnce(null);
+      const section = args[args.indexOf("--append-system-prompt") + 1];
+      expect(section).toContain("## Skills you can invoke");
+      expect(section).toContain("- ralph-code: Use when ralph needs an issue implemented.");
+      expect(env.SLASH_COMMAND_TOOL_CHAR_BUDGET).toBe("1");
+      expect(result.sessionParams?.skillListingInSystemPrompt).toBe(true);
+      const probeArgs = (probeClaudeSkillListing.mock.calls[0]![0] as { args: string[] }).args;
+      expect(probeArgs).not.toContain("--resume");
+      expect(probeArgs).not.toContain("--append-system-prompt");
+    });
+
+    it("keeps descriptions hidden after the session is saved and resumed", async () => {
+      probeClaudeSkillListing.mockResolvedValueOnce("- ralph-code: Use when ralph needs an issue implemented.");
+      const first = await runOnce(null);
+      const saved = sessionCodec.deserialize(JSON.parse(JSON.stringify(sessionCodec.serialize(first.result.sessionParams!))))!;
+      expect(saved.skillListingInSystemPrompt).toBe(true);
+      runChildProcess.mockClear();
+      const { args, env } = await runOnce({ skillListingInSystemPrompt: saved.skillListingInSystemPrompt });
+      expect(args).toContain("--resume");
+      expect(env.SLASH_COMMAND_TOOL_CHAR_BUDGET).toBe("1");
+    });
+
+    it("does not start Claude when the run is stopped during the probe", async () => {
+      const { SkillListingProbeStopped } = await import("./skill-listing-probe.js");
+      probeClaudeSkillListing.mockRejectedValueOnce(new SkillListingProbeStopped({
+        exitCode: null, signal: "SIGTERM", timedOut: false, stdout: "", stderr: "", pid: null, startedAt: new Date().toISOString(),
+      }));
+      const result = await execute(await skillListingContext(null));
+      expect(runChildProcess.mock.calls.filter(call => !call[2].includes("--version"))).toEqual([]);
+      expect(result.signal).toBe("SIGTERM");
+      expect(result.timedOut).toBe(false);
+    });
+
+    it("starts as before when the probe finds no listing", async () => {
+      const { result, args, env } = await runOnce(null);
+      expect(args).not.toContain("--append-system-prompt");
+      expect(env.SLASH_COMMAND_TOOL_CHAR_BUDGET).toBeUndefined();
+      expect(result.sessionParams?.skillListingInSystemPrompt).toBeUndefined();
+    });
+
+    it.each([
+      [true, "1"],
+      [undefined, undefined],
+    ])("on resume, hides descriptions only for a session that carries the listing (%s)", async (flag, budget) => {
+      const { result, args, env } = await runOnce(flag ? { skillListingInSystemPrompt: true } : {});
+      expect(args).toContain("--resume");
+      expect(probeClaudeSkillListing).not.toHaveBeenCalled();
+      expect(args).not.toContain("--append-system-prompt");
+      expect(env.SLASH_COMMAND_TOOL_CHAR_BUDGET).toBe(budget);
+      expect(result.sessionParams?.skillListingInSystemPrompt).toBe(flag);
+    });
   });
 
   it("forwards the duplex_channel_lost transport code on the unparsed Claude result path", async () => {
