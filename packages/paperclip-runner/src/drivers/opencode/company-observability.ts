@@ -29,6 +29,24 @@ function pairs(value: string | undefined): Record<string, string> {
   }));
 }
 
+// Only report a known leading word. Never interpret shell syntax or copy arbitrary tokens.
+const bashCommands = new Set([
+  "bash", "cat", "cd", "cp", "curl", "echo", "find", "git", "grep", "head", "ls", "mkdir",
+  "mv", "node", "npm", "pnpm", "printf", "pwd", "python", "python3", "rg", "rm", "sed", "sh", "tail",
+]);
+
+export function bashDiagnostics(name: unknown, part: Record<string, unknown>): string | undefined {
+  if (name !== "bash") return;
+  const command = record(record(part.state).input).command;
+  if (typeof command !== "string" || !command.trim()) return;
+  const source = command.trim();
+  const [word] = source.split(/[ \t\n]/, 1);
+  return JSON.stringify({
+    command: word && bashCommands.has(word) ? word : "other",
+    hasArguments: word !== source,
+  });
+}
+
 function argumentDiagnostics(value: unknown): string {
   const type = (entry: unknown) => entry === null ? "null" : Array.isArray(entry) ? "array" : typeof entry;
   const fields = record(value);
@@ -187,7 +205,7 @@ export function createOpenCodeCompanyObservability(input: {
     void job.finally(() => pending.delete(job));
   };
   return {
-    observe(event: PrpEvent, stop?: OpenCodeToolStop, toolStartedAt?: string) {
+    observe(event: PrpEvent, stop?: OpenCodeToolStop, toolStartedAt?: string, bashInput?: string) {
       if (closed) return;
       const time = Date.parse(event.emittedAt);
       if (!Number.isFinite(time)) return;
@@ -266,6 +284,9 @@ export function createOpenCodeCompanyObservability(input: {
                 span.attributes["braintrust.output"] = cleanOutput(delegationChild.result);
               }
             } else {
+              if (canonicalTool && payload.name === "bash" && bashInput) {
+                span.attributes["braintrust.input"] = bashInput;
+              }
               span.attributes["braintrust.output"] = cleanOutput(dynamic ? outputText(item.result ?? item.error) : payload.output);
             }
             if (!dynamic && !delegation && payload.outputTruncated === true) turn.truncated = true;

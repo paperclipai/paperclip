@@ -685,6 +685,15 @@ const server = createServer(async (request, response) => {
             part: { id: "diagnostic-provider-row", messageID: "diagnostic-message", sessionID: session.id,
               type: "tool", tool: "paperclip_paperclip_call_assigned_tool",
               callID: "unrelated-provider-call", state: { status: "completed", output: "provider-receipt" } } } });
+          for (const state of [
+            { status: "completed", input: { command: "git show /private-argument-canary" }, output: "ok" },
+            { status: "error", input: { command: "curl --token private-value-canary" }, error: "permission denied" },
+            { status: "completed", input: { command: "/private-key-canary" }, output: "done" },
+          ]) {
+            const id = "shell-" + (state.output ?? "denied");
+            emit({ type: "message.part.updated", id, properties: { sessionID: session.id,
+              part: { id, messageID: "diagnostic-message", sessionID: session.id, type: "tool", tool: "bash", callID: id, state } } });
+          }
           await writeFile(join(process.cwd(), "fake-diagnostic-receipts.json"), JSON.stringify(receipts));
           await callTerminalTool(promptPayload);
           emit({ type: "session.idle", properties: { sessionID: session.id } });
