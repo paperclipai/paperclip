@@ -2,10 +2,7 @@ import { grokRoutineService } from "../services/grok-bot/routine.js";
 import { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { createPublicMcpTransfers } from "../services/public-mcp/file-transfers.js";
-import { externalObjectService } from "../services/external-objects.js";
 import { issueService } from "../services/issues.js";
-import { issueReferenceService } from "../services/issue-references.js";
-import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { writeFile } from "node:fs/promises";
@@ -14,8 +11,8 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
-import { assets, budgetPolicies, costEvents, grokBotDispatches, grokBotRoutines, agents, companies, companyMemberships, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, heartbeatRunEvents, heartbeatRuns, mcpOauthGrants, issueAttachments, issueRecoveryActions, agentWakeupRequests, issueComments, issueThreadInteractions, issues, nativeRunResults, nativeRunFinalizations, completionContracts, workspaceOperations } from "@paperclipai/db";
-import { canonicalNativeRuntimeContextDigest, DurablePrpControlPlane, externalOperationDigest, type StrictCompletionContractInput } from "../vendor/paperclip-runner/index.js";
+import { assets, budgetPolicies, costEvents, grokBotDispatches, agents, companies, companyMemberships, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, heartbeatRunEvents, heartbeatRuns, mcpOauthGrants, issueAttachments, agentWakeupRequests, issueComments, issues, nativeRunResults, nativeRunFinalizations, completionContracts, workspaceOperations } from "@paperclipai/db";
+import { canonicalNativeRuntimeContextDigest, DurablePrpControlPlane, type StrictCompletionContractInput } from "../vendor/paperclip-runner/index.js";
 import { createDotRunnerMcpTools, dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { prepareNativeHeartbeatRun } from "../services/native-runtime/prepare-native-run.js";
@@ -31,9 +28,6 @@ import { deliverConversationComments } from "../services/agent-conversations.js"
 import { readGrokOutboxCarryover } from "../services/grok-bot/outbox.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import * as dotFeedback from "../services/dot-assignment-follow-up.js";
-import { createQueuedCommentQueue } from "../modules/wake-queue/index.js";
-import { grokOperationRequestId } from "../modules/external-agents/grok-wake-offer.js";
-import { hasAcknowledgedExternalReplyDecline } from "../modules/external-agents/index.js";
 import { db, externalUrl, fixture, gateway, grokChatReplyInput, grokTestClient, holdGrokOperation, offeredWork, receiveGrokOffer, root, startGrokChatAssignment, startRunnerTestServer, temporary, uploadGrantUrl, useDotRunnerHarness, type DotBroker } from "./helpers/dot-runner-harness.js";
 
 describe("durable Dot Runner integration (part 5)", () => {
