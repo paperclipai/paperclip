@@ -453,6 +453,13 @@ describe("Defect 1B: wrapped Codex runner exit diagnostics classify to provider 
         ),
       ),
     ).toBe("native_session_interrupted");
+    expect(
+      nativeSessionFailureSourceCode(
+        new Error(
+          "native_session_recovery_failed: runnerd exited unexpectedly: native_event_replay_conflict: failover backup is behind the controller cursor",
+        ),
+      ),
+    ).toBe("native_event_replay_conflict");
   });
 });
 

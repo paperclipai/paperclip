@@ -13465,6 +13465,9 @@ function classifyNativeSessionFailure(
   if (/native_adopted_runner_authentication_timeout/i.test(message)) {
     return "native_adopted_runner_authentication_timeout";
   }
+  if (/native_event_replay_conflict/i.test(message)) {
+    return "native_event_replay_conflict";
+  }
   // Match a leading runner-exit cause before scanning appended diagnostics so
   // saved runner stderr/diagnostics text (such as "Codex provider failed")
   // cannot hijack runner-loss classification.
@@ -13530,9 +13533,6 @@ function classifyNativeSessionFailure(
     /provider_transport_failed|invalid JSON-RPC|provider failed/i.test(message)
   ) {
     return "provider_transport_failed";
-  }
-  if (/native_event_replay_conflict/i.test(message)) {
-    return "native_event_replay_conflict";
   }
   if (
     !/\brunner_process_termination_unconfirmed\b/i.test(message) &&
