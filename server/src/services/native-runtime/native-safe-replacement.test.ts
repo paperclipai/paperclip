@@ -1018,16 +1018,16 @@ const support = externalDatabaseUrl
         .update(heartbeatRuns)
         .set({
           executionStatusDeliveryId: deliveryId,
-          error: "credential-in-provider-error",
-          errorCode: "credential-in-provider-code",
-          triggerDetail: "credential-in-trigger-detail",
+          error: "provider-error",
+          errorCode: "provider-code",
+          triggerDetail: "provider-trigger",
           contextSnapshot: {
             issueId: source.issueId,
             secret: "credential-in-context",
             nested: { provider: "credential-in-nested-context" },
           },
           resultJson: {
-            summary: "credential-in-provider-summary",
+            summary: "provider-summary",
             toolResult: "credential-in-tool-result",
           },
         })
@@ -1070,8 +1070,14 @@ const support = externalDatabaseUrl
           "agentId",
           "issueId",
           "status",
+          "invocationSource",
+          "triggerDetail",
+          "error",
+          "errorCode",
+          "contextSource",
           "startedAt",
           "finishedAt",
+          "finalText",
           "deliveryId",
         ].sort(),
       );
@@ -1211,8 +1217,8 @@ const support = externalDatabaseUrl
           },
           status: "cancelled",
           executionStatusDeliveryId: deliveryId,
-          error: "credential-in-error",
-          resultJson: { output: "credential-in-output" },
+          error: "provider-error",
+          resultJson: { output: "provider-output" },
         });
         const beforeRunIds = (
           await db
@@ -1238,8 +1244,14 @@ const support = externalDatabaseUrl
               agentId: source.agentId,
               issueId: expectedIssueId,
               status: "cancelled",
+              invocationSource: "on_demand",
+              triggerDetail: null,
+              error: "provider-error",
+              errorCode: null,
+              contextSource: null,
               startedAt: null,
               finishedAt: null,
+              finalText: null,
               deliveryId,
             },
           },
