@@ -127,19 +127,41 @@ export async function controllerCheckpointHasNoCurrentRunTurn(
   }
 }
 
+const WRAPPED_RUNNER_PROCESS_EXIT_PREFIX =
+  /^(?:codex_turn_start_protocol_failure:\s*)?(?:notification_transport_failed:\s*)?(?:Notification transport failed closed:\s*)?(?:native_session_recovery_failed:\s*(?:[A-Za-z0-9_$.]+:\s*)*)?(?:(?:runner_ingress_unavailable|runner_local_connect_failed|runner_direct_wss_failed):\s*)?(?:native_runner_process_exited:\s*|runnerd exited unexpectedly\b)/i;
+
 export function classifyCodexRunnerExitFailure(
   message: string,
 ): "provider_initialize_timeout" | "provider_request_timeout" | "provider_process_exited" | null {
-  if (!/^native_runner_process_exited: [\s\S]*?\bfailed to (?:start|resume) codex provider:\s*/i.test(message)) {
+  if (
+    /\brunner_process_termination_unconfirmed\b/i.test(message) ||
+    !WRAPPED_RUNNER_PROCESS_EXIT_PREFIX.test(message)
+  ) {
     return null;
   }
-  if (/\bCodex initialize response timed out\b/i.test(message)) {
+  if (
+    /\b(?:Codex initialize response timed out|Provider initialize exceeded its bounded response deadline)\b/i.test(
+      message,
+    )
+  ) {
     return "provider_initialize_timeout";
   }
-  if (/\bCodex thread\/(?:read|resume) response timed out\b/i.test(message)) {
+  if (
+    /\b(?:Codex thread\/(?:start|read|resume) response timed out|Provider thread\/(?:start|read|resume) exceeded its bounded response deadline)\b/i.test(
+      message,
+    )
+  ) {
     return "provider_request_timeout";
   }
-  if (/\bCodex (?:initialize|thread\/(?:read|resume)) process exited before responding\b/i.test(message)) {
+  if (
+    /\bCodex (?:initialize|thread\/(?:start|read|resume)|turn\/start) process exited before responding\b/i.test(
+      message,
+    ) ||
+    /\bf?ailed to (?:start|resume) codex provider:[\s\S]*?\bsignal=Some\(\d+\)/i.test(
+      message,
+    ) ||
+    /\bfailed to load models cache:\s*EOF\b/i.test(message)
+  ) {
     return "provider_process_exited";
   }
   return null;
