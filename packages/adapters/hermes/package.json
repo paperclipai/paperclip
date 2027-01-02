@@ -81,6 +81,7 @@
   },
   "files": [
     "dist",
+    "managed-gateway.mjs",
     "skills",
     "ui-parser.cjs",
     "gateway-ui-parser.cjs",

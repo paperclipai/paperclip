@@ -57,6 +57,13 @@ export function getConfigSchema(): AdapterConfigSchema {
         hint: "Optional comma-separated Hermes toolsets, such as terminal,file,web.",
       },
       {
+        key: "managedGateway",
+        label: "Dedicated managed gateway",
+        type: "toggle",
+        default: false,
+        hint: "Start a fresh sessions-only gateway for each run using the private HERMES_HOME provisioned for this agent.",
+      },
+      {
         key: "persistSession",
         label: "Persist session",
         type: "toggle",
