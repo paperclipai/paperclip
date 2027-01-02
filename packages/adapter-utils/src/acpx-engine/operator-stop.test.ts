@@ -81,7 +81,9 @@ it.skipIf(process.platform === 'win32').each([
     const home = await fs.mkdtemp(path.join(root, 'credential-'));
     try {
       return await execute({
-        ...ctx, runId, signal, runtime: { sessionParams },
+        ...ctx, runId, signal, runtime: {
+          sessionId: null, sessionDisplayId: null, taskKey: null, sessionParams: sessionParams ?? null,
+        },
         config: {
           ...ctx.config, agent: 'codex',
           managedAiConnection: { identity: 'fixture-connection', sessionIdentity: 'fixture-connection' },
