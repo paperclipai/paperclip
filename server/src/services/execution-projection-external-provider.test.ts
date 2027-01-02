@@ -442,7 +442,8 @@ const now = new Date("2026-10-13T18:36:00Z");
       });
       expect(projections.get(staleRun)).not.toHaveProperty("museAsleep");
       expect(projections.get(asleepRun)).toMatchObject({ phase: "queued", cause: "muse_receiver_wait",
-        label: "Waiting for Muse to wake", canStop: true, museDetectorOverdue: true, museAsleep: true });
+        label: "Waiting for Muse to wake", canStop: true, museAsleep: true });
+      expect(projections.get(asleepRun)).not.toHaveProperty("museDetectorOverdue");
       expect(projections.has(foreignRun)).toBe(false);
       for (const id of unchanged) expect(projections.get(id)).toMatchObject({ phase: "queued", cause: null, canStop: true });
 

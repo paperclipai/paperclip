@@ -1096,7 +1096,7 @@ export function projectExecution(
       return set("queued", museWait === "effects" ? "Review unresolved Muse effects" : "Confirm earlier Muse worker stopped");
     }
     projection.cause = "muse_receiver_wait";
-    if (museWait === "silent" || museWait === "asleep") projection.museDetectorOverdue = true;
+    if (museWait === "silent") projection.museDetectorOverdue = true;
     if (museWait === "asleep") projection.museAsleep = true;
     projection.nextAction = museWait === "asleep"
       ? MUSE_ASLEEP_GUIDANCE

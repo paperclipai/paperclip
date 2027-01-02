@@ -94,6 +94,7 @@ describe("Muse connection settings", () => {
     expect(host.textContent).not.toContain("Resolve this agent’s setup or approval blocker");
     expect(button("Connect Muse")).toBeUndefined();
     expect(button("Repair connection")).toBeUndefined();
+    expect(host.textContent?.includes("remove its paperclip-wake scheduled task")).toBe(!live);
     if (live) expect(button("Disconnect").disabled).toBe(false);
     else expect(button("Record detector removal observation").disabled).toBe(false);
     expect(button("Refresh").disabled).toBe(false);

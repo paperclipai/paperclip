@@ -125,7 +125,7 @@ export function MuseConnectionDetails({ connection, agentId, pairing, busy, erro
         Public receiver checks are unverified and may appear up to {Math.ceil(b.contactPersistenceLagMs / 1000)} seconds late.
         {state.ready && !offline && b.liveAssignments > 0 && " If a task shows an open offer, the person who connected Muse can check its main chat for a request or safety notice."}
       </p>
-      {b.status === "revoked" && <p role="status" className="text-sm text-muted-foreground">Disconnected. Paperclip credentials and execution authority were revoked.</p>}
+      {b.status === "revoked" && <p role="status" className="text-sm text-muted-foreground">Disconnected. Paperclip credentials and execution authority were revoked. If this was the last Paperclip agent in this Muse, ask Muse to remove its <code>paperclip-wake</code> scheduled task. Otherwise it keeps using daily runs.</p>}
       {(b.cleanup.pending || b.status === "revoked") && <div className="space-y-2 text-sm text-muted-foreground">
         {"detectorRemovalRequested" in b.cleanup && b.cleanup.detectorRemovalRequested === true && !b.cleanup.detectorRemoved && <p>Detector removal requested; completion is not confirmed.</p>}
         <p>Detector removal: {b.cleanup.detectorEvidence?.source === "operator_runtime_attestation" ? "operator-attested" : b.cleanup.detectorRemoved ? "acknowledged" : "not confirmed"}. Worker quiescence: {b.cleanup.workerQuiescenceReported ? "reported" : "not confirmed"}.</p>

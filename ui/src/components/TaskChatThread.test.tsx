@@ -3124,7 +3124,7 @@ describe("TaskChatThread runtime transcript selection", () => {
     const startedAt = new Date(Date.now() - 120_000).toISOString();
     const execution: ExecutionProjection = {
       phase, label: "Waiting for Muse to wake", cause: "muse_receiver_wait", canStop: true,
-      ...(queued ? { museDetectorOverdue: true } : {}), museAsleep: true,
+      museAsleep: true,
       lastConfirmedActivityAt: queued ? null : startedAt, retryAt: null, attempt: 0, maxAttempts: 3, recoveryOwner: null,
       nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
     };
@@ -3133,7 +3133,7 @@ describe("TaskChatThread runtime transcript selection", () => {
         startedAt: queued ? null : startedAt, createdAt: startedAt, execution } });
     expect(container.textContent).toContain("Waiting for Muse to wake");
     expect(container.textContent).toContain("If its paperclip-wake schedule is on");
-    expect(container.textContent).not.toMatch(/Check the connection for details|pickup --brief|main chat/);
+    expect(container.textContent).not.toMatch(/Check the connection for details|pickup --brief|main chat|Offer task in Muse/);
   });
 
   it.each([
