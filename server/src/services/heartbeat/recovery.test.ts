@@ -14,6 +14,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { classifyEnvironmentCapabilities, environmentRuntimeService } from "../environment-runtime.js";
 import { environmentService } from "../environments.js";
 import { createHeartbeatRecovery, type HeartbeatRecoveryDependencies } from "./recovery.js";
+import { runningProcesses } from "../../adapters/index.js";
 import { createHeartbeatRunState } from "./run-state.js";
 import type { HotRestartIntent } from "../hot-restart.js";
 import type { NativeRestartRecoveryClaim, NativeRestartRecoveryDisposition } from "../native-runtime/index.js";
@@ -786,7 +787,7 @@ describePostgres("heartbeat recovery module ownership", () => {
     }
   });
 
-  it("defers a processless native retry while the first execution is still in activeRunExecutions", async () => {
+  it.each(["activeRunExecutions", "runningProcesses"] as const)("defers a processless native retry while the first execution is still in %s", async guard => {
     const child = await ownedProcess();
     await child.stop();
     const f = await nativeProcessFixture(child.pid, "local", "failed");
@@ -809,7 +810,8 @@ describePostgres("heartbeat recovery module ownership", () => {
       .set({ status: "running", processPid: null, processGroupId: null, processStartedAt: null, runnerProfileJson: { nativeExecutionInput } })
       .where(eq(heartbeatRuns.id, f.run.id));
     try {
-      f.deps.activeRunExecutions.add(f.run.id);
+      if (guard === "activeRunExecutions") f.deps.activeRunExecutions.add(f.run.id);
+      else runningProcesses.set(f.run.id, {} as never);
       native.claims.mockClear();
       const deferred = vi.fn();
       const before = Date.now();
@@ -822,16 +824,19 @@ describePostgres("heartbeat recovery module ownership", () => {
       expect(native.claims.mock.calls.some(([input]) => input?.runIds?.includes(f.run.id))).toBe(false);
       expect(f.deps.executeRun).not.toHaveBeenCalled();
 
-      f.deps.activeRunExecutions.delete(f.run.id);
+      if (guard === "activeRunExecutions") f.deps.activeRunExecutions.delete(f.run.id);
+      else runningProcesses.delete(f.run.id);
       await createHeartbeatRecovery(db, f.deps).resumeRetryableNativeProcessSessions({ runId: f.run.id });
       await Promise.all([...f.deps.activeRunExecutionPromises]);
       expect(f.deps.executeRun).toHaveBeenCalledWith(f.run.id, expect.objectContaining({ nativeResumeClaim: expect.any(Object) }));
     } finally {
+      f.deps.activeRunExecutions.delete(f.run.id);
+      runningProcesses.delete(f.run.id);
       await f.cleanup();
     }
   });
 
-  it("defers a dead local native retry while the run is still in activeRunExecutions or runningProcesses", async () => {
+  it.each(["activeRunExecutions", "runningProcesses"] as const)("defers a dead local native retry while the run is still in %s", async guard => {
     const child = await ownedProcess();
     await child.stop();
     const f = await nativeProcessFixture(child.pid, "local", "failed");
@@ -851,7 +856,8 @@ describePostgres("heartbeat recovery module ownership", () => {
     };
     await db.update(heartbeatRuns).set({ status: "running", runnerProfileJson: { nativeExecutionInput } }).where(eq(heartbeatRuns.id, f.run.id));
     try {
-      f.deps.activeRunExecutions.add(f.run.id);
+      if (guard === "activeRunExecutions") f.deps.activeRunExecutions.add(f.run.id);
+      else runningProcesses.set(f.run.id, {} as never);
       native.claims.mockClear();
       const deferred = vi.fn();
       await createHeartbeatRecovery(db, f.deps).resumeRetryableNativeProcessSessions({
@@ -863,12 +869,15 @@ describePostgres("heartbeat recovery module ownership", () => {
       expect(f.deps.executeRun).not.toHaveBeenCalled();
       expect((await f.current()).processPid).toBe(child.pid);
 
-      f.deps.activeRunExecutions.delete(f.run.id);
+      if (guard === "activeRunExecutions") f.deps.activeRunExecutions.delete(f.run.id);
+      else runningProcesses.delete(f.run.id);
       await createHeartbeatRecovery(db, f.deps).resumeRetryableNativeProcessSessions({ runId: f.run.id });
       await Promise.all([...f.deps.activeRunExecutionPromises]);
       expect((await f.current()).processPid).toBeNull();
       expect(f.deps.executeRun).toHaveBeenCalledWith(f.run.id, expect.objectContaining({ nativeResumeClaim: expect.any(Object) }));
     } finally {
+      f.deps.activeRunExecutions.delete(f.run.id);
+      runningProcesses.delete(f.run.id);
       await f.cleanup();
     }
   });
