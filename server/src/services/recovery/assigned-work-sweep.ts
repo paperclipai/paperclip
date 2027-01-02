@@ -993,15 +993,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             },
           }).onConflictDoNothing().returning({ id: issueRecoveryActions.id });
           if (!inserted) {
-            // A concurrent writer may have installed a different hold.
             [existingHold] = await activeHold();
             if (!existingHold) throw new Error("Fresh continuation limit hold changed during settlement");
           }
         }
         if (existingHold && existingHold.cause !== FRESH_CONTINUATION_LIMIT_REACHED_REASON) {
-          // Preserve the original hold and its owner/evidence. The existing
-          // durable check marker stops this automatic retry chain until a
-          // supported human rearm, without replacing an unresolved obligation.
           await recordFreshContinuationCheck(tx as unknown as Db, {
             companyId: issue.companyId, actionId: existingHold.id,
           }, fresh, at);
