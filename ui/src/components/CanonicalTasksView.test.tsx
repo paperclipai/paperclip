@@ -7,7 +7,7 @@ import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import * as TaskCollectionModule from "@/components/TaskCollection";
-import { CanonicalTasksView, includeVisibleAgentSubtasks, type CanonicalTasksViewProps } from "./CanonicalTasksView";
+import { CanonicalTasksView, includeVisibleAgentSubtasks, prefetchCanonicalProjectTasks, type CanonicalTasksViewProps } from "./CanonicalTasksView";
 import type { TaskListItem } from "@/components/TaskList";
 import type { Issue } from "@paperclipai/shared";
 
@@ -254,6 +254,43 @@ describe("CanonicalTasksView", () => {
     expect(container.querySelector('[role="alert"]')).toBeNull();
     expect(container.textContent).toContain("My project task");
     expect(container.textContent).not.toContain("Other project task");
+  });
+
+  function taskListRequests() {
+    return requestedUrls
+      .map((url) => new URL(url, "http://localhost"))
+      .filter((url) => url.pathname.endsWith("/issues"))
+      .map((url) => url.searchParams);
+  }
+
+  it.each([
+    ["mine", {}],
+    ["all", {}],
+    ["needs_attention", {}],
+    ["everything", { projectId: PROJECT_ID, projectName: "Platform Core" }],
+    ["needs_attention", { projectId: PROJECT_ID, projectName: "Platform Core" }],
+  ])("asks for the viewer's read state without filtering rows in view=%s with %o", async (view, props) => {
+    mockAttentionIds = ["issue-1"];
+    await renderView(`/ACME/issues?view=${view}`, props);
+
+    const requests = taskListRequests();
+    expect(requests.length).toBeGreaterThan(0);
+    for (const params of requests) {
+      expect(params.get("includeReadState")).toBe("true");
+      expect(params.has("unreadForUserId")).toBe(false);
+    }
+  });
+
+  it("still filters to the viewer's unread tasks in the Unread view", async () => {
+    await renderView("/ACME/issues?view=unread");
+
+    expect(taskListRequests()[0]?.get("unreadForUserId")).toBe("me");
+  });
+
+  it("prefetches project tasks with the viewer's read state", async () => {
+    await prefetchCanonicalProjectTasks(client, COMPANY_ID, PROJECT_ID, USER_ID);
+
+    expect(taskListRequests().map((params) => params.get("includeReadState"))).toEqual(["true"]);
   });
 
   it("syncs column sorting to URL query params and toggles list/board layouts independently of /issues", async () => {
