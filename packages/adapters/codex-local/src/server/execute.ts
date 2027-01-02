@@ -700,28 +700,30 @@ async function inspectRemoteCodexProjectDirectories(input: {
 function splitRemoteCopyInspectionDirectories(input: {
   localCwd: string;
   cliExtraArgs: readonly string[];
-}): { localDirs: string[]; remoteAbsoluteDirs: string[]; escapingRelativeOverrides: string[] } {
+}): { localDirs: string[]; remoteAbsoluteDirs: string[]; remoteRelativeOverrides: string[] } {
   const resolvedLocalCwd = path.resolve(input.localCwd);
   const localDirs = new Set<string>([resolvedLocalCwd]);
   const remoteAbsoluteDirs = new Set<string>();
-  const escapingRelativeOverrides: string[] = [];
+  const remoteRelativeOverrides: string[] = [];
   for (const override of extractCodexCliDirectoryOverrides(input.cliExtraArgs)) {
     if (path.posix.isAbsolute(override) || path.isAbsolute(override)) {
       remoteAbsoluteDirs.add(path.posix.resolve("/", override));
       continue;
     }
+    // Always re-probe every relative override on the prepared remote target too,
+    // because a symlink inside the synced checkout can resolve to a remote-only
+    // or differently targeted path on the target host.
+    remoteRelativeOverrides.push(override);
     const candidateLocal = path.resolve(resolvedLocalCwd, override);
     const relative = path.relative(resolvedLocalCwd, candidateLocal);
     if (relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative))) {
       localDirs.add(candidateLocal);
-    } else {
-      escapingRelativeOverrides.push(override);
     }
   }
   return {
     localDirs: [...localDirs],
     remoteAbsoluteDirs: [...remoteAbsoluteDirs],
-    escapingRelativeOverrides,
+    remoteRelativeOverrides,
   };
 }
 
@@ -753,7 +755,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
   let localInspectionDirs: string[] = [];
   let remoteInspectionDirs: string[] = [];
-  let remoteEscapingRelativeOverrides: string[] = [];
+  let remoteRelativeOverrides: string[] = [];
   let remoteBaseCwdMissing = false;
   let remoteBaseCwd = "";
   if (!executionTargetIsRemote) {
@@ -779,7 +781,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       });
       localInspectionDirs = split.localDirs;
       remoteInspectionDirs = split.remoteAbsoluteDirs;
-      remoteEscapingRelativeOverrides = split.escapingRelativeOverrides;
+      remoteRelativeOverrides = split.remoteRelativeOverrides;
     }
   }
 
@@ -819,11 +821,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         ctx.onLog,
       );
     }
-    const upfrontRemoteDirs = engineSelection.engine === "acp" && remoteEscapingRelativeOverrides.length > 0 && remoteBaseCwd
+    const upfrontRemoteDirs = engineSelection.engine === "acp" && remoteRelativeOverrides.length > 0 && remoteBaseCwd
       ? [
           ...new Set([
             ...remoteInspectionDirs,
-            ...remoteEscapingRelativeOverrides.map((override) => path.posix.resolve(remoteBaseCwd, override)),
+            ...remoteRelativeOverrides.map((override) => path.posix.resolve(remoteBaseCwd, override)),
           ]),
         ]
       : remoteInspectionDirs;
@@ -1206,10 +1208,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     let paperclipBridge: Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>> = null;
     let executionError: unknown = null;
     try {
-      if (executionTargetIsRemote && remoteEscapingRelativeOverrides.length > 0) {
+      if (executionTargetIsRemote && remoteRelativeOverrides.length > 0) {
         const launchResolvedRemoteDirs = [
           ...new Set(
-            remoteEscapingRelativeOverrides.map((override) =>
+            remoteRelativeOverrides.map((override) =>
               path.posix.resolve(effectiveExecutionCwd, override),
             ),
           ),

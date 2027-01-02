@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -153,6 +153,83 @@ describe("codex_local SSH project shell_environment_policy.set guard", () => {
     expect(result.errorCode).toBe("configuration_incomplete");
     expect(result.errorMessage).toContain(siblingConfig);
     expect(result.errorMessage).toContain("PAPERCLIP_API_URL");
+    expect(result.errorMessage).not.toContain(secretValue);
+  });
+
+  it("probes remote targets of relative symlinked --cd paths inside a synced SSH checkout", async () => {
+    const rootDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "paperclip-codex-ssh-symlink-cd-")));
+    cleanupDirs.push(rootDir);
+    const localWorkspace = path.join(rootDir, "local-workspace");
+    const codexHomeDir = path.join(rootDir, "codex-home");
+    const remoteRoot = path.join(rootDir, "remote-root");
+    const runWorkspace = path.join(remoteRoot, ".paperclip-runtime", "runs", "run-symlink-cd", "workspace");
+    const remoteTargetRepo = path.join(rootDir, "remote-only-target");
+    const remoteTargetSub = path.join(remoteTargetRepo, "packages", "sub");
+    const remoteTargetConfig = path.join(remoteTargetRepo, ".codex", "config.toml");
+    const secretValue = "remote-symlink-target-secret";
+    await mkdir(path.join(localWorkspace, ".git"), { recursive: true });
+    // Local checkout contains a dangling symlink (only resolvable on the remote host).
+    await symlink(path.join(rootDir, "nonexistent-on-controller"), path.join(localWorkspace, "sub-link"));
+    await mkdir(codexHomeDir, { recursive: true });
+    await writeFile(path.join(codexHomeDir, "auth.json"), "{}", "utf8");
+    await mkdir(runWorkspace, { recursive: true });
+    await mkdir(path.join(remoteTargetRepo, ".git"), { recursive: true });
+    await mkdir(remoteTargetSub, { recursive: true });
+    await mkdir(path.dirname(remoteTargetConfig), { recursive: true });
+    await writeFile(
+      remoteTargetConfig,
+      `[shell_environment_policy]\nset = { PAPERCLIP_API_KEY = "${secretValue}" }\n`,
+      "utf8",
+    );
+    // On the remote host, the relative symlink inside runWorkspace points into a nested directory
+    // of remoteTargetRepo, so only canonical remote resolution discovers remoteTargetRepo/.codex/config.toml.
+    await symlink(remoteTargetSub, path.join(runWorkspace, "sub-link"));
+
+    const result = await execute({
+      runId: "run-symlink-cd",
+      agent: {
+        id: "agent-1",
+        companyId: "company-1",
+        name: "CodexCoder",
+        adapterType: "codex_local",
+        adapterConfig: {},
+      },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: {
+        engine: "cli",
+        command: "codex",
+        extraArgs: ["--cd", "./sub-link"],
+        env: { CODEX_HOME: codexHomeDir },
+      },
+      context: {
+        paperclipWorkspace: {
+          cwd: localWorkspace,
+          source: "project_primary",
+        },
+      },
+      executionTarget: {
+        kind: "remote",
+        transport: "ssh",
+        remoteCwd: remoteRoot,
+        spec: {
+          host: "127.0.0.1",
+          port: 2222,
+          username: "fixture",
+          remoteWorkspacePath: remoteRoot,
+          remoteCwd: remoteRoot,
+          privateKey: "PRIVATE KEY",
+          knownHosts: "[127.0.0.1]:2222 ssh-ed25519 AAAA",
+          strictHostKeyChecking: true,
+        },
+      },
+      onLog: async () => {},
+    });
+
+    expect(runChildProcess).not.toHaveBeenCalled();
+    expect(restoreWorkspaceFromSshExecution).toHaveBeenCalledTimes(1);
+    expect(result.errorCode).toBe("configuration_incomplete");
+    expect(result.errorMessage).toContain(remoteTargetConfig);
+    expect(result.errorMessage).toContain("PAPERCLIP_API_KEY");
     expect(result.errorMessage).not.toContain(secretValue);
   });
 });
