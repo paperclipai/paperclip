@@ -31,6 +31,7 @@ vi.mock("../telemetry.ts", () => ({ getTelemetryClient: () => mockTelemetryClien
 
 import { heartbeatService } from "../services/heartbeat.ts";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
+import { promoteDeferredWorkIntents, WORK_INTENT_HOLD_TRIGGERS } from "../services/work-intent-outbox.js";
 import {
   ISSUE_TERMINAL_MIN_RUN_AGE_MS,
   recoveryService,
@@ -126,6 +127,34 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
 
     return { companyId, agentId, failedRunId, runningRunId };
   }
+
+  describe.each(["read committed", "repeatable read"] as const)("deferred promotion at %s", isolationLevel => {
+    it.each(WORK_INTENT_HOLD_TRIGGERS)("skips held intents on %s and promotes them after release", async trigger => {
+      const { companyId, agentId, runningRunId } = await seed();
+      const issueId = randomUUID();
+      const updatedAt = new Date(Date.now() + 1_000);
+      const [held, free] = await db.insert(agentWakeupRequests).values([0, 1].map(() => ({
+        companyId, agentId, source: "automation", status: "deferred_issue_execution", updatedAt,
+        payload: { issueId, executionWait: { reason: "budget.blocked" } },
+      }))).returning();
+      const input = { companyId, trigger, runId: runningRunId,
+        ...(trigger === "lock_released" ? { issueId } : {}) };
+      await db.transaction(async holder => {
+        await holder.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, held!.id)).for("no key update");
+        await db.transaction(async tx => {
+          await tx.execute(sql`set local lock_timeout = '100ms'`);
+          await promoteDeferredWorkIntents(tx, input);
+        }, { isolationLevel });
+        const rows = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
+        expect(rows.find(row => row.id === held!.id)!.updatedAt).toEqual(updatedAt);
+        expect(rows.find(row => row.id === free!.id)!.updatedAt.getTime()).toBeLessThanOrEqual(Date.now() - 30_000);
+        expect(rows.every(row => row.status === "deferred_issue_execution")).toBe(true);
+      });
+      await db.transaction(tx => promoteDeferredWorkIntents(tx, input), { isolationLevel });
+      const [promoted] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, held!.id));
+      expect(promoted!.updatedAt.getTime()).toBeLessThanOrEqual(Date.now() - 30_000);
+    });
+  });
 
   it.each([true, false])("preserves explicit retry ownership when finalization wins the sweep write (settler: %s)", async withSettler => {
     const { companyId, agentId, runningRunId, failedRunId } = await seed();
