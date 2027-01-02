@@ -579,8 +579,9 @@ function createBroker(db: Db) {
       : undefined;
     const ordinaryGrokTask = standardLowRiskGrok && run?.invocationSource === "assignment" &&
       !isConversation(issue) && issue.originKind !== "chat_channel" && run.contextSnapshot?.skipIssueComment !== true;
-    const firstAssignmentMailboxId = grok && ["offered", "accepted"].includes(assignment.status)
-      ? await queryDb.transaction(async tx => {
+    let firstAssignmentMailboxId: number | undefined;
+    if (grok && ["offered", "accepted"].includes(assignment.status)) {
+      firstAssignmentMailboxId = await queryDb.transaction(async tx => {
         // Serialize with mailbox writers before choosing an anchor so an
         // earlier correction cannot commit behind this cursor.
         const [currentBinding] = await tx.select({ id: bindings.id }).from(bindings).where(and(
@@ -592,14 +593,14 @@ function createBroker(db: Db) {
           eq(mailbox.companyId, binding.companyId), eq(mailbox.bindingId, binding.id),
           eq(mailbox.bindingGeneration, binding.generation), eq(mailbox.assignmentId, assignment.id),
         )).orderBy(asc(mailbox.id)).limit(1);
-        const live = await authorizeAssignment(principal, assignmentId, false, tx as unknown as Db, false);
-        assertAssignmentReadDeadline(live.assignment);
-        if (live.assignment.status !== assignment.status || live.assignment.revision !== assignment.revision ||
-            live.assignment.controllerGeneration !== assignment.controllerGeneration || live.run?.id !== run?.id ||
-            live.issue?.id !== issue?.id) throw fail("Assignment changed during inbox lookup.");
         return firstItem?.id;
-      })
-      : undefined;
+      });
+      const live = await authorizeAssignment(principal, assignmentId, false, queryDb, false);
+      assertAssignmentReadDeadline(live.assignment);
+      if (live.assignment.status !== assignment.status || live.assignment.revision !== assignment.revision ||
+          live.assignment.controllerGeneration !== assignment.controllerGeneration || live.run?.id !== run?.id ||
+          live.issue?.id !== issue?.id) throw fail("Assignment changed during inbox lookup.");
+    }
     assertAssignmentReadDeadline(assignment);
     const assignmentInboxAfter = firstAssignmentMailboxId === undefined ? undefined : Math.max(0, firstAssignmentMailboxId - 1);
     const assignmentInboxInstructions = assignmentInboxAfter === undefined

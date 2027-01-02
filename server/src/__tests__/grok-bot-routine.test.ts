@@ -873,6 +873,7 @@ describe("durable Grok routine qualification", () => {
   it.each([
     ["ownership loss", false], ["ownership loss", true],
     ["turn_stopping", false], ["turn_stopping", true],
+    ["binding change", true], ["controller change", true],
   ] as const)("withholds a Grok wake offer after %s during inbox lookup (replay=%s)", async (change, replay) => {
     const f = await fixture();
     const { work, task, run } = await f.admitWork("offered");
@@ -906,8 +907,14 @@ describe("durable Grok routine qualification", () => {
         }, { timeout: 5000, interval: 20 });
         if (change === "ownership loss") {
           await tx.update(issues).set({ checkoutRunId: null, executionRunId: null }).where(eq(issues.id, task.id));
-        } else {
+        } else if (change === "turn_stopping") {
           await tx.update(heartbeatRuns).set({ nativePhase: "turn_stopping" }).where(eq(heartbeatRuns.id, run.id));
+        } else if (change === "binding change") {
+          await tx.update(dotAgentBindings).set({ generation: wake.bindingGeneration + 1 }).where(eq(dotAgentBindings.id, wake.bindingId));
+        } else {
+          const controllerGeneration = work.controllerGeneration + 1;
+          await tx.update(nativeRunFinalizations).set({ controllerGeneration }).where(eq(nativeRunFinalizations.runId, run.id));
+          await tx.update(dotRunnerAssignments).set({ controllerGeneration }).where(eq(dotRunnerAssignments.id, work.id));
         }
         return { pending };
       });
@@ -920,7 +927,13 @@ describe("durable Grok routine qualification", () => {
     expect(result).not.toHaveProperty("assignment");
     const saved = await dispatch();
     expect(saved.acknowledgedAt).toEqual(replay ? before.acknowledgedAt : expect.any(Date));
-    await expect(acknowledge()).rejects.toMatchObject({ code: "access_denied", status: 409 });
+    if (change === "controller change") {
+      await expect(acknowledgeGrokWake(acknowledge, true, read)).resolves.toMatchObject({
+        assignmentId: work.id, offerAvailable: true, assignment: { text },
+      });
+    } else {
+      await expect(acknowledge()).rejects.toMatchObject({ code: "access_denied", status: 409 });
+    }
     expect(await dispatch()).toEqual(saved);
     expect(await db.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.companyId, f.company.id),
       eq(activityLog.action, "grok.wake_acknowledged")))).toHaveLength(1);
