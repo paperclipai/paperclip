@@ -52,6 +52,24 @@ describe("ACPX launch environment", () => {
       expect(() => createSanitizedAcpxSpawnInput({ [key]: value, [CONFIGURED_ENVIRONMENT_KEYS]: JSON.stringify([key]) }, "claude")).toThrow("configured environment");
     }
   });
+  it("keeps explicit Antigravity managed-command transport without forwarding GitHub credentials", () => {
+    const helpers = { PATH: "/managed:/usr/bin", BASH_ENV: "/managed/.bashrc", ZDOTDIR: "/managed",
+      GH_CONFIG_DIR: "/managed", PAPERCLIP_GITHUB_LAUNCHER_DIR: "/managed",
+      PAPERCLIP_GITHUB_BROKER_URL: "http://127.0.0.1:3210", PAPERCLIP_GITHUB_BROKER_TOKEN: "session-capability",
+      PAPERCLIP_GITHUB_BRIDGE_TOKEN: "bridge-capability" };
+    const source = { ...helpers, GH_TOKEN: "raw-github-token", GITHUB_TOKEN: "raw-github-token",
+      PAPERCLIP_GIT_TOKEN: "raw-git-token", ANTHROPIC_BASE_URL: "https://claude-only.example" };
+    expect(createSanitizedAcpxSpawnInput(source, "antigravity").env).toEqual(helpers);
+    const { PAPERCLIP_GITHUB_LAUNCHER_DIR: _launcher, ...withoutLauncher } = source;
+    expect(createSanitizedAcpxSpawnInput(withoutLauncher, "antigravity").env).toEqual({ PATH: helpers.PATH });
+    expect(createSanitizedAcpxSpawnInput({ ...source, PAPERCLIP_GITHUB_LAUNCHER_DIR: "  " }, "antigravity").env)
+      .toEqual({ PATH: helpers.PATH });
+    for (const [key, value] of Object.entries(helpers)) vi.stubEnv(key, value);
+    const ambient = createSanitizedAcpxSpawnInput(undefined, "antigravity").env;
+    for (const key of Object.keys(helpers).filter(key => key !== "PATH")) {
+      expect(ambient).not.toHaveProperty(key);
+    }
+  });
   it("does not inherit ambient prepared storage", () => {
     vi.stubEnv("PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME", "/ambient/claude");
     vi.stubEnv("CLAUDE_CONFIG_DIR", "/ambient/claude");
