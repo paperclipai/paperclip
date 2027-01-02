@@ -6,7 +6,24 @@ import {
   buildOpenClawGatewayConfig,
   parseOpenClawGatewayStdoutLine,
 } from "@paperclipai/adapter-openclaw-gateway/ui";
-import type { AdapterExecutionContext } from "@paperclipai/adapter-utils";
+import type { AdapterExecutionContext, AdapterExecutionResult } from "@paperclipai/adapter-utils";
+import { legacyExecutionNeedsReconciliation } from "../services/legacy-execution-recovery.js";
+import { readTransientRecoveryContractFromRun } from "../services/heartbeat/retries.js";
+
+const persistedFailedRun = (
+  result: AdapterExecutionResult,
+  retry: { scheduledRetryAttempt?: number; scheduledRetryReason?: string } = {},
+) => ({
+  runtimeMode: "legacy" as const,
+  status: "failed" as const,
+  errorCode: result.errorCode ?? "adapter_failed",
+  ...retry,
+  resultJson: {
+    ...result.resultJson,
+    ...(result.errorFamily ? { errorFamily: result.errorFamily } : {}),
+    ...(result.executionRecovery ? { executionRecovery: result.executionRecovery } : {}),
+  },
+});
 
 function buildContext(
   config: Record<string, unknown>,
@@ -515,6 +532,57 @@ describe("openclaw gateway adapter execute", () => {
     const result = await execute(buildContext({}));
     expect(result.exitCode).toBe(1);
     expect(result.errorCode).toBe("openclaw_gateway_url_missing");
+  });
+
+  it("marks a CLI live-session-limit wait error as transient so the run is retried", async () => {
+    const gateway = await createMockGatewayServer({
+      waitPayload: {
+        runId: "run-123",
+        status: "error",
+        error: "FailoverError: cli_live_session_limit: claude-cli has 4/4 live sessions",
+      },
+    });
+
+    try {
+      const result = await execute(
+        buildContext({ url: gateway.url, waitTimeoutMs: 2000 }),
+      );
+
+      expect(result.exitCode).toBe(1);
+      expect(result.errorCode).toBe("openclaw_gateway_wait_error");
+      expect(result.errorMessage).toContain("cli_live_session_limit");
+      expect(result.errorFamily).toBe("transient_upstream");
+
+      // Legacy runs only take the bounded retry when they carry proof that no
+      // provider work started; otherwise they are held for reconciliation.
+      const run = persistedFailedRun(result);
+      expect(readTransientRecoveryContractFromRun(run)?.errorFamily).toBe("transient_upstream");
+      expect(legacyExecutionNeedsReconciliation(run)).toBe(false);
+      expect(
+        legacyExecutionNeedsReconciliation({ ...run, scheduledRetryAttempt: 2, scheduledRetryReason: "transient_failure" }),
+      ).toBe(true);
+    } finally {
+      await gateway.close();
+    }
+  });
+
+  it("leaves other wait errors unclassified", async () => {
+    const gateway = await createMockGatewayServer({
+      waitPayload: { runId: "run-123", status: "error", error: "tool call failed" },
+    });
+
+    try {
+      const result = await execute(
+        buildContext({ url: gateway.url, waitTimeoutMs: 2000 }),
+      );
+
+      expect(result.errorCode).toBe("openclaw_gateway_wait_error");
+      expect(result.errorFamily).toBeUndefined();
+      expect(result.executionRecovery).toBeUndefined();
+      expect(legacyExecutionNeedsReconciliation(persistedFailedRun(result))).toBe(true);
+    } finally {
+      await gateway.close();
+    }
   });
 
   it("returns adapter-managed runtime services from gateway result meta", async () => {
