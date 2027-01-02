@@ -318,11 +318,14 @@ const { spawn } = require("node:child_process");
 const socketPath = process.argv[2];
 const executable = process.argv[3];
 const args = process.argv.slice(4);
+const connections = new Set();
 const server = net.createServer((client) => {
   const upstream = net.connect(socketPath);
   client.pipe(upstream);
   upstream.pipe(client);
   const close = () => { client.destroy(); upstream.destroy(); };
+  connections.add(close);
+  client.on("close", () => connections.delete(close));
   client.on("error", close);
   upstream.on("error", close);
 });
@@ -331,10 +334,15 @@ server.listen(${SANDBOX_PROXY_PORT}, "127.0.0.1", () => {
   const forward = (signal) => { if (!child.killed) child.kill(signal); };
   process.on("SIGTERM", () => forward("SIGTERM"));
   process.on("SIGINT", () => forward("SIGINT"));
-  child.on("exit", (code, signal) => server.close(() => {
-    if (signal) process.kill(process.pid, signal);
-    else process.exit(code == null ? 1 : code);
-  }));
+  child.on("exit", (code, signal) => {
+    server.close();
+    for (const close of connections) close();
+    if (signal) {
+      process.removeAllListeners(signal);
+      process.kill(process.pid, signal);
+    }
+    process.exit(code == null ? 1 : code);
+  });
 });
 `;
   return source.trimStart();
