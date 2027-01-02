@@ -45,7 +45,7 @@ export function latestHeartbeatRunIdForIssueSubquery(
 
 export function latestHeartbeatRunIdByContextOrNativeSubquery(
   companyId: string,
-  issueId: string,
+  issueId: string | SQL,
 ): SQL {
   return sql`
     select candidate.id
@@ -95,6 +95,20 @@ export async function findLatestHeartbeatRunIdByContextOrNative(
     latestHeartbeatRunIdByContextOrNativeSubquery(companyId, issueId),
   );
   return rows[0]?.id ?? null;
+}
+
+/** `findLatestHeartbeatRunIdByContextOrNative` for many issues in one statement. */
+export async function findLatestHeartbeatRunIdsByContextOrNative(
+  dbOrTx: QueryExecutor,
+  companyId: string,
+  issueIds: readonly string[],
+): Promise<Map<string, string>> {
+  const rows = await dbOrTx.execute<{ issueId: string; id: string }>(sql`
+    select requested.issue_id as "issueId", latest.id
+    from unnest(${sql.param(issueIds)}::text[]) as requested(issue_id)
+    cross join lateral (${latestHeartbeatRunIdByContextOrNativeSubquery(companyId, sql`requested.issue_id`)}) as latest
+  `);
+  return new Map(Array.from(rows, (row) => [row.issueId, row.id]));
 }
 
 export async function hasRunningHeartbeatRunForIssue(
