@@ -1,3 +1,4 @@
+import { accessRoutes } from "../routes/access.js";
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
@@ -35,7 +36,6 @@ type Db = ReturnType<typeof createDb>;
 async function createApp(db: Db, companyId: string, userId: string) {
   process.env.PAPERCLIP_LOG_DIR = "/tmp/paperclip-test-home/logs";
   process.env.PAPERCLIP_IN_WORKTREE = "false";
-  const { accessRoutes } = await import("../routes/access.js");
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
@@ -87,12 +87,6 @@ async function createCompanyWithOwner(db: Db) {
 describeEmbeddedPostgres("access routes permissions upgrade compatibility", () => {
   let db!: Db;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
-
-  // Load the large router graph during setup so a cold CI transform does not
-  // consume the first permission assertion's timeout budget.
-  beforeAll(async () => {
-    await import("../routes/access.js");
-  }, 30_000);
 
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-access-routes-permissions-upgrade-");
