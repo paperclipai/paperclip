@@ -130,6 +130,9 @@ If the offer expires, changes or stays pending, refresh Paperclip. Copy a
 prompt again only if the original turn still shows **Copy pickup prompt**.
 If you see **Claude Duet offer expired**, wait for the run to end or use
 **Stop**. The offer can no longer be accepted.
+If the run loses the task or review, **Claude Duet assignment unavailable**
+replaces the pickup prompt. Use **View run** to check the original run.
+Wait for it to end or use **Stop**.
 Do not substitute a different queued turn. Stop in the composer targets the
 current turn. Once Paperclip records Stop, the turn loses its pickup
 prompt and shows **Stopping in Paperclip** while cancellation settles.

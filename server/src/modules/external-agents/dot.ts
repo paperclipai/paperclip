@@ -3,13 +3,13 @@ import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
 import { externalAdmissionLockSql, withExternalAdmissionGuard, withExternalExecutionAdmission } from "./admission.js";
 import { connectionActivity } from "./connection-activity.js";
-import { assignmentStopRequested, fenceTerminalDotAssignments } from "./dot-assignment-fencing.js";
+import { assignmentStopRequested, fenceTerminalDotAssignments, isTerminalOrStoppingNativePhase } from "./dot-assignment-fencing.js";
 import { createNativeExternalBroker, CONNECTED_RECEIPT_WAIT_MS, type NativeOperationOptions } from "./native-broker.js";
 import { GROK_RUNNER_RECONNECTING, type ApiDispatch } from "../../services/public-mcp/contracts.js";
 import { directTaskTools } from "./direct-task-tools.js";
 import { pendingDuetPickup, pickUpDuetRun } from "./duet-pickup.js";
 import { duetCanReadRun, duetRunFields, duetTaskCondition, readableDuetTaskIds } from "./duet-authority.js";
-import { connectDuet, duetDirectTaskPolicy, duetInstructions, duetPickupInstruction, duetQuestionGuidance, duetToolDefinitions } from "./duet.js";
+import { connectDuet, duetDirectTaskPolicy, duetInstructions, duetPickupInstruction, duetPickupRecovery, duetQuestionGuidance, duetToolDefinitions } from "./duet.js";
 import { dotDirectTaskPolicy } from "./dot-direct.js";
 import {
   authorizeDelegatedWork, delegatedRequestId, dotIntakeOriginPrefix, dotWorkKey, findIntakeTask,
@@ -525,7 +525,7 @@ function createBroker(db: Db) {
     if (run.status !== "running" || run.runtimeMode !== "native" || run.nativeSessionId !== a.normalizedSessionId
         || !ownsTask || assignmentStopRequested(run.resultJson) || (!ownsController && !reconnecting)
         || (binding.providerKind === "claude_duet" && !await duetCanReadRun(queryDb, binding, run))
-        || ["terminal_failure", "turn_stopping", "turn_stopped"].includes(run.nativePhase ?? "")
+        || isTerminalOrStoppingNativePhase(run.nativePhase)
         || companyStatus !== "active" || ["paused", "terminated", "pending_approval"].includes(agentStatus)
         || await budgetServiceInTransaction(queryDb).getInvocationBlock(a.companyId, a.agentId, { issueId: run.nativeIssueId })) {
       throw fail("The run no longer owns this task or its execution authority.");
@@ -649,6 +649,17 @@ function createBroker(db: Db) {
           arguments: { summary: "", satisfiedContract: compact.replyReport.arguments.completionClaim.contractRevision } },
       } : {}),
     };
+  }
+
+  async function currentDuetAssignment(principal: McpPrincipal, assignmentId: string, runId: string) {
+    try {
+      const { assignment } = await authorizeAssignment(principal, assignmentId, false, db, false);
+      assertAssignmentReadDeadline(assignment);
+      return assignment.runId === runId ? { state: "current" as const, assignment } : null;
+    } catch (error) {
+      if (!(error instanceof McpOAuthError) || error.code !== "access_denied") throw error;
+      return error.reason === RUNNER_RECONNECTING ? { state: "reconnecting" as const } : null;
+    }
   }
 
   async function pendingDotOffer(principal: McpPrincipal, assignmentId: string, queryDb: Db, includeAssignment: boolean) {
@@ -1031,12 +1042,15 @@ function createBroker(db: Db) {
       return b;
     },
     async collectDuetWork(principal: McpPrincipal, runId: string) {
-      const { newlyCollected, ...receipt } = await pickUpDuetRun(db, principal, runId);
+      const { newlyCollected, candidateId, ...receipt } = await pickUpDuetRun(db, principal, runId);
       if (newlyCollected) {
         const heartbeat = await admissionHeartbeat(db);
         await heartbeat.resumeQueuedRunsForAgent?.(principal.grant.companyId, principal.grant.agentId!);
       }
-      return receipt;
+      if (!candidateId) return { ...receipt, assignment: null };
+      const current = await currentDuetAssignment(principal, candidateId, receipt.runId);
+      if (!current) throw fail(`Stop. This assignment is unavailable. ${duetPickupRecovery}`);
+      return { ...receipt, assignment: current.state === "reconnecting" ? null : { id: candidateId, status: current.assignment.status } };
     },
     async mailbox(principal: McpPrincipal, after = 0, includeAssignment = false) {
       const binding = await principalBinding(principal, false, true);
@@ -1544,11 +1558,14 @@ function createBroker(db: Db) {
       const access = await boardAuthService(db).resolveBoardAccess(b.operatorId);
       const grok = b.providerKind === "grok_bot";
       if (b.providerKind === "claude_duet") {
+        const active = state?.assignment;
+        const current = active && await currentDuetAssignment(principal, active.id, active.runId);
         return {
           provider: b.providerKind, companyId: b.companyId, agentId: b.agentId, agentName: agent!.name,
           responsibleUser: access.user ? { id: access.user.id, name: access.user.name } : null,
-          ready: agent!.lifecycleState === "ready" && canAdmit(state), wakeVerified: false,
-          assignment: state?.assignment ?? null, permissions: agent!.permissions, toolUsageInstructions: duetInstructions,
+          ready: agent!.lifecycleState === "ready" && canAdmit(state) && (!active || !!current), wakeVerified: false,
+          assignment: active && current ? { ...active, status: current.state === "current" ? current.assignment.status : active.status } : null,
+          permissions: agent!.permissions, toolUsageInstructions: duetInstructions,
           idle: { read: ["paperclip_duet_capabilities", "paperclip_duet_tasks", "paperclip_duet_inbox"], start: "paperclip_duet_request_turn", instruction: duetInstructions },
           runtime: { workspace: "disabled", taskAttachments: "disabled", mcp: "first_party", leaseRenewal: "paperclip_duet_renew" },
           limitations: ["Manual pickup only", "Provider cost unavailable", "Stop revokes Paperclip access to the run. Claude may still be working."],

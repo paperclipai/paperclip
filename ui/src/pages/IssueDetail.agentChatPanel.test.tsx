@@ -675,6 +675,33 @@ describe("AgentChat desktop side panel toggle", () => {
     return { agent, first: queued(1), second: queued(2) };
   }
 
+  it("shows the active Duet warning over a stale queue until a fresh live read restores pickup", async () => {
+    const { agent, first } = duetQueue();
+    const offer = { ...first, status: "running", startedAt: first.createdAt, execution: {
+      phase: "waiting_for_provider", manualPickup: "claude_duet", lastConfirmedActivityAt: first.createdAt,
+      label: "Waiting for Claude Duet", nextAction: "Collect this assignment.",
+    } };
+    const lost = { ...offer, execution: { phase: "waiting_for_provider", cause: "duet_assignment_unavailable",
+      lastConfirmedActivityAt: first.createdAt, label: "Claude Duet assignment unavailable", nextAction: "Wait for this run to end." } };
+    testState.issue = { ...CHAT_ISSUE, executionRunId: null };
+    testState.activeRun = lost;
+    testState.liveRuns = [first];
+    const copy = () => container.querySelector('button[aria-label="Copy pickup prompt"]');
+    await renderChat(testState.issue, { agent });
+    await vi.waitFor(() => expect(container.textContent).toContain(lost.execution.nextAction));
+    expect(container.querySelector(`a[href$="/runs/${first.id}"]`)?.textContent).toContain("View run");
+    expect(copy()).toBeNull();
+    const active = client.getQueryState(queryKeys.issues.activeRun(CHAT_ISSUE.id));
+    expect(active?.data).toMatchObject({ id: first.id, execution: { cause: "duet_assignment_unavailable" } });
+    testState.liveRuns = [offer];
+    await act(async () => {
+      client.setQueryData(queryKeys.issues.liveRuns(CHAT_ISSUE.id), [offer], { updatedAt: active!.dataUpdatedAt + 1 });
+    });
+    await vi.waitFor(() => expect(copy()).not.toBeNull());
+    expect(container.textContent).toContain(offer.execution.nextAction);
+    expect(container.textContent).not.toContain(lost.execution.nextAction);
+  });
+
   it("retires a stopped retry notice when fresh pickup arrives before issue detail", async () => {
     const { agent, first } = duetQueue();
     const stopped = "cancelled-retry";
