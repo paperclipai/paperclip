@@ -20,7 +20,7 @@ export function parseFrontmatterMarkdown(raw: string): MarkdownDoc {
     return { frontmatter: {}, body: normalized.trim(), hasFrontmatter: false };
   }
 
-  const closing = normalized.indexOf("\n---\n", 4);
+  const closing = normalized.indexOf("\n---\n", 3);
   if (closing < 0) {
     return { frontmatter: {}, body: normalized.trim(), hasFrontmatter: false };
   }

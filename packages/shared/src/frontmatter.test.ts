@@ -24,6 +24,11 @@ const skillMarkdownSearchRoots = [
 ];
 
 describe("parseFrontmatterMarkdown", () => {
+  it("recognizes an empty frontmatter block, matching splitFrontmatterBlock", () => {
+    const parsed = parseFrontmatterMarkdown("---\n---\nBody\n");
+    expect(parsed).toEqual({ frontmatter: {}, body: "Body", hasFrontmatter: true });
+  });
+
   it("parses folded and literal YAML block scalars", () => {
     const folded = parseFrontmatterMarkdown([
       "---",
