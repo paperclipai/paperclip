@@ -43,6 +43,7 @@ export type HealthCompanyCreationFeature = {
 };
 
 export type HealthFeaturesStatus = {
+  authDisableSignUp?: boolean;
   companyDeletionEnabled?: boolean;
   interactiveDecisionViewsEnabled?: boolean;
   /** Controls whether organizations are created locally or delegated to an external host. */
