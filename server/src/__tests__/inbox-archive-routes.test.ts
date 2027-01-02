@@ -234,13 +234,8 @@ describeEmbeddedPostgres("inbox archive routes", () => {
     await request(appFor(agentActor(seeded))).get(path).query({ view: "index", inboxArchive: "archived" }).expect(403);
   });
 
-  it.each([false, true])("allows manual archive during human completion (existing archive: %s)", async (alreadyArchived) => {
-    const seeded = await seed();
-    const svc = issueService(db);
-    if (alreadyArchived) {
-      await svc.archiveInbox(seeded.companyId, seeded.issueId, seeded.responsibleUserId);
-    }
-    const app = appFor({
+  function responsibleUserApp(seeded: Awaited<ReturnType<typeof seed>>) {
+    return appFor({
       type: "board",
       source: "session",
       userId: seeded.responsibleUserId,
@@ -248,6 +243,56 @@ describeEmbeddedPostgres("inbox archive routes", () => {
       memberships: [{ companyId: seeded.companyId, membershipRole: "operator", status: "active" }],
       isInstanceAdmin: false,
     });
+  }
+
+  async function waitForBlockedWriter(pid: number) {
+    await expect.poll(async () => {
+      const blocked = await db.execute(sql`
+        select 1 from pg_stat_activity
+        where datname = current_database() and ${pid} = any(pg_blocking_pids(pid))
+      `);
+      return blocked.length;
+    }, { timeout: 3_000 }).toBeGreaterThan(0);
+  }
+
+  it.each(["return=representation", "return=minimal"])("rejects a stale completion after a reopen (%s)", async (prefer) => {
+    const seeded = await seed();
+    const app = responsibleUserApp(seeded);
+    const svc = issueService(db);
+    const complete = () => request(app)
+      .patch(`/api/issues/${seeded.issueId}`)
+      .set("Prefer", prefer)
+      .send({ status: "done" });
+    await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, seeded.issueId));
+
+    await complete().expect(200);
+    let pending: Promise<number> | undefined;
+    let status: number | undefined;
+    try {
+      await db.transaction(async (tx) => {
+        await svc.update(seeded.issueId, { status: "todo", actorUserId: seeded.responsibleUserId }, tx);
+        const [{ pid }] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+        pending = complete().then((response) => response.status);
+        await waitForBlockedWriter(pid);
+      });
+    } finally {
+      status = await pending;
+    }
+    expect(status).toBe(409);
+    expect((await svc.getById(seeded.issueId))?.status).toBe("todo");
+    expect(await db.select().from(issueInboxArchives)).toHaveLength(0);
+
+    await complete().expect(200);
+    expect(await db.select().from(issueInboxArchives)).toHaveLength(1);
+  });
+
+  it.each([false, true])("allows manual archive during human completion (existing archive: %s)", async (alreadyArchived) => {
+    const seeded = await seed();
+    const svc = issueService(db);
+    if (alreadyArchived) {
+      await svc.archiveInbox(seeded.companyId, seeded.issueId, seeded.responsibleUserId);
+    }
+    const app = responsibleUserApp(seeded);
     let manualArchive: Promise<{ status: number }> | undefined;
     let completed: Awaited<ReturnType<typeof svc.update>>;
     let manualStatus: number | undefined;
@@ -258,13 +303,7 @@ describeEmbeddedPostgres("inbox archive routes", () => {
         await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, seeded.issueId)).for("update");
         const [{ pid }] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
         manualArchive = request(app).post(`/api/issues/${seeded.issueId}/inbox-archive`).send({}).then((response) => response);
-        await expect.poll(async () => {
-          const blocked = await db.execute(sql`
-            select 1 from pg_stat_activity
-            where datname = current_database() and ${pid} = any(pg_blocking_pids(pid))
-          `);
-          return blocked.length;
-        }, { timeout: 3_000 }).toBeGreaterThan(0);
+        await waitForBlockedWriter(pid);
 
         // The manual request is now waiting on our parent row. Previously it
         // already owned the archive insert, so this completion formed a cycle.
@@ -365,13 +404,7 @@ describeEmbeddedPostgres("inbox archive routes", () => {
         const [{ pid }] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
         move = db.update(issues).set({ companyId: otherCompany.companyId })
           .where(eq(issues.id, seeded.issueId)).then((rows) => rows);
-        await expect.poll(async () => {
-          const blocked = await db.execute(sql`
-            select 1 from pg_stat_activity
-            where datname = current_database() and ${pid} = any(pg_blocking_pids(pid))
-          `);
-          return blocked.length;
-        }, { timeout: 3_000 }).toBeGreaterThan(0);
+        await waitForBlockedWriter(pid);
         const [stillOwned] = await tx.select().from(issues).where(eq(issues.id, seeded.issueId));
         expect(stillOwned.companyId).toBe(seeded.companyId);
       });
