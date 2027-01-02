@@ -32,6 +32,9 @@ function readNumericField(record: Record<string, unknown>, key: string) {
   return key in record ? (record[key] ?? null) : undefined;
 }
 
+const FENCE_OPENING = /^(?:(`{3,})[^`]*$|(~{3,}))/;
+const FENCE_CLOSING = /^(`{3,}|~{3,})$/;
+
 /**
  * Splits a message around one `<proposed_plan>` block. The tags must sit on
  * their own lines outside fenced code, so quoting or documenting the tag never
@@ -45,12 +48,15 @@ function splitProposedPlanBlock(value: string): { plan: string | null; rest: str
     const trimmed = lines[index]!.trim();
     // Fences are tracked inside the block too, so a fenced example tag in
     // the plan never opens or closes it.
-    const marker = /^(`{3,}|~{3,})/.exec(trimmed)?.[1];
-    if (marker) {
-      fence = fence === null ? marker[0]! : (trimmed.startsWith(fence) ? null : fence);
+    if (fence !== null) {
+      if (FENCE_CLOSING.exec(trimmed)?.[1].startsWith(fence)) fence = null;
       continue;
     }
-    if (fence !== null) continue;
+    const opening = FENCE_OPENING.exec(trimmed);
+    if (opening) {
+      fence = opening[1] ?? opening[2]!;
+      continue;
+    }
     if (start < 0 && /^<proposed_plan>$/i.test(trimmed)) start = index;
     else if (start >= 0 && /^<\/proposed_plan>$/i.test(trimmed)) {
       return {

@@ -235,6 +235,37 @@ describe("readCompletedAssistantMessageCandidate", () => {
     ])).toEqual(new Set(["msg-1"]));
   });
 
+  const proposedReply = (text: string) => readCompletedAssistantMessageCandidate({
+    seq: 3,
+    prpEvent: { sourceEventId: "runner:plan", itemId: "msg-1", payload: { kind: "agentMessage", channel: "final", text } },
+    proposedItemIds: new Set(["msg-1"]),
+  })?.text;
+  const example = "<proposed_plan>\n# Plan\n</proposed_plan>";
+
+  it.each([
+    ["a shorter backtick fence nested in a longer one", `\`\`\`\`\n\`\`\`md\n${example}\n\`\`\`\n\`\`\`\``],
+    ["a shorter tilde fence nested in a longer one", `~~~~\n~~~\n${example}\n~~~\n~~~~`],
+    ["a backtick line with an info string", `\`\`\`\n\`\`\`md\n${example}\n\`\`\``],
+    ["a tilde line with an info string", `~~~\n~~~note\n${example}\n~~~`],
+    ["a backtick fence line inside a tilde fence", `~~~\n\`\`\`\n${example}\n~~~`],
+    ["an unclosed fence", `\`\`\`\`\n\`\`\`\n${example}`],
+  ])("keeps a plan example quoted by %s", (_name, reply) => {
+    expect(proposedReply(reply)).toBe(reply);
+  });
+
+  it.each([
+    ["a longer closing fence", "```\ncode\n`````", "```\ncode\n`````"],
+    ["inline triple-backtick lines", "```pnpm test```\n```pnpm build```", "```pnpm test```\n```pnpm build```"],
+    ["one inline triple-backtick line", "```pnpm test```", "```pnpm test```"],
+  ])("removes the plan that follows %s", (_name, before, rest) => {
+    expect(proposedReply(`${before}\n${example}`)).toBe(rest);
+  });
+
+  it("does not end a plan at a closing tag inside a nested fence", () => {
+    const plan = "<proposed_plan>\n````\n```\n</proposed_plan>\n```\n````\n</proposed_plan>";
+    expect(proposedReply(`Plan ready.\n${plan}`)).toBe("Plan ready.");
+  });
+
   it("keeps the persisted PRP v1 assistant_message alias readable", () => {
     expect(
       readCompletedAssistantMessageCandidate({
