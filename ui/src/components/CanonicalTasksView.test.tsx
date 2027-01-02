@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { ToastProvider } from "@/context/ToastContext";
 import * as TaskCollectionModule from "@/components/TaskCollection";
 import { CanonicalTasksView, includeVisibleAgentSubtasks, type CanonicalTasksViewProps } from "./CanonicalTasksView";
 import type { TaskListItem } from "@/components/TaskList";
@@ -173,10 +174,12 @@ describe("CanonicalTasksView", () => {
       root.render(
         <QueryClientProvider client={client}>
           <MemoryRouter initialEntries={[initialEntry]}>
-            <TooltipProvider>
-              <CanonicalTasksView {...props} />
-              <LocationProbe />
-            </TooltipProvider>
+            <ToastProvider>
+              <TooltipProvider>
+                <CanonicalTasksView {...props} />
+                <LocationProbe />
+              </TooltipProvider>
+            </ToastProvider>
           </MemoryRouter>
         </QueryClientProvider>,
       );
