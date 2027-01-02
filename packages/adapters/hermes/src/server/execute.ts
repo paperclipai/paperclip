@@ -281,6 +281,15 @@ function cleanResponse(raw: string): string {
 // Output parsing
 // ---------------------------------------------------------------------------
 
+const RESUME_BANNER_LINE_REGEX =
+  /^↻ Resumed session \S+(?: ".*")? \(\d+ user messages?, \d+ total messages\)$/;
+const SESSION_EXIT_LINE_REGEX = /^session_id:[ \t]*\S+$/;
+
+function isHermesStatusLine(line: string): boolean {
+  const text = line.trimEnd();
+  return RESUME_BANNER_LINE_REGEX.test(text) || SESSION_EXIT_LINE_REGEX.test(text);
+}
+
 function parseHermesOutput(stdout: string, stderr: string): ParsedOutput {
   const combined = stdout + "\n" + stderr;
   const result: ParsedOutput = {};
@@ -333,6 +342,7 @@ function parseHermesOutput(stdout: string, stderr: string): ParsedOutput {
   if (stderr.trim()) {
     const errorLines = stderr
       .split("\n")
+      .filter((line) => !isHermesStatusLine(line))
       .filter((line) => /error|exception|traceback|failed/i.test(line))
       .filter((line) => !/INFO|DEBUG|warn/i.test(line)); // skip log-level noise
     if (errorLines.length > 0) {
