@@ -270,6 +270,30 @@ function stripBlockSyntax(line: string, absoluteOffset: number): { text: string;
   return { text, sourceOffset };
 }
 
+function findInlineLinkEnd(text: string, start: number): number {
+  let depth = 0;
+  let delimiter = "";
+  while (start < text.length && /\s/.test(text[start] ?? "")) start += 1;
+  for (let index = start; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === "\\") {
+      index += 1;
+    } else if (delimiter) {
+      if (char === delimiter) delimiter = "";
+    } else if (char === "<" && index === start) {
+      delimiter = ">";
+    } else if (index > start && (char === '"' || char === "'") && /\s/.test(text[index - 1] ?? "")) {
+      delimiter = char;
+    } else if (char === "(") {
+      depth += 1;
+    } else if (char === ")") {
+      if (depth === 0) return index;
+      depth -= 1;
+    }
+  }
+  return -1;
+}
+
 function addInlineMarkdownText(builder: ProjectionBuilder, text: string, sourceOffset: number): void {
   for (let index = 0; index < text.length; index += 1) {
     const char = text[index] ?? "";
@@ -291,20 +315,14 @@ function addInlineMarkdownText(builder: ProjectionBuilder, text: string, sourceO
       continue;
     }
 
-    const image = rest.match(/^!\[([^\]]*)\]\(([^)]*)\)/);
-    if (image) {
-      const altStart = absolute + 2;
-      builder.addText(image[1] ?? "", altStart);
-      index += image[0].length - 1;
-      continue;
-    }
-
-    const link = rest.match(/^\[([^\]]+)\]\(([^)]*)\)/);
-    if (link) {
-      const labelStart = absolute + 1;
-      builder.addText(link[1] ?? "", labelStart);
-      index += link[0].length - 1;
-      continue;
+    const link = rest.match(/^(!?)\[([^\]]*)\]\(/);
+    if (link && (link[1] || link[2])) {
+      const end = findInlineLinkEnd(text, index + link[0].length);
+      if (end !== -1) {
+        builder.addText(link[2] ?? "", absolute + (link[1] ? 2 : 1));
+        index = end;
+        continue;
+      }
     }
 
     if (char === "`") {

@@ -52,6 +52,33 @@ describe("document text projection", () => {
     expect(range?.markdownEnd).toBe(markdown.length);
   });
 
+  it("anchors text across a link with parentheses in its destination", () => {
+    const markdown = "Read [Mercury](https://example.org/Mercury_(planet)) today.";
+    const selector = selectorFor(markdown, "Mercury today");
+
+    expect(selector.position.markdownStart).toBe(markdown.indexOf("Mercury"));
+    expect(selector.position.markdownEnd).toBe(markdown.indexOf("today") + "today".length);
+    expect(verifyDocumentAnchorSelector({ markdown, selector }).ok).toBe(true);
+  });
+
+  it("keeps punctuation between images and links with nested or escaped parentheses", () => {
+    const markdown = String.raw`![Map](map_(v(2)).png), [notes](a\)b) (draft)`;
+
+    expect(projectMarkdownToText(markdown).text).toBe("Map, notes (draft)");
+  });
+
+  it("treats a quote at the start of a destination as part of the address", () => {
+    const markdown = "[Guide]( 'guide) today.";
+    expect(projectMarkdownToText(markdown).text).toBe("Guide today.");
+    expect(selectorFor(markdown, "Guide today").position.markdownStart).toBe(1);
+  });
+
+  it("ignores parentheses inside angle-bracket destinations and quoted titles", () => {
+    const markdown = '[Guide]( <docs/part(> "Chapter (one") and [index](index.md).';
+
+    expect(projectMarkdownToText(markdown).text).toBe("Guide and index.");
+  });
+
   it("preserves non-link punctuation", () => {
     const markdown = "Keep (parenthetical) [plain brackets] visible.";
     const projection = projectMarkdownToText(markdown);
