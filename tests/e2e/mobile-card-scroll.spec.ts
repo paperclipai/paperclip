@@ -52,6 +52,7 @@ for (const surface of ["Chat", "Tasks"]) test(`long mobile approval cards scroll
     },
   } }));
 
+  await page.route(url => url.pathname === "/api/announcements/current", route => route.fulfill({ json: null }));
   const route = surface === "Chat"
     ? `/${company.issuePrefix}/chats/${agent.id}`
     : `/${company.issuePrefix}/issues/${issue.identifier}`;
