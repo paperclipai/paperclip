@@ -7,6 +7,7 @@ import { activityLog, agents, authUsers, companies, companyMemberships, createDb
   principalPermissionGrants, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { agentPermissionGrantRoutes } from "../routes/agent-permission-grants.js";
 import { builtInAgentService } from "../services/built-in-agents.js";
+import { completeAgentHireApproval } from "../services/agent-hiring.js";
 import { agentCommentaryRoutes } from "../routes/agent-commentary.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -21,12 +22,12 @@ describe("Board agent permission grants", () => {
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
 
-  async function seed(role = "general") {
+  async function seed(role = "general", status = "idle") {
     const companyId = randomUUID(), agentId = randomUUID(), userId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Permission grants", issuePrefix: `G${companyId.slice(0, 6)}` });
     await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.com`,
       createdAt: new Date(), updatedAt: new Date() });
-    await db.insert(agents).values({ id: agentId, companyId, name: "Reader", role, adapterType: "process", status: "idle" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Reader", role, adapterType: "process", status });
     await db.insert(companyMemberships).values([
       { companyId, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" },
       { companyId, principalType: "agent", principalId: agentId, membershipRole: "member", status: "active" },
@@ -100,6 +101,22 @@ describe("Board agent permission grants", () => {
     ));
     await builtInAgentService(db).ensureCompanyDefaultAgentGrants(f.companyId);
     expect(await keys()).toEqual(["agents:configure"]);
+  });
+
+  it("keeps grants revoked while pending out of hire approval activation grants", async () => {
+    const f = await seed("ceo", "pending_approval"), api = owner(f);
+    for (const permissionKey of ["agents:configure", "skills:create"]) {
+      expect((await request(api).patch(path(f)).send({ permissionKey, enabled: false })).status).toBe(200);
+    }
+    const [pending] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    await db.transaction(async (tx) => {
+      await completeAgentHireApproval(tx as never,
+        { ...pending, status: "idle" } as never, pending as never);
+    });
+    const keys = (await grants(f)).map(row => row.permissionKey);
+    expect(keys).not.toContain("agents:configure");
+    expect(keys).not.toContain("skills:create");
+    expect(keys).toContain("agents:read");
   });
 
   it("denies agent self-grants, foreign-company owners, and users without permission-management authority", async () => {

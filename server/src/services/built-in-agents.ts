@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { readPaperclipSkillSyncPreference, writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { and, desc, eq, inArray, ne } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agents, builtInManagedResources, companies, issueThreadInteractions, issues, routines, routineTriggers, fileStorageDb } from "@paperclipai/db";
+import { activityLog, agents, builtInManagedResources, companies, issueThreadInteractions, issues, principalPermissionGrants, routines, routineTriggers, fileStorageDb } from "@paperclipai/db";
 import { agentHarnessType, paperclipRunnerProfileForHarness, agentRunner, syncRoutineVariablesWithTemplate, type AgentRunnerChoice } from "@paperclipai/shared";
 import type { Agent, Approval, CompanySkill, PermissionKey, Routine, RoutineTrigger, RoutineVariable } from "@paperclipai/shared";
 import { conflict, HttpError, notFound, unprocessable } from "../errors.js";
@@ -741,12 +741,26 @@ export function builtInAgentService(db: Db) {
     );
     if (rootCeoRows.length !== 1) return 0;
     const rootCeo = rootCeoRows[0]!;
-    const denials = rootAgentDefaultGrantDenials(rootCeo.permissions);
-    return ensureAgentDefaultGrants(
-      companyId,
-      rootCeo.id,
-      ROOT_AGENT_DEFAULT_GRANT_KEYS.filter((permissionKey) => !denials[permissionKey]),
-    );
+    await accessSvc.ensureMembership(companyId, "agent", rootCeo.id, "member", "active");
+    // Read the denials and write the grants under the same agent-row lock
+    // the board revoke route takes. A revoke that commits first is seen
+    // here; one that starts after waits, then deletes what was inserted.
+    return db.transaction(async (tx) => {
+      const [locked] = await tx.select({ permissions: agents.permissions }).from(agents)
+        .where(eq(agents.id, rootCeo.id)).for("no key update");
+      if (!locked) return 0;
+      const denials = rootAgentDefaultGrantDenials(locked.permissions);
+      const grantKeys = ROOT_AGENT_DEFAULT_GRANT_KEYS.filter((permissionKey) => !denials[permissionKey]);
+      if (grantKeys.length === 0) return 0;
+      await tx.insert(principalPermissionGrants).values(grantKeys.map((permissionKey) => ({
+        companyId, principalType: "agent" as const, principalId: rootCeo.id, permissionKey, scope: null,
+      }))).onConflictDoUpdate({
+        target: [principalPermissionGrants.companyId, principalPermissionGrants.principalType,
+          principalPermissionGrants.principalId, principalPermissionGrants.permissionKey],
+        set: { scope: null, updatedAt: new Date() },
+      });
+      return grantKeys.length;
+    });
   }
 
   async function ensureCompanyDefaultAgentGrants(companyId: string) {

@@ -10,7 +10,7 @@ import { eq } from "drizzle-orm";
 import { unprocessable } from "../errors.js";
 import { agentRecordQueries, isPlainRecord, configPatchFromApprovalPayload, normalizeRuntimeConfigForNewAgent,
   deduplicateAgentName, type CreateAgentData, type CreateAgentOptions, type AgentConfigurationPatch, type AgentHireRecord } from "../lib/agent-records.js";
-import { CEO_HIRING_DENIAL_KEY, ROOT_AGENT_DEFAULT_GRANT_DENIALS_KEY, normalizeAgentPermissions, permissionsImplyLowTrust, NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS,
+import { CEO_HIRING_DENIAL_KEY, ROOT_AGENT_DEFAULT_GRANT_DENIALS_KEY, normalizeAgentPermissions, permissionsImplyLowTrust, NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS, rootAgentDefaultGrantDenials,
   newStandardAgentGrantScope } from "../lib/agent-permissions.js";
 import { readBuiltInAgentMarker } from "../lib/built-in-agent-metadata.js";
 import { secretService, assertClaudeOAuthBindingInvariant } from "./secrets.js";
@@ -158,7 +158,13 @@ export async function prepareAgentHireApproval(txDb: Db, existing: AgentHireReco
   if (patch.permissions !== undefined) {
     // The pending-approval activation replays the original hire
     // request, so the new-agent creation default applies.
-    patch.permissions = normalizeAgentPermissions(preserveAgentInteractionPermissions(existing.permissions, patch.permissions), { context: "create" });
+    const grantDenials = rootAgentDefaultGrantDenials(existing.permissions);
+    patch.permissions = normalizeAgentPermissions({
+      ...preserveAgentInteractionPermissions(existing.permissions, patch.permissions),
+      // Board revocations recorded while pending are not the payload's to drop.
+      ...(Object.keys(grantDenials).length > 0
+        ? { [ROOT_AGENT_DEFAULT_GRANT_DENIALS_KEY]: grantDenials } : {}),
+    }, { context: "create" });
   }
   if (hasApprovedAdapterConfig) {
     await agentCredentialService(txDb).enforceClaudeOAuthBindingClaim(txDb, {
@@ -182,9 +188,15 @@ export async function prepareAgentHireApproval(txDb: Db, existing: AgentHireReco
 export async function completeAgentHireApproval(txDb: Db, updated: AgentHireRecord, existing: AgentHireRecord) {
   const tx = txDb;
   await agentCredentialService(txDb).syncAgentSecretBindings(updated, txDb, existing.adapterConfig);
-  if (!permissionsImplyLowTrust(updated.permissions) && !readBuiltInAgentMarker(updated.metadata)) {
+  // A board revocation recorded while the hire was pending survives
+  // approval: activation grants exclude the denied keys.
+  const denials = { ...rootAgentDefaultGrantDenials(existing.permissions),
+    ...rootAgentDefaultGrantDenials(updated.permissions) };
+  const grantKeys = NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS.filter(
+    (permissionKey) => !(permissionKey in denials));
+  if (!permissionsImplyLowTrust(updated.permissions) && !readBuiltInAgentMarker(updated.metadata) && grantKeys.length > 0) {
     await tx.insert(principalPermissionGrants).values(
-      NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS.map((permissionKey) => ({
+      grantKeys.map((permissionKey) => ({
         companyId: updated.companyId,
         principalType: "agent" as const,
         principalId: updated.id,
