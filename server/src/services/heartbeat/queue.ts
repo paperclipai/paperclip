@@ -221,6 +221,7 @@ import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
 import {
   AgentRunSlotsFull,
   assertNoExternalOverlapAndRunSlotFree,
+  findLiveAgentRun,
   pipelineExternalAdmissionGuardAndRunSlotCheck,
 } from "./run-slot-admission.js";
 import {
@@ -5033,6 +5034,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (source === "timer" && !policy.enabled) {
       await writeSkippedRequest("heartbeat.disabled", {}, { enabled: false });
       return null;
+    }
+    if (source === "timer") {
+      const liveRun = await findLiveAgentRun(db, { companyId: agent.companyId, agentId });
+      if (liveRun) {
+        await writeSkippedHeartbeatRequest("heartbeat.timer.agent_busy", {
+          reason: "A run is already running or queued for this agent.",
+          runId: liveRun.id,
+          status: liveRun.status,
+        });
+        await markTimerHeartbeatChecked(agentId, source);
+        return null;
+      }
     }
     if (source !== "timer" && !policy.wakeOnDemand) {
       await writeSkippedRequest("heartbeat.wakeOnDemand.disabled", {}, { wakeOnDemand: false });
