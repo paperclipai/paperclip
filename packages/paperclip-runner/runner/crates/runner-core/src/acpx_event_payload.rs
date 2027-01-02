@@ -454,6 +454,39 @@ pub(crate) fn fit_redacted_display_to_length_bounds(event_type: &str, payload: &
     }
 }
 
+pub(crate) fn omit_file_patches(payload: &mut Value) {
+    for list in ["fileChanges", "files"] {
+        let Some(changes) = payload.get_mut(list).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for change in changes {
+            if change.get("diff").is_some_and(Value::is_string) {
+                change["diff"] = Value::Null;
+                change["diffTruncated"] = Value::Bool(true);
+            }
+        }
+    }
+}
+
+pub(crate) fn is_informational_display(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "plan.updated"
+            | "research.started"
+            | "research.progressed"
+            | "research.completed"
+            | "model.route.changed"
+            | "model.verification.updated"
+            | "context.compacted"
+            | "artifact.viewed"
+            | "review.mode.changed"
+            | "memory.citation.referenced"
+            | "wait.started"
+            | "wait.completed"
+            | "provider.notice.recorded"
+    )
+}
+
 fn sanitize_question_set(mut value: Value) -> Result<Value, LocalRunnerError> {
     let original = value.clone();
     let Some(question_set) = value.as_object_mut() else {
