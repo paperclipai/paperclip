@@ -4985,20 +4985,16 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           logger.info({ event: "execution_workspace.git_cache_expiration", executionWorkspaceId: workspace.id,
             companyId: workspace.companyId, dryRun: opts.gitCacheExpirationDryRun ?? false, ...expiration },
           "Git workspace cache expiration inspected");
-          // Only a claimed row stays away from the reaper. A dry run or an
-          // early decline changed no row, so fall through to the usual
-          // cooldown, delivery, and archive rules below. A live consumer, a
-          // busy lifecycle lock, or a changed row also stops here. So does a
-          // decline that found unique local data (ignored files, an original
-          // head, or reflog commits): the reaper's tracked/untracked checks
-          // cannot see ignored files, so falling through could delete them.
+          // Fall through to the reaper only when expiration affirmatively
+          // proved the workspace reproducible and changed no row: a clean
+          // dry run (candidate, no skip reason). Every decline stays away
+          // from the reaper, because decline reasons can mean hidden local
+          // data the reaper's tracked/untracked checks cannot see (ignored
+          // files, skip-worktree modifications, nested checkouts, restore
+          // points that could not be stored). Listing individual reasons
+          // here would let any unlisted one reach deletion.
           if (expiration.claimed || expiration.expired || isClosedExecutionWorkspaceStatus(workspace.status)
-            || expiration.skipReason === "live_or_unresolved_consumer"
-            || expiration.skipReason === "lifecycle_busy"
-            || expiration.skipReason === "unique_ignored_files"
-            || expiration.skipReason === "unique_original_head"
-            || expiration.skipReason === "unique_reflog_commits"
-            || expiration.skipReason === "workspace_changed") {
+            || !expiration.candidate || expiration.skipReason !== null) {
             if (expiration.candidate) result.eligible += 1;
             continue;
           }

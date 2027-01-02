@@ -329,8 +329,8 @@ describeEmbeddedPostgres("terminal workspace compaction", () => {
       gitCacheExpirationDryRun: false,
     });
 
-    // The early decline falls through, and the reaper's local-data rule keeps it.
-    expect(await svc.sweepTerminalWorkspaces()).toMatchObject({ archived: 0, skippedUndelivered: 1 });
+    // Only a clean dry run falls through; a decline never reaches the reaper.
+    expect(await svc.sweepTerminalWorkspaces()).toMatchObject({ archived: 0 });
     expect(await workspaceStatus(seeded.executionWorkspaceId)).toBe("active");
     await expectWorkPreserved(seeded.worktreePath);
   }, 30_000);
@@ -351,6 +351,23 @@ describeEmbeddedPostgres("terminal workspace compaction", () => {
     expect(await workspaceStatus(seeded.executionWorkspaceId)).toBe("active");
     expect(await exists(path.join(seeded.worktreePath, ".env"))).toBe(true);
     expect(await exists(path.join(seeded.worktreePath, "local-data/state.json"))).toBe(true);
+  }, 30_000);
+
+  it("keeps a worktree whose tracked changes are hidden by skip-worktree", async () => {
+    const seeded = await seedWorkspace({ populate: false, terminalAgoMs: 48 * HOUR_MS });
+    await git(seeded.worktreePath, ["update-index", "--skip-worktree", "README.md"]);
+    await writeFile(path.join(seeded.worktreePath, "README.md"), "local edit\n");
+    const svc = service({
+      workspaceCompactionDelayMs: null,
+      gitCacheExpirationEnabled: true,
+      gitCacheExpirationDryRun: false,
+    });
+
+    // git status cannot see the modification, so the expiration decline
+    // must not fall through to the reaper.
+    expect(await svc.sweepTerminalWorkspaces()).toMatchObject({ archived: 0 });
+    expect(await workspaceStatus(seeded.executionWorkspaceId)).toBe("active");
+    expect(await exists(path.join(seeded.worktreePath, "README.md"))).toBe(true);
   }, 30_000);
 
   it("leaves leftover trash for a later sweep when a sweep skips compaction", async () => {
