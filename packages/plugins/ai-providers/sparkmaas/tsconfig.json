@@ -1,0 +1,23 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "ESNext",
+    "strict": true,
+    "skipLibCheck": true,
+    "types": [
+      "node"
+    ],
+    "paths": {
+      "@paperclipai/plugin-sdk": [
+        "../../sdk/dist/index"
+      ]
+    },
+    "typeRoots": [
+      "../../sdk/node_modules/@types"
+    ],
+    "moduleResolution": "Bundler"
+  },
+  "include": [
+    "src"
+  ]
+}

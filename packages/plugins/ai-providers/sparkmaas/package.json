@@ -1,0 +1,22 @@
+{
+  "name": "@paperclipai/plugin-sparkmaas",
+  "version": "0.1.0",
+  "private": true,
+  "description": "iFlytek Spark MaaS for local OpenCode and Hermes sessions in Paperclip",
+  "license": "MIT",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "paperclipPlugin": {
+    "manifest": "./dist/manifest.js",
+    "worker": "./dist/worker.js"
+  },
+  "scripts": {
+    "prebuild": "node ../../../../scripts/ensure-plugin-build-deps.mjs",
+    "build": "tsc --noEmit && esbuild src/manifest.ts src/worker.ts --bundle --platform=node --format=esm --target=node24 --outdir=dist --banner:js=\"import {createRequire} from 'node:module';const require=createRequire(import.meta.url);\""
+  },
+  "engines": {
+    "node": ">=24.11.0"
+  }
+}
