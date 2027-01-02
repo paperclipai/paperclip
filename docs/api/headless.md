@@ -140,9 +140,15 @@ Requires `channels.manage` scope plus channel-creator, company owner/admin, or i
 
 ### Interactions (`ask`, `confirm`, `approve`, `reject`)
 
-- `POST /api/issues/:id/ask`: Creates a pending `ask_user_questions` interaction (`choices?`, `humanOnly?`, `requeueOnResolve?`). Requires valid active claim token if the issue currently has an active claim lease (`409 claim_lost`).
-- `POST /api/issues/:id/confirm`: Creates a pending `request_confirmation` interaction (`humanOnly?`, `requeueOnResolve?`), subject to active claim-token verification.
+- `POST /api/issues/:id/ask` creates a pending `ask_user_questions` interaction. Send `question` in the request body. Optional fields include `choices`, `humanOnly`, and `continuationPolicy`. Agents cannot set `humanOnly` to `true`.
+- `POST /api/issues/:id/confirm` creates a pending `request_confirmation` interaction. Send `prompt` in the request body. Optional fields include `humanOnly`, `wakeOnAccept`, and `continuationPolicy`.
 - `POST /api/issues/:id/approve` & `POST /api/issues/:id/reject`: Resolves pending confirmations/questions (enforcing `humanOnly` against agent callers), sets `decision: "approved" | "rejected"`, optionally requeues the task to `todo`, and wakes the assigned agent when configured.
+
+If the issue has an active claim, include a valid claim token with `ask` or `confirm` to avoid `409 claim_lost`.
+
+To requeue a blocked task on approval, set `"continuationPolicy": "requeue_on_resolve"` on `ask` or `confirm`. Approval returns the task to `todo` only if its dependencies are ready and no other interactions are pending. Both endpoints also accept `none` and `wake_assignee`.
+
+Only `confirm` accepts `wake_assignee_on_accept`. Setting `"wakeOnAccept": true` selects this policy unless you specify `continuationPolicy` explicitly.
 
 ### Schedules & Board Events
 
