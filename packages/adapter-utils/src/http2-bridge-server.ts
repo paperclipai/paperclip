@@ -539,10 +539,13 @@ const REQUEST_PSEUDO_HEADER_NAMES = [":method", ":scheme", ":authority", ":path"
  * builder — never a second, independent parse of the raw header.
  *
  * The parser rejects a request that carries any of: a duplicate pseudo-header,
- * a missing or empty `:path`, a non-origin-form path, an encoded slash, a
- * backslash, a NUL byte, or a dot segment (checked before URL normalization
- * would silently remove it, and after percent-decoding each segment, so an
- * encoded dot segment cannot slip through).
+ * a missing or empty `:path`, a non-origin-form path, an encoded slash in the
+ * query string or at a path-segment edge (interior encoded slashes stay
+ * percent-encoded through the route allowlist and the forward URL, so they
+ * can never become real separators on this host), a backslash, a NUL byte, or
+ * a dot segment (checked before URL normalization would silently remove it,
+ * and after percent-decoding each segment, so an encoded dot segment cannot
+ * slip through).
  */
 export function parseCanonicalBridgeRequestPath(
   headers: http2.IncomingHttpHeaders,
@@ -561,9 +564,6 @@ export function parseCanonicalBridgeRequestPath(
   if (!rawPath.startsWith("/") || rawPath.startsWith("//") || rawPath.includes("://")) {
     return { ok: false, reason: "non_origin_form" };
   }
-  if (/%2f/i.test(rawPath)) {
-    return { ok: false, reason: "encoded_slash" };
-  }
   if (rawPath.includes("\\")) {
     return { ok: false, reason: "backslash" };
   }
@@ -572,6 +572,9 @@ export function parseCanonicalBridgeRequestPath(
   }
   const queryIndex = rawPath.indexOf("?");
   const rawPathname = queryIndex === -1 ? rawPath : rawPath.slice(0, queryIndex);
+  if (queryIndex !== -1 && /%2f/i.test(rawPath.slice(queryIndex))) {
+    return { ok: false, reason: "encoded_slash" };
+  }
   for (const segment of rawPathname.split("/")) {
     let decoded: string;
     try {
@@ -581,6 +584,16 @@ export function parseCanonicalBridgeRequestPath(
     }
     if (decoded === "." || decoded === "..") {
       return { ok: false, reason: "dot_segment" };
+    }
+    // An encoded slash is allowed only strictly inside a segment (folder-style
+    // identifiers such as "aeo/competitors" arrive as "aeo%2Fcompetitors").
+    // Both the route allowlist and the forward path operate on the raw,
+    // still-encoded segment, so it can never become a real separator here. A
+    // decoded slash at a segment edge is rejected so a smuggled separator can
+    // never stand alone.
+    const firstSlash = decoded.indexOf("/");
+    if (firstSlash === 0 || (firstSlash !== -1 && decoded.lastIndexOf("/") === decoded.length - 1)) {
+      return { ok: false, reason: "encoded_slash" };
     }
   }
   // Every raw-string check above passed, and the path carries no dot segment,
