@@ -34,16 +34,21 @@ for request routing and qualification across providers.
    previewing consumes no code and creates no grant. No operator sign-in in Dot’s browser is
    needed. The personal `/mcp/paperclip` connection
    cannot execute as Dot.
-   If Dot cannot add the plugin, expand **Set up the plugin manually** in the
-   invitation or runtime settings. Follow the ChatGPT Plugins and OAuth steps
-   there. Once you allow access, the invitation shows **Copy verification prompt**
-   while it waits for Dot to enable or confirm task updates. In Runtime settings,
-   find this action under **Finish setup in Dot**. Send the prompt in your Dot
-   conversation with the connected plugin attached. It verifies event delivery
-   without another pairing code, avatar import or standing permission to reply
-   in chat. Only the signed-in person who paired this Dot can copy that prompt.
-   Other operators can see the connection status and ask that person to finish
-   verification. If Paperclip
+   You can start directly with **Set up the plugin manually** in the
+   invitation. Follow the ChatGPT Plugins and OAuth steps there, then use
+   **Copy pairing code** for Paperclip’s authorization page. After you allow
+   access, return to the invitation and choose **Copy manual setup prompt**.
+   Send it with the connected plugin attached. This one setup message verifies
+   task updates, requests the initial avatar import, and provides instructions
+   for future chat requests. If the clipboard is unavailable, select the
+   visible code or prompt and copy it yourself. The code belongs on Paperclip’s
+   authorization page.
+   If you originally sent the full setup prompt or are finishing from Runtime,
+   use **Copy verification prompt** if Dot still needs to confirm task updates.
+   This action verifies event delivery and preserves the existing chat
+   instructions and avatar. Only the signed-in person who paired this Dot can
+   copy these prompts. Other operators can see the connection status and ask
+   that person to finish verification. If Paperclip
    reports that authorization is no longer valid, open this agent’s
    **Harness / Runtime** settings. Choose **Revoke connection**, then **Pair Dot**
    to authorize a new connection before retrying any expired test event.
@@ -271,9 +276,10 @@ any other action. Existing permission and approval requirements apply.
 Pass the assignment ID, the completed `paperclip_finish` report for
 the exact completion contract, a stable `reportRequestId` and a distinct
 finish `requestId`. Paperclip binds acceptance to that exact proposal.
-Runner records acceptance, the report and finish separately. When the Runner
-is connected to the server handling the request, Paperclip shares one
-12-second receipt wait budget across all three phases.
+Runner records acceptance, the report and finish separately. These phases
+share a 12-second receipt wait budget. If the server handling the request
+has no local controller, it waits up to 2.5 seconds per phase within this
+budget. This gives the owning server time to recover a missed notification.
 After a lost response, repeat the same call with identical arguments.
 If the original finishes during the retry, Paperclip checks the pairing
 and returns the saved result only for the same request IDs and report.
@@ -289,10 +295,10 @@ Dot can call `paperclip_dot_finish` once after explicit acceptance if the
 tool schema supports `report`. Pass the
 `paperclip_finish` name and arguments as `report`, a stable `reportRequestId`,
 and a distinct stable finish `requestId`. Paperclip validates the report and
-passes its canonical result to Runner to finish the turn. When Runner is
-connected to the server handling the request, the report and finish share one
-12-second receipt wait budget. If a retry overlaps completion, the same
-pairing, request IDs and report recover the saved result.
+passes its canonical result to Runner to finish the turn. The report and
+finish share the same 12-second wait budget. The 2.5-second limit per
+phase applies when the server has no local controller. If a retry overlaps
+completion, the same pairing, request IDs and report recover the saved result.
 Use this path for simple replies that require no evidence, files, verification,
 or continuation.
 
@@ -683,7 +689,7 @@ status `paused` does not require an operator resume in these states. The live
 checks continue until the binding and agent lifecycle are both ready. A manual
 pause or pending hire approval still blocks setup.
 
-Enable **OpenAI Dot**, then choose **New Agent → Invite an external agent → Dot**. Copy the setup prompt into your Dot. Paperclip creates a scoped Runner agent and watches connection, event subscription, and a harmless event round trip. If your company requires hire approval, approve the agent before copying its pairing prompt. The test event is sent automatically after the callback is verified; Retry test event remains available if confirmation times out.
+Enable **OpenAI Dot**, then choose **New Agent → Invite an external agent → Dot**. Send the setup prompt to your Dot, or choose the manual plugin steps first. Paperclip creates a scoped Runner agent and watches connection, event subscription, and a harmless event round trip. If your company requires hire approval, approve the agent before copying its pairing prompt. The test event is sent automatically after the callback is verified; Retry test event remains available if confirmation times out.
 
 Event subscriptions last up to 24 hours. Runtime and an open invitation recheck the connection when the last active subscription is due to expire. If it expires, Dot stays paired but cannot start new work. When the agent is idle, the person who paired it can choose **Copy renewal prompt** in Runtime or the open invitation. Send the prompt in the Dot conversation that uses the existing private plugin. It checks the pairing before asking Dot to renew `paperclip.dot.mailbox_updated` with the existing callback and schedules. The connection status updates automatically after renewal. If the subscription expires or stops during Runner startup, Paperclip checks it again before creating a new offer. Renew task updates and retry the saved run. Work that was already offered keeps its existing pickup deadline.
 

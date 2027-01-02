@@ -48,6 +48,16 @@ describe("Duet pickup", () => {
     ]);
   });
 
+  it("goes from the selected run to pickup without asking for inbox discovery", async () => {
+    await act(async () => button("Copy pickup prompt").click());
+    const prompt = writeText.mock.calls[0]![0];
+    expect(prompt).toContain(`agentId is ${run.agentId}`);
+    expect(prompt).toContain(`assignment.runId matches ${run.id}`);
+    expect(prompt).toContain(`paperclip_duet_pick_up with runId ${run.id}`);
+    expect(prompt).toMatch(/paperclip_duet_read.*paperclip_duet_accept/);
+    expect(prompt).not.toContain("paperclip_duet_inbox");
+  });
+
   it("keeps the exact prompt selectable after clipboard failure and allows a retry", async () => {
     writeText.mockRejectedValueOnce(new Error("Denied"));
     await act(async () => button("Copy pickup prompt").click());

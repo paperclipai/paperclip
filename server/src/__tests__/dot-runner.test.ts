@@ -4595,7 +4595,7 @@ describe("durable Dot Runner integration", () => {
     } finally { await close(); }
   }, 70_000);
 
-  it.each(["first reply", "cross-replica reply", "slow connected acceptance", "slow connected report", "lost response", "settling replay",
+  it.each(["first reply", "cross-replica reply", "missed report hint", "slow connected acceptance", "slow connected report", "lost response", "settling replay",
     "settling finish replay", "revoked replay", "pending acceptance", "correction", "late correction", "Stop"] as const)(
     "accepts and replies to a compact Dot chat through MCP and Runner (%s)", async scenario => {
       const requestId = randomUUID(), reportRequestId = randomUUID();
@@ -4604,6 +4604,7 @@ describe("durable Dot Runner integration", () => {
       const settling = scenario === "settling replay" || scenario === "revoked replay" || separate;
       let acceptId: string = explicitId;
       const slowConnected = scenario === "slow connected acceptance" || scenario === "slow connected report";
+      const slowRemote = scenario === "cross-replica reply";
       const pendingFallback = scenario === "pending acceptance" || scenario === "late correction";
       const calls = pendingFallback ? captureAgentCalls() : undefined;
       const held = holdDotRunnerOperation(() => {
@@ -4612,7 +4613,7 @@ describe("durable Dot Runner integration", () => {
       });
       const { f, heartbeat, assignment, assignmentId, issueId, work, call, status, close } =
         await startExternalChatAssignment("openai_dot", "Reply with ten plus one.", "paperclip", explicitId, true, separate, 25_000,
-          slowConnected || pendingFallback || settling ? held.install : undefined);
+          slowConnected || slowRemote || pendingFallback || settling ? held.install : undefined);
       const name = separate ? "paperclip_dot_finish" : "paperclip_dot_accept_and_reply";
       const input = (summary: string) => ({
         assignmentId,
@@ -4739,18 +4740,34 @@ describe("durable Dot Runner integration", () => {
           held.setDisconnected(false);
           if (!accepting) await correct();
         }
-        if (scenario === "cross-replica reply") {
+        if (slowRemote || scenario === "missed report hint") {
           const replica = createDb(externalUrl ?? temporary.connectionString);
           try {
             enableDatabaseWorkNotifications(replica);
             const hints: string[] = [];
+            let cap = Infinity;
             await replica.$client.listen(DATABASE_WORK_CHANNEL, payload => {
               if (!payload.includes(assignment.runId)) return;
               hints.push(payload);
+              if (hints.length === 2) {
+                // Cap elapsed time from report reservation past the old 1.5 s limit.
+                // The real drain still runs, without a 500 ms CI scheduling race.
+                cap = performance.now() + 2_000;
+                if (!slowRemote) return; // Only the periodic drain can recover the report.
+              }
               receiveDatabaseWorkNotification(f.db, payload);
             });
             const remote = grokTestClient({ ...f, db: replica });
-            expect(await remote(name, args)).toMatchObject({ phase: "finish", status: "completed" });
+            const now = performance.now.bind(performance);
+            const clock = vi.spyOn(performance, "now").mockImplementation(() => Math.min(now(), cap));
+            const [reply] = await Promise.all([
+              remote.send(name, args).timeout(10_000),
+              slowRemote && held.waitForForward().then(async () => {
+                await delay(1_650); // test-budget:allow-sleep: Keep the remote report pending past the old deadline.
+                held.release();
+              }),
+            ]).finally(() => clock.mockRestore());
+            expect(reply.body.result.structuredContent.result).toMatchObject({ phase: "finish", status: "completed" });
             await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
             expect(hints).toHaveLength(3);
             expect(await remote(name, args)).toMatchObject({ phase: "finish", status: "completed" });
