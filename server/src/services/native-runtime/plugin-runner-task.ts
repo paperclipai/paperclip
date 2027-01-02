@@ -13,6 +13,7 @@ import { redactSensitiveText } from "../../redaction.js";
 import type { NativeExecutionContext } from "./native-execution-context.js";
 import {
   RemoteRunnerRecoveryError,
+  SETTLED_EXIT_PROOF_READ_STATE_TIMEOUT_MS,
   attachRemoteRunnerRecoveryDiagnostic,
   diagnosticMatchesSettledRunnerExit,
   formatStoppedPluginTaskCompletionDiagnostic,
@@ -40,14 +41,34 @@ async function createStoppedPluginRunnerTaskError(
   settledExitPolicy?: SettledRemoteRunnerExitPolicy,
 ): Promise<unknown> {
   const operation = environmentTaskOperationSchema.parse({ kind: "read_state", identity });
+  const readStateTimeoutMs = settledExitPolicy ? SETTLED_EXIT_PROOF_READ_STATE_TIMEOUT_MS : undefined;
+  const readStateWithRetry = async () => {
+    if (!settledExitPolicy) return task(operation);
+    const retryDelaysMs = [100, 300] as const;
+    const deadline = Date.now() + SETTLED_EXIT_PROOF_READ_STATE_TIMEOUT_MS;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await task(operation);
+      } catch (error) {
+        const meta = readPluginTaskError(error);
+        const backoffMs = retryDelaysMs[attempt];
+        if (!meta || isNonRetryablePluginTaskError(meta) || backoffMs === undefined || Date.now() + backoffMs >= deadline) {
+          throw error;
+        }
+        await delay(backoffMs);
+        if (Date.now() >= deadline) throw error;
+      }
+    }
+  };
   const { durableState, readStateRecord, exitedDiagnostics } =
     operation.kind === "read_state"
       ? await readStoppedPluginTaskDiagnostics({
           status,
-          readState: () => task(operation),
+          readState: readStateWithRetry,
           parseStateResult: (raw) => environmentTaskResultSchema.parse(raw),
           matchesIdentity: (state) => pluginRunnerStateMatchesIdentity(state, operation.identity),
           redact: redactSensitiveText,
+          ...(readStateTimeoutMs !== undefined ? { timeoutMs: readStateTimeoutMs } : {}),
         })
       : { durableState: "not_retained" as const, readStateRecord: undefined, exitedDiagnostics: {} };
   const error = new RemoteRunnerRecoveryError({
