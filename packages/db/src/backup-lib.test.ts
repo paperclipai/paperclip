@@ -107,6 +107,73 @@ describe("runDatabaseBackup", () => {
     }
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
+  it("streams the pg_dump archive to a .part file and renames it only when complete", async () => {
+    const connectionString = await createTempDatabase();
+    const backupDir = createTempDir("checkpoint-pg-dump-part-");
+    const executable = path.join(backupDir, "pg-dump-fixture");
+    const listingDuringDump = path.join(backupDir, "during-dump.txt");
+    fs.writeFileSync(
+      executable,
+      [
+        "#!/bin/sh",
+        "i=0",
+        `while [ "$i" -lt 200 ]; do`,
+        `  ls "${backupDir}" 2>/dev/null | grep -q '\\.part$' && break`,
+        "  i=$((i + 1))",
+        "  sleep 0.05",
+        "done",
+        `ls "${backupDir}" > "${listingDuringDump}"`,
+        "printf 'SELECT 1;\\n'",
+        "",
+      ].join("\n"),
+      { mode: 0o700 },
+    );
+    const previous = process.env.PAPERCLIP_PG_DUMP_PATH;
+    process.env.PAPERCLIP_PG_DUMP_PATH = executable;
+    try {
+      const result = await runDatabaseBackup({
+        connectionString,
+        backupDir,
+        backupEngine: "pg_dump",
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      });
+      const namesDuringDump = fs.readFileSync(listingDuringDump, "utf8").split("\n");
+      expect(namesDuringDump.filter(name => name.endsWith(".sql.gz"))).toEqual([]);
+      expect(namesDuringDump.filter(name => name.endsWith(".sql.gz.part"))).toHaveLength(1);
+      expect(result.backupFile).toMatch(/\.sql\.gz$/);
+      expect(gunzipSync(fs.readFileSync(result.backupFile)).toString()).toBe("SELECT 1;\n");
+      expect(fs.readdirSync(backupDir).filter(name => name.endsWith(".sql.gz") || name.endsWith(".part"))).toEqual([
+        path.basename(result.backupFile),
+      ]);
+    } finally {
+      if (previous === undefined) delete process.env.PAPERCLIP_PG_DUMP_PATH;
+      else process.env.PAPERCLIP_PG_DUMP_PATH = previous;
+    }
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("leaves neither archive nor .part file behind when pg_dump fails", async () => {
+    const connectionString = await createTempDatabase();
+    const backupDir = createTempDir("checkpoint-pg-dump-part-failure-");
+    const executable = path.join(backupDir, "pg-dump-fixture");
+    fs.writeFileSync(executable, "#!/bin/sh\nprintf 'SELECT 1;\\n'\nexit 1\n", { mode: 0o700 });
+    const previous = process.env.PAPERCLIP_PG_DUMP_PATH;
+    process.env.PAPERCLIP_PG_DUMP_PATH = executable;
+    try {
+      await expect(runDatabaseBackup({
+        connectionString,
+        backupDir,
+        backupEngine: "pg_dump",
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      })).rejects.toThrow();
+      expect(
+        fs.readdirSync(backupDir).filter(name => name.endsWith(".sql") || name.endsWith(".sql.gz") || name.endsWith(".part")),
+      ).toEqual([]);
+    } finally {
+      if (previous === undefined) delete process.env.PAPERCLIP_PG_DUMP_PATH;
+      else process.env.PAPERCLIP_PG_DUMP_PATH = previous;
+    }
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
   it("preserves identity generation, sequence options and progress in JavaScript backups", async () => {
     const source = await createTempDatabase();
     const target = await createSiblingDatabase(source, "identity_restore_target");
