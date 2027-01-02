@@ -69,7 +69,7 @@ import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useToast } from "@/context/ToastContext";
 import { queryKeys } from "@/lib/queryKeys";
-import { toolApplicationsQuery, toolConnectionsQuery } from "@/lib/tools-queries";
+import { effectiveAgentConnectionsQuery, toolApplicationsQuery, toolConnectionsQuery } from "@/lib/tools-queries";
 import { useConnectivity } from "@/lib/connectivity";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { describeError } from "@/api/errors";
@@ -556,7 +556,12 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   const { status: connectivityStatus } = useConnectivity();
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(1);
-  const [source, setSource] = useState<CatalogSource>("all");
+  const agentParam = useMemo(() => new URLSearchParams(location.search).get("agent")?.trim() || null, [location.search]);
+  const [source, setSource] = useState<CatalogSource>(() => {
+    const params = new URLSearchParams(location.search);
+    if (params.get("agent")?.trim()) return "agent";
+    return params.get("source") === "installed" ? "installed" : "all";
+  });
   const [executorToConfigure, setExecutorToConfigure] = useState<ToolConnection | null>(null);
   const [arcadeToConfigure, setArcadeToConfigure] = useState<ToolConnection | null>(null);
   const catalogTop = useRef<HTMLDivElement>(null);
@@ -571,10 +576,14 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   useEffect(() => { setQuery(""); setPage(1); setSource("all"); setArcadeToConfigure(null); setAggregatorToConnect(null); setAggregatorToManage(null); setInitialAggregatorProvider(undefined); setConnectionToRemove(null); }, [selectedCompanyId]);
   useEffect(() => {
     const params = new URLSearchParams(location.search);
-    if (params.get("source") === "installed") setSource("installed");
-    if (params.get("source") === "composio") {
+    const hasAgent = Boolean(params.get("agent")?.trim());
+    if (hasAgent) setSource("agent");
+    else if (params.get("source") === "installed") setSource("installed");
+    else if (params.get("source") === "composio") {
       setAggregatorToConnect((params.get("targetToolkit") ? findComposioCatalogApp(params.get("targetToolkit")!) : null) ?? null);
       setInitialAggregatorProvider("composio");
+    } else if (params.get("source") === "arcade") {
+      setSource("arcade");
     }
   }, [selectedCompanyId, location.search]);
 
@@ -604,10 +613,35 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   const chatAgentsQuery = useQuery({
     queryKey: queryKeys.agents.list(selectedCompanyId ?? "__none__"),
     queryFn: () => agentsApi.list(selectedCompanyId!),
-    enabled: !!selectedCompanyId && Boolean(chatEndpointsQuery.data?.length),
+    enabled: !!selectedCompanyId && (Boolean(chatEndpointsQuery.data?.length) || Boolean(agentParam)),
     staleTime: BROWSE_QUERY_STALE_TIME_MS,
   });
   const chatAgentById = useMemo(() => new Map((chatAgentsQuery.data ?? []).map(agent => [agent.id, agent])), [chatAgentsQuery.data]);
+  const selectedAgent = useMemo(() => {
+    if (!agentParam || !chatAgentsQuery.data) return null;
+    const normalized = agentParam.toLocaleLowerCase();
+    return (
+      chatAgentsQuery.data.find((agent) => agent.id === agentParam || agent.urlKey === agentParam) ??
+      chatAgentsQuery.data.find((agent) => agent.urlKey.toLocaleLowerCase() === normalized) ??
+      null
+    );
+  }, [agentParam, chatAgentsQuery.data]);
+  const agentConnectionsQuery = useQuery({
+    ...effectiveAgentConnectionsQuery(selectedCompanyId ?? "__none__", selectedAgent?.id ?? "__none__"),
+    enabled: !!selectedCompanyId && Boolean(selectedAgent?.id),
+  });
+  const agentConnectionsView = useQueryView(agentConnectionsQuery);
+  const agentAllowedConnectionIds = useMemo(
+    () => new Set(agentConnectionsQuery.data?.allowedConnectionIds ?? []),
+    [agentConnectionsQuery.data?.allowedConnectionIds],
+  );
+  useEffect(() => {
+    if (source !== "agent") return;
+    if (!agentParam || (chatAgentsQuery.isFetched && !selectedAgent)) {
+      const params = new URLSearchParams(location.search);
+      setSource(params.get("source") === "installed" ? "installed" : "all");
+    }
+  }, [agentParam, chatAgentsQuery.isFetched, location.search, selectedAgent, source]);
   const userDirectoryQuery = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(
       selectedCompanyId ?? "__none__",
@@ -1070,6 +1104,13 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
       if (categoryId) return rowCategory(row) === categoryId;
       if (source === "all") return true;
       if (source === "installed") return isInstalled(row);
+      if (source === "agent") {
+        if (!selectedAgent) return false;
+        return (
+          row.connections.some((connection) => agentAllowedConnectionIds.has(connection.id)) ||
+          row.chatEndpoints.some((endpoint) => endpoint.assignedAgentId === selectedAgent.id)
+        );
+      }
       return isAppAggregator(source) && (
         row.slug === source && isInstalled(row)
         || row.upstreamApps?.some(snapshot => snapshot.provider === source && snapshot.accounts.length > 0)
@@ -1082,13 +1123,13 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
       // Search reads titles only: the name, its slug and other names the same app goes by.
       // The Installed list also shows account names, so those match there.
       const text = normalizeConnectionQuery([row.name, row.slug, ...(row.aggregatorApp?.aliases ?? []),
-        ...(source === "installed" && !categoryId ? [...row.connections.map((connection) => connection.name),
+        ...((source === "installed" || source === "agent") && !categoryId ? [...row.connections.map((connection) => connection.name),
           ...(row.networkConnections ?? []).map(connection => connection.name),
           ...(row.upstreamApps ?? []).flatMap(app => app.accounts.map(account => account.alias)),
           ...row.chatEndpoints.map((endpoint) => endpoint.assignedAgentName)] : [])].join(" "));
       return terms.every((term) => text.includes(term));
     });
-  }, [rows, trimmed, source, categoryId]);
+  }, [rows, trimmed, source, categoryId, selectedAgent, agentAllowedConnectionIds]);
   const installedRows = visibleRows.filter(isInstalled);
   const catalogRows = visibleRows.filter(row => !isInstalled(row));
   const pageCount = Math.max(1, Math.ceil(catalogRows.length / CATALOG_PAGE_SIZE));
@@ -1217,18 +1258,40 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
     );
   };
 
-  const catalogViews = [galleryView, applicationsView, connectionsView, chatEndpointsView];
+  function handleSourceChange(nextSource: CatalogSource) {
+    setSource(nextSource);
+    setPage(1);
+    if (nextSource === "agent") return;
+    const params = new URLSearchParams(location.search);
+    if (params.has("agent") || params.has("source")) {
+      params.delete("agent");
+      if (nextSource === "installed") params.set("source", "installed");
+      else params.delete("source");
+      const nextSearch = params.toString();
+      navigate(nextSearch ? `/apps?${nextSearch}` : "/apps", { replace: true });
+    }
+  }
+
+  const catalogViews = source === "agent"
+    ? [galleryView, applicationsView, connectionsView, chatEndpointsView, agentConnectionsView]
+    : [galleryView, applicationsView, connectionsView, chatEndpointsView];
   const galleryLoading = galleryQuery.isLoading || galleryView.kind === "reconnecting";
   const accountQueriesLoading =
     applicationsQuery.isLoading || connectionsQuery.isLoading || chatEndpointsQuery.isLoading ||
     applicationsView.kind === "reconnecting" || connectionsView.kind === "reconnecting" || chatEndpointsView.kind === "reconnecting";
+  const agentFilterLoading =
+    source === "agent" &&
+    Boolean(agentParam) &&
+    (chatAgentsQuery.isLoading || (Boolean(selectedAgent) && (agentConnectionsQuery.isLoading || agentConnectionsView.kind === "reconnecting")));
   const loadFailure = catalogViews.find((view) => view.kind === "error");
   const loadFailed = loadFailure !== undefined;
   const nothingMatches = visibleRows.length === 0 && !showAssistantConnection;
   const loading =
     galleryLoading ||
+    agentFilterLoading ||
     (accountQueriesLoading && (
       source === "installed" ||
+      source === "agent" ||
       (Boolean(pluginKey) && !openRow) ||
       (!pluginKey && nothingMatches)
     ));
@@ -1252,8 +1315,8 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
           </p>
         </div>
       ) : <PluginsHeader options={PLUGIN_ADD_OPTIONS} onNavigate={navigate} />}
-      {pluginKey ? null : <ConnectorsToolbar query={query} onQueryChange={changeQuery} source={source} hideSources={Boolean(categoryId)}
-        onSourceChange={value => { setSource(value); setPage(1); }} />}
+      {pluginKey ? null : <ConnectorsToolbar query={query} onQueryChange={changeQuery} source={source} agentFilter={selectedAgent} hideSources={Boolean(categoryId)}
+        onSourceChange={handleSourceChange} />}
 
       {loadFailure ? (
         <QueryErrorState
@@ -1265,6 +1328,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
             void applicationsQuery.refetch();
             void connectionsQuery.refetch();
             void chatEndpointsQuery.refetch();
+            if (selectedAgent?.id) void agentConnectionsQuery.refetch();
           }}
           retrying={loadFailure.isFetching}
         />
@@ -1283,13 +1347,22 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
           ))}
         </div>
       ) : nothingMatches && !pluginKey ? (
-        <div className="flex flex-col items-start gap-3 rounded-xl border border-dashed border-border bg-card px-4 py-6 text-sm text-muted-foreground">
-          <p className="flex items-center gap-2"><Link2 className="h-4 w-4" />No connectors match “{query.trim()}”.</p>
-          <div className="flex flex-wrap gap-2">
-            <Button variant="outline" size="sm" onClick={() => changeQuery("")}>Clear search</Button>
-            <RequestPluginDialog searchedName={query} />
+        source === "agent" && selectedAgent && !trimmed ? (
+          <div className="flex flex-col items-start gap-3 rounded-xl border border-dashed border-border bg-card px-4 py-6 text-sm text-muted-foreground">
+            <p className="flex items-center gap-2"><Link2 className="h-4 w-4" />No connectors are installed on {selectedAgent.name} yet.</p>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="outline" size="sm" onClick={() => handleSourceChange("installed")}>View installed</Button>
+            </div>
           </div>
-        </div>
+        ) : (
+          <div className="flex flex-col items-start gap-3 rounded-xl border border-dashed border-border bg-card px-4 py-6 text-sm text-muted-foreground">
+            <p className="flex items-center gap-2"><Link2 className="h-4 w-4" />No connectors match “{query.trim()}”.</p>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="outline" size="sm" onClick={() => changeQuery("")}>Clear search</Button>
+              <RequestPluginDialog searchedName={query} />
+            </div>
+          </div>
+        )
       ) : (
         openRow ? (
           <div className={cn("mx-auto flex w-full max-w-3xl flex-col gap-8", ANALYTICS_MASK_CLASS)}>
