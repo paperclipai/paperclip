@@ -11,6 +11,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { environmentTaskErrorCodeData, JsonRpcCallError, PluginEnvironmentTaskError } from "@paperclipai/plugin-sdk";
 import { HttpError } from "../../errors.js";
+import { IsolatedRepositorySourceBusy } from "../workspace-source-lock.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
 import { isDirectOperatorChatMessage, readDirectOperatorChatMessage } from "../../modules/external-agents/direct-chat.js";
@@ -49,6 +50,7 @@ function callbacks() {
     escalatePlanApprovalResumeFailureNeedsAttention: vi.fn(async () => null),
     recordPlanApprovalResumeFailureRetry: vi.fn(async () => null),
     setRunStatusIfRunning: vi.fn<HeartbeatRetryDependencies["setRunStatusIfRunning"]>(async () => ({ updated: false, run: null })),
+    setRunStatusFromLive: vi.fn<HeartbeatRetryDependencies["setRunStatusFromLive"]>(async () => ({ updated: false, run: null })),
     setWakeupStatus: vi.fn(async () => undefined),
     releaseIssueExecutionAndPromote: vi.fn(async () => undefined),
     finalizeAgentStatus: vi.fn(async () => undefined),
@@ -352,6 +354,23 @@ describe("heartbeat retry module callbacks", () => {
       .scheduleInteractionContinuationInfrastructureRetryIfEligible(spawnFailure, { adapterType: "codex_local" } as Agent);
     expect(spawnDeps.appendRunEvent).toHaveBeenCalledWith(spawnFailure, exhaustion);
     expect(database.access).not.toHaveBeenCalled();  });
+
+  it.each([false, true])("records the admission assignee decision on a bounded source-lock wait (wasIssueAssignee: %s)", async (wasIssueAssignee) => {
+    const database = guardedDatabase();
+    const deps = callbacks();
+    const run = unitRun();
+    await extracted.createHeartbeatRetries(database.db, deps).finalizeWorkspaceSourceLockWait(
+      run, new IsolatedRepositorySourceBusy("workspace_source_busy"), { wasIssueAssignee });
+    expect(deps.setRunStatusIfRunning).toHaveBeenCalledWith("run", "cancelled",
+      expect.objectContaining({
+        errorCode: extracted.WORKSPACE_BUSY_ERROR_CODE,
+        contextSnapshot: expect.objectContaining({
+          issueId: "issue",
+          workspaceBusyDeferredWhileAssignee: wasIssueAssignee,
+        }),
+      }));
+    expect(database.access).not.toHaveBeenCalled();
+  });
 });
 
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
