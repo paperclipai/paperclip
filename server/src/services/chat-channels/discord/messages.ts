@@ -57,6 +57,10 @@ export async function admitDiscordSdkMessage(
   return true;
 }
 
+export function stripDiscordTitleMentions(text: string): string {
+  return text.replace(/<@[!&]?\d+>/g, "");
+}
+
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }

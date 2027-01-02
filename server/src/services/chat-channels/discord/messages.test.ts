@@ -6,6 +6,7 @@ import {
   discordMessageMeetsMentionRequirement,
   discordMessageMentionedBot,
   discordNativeThreadControlResponse,
+  stripDiscordTitleMentions,
   stripLeadingDiscordBotMentions,
 } from "./messages.js";
 
@@ -278,5 +279,21 @@ describe("Discord message mention, slash, and control parsing", () => {
     expect(discordNativeThreadControlResponse("close", "No task", false, false)).toContain(
       "No task is active",
     );
+  });
+});
+
+describe("stripDiscordTitleMentions", () => {
+  it.each([
+    ["<@123456789012345678> Check status", " Check status"],
+    ["<@!123456789012345678> Check status", " Check status"],
+    ["<@&123456789012345678> Check status", " Check status"],
+    ["<@&1> <@!2> <@3> Check status", "   Check status"],
+    ["<@&123456789012345678>", ""],
+  ])("removes mention tokens from %j", (input, expected) => {
+    expect(stripDiscordTitleMentions(input)).toBe(expected);
+  });
+
+  it("keeps text that only looks like a mention", () => {
+    expect(stripDiscordTitleMentions("email a@b.c <@> <#123> <@&> <@U012ABCDEF>")).toBe("email a@b.c <@> <#123> <@&> <@U012ABCDEF>");
   });
 });
