@@ -3093,7 +3093,7 @@ describe("personal Muse control plane",()=>{
     expect(wakeup).toHaveBeenCalledTimes(1);
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agent.id))).toHaveLength(1);
   });
-  it("recovers an older mixed-case Muse work UUID without an idle reservation", async () => {
+  it("recovers an older mixed-case Muse work UUID through the work key index without an idle reservation", async () => {
     const f = await fixture(), heartbeat = heartbeatService(db, { runtimeEnv: {} }), wakeup = vi.fn(heartbeat.wakeup);
     museRunnerBroker(db, { heartbeat: { wakeup, cancelRun: heartbeat.cancelRun } });
     await db.update(bindings).set({ receiverContactAt: new Date(Date.now() - 120_000) }).where(eq(bindings.id, f.binding.id));
