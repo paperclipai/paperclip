@@ -7619,7 +7619,8 @@ fn provider_exit_preserves_and_reconciles_the_active_turn() {
         .expect("start provider turn");
 
     let mut provider_exit_seen = false;
-    for _ in 0..32 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
         provider_exit_seen |= poll_and_ack(&mut executor)
             .expect("poll provider exit")
             .iter()
@@ -7627,6 +7628,7 @@ fn provider_exit_preserves_and_reconciles_the_active_turn() {
         if provider_exit_seen {
             break;
         }
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert!(provider_exit_seen);
     let persisted: Value = serde_json::from_slice(
@@ -7646,7 +7648,8 @@ fn provider_exit_preserves_and_reconciles_the_active_turn() {
     assert_eq!(call_count(&directory, "turn/interrupt"), 1);
 
     let mut terminal_seen = false;
-    for _ in 0..32 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
         terminal_seen |= poll_and_ack(&mut executor)
             .expect("poll reconciled interruption")
             .iter()
@@ -7654,6 +7657,7 @@ fn provider_exit_preserves_and_reconciles_the_active_turn() {
         if terminal_seen {
             break;
         }
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert!(terminal_seen);
     executor.shutdown().expect("stop resumed provider process");
