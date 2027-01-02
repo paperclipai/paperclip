@@ -81,6 +81,18 @@ describe("Muse connection settings", () => {
     return Array.from(document.querySelectorAll("button")).find(button => button.textContent === text)!;
   }
 
+  it("explains termination while keeping the retained Muse cleanup controls", async () => {
+    const terminal = { ...snapshot, agentStatus: "terminated", agentLifecycleState: "cleaning_up",
+      canConfigureConnection: false } satisfies MuseConnection;
+    connection.mockResolvedValue(terminal);
+    await act(async () => queryClient.invalidateQueries({ queryKey: ["muse-binding"] }));
+    await vi.waitFor(() => expect(host.textContent).toContain("Paperclip is cleaning up this agent"));
+    expect(button("Connect Muse")).toBeUndefined();
+    expect(button("Record detector removal observation").disabled).toBe(false);
+    expect(button("Refresh").disabled).toBe(false);
+    expect(pair).not.toHaveBeenCalled();
+  });
+
   function input(label: string) {
     return host.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
   }
@@ -451,9 +463,10 @@ describe("Muse connection settings", () => {
 
     await act(async () => button("Refresh").click());
     await vi.waitFor(() => expect(button("Copy setup prompt")).toBeDefined());
-    connection.mockResolvedValue({ ...pending, canConfigureConnection: false });
+    connection.mockResolvedValue({ ...pending, agentStatus: "paused", agentLifecycleState: "paused", canConfigureConnection: false });
     await act(async () => button("Refresh").click());
-    await vi.waitFor(() => expect(button("Repair connection").disabled).toBe(true));
+    await vi.waitFor(() => expect(host.textContent).toContain("Resume this agent in Paperclip"));
+    expect(button("Repair connection")).toBeUndefined();
     expect(button("Copy setup prompt")).toBeUndefined();
     expect(pair).toHaveBeenCalledTimes(1);
   });

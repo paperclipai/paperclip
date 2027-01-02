@@ -774,6 +774,28 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     expect(post).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["terminating", "Paperclip is terminating this agent"],
+    ["cleaning_up", "Paperclip is cleaning up this agent"],
+  ])("shows Duet lifecycle guidance during %s and keeps revocation available", async (agentLifecycleState, message) => {
+    vi.spyOn(api, "get").mockImplementation(async path => {
+      if (path !== bindingApi) throw Error("Unexpected read");
+      return { ...connection, agentLifecycleState, agentStatus: "terminated", canConfigureConnection: false,
+        binding: { ...binding, status: "ready", connected: true } };
+    });
+    const post = vi.spyOn(api, "post").mockRejectedValue(Error("Unexpected write"));
+    const client = new QueryClient();
+    root = createRoot(host);
+    flushSync(() => root!.render(<QueryClientProvider client={client}>
+      <DuetRunnerConnection companyId="company-1" agentId="leo" />
+    </QueryClientProvider>));
+    await vi.waitFor(() => expect(button("Revoke access")?.disabled).toBe(false));
+    expect(host.textContent).toContain(message);
+    expect(host.textContent).not.toContain("Resume this agent");
+    expect(button("Reconnect Claude Duet")).toBeUndefined();
+    expect(post).not.toHaveBeenCalled();
+  });
+
   it("requires explicit revocation in Runtime settings and reconnects the same agent", async () => {
     let status: "ready" | "pairing" | null = "ready";
     const expiresAt = new Date(Date.now() + 60_000).toISOString();

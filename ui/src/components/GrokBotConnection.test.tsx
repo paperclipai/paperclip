@@ -80,6 +80,31 @@ it("requires explicit cleanup of an ended Grok binding before reconnecting and h
   }
 });
 
+it.each([false, true])("explains a terminated Grok agent with a retained binding: %s", async retained => {
+  vi.mocked(grokBotApi.connection).mockResolvedValue({ ...endedConnection, agentStatus: "terminated",
+    agentLifecycleState: "terminated", canConfigureConnection: false, binding: retained ? endedConnection.binding : null });
+  const cache = operatorCache();
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  const button = (name: string) => Array.from(container.querySelectorAll("button")).find(el => el.textContent === name);
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><GrokBotConnection companyId={companyId} agentId={agentId} /></QueryClientProvider>));
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(container.querySelector('[role="status"]')?.textContent).toContain("This agent has been terminated");
+    });
+    expect(button("Reconnect agent access")).toBeUndefined();
+    expect(!!button("Disconnect agent access")).toBe(retained);
+    expect(container.textContent).not.toContain("then reconnect");
+    expect(grokBotApi.pair).not.toHaveBeenCalled();
+  } finally {
+    act(() => root.unmount());
+    cache.clear();
+    container.remove();
+    vi.clearAllMocks();
+  }
+});
+
 it("copies the tool refresh prompt from Runtime for a connected Bot", async () => {
   vi.mocked(grokBotApi.connection).mockResolvedValue({ ...endedConnection, binding: { ...endedConnection.binding!, connected: true } });
   const writeClipboard = vi.spyOn(clipboard, "copyTextToClipboard").mockResolvedValue(undefined);

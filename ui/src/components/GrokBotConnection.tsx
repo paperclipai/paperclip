@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { DotPairing, GrokRoutineState } from "@paperclipai/shared";
 import { grokBotApi } from "@/api/grokBot";
 import { useAccountIdentity } from "@/api/companies-query";
+import { agentConnectionLifecycleGuidance } from "@/lib/agent-connection-lifecycle";
 import { buildGrokAccessPrompt, buildGrokRoutinePrompt, GROK_BOT_REFRESH_TOOLS_PROMPT } from "@/lib/grok-bot-setup-prompt";
 import { AgentSetupPrompt } from "./AgentSetupPrompt";
 import { CopyText } from "./CopyText";
@@ -46,6 +47,7 @@ function GrokRuntimeSettings({ companyId, agentId, account }: {
   const binding = state.data?.binding, routine = binding?.routine, exchange = routine?.lastExchange;
   const pairingPending = binding?.status === "pairing" && !binding.connected;
   const canPair = state.isFetchedAfterMount && state.isSuccess && state.data.enabled && state.data.canConfigureConnection && state.data.agentStatus !== "pending_approval";
+  const lifecycleGuidance = state.isSuccess && agentConnectionLifecycleGuidance(state.data);
   const accessEnded = binding && !binding.connected && binding.status !== "pairing";
   const refresh = async () => {
     await cache.invalidateQueries({ queryKey: key });
@@ -80,26 +82,29 @@ function GrokRuntimeSettings({ companyId, agentId, account }: {
     {state.isPending && <p role="status">Loading connection…</p>}
     {error && <p role="alert" className="text-destructive">{describeError(error).body}</p>}
     {state.data && !state.data.enabled && <p className="text-muted-foreground">Enable Grok Bot on an authenticated public HTTPS instance.</p>}
+    {lifecycleGuidance && <p role="status" className="text-muted-foreground">{lifecycleGuidance}</p>}
     {binding?.connected ? <>
-      <p>Agent access connected. {verify.awaitingVerification ? "Waiting for an authenticated reply to the new check." : routine?.verified && !recovering ? "Routine round trip verified." : "Assignments require a verified routine round trip."}</p>
+      <p>Agent access connected. {!lifecycleGuidance && (verify.awaitingVerification ? "Waiting for an authenticated reply to the new check." : routine?.verified && !recovering ? "Routine round trip verified." : "Assignments require a verified routine round trip.")}</p>
       <dl className="space-y-2 text-muted-foreground"><div><dt>Bot</dt><dd>{routine?.botName ?? "Not configured"}</dd></div><div><dt>Last verified exchange</dt><dd>{routine?.verifiedAt ? new Date(routine.verifiedAt).toLocaleString() : "Not yet verified"}</dd></div><div><dt>Last authenticated contact</dt><dd>{routine?.lastContactAt ? new Date(routine.lastContactAt).toLocaleString() : "Not yet observed"}</dd></div></dl>
       {!verify.awaitingVerification && exchange && <p>{describeRoutineExchange(exchange)}</p>}
       {!verify.awaitingVerification && exchange?.status === "rejected" && <div className="space-y-2"><p>The routine rejected this delivery. Check the routine in Grok before retrying.</p><Button variant="outline" disabled={busy || recovering} onClick={() => retryDelivery.mutate(exchange.id)}>Retry rejected delivery</Button></div>}
-      {!routine?.configured || replace ? <div className="space-y-3">
-        <label className="block space-y-2"><span>Bot name in Grok</span><Input value={botName} onChange={e => setBotName(e.target.value)} maxLength={100} /></label>
-        <AgentSetupPrompt prompt={buildGrokRoutinePrompt(binding.id, botName || "your Bot")} label="Copy routine instructions" title="Enable assignments" description="Ask the Bot for a Webhook URL navigation link if clicking its routine does nothing." />
-        <label className="block space-y-2"><span>Webhook URL</span><Input type="password" autoComplete="off" value={webhookUrl} onChange={e => setWebhookUrl(e.target.value)} /></label>
-        <label className="block space-y-2"><span>Webhook key</span><Input type="password" autoComplete="off" value={webhookKey} onChange={e => setWebhookKey(e.target.value)} /></label>
-        <Button disabled={busy || recovering || !botName.trim() || !webhookUrl || !webhookKey} onClick={() => configure.mutate()}>Save routine</Button>
-      </div> : <div className="flex flex-wrap gap-2">
-        <Button disabled={busy || !!pending || recovering || !!binding.assignment} onClick={verify.verify}>Verify connection</Button>
-        <Button variant="outline" disabled={busy || !!pending || recovering || !!binding.assignment} onClick={() => setReplace(true)}>Replace routine credentials</Button>
-      </div>}
-      <div className="space-y-2">
-        <p className="text-muted-foreground">If Grok still shows older Paperclip tools after an upgrade, paste this prompt into the Bot. Refreshing briefly reconnects all installed MCP servers.</p>
-        <CopyText text={GROK_BOT_REFRESH_TOOLS_PROMPT} className={buttonVariants({ variant: "outline", size: "sm" })}>Copy tool refresh prompt</CopyText>
-      </div>
-    </> : accessEnded ? <p role="status">Agent access ended. Disconnect the old connection here, then reconnect agent access and verify the routine.</p> : <>
+      {!lifecycleGuidance && <>
+        {!routine?.configured || replace ? <div className="space-y-3">
+          <label className="block space-y-2"><span>Bot name in Grok</span><Input value={botName} onChange={e => setBotName(e.target.value)} maxLength={100} /></label>
+          <AgentSetupPrompt prompt={buildGrokRoutinePrompt(binding.id, botName || "your Bot")} label="Copy routine instructions" title="Enable assignments" description="Ask the Bot for a Webhook URL navigation link if clicking its routine does nothing." />
+          <label className="block space-y-2"><span>Webhook URL</span><Input type="password" autoComplete="off" value={webhookUrl} onChange={e => setWebhookUrl(e.target.value)} /></label>
+          <label className="block space-y-2"><span>Webhook key</span><Input type="password" autoComplete="off" value={webhookKey} onChange={e => setWebhookKey(e.target.value)} /></label>
+          <Button disabled={busy || recovering || !botName.trim() || !webhookUrl || !webhookKey} onClick={() => configure.mutate()}>Save routine</Button>
+        </div> : <div className="flex flex-wrap gap-2">
+          <Button disabled={busy || !!pending || recovering || !!binding.assignment} onClick={verify.verify}>Verify connection</Button>
+          <Button variant="outline" disabled={busy || !!pending || recovering || !!binding.assignment} onClick={() => setReplace(true)}>Replace routine credentials</Button>
+        </div>}
+        <div className="space-y-2">
+          <p className="text-muted-foreground">If Grok still shows older Paperclip tools after an upgrade, paste this prompt into the Bot. Refreshing briefly reconnects all installed MCP servers.</p>
+          <CopyText text={GROK_BOT_REFRESH_TOOLS_PROMPT} className={buttonVariants({ variant: "outline", size: "sm" })}>Copy tool refresh prompt</CopyText>
+        </div>
+      </>}
+    </> : accessEnded ? <p role="status">Agent access ended. {!lifecycleGuidance && "Disconnect the old connection here, then reconnect agent access and verify the routine."}</p> : !lifecycleGuidance && <>
       {pairingPending && <p>Replacing the pairing code invalidates the code in any other tab.</p>}
       <Button disabled={busy || !canPair} onClick={() => pair.mutate()}>{pairingPending ? "Replace pairing code" : "Reconnect agent access"}</Button>
       {canPair && pairingPending && pairing && pairing.bindingId === binding.id && state.data?.resourceUrl && <>

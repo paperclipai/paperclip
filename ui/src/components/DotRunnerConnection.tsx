@@ -4,6 +4,7 @@ import { api } from "../api/client";
 import { describeError } from "../api/errors";
 import { useAccountIdentity } from "../api/companies-query";
 import { dotInvitationsApi, type DotConnection, type DotPairing } from "../api/dotInvitations";
+import { agentConnectionLifecycleGuidance } from "@/lib/agent-connection-lifecycle";
 import { Button } from "./ui/button";
 import { dotConnectionQuery } from "../lib/dot-connection-query";
 import { buildDotSetupPrompt, dotChatPrompt, dotExpiredSubscriptionHelp, dotReconnect, dotSubscriptionRenewal, dotSubscriptionRenewalTarget, dotTestExpired, dotVerificationTarget } from "../lib/dot-setup-prompt";
@@ -79,6 +80,7 @@ export function DotRunnerConnection({ companyId, agentId }: {
   }, [pairing]);
   const mutationError = pair.error ?? test.error ?? revoke.error;
   const b = state.data?.binding;
+  const lifecycleGuidance = state.data && agentConnectionLifecycleGuidance(state.data);
   const revoked = b === null && identity.current && revoke.isSuccess && hashKey(revoke.variables.queryKey) === hashKey(key);
   const updatesPaused = stateView.kind === "stale" || stateView.kind === "error";
   const pending = b?.status === "pairing";
@@ -107,11 +109,12 @@ export function DotRunnerConnection({ companyId, agentId }: {
   return <div className="space-y-3">
     <p className="text-sm text-muted-foreground">Dot manages its model and external tools. Paperclip supplies task coordination, people, assigned skills, and connected app tools. Dot can start a task directly from its conversation. Enable Read task attachments below to send assigned task file contents to OpenAI. Enable workspace files and commands for work in the assigned workspace. Provider usage and cost are unavailable; stopping a Paperclip run revokes access without confirming an external stop.</p>
     {state.data && !state.data.enabled && <p className="text-sm text-muted-foreground">Enable OpenAI Dot in experimental settings.</p>}
+    {lifecycleGuidance && !updatesPaused && <p role="status" className="text-sm text-muted-foreground">{lifecycleGuidance}</p>}
     {resourceUrl && !pending && <p className="text-sm break-all">Private plugin MCP URL: <code>{resourceUrl}</code></p>}
     {b && updatesPaused && <p role="status" className="text-sm text-muted-foreground">Connection updates paused. Refresh to check the latest status.</p>}
     {reconnect ? <p role="alert" className="text-sm text-destructive">{dotReconnect}</p>
       : b && !updatesPaused && <p className="text-sm">Connection: {b.subscriptionExpired ? "paired" : b.status}. Event subscription: {b.subscriptionVerified ? "verified" : b.subscriptionExpired ? "expired" : "required"}.</p>}
-    {b?.subscriptionExpired && !updatesPaused && <p role="status" className="text-sm text-muted-foreground">
+    {b?.subscriptionExpired && !updatesPaused && !lifecycleGuidance && <p role="status" className="text-sm text-muted-foreground">
       Dot cannot start new work. Event subscriptions last up to 24 hours. {renewal ? "Send the renewal prompt to your connected Dot." : dotExpiredSubscriptionHelp}
     </p>}
     {renewal && <DotConnectionPrompt purpose="renew" key={JSON.stringify(renewal)} target={renewal} />}
@@ -134,10 +137,10 @@ export function DotRunnerConnection({ companyId, agentId }: {
         : <>{Date.parse(b.pairingExpiresAt ?? "") > Date.now() ? "Use your saved code or choose " : "Choose "}
           <strong>Create a new prompt</strong> to replace the previous code. Keep the same ChatGPT plugin for this agent.</>}
     </p>}
-    {dotTestExpired(b) && !updatesPaused && !reconnect && <p role="status" className="text-sm text-muted-foreground">
+    {dotTestExpired(b) && !updatesPaused && !reconnect && !lifecycleGuidance && <p role="status" className="text-sm text-muted-foreground">
       {b?.subscriptionVerified ? "The test event expired. Choose Test event delivery before copying the verification prompt." : dotSubscriptionRenewal}
     </p>}
-    {resourceUrl && b && b.status !== "ready" && !dotTestExpired(b) && !reconnect && (pending || b.connected) && <DotManualPairingGuide
+    {resourceUrl && !lifecycleGuidance && b && b.status !== "ready" && !dotTestExpired(b) && !reconnect && (pending || b.connected) && <DotManualPairingGuide
       resourceUrl={resourceUrl} connected={b.connected} verification={verification}
       pairingCode={currentPairing ? { code: currentPairing.pairingCode, validate: validatePairing } : undefined}
     />}
@@ -170,9 +173,9 @@ export function DotRunnerConnection({ companyId, agentId }: {
       Chat instructions weren’t copied. Refresh the connection and check that this Dot is still ready and idle.
     </p>}
     <div className="flex flex-wrap items-center gap-2">
-      {!b && <Button type="button" variant="outline" disabled={cannotPair} onClick={() => pair.mutate()}>Pair Dot</Button>}
-      {pendingOwner && !currentPairing && <Button type="button" variant="outline" disabled={cannotPair} onClick={() => pair.mutate(b.id)}>Create a new prompt</Button>}
-      {b?.subscriptionVerified && !updatesPaused && !reconnect && <Button type="button" variant="outline" disabled={test.isPending || b.hasPendingChallenge} onClick={() => test.mutate()}>Test event delivery</Button>}
+      {!b && !lifecycleGuidance && <Button type="button" variant="outline" disabled={cannotPair} onClick={() => pair.mutate()}>Pair Dot</Button>}
+      {pendingOwner && !currentPairing && !lifecycleGuidance && <Button type="button" variant="outline" disabled={cannotPair} onClick={() => pair.mutate(b.id)}>Create a new prompt</Button>}
+      {b?.subscriptionVerified && !updatesPaused && !reconnect && !lifecycleGuidance && <Button type="button" variant="outline" disabled={test.isPending || b.hasPendingChallenge} onClick={() => test.mutate()}>Test event delivery</Button>}
       <Button type="button" variant="outline" onClick={() => { setCopyBlockedFor(undefined); void state.refetch(); }}>Refresh connection</Button>
       {b && <Button type="button" variant="outline" disabled={revoke.isPending || pair.isPending} onClick={() => revoke.mutate({ path, expectedBindingId: b.id, queryKey: key })}>Revoke connection</Button>}
     </div>
@@ -186,7 +189,7 @@ export function DotRunnerConnection({ companyId, agentId }: {
         <p>In the <a href="https://chatgpt.com/" target="_blank" rel="noreferrer" className="underline">ChatGPT</a> account used for the disconnected pairing, go to <strong>Settings → Notifications → Manage tasks</strong>. Pause its mailbox listener and renewal tasks if present. Check each task’s name and details to identify the disconnected pairing. Leave tasks for other pairings running.</p>
       </div>
     </details>
-    {b?.hasPendingChallenge && !b.subscriptionExpired && !reconnect && <p className="text-sm text-muted-foreground">Waiting for Dot to read and confirm the harmless mailbox challenge.</p>}
+    {b?.hasPendingChallenge && !b.subscriptionExpired && !reconnect && !lifecycleGuidance && <p className="text-sm text-muted-foreground">Waiting for Dot to read and confirm the harmless mailbox challenge.</p>}
     {stateView.kind === "error" && (
       <QueryErrorState
         size="inline"

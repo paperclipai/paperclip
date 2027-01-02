@@ -206,6 +206,23 @@ describe("DotRunnerConnection", () => {
       pairingExpiresAt: null, challengeExpiresAt: null },
   };
 
+  it("explains why a terminated Dot cannot pair and keeps cleanup available", async () => {
+    apiMock.get.mockResolvedValue({ ...idle, binding: null, agentStatus: "terminated",
+      agentLifecycleState: "terminated", canConfigureConnection: false });
+    const el = await renderConnection();
+    expect(el.querySelector('[role="status"]')?.textContent).toContain("This agent has been terminated");
+    expect([...el.querySelectorAll("button")].some(button => button.textContent === "Pair Dot")).toBe(false);
+    expect(el.querySelector("summary")?.textContent).toBe("ChatGPT cleanup");
+    expect(apiMock.post).not.toHaveBeenCalled();
+  });
+
+  it.each(["preparing", "verifying"])("allows Runtime pairing while Dot is %s", async agentLifecycleState => {
+    apiMock.get.mockResolvedValue({ ...idle, binding: null, agentStatus: "paused", agentLifecycleState });
+    const el = await renderConnection();
+    expect([...el.querySelectorAll("button")].find(button => button.textContent === "Pair Dot")?.disabled).toBe(false);
+    expect(el.textContent).not.toContain("Resume this agent");
+  });
+
   const expiredConnection = {
     ...idle,
     binding: { ...idle.binding, companyId: "11111111-1111-4111-8111-111111111111", agentId: "22222222-2222-4222-8222-222222222222",
