@@ -98,28 +98,59 @@ async function removeCacheEntry(directory: string) {
   await fs.rm(retired, { recursive: true, force: true });
 }
 
+const CACHE_READ_BATCH = 64;
+const GENERATION_FILE_LIMIT = 3;
+
+function entryValue<T>(entry: PromiseSettledResult<T>): T {
+  if (entry.status === "rejected") throw entry.reason;
+  return entry.value;
+}
+
+async function* readCacheEntries<T>(paths: string[], read: (entry: string) => Promise<T>, batchSize = CACHE_READ_BATCH) {
+  for (let i = 0; i < paths.length; i += batchSize) {
+    const batch = await Promise.allSettled(paths.slice(i, i + batchSize).map(read));
+    for (const entry of batch) yield entryValue(entry);
+  }
+}
+
+function missingEntry(error: NodeJS.ErrnoException) {
+  if (error.code === "ENOENT") return null;
+  throw error;
+}
+
+async function readEvictionCandidate(directory: string): Promise<CachedGeneration | null> {
+  const stat = await fs.lstat(directory).catch(missingEntry);
+  if (!stat) return null;
+  const workspace = path.dirname(directory);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) {
+    return { directory, workspace, bytes: stat.size, usedAt: stat.mtimeMs, evictable: false };
+  }
+  let bytes = 0, usedAt = stat.mtimeMs;
+  const children = await readCacheDirectory(directory);
+  const readChild = async (child: string) => ({ child, file: await fs.lstat(path.join(directory, child)).catch(missingEntry) });
+  for await (const { child, file } of readCacheEntries(children, readChild, GENERATION_FILE_LIMIT)) {
+    if (!file?.isFile()) continue;
+    bytes += file.size;
+    if (child === "receipt.json") usedAt = file.mtimeMs;
+  }
+  return { directory, workspace, bytes, usedAt, evictable: /^[a-f0-9]{64}$/.test(path.basename(directory)) };
+}
+
 async function cachedGenerations(company: string, root: string, cleanup: boolean): Promise<{ workspaces: string[]; generations: CachedGeneration[] }> {
   const workspaces = root === company ? [company]
-    : (await fs.readdir(company)).map(name => path.join(company, name));
+    : (await readCacheDirectory(company)).map(name => path.join(company, name));
   const generations: CachedGeneration[] = [];
   for (const workspace of workspaces) {
-    const workspaceStat = await fs.lstat(workspace).catch(() => null);
+    const workspaceStat = await fs.lstat(workspace).catch(missingEntry);
     if (!workspaceStat?.isDirectory() || workspaceStat.isSymbolicLink()) continue;
-    for (const name of await fs.readdir(workspace)) {
+    const directories: string[] = [];
+    for (const name of await readCacheDirectory(workspace)) {
       const directory = path.join(workspace, name);
-      if (name.startsWith(".evicted-")) { if (cleanup) await fs.rm(directory, { recursive: true, force: true }); continue; }
-      const stat = await fs.lstat(directory).catch(() => null);
-      if (!stat) continue;
-      const evictable = /^[a-f0-9]{64}$/.test(name) && stat.isDirectory() && !stat.isSymbolicLink();
-      if (!stat.isDirectory() || stat.isSymbolicLink()) { generations.push({ directory, workspace, bytes: stat.size, usedAt: stat.mtimeMs, evictable }); continue; }
-      let bytes = 0, usedAt = stat.mtimeMs;
-      for (const child of await fs.readdir(directory)) {
-        const file = await fs.lstat(path.join(directory, child)).catch(() => null);
-        if (!file?.isFile()) continue;
-        bytes += file.size;
-        if (child === "receipt.json") usedAt = file.mtimeMs;
-      }
-      generations.push({ directory, workspace, bytes, usedAt, evictable });
+      if (!name.startsWith(".evicted-")) directories.push(directory);
+      else if (cleanup) await fs.rm(directory, { recursive: true, force: true });
+    }
+    for await (const entry of readCacheEntries(directories, readEvictionCandidate)) {
+      if (entry) generations.push(entry);
     }
   }
   return { workspaces, generations };
@@ -164,23 +195,61 @@ async function evictSeedGenerations(company: string, root: string, input: {
   return true;
 }
 
-async function cacheUsage(root: string, limits: SeedCacheLimits): Promise<{ generations: number; bytes: number } | null> {
-  let generations = 0, bytes = 0;
-  for await (const entry of await fs.opendir(root)) {
-    if (++generations > limits.companyGenerations) return null;
-    const directory = path.join(root, entry.name);
-    const stat = await fs.lstat(directory);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) return null;
-    let files = 0;
-    for await (const child of await fs.opendir(directory)) {
-      if (++files > 3) return null;
-      const file = await fs.lstat(path.join(directory, child.name));
-      if (!file.isFile() || file.isSymbolicLink()) return null;
-      bytes += file.size;
-      if (bytes > limits.companyBytes) return null;
-    }
+let cacheDirectorySlots = 20;
+const waitingForDirectory: Array<() => void> = [];
+
+async function withCacheDirectorySlot<T>(read: () => Promise<T>): Promise<T> {
+  if (cacheDirectorySlots > 0) cacheDirectorySlots--;
+  else await new Promise<void>(resume => waitingForDirectory.push(resume));
+  try {
+    return await read();
+  } finally {
+    const resume = waitingForDirectory.shift();
+    if (resume) resume();
+    else cacheDirectorySlots++;
   }
-  return { generations, bytes };
+}
+
+function readCacheDirectory(directory: string) {
+  return withCacheDirectorySlot(() => fs.readdir(directory));
+}
+
+function limitedCachePaths(directory: string, limit: number) {
+  return withCacheDirectorySlot(async () => {
+    const paths: string[] = [];
+    for await (const { name } of await fs.opendir(directory, { bufferSize: Math.min(limit + 1, CACHE_READ_BATCH) })) {
+      if (paths.length >= limit) return null;
+      paths.push(path.join(directory, name));
+    }
+    return paths;
+  });
+}
+
+async function fileBytes(files: string[], bytes = 0) {
+  for await (const stat of readCacheEntries(files, file => fs.lstat(file))) {
+    if (!stat.isFile() || stat.isSymbolicLink()) return null;
+    bytes += stat.size;
+  }
+  return bytes;
+}
+
+async function generationBytes(directory: string) {
+  const stat = await fs.lstat(directory);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) return null;
+  const files = await limitedCachePaths(directory, GENERATION_FILE_LIMIT);
+  return files ? fileBytes(files) : null;
+}
+
+async function cacheUsage(root: string, limits: SeedCacheLimits) {
+  const directories = await limitedCachePaths(root, limits.companyGenerations);
+  if (!directories) return null;
+  let bytes = 0;
+  for await (const size of readCacheEntries(directories, generationBytes)) {
+    if (size === null) return null;
+    bytes += size;
+    if (bytes > limits.companyBytes) return null;
+  }
+  return { generations: directories.length, bytes };
 }
 
 export async function publishWorkspaceSeedGeneration(
@@ -218,17 +287,18 @@ export async function publishWorkspaceSeedGeneration(
       if (!cached.isFile() || cached.isSymbolicLink() || !recovery.isFile() || recovery.isSymbolicLink()
         || (cached.dev === recovery.dev && cached.ino === recovery.ino)) return false;
     }
-    const capacity = async (): Promise<"existing" | "available" | false> => {
+    const archives = [cacheSeed.workspaceArchivePath, cacheSeed.gitArchivePath].filter((file): file is string => !!file);
+    const archiveBytes = () => fileBytes(archives, 4096);
+    const capacity = async (): Promise<"existing" | number | false> => {
       const currentCompany = await fs.lstat(company);
       if (!currentCompany.isDirectory() || currentCompany.isSymbolicLink()
         || currentCompany.dev !== companyStat.dev || currentCompany.ino !== companyStat.ino) return false;
-      let totalGenerations = 0, totalBytes = 0, workspaces = 0;
+      let totalGenerations = 0, totalBytes = 0;
       let workspace = { generations: 0, bytes: 0 };
       let workspaceExists = false;
-      const directories = root === company ? [{ name: "" }] : await fs.opendir(company);
-      for await (const { name } of directories) {
-        if (++workspaces > limits.companyWorkspaces) return false;
-        const directory = root === company ? company : path.join(company, name);
+      const directories = root === company ? [company] : await limitedCachePaths(company, limits.companyWorkspaces);
+      if (!directories || directories.length > limits.companyWorkspaces) return false;
+      for (const directory of directories) {
         const stat = await fs.lstat(directory);
         if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
         const usage = await cacheUsage(directory, limits);
@@ -237,36 +307,36 @@ export async function publishWorkspaceSeedGeneration(
         if (totalGenerations > limits.companyGenerations || totalBytes > limits.companyBytes) return false;
         if (directory === root) { workspace = usage; workspaceExists = true; }
       }
-      if (workspaceExists && await fs.lstat(path.join(root, generation)).then(() => true, () => false)) return "existing";
-      let incomingBytes = 4096;
-      for (const archive of [cacheSeed.workspaceArchivePath, cacheSeed.gitArchivePath]) {
-        if (!archive) continue;
-        const stat = await fs.lstat(archive);
-        if (!stat.isFile() || stat.isSymbolicLink()) return false;
-        incomingBytes += stat.size;
-      }
-      if (incomingBytes > configuredLimits.workspaceBytes) return false;
+      const [target, sources] = await Promise.allSettled([
+        workspaceExists ? fs.lstat(path.join(root, generation)).catch(missingEntry) : null,
+        archiveBytes(),
+      ]);
+      if (entryValue(target)) return "existing";
+      const incomingBytes = entryValue(sources);
+      if (incomingBytes === null || incomingBytes > configuredLimits.workspaceBytes) return false;
       if (workspace.generations + 1 > limits.workspaceGenerations || workspace.bytes + incomingBytes > limits.workspaceBytes
         || totalGenerations + 1 > limits.companyGenerations || totalBytes + incomingBytes > limits.companyBytes
-        || workspaces + (workspaceExists ? 0 : 1) > limits.companyWorkspaces) return false;
+        || directories.length + (workspaceExists ? 0 : 1) > limits.companyWorkspaces) return false;
       assertWorkspaceManifestDiskSpace(company, incomingBytes);
-      return "available";
+      return incomingBytes;
     };
     const initialCapacity = await measure("workspace.seed_cache_capacity", capacity);
     if (initialCapacity === "existing") return true;
-    let incomingBytes = 4096;
-    for (const archive of [cacheSeed.workspaceArchivePath, cacheSeed.gitArchivePath]) if (archive) incomingBytes += (await fs.lstat(archive)).size;
-    if (incomingBytes > configuredLimits.workspaceBytes) return false;
+    const incomingBytes = initialCapacity === false ? await archiveBytes() : initialCapacity;
+    if (incomingBytes === null || incomingBytes > configuredLimits.workspaceBytes) return false;
     const plan = { generation, incomingBytes, limits, eviction, now: options.now?.() ?? Date.now() };
     if (initialCapacity === false && !await measure("workspace.seed_cache_evict", () => evictSeedGenerations(company, root, { ...plan, apply: false }))) return false;
     if (options.verify && !await options.verify()) return false;
     return await withDirectoryMergeLock(company, () => measure("workspace.seed_cache_locked_publish", async () => {
-      const lockedCompany = await fs.lstat(company);
+      const [directory, sources] = await Promise.allSettled([fs.lstat(company), archiveBytes()]);
+      const lockedCompany = entryValue(directory);
+      const lockedBytes = entryValue(sources);
+      if (lockedBytes === null || lockedBytes > configuredLimits.workspaceBytes) return false;
       if (!lockedCompany.isDirectory() || lockedCompany.isSymbolicLink()
         || lockedCompany.dev !== companyStat.dev || lockedCompany.ino !== companyStat.ino) return false;
-      await measure("workspace.seed_cache_evict", () => evictSeedGenerations(company, root, { ...plan, apply: true }));
+      await measure("workspace.seed_cache_evict", () => evictSeedGenerations(company, root, { ...plan, incomingBytes: lockedBytes, apply: true }));
       const currentCapacity = await measure("workspace.seed_cache_capacity", capacity);
-      if (currentCapacity !== "available") return currentCapacity === "existing";
+      if (typeof currentCapacity !== "number") return currentCapacity === "existing";
       await fs.mkdir(root, { recursive: true, mode: 0o700 });
       const temporary = path.join(root, `.pending-${randomUUID()}`);
       await fs.mkdir(temporary, { mode: 0o700 });
