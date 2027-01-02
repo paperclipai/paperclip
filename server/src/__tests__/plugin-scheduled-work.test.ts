@@ -220,7 +220,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect((await runs())[0].status).toBe("succeeded");
     expect(rpc).toHaveBeenCalledTimes(1);
   });
-  it("reports shutdown persistence failure and retains the result for another stop attempt", async () => {
+  it.each(["open", "recovered"])("retries a retained result once after a failed stop when the run is %s", async state => {
     await db.execute(sql`create function plugin_settlement_failure() returns trigger language plpgsql as $$ begin if new.status in ('succeeded', 'failed') then raise exception 'settlement unavailable'; end if; return new; end $$`);
     await db.execute(sql`create trigger plugin_settlement_failure before update on plugin_job_runs for each row execute function plugin_settlement_failure()`);
     await due(); await start();
@@ -228,10 +228,27 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     draining = true; await coordinator!.stop(); errors.length = 0;
     try {
       await expect(scheduler!.stop()).rejects.toThrow("Plugin job completion persistence failed during shutdown");
-      expect((await runs())[0].status).toBe("running");
     } finally { await db.execute(sql`drop trigger plugin_settlement_failure on plugin_job_runs`); }
+    const store = pluginJobStore(db);
+    const [run] = await runs();
+    expect(run.status).toBe("running");
+    if (state === "recovered") {
+      await store.completeRun(run.id, { status: "failed", error: "Plugin job owner terminated before completion" });
+    }
+    const saved = await store.getRunById(run.id);
+    if (state === "recovered") expect(saved).toMatchObject({ status: "failed", error: "Plugin job owner terminated before completion" });
+    const before = await store.getJobById(run.jobId);
+    const retry = vi.spyOn(db, "transaction");
     await scheduler!.stop();
-    expect((await runs())[0].status).toBe("succeeded");
+    expect(retry).toHaveBeenCalledOnce();
+    await scheduler!.stop();
+    expect(retry).toHaveBeenCalledOnce();
+    if (state === "recovered") {
+      expect.soft(await runs()).toEqual([saved]);
+      expect(await store.getJobById(run.jobId)).toEqual(before);
+    } else {
+      expect((await runs())[0].status).toBe("succeeded");
+    }
     expect(rpc).toHaveBeenCalledTimes(1);
   });
   it("dispatches independent jobs while one completion remains unwritable", async () => {
@@ -273,6 +290,45 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect((await runs())[0].status).toBe(outcome);
     expect(rpc).toHaveBeenCalledOnce();
     await quiet();
+  });
+
+  it.each(["success", "failure"])("ignores a late %s when a peer recovers the run during settlement", async outcome => {
+    const row = await due();
+    const store = pluginJobStore(db);
+    const before = await store.getJobById(row.id);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    rpc.mockImplementationOnce(async () => {
+      await gate;
+      if (outcome === "failure") throw new Error("late plugin error");
+      return {};
+    });
+    try {
+      await start();
+      await vi.waitFor(() => expect(rpc).toHaveBeenCalledOnce());
+      draining = true;
+      await coordinator!.stop();
+      const [run] = await runs();
+      const recovered = await db.transaction(async tx => {
+        const [blocker] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+        await pluginJobStore(tx).completeRun(run.id, {
+          status: "failed", error: "Plugin job owner terminated before completion", durationMs: 1234,
+        });
+        release();
+        await vi.waitFor(async () => {
+          const waits = await db.execute(sql`select 1 from pg_stat_activity where datname = current_database()
+            and ${blocker.pid} = any(pg_blocking_pids(pid)) and query like 'update "plugin_job_runs"%'`);
+          expect(waits).toHaveLength(1);
+        }, { timeout: 5000 });
+        return pluginJobStore(tx).getRunById(run.id);
+      });
+      await scheduler!.stop();
+      expect.soft(await runs()).toEqual([recovered]);
+      expect(await store.getJobById(row.id)).toEqual(before);
+      expect(rpc).toHaveBeenCalledOnce();
+    } finally {
+      release();
+    }
   });
 
   it("preserves a completion committed while unregister waits on the discovered run", async () => {
