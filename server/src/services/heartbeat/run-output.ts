@@ -602,6 +602,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       chunk: string,
       waitForCommit = true,
       source?: CanonicalNativeLog,
+      sourceChars?: number,
     ) => {
       const sourceCursor = source?.sourceCursor;
       const sanitizedChunk = source?.kind === "canonical_native"
@@ -610,7 +611,9 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
               redactRetainedOutputSecrets ? redactRetainedOutputSecrets(value) : value),
             currentUser: currentUserRedactionOptions,
           })
-        : compactRunLogChunk(redactCurrentUserText(chunk, currentUserRedactionOptions));
+        : compactRunLogChunk(redactCurrentUserText(chunk, currentUserRedactionOptions), undefined, {
+            sourceChars: sourceChars ?? chunk.length,
+          });
       if (stream === "stdout") stdoutExcerpt = appendExcerpt(stdoutExcerpt, sanitizedChunk);
       if (stream === "stderr") stderrExcerpt = appendExcerpt(stderrExcerpt, sanitizedChunk);
       const ts = new Date().toISOString();
@@ -696,6 +699,8 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         stream,
         identityRedactor.chunk(stream, chunk),
         !external,
+        undefined,
+        chunk.length,
       );
       return external ? recorded.catch(reportRecordingFailure) : recorded;
     };

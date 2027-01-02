@@ -117,11 +117,22 @@ function redactRunLogInvitationTokens(text: string, enabled: boolean) {
 export function compactRunLogChunk(
   chunk: string,
   maxChars = MAX_PERSISTED_LOG_CHUNK_CHARS,
-  options: { redactInvitations?: boolean } = {},
+  options: { redactInvitations?: boolean; sourceChars?: number } = {},
 ) {
+  const withoutInlineImages = redactInlineBase64ImageData(chunk);
   const normalized = redactRunLogInvitationTokens(
-    redactSensitiveText(redactInlineBase64ImageData(chunk)), options.redactInvitations !== false);
-  if (normalized.length <= maxChars) return normalized;
+    redactSensitiveText(withoutInlineImages),
+    options.redactInvitations !== false,
+  );
+  if (
+    normalized.length <= maxChars ||
+    withoutInlineImages.length <= maxChars ||
+    (typeof options.sourceChars === "number" &&
+      options.sourceChars >= 0 &&
+      options.sourceChars <= maxChars)
+  ) {
+    return normalized;
+  }
 
   const headChars = Math.max(0, Math.floor(maxChars * 0.6));
   const tailChars = Math.max(0, Math.floor(maxChars * 0.25));
