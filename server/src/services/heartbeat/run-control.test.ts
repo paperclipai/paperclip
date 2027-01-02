@@ -22,6 +22,7 @@ import { createScheduledRetryCancellationRecovery } from "./scheduled-retry-canc
 import { preserveCancelledNativeWorkspaces } from "../native-runtime/native-failed-workspace-recovery.js";
 import { createPostgresRunDispatchAdapter } from "../../modules/run-dispatch/adapters/postgres.js";
 import { withQueuedCommentIdsInWakePayload } from "../issue-queued-comment-queue.js";
+import * as hotRestart from "../hot-restart.js";
 import { buildNativeExecutionInput } from "../native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../native-runtime/runtime-context.test-fixture.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
@@ -146,6 +147,19 @@ describe("heartbeat run-control module boundary", () => {
 describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control database wiring", () => {
   let db: Db;
   const { fixture, liveRun } = setupRunControlDatabase("paperclip-heartbeat-run-control-module", value => { db = value; });
+
+  async function terminalRunWithProcess(processStartedAt: Date) {
+    const { company, agent } = await fixture();
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId: company.id,
+      agentId: agent.id,
+      status: "failed",
+      runtimeMode: "legacy",
+      processPid: process.pid,
+      processStartedAt,
+    }).returning();
+    return { agent, run };
+  }
 
   it.each(["queued", "running", "cancelled", "succeeded"] as const)("does not supersede a retry that becomes %s between lookup and the cancellation fence", async status => {
     const { company, agent } = await fixture();
@@ -1103,6 +1117,47 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
     } finally {
       unregister();
     }
+  });
+
+  it("does not block a terminal run when its PID was reused by a newer process", async () => {
+    const savedStart = new Date(Date.now() - 60_000);
+    const { agent } = await terminalRunWithProcess(savedStart);
+    const readStart = vi.spyOn(hotRestart, "readProcessStartedAt").mockResolvedValueOnce(new Date().toISOString());
+
+    await expect(agentExecutionStopBlocker(db, [agent.id])).resolves.toBeNull();
+    expect(readStart).toHaveBeenCalledWith(process.pid);
+  });
+
+  it("accepts a newer process start time when probing the PID returns EPERM", async () => {
+    const savedStart = new Date(Date.now() - 60_000);
+    const { agent, run } = await terminalRunWithProcess(savedStart);
+    const originalKill = process.kill;
+    const kill = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+      if (pid === run.processPid) throw Object.assign(new Error("Access is denied"), { code: "EPERM" });
+      return originalKill(pid, signal);
+    });
+    vi.spyOn(hotRestart, "readProcessStartedAt").mockResolvedValueOnce(new Date().toISOString());
+
+    try {
+      await expect(agentExecutionStopBlocker(db, [agent.id])).resolves.toBeNull();
+    } finally {
+      kill.mockRestore();
+    }
+  });
+
+  it("keeps blocking while the recorded process identity is still alive", async () => {
+    const savedStart = new Date(Date.now() - 60_000);
+    const { agent } = await terminalRunWithProcess(savedStart);
+    vi.spyOn(hotRestart, "readProcessStartedAt").mockResolvedValueOnce(savedStart.toISOString());
+
+    await expect(agentExecutionStopBlocker(db, [agent.id])).resolves.toBe("run_process_alive");
+  });
+
+  it("keeps blocking when the live process identity cannot be resolved", async () => {
+    const { agent } = await terminalRunWithProcess(new Date(Date.now() - 60_000));
+    vi.spyOn(hotRestart, "readProcessStartedAt").mockRejectedValueOnce(new Error("Access is denied"));
+
+    await expect(agentExecutionStopBlocker(db, [agent.id])).resolves.toBe("run_process_alive");
   });
 
 });

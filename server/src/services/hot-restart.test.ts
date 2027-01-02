@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -134,6 +135,34 @@ describe("hot-restart path compatibility", () => {
         },
       }),
     ).resolves.toBe("2026-08-01T01:02:03.456Z");
+  });
+
+  it("falls back to Win32_Process creation time when Get-Process start time is inaccessible", async () => {
+    let script = "";
+    await expect(
+      readProcessStartedAt(792, {
+        platform: "win32",
+        runCommand: async (_command, args) => {
+          script = args.at(-1) ?? "";
+          return "2026-08-01T01:02:05.000Z\r\n";
+        },
+      }),
+    ).resolves.toBe("2026-08-01T01:02:05.000Z");
+    expect(script).toContain("Get-Process -Id 792");
+    expect(script).toContain("Get-CimInstance -ClassName Win32_Process");
+    expect(script).toContain("CreationDate");
+  });
+
+  it("fails closed when neither Windows process query can establish a start time", async () => {
+    const commands: string[] = [];
+    await expect(readProcessStartedAt(793, {
+      platform: "win32",
+      runCommand: async (command) => {
+        commands.push(command);
+        throw new Error("Access is denied");
+      },
+    })).rejects.toThrow("Access is denied");
+    expect(commands).toEqual(["powershell.exe", "pwsh.exe"]);
   });
 
   it("falls back from Windows PowerShell to pwsh", async () => {
@@ -534,4 +563,21 @@ describe("hot-restart path compatibility", () => {
       },
     })).toEqual(["missing-run"]);
   });
+});
+it.skipIf(process.platform !== "win32")("executes the Windows fallback and fails closed without a CreationDate", async () => {
+  const runWith = (pid: number, creationDateExpression: string) => async (command: string, args: string[]) => {
+    expect(command).toBe("powershell.exe");
+    const harness = [
+      "function Get-Process { [CmdletBinding()] param([int]$Id) $process = [pscustomobject]@{}; $process | Add-Member -MemberType ScriptProperty -Name StartTime -Value { throw 'Access is denied' }; return $process }",
+      `function Get-CimInstance { [CmdletBinding()] param([string]$ClassName, [string]$Filter) if ($ClassName -ne 'Win32_Process' -or $Filter -ne 'ProcessId = ${pid}') { throw 'Unexpected CIM query' }; ${creationDateExpression} }`,
+    ].join("\n");
+    return execFileSync(command, [...args.slice(0, -1), `${harness}\n${args.at(-1) ?? ""}`], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+  };
+
+  const startTime = await readProcessStartedAt(794, { platform: "win32", runCommand: runWith(794, "return [pscustomobject]@{ CreationDate = [datetime]::Parse('2026-08-01T01:02:05.000Z') }") });
+  expect(startTime).toBe("2026-08-01T01:02:05.000Z");
+  await expect(readProcessStartedAt(795, { platform: "win32", runCommand: runWith(795, "return $null") })).rejects.toThrow("Could not parse Windows process start time for PID 795");
 });
