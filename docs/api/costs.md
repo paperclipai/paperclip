@@ -57,7 +57,7 @@ Returns per-project cost breakdown.
 
 The cost reports above use the current UTC calendar month by default. To change the period, add query parameters:
 
-- `from` and `to` — an ISO date or an ISO date-time with an offset
+- `from` and `to` — an ISO date or an ISO date-time with an offset. Both are inclusive. A plain date is a UTC day, and a plain `to` date includes that whole day.
 - `period=all` — all recorded costs. Do not combine it with `from` or `to`
 
 ## Subscriptions and Provider Quota
