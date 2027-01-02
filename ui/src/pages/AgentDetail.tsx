@@ -2069,7 +2069,7 @@ export function ConfigurationTab({
 
       {content === "permissions" ? <TrustPresetSection
         layout="cards"
-        aside={companyId ? <AgentAllowedConnectors agentId={agent.id} companyId={companyId} /> : null}
+        aside={companyId ? <AgentAllowedConnectors agentId={agent.id} agentUrlKey={agent.urlKey} companyId={companyId} /> : null}
         projectAccessEditor={<AgentProjectAccessSettings agent={agent} />}
         permissions={agent.permissions}
         disabled={updatePermissions.isPending}
