@@ -212,7 +212,7 @@ async function inspectSlackCallback(
   return null;
 }
 
-type SlackCallbackInspection = {
+export type SlackCallbackInspection = {
   surface: SlackCallbackSurface;
   url: string;
   isUrlVerification: boolean;
