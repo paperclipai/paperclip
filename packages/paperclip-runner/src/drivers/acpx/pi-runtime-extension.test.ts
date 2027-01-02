@@ -6,9 +6,11 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Ajv } from "ajv";
 import {
-  checkPiNativeTool, installPiRuntimeExtension, piMcpRequest, readPiRuntimeConfiguration,
+  checkPiNativeTool, createPiShellTool, installPiRuntimeExtension, piMcpRequest, piShellCredentialNames, readPiRuntimeConfiguration,
+  PI_SHELL_HIDDEN_CREDENTIAL_NAMES,
   PI_NATIVE_QUESTION_TOOL, PI_PERMISSION_TITLE_PREFIX, type PiExtensionApi, type PiRuntimeConfiguration, type PiToolDefinition,
 } from "./pi-runtime-extension.js";
+import { PI_CREDENTIAL_NAMES } from "./pi-provider-config.js";
 
 const directories: string[] = [];
 afterEach(async () => { for (const path of directories.splice(0)) await rm(path, { recursive: true, force: true }); });
@@ -29,6 +31,33 @@ function harness() {
   const api = { on: (event: string, handler: (...args: any[]) => any) => handlers.set(event, handler), registerTool: (tool: PiToolDefinition) => (tool.name === PI_NATIVE_QUESTION_TOOL ? nativeTools : tools).push(tool), registerCommand: vi.fn() } as unknown as PiExtensionApi;
   return { api, handlers, tools, nativeTools };
 }
+
+describe("Pi shell credential boundary", () => {
+  it("hides every credential name that the provider configuration admits", () => {
+    expect([...PI_SHELL_HIDDEN_CREDENTIAL_NAMES].sort()).toEqual([...PI_CREDENTIAL_NAMES].sort());
+  });
+
+  it("collects custom provider references from API keys and headers", () => {
+    const names = piShellCredentialNames({ PAPERCLIP_PI_PROVIDERS: JSON.stringify({ custom: {
+      baseUrl: "https://models.example/v1", apiKey: "BARE_KEY", headers: { Authorization: "Bearer ${BRACED_KEY}", "X-Account": "$PLAIN_KEY" },
+      models: [{ id: "MODEL_ID", headers: { "X-Model": "MODEL_KEY" } }],
+    } }) });
+    for (const name of ["BARE_KEY", "BRACED_KEY", "PLAIN_KEY", "MODEL_KEY"]) expect(names.has(name)).toBe(true);
+    expect(names.has("MODEL_ID")).toBe(false);
+    expect(piShellCredentialNames({}).size).toBe(PI_SHELL_HIDDEN_CREDENTIAL_NAMES.length);
+  });
+
+  it("removes only credentials and leaves the source environment unchanged", () => {
+    const env = { PATH: "/usr/bin", TASK_VALUE: "kept", OPENAI_API_KEY: "hidden", CUSTOM_KEY: "hidden" };
+    let hooked: unknown;
+    createPiShellTool((cwd, options) => {
+      hooked = options.spawnHook({ command: "pwd", cwd, env });
+      return {} as PiToolDefinition;
+    }, "/workspace", new Set(["OPENAI_API_KEY", "CUSTOM_KEY"]));
+    expect(hooked).toEqual({ command: "pwd", cwd: "/workspace", env: { PATH: "/usr/bin", TASK_VALUE: "kept" } });
+    expect(env.OPENAI_API_KEY).toBe("hidden");
+  });
+});
 
 describe("owned Pi runtime extension", () => {
   it("advertises only the fields each native question method accepts", async () => {

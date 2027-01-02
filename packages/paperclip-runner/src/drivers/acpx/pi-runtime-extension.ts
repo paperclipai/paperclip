@@ -18,6 +18,21 @@ const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_TOOLS = 512;
 // Match the sidecar safeText error bound; the extension is an immutable standalone module.
 const MAX_ERROR_BYTES = 8_192;
+const PI_SDK_PACKAGE: string = "@earendil-works/pi-coding-agent";
+
+export const PI_SHELL_HIDDEN_CREDENTIAL_NAMES: readonly string[] = Object.freeze([
+  "OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_OAUTH_TOKEN", "GEMINI_API_KEY", "GOOGLE_CLOUD_API_KEY", "XAI_API_KEY",
+  "GROQ_API_KEY", "CEREBRAS_API_KEY", "MISTRAL_API_KEY", "DEEPSEEK_API_KEY",
+  "NVIDIA_API_KEY", "AZURE_OPENAI_API_KEY", "AI_GATEWAY_API_KEY", "ZAI_API_KEY",
+  "ZAI_CODING_CN_API_KEY", "MINIMAX_API_KEY", "MINIMAX_CN_API_KEY", "MOONSHOT_API_KEY",
+  "HF_TOKEN", "FIREWORKS_API_KEY", "TOGETHER_API_KEY", "BASETEN_API_KEY", "OPENCODE_API_KEY",
+  "KIMI_API_KEY", "META_API_KEY", "CLOUDFLARE_API_KEY", "XIAOMI_API_KEY",
+  "XIAOMI_TOKEN_PLAN_CN_API_KEY", "XIAOMI_TOKEN_PLAN_AMS_API_KEY", "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
+  "ANT_LING_API_KEY", "QWEN_TOKEN_PLAN_API_KEY", "QWEN_TOKEN_PLAN_CN_API_KEY",
+  "TYPESAFE_API_KEY", "RADIUS_API_KEY", "COPILOT_GITHUB_TOKEN", "AWS_BEARER_TOKEN_BEDROCK",
+  "PAPERCLIP_PI_PROVIDERS",
+]);
 
 interface PiUi {
   select(title: string, options: string[], options_?: { signal?: AbortSignal }): Promise<string | undefined>;
@@ -60,6 +75,11 @@ export interface PiExtensionApi {
   on(event: "before_agent_start", handler: (event: { systemPrompt: string }) => { systemPrompt: string } | undefined): void;
 }
 
+interface PiShellSpawn { command: string; cwd: string; env: NodeJS.ProcessEnv }
+export type PiShellToolFactory = (
+  cwd: string, options: { spawnHook(spawn: PiShellSpawn): PiShellSpawn },
+) => PiToolDefinition;
+
 export interface PiMcpServer {
   type: "http";
   name: string;
@@ -77,6 +97,35 @@ export interface PiRuntimeConfiguration {
   readRoots: string[];
   protectedRoots: string[];
   instructions: string;
+}
+
+export function piShellCredentialNames(environment: NodeJS.ProcessEnv): ReadonlySet<string> {
+  const names = new Set(PI_SHELL_HIDDEN_CREDENTIAL_NAMES);
+  const collect = (value: unknown): void => {
+    if (typeof value !== "string") return;
+    if (/^[A-Z][A-Z0-9_]*$/.test(value)) names.add(value);
+    for (const match of value.matchAll(/\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g)) names.add((match[1] ?? match[2])!);
+  };
+  const inspect = (value: unknown): void => {
+    if (!value || typeof value !== "object") return;
+    for (const [key, child] of Object.entries(value)) {
+      if (key === "apiKey") collect(child);
+      else if (key === "headers" && child && typeof child === "object") Object.values(child).forEach(collect);
+      else inspect(child);
+    }
+  };
+  inspect(JSON.parse(environment.PAPERCLIP_PI_PROVIDERS?.trim() || "{}"));
+  return names;
+}
+
+export function createPiShellTool(
+  createShellTool: PiShellToolFactory, workspace: string, credentialNames: ReadonlySet<string>,
+): PiToolDefinition {
+  return createShellTool(workspace, {
+    spawnHook: spawn => ({
+      ...spawn, env: Object.fromEntries(Object.entries(spawn.env).filter(([name]) => !credentialNames.has(name))),
+    }),
+  });
 }
 
 /** This environment is synthesized by the verified wrapper, never the model. */
@@ -463,5 +512,7 @@ export default async function paperclipPiExtension(pi: PiExtensionApi): Promise<
   const configuration = readPiRuntimeConfiguration(process.env);
   // Do not let the model's shell tool inherit authenticated MCP credentials.
   delete process.env.PAPERCLIP_PI_RUNTIME_CONFIGURATION;
+  const { createBashToolDefinition } = await import(PI_SDK_PACKAGE) as { createBashToolDefinition: PiShellToolFactory };
+  pi.registerTool(createPiShellTool(createBashToolDefinition, configuration.workspace, piShellCredentialNames(process.env)));
   await installPiRuntimeExtension(pi, configuration);
 }

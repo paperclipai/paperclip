@@ -587,6 +587,18 @@ including only session-bound MCP servers. The owned extension captures and delet
 this configuration environment variable before model shell execution. Credentials
 remain accessible only through the deliberately admitted runtime mechanisms.
 
+The extension also registers Pi's own `bash` tool with a spawn hook. The hook
+removes model provider credentials from the environment of each command. It
+removes every name in `PI_CREDENTIAL_NAMES`, each name that an `apiKey` or a
+header in `PAPERCLIP_PI_PROVIDERS` refers to, and `PAPERCLIP_PI_PROVIDERS`. Pi
+keeps these values for model requests. Commands receive all other task
+variables. To give a command one of these credentials, set the value in the
+agent environment under a different name.
+
+This is not process isolation. A command that runs as the same operating system
+user can still read the initial environment of the Pi process, for example
+through `/proc/<pid>/environ` on Linux.
+
 Pi starts with `--no-extensions --no-skills --no-prompt-templates --no-themes
 --no-approve --offline`, followed by the explicit immutable extension and admitted
 skill paths. Project trust is denied; user-bash RPC and terminal login are disabled.
