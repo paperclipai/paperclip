@@ -202,6 +202,24 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
     return { app, resolveSession };
   }
 
+  async function createWebhookIngress() {
+    const [{ actorMiddleware }, { boardMutationGuard }, { routineRoutes }, { errorHandler }] = await Promise.all([
+      import("../middleware/auth.js"),
+      import("../middleware/board-mutation-guard.js"),
+      import("../routes/routines.js"),
+      import("../middleware/error-handler.js"),
+    ]);
+    const ingress = express();
+    ingress.use(express.json({ verify: (req, _res, buf) => { (req as any).rawBody = buf; } }));
+    ingress.use(actorMiddleware(db, {
+      deploymentMode: "authenticated",
+      resolveSession: async () => { throw new Error("Webhook must not resolve a browser session"); },
+    }));
+    ingress.use("/api", boardMutationGuard(), routineRoutes(db));
+    ingress.use(errorHandler);
+    return ingress;
+  }
+
   async function postRoutineRun(
     app: express.Express,
     routineId: string,
@@ -482,6 +500,137 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
       expect((await delivery()).status).toBe(409);
     },
   );
+
+  it("records bearer webhook deliveries with NUL and lone surrogates as normalized jsonb", async () => {
+    vi.stubEnv("PAPERCLIP_API_URL", "http://localhost:3100");
+    vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
+    const { companyId, agentId, projectId, userId } = await seedFixture();
+    const board = await createApp({ type: "board", source: "local_implicit", userId, isInstanceAdmin: true });
+    const created = await request(board).post(`/api/companies/${companyId}/routines`).send({
+      projectId, assigneeAgentId: agentId, title: "Webhook message",
+      description: "Read the webhook payload", concurrencyPolicy: "always_enqueue",
+    });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const routineId = created.body.id;
+    const configured = await request(board).post(`/api/routines/${routineId}/triggers`).send({ kind: "webhook", signingMode: "bearer" });
+    expect(configured.status).toBe(201);
+    const { secretMaterial } = configured.body;
+    const path = new URL(secretMaterial.webhookUrl).pathname;
+    const ingress = await createWebhookIngress();
+    const deliver = (body: string, key: string) => request(ingress).post(path)
+      .set("Content-Type", "application/json")
+      .set("Authorization", `Bearer ${secretMaterial.webhookSecret}`)
+      .set("Idempotency-Key", key)
+      .send(body);
+
+    const nul = await deliver('{"message":"a\\u0000b"}', "nul-delivery");
+    expect(nul.status, JSON.stringify(nul.body)).toBe(202);
+    expect(nul.body).toMatchObject({ source: "webhook", status: "issue_created" });
+    const [nulRun] = await db.select().from(routineRuns).where(eq(routineRuns.id, nul.body.id));
+    expect(nulRun?.triggerPayload).toEqual({ message: "ab" });
+
+    const surrogate = await deliver('{"message":"\\ud800"}', "surrogate-delivery");
+    expect(surrogate.status, JSON.stringify(surrogate.body)).toBe(202);
+    const [surrogateRun] = await db.select().from(routineRuns).where(eq(routineRuns.id, surrogate.body.id));
+    expect(surrogateRun?.triggerPayload).toEqual({ message: "\ufffd" });
+
+    const raw = '{"message":"a\\u0000b","bad\\u0000key":"\\ud800","lone\\ud800key":"\\udfff","nested":{"k\\u0000":["\\ud83d\\ude00","caf\\u00e9 \\u4e2d\\u6587","C:\\\\u0000","\\\\ud800"]}}';
+    const normalized = {
+      message: "ab",
+      badkey: "\ufffd",
+      "lone\ufffdkey": "\ufffd",
+      nested: { k: ["😀", "café 中文", "C:\\u0000", "\\ud800"] },
+    };
+    const mixed = await deliver(raw, "mixed-delivery");
+    expect(mixed.status, JSON.stringify(mixed.body)).toBe(202);
+    const [mixedRun] = await db.select().from(routineRuns).where(eq(routineRuns.id, mixed.body.id));
+    expect(mixedRun?.triggerPayload).toEqual(normalized);
+
+    const clean = await deliver(JSON.stringify(normalized), "clean-delivery");
+    expect(clean.status, JSON.stringify(clean.body)).toBe(202);
+    const [cleanRun] = await db.select().from(routineRuns).where(eq(routineRuns.id, clean.body.id));
+    expect(cleanRun?.triggerPayload).toEqual(mixedRun?.triggerPayload);
+    expect(cleanRun?.dispatchFingerprint).toBe(mixedRun?.dispatchFingerprint);
+  });
+
+  it("normalizes webhook payload variables before interpolation and fingerprinting", async () => {
+    vi.stubEnv("PAPERCLIP_API_URL", "http://localhost:3100");
+    vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
+    const { companyId, agentId, projectId, userId } = await seedFixture();
+    const board = await createApp({ type: "board", source: "local_implicit", userId, isInstanceAdmin: true });
+    const created = await request(board).post(`/api/companies/${companyId}/routines`).send({
+      projectId, assigneeAgentId: agentId, title: "Webhook {{event}}",
+      description: "Handle {{event}}", variables: [{ name: "event", type: "text", required: true }],
+      concurrencyPolicy: "always_enqueue",
+    });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const routineId = created.body.id;
+    const configured = await request(board).post(`/api/routines/${routineId}/triggers`).send({ kind: "webhook", signingMode: "bearer" });
+    expect(configured.status).toBe(201);
+    const { secretMaterial } = configured.body;
+    const path = new URL(secretMaterial.webhookUrl).pathname;
+    const ingress = await createWebhookIngress();
+    const deliver = (body: string, key: string) => request(ingress).post(path)
+      .set("Content-Type", "application/json")
+      .set("Authorization", `Bearer ${secretMaterial.webhookSecret}`)
+      .set("Idempotency-Key", key)
+      .send(body);
+
+    const raw = await deliver('{"event":"de\\u0000ploy","detail":"\\ud800"}', "raw-event");
+    expect(raw.status, JSON.stringify(raw.body)).toBe(202);
+    const [rawIssue] = await db.select().from(issues).where(eq(issues.id, raw.body.linkedIssueId));
+    expect(rawIssue).toMatchObject({ title: "Webhook deploy", description: "Handle deploy" });
+    const [rawRun] = await db.select().from(routineRuns).where(eq(routineRuns.id, raw.body.id));
+    expect(rawRun?.triggerPayload).toEqual({
+      event: "deploy",
+      detail: "\ufffd",
+      variables: { event: "deploy" },
+    });
+
+    const cleanBody = JSON.stringify({ event: "deploy", detail: "\ufffd" });
+    const clean = await deliver(cleanBody, "clean-event");
+    expect(clean.status, JSON.stringify(clean.body)).toBe(202);
+    const [cleanRun] = await db.select().from(routineRuns).where(eq(routineRuns.id, clean.body.id));
+    expect(cleanRun?.triggerPayload).toEqual(rawRun?.triggerPayload);
+    expect(cleanRun?.dispatchFingerprint).toBe(rawRun?.dispatchFingerprint);
+  });
+
+  it("verifies raw webhook bytes before normalizing the payload", async () => {
+    vi.stubEnv("PAPERCLIP_API_URL", "http://localhost:3100");
+    vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
+    const { companyId, agentId, projectId, userId } = await seedFixture();
+    const board = await createApp({ type: "board", source: "local_implicit", userId, isInstanceAdmin: true });
+    const created = await request(board).post(`/api/companies/${companyId}/routines`).send({
+      projectId, assigneeAgentId: agentId, title: "Signed webhook",
+      description: "Read the signed payload", concurrencyPolicy: "always_enqueue",
+    });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const routineId = created.body.id;
+    const configured = await request(board).post(`/api/routines/${routineId}/triggers`).send({ kind: "webhook", signingMode: "hmac_sha256" });
+    expect(configured.status).toBe(201);
+    const { secretMaterial } = configured.body;
+    const path = new URL(secretMaterial.webhookUrl).pathname;
+    const ingress = await createWebhookIngress();
+    const raw = '{"message":"a\\u0000b","bad\\u0000key":"\\ud800"}';
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const sign = (body: string) => `sha256=${createHmac("sha256", secretMaterial.webhookSecret).update(`${timestamp}.`).update(body).digest("hex")}`;
+    const deliver = (body: string, signature: string) => request(ingress).post(path)
+      .set("Content-Type", "application/json")
+      .set("X-Paperclip-Timestamp", timestamp)
+      .set("X-Paperclip-Signature", signature)
+      .send(body);
+
+    const overNormalized = await deliver(raw, sign(JSON.stringify({ message: "ab", badkey: "\ufffd" })));
+    expect(overNormalized.status, JSON.stringify(overNormalized.body)).toBe(401);
+    expect(await db.select().from(routineRuns)).toHaveLength(0);
+    expect(await db.select().from(issues)).toHaveLength(0);
+
+    const accepted = await deliver(raw, sign(raw));
+    expect(accepted.status, JSON.stringify(accepted.body)).toBe(202);
+    expect(accepted.body).toMatchObject({ source: "webhook", status: "issue_created" });
+    const [run] = await db.select().from(routineRuns).where(eq(routineRuns.id, accepted.body.id));
+    expect(run?.triggerPayload).toEqual({ message: "ab", badkey: "\ufffd" });
+  });
 
   it("uses the normal public webhook for verified caller provenance and routine-wide receipts", async () => {
     vi.stubEnv("PAPERCLIP_API_URL", "http://localhost:3100");
@@ -912,6 +1061,55 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
       .where(eq(issues.id, runRes.body.linkedIssueId));
 
     expect(issue?.description).toBe("Review paperclip for high bugs");
+  });
+
+  it("normalizes NUL and lone surrogates in manual run payloads and variables", async () => {
+    const { companyId, agentId, projectId, userId } = await seedFixture();
+    const app = await createApp({
+      type: "board",
+      userId,
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+    });
+    const created = await request(app).post(`/api/companies/${companyId}/routines`).send({
+      projectId,
+      title: "Review {{repo}}",
+      description: "Handle {{repo}}",
+      assigneeAgentId: agentId,
+      variables: [{ name: "repo", type: "text", required: true }],
+      concurrencyPolicy: "always_enqueue",
+    });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+
+    const normalized = {
+      message: "ab",
+      badkey: ["\ufffd", { "k\ufffd": "café 😀 C:\\u0000" }],
+    };
+    const raw = await request(app).post(`/api/routines/${created.body.id}/run`).send({
+      source: "manual",
+      payload: {
+        message: "a\u0000b",
+        "bad\u0000key": ["\ud800", { "k\ud800": "café 😀 C:\\u0000" }],
+        variables: { repo: "pa\u0000per\ud800clip" },
+      },
+      variables: { repo: "pa\u0000per\ud800clip" },
+    });
+    expect(raw.status, JSON.stringify(raw.body)).toBe(202);
+    const [rawRun] = await db.select().from(routineRuns).where(eq(routineRuns.id, raw.body.id));
+    expect(rawRun?.triggerPayload).toEqual({ ...normalized, variables: { repo: "paper\ufffdclip" } });
+    const [rawIssue] = await db.select().from(issues).where(eq(issues.id, raw.body.linkedIssueId));
+    expect(rawIssue).toMatchObject({ title: "Review paper\ufffdclip", description: "Handle paper\ufffdclip" });
+
+    const clean = await request(app).post(`/api/routines/${created.body.id}/run`).send({
+      source: "manual",
+      payload: { ...normalized, variables: { repo: "paper\ufffdclip" } },
+      variables: { repo: "paper\ufffdclip" },
+    });
+    expect(clean.status, JSON.stringify(clean.body)).toBe(202);
+    const [cleanRun] = await db.select().from(routineRuns).where(eq(routineRuns.id, clean.body.id));
+    expect(cleanRun?.triggerPayload).toEqual(rawRun?.triggerPayload);
+    expect(cleanRun?.dispatchFingerprint).toBe(rawRun?.dispatchFingerprint);
   });
 
   it("defaults activity gates and rejects invalid activity gate values", async () => {
