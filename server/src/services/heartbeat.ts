@@ -1846,7 +1846,9 @@ export function heartbeatService(
     if (!isHeartbeatRunTerminalStatus(updated.status)) return;
     if (before?.status === updated.status) return;
     clearHeartbeatRunRuntimeStatus(updated.id);
-    void emitAgentTaskRun(db, updated, before);
+    if (failureReport?.predecessorRetirementRetry !== "pending") {
+      void emitAgentTaskRun(db, updated, before);
+    }
     void reportRunFailure(db, updated, failureReport);
   }
 
