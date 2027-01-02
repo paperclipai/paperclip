@@ -24,7 +24,6 @@ function parseReceipt(value: unknown, sessionId: string): Receipt | null {
   };
 }
 
-/** Observe only the prompt sent for this run, never an unsolicited or replayed receipt. */
 export function createCodexGatewayCostCollector() {
   let active: { runId: string; sessionId: string; wireId?: string | number; invalid: boolean; receipt: Receipt | null } | null = null;
   let previous: { sessionId: string; promptId: string } | undefined;

@@ -1715,9 +1715,11 @@ describe("shared ACPX engine runtime behavior", () => {
     ["foreign session", "another-session", 7, "USD", "completed", 0],
     ["foreign request", "gateway-session", 8, "USD", "completed", 0],
     ["unverified currency", "gateway-session", 7, "EUR", "completed", 0],
+    ["missing amount", "gateway-session", 7, "USD", "completed", 0],
+    ["conflicting replies", "gateway-session", 7, "USD", "completed", 0],
     ["cancelled turn", "gateway-session", 7, "USD", "cancelled", 0],
   ] as const)("settles the Codex gateway cost once only for a valid terminal reply: %s", async (
-    _case, sessionId, replyId, currency, turnStatus, expected,
+    scenario, sessionId, replyId, currency, turnStatus, expected,
   ) => {
     const root = await makeTempRoot();
     const onUsage = vi.fn();
@@ -1736,10 +1738,15 @@ describe("shared ACPX engine runtime behavior", () => {
             stopReason: "end_turn",
             usage: { inputTokens: 200, cachedReadTokens: 10, outputTokens: 30, thoughtTokens: 0, totalTokens: 240 },
             _meta: { paperclipCodexUsage: {
-              sessionId, promptId: "turn-1", cost: { amount: "0.040", currency },
+              sessionId, promptId: "turn-1", cost: { ...(scenario === "missing amount" ? {} : { amount: "0.040" }), currency },
             } },
           };
-          options.onAcpMessage?.("inbound", { jsonrpc: "2.0", id: replyId, result });
+          options.onAcpMessage?.("inbound", {
+            jsonrpc: "2.0", id: replyId, result: scenario === "conflicting replies" ? {
+              ...result,
+              _meta: { paperclipCodexUsage: { sessionId, promptId: "turn-1", cost: { amount: "0.080", currency } } },
+            } : result,
+          });
           options.onAcpMessage?.("inbound", { jsonrpc: "2.0", id: replyId, result });
           return {
             events: (async function* () {

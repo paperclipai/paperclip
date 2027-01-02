@@ -4284,7 +4284,6 @@ function openTurnSpan(
 }
 
 export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
-  // The wire tap belongs to the ACP client; cached clients can serve another run.
   const codexGatewayCosts = new WeakMap<AcpRuntime, ReturnType<typeof createCodexGatewayCostCollector>>();
   const createRuntime = deps.createRuntime
     ?? ((options: PaperclipAcpRuntimeOptions) => {
@@ -5645,8 +5644,6 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         });
         const gatewayReceipt = codexGatewayCosts.get(runtime)?.finish(ctx.runId);
         if (turnSucceeded && gatewayReceipt) {
-          // This is the entire turn's gateway cost, not a cumulative session
-          // counter or an additional charge on top of a usage checkpoint.
           turnUsage.costUsd = gatewayReceipt.costUsd;
           turnUsage.usage = gatewayReceipt.usage;
         }
