@@ -1182,7 +1182,16 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     });
     expect(invalidations).toContainEqual({
       queryKey: queryKeys.issues.activity("issue-1"),
+      exact: true,
+      refetchType: "none",
+    });
+    expect(invalidations).toContainEqual({
+      queryKey: recentIssueActivityQueryKey("issue-1"),
       refetchType: "inactive",
+    });
+    expect(invalidations).toContainEqual({
+      queryKey: issueCommentInputFactsQueryKey("issue-1"),
+      refetchType: "none",
     });
     expect(invalidations).toContainEqual({
       queryKey: queryKeys.issues.comments("issue-1"),
@@ -1220,12 +1229,82 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     });
     expect(invalidations).toContainEqual({
       queryKey: queryKeys.issues.activity("issue-1"),
+      exact: true,
+      refetchType: "none",
+    });
+    expect(invalidations).toContainEqual({
+      queryKey: recentIssueActivityQueryKey("issue-1"),
       refetchType: "inactive",
+    });
+    expect(invalidations).toContainEqual({
+      queryKey: issueCommentInputFactsQueryKey("issue-1"),
+      refetchType: "none",
     });
     expect(invalidations).not.toContainEqual({
       queryKey: queryKeys.issues.comments("issue-1"),
       refetchType: "inactive",
     });
+  });
+
+  it("does not eagerly refetch the unbounded issue activity history on deferred live events", async () => {
+    const client = new QueryClient();
+    const fullHistory = vi.fn(async () => [{ id: "full-1" }]);
+    const recentActivity = vi.fn(async () => [{ id: "recent-1" }]);
+    const fullKey = queryKeys.issues.activity("issue-1");
+    const recentKey = recentIssueActivityQueryKey("issue-1");
+    // A prior visit left both views in cache; neither has an observer now.
+    await client.fetchQuery({ queryKey: fullKey, queryFn: fullHistory });
+    await client.fetchQuery({ queryKey: recentKey, queryFn: recentActivity });
+    fullHistory.mockClear();
+    recentActivity.mockClear();
+
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      "company-1",
+      {
+        entityType: "issue",
+        entityId: "issue-1",
+        action: "issue.comment_added",
+        actorType: "user",
+        actorId: "user-1",
+        details: null,
+      },
+      { userId: "user-1", agentId: null },
+    );
+
+    await vi.waitFor(() => expect(recentActivity).toHaveBeenCalledTimes(1));
+    expect(fullHistory).not.toHaveBeenCalled();
+    expect(client.getQueryState(fullKey)?.isInvalidated).toBe(true);
+    client.clear();
+  });
+
+  it("does not eagerly refetch unmounted comment-facts batches on deferred live events", async () => {
+    const client = new QueryClient();
+    const facts = vi.fn(async () => ({ facts: [] }));
+    const batchKey = [...issueCommentInputFactsQueryKey("issue-1"), "batch", ["comment-1"]];
+    // A prior visit left a comment-facts batch in cache with no observer.
+    await client.fetchQuery({ queryKey: batchKey, queryFn: facts });
+    facts.mockClear();
+
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      "company-1",
+      {
+        entityType: "issue",
+        entityId: "issue-1",
+        action: "issue.updated",
+        actorType: "user",
+        actorId: "user-1",
+        details: { source: "comment" },
+      },
+      { userId: "user-1", agentId: null },
+    );
+
+    await vi.waitFor(() =>
+      expect(client.getQueryState(batchKey)?.isInvalidated).toBe(true),
+    );
+    expect(facts).not.toHaveBeenCalled();
+    client.clear();
   });
 
   it("keeps visible issue detail refetches inactive for downstream agent updates", () => {
@@ -1271,7 +1350,16 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     });
     expect(invalidations).toContainEqual({
       queryKey: queryKeys.issues.activity("issue-1"),
+      exact: true,
+      refetchType: "none",
+    });
+    expect(invalidations).toContainEqual({
+      queryKey: recentIssueActivityQueryKey("issue-1"),
       refetchType: "inactive",
+    });
+    expect(invalidations).toContainEqual({
+      queryKey: issueCommentInputFactsQueryKey("issue-1"),
+      refetchType: "none",
     });
   });
 
@@ -1421,7 +1509,16 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     });
     expect(invalidations).toContainEqual({
       queryKey: queryKeys.issues.activity("issue-1"),
+      exact: true,
+      refetchType: "none",
+    });
+    expect(invalidations).toContainEqual({
+      queryKey: recentIssueActivityQueryKey("issue-1"),
       refetchType: "inactive",
+    });
+    expect(invalidations).toContainEqual({
+      queryKey: issueCommentInputFactsQueryKey("issue-1"),
+      refetchType: "none",
     });
     expect(invalidations).toContainEqual({
       queryKey: queryKeys.issues.comments("issue-1"),
