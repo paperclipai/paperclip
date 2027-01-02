@@ -728,7 +728,7 @@ async function resolveQuestionResponseChain(
   // excludes every native answer token, including unfinished ones; its result
   // is re-read under the same identity and row locks below.
   const boardAnswer = provider === "github" ||
-    ((provider === "slack" || provider === "imessage-photon") && (await boardQuery).length === 1);
+    ((provider === "slack" || provider === "imessage-photon" || provider === "telegram") && (await boardQuery).length === 1);
   const evidenceQuery = boardAnswer ? boardQuery : actionQuery;
   let expectedPrincipalId: string | null = null;
   if (lockMode !== "read") {
@@ -794,7 +794,7 @@ async function resolveQuestionResponseChain(
     const card = record(record(publication.payload).card);
     const links = Array.isArray(card.actions) ? card.actions.map(record) : [];
     const supersededActionIds = new Set(
-      provider === "slack" && links.some((link) => link.type === "callback")
+      (provider === "slack" || provider === "telegram") && links.some((link) => link.type === "callback")
         ? (
             await tx
               .select({ providerActionId: chatActions.providerActionId })
@@ -804,7 +804,7 @@ async function resolveQuestionResponseChain(
                   eq(chatActions.companyId, binding.companyId),
                   eq(chatActions.endpointId, endpoint.id),
                   eq(chatActions.conversationId, conversation.id),
-                  inArray(chatActions.kind, ["question_answer", "question_form_open"]),
+                  inArray(chatActions.kind, ["question_answer", "question_form_open", "telegram_card_control"]),
                   eq(chatActions.status, "expired"),
                   sql`${chatActions.result}->>'code' = 'interaction_resolved_elsewhere'`,
                   sql`${chatActions.payload}->>'interactionId' = ${interaction.id}`,

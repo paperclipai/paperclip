@@ -356,16 +356,16 @@ describe("native external-chat response wait", () => {
     };
   }
 
-  async function seedBoardAnsweredTurn(withLink = true, provider: "github" | "slack" | "imessage-photon" = "github", oversized = false, nativeSlackForm = false, delivered = true) {
+  async function seedBoardAnsweredTurn(withLink = true, provider: "github" | "slack" | "imessage-photon" | "telegram" = "github", oversized = false, nativeSlackForm = false, delivered = true, telegramChoice: { multi?: boolean; other?: boolean } = {}) {
     const fixture = await seedWaitTurn(provider);
     if (provider === "slack") {
       await db.update(chatEndpointResources).set({ type: "channel" }).where(eq(chatEndpointResources.id, fixture.resourceId));
       await db.update(chatConversations).set({ isDirectMessage: false }).where(eq(chatConversations.id, fixture.conversationId));
     }
-    if (nativeSlackForm) {
+    if (nativeSlackForm || provider === "telegram") {
       const [endpoint] = await db.select({ capabilities: chatEndpoints.capabilities }).from(chatEndpoints)
         .where(eq(chatEndpoints.id, fixture.endpointId));
-      await db.update(chatEndpoints).set({ capabilities: { ...endpoint!.capabilities, cards: true, actions: true, modals: true } })
+      await db.update(chatEndpoints).set({ capabilities: { ...endpoint!.capabilities, cards: true, actions: true, modals: nativeSlackForm } })
         .where(eq(chatEndpoints.id, fixture.endpointId));
     }
     const gate = await seedPriorCompletionReview(fixture);
@@ -422,6 +422,19 @@ describe("native external-chat response wait", () => {
               schema: "paperclip.question_set.v1",
               questions: [{ id: "color", prompt: "Name a color", required: true, answerMode: "text" }],
             },
+          } : telegramChoice.other ? {
+            version: 1,
+            questionSet: {
+              schema: "paperclip.question_set.v1",
+              questions: [{
+                id: "color",
+                prompt: "Choose a color",
+                required: true,
+                answerMode: "single_select",
+                options: [{ id: "cobalt", label: "Cobalt" }, { id: "amber", label: "Amber" }],
+                customAnswer: { enabled: true, label: "Other" },
+              }],
+            },
           } : {
             version: 1,
             questions: [
@@ -429,7 +442,7 @@ describe("native external-chat response wait", () => {
                 id: "color",
                 prompt: "Choose a color",
                 // Multi-select plus a custom answer intentionally needs Board.
-                selectionMode: provider === "slack" ? "multi" : "single",
+                selectionMode: provider === "slack" || telegramChoice.multi ? "multi" : "single",
                 required: true,
                 allowOther: provider === "slack" && !oversized,
                 options: [
@@ -640,7 +653,33 @@ describe("native external-chat response wait", () => {
     expect(responses[0]!.interactionId).toBe(fixture.interactionId);
   });
 
-  it.each(["github", "slack", "slack_native_form", "imessage-photon"] as const)(
+  it.each([
+    ["answer buttons", {}, ["question_answer"]],
+    ["an Other button", { other: true }, ["question_answer", "telegram_card_control"]],
+    ["several choices", { multi: true }, ["telegram_card_control"]],
+  ] as const)("attests a Telegram question answered in Paperclip after a card with %s was published", async (_label, choice, kinds) => {
+    const fixture = await seedBoardAnsweredTurn(true, "telegram", false, false, true, choice);
+    const [publication] = await db.select().from(chatPublications).where(eq(chatPublications.id, fixture.publicationId));
+    if ("multi" in choice) expect(publication!.payload.card?.selection).toMatchObject({ multiple: true });
+    else expect(publication!.payload.card?.actions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "callback" }),
+    ]));
+    const tokens = await db.select().from(chatActions).where(eq(chatActions.companyId, fixture.companyId));
+    expect(tokens.map(token => token.kind)).toEqual(expect.arrayContaining([...kinds]));
+    expect(tokens.every(token => token.status === "expired")).toBe(true);
+    const denials: string[] = [];
+    await attestReviewedExternalChatRun({ db, ...fixture, contextSnapshot: { ...fixture.context }, onDenied: reason => denials.push(reason) });
+    expect(denials).toEqual([]);
+    await attestAnswer(fixture);
+    expect(fixture.context.paperclipWake).toMatchObject({ externalChatProvider: "telegram" });
+    await db.update(heartbeatRuns).set({ contextSnapshot: fixture.context }).where(eq(heartbeatRuns.id, fixture.runId));
+    const responses = await materializeExternalChatQuestionResponseInput({ db, binding: fixture, contextSnapshot: fixture.context });
+    expect(responses).toHaveLength(1);
+    expect(JSON.stringify(responses)).toContain("cobalt");
+    expect(responses[0]!.interactionId).toBe(fixture.interactionId);
+  });
+
+  it.each(["github", "slack", "slack_native_form", "imessage-photon", "telegram"] as const)(
     "attests a %s question answered in Paperclip before its chat card was delivered",
     async variant => {
       const provider = variant === "slack_native_form" ? "slack" : variant;
@@ -726,7 +765,7 @@ describe("native external-chat response wait", () => {
     },
   );
 
-  it.each((["github", "slack", "slack_native_form", "imessage-photon"] as const).flatMap(variant => ([
+  it.each((["github", "slack", "slack_native_form", "imessage-photon", "telegram"] as const).flatMap(variant => ([
     "different_user",
     "viewer",
     "membership_revoked",
@@ -746,11 +785,11 @@ describe("native external-chat response wait", () => {
     "unsuperseded_token",
     "foreign_callback",
     "direct_messages_disabled",
-  ] as const).filter(change => variant === "imessage-photon" ? change !== "resource_revoked" : change !== "direct_messages_disabled")
+  ] as const).filter(change => variant === "imessage-photon" || variant === "telegram" ? change !== "resource_revoked" : change !== "direct_messages_disabled")
     .filter(change => variant === "github"
     ? change !== "unsuperseded_token" && change !== "foreign_callback"
     : change !== "generation" && change !== "missing_runtime"
-      && (variant === "slack_native_form" || change !== "foreign_callback")
+      && (variant === "slack_native_form" || variant === "telegram" || change !== "foreign_callback")
       && (variant !== "slack" || change !== "unsuperseded_token"))
     .map(change => ({ variant, provider: variant === "slack_native_form" ? "slack" as const : variant, change }))))(
     "rejects $variant Board answer authority after $change",
@@ -760,7 +799,7 @@ describe("native external-chat response wait", () => {
         await db
           .update(chatActions)
           .set({ status: "issued", result: null })
-          .where(and(eq(chatActions.companyId, fixture.companyId), inArray(chatActions.kind, ["question_form_submit", "photon_interaction"])));
+          .where(and(eq(chatActions.companyId, fixture.companyId), inArray(chatActions.kind, ["question_answer", "question_form_submit", "photon_interaction"])));
       if (change === "foreign_callback") {
         const [publication] = await db.select().from(chatPublications).where(eq(chatPublications.id, fixture.publicationId));
         const card = publication!.payload.card!;
