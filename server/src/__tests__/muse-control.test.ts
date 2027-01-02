@@ -3111,6 +3111,16 @@ describe("personal Muse control plane",()=>{
     });
     await save(requestId);
     const retry = { ...command, requestId: requestId.toLowerCase() };
+    const neighbors = await db.insert(companies).values(Array.from({ length: 52 }, () => ({
+      name: "Small company", issuePrefix: randomUUID(),
+    }))).returning({ id: companies.id });
+    const otherAgents = await db.insert(agents).values([...neighbors, f.company].map(company => ({
+      companyId: company.id, name: "Other worker",
+    }))).returning({ id: agents.id, companyId: agents.companyId });
+    await db.insert(agentWakeupRequests).values(otherAgents.map(agent => ({
+      companyId: agent.companyId, agentId: agent.id, source: "assignment", status: "completed",
+      idempotencyKey: `muse-work:${f.binding.id}:1:${retry.requestId}`,
+    })));
     await db.execute(sql`insert into agent_wakeup_requests (company_id, agent_id, source, status, idempotency_key)
       select ${f.company.id}, ${f.agent.id}, 'assignment', 'completed',
         ${`muse-work:${f.binding.id}:1:fe`} || substr(gen_random_uuid()::text, 3) from generate_series(1, 4096)`);

@@ -11,10 +11,13 @@ export function workRequestIdentity(id: string) {
 
 export function externalWorkReceiptCondition(binding: WorkBinding, key: string) {
   const parts = key.split(":");
+  const uuidKey = parts.length === 4 && isCanonicalUuid(parts[3]!.toLowerCase());
   return and(
     eq(wakes.companyId, binding.companyId),
-    eq(wakes.agentId, binding.agentId),
-    parts.length === 4 && isCanonicalUuid(parts[3]!.toLowerCase())
+    uuidKey
+      ? sql`${wakes.agentId} is not distinct from ${binding.agentId}::uuid`
+      : eq(wakes.agentId, binding.agentId),
+    uuidKey
       ? and(
           sql`(${wakes.idempotencyKey} like 'muse-work:%' or ${wakes.idempotencyKey} like 'dot-work:%')`,
           sql`lower(${wakes.idempotencyKey}) = ${key.toLowerCase()}`,
