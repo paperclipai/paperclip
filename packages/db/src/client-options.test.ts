@@ -20,6 +20,7 @@ import {
   postgresJsOptions,
   resolveDatabaseClientOptions,
   runEventsDb,
+  utilitySqlOptions,
   withDedicatedDbConnection,
   type Db,
 } from "./client.js";
@@ -158,6 +159,18 @@ describe("databaseClientOptionsFromEnv", () => {
     expect(postgresJsOptions({ applicationName: "paperclip-controller-instance-lease", statementTimeoutMs: 8_000 })).toEqual({
       connection: { application_name: "paperclip-controller-instance-lease", statement_timeout: "8000" },
     });
+  });
+
+  it("exempts utility sessions (migrations, inspect) from the idle-in-transaction guardrail", () => {
+    // Migrations and inspect queries legitimately hold long transactions open
+    // (a concurrent index build can run for tens of minutes), so the utility
+    // pool must override both Paperclip's default guardrail and any
+    // cluster-wide `idle_in_transaction_session_timeout`.
+    expect(utilitySqlOptions()).toMatchObject({
+      max: 1,
+      connection: { idle_in_transaction_session_timeout: "0" },
+    });
+    expect(postgresJsOptions(resolveDatabaseClientOptions({}))).not.toMatchObject(utilitySqlOptions());
   });
 
   it("parses statement and idle-in-transaction session timeout env vars including 0 to disable", () => {

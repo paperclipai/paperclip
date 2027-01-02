@@ -5,7 +5,7 @@ import path from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import postgres from "postgres";
-import { createBufferedTextFileWriter, runDatabaseBackup, runDatabaseRestore } from "./backup-lib.js";
+import { backupConnectionOptions, createBufferedTextFileWriter, runDatabaseBackup, runDatabaseRestore } from "./backup-lib.js";
 import { closeRegisteredClients, createDb, ensurePostgresDatabase, getPostgresDataDirectory } from "./client.js";
 import {
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
@@ -65,6 +65,20 @@ describe("createBufferedTextFileWriter", () => {
     await writer.close();
 
     expect(fs.readFileSync(outputPath, "utf8")).toBe(lines.join("\n"));
+  });
+});
+
+describe("backupConnectionOptions", () => {
+  it("exempts backup and restore sessions from the idle-in-transaction guardrail", () => {
+    // Backup streams COPY TO STDOUT per table without a live open transaction,
+    // but a long stall while an archive is written must never trip the
+    // guardrail: the explicit `0` overrides both Paperclip's default and any
+    // cluster-wide `idle_in_transaction_session_timeout`.
+    expect(backupConnectionOptions(5)).toEqual({
+      max: 1,
+      connect_timeout: 5,
+      connection: { idle_in_transaction_session_timeout: "0" },
+    });
   });
 });
 

@@ -20,8 +20,26 @@ const PROJECT_ENVIRONMENT_OVERLAP = {
   repairSha256: "50ce0eb2567570b098bea1de92fe6a220d139e4ba83438195fbbad1be51e31a1",
 } as const;
 
+/**
+ * Driver options for the shared utility pool behind migrations, inspect and
+ * bootstrap queries (`createUtilitySql`). These sessions legitimately hold
+ * transactions open for a long time — a concurrent index build can run for
+ * tens of minutes — so the explicit `0` opts them out of the
+ * idle-in-transaction guardrail: both Paperclip's own default
+ * (`resolveDatabaseClientOptions`) and a cluster-wide
+ * `idle_in_transaction_session_timeout`, which a session inherits otherwise.
+ * Exposed so tests can pin the exemption.
+ */
+export function utilitySqlOptions(): Record<string, unknown> {
+  return {
+    max: 1,
+    onnotice: () => {},
+    connection: { idle_in_transaction_session_timeout: "0" },
+  };
+}
+
 function createUtilitySql(url: string) {
-  return postgres(url, { max: 1, onnotice: () => {} });
+  return postgres(url, utilitySqlOptions());
 }
 
 type RegisteredPostgresClient = ReturnType<typeof postgres>;
