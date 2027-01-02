@@ -1,3 +1,4 @@
+import { suppressedRepairDispatchExclusionSql } from "./suppressed-repair-dispatch.js";
 import { and, eq, not, or, sql, type SQL } from "drizzle-orm";
 import { heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { preparedStatements } from "./prepared-statements.js";
@@ -151,6 +152,7 @@ function prepareVerifyCandidateStatement(
     predicates.push(
       not(preDispatchExecutionWaitRecoveryActionPredicate()),
       not(neverStartedDispatchCancellationExclusionSql()),
+      not(suppressedRepairDispatchExclusionSql()),
     );
   }
   if (shutdown === "1") {
