@@ -160,7 +160,7 @@ index 8cd0ed50d..c01277fbe 100644
 -export { DiscordAdapter, type DiscordAdapterConfig, DiscordComponentType, type DiscordComponentTypeValue, DiscordContentFormat, DiscordFormatConverter, type DiscordInteractionFlagsContext, DiscordInteractionResponseFlag, type DiscordInteractionResponseFlags, DiscordFormatConverter as DiscordMarkdownConverter, DiscordMessageFlag, type DiscordMessageFlagValue, type DiscordMessageFlags, type DiscordThreadId, type DiscordWebhookVerifier, cardToDiscordPayload, cardToFallbackText, createDiscordAdapter, decodeDiscordCustomId, encodeDiscordCustomId };
 +export { DiscordAdapter, type DiscordAdapterConfig, DiscordComponentType, type DiscordComponentTypeValue, DiscordContentFormat, DiscordFormatConverter, type DiscordGatewayEvent, type DiscordInteractionFlagsContext, DiscordInteractionResponseFlag, type DiscordInteractionResponseFlags, DiscordFormatConverter as DiscordMarkdownConverter, DiscordMessageFlag, type DiscordMessageFlagValue, type DiscordMessageFlags, type DiscordThreadAdmissionContext, type DiscordThreadId, type DiscordWebhookVerifier, cardToDiscordPayload, cardToFallbackText, createDiscordAdapter, decodeDiscordCustomId, encodeDiscordCustomId };
 diff --git a/dist/index.js b/dist/index.js
-index a42b61d58..a56ddef52 100644
+index a42b61d58..180cf673a 100644
 --- a/dist/index.js
 +++ b/dist/index.js
 @@ -1,5 +1,6 @@
@@ -1441,7 +1441,25 @@ index a42b61d58..a56ddef52 100644
          payload.components = cardPayload.components;
        }
        if (cardPayload.flags !== void 0) {
-@@ -1639,42 +2097,41 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -1636,45 +2094,59 @@ var DiscordAdapter = class _DiscordAdapter {
+           payload.content = "";
+         }
+       }
++      if (
++        this.contentFormat === "embeds" /* Embeds */ &&
++        !card.imageUrl &&
++        card.children.every((child) => child.type === "text" || child.type === "actions")
++      ) {
++        const text = cardToFallbackText(card);
++        if (text) {
++          payload.content = this.truncateContent(text);
++          payload.allowed_mentions = { parse: [] };
++          if (text.length <= DISCORD_MAX_CONTENT_LENGTH) {
++            if (options.clearContentForCard) payload.embeds = [];
++            else delete payload.embeds;
++          }
++        }
++      }
        return {
          componentCount: payload.components?.length ?? 0,
          embedCount: payload.embeds?.length ?? 0,
@@ -1494,7 +1512,7 @@ index a42b61d58..a56ddef52 100644
      }
      validateComponentsV2(payload.components ?? []);
    }
-@@ -1686,35 +2143,40 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -1686,35 +2158,40 @@ var DiscordAdapter = class _DiscordAdapter {
          items: [
            {
              media: { url },
@@ -1543,7 +1561,7 @@ index a42b61d58..a56ddef52 100644
      );
      if (slashResponse) {
        return slashResponse;
-@@ -1724,28 +2186,28 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -1724,28 +2201,28 @@ var DiscordAdapter = class _DiscordAdapter {
          channelId,
          actualThreadId,
          payload,
@@ -1577,7 +1595,7 @@ index a42b61d58..a56ddef52 100644
      };
    }
    tryPostSlashResponse(threadId, payload, files) {
-@@ -1757,49 +2219,60 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -1757,49 +2234,60 @@ var DiscordAdapter = class _DiscordAdapter {
        slashContext,
        threadId,
        payload,
@@ -1657,7 +1675,7 @@ index a42b61d58..a56ddef52 100644
      });
      try {
        const response = await this.discordFetch(
-@@ -1807,27 +2280,68 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -1807,27 +2295,68 @@ var DiscordAdapter = class _DiscordAdapter {
          "POST",
          {
            name: threadName,
@@ -1731,7 +1749,7 @@ index a42b61d58..a56ddef52 100644
    /**
     * Truncate content to Discord's maximum length.
     */
-@@ -1850,57 +2364,67 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -1850,57 +2379,67 @@ var DiscordAdapter = class _DiscordAdapter {
          continue;
        }
        const buffer = await toBuffer(file.data, {
@@ -1820,7 +1838,7 @@ index a42b61d58..a56ddef52 100644
        );
      }
      return response;
-@@ -1914,31 +2438,38 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -1914,31 +2453,38 @@ var DiscordAdapter = class _DiscordAdapter {
          continue;
        }
        const buffer = await toBuffer(file.data, {
@@ -1870,7 +1888,7 @@ index a42b61d58..a56ddef52 100644
        );
      }
      return response;
-@@ -1948,7 +2479,7 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -1948,7 +2494,7 @@ var DiscordAdapter = class _DiscordAdapter {
     */
    async editMessage(threadId, messageId, message) {
      const { payload } = this.buildMessagePayload(message, {
@@ -1879,7 +1897,7 @@ index a42b61d58..a56ddef52 100644
      });
      const response = await this.withMessageChannel(
        threadId,
-@@ -1957,23 +2488,23 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -1957,23 +2503,23 @@ var DiscordAdapter = class _DiscordAdapter {
          this.logger.debug("Discord API: PATCH message", {
            channelId,
            messageId,
@@ -1908,7 +1926,7 @@ index a42b61d58..a56ddef52 100644
      };
    }
    /**
-@@ -1983,17 +2514,18 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -1983,17 +2529,18 @@ var DiscordAdapter = class _DiscordAdapter {
      await this.withMessageChannel(threadId, messageId, async (channelId) => {
        this.logger.debug("Discord API: DELETE message", {
          channelId,
@@ -1930,7 +1948,7 @@ index a42b61d58..a56ddef52 100644
      const targetChannelId = discordThreadId || channelId;
      if (!(discordThreadId && discordThreadId === messageId)) {
        return operation(targetChannelId);
-@@ -2001,7 +2533,11 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2001,7 +2548,11 @@ var DiscordAdapter = class _DiscordAdapter {
      try {
        return await operation(discordThreadId);
      } catch (error) {
@@ -1943,7 +1961,7 @@ index a42b61d58..a56ddef52 100644
          throw error;
        }
        return operation(channelId);
-@@ -2013,11 +2549,11 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2013,11 +2564,11 @@ var DiscordAdapter = class _DiscordAdapter {
        this.logger.debug(`Discord API: ${method} reaction`, {
          channelId,
          messageId,
@@ -1957,7 +1975,7 @@ index a42b61d58..a56ddef52 100644
        );
      });
      this.logger.debug(`Discord API: ${method} reaction response`, { ok: true });
-@@ -2038,17 +2574,20 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2038,17 +2589,20 @@ var DiscordAdapter = class _DiscordAdapter {
     * Encode an emoji for use in Discord API URLs.
     */
    encodeEmoji(emoji) {
@@ -1981,7 +1999,7 @@ index a42b61d58..a56ddef52 100644
      });
      await this.discordFetch(`/channels/${targetChannelId}/typing`, "POST");
    }
-@@ -2057,7 +2596,8 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2057,7 +2611,8 @@ var DiscordAdapter = class _DiscordAdapter {
     * If threadId includes a Discord thread ID, fetches from that thread channel.
     */
    async fetchMessages(threadId, options = {}) {
@@ -1991,7 +2009,7 @@ index a42b61d58..a56ddef52 100644
      const targetChannelId = discordThreadId || channelId;
      const limit = options.limit || 50;
      const direction = options.direction ?? "backward";
-@@ -2074,19 +2614,19 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2074,19 +2629,19 @@ var DiscordAdapter = class _DiscordAdapter {
        channelId: targetChannelId,
        limit,
        direction,
@@ -2016,7 +2034,7 @@ index a42b61d58..a56ddef52 100644
      );
      let nextCursor;
      if (rawMessages.length === limit) {
-@@ -2100,7 +2640,7 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2100,7 +2655,7 @@ var DiscordAdapter = class _DiscordAdapter {
      }
      return {
        messages,
@@ -2025,7 +2043,7 @@ index a42b61d58..a56ddef52 100644
      };
    }
    /**
-@@ -2115,12 +2655,13 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2115,12 +2670,13 @@ var DiscordAdapter = class _DiscordAdapter {
        id: threadId,
        channelId,
        channelName: channel.name,
@@ -2042,7 +2060,7 @@ index a42b61d58..a56ddef52 100644
      };
    }
    async setThreadTitle(threadId, title) {
-@@ -2129,7 +2670,7 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2129,7 +2685,7 @@ var DiscordAdapter = class _DiscordAdapter {
        return;
      }
      await this.discordFetch(`/channels/${discordThreadId}`, "PATCH", {
@@ -2051,7 +2069,7 @@ index a42b61d58..a56ddef52 100644
      });
    }
    /**
-@@ -2138,15 +2679,15 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2138,15 +2694,15 @@ var DiscordAdapter = class _DiscordAdapter {
    async openDM(userId) {
      this.logger.debug("Discord API: POST DM channel", { userId });
      const response = await this.discordFetch("/users/@me/channels", "POST", {
@@ -2070,7 +2088,7 @@ index a42b61d58..a56ddef52 100644
      });
    }
    /**
-@@ -2171,13 +2712,13 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2171,13 +2727,13 @@ var DiscordAdapter = class _DiscordAdapter {
      if (parts.length < 3 || parts[0] !== "discord") {
        throw new ValidationError2(
          "discord",
@@ -2086,7 +2104,7 @@ index a42b61d58..a56ddef52 100644
      };
    }
    /**
-@@ -2188,7 +2729,7 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2188,7 +2744,7 @@ var DiscordAdapter = class _DiscordAdapter {
      const guildId = msg.guild_id || "@me";
      const threadId = this.encodeThreadId({
        guildId,
@@ -2095,7 +2113,7 @@ index a42b61d58..a56ddef52 100644
      });
      return this.parseDiscordMessage(msg, threadId);
    }
-@@ -2196,14 +2737,17 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2196,14 +2752,17 @@ var DiscordAdapter = class _DiscordAdapter {
     * Parse a Discord API message into normalized format.
     */
    parseDiscordMessage(raw, threadId) {
@@ -2115,7 +2133,7 @@ index a42b61d58..a56ddef52 100644
      );
      return new Message({
        id: msg.id,
-@@ -2216,24 +2760,26 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2216,24 +2775,26 @@ var DiscordAdapter = class _DiscordAdapter {
          userName: author.username,
          fullName: author.global_name || author.username,
          isBot,
@@ -2149,7 +2167,7 @@ index a42b61d58..a56ddef52 100644
      });
    }
    /**
-@@ -2261,7 +2807,7 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2261,7 +2822,7 @@ var DiscordAdapter = class _DiscordAdapter {
      }
      return {
        ...attachment,
@@ -2158,7 +2176,7 @@ index a42b61d58..a56ddef52 100644
      };
    }
    async downloadAttachment(url) {
-@@ -2274,7 +2820,7 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2274,7 +2835,7 @@ var DiscordAdapter = class _DiscordAdapter {
        throw new NetworkError(
          "discord",
          "Failed to download Discord attachment",
@@ -2167,7 +2185,7 @@ index a42b61d58..a56ddef52 100644
        );
      }
    }
-@@ -2291,7 +2837,7 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2291,7 +2852,7 @@ var DiscordAdapter = class _DiscordAdapter {
      const botToken = await this.resolveBotToken();
      const url = `${this.apiBaseUrl}${path}`;
      const headers = {
@@ -2176,7 +2194,7 @@ index a42b61d58..a56ddef52 100644
      };
      if (body) {
        headers["Content-Type"] = "application/json";
-@@ -2299,20 +2845,21 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2299,20 +2860,21 @@ var DiscordAdapter = class _DiscordAdapter {
      const response = await fetch(url, {
        method,
        headers,
@@ -2205,7 +2223,7 @@ index a42b61d58..a56ddef52 100644
        );
      }
      return response;
-@@ -2330,7 +2877,12 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2330,7 +2892,12 @@ var DiscordAdapter = class _DiscordAdapter {
     * @param webhookUrl - URL to forward Gateway events to (required for webhook forwarding mode)
     * @returns Response indicating the listener was started
     */
@@ -2219,7 +2237,7 @@ index a42b61d58..a56ddef52 100644
      if (!this.chat) {
        return new Response("Chat instance not initialized", { status: 500 });
      }
-@@ -2339,24 +2891,24 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2339,24 +2906,24 @@ var DiscordAdapter = class _DiscordAdapter {
      }
      this.logger.info("Starting Discord Gateway listener", {
        durationMs,
@@ -2249,7 +2267,7 @@ index a42b61d58..a56ddef52 100644
      );
    }
    /**
-@@ -2370,11 +2922,24 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2370,11 +2937,24 @@ var DiscordAdapter = class _DiscordAdapter {
          GatewayIntentBits.MessageContent,
          GatewayIntentBits.DirectMessages,
          GatewayIntentBits.GuildMessageReactions,
@@ -2276,7 +2294,7 @@ index a42b61d58..a56ddef52 100644
      if (webhookUrl) {
        client.on("raw", async (packet) => {
          if (isShuttingDown) {
-@@ -2384,26 +2949,38 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2384,26 +2964,38 @@ var DiscordAdapter = class _DiscordAdapter {
            return;
          }
          this.logger.info("Discord Gateway forwarding event", {
@@ -2330,7 +2348,7 @@ index a42b61d58..a56ddef52 100644
                };
              }
            }
-@@ -2411,54 +2988,151 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2411,54 +3003,151 @@ var DiscordAdapter = class _DiscordAdapter {
          await this.forwardGatewayEvent(webhookUrl, {
            type: `GATEWAY_${packet.t}`,
            timestamp: Date.now(),
@@ -2515,7 +2533,7 @@ index a42b61d58..a56ddef52 100644
        this.logger.info("Discord Gateway listener stopped");
      }
    }
-@@ -2466,6 +3140,94 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2466,6 +3155,94 @@ var DiscordAdapter = class _DiscordAdapter {
     * Set up legacy Gateway handlers for direct processing (when webhookUrl is not provided).
     */
    setupLegacyGatewayHandlers(client, isShuttingDown) {
@@ -2610,7 +2628,7 @@ index a42b61d58..a56ddef52 100644
      client.on(Events.MessageCreate, async (message) => {
        if (isShuttingDown()) {
          this.logger.debug("Ignoring message - Gateway is shutting down");
-@@ -2474,22 +3236,30 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2474,22 +3251,30 @@ var DiscordAdapter = class _DiscordAdapter {
        if (message.author.bot) {
          this.logger.debug("Ignoring message from bot", {
            authorId: message.author.id,
@@ -2650,7 +2668,7 @@ index a42b61d58..a56ddef52 100644
        this.logger.info("Discord Gateway message received", {
          channelId: message.channelId,
          guildId: message.guildId,
-@@ -2499,10 +3269,42 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2499,10 +3284,42 @@ var DiscordAdapter = class _DiscordAdapter {
          isRoleMentioned,
          isEveryoneMentioned,
          isChannelAllowlisted,
@@ -2694,7 +2712,7 @@ index a42b61d58..a56ddef52 100644
      client.on(Events.InteractionCreate, async (interaction) => {
        if (isShuttingDown()) {
          this.logger.debug("Ignoring interaction - Gateway is shutting down");
-@@ -2510,71 +3312,92 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2510,71 +3327,92 @@ var DiscordAdapter = class _DiscordAdapter {
        }
        this.logger.info("Discord Gateway interaction received", {
          id: interaction.id,
@@ -2831,7 +2849,7 @@ index a42b61d58..a56ddef52 100644
    }
    /**
     * Forward a Gateway event to the webhook endpoint.
-@@ -2584,32 +3407,33 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2584,32 +3422,33 @@ var DiscordAdapter = class _DiscordAdapter {
        const botToken = await this.resolveBotToken();
        this.logger.debug("Forwarding Gateway event to webhook", {
          type: event.type,
@@ -2871,7 +2889,7 @@ index a42b61d58..a56ddef52 100644
        });
      }
    }
-@@ -2625,37 +3449,113 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2625,37 +3464,113 @@ var DiscordAdapter = class _DiscordAdapter {
      const isInThread = message.channel.isThread();
      let discordThreadId;
      let parentChannelId = channelId;
@@ -3003,7 +3021,7 @@ index a42b61d58..a56ddef52 100644
        id: message.id,
        threadId,
        text: content.text,
-@@ -2665,50 +3565,226 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2665,50 +3580,226 @@ var DiscordAdapter = class _DiscordAdapter {
          userName: message.author.username,
          fullName: message.author.displayName || message.author.username,
          isBot: message.author.bot,
@@ -3249,7 +3267,7 @@ index a42b61d58..a56ddef52 100644
      if (!this.chat) {
        return;
      }
-@@ -2716,7 +3792,8 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2716,7 +3807,8 @@ var DiscordAdapter = class _DiscordAdapter {
      const channelId = reaction.message.channelId;
      const isInThread = reaction.message.channel?.isThread?.();
      let parentChannelId = channelId;
@@ -3259,7 +3277,7 @@ index a42b61d58..a56ddef52 100644
      if (isInThread && reaction.message.channel?.parentId) {
        discordThreadId = channelId;
        parentChannelId = reaction.message.channel.parentId;
-@@ -2724,7 +3801,7 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2724,7 +3816,7 @@ var DiscordAdapter = class _DiscordAdapter {
      const threadId = this.encodeThreadId({
        guildId,
        channelId: parentChannelId,
@@ -3268,7 +3286,7 @@ index a42b61d58..a56ddef52 100644
      });
      const emojiName = reaction.emoji.name || "unknown";
      const normalizedEmoji = this.normalizeDiscordEmoji(emojiName);
-@@ -2733,7 +3810,9 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2733,7 +3825,9 @@ var DiscordAdapter = class _DiscordAdapter {
        threadId,
        messageId: reaction.message.id,
        emoji: normalizedEmoji,
@@ -3279,7 +3297,7 @@ index a42b61d58..a56ddef52 100644
        added,
        user: {
          userId: user.id,
-@@ -2741,17 +3820,18 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2741,17 +3835,18 @@ var DiscordAdapter = class _DiscordAdapter {
          fullName: user.username,
          isBot: user.bot === true,
          // Match pattern from handleForwardedReaction
@@ -3302,7 +3320,7 @@ index a42b61d58..a56ddef52 100644
    }
    /**
     * Derive channel ID from a Discord thread ID.
-@@ -2772,7 +3852,7 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2772,7 +3867,7 @@ var DiscordAdapter = class _DiscordAdapter {
      if (!discordChannelId) {
        throw new ValidationError2(
          "discord",
@@ -3311,7 +3329,7 @@ index a42b61d58..a56ddef52 100644
        );
      }
      const limit = options.limit || 50;
-@@ -2790,19 +3870,19 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2790,19 +3885,19 @@ var DiscordAdapter = class _DiscordAdapter {
        channelId: discordChannelId,
        limit,
        direction,
@@ -3336,7 +3354,7 @@ index a42b61d58..a56ddef52 100644
      );
      let nextCursor;
      if (rawMessages.length === limit) {
-@@ -2827,32 +3907,32 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2827,32 +3922,32 @@ var DiscordAdapter = class _DiscordAdapter {
      if (!(guildId && discordChannelId)) {
        throw new ValidationError2(
          "discord",
@@ -3375,7 +3393,7 @@ index a42b61d58..a56ddef52 100644
        );
      }
      const allThreads = [...channelThreads, ...archivedThreads];
-@@ -2871,12 +3951,12 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2871,12 +3966,12 @@ var DiscordAdapter = class _DiscordAdapter {
        const threadId = this.encodeThreadId({
          guildId,
          channelId: discordChannelId,
@@ -3390,7 +3408,7 @@ index a42b61d58..a56ddef52 100644
          );
          const msgs = await msgsResponse.json();
          const rootMsg = msgs[0];
-@@ -2885,7 +3965,9 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2885,7 +3980,9 @@ var DiscordAdapter = class _DiscordAdapter {
              id: threadId,
              rootMessage: this.parseDiscordMessage(rootMsg, threadId),
              replyCount: thread.total_message_sent ?? thread.message_count,
@@ -3401,7 +3419,7 @@ index a42b61d58..a56ddef52 100644
            });
          }
        } catch {
-@@ -2902,21 +3984,21 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2902,21 +3999,21 @@ var DiscordAdapter = class _DiscordAdapter {
                userName: "unknown",
                fullName: "unknown",
                isBot: false,
@@ -3428,7 +3446,7 @@ index a42b61d58..a56ddef52 100644
      };
    }
    /**
-@@ -2928,26 +4010,27 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2928,26 +4025,27 @@ var DiscordAdapter = class _DiscordAdapter {
      if (!discordChannelId) {
        throw new ValidationError2(
          "discord",
@@ -3462,7 +3480,7 @@ index a42b61d58..a56ddef52 100644
      };
    }
    /**
-@@ -2960,7 +4043,7 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2960,7 +4058,7 @@ var DiscordAdapter = class _DiscordAdapter {
      if (!discordChannelId) {
        throw new ValidationError2(
          "discord",
@@ -3471,7 +3489,7 @@ index a42b61d58..a56ddef52 100644
        );
      }
      const { payload } = this.buildMessagePayload(message);
-@@ -2975,23 +4058,23 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -2975,23 +4073,23 @@ var DiscordAdapter = class _DiscordAdapter {
          discordChannelId,
          channelId,
          payload,
@@ -3499,7 +3517,7 @@ index a42b61d58..a56ddef52 100644
      };
    }
    /**
-@@ -3016,7 +4099,7 @@ var DiscordAdapter = class _DiscordAdapter {
+@@ -3016,7 +4114,7 @@ var DiscordAdapter = class _DiscordAdapter {
        "\u2B50": "star",
        "\u2728": "sparkles",
        "\u{1F440}": "eyes",
@@ -3508,7 +3526,7 @@ index a42b61d58..a56ddef52 100644
      };
      const normalizedName = unicodeToName[emojiName] || emojiName;
      return getEmoji(normalizedName);
-@@ -3037,5 +4120,6 @@ export {
+@@ -3037,5 +4135,6 @@ export {
    cardToFallbackText,
    createDiscordAdapter,
    decodeDiscordCustomId,
