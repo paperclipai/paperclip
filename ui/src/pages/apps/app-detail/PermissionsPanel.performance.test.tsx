@@ -82,6 +82,24 @@ describe("permission form work with a large catalog", () => {
     expect(container.querySelector('[data-action-id="action-499"]')).toBeTruthy();
   });
 
+  it("keeps a scoped action out of connection-wide permission controls", async () => {
+    const { props } = await setup();
+    await act(() => root.render(
+      <MemoryRouter>
+        <PermissionsPanel
+          {...props}
+          scopedAction={{ entryId: "action-0", content: <button>Configure access</button> }}
+        />
+      </MemoryRouter>,
+    ));
+    const scopedRow = container.querySelector('[data-action-id="action-0"]')!;
+    expect(scopedRow.querySelector('[role="radiogroup"]')).toBeNull();
+    expect(scopedRow.textContent).toContain("Configure access");
+    const select = container.querySelector<HTMLSelectElement>('select[aria-label="Set other actions in Read (250)"]')!;
+    await act(() => { select.value = "allowed"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+    expect(props.onSetActionPermission).toHaveBeenCalledWith(props.readOnly.slice(1).map(entry => entry.id), "allowed");
+  });
+
   it("does not rerender action controls for an agent access change", async () => {
     const { props, render } = await setup();
     icon.mockClear();

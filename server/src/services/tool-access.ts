@@ -112,6 +112,8 @@ import { isBrowserUseConnection } from "./browser-use-client.js";
 
 import { COGNEE_STDIO_TEMPLATE } from "./cognee-connection.js";
 import { isCatalogEntryBlocked, isCatalogEntryOffered, isCatalogEntryRemovedByProvider, isRemoteMcpConnectorMethod, type AwsConnectionSetup } from "@paperclipai/shared";
+import { isBuiltInGitHubAdvisoryAction } from "./connectors/github/advisory-access.js";
+import { gitHubToolsetHeader, gitHubToolsetSelectionSchema, isHostedGitHubToolsetConnection, readGitHubToolsetSelection } from "@paperclipai/shared";
 
 import { githubBotRequest } from "./chat-github-client.js";
 import { syncConnectionCredentialBindings } from "./connection-credential-bindings.js";
@@ -3938,14 +3940,17 @@ export function toolAccessService(
     if (enabledRows.some(isCatalogEntryBlocked)) {
       throw badRequest("Disabled actions cannot be enabled");
     }
+    if (enabledRows.some((entry) => isBuiltInGitHubAdvisoryAction(connection, entry.toolName))) {
+      throw badRequest("Configure repository security advisories for a specific agent and repository");
+    }
     if (reviewedIds.length > 0) {
       const reviewedRows = await assertCatalogEntriesForConnection(
         companyId,
         connection.id,
         reviewedIds,
       );
-      const quarantinedRows = await db
-        .select({ id: toolCatalogEntries.id })
+      const quarantinedRows = (await db
+        .select({ id: toolCatalogEntries.id, toolName: toolCatalogEntries.toolName })
         .from(toolCatalogEntries)
         .where(
           and(
@@ -3953,7 +3958,7 @@ export function toolAccessService(
             eq(toolCatalogEntries.connectionId, connection.id),
             eq(toolCatalogEntries.status, "quarantined"),
           ),
-        );
+        )).filter((entry) => !isBuiltInGitHubAdvisoryAction(connection, entry.toolName));
       const reviewedIdSet = new Set(reviewedRows.filter((entry) => !isCatalogEntryRemovedByProvider(entry)).map((entry) => entry.id));
       if (
         quarantinedRows.length !== reviewedIdSet.size ||
@@ -5890,6 +5895,17 @@ export function toolAccessService(
       managementContext?: ConnectionManagementContext,
     ): Promise<ToolConnection> => {
       const existing = await getConnectionRow(connectionId);
+      const hostedGitHub = isHostedGitHubToolsetConnection(existing);
+      if (hostedGitHub) {
+        const savedToolsets = gitHubToolsetHeader(readGitHubToolsetSelection(existing.config.githubToolsets));
+        for (const supplied of [input.config?.githubToolsets, input.transportConfig?.githubToolsets]) {
+          if (supplied === undefined) continue;
+          const parsed = gitHubToolsetSelectionSchema.safeParse(supplied);
+          if (!parsed.success || gitHubToolsetHeader(parsed.data) !== savedToolsets) {
+            throw badRequest("Use the GitHub toolsets setting to change which actions are discovered");
+          }
+        }
+      }
       if (managementContext?.actor.type === "agent" && existing.connectionPurpose === "channel"
         && (input.credentialRefs !== undefined || input.credentialSecretRefs !== undefined)) {
         throw forbidden("Use chat endpoint setup to change channel credentials; verification keys require human entry", {
@@ -5951,8 +5967,12 @@ export function toolAccessService(
             status: input.status ?? existing.status,
             enabled: input.enabled ?? existing.enabled,
             ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}),
-            config,
-            transportConfig,
+            config: hostedGitHub
+              ? sql`(${JSON.stringify(config)}::jsonb - 'githubToolsets') || jsonb_strip_nulls(jsonb_build_object('githubToolsets', ${toolConnections.config}->'githubToolsets'))`
+              : config,
+            transportConfig: hostedGitHub
+              ? sql`(${JSON.stringify(transportConfig)}::jsonb - 'githubToolsets') || jsonb_strip_nulls(jsonb_build_object('githubToolsets', ${toolConnections.transportConfig}->'githubToolsets'))`
+              : transportConfig,
             credentialRefs: input.credentialRefs ?? existing.credentialRefs,
             credentialSecretRefs:
               input.credentialSecretRefs ?? existing.credentialSecretRefs,

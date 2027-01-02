@@ -21,6 +21,8 @@ import type {
   ToolPolicy,
   ToolConnectionHealthCheckResult,
   ToolCatalogRefreshResult,
+  GitHubAdvisoryAccess,
+  GitHubToolsetSelection,
   ToolAccessDecision,
   ToolAccessDecisionInput,
   CreateToolPolicy,
@@ -494,6 +496,12 @@ export const toolsApi = {
     }),
   refreshCatalog: (connectionId: string) =>
     api.post<ToolCatalogRefreshResult>(`/tool-connections/${connectionId}/catalog/refresh`, {}),
+  updateGitHubToolsets: (connectionId: string, selection: GitHubToolsetSelection) =>
+    api.patch<ToolCatalogRefreshResult>(`/tool-connections/${connectionId}/github-toolsets`, selection),
+  getGitHubAdvisoryAccess: (connectionId: string, entryId: string, options?: RequestOptions) =>
+    api.get<{ grant: GitHubAdvisoryAccess | null }>(`/tool-connections/${connectionId}/catalog/${entryId}/github-advisory-access`, options),
+  saveGitHubAdvisoryAccess: (connectionId: string, entryId: string, access: GitHubAdvisoryAccess) =>
+    api.put<{ grant: GitHubAdvisoryAccess | null }>(`/tool-connections/${connectionId}/catalog/${entryId}/github-advisory-access`, access),
   listProviderToolIcons: (companyId: string) =>
     providerToolIconsApi.list(companyId),
   listCatalog: (connectionId: string, options?: RequestOptions) =>

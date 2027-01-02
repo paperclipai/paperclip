@@ -9,6 +9,23 @@ import {
   projectedConnectionToolArguments,
 } from "./connection-methods.js";
 
+describe("GitHub toolset headers", () => {
+  const transport = "mcp_remote" as const;
+  const config = { sourceTemplateKey: "github", url: "https://api.githubcopilot.com/mcp/" };
+
+  it("uses the same canonical projection for saved and staged discovery settings", () => {
+    const selection = { mode: "custom" as const, additionalToolsets: ["security_advisories" as const] };
+    expect(projectedConnectionHeaders({ transport, config })).toEqual({ "X-MCP-Toolsets": "default,actions" });
+    expect(projectedConnectionHeaders({ transport, config }, selection)).toEqual({
+      "X-MCP-Toolsets": "default,actions,security_advisories",
+    });
+    expect(projectedConnectionHeaders({ transport, config: { ...config, githubToolsets: selection } }))
+      .toEqual(projectedConnectionHeaders({ transport, config }, selection));
+    expect(projectedConnectionHeaders({ transport, config: { ...config, githubToolsets: { mode: "all", additionalToolsets: [] } } }))
+      .toEqual({ "X-MCP-Toolsets": "all" });
+  });
+});
+
 describe("connection-methods retired persisted Buffer OAuth compatibility", () => {
   it("still rejects starting new Buffer setup with retired managed or mcp-oauth method keys", () => {
     const buffer = getConnectableAppDefinition("buffer");

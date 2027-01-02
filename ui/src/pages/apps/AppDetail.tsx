@@ -14,6 +14,7 @@ import { EmailConnectionInboxes } from "./chat/EmailEndpointSetup";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Check, ExternalLink, Loader2, Pencil } from "lucide-react";
 import type {
+  ToolCatalogRefreshResult,
   ToolConnection,
   ToolPolicy,
   ToolProfileConfiguration,
@@ -23,6 +24,8 @@ import {
   gitHubAppConfigureUrl,
   humanizeConnectionDisplayName,
   aiSubscriptionNeedsIsolatedLogin,
+  GITHUB_REPOSITORY_ADVISORY_ACTION,
+  isHostedGitHubToolsetConnection,
   isToolConnectionAttentionHealth as isAttentionHealthStatus,
 } from "@paperclipai/shared";
 import { Link, Navigate, useParams, useNavigate, useSearchParams } from "@/lib/router";
@@ -47,6 +50,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
+import { getTrustPreset } from "@/lib/trust-policy-ui";
 import { AppLogo } from "./AppLogo";
 import { UnverifiedServerBadge } from "./UnverifiedServerBadge";
 import {
@@ -73,6 +77,8 @@ import { accessFrom, accessIncludingInstalls, askFirstCatalogIds, connectionRequ
 import { actionPermissionMutation, quarantinedReviewMutation } from "./app-detail/action-permissions";
 import { RailwayAccessPanel } from "./app-detail/RailwayAccessPanel";
 import { ReviewPanel } from "./app-detail/ReviewPanel";
+import { GitHubToolsetsControl, gitHubToolsetsSummary } from "./app-detail/GitHubToolsetsControl";
+import { GitHubAdvisoryActionControls, GitHubAdvisoryActionReview } from "./app-detail/GitHubAdvisoryAction";
 import { AccessRetryBanner } from "./app-detail/AccessRetryBanner";
 import { CatalogErrorActions, FinishSetupCard } from "./app-detail/DraftAndErrorCards";
 import { StoredContentDeletionRow } from "./app-detail/StoredContentDeletion";
@@ -191,6 +197,14 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
+  const configuredConnection = connectionQuery.data;
+  const hasGitHubToolsets = Boolean(
+    configuredConnection?.status === "active"
+    && configuredConnection.enabled
+    && configuredConnection.connectionPurpose !== "ai"
+    && isHostedGitHubToolsetConnection({ ...configuredConnection, config: configuredConnection.config ?? {} }),
+  );
+  const needsAgentAccess = activeTab === "permissions" || (activeTab === "review" && hasGitHubToolsets);
   const applicationsQuery = useQuery({
     ...toolApplicationsQuery(selectedCompanyId ?? "__none__"),
     enabled: !!selectedCompanyId && !!activeTab,
@@ -198,7 +212,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   const installsQuery = useQuery({
     queryKey: queryKeys.tools.connectionInstalls(connectionId),
     queryFn: ({ signal }) => toolsApi.getConnectionInstalls(connectionId, { signal, fresh: true }),
-    enabled: !!connectionId && activeTab === "permissions",
+    enabled: !!connectionId && needsAgentAccess,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
@@ -230,7 +244,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   const agentsQuery = useQuery({
     queryKey: queryKeys.agents.list(selectedCompanyId ?? "__none__"),
     queryFn: () => agentsApi.list(selectedCompanyId!),
-    enabled: !!selectedCompanyId && activeTab === "permissions",
+    enabled: !!selectedCompanyId && needsAgentAccess,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
@@ -381,6 +395,13 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
       canChange: active.filter(entry => !entry.isReadOnly),
     };
   }, [catalogQuery.data]);
+  const scopedAdvisoryEntry = hasGitHubToolsets
+    ? catalog.find((entry) => entry.toolName === GITHUB_REPOSITORY_ADVISORY_ACTION
+      && (entry.status === "active" || entry.status === "quarantined"))
+    : undefined;
+  const unscopedQuarantined = scopedAdvisoryEntry
+    ? quarantined.filter((entry) => entry.id !== scopedAdvisoryEntry.id)
+    : quarantined;
   const { draft: permissionDraft, pending, save: savePermissions } = useConnectionPermissionSave({
     companyId: selectedCompanyId,
     connectionId,
@@ -414,6 +435,15 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   const access = permissionDraft?.access ?? savedAccess;
   const managesRemoteMcpAccess = isRemoteMcpConnectorMethod(connection?.config?.sourceTemplateKey, connection?.config?.connectionMethodKey);
   const agents = agentsQuery.data ?? [];
+  const canConfigureConnection = grantsQuery.data?.capabilities.canConfigure === true;
+  const editableAgentIds = grantsQuery.data?.capabilities.editableAgentIds;
+  const scopedAdvisoryAgents = scopedAdvisoryEntry ? agents.filter((agent) => (
+    agent.status !== "terminated" && agent.status !== "pending_approval"
+    && (!editableAgentIds || editableAgentIds.includes(agent.id))
+    && (access.mode === "specific"
+      ? access.agentIds.has(agent.id)
+      : getTrustPreset(agent.permissions) !== "low_trust_review" || install.agentIds.has(agent.id))
+  )) : [];
   const extraApprovalById = useMemo(
     () => formattedExtraApprovalsByCatalogId({
       connectionId, applicationId: connection?.applicationId, catalog: active,
@@ -795,25 +825,25 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
       setAudienceError(describeError(error).body),
   });
 
+  const handleCatalogRefresh = (result: ToolCatalogRefreshResult) => {
+    queryClient.invalidateQueries({ queryKey: queryKeys.tools.profiles(selectedCompanyId!) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.tools.policies(selectedCompanyId!) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.tools.testAgentAccessesForConnection(connectionId) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.tools.connection(connectionId) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.tools.catalog(connectionId) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.tools.connections(selectedCompanyId!) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.apps.attention(selectedCompanyId!) });
+    pushToast({
+      title: `Found ${result.discoveredCount} ${result.discoveredCount === 1 ? "action" : "actions"}`,
+      body: result.quarantinedCount > 0
+        ? `${result.quarantinedCount} new ${result.quarantinedCount === 1 ? "action needs" : "actions need"} your OK.`
+        : undefined,
+      tone: "success",
+    });
+  };
   const refreshTools = useMutation({
     mutationFn: () => toolsApi.refreshCatalog(connectionId),
-    onSuccess: (result) => {
-      // Discovery extends the app profile for new actions as well as the catalog.
-      queryClient.invalidateQueries({ queryKey: queryKeys.tools.profiles(selectedCompanyId!) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.tools.policies(selectedCompanyId!) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.tools.testAgentAccessesForConnection(connectionId) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.tools.connection(connectionId) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.tools.catalog(connectionId) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.tools.connections(selectedCompanyId!) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.apps.attention(selectedCompanyId!) });
-      pushToast({
-        title: `Found ${result.discoveredCount} ${result.discoveredCount === 1 ? "action" : "actions"}`,
-        body: result.quarantinedCount > 0
-          ? `${result.quarantinedCount} new ${result.quarantinedCount === 1 ? "action needs" : "actions need"} your OK.`
-          : undefined,
-        tone: "success",
-      });
-    },
+    onSuccess: handleCatalogRefresh,
     onError: (error) =>
       pushToast({
         title: "Couldn't refresh actions",
@@ -864,7 +894,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
 
   const reviewQuarantined = (allowedIds: string[]) => {
     apply(quarantinedReviewMutation({
-      quarantined,
+      quarantined: unscopedQuarantined,
       allowedIds,
       enabledIds,
       askFirstIds,
@@ -1009,13 +1039,41 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   const reviewViews = [catalogView, profilesView, policiesView];
   const permissionsCoreViews = [profilesView, policiesView, installsView, agentsView];
   const reviewLoading = catalogQuery.isLoading || profilesQuery.isLoading || policiesQuery.isLoading
+    || (hasGitHubToolsets && (agentsQuery.isLoading || installsQuery.isLoading || grantsPending))
     || reviewViews.some((view) => view.kind === "reconnecting");
   const permissionsLoading = (!isSetupIncomplete && catalogQuery.isLoading)
     || profilesQuery.isLoading || policiesQuery.isLoading || installsQuery.isLoading || agentsQuery.isLoading
     || permissionsCoreViews.some((view) => view.kind === "reconnecting");
   // Only a real failure in core permissions data replaces the panel; catalog errors stay scoped to Actions.
-  const reviewFailure = reviewViews.find((view) => view.kind === "error");
+  const reviewFailure = [...reviewViews, ...(hasGitHubToolsets ? [agentsView, installsView, grantsView] : [])]
+    .find((view) => view.kind === "error");
   const permissionsFailure = permissionsCoreViews.find((view) => view.kind === "error");
+  const manageToolsets = hasGitHubToolsets && canConfigureConnection ? (
+    <GitHubToolsetsControl connection={connection} appName={appName} disabled={pending || refreshTools.isPending}
+      onSaved={(result) => {
+        queryClient.setQueryData(queryKeys.tools.catalog(connectionId), { catalog: result.catalog });
+        queryClient.setQueryData<ToolConnection>(queryKeys.tools.connection(connectionId), (current) => (
+          current ? { ...current, config: result.connection.config } : result.connection
+        ));
+        handleCatalogRefresh(result);
+        if (result.quarantinedCount > 0 || result.catalog.some(entry => entry.status === "quarantined")) {
+          navigate(appTabHref(connection.id, "review"));
+        }
+      }}
+    />
+  ) : undefined;
+  const scopedAdvisoryControls = scopedAdvisoryEntry && canConfigureConnection ? (
+    <GitHubAdvisoryActionControls
+      entry={scopedAdvisoryEntry}
+      connectionId={connectionId}
+      appName={appName}
+      agents={scopedAdvisoryAgents}
+      disabled={pending || refreshTools.isPending}
+    />
+  ) : null;
+  const scopedAdvisoryReview = scopedAdvisoryEntry ? (
+    <GitHubAdvisoryActionReview entry={scopedAdvisoryEntry} controls={scopedAdvisoryControls} />
+  ) : undefined;
 
   return (
     <div className="mx-auto flex w-full max-w-3xl flex-col gap-8 pb-12">
@@ -1128,14 +1186,21 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
               void catalogQuery.refetch();
               void profilesQuery.refetch();
               void policiesQuery.refetch();
+              if (hasGitHubToolsets) {
+                void agentsQuery.refetch();
+                void installsQuery.refetch();
+                void grantsQuery.refetch();
+              }
             }} />
           : reviewLoading
           ? <ToolsLoading />
           : <ReviewPanel
               connectionId={connectionId}
-              quarantined={quarantined}
+              quarantined={unscopedQuarantined}
               pending={pending}
-              onReviewQuarantined={reviewQuarantined}
+              onReviewQuarantined={canConfigureConnection || !hasGitHubToolsets ? reviewQuarantined : undefined}
+              scopedAction={scopedAdvisoryReview}
+              actionsToolbar={manageToolsets}
             />
       )}
       {activeTab === "permissions" && (
@@ -1240,12 +1305,16 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
                 install={connection.connectionPurpose === "ai" || connection.connectionPurpose === "tool" ? installStateFrom([]) : install}
                 readOnly={readOnly}
                 canChange={canChange}
-                quarantined={quarantined}
+                quarantined={unscopedQuarantined}
                 enabledIds={enabledIds}
                 askFirstIds={askFirstIds}
                 extraApprovalById={extraApprovalById}
                 pending={pending}
                 refreshPending={refreshTools.isPending}
+                actionsToolbar={manageToolsets}
+                actionsSummary={hasGitHubToolsets ? <>Toolsets <span className="font-label text-foreground">{gitHubToolsetsSummary(connection.config)}</span></> : undefined}
+                scopedAction={scopedAdvisoryEntry ? { entryId: scopedAdvisoryEntry.id, content: scopedAdvisoryControls } : undefined}
+                scopedActionReview={scopedAdvisoryEntry?.status === "quarantined" ? scopedAdvisoryReview : undefined}
                 permissionChangeWarning={
                   connection.credentialPolicy === "per_agent" && managedIdentityGrant?.providerTenant?.github
                     ? "Shell Git and gh use this account for the run and are not constrained by per-tool Ask-first controls."
