@@ -866,21 +866,57 @@ export async function resolvePluginWorkspaceFinalization(db: Db, workspace: Work
     driver.sessionHandoffVersion === 1).map(driver => driver.driverKey));
   let taskLease: TaskPlacement | undefined;
   if (context.taskLease === undefined && portableDrivers.size > 0) {
-    const leases = await db.select().from(environmentLeases).where(and(
-      eq(environmentLeases.companyId, workspace.companyId),
-      eq(environmentLeases.executionWorkspaceId, workspace.id),
-      eq(environmentLeases.heartbeatRunId, context.runId),
-      eq(environmentLeases.status, "active"),
-    ));
-    const placements = leases.flatMap(lease => {
+    const leases = await db
+      .select()
+      .from(environmentLeases)
+      .where(
+        and(
+          eq(environmentLeases.companyId, workspace.companyId),
+          eq(environmentLeases.executionWorkspaceId, workspace.id),
+          eq(environmentLeases.heartbeatRunId, context.runId),
+        ),
+      )
+      .orderBy(desc(environmentLeases.createdAt), desc(environmentLeases.updatedAt));
+    const candidates = leases.flatMap((lease) => {
       const driverKey = lease.metadata?.driverKey;
-      return lease.metadata?.pluginId === binding.pluginId && lease.metadata?.agentId === context.agentId &&
-        lease.metadata?.runnerTaskLease === true && lease.environmentId && lease.providerLeaseId &&
-        typeof driverKey === "string" && portableDrivers.has(driverKey)
-        ? [{ driverKey, environmentId: lease.environmentId, providerLeaseId: lease.providerLeaseId }] : [];
+      const superseded =
+        lease.metadata?.portableTaskSuccessor !== undefined ||
+        lease.metadata?.reusableLeaseSuccessor !== undefined ||
+        lease.metadata?.reusableSandboxLeaseSuperseded !== undefined;
+      return lease.metadata?.pluginId === binding.pluginId &&
+        lease.metadata?.agentId === context.agentId &&
+        lease.metadata?.runnerTaskLease === true &&
+        lease.environmentId &&
+        lease.providerLeaseId &&
+        typeof driverKey === "string" &&
+        portableDrivers.has(driverKey)
+        ? [{
+            status: lease.status,
+            superseded,
+            dispatched: lease.metadata?.runnerTaskDispatched === true,
+            placement: {
+              driverKey,
+              environmentId: lease.environmentId,
+              providerLeaseId: lease.providerLeaseId,
+            },
+          }]
+        : [];
     });
-    if (placements.length > 1) throw conflict("Workspace Launcher placement is ambiguous");
-    taskLease = placements[0];
+    const activePlacements = candidates
+      .filter((candidate) => candidate.status === "active")
+      .map((candidate) => candidate.placement);
+    if (activePlacements.length > 1) throw conflict("Workspace Launcher placement is ambiguous");
+    if (activePlacements.length === 1) {
+      taskLease = activePlacements[0];
+    } else {
+      const fallbackCandidates = candidates.filter(
+        (candidate) => candidate.status !== "failed" && !candidate.superseded,
+      );
+      taskLease = (
+        fallbackCandidates.find((candidate) => candidate.dispatched) ??
+        fallbackCandidates[0]
+      )?.placement;
+    }
   }
   const environment = selected.manifestJson.workspaceProvider?.workspaceEnvironmentVersion === 1
     ? await resolvePluginWorkspaceFinalizationEnvironment(db, workspace, context.runId, context.environment)

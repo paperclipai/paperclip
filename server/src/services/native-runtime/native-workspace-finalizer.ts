@@ -228,9 +228,14 @@ export async function attemptNativeWorkspaceFinalization(input: {
   let pluginFinalizationPlan: Awaited<ReturnType<typeof resolvePluginWorkspaceFinalization>>;
   if (workspace && !nativeWorkspaceSync && !readRemoteWorkspaceAuthority(workspace.metadata)) {
     try {
-      const taskLease = previous
-        ? pluginWorkspaceParamsSchema.shape.taskLease.parse(previous.metadata?.pluginWorkspaceTaskLease) ?? null
+      const previousTaskLease = previous
+        ? pluginWorkspaceParamsSchema.shape.taskLease.parse(previous.metadata?.pluginWorkspaceTaskLease)
         : undefined;
+      // An interrupted `running` operation from a pre-placement release already
+      // dispatched without `taskLease`, so keep `null` to replay its exact
+      // operationId. Once an attempt fails without a recorded `taskLease`, keep
+      // `undefined` so retries re-resolve the run's task lease from the database.
+      const taskLease = previousTaskLease ?? (previous?.status === "running" ? null : undefined);
       pluginFinalizationPlan = await resolvePluginWorkspaceFinalization(input.db, workspace, {
         runId: input.runId, agentId: bound.agentId, taskLease,
       });

@@ -1,13 +1,49 @@
-import type { Db } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
+import { heartbeatRuns, type Db } from "@paperclipai/db";
 import { NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED } from "../continuation-cause.js";
 import { deferNativeRunForPluginTaskCleanup } from "../native-runtime/native-controller-recovery.js";
 
-// The same bound and first delay as the bounded retry a new run gets for
-// transient setup waits (BOUNDED_TRANSIENT_HEARTBEAT_RETRY_DELAYS_MS): two more attempts.
-export const PLUGIN_TASK_CLEANUP_RESUME_MAX_DEFERRALS = 2;
-export const PLUGIN_TASK_CLEANUP_RESUME_RETRY_MS = 30_000;
+// Persistent agent computers under heavy post-timeout load can take several
+// minutes to confirm prior task termination via `/stop`, while ephemeral
+// sandboxes tear down immediately. Hold the same resumed run on a strictly
+// bounded progressive schedule (6 deferrals, 4m45s max total wait, zero new
+// executor starts while waiting) before failing terminally.
+export const PLUGIN_TASK_CLEANUP_RESUME_RETRY_DELAYS_MS = [
+  30_000,
+  30_000,
+  45_000,
+  60_000,
+  60_000,
+  60_000,
+] as const;
+export const PLUGIN_TASK_CLEANUP_RESUME_MAX_DEFERRALS =
+  PLUGIN_TASK_CLEANUP_RESUME_RETRY_DELAYS_MS.length;
+export const PLUGIN_TASK_CLEANUP_RESUME_RETRY_MS =
+  PLUGIN_TASK_CLEANUP_RESUME_RETRY_DELAYS_MS[0];
+export const PLUGIN_TASK_CLEANUP_RESUME_MAX_TOTAL_WAIT_MS =
+  PLUGIN_TASK_CLEANUP_RESUME_RETRY_DELAYS_MS.reduce((sum, ms) => sum + ms, 0);
 
 export type PluginTaskCleanupResumeDeferralOutcome = "not_applicable" | "deferred" | "pre_admission" | "refused";
+
+export function pluginTaskCleanupResumeRetryDelayMs(priorDeferrals: number): number {
+  const index = Number.isFinite(priorDeferrals)
+    ? Math.min(
+        Math.max(0, Math.trunc(priorDeferrals)),
+        PLUGIN_TASK_CLEANUP_RESUME_RETRY_DELAYS_MS.length - 1,
+      )
+    : 0;
+  return PLUGIN_TASK_CLEANUP_RESUME_RETRY_DELAYS_MS[index]!;
+}
+
+function readPriorPluginTaskCleanupDeferrals(contextSnapshot: unknown): number {
+  if (!contextSnapshot || typeof contextSnapshot !== "object" || Array.isArray(contextSnapshot)) {
+    return 0;
+  }
+  const value = (contextSnapshot as Record<string, unknown>).pluginTaskCleanupDeferrals;
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.trunc(value)
+    : 0;
+}
 
 export function isRetryableNativePluginRecoveryCleanupPendingError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
@@ -35,7 +71,13 @@ export async function deferResumedRunForPluginTaskCleanup(db: Db, input: {
   if (!isRetryableNativePluginRecoveryCleanupPendingError(input.error)) return "not_applicable";
   const leaseOwner = input.leaseOwner ?? input.restartRecovery?.leaseOwner;
   if (!leaseOwner) return "not_applicable";
-  const retryAt = new Date(Date.now() + PLUGIN_TASK_CLEANUP_RESUME_RETRY_MS);
+  const [current] = await db
+    .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+    .from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, input.run.id), eq(heartbeatRuns.companyId, input.run.companyId)))
+    .limit(1);
+  const priorDeferrals = readPriorPluginTaskCleanupDeferrals(current?.contextSnapshot);
+  const retryAt = new Date(Date.now() + pluginTaskCleanupResumeRetryDelayMs(priorDeferrals));
   const outcome = await deferNativeRunForPluginTaskCleanup(db, {
     companyId: input.run.companyId,
     runId: input.run.id,
