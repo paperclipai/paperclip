@@ -181,6 +181,17 @@ runtime boundary:
   board-scheduled, recovery, escalation or provider-quota monitor still needs
   `runtime:manage`
 
+An agent that runs on an external provider (Dot, Grok Bot, Duet, Muse, or a
+provider API placement) cannot meet these requirements. Paperclip runs only a
+controller for that agent, never the provider itself, so it cannot place the
+provider in a sandbox or an isolated workspace. Setup refuses a `low_trust_review`
+run for such an agent with the typed `low_trust_external_provider_unsupported`
+code before it resolves an environment or sends the provider any work. Enabling
+isolated workspaces does not change this. The agent owner must change the agent's
+trust preset or assign the task to a sandboxed agent. This owner action stays on
+the task. It is not sent to the unexpected external run-failure stream
+(`PAPERCLIP_RUN_FAILURE_REPORTING=all` still reports it).
+
 When the task's project has no configured workspace and no layer specifies a
 workspace strategy, sandbox execution uses a private directory for that company
 and task. The directory persists across turns and reassignment and never imports the shared

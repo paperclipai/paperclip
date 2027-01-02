@@ -30,6 +30,7 @@ import { SSH_WORKSPACE_PATH_UNAVAILABLE } from "./ssh-workspace-path-reason.js";
 import { NATIVE_PROVIDER_OVERLOADED_CODE } from "./native-runtime/native-provider-failure.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE } from "./native-runtime/native-tool-receipt-limit.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
+import { LOW_TRUST_EXTERNAL_PROVIDER_UNSUPPORTED_CODE } from "./low-trust-external-provider-reason.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY } from "./reviewed-chat-binding-diagnostics.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "./reusable-sandbox-resume-error.js";
 import { WORKSPACE_STORAGE_RETRY_CODES } from "./workspace-provider-failure.js";
@@ -239,6 +240,22 @@ function isProjectAccessDenialBlocker(run: HeartbeatRun, options: RunFailureRepo
   const recovery = asRecord(run.resultJson?.executionRecovery);
   return typeof denial?.projectId === "string" &&
     recovery?.kind === "bootstrap" && recovery.providerWorkStarted === false;
+}
+
+/**
+ * A low-trust agent that runs on an external provider (Dot, Grok Bot, Duet,
+ * Muse or a provider API placement) cannot be contained, so setup refuses the
+ * run before the provider receives work. Only the agent owner can resolve this
+ * by changing the trust preset or the assignee, so it stays on the task.
+ */
+function isLowTrustExternalProviderConflict(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
+  if (
+    run.status !== "failed" || run.errorCode !== LOW_TRUST_EXTERNAL_PROVIDER_UNSUPPORTED_CODE ||
+    run.executionStage !== "preparing" || options.phase !== "setup" ||
+    run.exitCode != null || run.signal != null
+  ) return false;
+  const recovery = asRecord(run.resultJson?.executionRecovery);
+  return recovery?.kind === "bootstrap" && recovery.providerWorkStarted === false;
 }
 
 /** Only the managed-clone producer can attach this bounded pre-dispatch evidence. */
@@ -584,6 +601,7 @@ export function reportRunFailure(db: Db, run: HeartbeatRun, options: RunFailureR
     isPluginRunnerAiConnectionRequiredBlocker(run, options) ||
     isWorkspaceStorageEnvironmentBlocker(run, options) ||
     isProjectAccessDenialBlocker(run, options) ||
+    isLowTrustExternalProviderConflict(run, options) ||
     isGitConnectionFailure(run, options) ||
     isProviderQuotaFailure(run, options) ||
     isNativeProviderUsageLimitFailure(run, options) ||

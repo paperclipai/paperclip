@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { adapterSupportsRemoteManagedEnvironments } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
+import { LOW_TRUST_EXTERNAL_PROVIDER_UNSUPPORTED_CODE } from "./low-trust-external-provider-reason.js";
 import type { TrustPresetResolution } from "./trust-preset-resolver.js";
 import {
   LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH,
@@ -127,6 +128,12 @@ export function assertLowTrustExecutionTarget(input: {
 export async function assertLowTrustWorkspaceIsolation(input: {
   db?: Db;
   resolution: TrustPresetResolution;
+  /**
+   * The run executes on an external provider (Dot, Grok Bot, Duet, Muse or a
+   * provider API placement). Paperclip only runs a controller for it and
+   * cannot place the provider inside a sandbox or an isolated workspace.
+   */
+  externalProvider?: boolean;
   isolatedWorkspacesEnabled: boolean;
   effectiveExecutionWorkspaceMode: string | null | undefined;
   selectedEnvironmentDriver: string | null | undefined;
@@ -140,6 +147,17 @@ export async function assertLowTrustWorkspaceIsolation(input: {
     });
   }
   if (input.resolution.kind !== "low_trust_review") return;
+
+  // Workspace selection is always off for external providers, so the
+  // isolated-workspace setting cannot satisfy this run. Name the real conflict.
+  if (input.externalProvider) {
+    throw unprocessable(
+      "Low-trust execution is not available for agents that run on an external provider. " +
+        "Paperclip cannot run an external provider in a sandbox environment. Change this agent's trust preset, " +
+        "or assign the task to an agent that runs in a sandbox environment.",
+      { code: LOW_TRUST_EXTERNAL_PROVIDER_UNSUPPORTED_CODE },
+    );
+  }
 
   if (!input.isolatedWorkspacesEnabled) {
     throw unprocessable("Low-trust execution requires isolated workspaces to be enabled.", {

@@ -676,6 +676,7 @@ async function prepareHeartbeatWorkspaceLocked(
   } = await timeWorkspace("workspace_source_resolution", () => resolveWorkspaceAfterLowTrustPreflight({
     db,
     trustPreset,
+    externalProvider: controllerOnly,
     isolatedWorkspacesEnabled: runtimeWorkspaceSelectionEnabled,
     effectiveExecutionWorkspaceMode,
     adapterType: agent.adapterType,
