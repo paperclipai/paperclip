@@ -19,6 +19,7 @@ describe("Claude model defaults", () => {
     "claude-sonnet-5-5[1m]",
     "us.anthropic.claude-sonnet-5-5",
     "global.anthropic.claude-sonnet-5-5[1m]",
+    "ca.anthropic.claude-sonnet-5-5",
   ])("requires CLI 2.1.284 and offers all efforts for %s", (model) => {
     expect(minimumClaudeCliVersionForModel(model)).toBe("2.1.284");
     expect(claudeLocalReasoningEffortsForModel(model)).toEqual(["low", "medium", "high", "xhigh", "max"]);
@@ -29,6 +30,8 @@ describe("Claude model defaults", () => {
     "claude-haiku-5-5[1m]",
     "us.anthropic.claude-haiku-5-5",
     "global.anthropic.claude-haiku-5-5[1m]",
+    "in.anthropic.claude-haiku-5-5",
+    "ca.anthropic.claude-haiku-5-5",
   ])("requires CLI 2.1.293 and offers all efforts for %s", (model) => {
     expect(minimumClaudeCliVersionForModel(model)).toBe("2.1.293");
     expect(claudeLocalReasoningEffortsForModel(model)).toEqual(["low", "medium", "high", "xhigh", "max"]);
@@ -48,6 +51,7 @@ describe("Claude model defaults", () => {
     "claude-sonnet-5-6",
     "global.anthropic.claude-opus-5-6",
     "global.anthropic.claude-sonnet-5-6",
+    "in.anthropic.claude-sonnet-5-6",
   ])("requires CLI 2.1.354 and offers all efforts for %s", (model) => {
     expect(minimumClaudeCliVersionForModel(model)).toBe("2.1.354");
     expect(claudeLocalReasoningEffortsForModel(model)).toEqual(["low", "medium", "high", "xhigh", "max"]);

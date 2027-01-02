@@ -26,7 +26,7 @@ export function resolveClaudeModel(
 export const type = "claude_local";
 
 export function claudeLocalReasoningEffortsForModel(model: string): readonly string[] {
-  const id = model.trim().replace(/\[1m\]$/, "").replace(/^(?:(?:us|eu|apac|global|jp|au)\.)?anthropic\./, "");
+  const id = model.trim().replace(/\[1m\]$/, "").replace(/^(?:[a-z]+\.)?anthropic\./, "");
   if (/^claude-haiku-(?!5-5$)/.test(id)) return [];
   if (/^claude-(?:opus-5(?:-[56])?|opus-4-[78]|sonnet-5(?:-[56])?|haiku-5-5|fable-5(?:-[12])?)$/.test(id)) {
     return ["low", "medium", "high", "xhigh", "max"];
