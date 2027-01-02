@@ -261,6 +261,23 @@ export function ClaudeLocalAdvancedFields({
             : mark("adapterConfig", "dangerouslySkipPermissions", v)
         }
       />
+      {engine === "cli" && (
+        <ToggleField
+          configSection="advanced"
+          label="Self-managed readiness"
+          hint={help.selfManagedReadiness}
+          checked={
+            isCreate
+              ? values!.selfManagedReadiness === true
+              : eff("adapterConfig", "selfManagedReadiness", config.selfManagedReadiness === true)
+          }
+          onChange={(v) =>
+            isCreate
+              ? set!({ selfManagedReadiness: v })
+              : mark("adapterConfig", "selfManagedReadiness", v)
+          }
+        />
+      )}
       <Field label="Max turns per run" hint={help.maxTurnsPerRun}>
         {isCreate ? (
           <input
