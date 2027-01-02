@@ -155,6 +155,14 @@ belongs to one binding generation and only authorizes dispatch. Runner still
 enforces checkout, approval, budget, tool and completion rules. A queued
 message, an offered assignment and a saved reply are distinct states.
 
+Use separate stable request IDs for the report and the finish. If a response
+is lost or an operation is `pending`, `reserved` or `admitted`, check
+`paperclip_duet_operation_status` with that step's original `assignmentId`
+and `requestId`. Repeat only that check while the operation is unresolved.
+The outer MCP outcome describes the call. Once the report succeeds with
+`result.accepted` true, pass the exact `result.completionReport` as
+`result` to `paperclip_duet_finish`. Only a completed finish ends the turn.
+
 During a controller restart, **Reconnecting** means Paperclip is checking
 the original assignment. Dot, Claude Duet and Grok can receive `pending`
 with phase `reconnecting` on a read or operation status check. Wait five

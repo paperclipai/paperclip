@@ -282,6 +282,9 @@ two-call completion path. The read preserves the original permissions.
 Dot invokes catalogued tools through `paperclip_dot_tool`. Every operation uses
 a UUID request ID. A pending response is reconciled with
 `paperclip_dot_operation_status` or retried with **the same ID and arguments**.
+If the status is `reserved` or `admitted`, the operation is still pending.
+Wait briefly and repeat only the status check with the same `assignmentId`
+and `requestId`. The outer MCP outcome describes the call.
 Changing arguments under the same ID is rejected. An unknown write must never
 be retried under a new ID. Idle intake returns its assignment when available.
 If admission is still pending, retry `paperclip_dot_request_turn` with the same

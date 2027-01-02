@@ -9,7 +9,7 @@ import { GROK_RUNNER_RECONNECTING, type ApiDispatch } from "../../services/publi
 import { directTaskTools } from "./direct-task-tools.js";
 import { pendingDuetPickup, pickUpDuetRun } from "./duet-pickup.js";
 import { duetCanReadRun, duetRunFields, duetTaskCondition, readableDuetTaskIds } from "./duet-authority.js";
-import { connectDuet, duetDirectTaskPolicy, duetInstructions, duetPickupInstruction, duetPickupRecovery, duetQuestionGuidance, duetToolDefinitions } from "./duet.js";
+import { connectDuet, duetCompletionInstructions, duetDirectTaskPolicy, duetInstructions, duetPickupInstruction, duetPickupRecovery, duetToolDefinitions } from "./duet.js";
 import { dotDirectTaskPolicy } from "./dot-direct.js";
 import {
   authorizeDelegatedWork, delegatedRequestId, dotIntakeOriginPrefix, dotWorkKey, findIntakeTask,
@@ -251,14 +251,14 @@ const GROK_BLOCKED_COMPLETION_INSTRUCTIONS =
   "Finish with the accepted blocked report before returning your final reply.";
 
 function completionInstructions(toolPrefix: "paperclip_dot" | "paperclip_grok" | "paperclip_duet", inlineDotReply = false) {
+  if (toolPrefix === "paperclip_duet") return duetCompletionInstructions;
   const normalFinish = `Use ${toolPrefix}_tool to call paperclip_finish or paperclip_block for every accepted assignment, including a short chat reply. Then pass the exact accepted report as result to ${toolPrefix}_finish.`;
   const finish = inlineDotReply ? `${DOT_INLINE_FINISH_INSTRUCTIONS} ${DOT_LEGACY_FINISH_INSTRUCTIONS}` :
     toolPrefix === "paperclip_grok" ? GROK_FINISH_INSTRUCTIONS : normalFinish;
   return finish +
     " A visible chat reply or progress update leaves the assignment open. " +
     `If either operation is pending, check ${toolPrefix}_operation_status with the same request ID before continuing.` +
-    (toolPrefix === "paperclip_grok" ? ` ${GROK_BLOCKED_COMPLETION_INSTRUCTIONS}` : "") +
-    (toolPrefix === "paperclip_duet" ? ` ${duetQuestionGuidance}` : "");
+    (toolPrefix === "paperclip_grok" ? ` ${GROK_BLOCKED_COMPLETION_INSTRUCTIONS}` : "");
 }
 
 const PAPERCLIP_ASSIGNMENT_INSTRUCTIONS =
@@ -2226,10 +2226,15 @@ export function createDotRunnerMcpTools(
       if (name === "paperclip_dot_read" || name === "paperclip_dot_operation_status") {
         const assignmentId = String(input.assignmentId);
         try {
-          const result = name === "paperclip_dot_read"
-            ? await broker.read(principal, assignmentId)
-            : await broker.operationStatus(principal, assignmentId, String(input.requestId));
-          return { outcome: "completed", result };
+          if (name === "paperclip_dot_read") return { outcome: "completed", result: await broker.read(principal, assignmentId) };
+          const receipt = await broker.operationStatus(principal, assignmentId, String(input.requestId));
+          if (receipt.status === "reserved" || receipt.status === "admitted") {
+            return { outcome: "completed", result: {
+              ...receipt, assignmentId,
+              message: `This operation is still pending. Wait briefly and repeat only ${definition.name} with the same assignmentId and requestId. Do not repeat the operation or claim success while waiting.`,
+            } };
+          }
+          return { outcome: "completed", result: receipt };
         } catch (error) {
           if (!(error instanceof McpOAuthError) ||
               (error.reason !== GROK_RUNNER_RECONNECTING && error.reason !== RUNNER_RECONNECTING)) throw error;

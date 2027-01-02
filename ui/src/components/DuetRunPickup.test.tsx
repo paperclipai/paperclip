@@ -54,7 +54,12 @@ describe("Duet pickup", () => {
     expect(prompt).toContain(`agentId is ${run.agentId}`);
     expect(prompt).toContain(`assignment.runId matches ${run.id}`);
     expect(prompt).toContain(`paperclip_duet_pick_up with runId ${run.id}`);
+    expect(prompt).toMatch(/report or finish for this run.*before any pickup.*paperclip_duet_pick_up/);
+    expect(prompt).toMatch(/reconnecting.*repeat only that read/i);
     expect(prompt).toMatch(/paperclip_duet_read.*paperclip_duet_accept/);
+    expect(prompt).toMatch(/pending, reserved or admitted.*paperclip_duet_operation_status.*same assignmentId and requestId/i);
+    expect(prompt).toMatch(/distinct.*requestId.*finish/i);
+    expect(prompt).toMatch(/only.*finish.*confirm/i);
     expect(prompt).not.toContain("paperclip_duet_inbox");
   });
 
