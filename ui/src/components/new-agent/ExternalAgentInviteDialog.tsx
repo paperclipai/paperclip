@@ -1,3 +1,4 @@
+import { connectionLifecycleBlock } from "@/lib/agent-connection-lifecycle";
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { hidesExperimentalSetting, type MuseInvitation } from "@paperclipai/shared";
@@ -250,7 +251,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
       : dotTestExpired(binding) ? "event_timeout" : undefined,
   };
   const pendingApproval = (state.data?.agentStatus ?? invitation?.agent.status) === "pending_approval";
-  const blockedLifecycle = state.data?.canConfigureConnection === false ? state.data.agentLifecycleState : undefined;
+  const blockedLifecycle = connectionLifecycleBlock(state.data);
   const prompt = preset === "dot" ? !blockedLifecycle && hasCurrentPrompt && state.data?.resourceUrl && invitation
     ? buildDotSetupPrompt({ companyId, agentId: invitation.agent.id, resourceUrl: state.data.resourceUrl, ...pairing }) : "" : genericPrompt;
   const error = (generate.variables === preset ? generate.error : null) ?? (preset === "dot" ? pairError ?? refreshApproval.error ?? test.error : null);
@@ -425,7 +426,7 @@ function MuseInvitationController({ companyId, companyName, onClose, onBack, ini
   const error = create.error ?? resume.error ?? muse.state.error ?? muse.pair.error ?? verifyError;
   const operatorRequired = error instanceof ApiError && (error.status === 401 || error.status === 403)
     && !invitation;
-  const blockedLifecycle = muse.state.data?.canConfigureConnection === false ? muse.state.data.agentLifecycleState : undefined;
+  const blockedLifecycle = connectionLifecycleBlock(muse.state.data);
   const missingPublicOrigin = !!invitation && muse.state.isSuccess && !blockedLifecycle && !muse.state.data.publicOrigin;
   const errorMessage = missingPublicOrigin ? "This instance has no public HTTPS URL for Muse. Ask your instance administrator to configure a stable public HTTPS address, then refresh setup. Muse cannot connect through a local-only address." : operatorRequired ? "Use an authenticated Paperclip instance with a public HTTPS URL and a company operator account. Local trusted access alone cannot connect Muse." : error?.message;
   const showChoice = freshSetup || (!b && explicitChoice === choiceKey);

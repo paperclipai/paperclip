@@ -12,7 +12,7 @@ import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { inUuidArray } from "../database-id-filter.js";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import { createDb, agents, approvals, principalPermissionGrants, authUsers, companies, companyMemberships, dotAgentBindings, dotRunnerAssignments, dotRunnerOperations, dotMailboxItems, activityLog, environments, heartbeatRuns, issues, nativeRunFinalizations, mcpEventSubscriptions, mcpOauthClients, mcpOauthGrants, plugins, builtInManagedResources } from "@paperclipai/db";
+import { createDb, agents, approvals, principalPermissionGrants, authUsers, companies, companyMemberships, dotAgentBindings, museAgentBindings, dotRunnerAssignments, dotRunnerOperations, dotMailboxItems, activityLog, environments, heartbeatRuns, issues, nativeRunFinalizations, mcpEventSubscriptions, mcpOauthClients, mcpOauthGrants, plugins, builtInManagedResources } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { dotInvitationService } from "../services/dot-invitations.js";
@@ -243,6 +243,81 @@ it("atomically resumes one pending invite across retries and never persists a pa
   expect(JSON.stringify(logs)).not.toContain(code.pairingCode);
   expect(JSON.stringify(await service.resume(f.companyId, f.userId))).not.toContain(code.pairingCode);
 });
+it.each(["openai_dot", "grok_bot", "muse", "claude_duet"] as const)(
+  "reuses a saved %s invitation across tabs until teardown ends", async provider => {
+    const f = await fixture();
+    const other = await fixture();
+    const settings = instanceSettingsService(db);
+    const flags = await settings.getExperimental();
+    await settings.updateExperimental({ enableGrokBot: true, enableMuse: true, enableClaudeDuet: true, enableNativeRunner: true });
+    try {
+      const service = provider === "muse" ? museInvitationService(db) : dotInvitationService(db, provider);
+      const input = { name: "Pending agent", role: "general" as const };
+      const create = () => service.create(f.companyId, f.userId, input);
+      const invite = await create();
+      const agentId = invite.agent.id;
+      const activity = () => db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId),
+        eq(activityLog.action, "agent.hire_created")));
+      const companyAgents = () => db.select().from(agents).where(eq(agents.companyId, f.companyId));
+      for (const lifecycleState of ["terminating", "cleaning_up"] as const) {
+        await db.update(agents).set({ lifecycleState, status: "terminated" }).where(eq(agents.id, agentId));
+        const [resumed, retried] = await Promise.all([service.resume(f.companyId, f.userId), create()]);
+        expect(await companyAgents()).toHaveLength(1);
+        expect(retried.agent.id).toBe(agentId);
+        expect(resumed?.agent).toMatchObject({ id: agentId, status: "terminated" });
+        expect(retried.binding).toBeNull();
+        expect(await activity()).toHaveLength(1);
+        expect(await service.resume(f.companyId, other.userId)).toBeNull();
+        expect(await service.resume(other.companyId, f.userId)).toBeNull();
+      }
+
+      await db.update(agents).set({ visibility: "private", privacyOwnerUserId: other.userId }).where(eq(agents.id, agentId));
+      expect(await service.resume(f.companyId, f.userId)).toBeNull();
+      await db.update(agents).set({ visibility: "open", privacyOwnerUserId: null }).where(eq(agents.id, agentId));
+
+      const readyBinding = { companyId: f.companyId, agentId, operatorId: f.userId, status: "ready" as const };
+      if (provider === "muse") {
+        await db.insert(museAgentBindings).values(readyBinding);
+      } else {
+        await db.insert(dotAgentBindings).values({ ...readyBinding, providerKind: provider });
+      }
+      expect(await service.resume(f.companyId, f.userId)).toMatchObject({ agent: { id: agentId }, binding: { status: "ready" } });
+      expect((await create()).agent.id).toBe(agentId);
+      expect(await activity()).toHaveLength(1);
+      await db.update(agents).set({ status: "idle", lifecycleState: "ready" }).where(eq(agents.id, agentId));
+      expect(await service.resume(f.companyId, f.userId)).toBeNull();
+      if (provider === "muse") {
+        await db.delete(museAgentBindings).where(eq(museAgentBindings.agentId, agentId));
+      } else {
+        await db.delete(dotAgentBindings).where(eq(dotAgentBindings.agentId, agentId));
+      }
+
+      for (const lifecycleState of ["rejected", "terminated"] as const) {
+        await db.update(agents).set({ lifecycleState, status: "terminated" }).where(eq(agents.id, agentId));
+        expect(await service.resume(f.companyId, f.userId)).toBeNull();
+      }
+      const replacement = await create();
+      expect(replacement.agent.id).not.toBe(agentId);
+      expect(await companyAgents()).toHaveLength(2);
+      expect(await activity()).toHaveLength(2);
+    } finally {
+      await settings.updateExperimental({ enableGrokBot: flags.enableGrokBot, enableMuse: flags.enableMuse,
+        enableClaudeDuet: flags.enableClaudeDuet, enableNativeRunner: flags.enableNativeRunner });
+    }
+  },
+);
+
+it("does not complete an invitation from mutable metadata once its agent is closing", async () => {
+  const f = await fixture();
+  const [closing] = await db.insert(agents).values({ companyId: f.companyId, name: "Closing agent",
+    status: "terminated", lifecycleState: "cleaning_up", adapterType: "paperclip_runner",
+    adapterConfig: { provider: "openai_dot" }, metadata: { dotInvitation: { operatorId: f.userId } },
+    lifecycleOperation: { id: randomUUID(), responsibleUserId: f.userId, attempts: 0, hostComplete: false, completedPluginIds: [] } }).returning();
+  const service = dotInvitationService(db);
+  expect(await service.resume(f.companyId, f.userId)).toBeNull();
+  expect((await service.create(f.companyId, f.userId)).agent.id).not.toBe(closing!.id);
+});
+
 it("reuses a committed hire when invitation completion must retry", async () => {
   const f = await fixture(true);
   const actual = await vi.importActual<typeof import("../services/activity-log.js")>("../services/activity-log.js");
@@ -592,6 +667,8 @@ it("reports connection setup authority separately from compatibility status", as
     { lifecycleState: "ready", status: "idle", allowed: true },
     { lifecycleState: "paused", status: "paused", allowed: false },
     { lifecycleState: "pending_approval", status: "pending_approval", allowed: false },
+    { lifecycleState: "terminating", status: "terminated", allowed: false },
+    { lifecycleState: "cleaning_up", status: "terminated", allowed: false },
     { lifecycleState: "terminated", status: "terminated", allowed: false },
   ] as const;
   for (const state of cases) {

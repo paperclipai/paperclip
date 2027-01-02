@@ -302,6 +302,23 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     expect(copyTextToClipboard).not.toHaveBeenCalled();
   });
 
+  it("reports a failed recheck without offering setup from a cached blocked Dot invitation", async () => {
+    mocks.createDotInvite.mockResolvedValue({ agent: { id: "agent-1", status: "terminated" } });
+    mocks.getDotConnection.mockResolvedValue({ enabled: true, resourceUrl: "https://paperclip.example/mcp/runner",
+      agentStatus: "terminated", agentLifecycleState: "cleaning_up", canConfigureConnection: false, binding: null });
+    const client = await renderDialog({ experimental: { enableOpenAiDot: true } });
+    dotButton()!.click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Paperclip is cleaning up this agent"));
+    mocks.getDotConnection.mockRejectedValue(new Error("Connection temporarily unavailable"));
+    await client.invalidateQueries({ queryKey: ["dot-binding"] });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Connection updates paused"));
+    expect(button("Check status")?.disabled).toBe(false);
+    expect(document.body.textContent).not.toContain("Set up the plugin manually");
+    expect(dotCopyPrompt()).toBeNull();
+    expect(mocks.createDotInvite).toHaveBeenCalledOnce();
+    expect(mocks.pairDot).not.toHaveBeenCalled();
+  });
+
   it("replaces Done with resubscription guidance if Dot expires in the open invitation", async () => {
     vi.useFakeTimers({ toFake: ["Date", "performance", "setInterval", "clearInterval"] });
     const connection = { enabled: true, resourceUrl: "https://paperclip.example/mcp/runner",

@@ -173,18 +173,19 @@ describe("Grok invitation pairing", () => {
   const cleanup: Array<() => void> = [];
   const mountTab = async (surface: "setup" | "runtime" = "setup") => {
     const cache = operatorCache();
+    const close = vi.fn();
     const container = document.createElement("div");
     const root = createRoot(container);
     cleanup.push(() => { act(() => root.unmount()); cache.clear(); });
     const render = (company: string) => act(async () => {
       root.render(<QueryClientProvider client={cache}><Dialog open>
         {surface === "runtime" ? <GrokBotConnection companyId={company} agentId={agentId} />
-          : <GrokBotSetup companyId={company} companyName="Paperclip" onBack={vi.fn()} onClose={vi.fn()} />}
+          : <GrokBotSetup companyId={company} companyName="Paperclip" onBack={vi.fn()} onClose={close} />}
       </Dialog></QueryClientProvider>);
     });
     await render(companyId);
     return {
-      cache, container, render,
+      cache, container, render, close,
       code: () => container.querySelector<HTMLInputElement>('input[type="password"]')?.value,
       copy: () => container.querySelector<HTMLButtonElement>('[aria-label="Copy pairing code"]'),
       replace: () => Array.from(container.querySelectorAll("button")).find(el => el.textContent === "Replace pairing code"),
@@ -236,6 +237,31 @@ describe("Grok invitation pairing", () => {
     expect(grokBotApi.pair).not.toHaveBeenCalled();
     expect(grokBotApi.configure).not.toHaveBeenCalled();
     expect(grokBotApi.verify).not.toHaveBeenCalled();
+  });
+
+  it("does not save typed Grok routine credentials after setup becomes blocked", async () => {
+    connection = { ...endedConnection, binding: { ...endedConnection.binding!, connected: true,
+      routine: { ...endedConnection.binding!.routine!, configured: false } } };
+    const tab = await mountTab();
+    const button = (name: string) => Array.from(tab.container.querySelectorAll("button")).find(el => el.textContent === name);
+    const fields = () => tab.container.querySelectorAll<HTMLInputElement>('input[type="password"]');
+    await settle(() => expect(fields()).toHaveLength(2));
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    await act(async () => {
+      for (const [field, value] of [[fields()[0]!, "https://example.test/routine"], [fields()[1]!, "fixture-key"]] as const) {
+        setValue.call(field, value);
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    });
+    expect(button("Continue")?.disabled).toBe(false);
+
+    connection = { ...connection, agentStatus: "terminated", agentLifecycleState: "terminating", canConfigureConnection: false };
+    await act(async () => tab.cache.invalidateQueries({ queryKey: ["grok-binding"] }));
+    await settle(() => expect(tab.container.textContent).toContain("Paperclip is terminating this agent"));
+    expect(fields()).toHaveLength(0);
+    await act(async () => button("Save & exit")!.click());
+    expect(tab.close).toHaveBeenCalledOnce();
+    expect(grokBotApi.configure).not.toHaveBeenCalled();
   });
 
   it.each([

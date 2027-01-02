@@ -10,11 +10,18 @@ const guidance: Record<AgentLifecycleState, string> = {
   pausing: "Paperclip is pausing this agent. After it pauses, resume it to continue setup.",
   paused: "Resume this agent in Paperclip to continue setup.",
   resuming: "Paperclip is resuming this agent. Refresh to check when setup can continue.",
-  terminating: "Paperclip is terminating this agent. Invite a new agent to set up a connection.",
-  cleaning_up: "Paperclip is cleaning up this agent after termination. Invite a new agent to set up a connection.",
+  terminating: "Paperclip is terminating this agent. Wait for cleanup to finish before inviting a new agent.",
+  cleaning_up: "Paperclip is cleaning up this agent after termination. Wait for cleanup to finish before inviting a new agent.",
   terminated: "This agent has been terminated. Invite a new agent to set up a connection.",
   rejected: "This agent’s hire was rejected. Invite a new agent to set up a connection.",
 };
+
+export function connectionLifecycleBlock(connection?: {
+  agentLifecycleState: AgentLifecycleState;
+  canConfigureConnection: boolean;
+}) {
+  return connection?.canConfigureConnection === false ? connection.agentLifecycleState ?? "ready" : undefined;
+}
 
 export function agentConnectionLifecycleGuidance(state: AgentLifecycleState) {
   return guidance[state] ?? unavailable;

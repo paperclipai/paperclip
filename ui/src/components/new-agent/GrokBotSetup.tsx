@@ -1,3 +1,4 @@
+import { connectionLifecycleBlock } from "@/lib/agent-connection-lifecycle";
 import { describeError } from "@/api/errors";
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -68,7 +69,7 @@ function GrokInvitationForm({ companyId, companyName, account, onBack, onClose }
   }, gcTime: 0, onSettled: () => cache.invalidateQueries({ queryKey: key }) });
   const confirmed = account.current && connection.isFetchedAfterMount ? connection.data : undefined;
   const binding = confirmed?.binding;
-  const lifecycleBlocked = confirmed?.canConfigureConnection === false;
+  const lifecycleBlocked = !!connectionLifecycleBlock(confirmed);
   const verify = useGrokRoutineVerification(companyId, invitation?.agent.id, binding, connection.refetch);
   const accessEnded = binding != null && !binding.connected && binding.status !== "pairing";
   const allowed = connection.isSuccess && canPair(confirmed);

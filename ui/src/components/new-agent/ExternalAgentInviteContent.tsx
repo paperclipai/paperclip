@@ -218,6 +218,7 @@ export function ExternalAgentInviteContent({
   const museReceiverStale = muse && museConnection?.receiverContactStale;
   const museStopPending = muse && (museConnection?.problem === "worker_stop_pending" || museConnection?.problem === "effects_unresolved");
   const showLifecycle = blockedLifecycle !== undefined && !approvalHref && !dotApprovalPending && !museStopPending;
+  const lifecycleOffline = connection.problem === "offline" || museConnection?.problem === "offline";
   const museReady = muse && !!museConnection?.ready && museConnection.paired && museConnection.receiverDetected && museConnection.backgroundReplyVerified && !museConnection.problem && !museConnection.testing && !museReceiverStale;
   const provider = presets.find(item => item.id === preset);
   const dot = preset === "dot";
@@ -247,7 +248,7 @@ export function ExternalAgentInviteContent({
             {!provider ? "Invite an external agent" : showLifecycle ? "Agent setup unavailable" : muse ? ready ? "Muse is connected" : museDetails || museAwaitingInvitation ? "Invite your Muse" : museStopPending ? "Review previous Muse work" : museReceiverStale ? "Check your Muse connection" : "Connect your Muse" : dot ? expired ? "Task updates expired" : ready ? "Your Dot is connected" : "Connect your Dot" : preset === "hermes" ? "Invite your Hermes agent" : "Invite your agent"}
           </DialogTitle>
           <DialogDescription className="text-sm leading-relaxed" role={showLifecycle ? "status" : undefined}>
-            {showLifecycle ? agentConnectionLifecycleGuidance(blockedLifecycle) : !provider ? `Bring an agent you already use into ${companyName}.`
+            {showLifecycle ? lifecycleOffline ? "Connection updates paused. Use Check status to refresh." : agentConnectionLifecycleGuidance(blockedLifecycle) : !provider ? `Bring an agent you already use into ${companyName}.`
               : muse ? museDetails ? `Give your personal Muse a name and role in ${companyName}.`
               : museAwaitingInvitation ? "Muse requires an authenticated Paperclip instance with a public HTTPS URL and a company operator account."
               : ready ? `Muse can receive assignments and work with ${companyName}.`
