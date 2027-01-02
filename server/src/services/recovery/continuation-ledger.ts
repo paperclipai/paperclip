@@ -209,3 +209,33 @@ export async function identicalFailureLimitReached(db: Db, input: {
     return otherSignature === null || otherSignature === signature;
   });
 }
+
+export async function ordinarySweepFailureLimitReached(db: Db, input: {
+  companyId: string;
+  issueId: string;
+  agentId: string;
+  latestRunId: string;
+}): Promise<boolean> {
+  const { companyId, issueId, agentId, latestRunId } = input;
+  const resetAt = await freshContinuationResetAt(db, companyId, issueId);
+  const rows = await db.select({
+    id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
+    createdAt: heartbeatRuns.createdAt, startedAt: heartbeatRuns.startedAt, finishedAt: heartbeatRuns.finishedAt,
+    errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error, contextSnapshot: heartbeatRuns.contextSnapshot,
+  }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId), runOfIssue(issueId),
+  )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES);
+  if (rows.length !== FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES || rows[0]?.id !== latestRunId) return false;
+  const signature = runFailureSignature(rows[0]!);
+  if (!signature) return false;
+  const providerLimits = new Set(["provider_quota", "provider_limit_wait", "native_provider_usage_limit"]);
+  return rows.every((row, index) => {
+    if (row.agentId !== agentId || row.status !== "failed" || !row.startedAt || !row.finishedAt
+      || (resetAt !== null && row.createdAt.getTime() < resetAt)
+      || providerLimits.has(row.errorCode ?? "") || runFailureSignature(row) !== signature) return false;
+    const predecessor = rows[index + 1];
+    const context = row.contextSnapshot as Record<string, unknown> | null;
+    return !predecessor || (context?.source === "issue.assigned_work_invariant"
+      && context.wakeReason === "issue_continuation_needed" && context.previousRunId === predecessor.id);
+  });
+}

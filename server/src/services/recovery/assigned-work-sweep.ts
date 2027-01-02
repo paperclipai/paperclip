@@ -47,6 +47,7 @@ import { automaticRunCreationHeldUntil, readAutomaticWorkStatus, reserveAutomati
 import { isReattachPhaseActive, reattachPhaseRecheckAt } from "../heartbeat/run-admission.js";
 import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js";
 import { FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON, recordFreshContinuationCheck } from "../fresh-continuation-fallback.js";
+import { ordinarySweepFailureLimitReached } from "./continuation-ledger.js";
 import { continueSweepTaskFromSavedWork, listContinuableRefusedChatIssueIds } from "./sweep-saved-work-continuation.js";
 import { isSetupFailureBeforeProviderWork, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS, strandedHoldContinuesAutomatically,
@@ -918,7 +919,12 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       await settleContinuationActivity(claimed, claimed.reason, "not_started", { waitingUntil: fresh.retryAt.toISOString() });
       return { verdict: claimed.verdict, outcome: fresh.kind === "backoff" ? "deferred_cap" : "waiting_on_recovery", retryAt: fresh.retryAt };
     }
-    if (fresh?.kind === "person_owned" && fresh.reason === FRESH_CONTINUATION_LIMIT_REACHED_REASON) {
+    const ordinaryLimit = fresh === null && Boolean(facts.latestRun && issue.assigneeAgentId)
+      && await ordinarySweepFailureLimitReached(db, {
+        companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId!, latestRunId: facts.latestRun!.id,
+      });
+    if ((fresh?.kind === "person_owned" && fresh.reason === FRESH_CONTINUATION_LIMIT_REACHED_REASON) || ordinaryLimit) {
+      const limitResult = { kind: "person_owned" as const, reason: FRESH_CONTINUATION_LIMIT_REACHED_REASON };
       pace?.release();
       if (claimed.restoredTo) {
         await revertRestoredBlock(issue, claimed);
@@ -953,6 +959,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           ),
         )).limit(1);
         if (newerOrLiveRun) return false;
+        if (ordinaryLimit && !await ordinarySweepFailureLimitReached(tx as unknown as Db, {
+          companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId!, latestRunId: facts.latestRun!.id,
+        })) return false;
         if (!claimed.restoredTo) {
           await tx.update(issues).set({
             status: "blocked",
@@ -1000,7 +1009,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         if (existingHold && existingHold.cause !== FRESH_CONTINUATION_LIMIT_REACHED_REASON) {
           await recordFreshContinuationCheck(tx as unknown as Db, {
             companyId: issue.companyId, actionId: existingHold.id,
-          }, fresh, at);
+          }, limitResult, at);
         }
         return true;
       });
@@ -1008,7 +1017,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         await settleContinuationActivity(claimed, claimed.reason, "not_started", { waitingFor: "task_changed" });
         return { verdict: claimed.verdict, outcome: "changed", retryAt: null };
       }
-      await settleContinuationActivity(claimed, claimed.reason, "not_started", { waitingFor: fresh.reason });
+      await settleContinuationActivity(claimed, claimed.reason, "not_started", { waitingFor: limitResult.reason });
       return { verdict: claimed.verdict, outcome: "left_to_hold_owner", retryAt: null };
     }
     if (fresh?.kind === "person_owned" && issue.originKind === "chat_channel" && fresh.reason !== "operator_decision_recorded") {

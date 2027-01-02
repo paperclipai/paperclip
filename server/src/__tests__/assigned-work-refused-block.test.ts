@@ -9,6 +9,7 @@ import { assignedWorkSweep, ASSIGNED_WORK_CONTINUED_ACTION } from "../services/r
 import { AUTOMATIC_FOLLOW_UPS_PER_MINUTE, createAutomaticFollowUpPacing } from "../services/recovery/automatic-follow-up-pacing.js";
 import { chatCompletionDeliveryService } from "../services/chat-completion-delivery.js";
 import { FRESH_CONTINUATION_SCHEMA, FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON, rearmLimitReachedFreshContinuationChecks } from "../services/fresh-continuation-fallback.js";
+import { ordinarySweepFailureLimitReached } from "../services/recovery/continuation-ledger.js";
 import { issueService } from "../services/issues.js";
 import { requestTaskRetry } from "../services/task-retry.js";
 import { CONTINUATION_CAP, STALE_BLOCK_MS } from "../services/recovery/assigned-work-invariant.js";
@@ -59,6 +60,85 @@ describePostgres("assigned-work sweep refused continuations and block reverts", 
     }
     return { companyId, agentId, issue, run };
   }
+
+  it("stops an ordinary sweep chain after identical spaced failures", async () => {
+    const f = await seedCompany();
+    let clock = new Date(Date.now() - 6 * HOUR);
+    const issueId = await f.issue({ createdAt: new Date(clock.getTime() - HOUR), updatedAt: new Date(clock.getTime() - HOUR) });
+    const fail = async (runId: string, previousRunId?: string) => f.run(issueId, {
+      id: runId, issueId, status: "failed", errorCode: "workspace_provider_failed",
+      error: "Synthetic workspace provider cannot access fixture", livenessState: "failed",
+      createdAt: new Date(clock.getTime() - 4 * 60_000),
+      startedAt: new Date(clock.getTime() - 4 * 60_000),
+      finishedAt: new Date(clock.getTime() - 3 * 60_000),
+      contextSnapshot: { issueId, taskId: issueId, ...(previousRunId ? {
+        source: "issue.assigned_work_invariant", wakeReason: "issue_continuation_needed", previousRunId,
+      } : {}) },
+    });
+    let last = randomUUID();
+    await fail(last);
+    const enqueueWakeup = vi.fn(async () => ({ id: randomUUID() }) as never);
+    const sweep = assignedWorkSweep(db, { enqueueWakeup, now: () => clock });
+    const competingSweep = assignedWorkSweep(db, { enqueueWakeup, now: () => clock });
+    const outcomes: string[] = [];
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      const before = enqueueWakeup.mock.calls.length;
+      const checks = attempt === 2 ? await Promise.all([
+        sweep.checkIssue({ companyId: f.companyId, issueId }),
+        competingSweep.checkIssue({ companyId: f.companyId, issueId }),
+      ]) : [await sweep.checkIssue({ companyId: f.companyId, issueId })];
+      outcomes.push(...checks.map(check => check.outcome));
+      if (enqueueWakeup.mock.calls.length === before) break;
+      const rows = await db.select().from(activityLog).where(eq(activityLog.entityId, issueId));
+      const latest = rows.filter(r => r.action === ASSIGNED_WORK_CONTINUED_ACTION).sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0]!;
+      await db.update(activityLog).set({ createdAt: clock }).where(eq(activityLog.id, latest.id));
+      const next = (await enqueueWakeup.mock.results[before]!.value as { id: string }).id;
+      clock = new Date(clock.getTime() + 15 * 60_000);
+      await fail(next, last);
+      last = next;
+    }
+    expect(enqueueWakeup.mock.calls.length, JSON.stringify(outcomes)).toBeLessThanOrEqual(2);
+    const [current] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(current.status).toBe("blocked");
+    const holds = (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId)))
+      .filter(row => row.status === "active" || row.status === "escalated");
+    expect(holds).toHaveLength(1);
+    expect(holds[0]).toMatchObject({ cause: FRESH_CONTINUATION_LIMIT_REACHED_REASON, ownerType: "board" });
+    clock = new Date(clock.getTime() + 60 * 60_000);
+    await Promise.all([sweep.checkIssue({ companyId: f.companyId, issueId }), sweep.checkIssue({ companyId: f.companyId, issueId })]);
+    expect(enqueueWakeup).toHaveBeenCalledTimes(2);
+    const retry = await requestTaskRetry({ db, companyId: f.companyId, issueId, actorId: "operator", actorSource: "session", idempotencyKey: randomUUID(), observedRunId: last });
+    expect(retry).toMatchObject({ accepted: true, stale: false });
+    expect(await ordinarySweepFailureLimitReached(db, { companyId: f.companyId, issueId, agentId: f.agentId, latestRunId: last })).toBe(false);
+    expect(enqueueWakeup).toHaveBeenCalledTimes(2);
+  }, 60_000);
+
+  it.each(["identical", "changed_error", "human_comment", "human_retry", "succeeded", "provider_quota", "different_origin", "no_start", "different_chain"] as const)(
+    "ordinary failure limit distinguishes %s evidence", async (scenario) => {
+      const f = await seedCompany();
+      const at = new Date(Date.now() - HOUR);
+      const issueId = await f.issue();
+      const ids = [randomUUID(), randomUUID(), randomUUID()];
+      for (let index = 0; index < ids.length; index += 1) {
+        const time = new Date(at.getTime() + index * 15 * 60_000);
+        await f.run(issueId, { id: ids[index], issueId, status: scenario === "succeeded" && index === 1 ? "succeeded" : "failed",
+          errorCode: scenario === "provider_quota" ? "provider_quota" : "workspace_provider_failed",
+          error: scenario === "changed_error" && index === 1 ? "Unrelated error text" : "Synthetic same failure",
+          createdAt: time, startedAt: scenario === "no_start" && index === 1 ? null : time,
+          finishedAt: new Date(time.getTime() + 1_000), livenessState: "failed",
+          contextSnapshot: { issueId, taskId: issueId, ...(index > 0 ? { source: scenario === "different_origin" && index === 1 ? "person" : "issue.assigned_work_invariant",
+            wakeReason: scenario === "human_retry" && index === 1 ? "task_retry" : "issue_continuation_needed",
+            previousRunId: scenario === "different_chain" && index === 1 ? randomUUID() : ids[index - 1] } : {}) },
+        });
+      }
+      if (scenario === "human_comment") {
+        const time = new Date(at.getTime() + 20 * 60_000);
+        await db.insert(issueComments).values({ companyId: f.companyId, issueId, authorType: "user", authorUserId: "synthetic",
+          body: "Try again after correction", createdAt: time, updatedAt: time });
+      }
+      expect(await ordinarySweepFailureLimitReached(db, { companyId: f.companyId, issueId, agentId: f.agentId, latestRunId: ids[2]! }))
+        .toBe(scenario === "identical");
+    }, 60_000);
 
   it("does not reset the 7-day stale-block clock when a refused continuation reverts a block with null blockedTransitionAt", async () => {
     const f = await seedCompany();
