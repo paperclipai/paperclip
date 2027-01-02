@@ -272,6 +272,74 @@ describe("legacy continuation persisted authority", () => {
     expect((await f.runs()).find(r => r.id === second.id)).toMatchObject({ status: "cancelled", errorCode: "issue_disposition_repair_superseded" });
   });
 
+  it("does not hold the task for a disposition repair the promotion gate suppressed before it started", async () => {
+    const f = await fixture();
+    await f.createRecovery().reconcileLegacyContinuation(f.runId);
+    const first = (await f.runs()).find(r => r.id !== f.runId)!;
+    await f.finish(first);
+    await f.createRecovery().reconcileLegacyContinuation(first.id);
+    const repair = (await f.runs()).find(r => r.status === "scheduled_retry")!;
+    const [userTurn] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+      invocationSource: "on_demand", status: "running", runtimeMode: "legacy", startedAt: new Date(),
+      contextSnapshot: { issueId: f.issueId } }).returning();
+    expect((await heartbeatService(db).promoteDueScheduledRetries(new Date(repair.scheduledRetryAt!.getTime() + 1))).runIds)
+      .not.toContain(repair.id);
+    const [suppressed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, repair.id));
+    expect(suppressed).toMatchObject({ status: "cancelled", errorCode: "issue_disposition_repair_superseded",
+      startedAt: null, processPid: null, retryOfRunId: first.id });
+    await f.finish(userTurn);
+    await db.update(issues).set({ status: "todo", executionRunId: null, executionLockedAt: null })
+      .where(eq(issues.id, f.issueId));
+    const holds = async () => (await f.actions()).filter(a => a.cause === "legacy_execution_requires_reconciliation");
+
+    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, suppressed)).toBe(false);
+    await terminalizeLegacyExecution({ db, run: suppressed, status: "cancelled", fromStatuses: ["cancelled"], reconcileIfNeeded: true });
+    expect(await holds()).toHaveLength(0);
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+
+    const [hold] = await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId,
+      kind: "active_run_watchdog", cause: "legacy_execution_requires_reconciliation", ownerType: "board",
+      fingerprint: `legacy-execution:${suppressed.id}`, status: "resolved", outcome: "blocked", nextAction: "Reconcile",
+      evidence: { runId: suppressed.id, originalFailureCode: "issue_disposition_repair_superseded",
+        automaticRecovery: { policy: "preserve_without_replay_v1", runId: suppressed.id, replay: "blocked", actionOutcome: "unknown" } },
+    }).returning();
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+    for (const errorCode of ["issue_reassigned", "issue_paused", "budget_blocked", "agent_not_invokable"]) {
+      const changed = { ...suppressed, errorCode };
+      await db.update(heartbeatRuns).set(changed).where(eq(heartbeatRuns.id, suppressed.id));
+      expect(await legacyExecutionNeedsReconciliationWithEvidence(db, changed)).toBe(false);
+      expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+    }
+
+    for (const patch of [{ scheduledRetryAt: null }, { errorCode: "adapter_failed" }, { startedAt: new Date() },
+      { runtimeModeResolvedAt: new Date() }, { processPid: 123456789 }, { processStartedAt: new Date() },
+      { executionStage: "adapter_running" }, { retryOfRunId: null },
+      { errorCode: "issue_reassigned", usageJson: { budgetDispatch: { handedOffAt: new Date().toISOString() } } },
+      { resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: true } } }]) {
+      const changed = { ...suppressed, ...patch };
+      await db.update(heartbeatRuns).set(changed).where(eq(heartbeatRuns.id, suppressed.id));
+      expect(await legacyExecutionNeedsReconciliationWithEvidence(db, changed)).toBe(true);
+      expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ recoveryActionId: hold.id });
+    }
+    await db.update(heartbeatRuns).set(suppressed).where(eq(heartbeatRuns.id, suppressed.id));
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+
+    const [event] = await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: suppressed.id,
+      agentId: f.agentId, seq: 10, eventType: "adapter.invoke" }).returning();
+    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, suppressed)).toBe(true);
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ recoveryActionId: hold.id });
+    await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.id, event.id));
+    const [predecessorHold] = await db.insert(issueRecoveryActions).values({ companyId: f.companyId,
+      sourceIssueId: f.issueId, kind: "active_run_watchdog", cause: "legacy_execution_requires_reconciliation",
+      ownerType: "board", fingerprint: `legacy-execution:${first.id}`, status: "resolved", outcome: "blocked",
+      nextAction: "Reconcile", evidence: { runId: first.id, automaticRecovery: { replay: "blocked", actionOutcome: "unknown" } },
+    }).returning();
+    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, suppressed)).toBe(true);
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).not.toBeNull();
+    await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.id, predecessorHold.id));
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+  });
+
   it("persists the source identity while the second repair waits to dispatch", async () => {
     const f = await fixture();
     await f.createRecovery().reconcileLegacyContinuation(f.runId);
