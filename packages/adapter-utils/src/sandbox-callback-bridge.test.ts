@@ -1578,6 +1578,8 @@ describe("sandbox callback bridge", () => {
   it("permits the documented heartbeat surface and denies unrelated routes", () => {
     const allowed: Array<{ method: string; path: string }> = [
       { method: "POST", path: "/api/companies/co-1/agent-commentary" },
+      { method: "GET", path: "/api/companies/co-1/agent-commentary" },
+      { method: "GET", path: "/api/companies/co-1/agent-commentary/comment-1" },
       { method: "POST", path: "/runtime-tools/github/credentials" },
       { method: "GET", path: "/api/agents/me" },
       { method: "GET", path: "/api/agents/me/inbox-lite" },
@@ -1702,7 +1704,7 @@ describe("sandbox callback bridge", () => {
       { method: "GET", path: "/api/issues/issue-1/activity/extra" },
       { method: "GET", path: "/api/companies/co-1/activity" },
       { method: "GET", path: "/api/companies/co-1/audit/agent-actions" },
-      { method: "GET", path: "/api/companies/co-1/agent-commentary" },
+      { method: "GET", path: "/api/companies/co-1/agent-commentary/comment-1/extra" },
       { method: "POST", path: "/api/companies/co-1/agent-commentary/other" },
       { method: "POST", path: "/api/companies/co-1/email/inboxes" },
       { method: "POST", path: "/api/companies/co-1/email/connections" },
