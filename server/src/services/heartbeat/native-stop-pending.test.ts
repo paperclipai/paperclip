@@ -3,7 +3,12 @@ import { heartbeatRuns } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import { HttpError } from "../../errors.js";
-import { cancelNativeSession, NativeCancellationPendingRecoveryError } from "../native-runtime/index.js";
+import { cancelNativeSession, NativeCancellationPendingRecoveryError, resolveNativeCancellationStatus } from "../native-runtime/index.js";
+import {
+  NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE,
+  NativeRunnerOwnershipUnverifiedError,
+  nativeStoppedOwnerHoldRelease,
+} from "../native-runtime/native-runner-ownership.js";
 import { createHeartbeatRunControl } from "./run-control.js";
 import { callbacks, runControlPostgresSupport, setupRunControlDatabase } from "./__tests__/run-control-fixtures.js";
 
@@ -17,7 +22,7 @@ vi.mock("../native-runtime/index.js", async (importOriginal) => ({
   cancelNativeSession: vi.fn(),
 }));
 
-describe.skipIf(!runControlPostgresSupport.supported)("native Stop while the provider session is still starting", () => {
+describe.skipIf(!runControlPostgresSupport.supported)("native Stop outcomes", () => {
   let db: Db;
   const { fixture } = setupRunControlDatabase("paperclip-heartbeat-native-stop-pending", value => { db = value; });
 
@@ -79,5 +84,43 @@ describe.skipIf(!runControlPostgresSupport.supported)("native Stop while the pro
     vi.mocked(cancelNativeSession).mockRejectedValueOnce(failure);
     await expect(createHeartbeatRunControl(db, deps).cancelRunInternal(run.id)).rejects.toBe(failure);
     expect(deps.setRunStatusFromLive).not.toHaveBeenCalled();
+  });
+
+  async function heldNativeRun() {
+    const { company, agent } = await fixture();
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId: company.id, agentId: agent.id, status: "running", runtimeMode: "native", runtimeModeResolvedAt: new Date(),
+      errorCode: NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE, nativePhase: "terminal_failure",
+    }).returning();
+    return run;
+  }
+
+  it("persists a cancelled run and settles its agent once Stop releases a proven-dead owner hold", async () => {
+    const run = await heldNativeRun();
+    const deps = callbacks(db);
+    vi.mocked(cancelNativeSession).mockImplementationOnce(async () => {
+      await db.update(heartbeatRuns).set({
+        ...nativeStoppedOwnerHoldRelease(),
+        resultJson: { nativeCancellation: { schema: "paperclip.native-cancellation.v1", dispatchState: "acknowledged", dispatched: false } },
+      }).where(eq(heartbeatRuns.id, run.id));
+      return { dispatched: false, decision: resolveNativeCancellationStatus({ scope: "run", priorIssueStatus: "in_progress", agentId: run.agentId }),
+        decisionId: null, auditId: "native-cancellation-audit" };
+    });
+    const cancelled = await createHeartbeatRunControl(db, deps).cancelRunInternal(run.id, "Cancelled by a user");
+    expect(cancelled).toMatchObject({ id: run.id, status: "cancelled" });
+    const persisted = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)).then(rows => rows[0]);
+    expect(persisted).toMatchObject({ status: "cancelled", finishedAt: expect.any(Date) });
+    expect(persisted?.resultJson).toMatchObject({ nativeCancellation: { dispatchState: "acknowledged" } });
+    expect(deps.finalizeAgentStatus).toHaveBeenCalledWith(run.agentId, "cancelled", undefined, expect.any(Object));
+  });
+
+  it("leaves an unproven owner hold running and its agent unsettled", async () => {
+    const run = await heldNativeRun();
+    const deps = callbacks(db);
+    vi.mocked(cancelNativeSession).mockRejectedValueOnce(new NativeRunnerOwnershipUnverifiedError());
+    await expect(createHeartbeatRunControl(db, deps).cancelRunInternal(run.id, "Cancelled by a user")).rejects.toBeDefined();
+    const persisted = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)).then(rows => rows[0]);
+    expect(persisted).toMatchObject({ status: "running", errorCode: NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE });
+    expect(deps.finalizeAgentStatus).not.toHaveBeenCalled();
   });
 });
