@@ -53,6 +53,10 @@ describe("issueActiveRun", () => {
     expect(excludeSettledIssueRuns(offer, [lost], [], "active").liveRuns[0]?.execution).toBe(restored.execution);
     const queued = { ...offer, status: "queued", execution: { ...offer.execution!, phase: "queued" as const, lastConfirmedActivityAt: null } };
     expect(resolveIssueActiveRun(issue, lost, [queued])).toBe(lost);
+    const active = { ...lost, startedAt: new Date(at) };
+    expect(excludeSettledIssueRuns(active, [queued], []).liveRuns[0]).toMatchObject({
+      status: "running", startedAt: at, execution: lost.execution,
+    });
     const later = { ...offer, execution: { ...offer.execution!, lastConfirmedActivityAt: "2026-12-01T03:30:00.000Z" } };
     expect(resolveIssueActiveRun(issue, lost, [later])).toBe(later);
     const stopping = { ...lost, execution: { ...lost.execution!, cause: "duet_stopping" } };

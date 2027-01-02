@@ -26,8 +26,17 @@ export function excludeSettledIssueRuns(
   if (activeRun?.execution?.cause || activeRun?.execution?.manualPickup) {
     const index = runs.findIndex(run => preferActiveExecution(activeRun, run, fresher));
     if (index >= 0) {
+      const live = runs[index];
+      const promoted = live.status === "queued" && activeRun.status === "running";
       runs = runs.slice();
-      runs[index] = { ...runs[index], execution: activeRun.execution };
+      runs[index] = {
+        ...live,
+        ...(promoted && {
+          status: activeRun.status,
+          startedAt: activeRun.startedAt instanceof Date ? activeRun.startedAt.toISOString() : activeRun.startedAt,
+        }),
+        execution: activeRun.execution,
+      };
     }
   }
   if (!activeRun && !runs.length) return { activeRun, liveRuns: runs };
