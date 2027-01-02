@@ -104,6 +104,40 @@ describe("Google Antigravity setup admission", () => {
     expect(antigravityConnectionProbeFailure("company-1", rawOnly).checks[0].code).toBe("antigravity_admission_failed");
   });
 
+  it("names a missing native runner binary with an operator repair action instead of a generic admission failure", () => {
+    const error = new Error("paperclip_runner_binary_missing: build @paperclipai/paperclip-runner or set PAPERCLIP_RUNNER_BINARY");
+    const result = antigravityConnectionProbeFailure("company-1", error);
+    expect(result).toMatchObject({ adapterType: "paperclip_runner", status: "fail", checks: [{ code: "antigravity_runner_binary_missing", level: "error",
+      message: expect.stringContaining("native runner"), hint: expect.stringContaining("PAPERCLIP_RUNNER_BINARY") }] });
+    expect(mocks.warn).toHaveBeenCalledExactlyOnceWith({ companyId: "company-1", code: "antigravity_runner_binary_missing",
+      errorClass: "Error", commandCode: "unclassified", classification: "runner_binary_missing" },
+    "Antigravity runtime check could not find the Paperclip runner binary");
+  });
+
+  it("names a missing Google account or API key with a connect-or-key repair action", () => {
+    const error = new Error("Google Antigravity requires a selected managed Google account or Google API key.");
+    const result = antigravityConnectionProbeFailure("company-1", error);
+    expect(result).toMatchObject({ adapterType: "paperclip_runner", status: "fail", checks: [{ code: "antigravity_connection_missing", level: "error",
+      message: expect.stringContaining("Google account or API key"), hint: expect.stringContaining("GEMINI_API_KEY") }] });
+    expect(mocks.warn).toHaveBeenCalledExactlyOnceWith({ companyId: "company-1", code: "antigravity_connection_missing",
+      errorClass: "Error", commandCode: "unclassified", classification: "connection_missing" },
+    "Antigravity runtime check has no selected Google connection");
+    mocks.warn.mockClear();
+    const longer = new Error("Google Antigravity requires a selected managed Google account or Google API key. fixture-private-token");
+    expect(antigravityConnectionProbeFailure("company-1", longer).checks[0].code).toBe("antigravity_admission_failed");
+  });
+
+  it("matches the missing runner binary only as the leading code and never copies the rest of the message", () => {
+    const privateValue = "fixture-private-token /private/selected-google-home";
+    const embedded = new Error(`provider said paperclip_runner_binary_missing: ${privateValue}`);
+    const result = antigravityConnectionProbeFailure("company-1", embedded);
+    expect(result.checks[0].code).toBe("antigravity_admission_failed");
+    const leading = new Error(`paperclip_runner_binary_missing: ${privateValue}`);
+    const leadingResult = antigravityConnectionProbeFailure("company-1", leading);
+    expect(leadingResult.checks[0].code).toBe("antigravity_runner_binary_missing");
+    expect(JSON.stringify([result, leadingResult, mocks.warn.mock.calls])).not.toMatch(/fixture-private-token|\/private\/selected-google-home/);
+  });
+
   it("preserves physical cleanup ownership instead of converting its typed error into a connection result", () => {
     const retired = Promise.resolve();
     const error = new NativeEnvironmentProbeCleanupError(retired, new Error("fixture-private-token"), [new Error("fixture private path")]);
