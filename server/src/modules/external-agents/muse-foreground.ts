@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { isDeepStrictEqual } from "node:util";
 import {
   activityLog, agentWakeupRequests as wakes, agents, approvals, companyMemberships, heartbeatRuns,
   issueApprovals, issueComments, issues, issueThreadInteractions, mcpOauthGrants, principalPermissionGrants as grants,
@@ -10,6 +9,7 @@ import {
   type MusePickupReceipt, type MusePickupSelection,
 } from "@paperclipai/shared";
 import { and, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { z } from "zod";
 import { isCanonicalUuid } from "../../database-id-filter.js";
 import { conflict, forbidden, HttpError } from "../../errors.js";
 import { DEFERRED_WAKE_CONTEXT_KEY } from "../../lib/queued-comment-context.js";
@@ -119,7 +119,7 @@ async function readRun(db: Db, scope: Scope, runId: string) {
 
 type Verified = Awaited<ReturnType<typeof checkScope>>;
 
-async function originalChatMessage(db: Db, { issue, binding }: Verified, run: Run, wake: typeof wakes.$inferSelect, lock: boolean) {
+async function originalChatMessage(db: Db, { issue, binding, agent }: Verified, run: Run, wake: typeof wakes.$inferSelect, lock: boolean) {
   const { companyId, agentId, operatorId, grantId } = binding;
   const issueId = issue.id, commentId = wake.payload?.commentId;
   if (typeof commentId !== "string" || !isCanonicalUuid(commentId) || !grantId ||
@@ -129,13 +129,24 @@ async function originalChatMessage(db: Db, { issue, binding }: Verified, run: Ru
       run.runnerProfileJson?.externalChatRetry !== undefined || run.resultJson !== null ||
       wake.source !== "on_demand" || wake.triggerDetail !== "manual" || wake.reason !== "issue_commented" ||
       wake.idempotencyKey !== `conversation-comment:${commentId}`) throw unavailable();
-  const context = {
-    issueId, taskId: issueId, taskKey: issueId, commentId, wakeCommentId: commentId, wakeCommentIds: [commentId],
-    source: "issue.comment", wakeReason: "issue_commented", wakeSource: "on_demand", wakeTriggerDetail: "manual",
-  };
-  if (!isDeepStrictEqual(run.contextSnapshot, context) || !isDeepStrictEqual(wake.payload, {
-    issueId, commentId, interactionOrigin: { actorId: operatorId, actorType: "user" }, [DEFERRED_WAKE_CONTEXT_KEY]: context,
-  })) throw unavailable();
+  const chat = z.literal(issueId), comment = z.literal(commentId);
+  const original = z.strictObject({
+    issueId: chat, taskId: chat, taskKey: chat, commentId: comment, wakeCommentId: comment, wakeCommentIds: z.tuple([comment]),
+    source: z.literal("issue.comment"), wakeReason: z.literal("issue_commented"),
+    wakeSource: z.literal("on_demand"), wakeTriggerDetail: z.literal("manual"),
+  });
+  const trace = run.contextSnapshot?.debug !== undefined;
+  if (trace && !z.object({ providerTrace: z.literal("raw") }).safeParse(agent.runtimeConfig.debug).success) throw unavailable();
+  const snapshot = trace ? original.extend({
+    debug: z.strictObject({ providerTrace: z.literal("raw") }),
+    providerTraceRequestedBy: z.literal(`agent:${agentId}:debug-setting`),
+    providerTraceRequestSource: z.literal("agent_debug_setting"),
+  }) : original;
+  const payload = z.strictObject({
+    issueId: chat, commentId: comment, [DEFERRED_WAKE_CONTEXT_KEY]: original,
+    interactionOrigin: z.strictObject({ actorId: z.literal(operatorId), actorType: z.literal("user") }),
+  });
+  if (!snapshot.safeParse(run.contextSnapshot).success || !payload.safeParse(wake.payload).success) throw unavailable();
 
   const target = and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), eq(issueComments.id, commentId));
   if (lock) await db.select({ id: issueComments.id }).from(issueComments).where(target).for("update");
@@ -160,9 +171,9 @@ async function originalChatMessage(db: Db, { issue, binding }: Verified, run: Ru
         and ${wakes.id} <> ${wake.id} and ${wakes.status} in ('queued','deferred_issue_execution'))`,
       sql`not exists (select 1 from ${issueThreadInteractions} where ${issueThreadInteractions.companyId} = ${companyId}
         and ${issueThreadInteractions.issueId} = ${issueId} and ${issueThreadInteractions.status} = 'pending')`));
-  if (!message?.body.trim() || message.body.trimStart().startsWith("/")) throw unavailable();
+  if (!message?.body.trim()) throw unavailable();
   const digest = createHash("sha256").update(JSON.stringify([
-    commentId, message.body, message.clientRequestId, issue.conversationSessionGeneration, wake.id, grantId,
+    commentId, message.body, message.clientRequestId, issue.conversationSessionGeneration, wake.id, grantId, trace,
   ])).digest("hex");
   return { expectedChat: { commentId, digest }, chatMessage: message.body };
 }
@@ -202,22 +213,21 @@ async function checkWaiting(db: Db, verified: Verified, run: Run, lock = false) 
       await issueTreeControlService(db).getActivePauseHoldGate(companyId, issueId) ||
       await createHeartbeatTimerPolicy(db).getHeartbeatDailyCapBlock(agent, parseHeartbeatPolicy(agent), { excludeRunId: run.id }) ||
       await budgetServiceInTransaction(db).getInvocationBlock(companyId, agentId, { issueId, projectId: issue.projectId })) throw unavailable();
-  return {
-    wakeId: wake.id,
-    chatMessage: chat?.chatMessage,
-    selection: {
-      ...(chat && { expectedChat: chat.expectedChat }),
-      issueId, runId: run.id, bindingId: binding.id, generation: binding.generation, expectedRevision: binding.revision,
-      expectedIssueUpdatedAt: issue.updatedAt.toISOString(), expectedRunUpdatedAt: run.updatedAt.toISOString(),
-    },
+  const selection = {
+    issueId, runId: run.id, bindingId: binding.id, generation: binding.generation, expectedRevision: binding.revision,
+    expectedIssueUpdatedAt: issue.updatedAt.toISOString(), expectedRunUpdatedAt: run.updatedAt.toISOString(),
   };
+  return chat ? {
+    wakeId: wake.id, chatMessage: chat.chatMessage,
+    selection: { ...selection, kind: "message" as const, expectedChat: chat.expectedChat },
+  } : { wakeId: wake.id, selection };
 }
 
 export async function musePickupEligibility(db: Db, scope: Scope, resource: string, target: Target): Promise<MusePickupEligibility> {
   try {
     const verified = await checkScope(db, scope, resource, target.issueId);
-    const { selection, chatMessage } = await checkWaiting(db, verified, await readRun(db, scope, target.runId));
-    return { selection, taskTitle: verified.issue.title, taskIdentifier: verified.issue.identifier, ...(chatMessage && { chatMessage }) };
+    const { wakeId: _wakeId, ...preview } = await checkWaiting(db, verified, await readRun(db, scope, target.runId));
+    return { ...preview, taskTitle: verified.issue.title, taskIdentifier: verified.issue.identifier };
   } catch (error) {
     if (error instanceof HttpError && [403, 409].includes(error.status)) return { selection: null };
     throw error;
@@ -247,7 +257,7 @@ export async function requestMusePickup(db: Db, scope: Scope, resource: string, 
   const verify = async () => {
     const verified = await checkScope(db, scope, resource, issueId);
     if (verified.binding.id !== input.bindingId || verified.binding.generation !== input.generation ||
-        verified.chat !== !!input.expectedChat) throw unavailable();
+        verified.chat !== (input.kind === "message")) throw unavailable();
     return verified;
   };
   const verified = await verify();

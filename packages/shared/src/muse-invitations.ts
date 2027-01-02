@@ -44,20 +44,32 @@ export interface MuseVerifyInput { bindingId: string; generation: number; expect
 export interface MuseRevokeInput extends MuseVerifyInput {}
 
 export const musePickupTargetSchema = z.object({ issueId: z.uuid(), runId: z.uuid() }).strict();
-export const musePickupSchema = musePickupTargetSchema.extend({
+const taskPickup = musePickupTargetSchema.extend({
   bindingId: z.uuid(),
   generation: z.number().int().positive(),
   expectedRevision: z.number().int().positive(),
   expectedIssueUpdatedAt: z.iso.datetime(),
   expectedRunUpdatedAt: z.iso.datetime(),
-  expectedChat: z.object({ commentId: z.uuid(), digest: z.string().regex(/^[0-9a-f]{64}$/) }).strict().optional(),
   confirm: z.literal(true),
 });
-export type MusePickupInput = z.infer<typeof musePickupSchema>;
-export type MusePickupSelection = Omit<MusePickupInput, "confirm">;
+const messagePickup = taskPickup.extend({
+  kind: z.literal("message"),
+  expectedChat: z.object({ commentId: z.uuid(), digest: z.string().regex(/^[0-9a-f]{64}$/) }).strict(),
+});
+const taskSelection = taskPickup.omit({ confirm: true });
+const messageSelection = messagePickup.omit({ confirm: true });
+export const musePickupSelectionSchema = z.union([taskSelection, messageSelection]);
+export const musePickupSchema = z.union([taskPickup, messagePickup]);
+type TaskSelection = z.infer<typeof taskSelection> & { kind?: never; expectedChat?: never };
+type MessageSelection = z.infer<typeof messageSelection>;
+export type MusePickupSelection = TaskSelection | MessageSelection;
+export type MusePickupInput = MusePickupSelection & { confirm: true };
 export type MusePickupEligibility =
   | { selection: null }
-  | { selection: MusePickupSelection; taskTitle: string; taskIdentifier: string | null; chatMessage?: string };
+  | ({ taskTitle: string; taskIdentifier: string | null } & (
+    | { selection: TaskSelection; chatMessage?: never }
+    | { selection: MessageSelection; chatMessage: string }
+  ));
 export type MusePickupReceipt = { runId: string; status: "submitted" };
 
 /** Muse may copy a registered wrapper to a numbered sibling. Match the client's exact filename rules. */

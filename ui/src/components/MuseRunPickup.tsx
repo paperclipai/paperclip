@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { Agent, MusePickupEligibility } from "@paperclipai/shared";
+import { musePickupSelectionSchema, type Agent, type MusePickupEligibility } from "@paperclipai/shared";
 import { ApiError } from "@/api/api-error";
 import { useAccountIdentity } from "@/api/companies-query";
 import { museInvitationsApi } from "@/api/museInvitations";
@@ -90,11 +90,17 @@ function PickupAction({
       onRetry={view.retry} retrying={view.isFetching} />;
   }
   const target = eligibility.data;
-  if (view.kind !== "ready" || !eligibility.isFetchedAfterMount || !target || !("taskTitle" in target) ||
-      target.selection.runId !== runId || target.selection.issueId !== issueId) return null;
-  if (conversationMode
-    ? !target.selection.expectedChat || !target.chatMessage
-    : target.selection.expectedChat !== undefined || target.chatMessage !== undefined) return null;
+  if (view.kind !== "ready" || !eligibility.isFetchedAfterMount || !target || typeof target !== "object" ||
+      !("taskTitle" in target) || typeof target.taskTitle !== "string" ||
+      (target.taskIdentifier !== null && typeof target.taskIdentifier !== "string")) return null;
+  const selection = musePickupSelectionSchema.safeParse(target.selection);
+  if (!selection.success || selection.data.runId !== runId || selection.data.issueId !== issueId) return null;
+  const chatMessage = "chatMessage" in target ? target.chatMessage : undefined;
+  if ("kind" in selection.data && selection.data.kind === "message") {
+    if (!conversationMode || typeof chatMessage !== "string" || !chatMessage) return null;
+  } else if (conversationMode || chatMessage !== undefined) {
+    return null;
+  }
   const unit = conversationMode ? "message" : "task";
 
   return <Dialog open={review === target} onOpenChange={open => setReview(open ? target : null)}>
@@ -112,7 +118,7 @@ function PickupAction({
         </DialogDescription>
       </DialogHeader>
       {conversationMode && <blockquote className={`whitespace-pre-wrap wrap-anywhere rounded-md bg-muted p-3 text-sm ${ANALYTICS_MASK_CLASS}`}>
-        {target.chatMessage}
+        {chatMessage}
       </blockquote>}
       <p className="text-sm">
         Muse still needs to review the offer and decide whether to accept. Once it’s ready, check Muse’s main chat for a request or safety notice.
@@ -125,7 +131,7 @@ function PickupAction({
           if (submitted.current || review !== target || view.isFetching) return;
           submitted.current = true;
           setReview(null);
-          offer.mutate({ selection: target.selection, taskIdentifier: target.taskIdentifier });
+          offer.mutate({ selection: selection.data, taskIdentifier: target.taskIdentifier });
         }}>Offer {unit}</Button>
       </DialogFooter>
     </DialogContent>

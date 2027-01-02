@@ -34,6 +34,7 @@ import type {
   IssueDocument,
   IssueQueuedCommentQueue,
   IssueThreadInteraction,
+  MusePickupEligibility,
   TaskBrowser,
 } from "@paperclipai/shared";
 import { heartbeatsApi } from "@/api/heartbeats";
@@ -2849,11 +2850,14 @@ describe("TaskChatThread runtime transcript selection", () => {
   });
 
   describe("Muse supervised pickup", () => {
+    const reviewCommentId = "10000000-0000-4000-8000-000000000004";
+
     function setup() {
       const session = vi.spyOn(companiesQuery, "useAccountIdentity").mockReturnValue({
         userId: "operator", current: true, settled: true, failed: false, updatedAt: 1, bootstrap: undefined,
       });
-      const run = { ...nativeRunningRun(), status: "queued", startedAt: null, issueId: "task", adapterType: "",
+      const run = { ...nativeRunningRun(), id: "10000000-0000-4000-8000-000000000001", status: "queued",
+        startedAt: null, issueId: "10000000-0000-4000-8000-000000000002", adapterType: "",
         invocationSource: "assignment", runtimeMode: "legacy" as const };
       const agent: Agent = { ...museRunnerAgent(run.agentId), status: "idle" };
       const execution: ExecutionProjection = {
@@ -2864,7 +2868,7 @@ describe("TaskChatThread runtime transcript selection", () => {
       const props = { comments: [], onAdd: vi.fn(), onCancelRun: vi.fn(), issueStatus: "todo", currentUserId: "operator",
         issueId: run.issueId, companyId: agent.companyId, issueAssigneeAgentId: agent.id, conversationMode: false,
         agentMap: new Map([[agent.id, agent]]), activeRun: { ...run, execution } };
-      const selection = { issueId: run.issueId, runId: run.id, bindingId: "private-binding", generation: 1,
+      const selection = { issueId: run.issueId, runId: run.id, bindingId: "10000000-0000-4000-8000-000000000003", generation: 1,
         expectedRevision: 3, expectedIssueUpdatedAt: run.createdAt, expectedRunUpdatedAt: run.createdAt };
       const read = vi.spyOn(museInvitationsApi, "pickupEligibility").mockResolvedValue({
         selection, taskIdentifier: "PC-1", taskTitle: "Review monthly totals",
@@ -2950,7 +2954,7 @@ describe("TaskChatThread runtime transcript selection", () => {
     it("reviews and offers exactly the original queued Muse chat message", async () => {
       const { props, agent, selection, read, send, button } = setup();
       const chatMessage = "Check the original totals.\n\nKeep <b>this</b> as plain text.";
-      const chatSelection = { ...selection, expectedChat: { commentId: "original-message", digest: "a".repeat(64) } };
+      const chatSelection = { ...selection, kind: "message" as const, expectedChat: { commentId: reviewCommentId, digest: "a".repeat(64) } };
       const target = { taskTitle: "Client chat", taskIdentifier: "PC-1", selection: chatSelection, chatMessage };
       read.mockResolvedValue(target);
       const { issueId: _omittedIssueId, ...projectedRun } = props.activeRun;
@@ -2988,23 +2992,27 @@ describe("TaskChatThread runtime transcript selection", () => {
       expect(container.textContent).not.toContain("pickup --brief");
     });
 
-    it.each(["task receipt", "missing review text", "missing association", "other run", "other issue"] as const)(
-      "does not offer a queued Muse chat with %s",
+    it.each(["task receipt", "missing review text", "non-text review", "missing association", "missing kind", "unknown kind",
+      "nested chat text", "other run", "other issue", "message on a task"] as const)(
+      "does not offer a queued Muse run with %s",
       async (scope) => {
         const { props, selection, read, button, send } = setup();
-        const expectedChat = { commentId: "original-message", digest: "a".repeat(64) };
+        const expectedChat = { commentId: reviewCommentId, digest: "a".repeat(64) };
         const target = {
           taskTitle: "Client chat", taskIdentifier: "PC-1",
           selection: {
             ...selection,
+            ...(scope === "missing kind" || scope === "task receipt" ? {} : { kind: scope === "unknown kind" ? "chat" : "message" }),
             expectedChat: scope === "missing association" || scope === "task receipt" ? undefined : expectedChat,
-            runId: scope === "other run" ? "other" : selection.runId,
-            issueId: scope === "other issue" ? "other" : selection.issueId,
+            ...(scope === "nested chat text" ? { chatMessage: "Private text" } : {}),
+            runId: scope === "other run" ? "10000000-0000-4000-8000-000000000005" : selection.runId,
+            issueId: scope === "other issue" ? "10000000-0000-4000-8000-000000000006" : selection.issueId,
           },
-          chatMessage: scope === "missing review text" || scope === "task receipt" ? undefined : "Original message",
+          chatMessage: scope === "missing review text" || scope === "task receipt" ? undefined
+            : scope === "non-text review" ? { body: "Original message" } : "Original message",
         };
-        read.mockResolvedValue(target);
-        renderThread({ ...props, conversationMode: true });
+        read.mockResolvedValue(JSON.parse(JSON.stringify(target)) as MusePickupEligibility);
+        renderThread({ ...props, conversationMode: scope !== "message on a task" });
         await vi.waitFor(() => {
           expect(read).toHaveBeenCalledOnce();
           expect(queryClient.isFetching({ queryKey: ["muse-run-pickup"] })).toBe(0);
@@ -3020,7 +3028,7 @@ describe("TaskChatThread runtime transcript selection", () => {
       const chat = { ...props, conversationMode: true };
       const target = {
         taskTitle: "Client chat", taskIdentifier: "PC-1", chatMessage: "Original private text",
-        selection: { ...selection, expectedChat: { commentId: "original-message", digest: "a".repeat(64) } },
+        selection: { ...selection, kind: "message" as const, expectedChat: { commentId: reviewCommentId, digest: "a".repeat(64) } },
       };
       read.mockResolvedValue(target);
       renderThread(chat);

@@ -5,7 +5,7 @@ import {
   companies, companyMemberships, costEvents, externalAgentHolds, heartbeatRuns, issueApprovals, issueAttachments,
   issueComments, issueRelations, issues, mcpOauthGrants, museAgentBindings as bindings, principalPermissionGrants, projects, type Db,
 } from "@paperclipai/db";
-import { MUSE_RESOURCE_PATH, MUSE_TASK_ACCESS_CLIENT_VERSION, musePickupSchema } from "@paperclipai/shared";
+import { MUSE_RESOURCE_PATH, MUSE_TASK_ACCESS_CLIENT_VERSION, musePickupSchema, type MusePickupInput } from "@paperclipai/shared";
 import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
@@ -142,9 +142,12 @@ export function registerMusePickupCases(oauth: () => Promise<ReadyOAuth>, origin
     });
   }
 
-  async function chatFixture() {
+  async function chatFixture({ rawTrace = false, body = "What was the last decision?" } = {}) {
     const context = await setup(686_000);
     const { db, operatorId, companyId, agentId, scope, resume } = context;
+    if (rawTrace) {
+      await db.update(agents).set({ runtimeConfig: { debug: { providerTrace: "raw" } } }).where(eq(agents.id, agentId));
+    }
     const sessionId = randomUUID();
     const access = await boardAuthService(db).resolveBoardAccess(operatorId);
     const app = express();
@@ -159,7 +162,6 @@ export function registerMusePickupCases(oauth: () => Promise<ReadyOAuth>, origin
     app.use(errorHandler);
     const chat = await request(app).post(`/companies/${companyId}/chats/${agentId}`).send({}).expect(200);
     const issueId: string = chat.body.id;
-    const body = "What was the last decision?";
     const message = await request(app).post(`/issues/${issueId}/comments`).send({ body, clientRequestId: randomUUID() }).expect(201);
     const commentId: string = message.body.id;
     const run = await vi.waitFor(async () => {
@@ -173,8 +175,9 @@ export function registerMusePickupCases(oauth: () => Promise<ReadyOAuth>, origin
     const { body: preview } = await eligibility().expect("Cache-Control", "no-store").expect(200);
     expect(preview.chatMessage).toBe(body);
     const input = musePickupSchema.parse({ ...preview.selection, confirm: true });
-    expect(input.expectedChat?.commentId).toBe(commentId);
-    const submit = (selection = input, dispatch: Dispatch = resume) =>
+    if (!("kind" in input)) throw new Error("Expected a chat selection");
+    expect(input.expectedChat.commentId).toBe(commentId);
+    const submit = (selection: MusePickupInput = input, dispatch: Dispatch = resume) =>
       requestMusePickup(db, scope, resource, selection, { resumeQueuedRunsForAgent: dispatch });
     const receipts = () => db.select().from(activityLog).where(and(
       eq(activityLog.companyId, companyId), eq(activityLog.runId, runId), eq(activityLog.action, "muse.run_pickup"),
@@ -188,7 +191,10 @@ export function registerMusePickupCases(oauth: () => Promise<ReadyOAuth>, origin
       const f = await chatFixture();
       const { db, companyId, runId, input } = f;
       const changed = { ...input, expectedChat: { commentId: f.commentId, digest: "0".repeat(64) } };
-      await expect(f.submit({ ...input, expectedChat: undefined })).rejects.toMatchObject({ status: 409 });
+      const { kind, expectedChat, ...task } = input;
+      expect(musePickupSchema.safeParse({ ...task, kind }).success).toBe(false);
+      expect(musePickupSchema.safeParse({ ...task, expectedChat }).success).toBe(false);
+      await expect(f.submit(task)).rejects.toMatchObject({ status: 409 });
       await expect(f.submit(changed)).rejects.toMatchObject({ status: 409 });
       await f.queue.startNextQueuedRunForAgent(f.agentId);
       expect(f.execute).not.toHaveBeenCalled();
@@ -209,6 +215,38 @@ export function registerMusePickupCases(oauth: () => Promise<ReadyOAuth>, origin
       await changeAccess(f, "grant");
       await expect(f.submit()).rejects.toMatchObject({ status: expect.toBeOneOf([403, 409]) });
       expect(f.execute).toHaveBeenCalledTimes(1);
+    });
+
+    it("offers an ordinary path at the start of a message while refusing a reset", async () => {
+      const f = await chatFixture({ body: "/etc/hosts has the wrong entry" });
+      await expect(f.submit(f.input, async (...args) => {
+        await f.db.update(issueComments).set({ body: "  /new\n" }).where(eq(issueComments.id, f.commentId));
+        return f.resume(...args);
+      })).rejects.toMatchObject({ status: 409 });
+      await f.eligibility().expect(200, { selection: null });
+      expect(f.execute).not.toHaveBeenCalled();
+    });
+
+    it("accepts the queue's configured raw trace without admitting a different delivery mode", async () => {
+      const f = await chatFixture({ rawTrace: true });
+      const { db, runId, agentId } = f;
+      const [stored] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(stored.contextSnapshot).toMatchObject({ debug: { providerTrace: "raw" },
+        providerTraceRequestedBy: `agent:${agentId}:debug-setting`, providerTraceRequestSource: "agent_debug_setting" });
+      for (const extra of [{ freshSession: true }, { resumeFromRunId: randomUUID() }, { wakeCommentIds: [f.commentId, randomUUID()] },
+        { providerTraceRequestedBy: "another agent" }, { interactionResolution: { id: randomUUID() } }]) {
+        await db.update(heartbeatRuns).set({ contextSnapshot: { ...stored.contextSnapshot, ...extra } }).where(eq(heartbeatRuns.id, runId));
+        await f.eligibility().expect(200, { selection: null });
+      }
+      await db.update(heartbeatRuns).set({ contextSnapshot: stored.contextSnapshot }).where(eq(heartbeatRuns.id, runId));
+      await expect(f.submit(f.input, async (...args) => {
+        await db.update(agents).set({ runtimeConfig: {} }).where(eq(agents.id, agentId));
+        return f.resume(...args);
+      })).rejects.toMatchObject({ status: 409 });
+      expect(f.execute).not.toHaveBeenCalled();
+      await db.update(agents).set({ runtimeConfig: { debug: { providerTrace: "raw" } } }).where(eq(agents.id, agentId));
+      await expect(f.submit()).resolves.toEqual({ runId, status: "submitted" });
+      expect(f.execute).toHaveBeenCalledExactlyOnceWith(runId);
     });
 
     it.each(["approval", "role", "grant", "configuration permission", "v10", "Stop", "startup fence", "uncertain worker", "edited", "changed text", "other author",

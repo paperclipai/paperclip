@@ -1554,7 +1554,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       run.contextSnapshot?.issueId !== selected.issueId || run.updatedAt.toISOString() !== selected.expectedRunUpdatedAt ||
       !prefetched?.agent || !selectedRunMatchesAgent(prefetched.agent, selected) ||
       readNativeReviewAssignmentContext(run.contextSnapshot) ||
-      (selected.expectedChat
+      (selected.kind === "message"
         ? run.invocationSource !== "on_demand" || run.contextSnapshot.wakeReason !== "issue_commented" ||
           run.contextSnapshot.wakeCommentId !== selected.expectedChat.commentId
         : run.invocationSource !== "assignment" || run.contextSnapshot.wakeReason !== "issue_assigned")
@@ -1650,7 +1650,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       prefetchedIssueContextResult,
       unattendedWorkResult,
     ] = await Promise.allSettled([
-      recheckQueuedRunInteractions(db, run, selected?.expectedChat
+      recheckQueuedRunInteractions(db, run, selected?.kind === "message"
         ? { preserveCommentId: selected.expectedChat.commentId } : selected ? "preserve_assignment" : "settle"),
       prefetchedAgent ? Promise.resolve(prefetchedAgent) : getAgent(run.agentId),
       !run.startedAt ? slackMentionAllowsRunStart(db, run) : Promise.resolve(true),
@@ -2347,7 +2347,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
     const nativeReviewContext = readNativeReviewAssignmentContext(context);
     const queuedCommentIds = queuedCommentIdsFromRunContext(context);
-    if (selected && (nativeReviewContext || !run.wakeupRequestId || (selected.expectedChat
+    if (selected && (nativeReviewContext || !run.wakeupRequestId || (selected.kind === "message"
       ? queuedCommentIds.length !== 1 || queuedCommentIds[0] !== selected.expectedChat.commentId
       : queuedCommentIds.length !== 0))) return null;
     if (resetOnly && (nativeReviewContext || !issueId || !run.wakeupRequestId || queuedCommentIds.length !== 1)) return null;
@@ -2367,7 +2367,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (!selected) return true;
       const permission = await authorizeSelectedClaim(claimDb, lockedRun, selected);
       if (!permission || !publications || responsibleUserId !== selected.operatorId ||
-          !await canClaimLockedSelection(claimDb, lockedRun, selected.expectedChat ? "on_demand" : "assignment")) {
+          !await canClaimLockedSelection(claimDb, lockedRun, selected.kind === "message" ? "on_demand" : "assignment")) {
         throw new StaleClaimRollback();
       }
       const accounting = budgetServiceInTransaction(claimDb, publications, { evaluate: true });
@@ -2467,7 +2467,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 return { kind: "stale" as const, run: null };
               }
 
-              if (selected && (!issueClaim.ownsIssue || !selected.expectedChat || lockedRun.invocationSource !== "on_demand" ||
+              if (selected && (!issueClaim.ownsIssue || selected.kind !== "message" || lockedRun.invocationSource !== "on_demand" ||
                   authoritativeIds.length !== 1 || authoritativeIds[0] !== selected.expectedChat.commentId ||
                   lockedRun.runnerProfileJson?.externalChatRetry !== undefined ||
                   !commentRows.some(row => row.id === authoritativeIds[0] && !row.deletedAt))) throw new StaleClaimRollback();
