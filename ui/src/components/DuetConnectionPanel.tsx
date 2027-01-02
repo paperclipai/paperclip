@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { DotPairing, DuetConnection } from "@paperclipai/shared";
 import { useAccountIdentity } from "@/api/companies-query";
@@ -48,14 +48,16 @@ export function DuetRunnerConnection({ companyId, agentId }: { companyId?: strin
 
 function DuetSettings({ companyId, agentId }: { companyId: string; agentId: string }) {
   const account = useAccountIdentity();
-  if (account.failed) return <p role="alert">Refresh to confirm your Paperclip account.</p>;
-  if (!account.current) return <p role="status">Checking your account…</p>;
-  return <DuetConnectionPanel key={`${companyId}:${agentId}:${account.userId}`} companyId={companyId} agentId={agentId} userId={account.userId} />;
+  const checking = account.failed ? <p role="alert">Refresh to confirm your Paperclip account.</p>
+    : !account.current && <p role="status">Checking your account…</p>;
+  return <DuetConnectionPanel key={`${companyId}:${agentId}:${account.userId}`} companyId={companyId} agentId={agentId}
+    userId={account.userId} checking={checking} />;
 }
 
-/** The invite and Runtime settings share the same binding and lifecycle checks. */
-export function DuetConnectionPanel({ companyId, agentId, userId, invite }: {
-  companyId: string; agentId: string; userId: string | null; invite?: Invite;
+/** The invite and Runtime settings share the same binding and lifecycle checks.
+ * While `checking` the account, hide the connection and make no requests, but keep the local code. */
+export function DuetConnectionPanel({ companyId, agentId, userId, checking, invite }: {
+  companyId: string; agentId: string; userId: string | null; checking: ReactNode; invite?: Invite;
 }) {
   const cache = useQueryClient();
   const [pairing, setPairing] = useState<DotPairing | null>(null);
@@ -65,6 +67,7 @@ export function DuetConnectionPanel({ companyId, agentId, userId, invite }: {
   const state = useQuery({
     queryKey: key,
     queryFn: ({ signal }) => duetInvitationsApi.connection(companyId, agentId, signal),
+    enabled: !checking,
     staleTime: 0,
     refetchIntervalInBackground: false,
     refetchInterval: query => {
@@ -75,7 +78,7 @@ export function DuetConnectionPanel({ companyId, agentId, userId, invite }: {
       return data.binding.connected || pairingView(data, userId, pairing).currentCode ? 2500 : false;
     },
   });
-  const data = state.isFetchedAfterMount && state.isSuccess ? state.data : undefined;
+  const data = !checking && state.isFetchedAfterMount && state.isSuccess ? state.data : undefined;
   const binding = data?.binding;
   const blockedLifecycle = connectionLifecycleBlock(data);
   const ready = !!data && isReady(data);
@@ -127,8 +130,8 @@ export function DuetConnectionPanel({ companyId, agentId, userId, invite }: {
     return () => window.clearTimeout(timer);
   }, [pending, expiresAt, localCode, refetch]);
   useEffect(() => {
-    if (data && !busy && !localCode) setPairing(null);
-  }, [data, busy, localCode]);
+    if (data && !state.isFetching && !busy && !localCode) setPairing(null);
+  }, [data, state.isFetching, busy, localCode]);
   const wasWaiting = useRef(!!invite);
   useEffect(() => {
     if (ready && wasWaiting.current) {
@@ -138,6 +141,7 @@ export function DuetConnectionPanel({ companyId, agentId, userId, invite }: {
     if (data) wasWaiting.current = !ready;
   }, [ready, cache, companyId, agentId, data]);
 
+  if (checking) return checking;
   const error = state.error ?? revoke.error ?? (!binding?.connected && pair.error);
   const pendingApproval = data?.agentStatus === "pending_approval";
   const approvalId = pendingApproval && invite?.approvalId;
