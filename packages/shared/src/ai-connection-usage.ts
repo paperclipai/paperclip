@@ -55,7 +55,7 @@ export function supportsAiConnectionUsage(
   routing?: Pick<AiProviderRouting, "kind">,
 ): boolean {
   if (method === "subscription") {
-    return !routing && (provider === "openai" || provider === "anthropic" || provider === "xai");
+    return !routing && (provider === "openai" || provider === "anthropic" || provider === "xai" || provider === "google");
   }
   return provider === "openrouter" || routing?.kind === "boundless";
 }

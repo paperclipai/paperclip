@@ -128,4 +128,84 @@ describe("AiConnectionUsagePanel", () => {
     expect(container.textContent).toContain("Unavailable for this sign-in method.");
     expect(container.querySelector("button")).toBeNull();
   });
+
+  it("renders Antigravity percentage and absolute remaining amounts without percent-unit mislabeling", async () => {
+    const googleAccount: AiManagedConnectionSummary = {
+      id: "conn-google",
+      grantId: "grant-google",
+      companyId: "company-1",
+      provider: "google",
+      method: "subscription",
+      name: "Google Antigravity",
+      ownership: "shared",
+      isDefault: false,
+      status: "connected",
+      usageProbeSupported: true,
+    };
+
+    probeUsageMock.mockResolvedValue({
+      connectionId: "conn-google",
+      grantId: "grant-google",
+      provider: "google",
+      method: "subscription",
+      checkedAt: "2026-12-23T12:00:00.000Z",
+      status: "ok",
+      source: "antigravity_cli_usage",
+      planType: "ai_pro",
+      limits: [
+        {
+          id: "other-daily",
+          label: "Other Models · daily",
+          scope: "Other Models",
+          windowDurationSeconds: 86400,
+          usedPercent: 13.7,
+          remainingPercent: 86.3,
+          used: null,
+          limit: null,
+          remaining: 0,
+          unit: null,
+          resetsAt: null,
+          resetInterval: "daily",
+          limitReached: false,
+          allowed: null,
+        },
+        {
+          id: "gemini-weekly",
+          label: "Gemini Models · Weekly Limit Remaining",
+          scope: "Gemini Models",
+          windowDurationSeconds: 604800,
+          usedPercent: 64,
+          remainingPercent: 36,
+          used: null,
+          limit: null,
+          remaining: null,
+          unit: "percent",
+          resetsAt: null,
+          resetInterval: "weekly",
+          limitReached: false,
+          allowed: null,
+        },
+      ],
+      overage: null,
+    });
+
+    const container = render(<AiConnectionUsagePanel account={googleAccount} />);
+    const button = Array.from(container.querySelectorAll("button")).find((el) =>
+      el.textContent?.includes("Check usage"),
+    );
+    expect(button).toBeTruthy();
+
+    act(() => {
+      button!.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(probeUsageMock).toHaveBeenCalledWith("company-1", "conn-google", "grant-google");
+      expect(container.textContent).toContain("13.7% used");
+      expect(container.textContent).toContain("0 left");
+      expect(container.textContent).toContain("64% used");
+    });
+    expect(container.textContent).not.toContain("0 percent left");
+    expect(container.textContent).not.toContain("percent left");
+  });
 });

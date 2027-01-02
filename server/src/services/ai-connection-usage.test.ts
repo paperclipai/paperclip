@@ -340,4 +340,30 @@ describe("connection usage probes", () => {
     const request = vi.fn<typeof fetch>().mockResolvedValue(new Response(" ".repeat(256 * 1024 + 1)));
     expect(await probeAiConnectionUsage({ provider: "anthropic", method: "subscription" }, "token", { request })).toMatchObject({ status: "error", errorCode: "invalid_response" });
   });
+  it("delegates Google subscription usage checks to the Antigravity quota runner", async () => {
+    const request = fixture({});
+    const antigravityUsage = vi.fn().mockResolvedValue({
+      status: "SUCCESS",
+      command: {
+        name: "usage",
+        data: {
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [
+                { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 0.75, reset_time: "2026-12-12T16:38:21Z" },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    const result = await probeAiConnectionUsage({ provider: "google", method: "subscription" }, "cred", { request, antigravityUsage });
+    expect(result.status).toBe("ok");
+    expect(result.source).toBe("antigravity_cli_usage");
+    expect(result.limits).toHaveLength(1);
+    expect(result.limits[0]).toMatchObject({ id: "gemini-5h", usedPercent: 25, remainingPercent: 75, windowDurationSeconds: 18000, limitReached: false });
+    expect(request).not.toHaveBeenCalled();
+    expect(antigravityUsage).toHaveBeenCalledWith("cred");
+  });
 });
