@@ -202,7 +202,7 @@ function inspectLivePlanMetadata(
   for (const ref of refs) {
     for (const docsKey of [
       queryKeys.issues.documents(ref),
-      [...queryKeys.issues.documents(ref), "list"],
+      queryKeys.issues.documentList(ref),
     ]) {
       const live = readLiveState<readonly Pick<IssueDocumentSummary, "key">[]>(
         queryClient,
@@ -267,7 +267,7 @@ function hasFetchingIssueMetadata(
       isFetching(queryKeys.issues.detail(ref)) ||
       isFetching([...queryKeys.issues.detail(ref), "core"]) ||
       isFetching(queryKeys.issues.documents(ref)) ||
-      isFetching([...queryKeys.issues.documents(ref), "list"])
+      isFetching(queryKeys.issues.documentList(ref))
     ) {
       return true;
     }
