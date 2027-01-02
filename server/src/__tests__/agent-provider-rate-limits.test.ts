@@ -111,6 +111,20 @@ describePostgres("agent provider rate limits", () => {
     expect((await stored(binding.agentId))?.windows[0]?.usedPercent).toBe(78);
   });
 
+  it("drops the prior percentage when a rolling window reports a later reset", async () => {
+    const binding = await seed();
+    await recordAgentProviderRateLimits(db, binding, notice(snapshot({
+      observedAt: "2026-11-05T15:00:00.000Z", windows: [weekly(41)],
+    })));
+    await recordAgentProviderRateLimits(db, binding, notice(snapshot({
+      observedAt: "2026-11-09T09:05:00.000Z",
+      windows: [{ ...weekly(41), usedPercent: null, resetsAt: "2026-11-16T09:00:00.000Z" }],
+    })));
+    expect((await stored(binding.agentId))?.windows[0]).toMatchObject({
+      usedPercent: null, resetsAt: "2026-11-16T09:00:00.000Z",
+    });
+  });
+
   it("does not write for another company's agent or for unrelated notices", async () => {
     const binding = await seed();
     const other = await seed();

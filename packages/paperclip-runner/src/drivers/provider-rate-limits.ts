@@ -82,9 +82,13 @@ export function mergeRateLimitSnapshot(
   const windows = new Map(previous.windows.map((window) => [window.id, window]));
   for (const window of next.windows) {
     const prior = windows.get(window.id);
+    const resetMoved = prior !== undefined
+      && window.resetsAt !== null
+      && prior.resetsAt !== null
+      && Date.parse(window.resetsAt) > Date.parse(prior.resetsAt);
     windows.set(window.id, prior ? {
       ...window,
-      usedPercent: window.usedPercent ?? prior.usedPercent,
+      usedPercent: window.usedPercent ?? (resetMoved ? null : prior.usedPercent),
       resetsAt: window.resetsAt ?? prior.resetsAt,
       windowMinutes: window.windowMinutes ?? prior.windowMinutes,
       status: window.status ?? prior.status,

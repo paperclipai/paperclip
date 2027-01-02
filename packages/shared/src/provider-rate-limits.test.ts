@@ -86,4 +86,29 @@ describe("provider rate limits", () => {
     expect(mergeProviderRateLimitSnapshots(base, next).windows.map((w) => w.usedPercent)).toEqual([90, 41]);
     expect(mergeProviderRateLimitSnapshots(next, base)).toBe(next);
   });
+
+  it("drops an inherited percentage when the window reset moves later", () => {
+    const rolled: ProviderRateLimitSnapshot = {
+      ...base,
+      windows: [
+        base.windows[0]!,
+        { ...base.windows[1]!, usedPercent: null, resetsAt: "2026-11-16T09:00:00.000Z" },
+      ],
+      observedAt: "2026-11-09T09:01:00.000Z",
+    };
+    const merged = mergeProviderRateLimitSnapshots(base, rolled);
+    expect(merged.windows.find((w) => w.id === "codex.secondary")).toMatchObject({
+      usedPercent: null,
+      resetsAt: "2026-11-16T09:00:00.000Z",
+    });
+    expect(summarizeProviderRateLimits(merged, Date.parse("2026-11-09T10:00:00.000Z"))).toBeNull();
+    const fresh = mergeProviderRateLimitSnapshots(base, {
+      ...rolled,
+      windows: [
+        base.windows[0]!,
+        { ...base.windows[1]!, usedPercent: 4, resetsAt: "2026-11-16T09:00:00.000Z" },
+      ],
+    });
+    expect(fresh.windows.find((w) => w.id === "codex.secondary")?.usedPercent).toBe(4);
+  });
 });
