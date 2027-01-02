@@ -61,8 +61,6 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
   const dotIdentityReady = identity.current && !!dotUserId;
   const dotScope = JSON.stringify([companyId, dotUserId]);
   const dotStorageKey = dotUserId ? `paperclip:dot-invitation:${dotScope}` : null;
-  const manualSetupKey = dotStorageKey ? `${dotStorageKey}:manual-binding` : null;
-  const [manualBindingId, setManualBindingId] = useState(() => readDotInvitationAgent(manualSetupKey));
   const currentDotScope = useRef(dotScope);
   const currentDotIdentityReady = useRef(dotIdentityReady);
   const dotAttempt = useRef(0);
@@ -80,7 +78,6 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
     setPreviousDotScope(dotScope);
     if (preset === "dot") setPreset(null);
     setDotInvitation(null);
-    setManualBindingId(readDotInvitationAgent(manualSetupKey));
     setPairing(null);
     setExpiredPairingBindingId(null);
     setInvalidExpiryBindingId(null);
@@ -257,7 +254,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
   const error = (generate.variables === preset ? generate.error : null) ?? (preset === "dot" ? pairError ?? refreshApproval.error ?? test.error : null);
   const busy = generate.isPending || pair.isPending || refreshApproval.isPending || test.isPending || preparePairing
     || (preset === "dot" && !!invitation && (state.isPending || (!state.isFetchedAfterMount && state.isFetching)));
-  const validateDotPrompt = async (manual = false) => {
+  const validateDotPrompt = async () => {
     if (!dotIdentityReady || !pairing || !hasCurrentPrompt) return false;
     const attempt = dotAttempt.current;
     const expiresAt = Date.parse(pairing.expiresAt);
@@ -267,11 +264,6 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
       && data.binding?.status === "pairing" && data.binding.id === pairing.bindingId
       && data.binding.pairingOperatorId === dotUserId
       && Date.parse(data.binding.pairingExpiresAt ?? "") === expiresAt && expiresAt > Date.now();
-    if (current) {
-      const manualId = manual ? pairing.bindingId : null;
-      setManualBindingId(manualId);
-      storeDotInvitationAgent(manualSetupKey, manualId);
-    }
     return current;
   };
   const retry = () => {
@@ -287,9 +279,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
     if (preset === "dot") {
       dotAttempt.current += 1;
       storeDotInvitationAgent(dotStorageKey, null);
-      storeDotInvitationAgent(manualSetupKey, null);
       setDotInvitation(null);
-      setManualBindingId(null);
       setPairing(null);
       setExpiredPairingBindingId(null);
       setInvalidExpiryBindingId(null);
@@ -322,16 +312,14 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
         dotAccountPending={preset === "dot" && !dotIdentityReady}
         dotVerification={verification === "reconnect" ? undefined : verification}
         dotRenewal={renewal}
-        dotManualSetup={!blockedLifecycle && binding?.connected && binding.id === manualBindingId ? { phase: "finish" }
-          : canPreparePairing && hasCurrentPrompt && !state.error
-            ? { phase: "pairing", pairingCode: { code: pairing.pairingCode, validate: () => validateDotPrompt(true) } }
-            : undefined}
+        dotPairingCode={canPreparePairing && hasCurrentPrompt && !state.error
+          ? { code: pairing.pairingCode, validate: validateDotPrompt } : undefined}
+        dotAgentId={invitation?.agent.id}
         dotReconnectAgentId={verification === "reconnect" ? invitation?.agent.id : undefined}
         onSelect={kind => { if (kind === "dot" && dotDisabledReason) return; setPreset(kind); if (kind !== "muse" && kind !== "grok_bot" && kind !== "claude_duet" && (kind === "dot" ? !invitation : !genericPrompt)) generate.mutate(kind); }}
         onBack={backFromInvite} onClose={preset ? () => {
           if (preset === "dot" && connection.phase === "ready" && !connection.problem) {
             storeDotInvitationAgent(dotStorageKey, null);
-            storeDotInvitationAgent(manualSetupKey, null);
           }
           closeInvite();
         } : onBack} validateDotPrompt={validateDotPrompt}

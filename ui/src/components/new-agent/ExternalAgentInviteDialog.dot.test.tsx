@@ -126,7 +126,7 @@ describe("Dot invitation", () => {
     mocks.getDotConnection.mockResolvedValue(when === "on copy" ? state : revoked);
     await renderDialog();
     dotButton()!.click();
-    const verify = () => document.querySelector<HTMLButtonElement>('button[aria-label="Copy verification prompt"]');
+    const verify = () => document.querySelector<HTMLButtonElement>('button[aria-label="Copy setup message"]');
     if (when === "on copy") {
       await vi.waitFor(() => expect(verify()).not.toBeNull());
       mocks.getDotConnection.mockResolvedValue(revoked);
@@ -153,7 +153,7 @@ describe("Dot invitation", () => {
     mocks.retryDot.mockImplementationOnce(async () => { mocks.getDotConnection.mockResolvedValue(connection(true)); });
     await renderDialog();
     dotButton()!.click();
-    const verify = () => document.querySelector<HTMLButtonElement>('button[aria-label="Copy verification prompt"]');
+    const verify = () => document.querySelector<HTMLButtonElement>('button[aria-label="Copy setup message"]');
     if (when === "on copy") {
       await vi.waitFor(() => expect(verify()).not.toBeNull());
       mocks.getDotConnection.mockResolvedValue(connection(false));
@@ -182,7 +182,7 @@ describe("Dot invitation", () => {
     mocks.getDotConnection.mockResolvedValue(state);
     const client = await renderDialog();
     dotButton()!.click();
-    const verify = () => document.querySelector('button[aria-label="Copy verification prompt"]');
+    const verify = () => document.querySelector('button[aria-label="Copy setup message"]');
     await vi.waitFor(() => expect(verify()).not.toBeNull());
     mocks.accountIdentity.mockReturnValue({ userId: "user-1", current: false, settled: false, failed: false });
     mocks.getDotConnection.mockResolvedValue({ ...state, binding: { ...state.binding, subscriptionVerified: true } });
@@ -284,6 +284,7 @@ describe("Dot invitation", () => {
     expect(mocks.createDotInvite).toHaveBeenCalledOnce();
     expect(mocks.getDotConnection).toHaveBeenLastCalledWith("company-1", "agent-1", expect.anything(), true);
     expect(check("Done")?.disabled).toBe(false);
+    expect(document.querySelector("footer a")?.getAttribute("href")).toBe("/chats/agent-1");
     expect(dotCopyPrompt()).toBeNull();
     expect(document.body.textContent).toContain("Dot may ask for approval in ChatGPT before reading a task or document.");
     expect(mocks.pairDot).toHaveBeenCalledOnce();

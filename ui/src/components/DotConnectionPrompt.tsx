@@ -29,7 +29,7 @@ export function DotConnectionPrompt({ purpose, target, align, className }: {
   const manualSetup = purpose === "manual-setup";
   return <div className={cn("min-w-0 space-y-2", className)}>
     <AgentSetupPrompt
-      label={renewal ? "Copy renewal prompt" : manualSetup ? "Copy manual setup prompt" : "Copy verification prompt"}
+      label={renewal ? "Copy renewal prompt" : manualSetup ? "Copy setup message" : "Copy verification prompt"}
       title={renewal ? "Restore Dot task updates" : manualSetup ? "Finish setup in Dot" : "Verify task updates"}
       description="Send this to your Dot with the connected plugin attached."
       align={align}

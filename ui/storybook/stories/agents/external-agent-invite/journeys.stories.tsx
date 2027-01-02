@@ -9,7 +9,7 @@ const meta = {
   parameters: {
     layout: "fullscreen",
     initialEntries: ["/PAP/agents"],
-    docs: { description: { component: "Live invite flow using shared UI in the production app shell. Start at Invite an external agent, choose Dot, then copy the prompt. Storybook simulates each connection check after copying; no plugin, invitation, subscription, or cloud job is created. Hermes and Other use the existing external-agent prompt verbatim. The live self-hosted setup renews expired prompts and sends the event test automatically. Refresh the story to replay." } },
+    docs: { description: { component: "Live invite flow using shared UI in the production app shell. Start at Invite an external agent, choose Dot, then follow the plugin steps. Storybook simulates each connection check after copying the fallback setup prompt; no plugin, invitation, subscription, or cloud job is created. Hermes and Other use the existing external-agent prompt verbatim. The live self-hosted setup renews expired prompts and sends the event test automatically. Refresh the story to replay." } },
     paperclip: {
       "capabilities": [
         "agents/hire",
@@ -26,7 +26,7 @@ type Story = StoryObj<typeof meta>;
 
 export const StartHere: Story = { name: "Start here · Invite your Dot" };
 export const ChooseAgent: Story = { name: "Choose · Dot, Hermes, or Other", args: { initialScreen: "picker" } };
-export const GivePromptToDot: Story = { name: "Dot · Copy and send the prompt", args: { initialScreen: "setup" } };
+export const GivePromptToDot: Story = { name: "Dot · Add the plugin", args: { initialScreen: "setup" } };
 export const WatchingDotConnect: Story = { name: "Dot · Watching task updates", args: { initialScreen: "setup", initialConnection: { phase: "connected" }, simulate: false } };
 export const ConfirmingRoundTrip: Story = { name: "Dot · Confirming the round trip", args: { initialScreen: "setup", initialConnection: { phase: "testing" }, simulate: false } };
 export const FinishingAgentSetup: Story = {
@@ -46,7 +46,7 @@ export const RefreshingPrompt: Story = { name: "Setup · Preparing a fresh promp
 export const WatchingInterrupted: Story = { name: "Recovery · Connection updates interrupted", args: { initialScreen: "setup", initialConnection: { phase: "connected", problem: "offline" } } };
 export const Hermes: Story = { name: "Hermes · Existing invitation prompt", args: { initialScreen: "setup", initialPreset: "hermes" } };
 export const Other: Story = { name: "Other · Existing invitation prompt", args: { initialScreen: "setup", initialPreset: "other" } };
-export const Mobile: Story = { name: "Mobile · Give the prompt to Dot", args: { initialScreen: "setup" }, globals: { viewport: { value: "mobile1", isRotated: false } } };
+export const Mobile: Story = { name: "Mobile · Add the plugin", args: { initialScreen: "setup" }, globals: { viewport: { value: "mobile1", isRotated: false } } };
 export const MobilePicker: Story = { name: "Mobile · Choose an agent", args: { initialScreen: "picker" }, globals: { viewport: { value: "mobile1", isRotated: false } } };
 export const Light: Story = { name: "Light · Choose an agent", args: { initialScreen: "picker" }, globals: { theme: "light" } };
 export const LongCompanyName: Story = { name: "Layout · Long company name", args: { initialScreen: "setup", companyName: "Northstar Research and Product Development Cooperative" } };
@@ -57,6 +57,7 @@ export const CopyAndConnect: Story = {
   play: async ({ canvasElement }) => {
     const page = within(canvasElement.ownerDocument.body);
     await userEvent.click(await page.findByRole("button", { name: "Dot Your Dot in ChatGPT" }));
+    await userEvent.click(page.getByText("Ask Dot to add the plugin instead"));
     await userEvent.click(page.getByRole("button", { name: "Copy setup prompt" }));
     await expect(await page.findByText("Copied to clipboard")).toBeVisible();
     await waitFor(() => expect(page.queryByRole("button", { name: "Close agent setup" })).not.toBeInTheDocument());

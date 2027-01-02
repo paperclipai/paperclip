@@ -358,7 +358,7 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     expect(mocks.pairDot).not.toHaveBeenCalled();
   });
 
-  it("gives a new Dot user the manual plugin path next to the setup prompt", async () => {
+  it("leads a new Dot user through the plugin steps before one setup message", async () => {
     const resourceUrl = "https://paperclip.example/mcp/runner";
     mocks.createDotInvite.mockResolvedValue({ agent: { id: "agent-1" } });
     mocks.getDotConnection.mockResolvedValueOnce({ enabled: true, resourceUrl, canConfigureConnection: true, binding: null });
@@ -372,27 +372,26 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     await flushReact();
 
     expect(document.querySelector('button[aria-label="Copy setup prompt"]')).not.toBeNull();
-    const guide = document.querySelector<HTMLDetailsElement>("[role=dialog] details");
-    expect(guide?.querySelector("summary")?.textContent).toBe("Set up the plugin manually");
+    expect(document.querySelector<HTMLDetailsElement>("[role=dialog] details")?.open).toBe(false);
+    expect(document.querySelector<HTMLAnchorElement>("footer a")?.href).toBe("https://chatgpt.com/plugins");
+    const guide = document.querySelector('[aria-label="Add the plugin in ChatGPT"]');
     expect(guide?.querySelector("a")?.href).toBe("https://chatgpt.com/plugins");
     expect(guide?.textContent).toContain("Add custom MCP server");
     expect(guide?.textContent).toContain(resourceUrl);
-    expect(guide?.textContent).toContain("OAuth");
-    expect(guide?.textContent).toContain("CIMD");
+    expect(guide?.textContent).toContain("accept ChatGPT’s custom server warning");
     expect(guide?.textContent).toContain("reuse it");
     expect(guide?.textContent).not.toContain("fake-code");
 
-    guide!.open = true;
     const authorized = { enabled: true, resourceUrl, canConfigureConnection: true,
       binding: { id: "pending-1", generation: 2, status: "connected", connected: true, subscriptionVerified: false, setupVerification: "available" } };
     mocks.getDotConnection.mockResolvedValue(authorized);
     await client.invalidateQueries({ queryKey: ["dot-binding", "company-1", "agent-1"] });
     await flushReact();
 
-    const finish = () => document.querySelector<HTMLButtonElement>('[role="dialog"] footer button[aria-label="Copy verification prompt"]');
+    const finish = () => document.querySelector<HTMLButtonElement>('[role="dialog"] footer button[aria-label="Copy setup message"]');
     expect(finish()).toBeTruthy();
     expect(document.querySelector('[role="dialog"] details')).toBeNull();
-    expect(document.body.textContent).toContain("Send the verification prompt in your Dot conversation with the private plugin attached");
+    expect(document.body.textContent).toContain("Send this setup message in your Dot conversation");
     expect(document.body.textContent).not.toContain("Enter the one-use code");
     expect(document.querySelector('button[aria-label="Copy setup prompt"]')).toBeNull();
     expect(copyTextToClipboard).not.toHaveBeenCalled();
@@ -405,7 +404,7 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     await client.invalidateQueries({ queryKey: ["dot-binding", "company-1", "agent-1"] });
     await vi.waitFor(() => expect(document.body.textContent).toContain("Test event confirmed: in progress"));
     expect(finish()).toBeTruthy();
-    expect(document.querySelectorAll('button[aria-label="Copy verification prompt"]')).toHaveLength(1);
+    expect(document.querySelectorAll('button[aria-label="Copy setup message"]')).toHaveLength(1);
     expect(document.querySelector('[role="dialog"] details')).toBeNull();
     flushSync(() => finish()!.click());
     await vi.waitFor(() => expect(copyTextToClipboard).toHaveBeenCalledOnce());
@@ -414,15 +413,14 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
       "paperclip_dot_capabilities", "paperclip_dot_inbox", "paperclip.dot.mailbox_updated", "paperclip_dot_confirm_event"]) {
       expect(prompt).toContain(value);
     }
-    expect(prompt).not.toMatch(/fake-code|pairing code|paperclip_dot_pair|paperclip_dot_set_avatar|I authorize|https?:/i);
-    expect(prompt).toContain("Skip avatar import");
+    expect(prompt).not.toMatch(/fake-code|pairing code|paperclip_dot_pair|https?:/i);
     expect(prompt).toContain("last cursor for this exact binding and generation (after=0 if none)");
     expect(mocks.pairDot).toHaveBeenCalledOnce();
     mocks.getDotConnection.mockResolvedValue({ enabled: true, resourceUrl, canConfigureConnection: true,
       binding: { id: "pending-1", generation: 2, status: "connected", connected: true, subscriptionVerified: false, setupVerification: "operator_required" } });
     await client.invalidateQueries({ queryKey: ["dot-binding", "company-1", "agent-1"] });
     await vi.waitFor(() => expect(document.body.textContent).toContain("person who paired"));
-    expect(document.querySelector('button[aria-label="Copy verification prompt"]')).toBeNull();
+    expect(document.querySelector('button[aria-label="Copy setup message"]')).toBeNull();
   });
 
   it("completes a manual Dot invitation with one chat prompt after consent, even after reopening", async () => {
@@ -432,9 +430,8 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     dotButton()!.click();
     await flushReact();
 
-    const code = () => document.querySelector<HTMLButtonElement>('details button[aria-label="Copy pairing code"]');
-    const finish = () => document.querySelector<HTMLButtonElement>('footer button[aria-label="Copy manual setup prompt"]');
-    document.querySelector("details")!.open = true;
+    const code = () => document.querySelector<HTMLButtonElement>('section button[aria-label="Copy pairing code"]');
+    const finish = () => document.querySelector<HTMLButtonElement>('footer button[aria-label="Copy setup message"]');
     expect(code()).toBeTruthy();
     expect(document.body.textContent).not.toContain(first.pairingCode);
     vi.mocked(copyTextToClipboard).mockRejectedValueOnce(new Error("Clipboard denied"));
@@ -473,8 +470,9 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
       binding: { id: "replacement", generation: 3, status: "connected", connected: true, setupVerification: "available" } });
     await client.invalidateQueries({ queryKey: ["dot-binding", "company-1", "agent-1"] });
     await flushReact();
-    expect(finish()).toBeNull();
-    expect(document.querySelector('footer button[aria-label="Copy verification prompt"]')).toBeTruthy();
+    flushSync(() => finish()!.click());
+    await vi.waitFor(() => expect(copyTextToClipboard).toHaveBeenCalledTimes(3));
+    expect(vi.mocked(copyTextToClipboard).mock.calls[2]![0]).toContain("bindingId=replacement and generation=3");
   });
 
   it("does not expose an obsolete code from the manual guide when a different tab replaces the pairing", async () => {
@@ -483,8 +481,7 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     dotButton()!.click();
     await flushReact();
 
-    document.querySelector("details")!.open = true;
-    const code = document.querySelector<HTMLButtonElement>('details button[aria-label="Copy pairing code"]');
+    const code = document.querySelector<HTMLButtonElement>('section button[aria-label="Copy pairing code"]');
     expect(code).toBeTruthy();
     pairing.setActive(pairing.next);
     flushSync(() => code!.click());

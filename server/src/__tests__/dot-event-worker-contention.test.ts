@@ -228,6 +228,44 @@ it("retires the scheduled Dot reminder without adding another mailbox reference 
   }
 });
 
+it.each([true, false])("sends a tool receipt callback only while its work is open (settled=%s)", async settled => {
+  const f = await fixture({}, db);
+  const work = await offer(f);
+  let now = Date.now();
+  const calls: string[] = [];
+  const worker = createPublicMcpEvents(db, f.oauth, async () => { throw new Error("Unexpected personal dispatch"); }, {
+    enableDotRunner: true,
+    now: () => now,
+    fetch: async (_url, init) => {
+      const event = JSON.parse(String(init.body));
+      if (event.data.bindingId === f.snapshot.bindingId) calls.push(event.data.kind);
+      return new Response(null, { status: 204 });
+    },
+  });
+  try {
+    await work.publish();
+    await worker.tick();
+    const [assignment] = await db.update(dotRunnerAssignments).set({ status: "accepted", acceptedAt: new Date(now) })
+      .where(eq(dotRunnerAssignments.runId, work.runId)).returning();
+    const [receipt] = await db.insert(dotMailboxItems).values({ companyId: f.company.id, bindingId: f.snapshot.bindingId,
+      bindingGeneration: f.snapshot.bindingGeneration, assignmentId: assignment!.id, kind: "operation_result",
+      sourceEventId: `receipt-${randomUUID()}`, references: { assignmentId: assignment!.id, requestId: randomUUID() } }).returning();
+    now += 1_000;
+    await worker.tick();
+    expect(calls).toEqual(["assignment"]);
+    if (settled) await db.update(dotRunnerAssignments).set({ status: "settled", settledAt: new Date(now) })
+      .where(eq(dotRunnerAssignments.id, assignment!.id));
+    now += 5_000;
+    await worker.tick();
+    expect(calls).toEqual(settled ? ["assignment"] : ["assignment", "operation_result"]);
+    const [delivery] = await db.select({ outcome: mcpEventDeliveries.outcome }).from(mcpEventDeliveries)
+      .where(eq(mcpEventDeliveries.mailboxItemId, receipt!.id));
+    expect(delivery).toEqual({ outcome: settled ? "filtered" : "delivered" });
+  } finally {
+    await worker.stop();
+  }
+});
+
 it.each([false, true])("only retries a follow-up callback for an unread correction (consumed=%s)", async consumed => {
   const f = await fixture({}, db);
   const work = await offer(f);

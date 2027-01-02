@@ -31,6 +31,9 @@ const lifetime = 24 * hour;
 const rotationMs = 5 * 60_000;
 const dotPickupGraceMs = 45_000;
 const dotAcceptanceRecheckMs = 10_000;
+// A tool call normally returns its own receipt, and a chat reply settles right after it.
+// Each callback starts a Dot turn, and a receipt turn delays the next message's pickup.
+const dotReceiptGraceMs = 5_000;
 const revokedDotSubscriptionBatchSize = 20;
 const dotPickupSourcePrefix = "dot-pickup-reminder:";
 const dotPickupEventPrefix = "evt_dot_pickup_";
@@ -345,7 +348,8 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
           const wanted = item.kind === "readiness_challenge" ? dotRunnerBroker(db).isCurrentChallenge(item.references.challenge, challengeHash, challengeExpiresAt, now())
             : item.kind === "authority_revoked" || (item.kind !== "follow_up" || item.references.consumed !== true)
               && !!assignment && ["offered", "accepted"].includes(assignment.status) && assignment.expiresAt > new Date(now());
-          await tx.insert(deliveries).values({ subscriptionId: s.id, mailboxItemId: item.id, nextAttemptAt: new Date(now()),
+          await tx.insert(deliveries).values({ subscriptionId: s.id, mailboxItemId: item.id,
+            nextAttemptAt: new Date(now() + (item.kind === "operation_result" ? dotReceiptGraceMs : 0)),
             event: wanted ? dotMailboxEvent(s, item, item.sourceEventId.startsWith(dotPickupSourcePrefix)) : {},
             ...(!wanted ? { finishedAt: new Date(now()), outcome: "filtered" } : {}) }).onConflictDoNothing();
         }
@@ -392,6 +396,16 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
       : { finishedAt: new Date(now()), outcome: "filtered" })
       .where(and(eq(deliveries.id, claim.id), eq(deliveries.attempts, claim.attempts), isNull(deliveries.finishedAt)));
     return true;
+  }
+
+  /** Settled or fenced work needs no receipt callback. The mailbox item stays readable. */
+  async function isDotReceiptCurrent(s: Subscription, itemId: number) {
+    const [current] = await db.select({ id: dotRunnerAssignments.id }).from(dotMailboxItems)
+      .innerJoin(dotRunnerAssignments, and(eq(dotRunnerAssignments.id, dotMailboxItems.assignmentId),
+        eq(dotRunnerAssignments.companyId, dotMailboxItems.companyId)))
+      .where(and(eq(dotMailboxItems.id, itemId), eq(dotMailboxItems.companyId, s.companyId),
+        inArray(dotRunnerAssignments.status, ["offered", "accepted"]), gt(dotRunnerAssignments.expiresAt, new Date(now()))));
+    return Boolean(current);
   }
 
   async function nextDeliveryAt(otherThan?: { binding: string; checkedAt: Date }) {
@@ -511,6 +525,11 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
       && !await readDotCallbackWork(db, s, claim.mailboxItemId, { kind: workKind, at: now(), now })) {
       await db.update(deliveries).set({ finishedAt: new Date(now()), outcome: "filtered" })
         .where(and(eq(deliveries.id, claim.id), eq(deliveries.attempts, claim.attempts), isNull(deliveries.finishedAt)));
+      return true;
+    }
+    if (s.bindingId && eventData?.kind === "operation_result" && claim.mailboxItemId !== null
+      && !await isDotReceiptCurrent(s, claim.mailboxItemId)) {
+      await finish("filtered");
       return true;
     }
     let status = 0;
