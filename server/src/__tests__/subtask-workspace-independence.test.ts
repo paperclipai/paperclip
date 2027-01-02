@@ -11,6 +11,7 @@ import {
   instanceSettings,
   issueRelations,
   issues,
+  plugins,
   projectWorkspaces,
   projects,
 } from "@paperclipai/db";
@@ -75,6 +76,7 @@ describeEmbeddedPostgres("subtasks never share an ancestor's execution workspace
     await db.delete(executionWorkspaces);
     await db.delete(projectWorkspaces);
     await db.delete(projects);
+    await db.delete(plugins);
     await db.delete(agents);
     await db.delete(instanceSettings);
     await db.delete(companies);
@@ -413,6 +415,204 @@ describeEmbeddedPostgres("subtasks never share an ancestor's execution workspace
         companyId: fixture.companyId, issueId: fixture.parentIssueId, runId,
       })).toBe(false);
       expect((await readIssue(fixture.parentIssueId)).executionWorkspaceId).toBe(fixture.parentWorkspaceId);
+    });
+  });
+
+  it("does not inherit a parent project workspace that belongs to another project", async () => {
+    const fixture = await seedParentWithRealizedWorkspace();
+    const otherProjectId = randomUUID();
+    const otherProjectWorkspaceId = randomUUID();
+    await db.insert(projects).values({
+      id: otherProjectId,
+      companyId: fixture.companyId,
+      name: "Other project",
+      status: "in_progress",
+    });
+    await db.insert(projectWorkspaces).values({
+      id: otherProjectWorkspaceId,
+      companyId: fixture.companyId,
+      projectId: otherProjectId,
+      name: "Other workspace",
+      cwd: "/workspaces/other",
+      isPrimary: true,
+      sharedWorkspaceKey: "other-workspace-key",
+    });
+    await db.update(issues).set({ projectWorkspaceId: otherProjectWorkspaceId }).where(eq(issues.id, fixture.parentIssueId));
+
+    const { issue: child } = await issueService(db).createChild(fixture.parentIssueId, {
+      title: "Child issue",
+      status: "todo",
+      priority: "medium",
+    } as Parameters<ReturnType<typeof issueService>["createChild"]>[1]);
+    expect(child.projectId).toBe(fixture.projectId);
+    expect(child.projectWorkspaceId).toBe(fixture.projectWorkspaceId);
+
+    const viaCreate = await issueService(db).create(fixture.companyId, {
+      parentId: fixture.parentIssueId,
+      title: "Child via create",
+    });
+    expect(viaCreate.projectId).toBe(fixture.projectId);
+    expect(viaCreate.projectWorkspaceId).toBe(fixture.projectWorkspaceId);
+  });
+
+  it("keeps an explicit cross-project workspace source for every descendant", async () => {
+    const fixture = await seedParentWithRealizedWorkspace();
+    const otherProjectId = randomUUID();
+    const otherProjectWorkspaceId = randomUUID();
+    await db.insert(projects).values({
+      id: otherProjectId,
+      companyId: fixture.companyId,
+      name: "Other project",
+      status: "in_progress",
+    });
+    await db.insert(projectWorkspaces).values({
+      id: otherProjectWorkspaceId,
+      companyId: fixture.companyId,
+      projectId: otherProjectId,
+      name: "Other workspace",
+      cwd: "/workspaces/other",
+      isPrimary: true,
+      sharedWorkspaceKey: "other-workspace-key",
+    });
+    const explicitSource = {
+      version: 1 as const,
+      source: "explicit" as const,
+      selection: {
+        kind: "configured_source" as const,
+        projectWorkspaceId: otherProjectWorkspaceId,
+        mode: "managed_isolated" as const,
+      },
+    };
+    await db.update(issues).set({
+      projectWorkspaceId: otherProjectWorkspaceId,
+      workspaceSelection: explicitSource,
+    }).where(eq(issues.id, fixture.parentIssueId));
+
+    const { issue: child } = await issueService(db).createChild(fixture.parentIssueId, {
+      title: "Child issue",
+      status: "todo",
+      priority: "medium",
+    } as Parameters<ReturnType<typeof issueService>["createChild"]>[1]);
+    expect(child.projectId).toBe(fixture.projectId);
+    expect(child.projectWorkspaceId).toBe(otherProjectWorkspaceId);
+    expect(child.workspaceSelection).toEqual(explicitSource);
+
+    // The child stores the source choice in a form its own subtask recognizes.
+    const { issue: grandchild } = await issueService(db).createChild(child.id, {
+      title: "Grandchild issue",
+      status: "todo",
+      priority: "medium",
+    } as Parameters<ReturnType<typeof issueService>["createChild"]>[1]);
+    expect(grandchild.projectId).toBe(fixture.projectId);
+    expect(grandchild.projectWorkspaceId).toBe(otherProjectWorkspaceId);
+    expect(grandchild.workspaceSelection).toEqual(explicitSource);
+
+    // create() with parentId carries the same intent forward.
+    const viaCreate = await issueService(db).create(fixture.companyId, {
+      parentId: fixture.parentIssueId,
+      title: "Child via create",
+    });
+    expect(viaCreate.projectWorkspaceId).toBe(otherProjectWorkspaceId);
+    expect(viaCreate.workspaceSelection).toEqual(explicitSource);
+    const { issue: viaCreateGrandchild } = await issueService(db).createChild(viaCreate.id, {
+      title: "Grandchild via create",
+      status: "todo",
+      priority: "medium",
+    } as Parameters<ReturnType<typeof issueService>["createChild"]>[1]);
+    expect(viaCreateGrandchild.projectWorkspaceId).toBe(otherProjectWorkspaceId);
+  });
+
+  it("detaches an incompatible cross-project workspace source to a task directory", async () => {
+    const fixture = await seedParentWithRealizedWorkspace();
+    const pluginId = randomUUID();
+    const pluginKey = `test.${pluginId}`;
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey,
+      packageName: "test-storage",
+      version: "1.0.0",
+      apiVersion: 1,
+      status: "ready",
+      categories: ["workspace"],
+      manifestJson: {
+        id: pluginKey,
+        apiVersion: 1,
+        version: "1.0.0",
+        displayName: "Storage",
+        description: "Storage",
+        author: "Test",
+        categories: ["workspace"],
+        capabilities: ["workspaces.manage", "environment.drivers.register"],
+        resourceLifecycle: ["project"],
+        workspaceProvider: { modes: ["isolated_workspace"], strategies: ["git_worktree"] },
+        environmentDrivers: [{
+          driverKey: "tasks",
+          supportsTasks: true,
+          freshWorkspaceVersion: 1,
+          displayName: "Agent Computer",
+          configSchema: { type: "object", properties: {} },
+        }],
+        entrypoints: { worker: "./worker.js" },
+      },
+    });
+    const otherProjectId = randomUUID();
+    const otherProjectWorkspaceId = randomUUID();
+    await db.insert(projects).values({
+      id: otherProjectId,
+      companyId: fixture.companyId,
+      name: "Plugin project",
+      status: "in_progress",
+      executionWorkspacePolicy: { enabled: true, storageProviderPluginId: pluginId },
+    });
+    await db.insert(projectWorkspaces).values({
+      id: otherProjectWorkspaceId,
+      companyId: fixture.companyId,
+      projectId: otherProjectId,
+      name: "Plugin workspace",
+      cwd: "/workspaces/plugin",
+      isPrimary: true,
+      sharedWorkspaceKey: "plugin-workspace-key",
+    });
+    await db.update(issues).set({
+      projectWorkspaceId: otherProjectWorkspaceId,
+      workspaceSelection: {
+        version: 1 as const,
+        source: "explicit" as const,
+        selection: {
+          kind: "configured_source" as const,
+          projectWorkspaceId: otherProjectWorkspaceId,
+          mode: "managed_isolated" as const,
+        },
+      },
+    }).where(eq(issues.id, fixture.parentIssueId));
+
+    const assigneeAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: assigneeAgentId,
+      companyId: fixture.companyId,
+      name: "Local worker",
+      role: "engineer",
+      status: "active",
+      adapterType: "process",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+
+    const { issue: child } = await issueService(db).createChild(fixture.parentIssueId, {
+      title: "Child with incompatible storage",
+      status: "todo",
+      priority: "medium",
+      assigneeAgentId,
+      workspaceSelectionActor: { type: "agent", agentId: assigneeAgentId, companyId: fixture.companyId },
+    } as Parameters<ReturnType<typeof issueService>["createChild"]>[1]);
+
+    expect(child.projectId).toBe(fixture.projectId);
+    expect(child.projectWorkspaceId).toBeNull();
+    expect(child.workspaceSelection).toMatchObject({
+      version: 1,
+      source: "task_default",
+      selection: { kind: "task_directory" },
     });
   });
 });
