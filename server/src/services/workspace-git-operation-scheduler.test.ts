@@ -965,6 +965,67 @@ describe("WorkspaceGitOperationScheduler", () => {
     expect(scheduler.snapshot()).toMatchObject({ activeCount: 0, queuedCount: 0, inFlightCount: 0 });
   });
 
+  it("reports the operation, exit, and Git error line for a failed scan", async () => {
+    const workspace = await makeWorkspace();
+    const scriptPath = path.join(path.dirname(workspace), "fake-git-failure.mjs");
+    await fs.writeFile(scriptPath, [
+      'process.stderr.write("warning: ignored detail\\n");',
+      'process.stderr.write("fatal: bad revision \'HEAD\'\\n");',
+      "process.exit(128);",
+    ].join("\n"), "utf8");
+    const scheduler = createWorkspaceGitOperationScheduler({
+      gitBinary: process.execPath,
+      gitArgsPrefix: [scriptPath],
+    });
+
+    await expect(scheduler.run({
+      ...scanInput(workspace, "failure"),
+      operation: "adapter_sync.overlay_diff",
+    })).rejects.toMatchObject({
+      message: "Workspace Git scan failed (adapter_sync.overlay_diff, exit 128): fatal: bad revision 'HEAD'",
+      code: WORKSPACE_GIT_SCAN_ERROR_CODES.failed,
+      details: expect.objectContaining({
+        operation: "adapter_sync.overlay_diff",
+        exitCode: 128,
+        signal: null,
+        stderr: "warning: ignored detail\nfatal: bad revision 'HEAD'",
+      }),
+    });
+    expect(scheduler.snapshot()).toMatchObject({ activeCount: 0, inFlightCount: 0 });
+  });
+
+  it("removes URL credentials from a failed scan message", async () => {
+    const workspace = await makeWorkspace();
+    const scheduler = createWorkspaceGitOperationScheduler({
+      runner: async () => {
+        throw new WorkspaceGitScanError(
+          WORKSPACE_GIT_SCAN_ERROR_CODES.failed,
+          "Workspace Git scan failed",
+          {
+            exitCode: 128,
+            signal: null,
+            stderr: "fatal: unable to access 'https://fixture-user:fixture-pa'ssword@example.test/repository.git': denied",
+          },
+        );
+      },
+    });
+
+    const error = await scheduler.run({
+      ...scanInput(workspace, "credentials"),
+      operation: "adapter_sync.remote_probe",
+    }).then(
+      () => { throw new Error("Expected the Git scan to fail"); },
+      (cause) => cause as WorkspaceGitScanError,
+    );
+
+    expect(error.message).toBe(
+      "Workspace Git scan failed (adapter_sync.remote_probe, exit 128): fatal: unable to access 'https://example.test/repository.git': denied",
+    );
+    expect(error.message).not.toContain("fixture-user");
+    expect(error.message).not.toContain("fixture-pa'ssword");
+    expect(scheduler.snapshot()).toMatchObject({ activeCount: 0, inFlightCount: 0 });
+  });
+
   it("coalesces 500 requests over two repositories into two bounded scans", async () => {
     const firstWorkspace = await makeWorkspace("repo-a");
     const secondWorkspace = await makeWorkspace("repo-b");

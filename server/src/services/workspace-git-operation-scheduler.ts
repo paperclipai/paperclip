@@ -7,6 +7,7 @@ import { findTemporaryRepositoryError } from "./repository-busy-error.js";
 import { runWorkspaceGitProcess } from "@paperclipai/adapter-utils/workspace-git-stream";
 import { HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
+import { redactSensitiveText } from "../redaction.js";
 import {
   currentProcessSpaceHash,
   observedProcessStartedAt,
@@ -215,6 +216,57 @@ const CONTAINER_PERMIT_RETRY_MS = 20;
 const CONTAINER_PERMIT_MUTEX_STALE_MS = 5_000;
 const CONTAINER_PERMIT_REAP_STALE_MS = 10_000;
 const CONTAINER_PERMIT_RELEASE_BACKOFF_MAX_MS = 50;
+const WORKSPACE_GIT_FAILURE_LINE_MAX_CHARS = 300;
+const HTTP_URL_CREDENTIALS_PATTERN = /(https?:\/\/)[^\s<>/]*@/gi;
+const HTTP_URL_PATTERN = /https?:\/\/[^\s"'<>]+/gi;
+
+function redactWorkspaceGitFailureLine(input: string): string {
+  const withoutUrlCredentials = input
+    .replace(HTTP_URL_CREDENTIALS_PATTERN, "$1")
+    .replace(HTTP_URL_PATTERN, (candidate) => {
+      try {
+        const url = new URL(candidate);
+        url.username = "";
+        url.password = "";
+        return url.toString();
+      } catch {
+        return candidate;
+      }
+    });
+  return [...redactSensitiveText(withoutUrlCredentials)
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "")
+    .trim()]
+    .slice(0, WORKSPACE_GIT_FAILURE_LINE_MAX_CHARS)
+    .join("");
+}
+
+function contextualizeWorkspaceGitFailure(
+  error: WorkspaceGitScanError,
+  operation: string,
+): WorkspaceGitScanError {
+  if (error.code !== WORKSPACE_GIT_SCAN_ERROR_CODES.failed) return error;
+  const currentDetails = error.details && typeof error.details === "object" && !Array.isArray(error.details)
+    ? error.details as Record<string, unknown>
+    : {};
+  error.details = { ...currentDetails, operation };
+  try {
+    const exit = typeof currentDetails.exitCode === "number" && Number.isInteger(currentDetails.exitCode)
+      ? `exit ${currentDetails.exitCode}`
+      : typeof currentDetails.signal === "string" && currentDetails.signal.length > 0
+        ? `signal ${currentDetails.signal}`
+        : null;
+    if (!exit || typeof currentDetails.stderr !== "string") return error;
+    const lines = currentDetails.stderr.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    const errorLine = lines.find((line) => /^(?:fatal|error):/i.test(line)) ?? lines[0];
+    if (!errorLine) return error;
+    const safeLine = redactWorkspaceGitFailureLine(errorLine);
+    if (!safeLine) return error;
+    error.message = `Workspace Git scan failed (${operation}, ${exit}): ${safeLine}`;
+  } catch {
+    return error;
+  }
+  return error;
+}
 
 interface ContainerGitPermitLease {
   slotPath: string;
@@ -1244,6 +1296,7 @@ export class WorkspaceGitOperationScheduler {
           "Workspace Git scan failed",
           { cause: error instanceof Error ? error.message : String(error), workspaceHash: scan.workspaceHash },
         );
+    contextualizeWorkspaceGitFailure(normalized, scan.operation);
     if (normalized.code === WORKSPACE_GIT_SCAN_ERROR_CODES.timeout) {
       this.totals.timedOut += 1;
       this.warnRateLimited("timeout", {
