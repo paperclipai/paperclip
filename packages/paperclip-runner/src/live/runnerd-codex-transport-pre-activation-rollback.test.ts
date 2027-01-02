@@ -10,6 +10,7 @@ import type { DurableRecoveryIdentity } from "../contracts/durable-recovery.js";
 import {
   decodeDurablePrpCheckpoint,
   DurablePrpControlPlane,
+  durableRecoveryInternals,
   type DurablePrpCheckpoint,
   type RunnerProcessLaunchSpec,
 } from "../control-plane/durable-prp-control-plane.js";
@@ -25,28 +26,16 @@ import {
 } from "../control-plane/test-helpers/prp-test-client.js";
 import {
   createRunnerProviderLaunch,
+  preparedLaunchPolicy,
   runnerLaunchRequirementsDigest,
+  runnerProviderLaunchRequirements,
   type PreparedRunnerProviderLaunch,
   type RunnerProviderLaunchRequirements,
 } from "./runner-provider-launch.js";
 import { createCapabilityRunnerdCodexTransport } from "./runnerd-codex-transport.js";
 
-const runnerArtifact = {
-  version: TEST_RUNNER_VERSION,
-  digest: TEST_RUNNER_DIGEST,
-};
-
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  if (typeof value === "object" && value !== null) {
-    const record = value as Record<string, unknown>;
-    return `{${Object.keys(record)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
-      .join(",")}}`;
-  }
-  return JSON.stringify(value);
-}
+const runnerArtifact = { version: TEST_RUNNER_VERSION, digest: TEST_RUNNER_DIGEST };
+const canonicalJson = durableRecoveryInternals.canonicalJson;
 
 function domainDigest(domain: string, parts: readonly Buffer[]): Buffer {
   const digest = createHash("sha256").update(domain).update(Buffer.from([0]));
@@ -146,6 +135,8 @@ function startSimulatedPeer(
   spec: RunnerProcessLaunchSpec,
   options?: {
     inPlaceWarmTransition?: boolean;
+    attachEventSpacingMs?: number;
+    shouldFailRunAttach?: (targetRunId: string) => boolean;
     onRunAttachCompleted?: (targetRunId: string) => void;
   },
 ) {
@@ -254,6 +245,21 @@ function startSimulatedPeer(
       }
       if (commandType === "run.attach") {
         const nextAuthority = payload.paperclipNextAuthority as { identity?: DurableRecoveryIdentity } | undefined;
+        if (nextAuthority?.identity && options?.shouldFailRunAttach?.(nextAuthority.identity.runId)) {
+          sendSecure(client, {
+            protocol: "paperclip.runner",
+            version: 1,
+            kind: "command_result",
+            payload: {
+              commandId,
+              commandType: "run.attach",
+              controllerSeq,
+              status: "failed",
+              result: { error: "simulated_pre_rotation_attach_failure" },
+            },
+          });
+          return "continue";
+        }
         for (const [noticeType, noticePayload] of [
           ["session.started", { provider: "codex", processId: process.pid }],
           ["session.resumed", {
@@ -264,6 +270,9 @@ function startSimulatedPeer(
         ] as const) {
           sourceSeq += 1;
           sendSecure(client, makePrpEventEnvelope(identity, sourceSeq, noticeType, noticePayload));
+          if (options?.attachEventSpacingMs) {
+            await new Promise((r) => setTimeout(r, options.attachEventSpacingMs));
+          }
         }
         sendCompletedResult(commandId, "run.attach", controllerSeq, {
           status: "resumed", provider: "codex", driverSessionId, providerSessionId,
@@ -468,157 +477,101 @@ describe("pre-activation control-plane checkpoint rollback", () => {
   it("restores pre-rotation control-plane state when relaunched released runner resume returns unavailable so replacement launch with a new environmentLeaseId succeeds", async () => {
     const harness = await createWsHarness("runner-relaunch-unavailable-rollback-");
     const sourceIdentity: DurableRecoveryIdentity = {
-      runnerInstanceId: "runner-b1-relaunch",
-      environmentLeaseId: "lease-1",
-      runId: "run-1",
-      normalizedSessionId: "session-b1-relaunch",
-      turnId: "turn-1",
-      itemId: "item-1",
+      runnerInstanceId: "runner-b1-relaunch", environmentLeaseId: "lease-1", runId: "run-1",
+      normalizedSessionId: "session-b1-relaunch", turnId: "turn-1", itemId: "item-1",
     };
-
-    let latestCheckpoint: DurablePrpCheckpoint | null = null;
-    let peer1: ReturnType<typeof startSimulatedPeer> | null = null;
-    let peer2: ReturnType<typeof startSimulatedPeer> | null = null;
+    const box: {
+      latestCheckpoint: DurablePrpCheckpoint | null;
+      peer1: ReturnType<typeof startSimulatedPeer> | null;
+      peer2: ReturnType<typeof startSimulatedPeer> | null;
+    } = { latestCheckpoint: null, peer1: null, peer2: null };
 
     const first = createCapabilityRunnerdCodexTransport({
-      provider: "codex",
-      runnerArtifact,
-      stateDirectory: harness.root,
-      prpIdentity: sourceIdentity,
+      provider: "codex", runnerArtifact, stateDirectory: harness.root, prpIdentity: sourceIdentity,
       lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
       prepareLaunch: async (req) => makePreparedLaunch(req, "/workspace", `cfg-${req.identity.runId}`),
       releaseResume: { release: async () => undefined, resume: async () => "unavailable" },
       controlPlaneRegistration: async (authority) => {
         harness.setAuthority(authority);
-        authority.setCheckpointPersistence(async (cp) => {
-          latestCheckpoint = cp;
-        });
+        authority.setCheckpointPersistence(async (cp) => { box.latestCheckpoint = cp; });
         return { connectUrl: harness.connectUrl, release: async () => undefined, checkpoint: async () => undefined };
       },
-      runnerProcessLauncher: (spec) => {
-        peer1 = startSimulatedPeer(harness.connectUrl, spec);
-        return peer1;
-      },
+      runnerProcessLauncher: (spec) => { box.peer1 = startSimulatedPeer(harness.connectUrl, spec); return box.peer1; },
     });
 
     let unavailableAttempt: ReturnType<typeof createCapabilityRunnerdCodexTransport> | null = null;
     let replacementAttempt: ReturnType<typeof createCapabilityRunnerdCodexTransport> | null = null;
 
     try {
-      const opened = (await first.transport.request("thread/start", {
-        cwd: "/workspace",
-        model: "gpt-5",
-        dynamicTools: [],
-      })) as { thread: { id: string; sessionId: string } };
+      const opened = (await first.transport.request("thread/start", { cwd: "/workspace", model: "gpt-5", dynamicTools: [] })) as {
+        thread: { id: string; sessionId: string };
+      };
       await completeTurn(first.transport, "Turn 1");
       expect(await first.transport.release!()).toEqual(sourceIdentity);
-      peer1?.closeSocket();
-      expect(await first.transport.retireReleasedController!()).toEqual({
-        source: sourceIdentity,
-        runner: runnerArtifact,
-      });
+      box.peer1?.closeSocket();
+      expect(await first.transport.retireReleasedController!()).toEqual({ source: sourceIdentity, runner: runnerArtifact });
 
-      expect(latestCheckpoint).not.toBeNull();
-      latestCheckpoint!.restoreSessionDirectory(harness.root);
+      expect(box.latestCheckpoint).not.toBeNull();
+      box.latestCheckpoint!.restoreSessionDirectory(harness.root);
 
-      const claimantOnOldLease: DurableRecoveryIdentity = {
-        ...sourceIdentity,
-        runId: "run-2",
-        turnId: "turn-2",
-        itemId: "item-2",
-      };
+      const claimantOnOldLease: DurableRecoveryIdentity = { ...sourceIdentity, runId: "run-2", turnId: "turn-2", itemId: "item-2" };
       const abortedRelaunch = makeAbortedRemoteLauncher();
       unavailableAttempt = createCapabilityRunnerdCodexTransport({
-        provider: "codex",
-        runnerArtifact,
-        stateDirectory: harness.root,
-        prpIdentity: claimantOnOldLease,
-        relaunchReleasedRunner: sourceIdentity,
+        provider: "codex", runnerArtifact, stateDirectory: harness.root,
+        prpIdentity: claimantOnOldLease, relaunchReleasedRunner: sourceIdentity,
         lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
-        resumeProviderSession: {
-          driverSessionId: opened.thread.id,
-          providerSessionId: opened.thread.sessionId,
-        },
+        resumeProviderSession: { driverSessionId: opened.thread.id, providerSessionId: opened.thread.sessionId },
         prepareLaunch: async (req) => makePreparedLaunch(req, "/workspace", `cfg-${req.identity.runId}`),
         controlPlaneRegistration: async (authority) => {
           harness.setAuthority(authority);
-          authority.setCheckpointPersistence(async (cp) => {
-            latestCheckpoint = cp;
-          });
+          authority.setCheckpointPersistence(async (cp) => { box.latestCheckpoint = cp; });
           return {
             connection: { mode: "external" as const },
-            ready: async () => {
-              abortedRelaunch.markFailed();
-              throw new Error("native_runner_reuse_unavailable");
-            },
-            release: async () => undefined,
-            checkpoint: async () => undefined,
+            ready: async () => { abortedRelaunch.markFailed(); throw new Error("native_runner_reuse_unavailable"); },
+            release: async () => undefined, checkpoint: async () => undefined,
           };
         },
         runnerProcessLauncher: abortedRelaunch.launcher,
       });
 
-      await expect(unavailableAttempt.transport.request("thread/read", {})).rejects.toThrow(
-        "native_runner_reuse_unavailable",
-      );
+      await expect(unavailableAttempt.transport.request("thread/read", {})).rejects.toThrow("native_runner_reuse_unavailable");
       await unavailableAttempt.transport.close();
 
       const controlPlaneFile = join(harness.root, "control-plane", "control-plane-state.json");
       const restoredDisk = JSON.parse(await readFile(controlPlaneFile, "utf8")) as Record<string, unknown>;
       expect(restoredDisk.identity).toEqual(sourceIdentity);
-      expect(latestCheckpoint?.runId).toBe(sourceIdentity.runId);
-
-      expect(
-        await reconcileLeaseIdOnControlPlaneFile(controlPlaneFile, sourceIdentity.runId, "lease-1", "lease-2"),
-      ).toBe(true);
+      expect(box.latestCheckpoint?.runId).toBe(sourceIdentity.runId);
+      expect(await reconcileLeaseIdOnControlPlaneFile(controlPlaneFile, sourceIdentity.runId, "lease-1", "lease-2")).toBe(true);
 
       const claimantOnNewLease: DurableRecoveryIdentity = {
-        ...sourceIdentity,
-        environmentLeaseId: "lease-2",
-        runId: "run-2",
-        turnId: "turn-2",
-        itemId: "item-2",
+        ...sourceIdentity, environmentLeaseId: "lease-2", runId: "run-2", turnId: "turn-2", itemId: "item-2",
       };
       const suspendedSourceOnNewLease = {
-        schema: "paperclip.runner.durable.state.v1",
-        lifecycle: "suspended",
-        ...sourceIdentity,
-        environmentLeaseId: "lease-2",
+        schema: "paperclip.runner.durable.state.v1", lifecycle: "suspended", ...sourceIdentity, environmentLeaseId: "lease-2",
       };
 
       replacementAttempt = createCapabilityRunnerdCodexTransport({
-        provider: "codex",
-        runnerArtifact,
-        stateDirectory: harness.root,
-        prpIdentity: claimantOnNewLease,
+        provider: "codex", runnerArtifact, stateDirectory: harness.root, prpIdentity: claimantOnNewLease,
         lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
-        resumeProviderSession: {
-          driverSessionId: opened.thread.id,
-          providerSessionId: opened.thread.sessionId,
-        },
-        readRunnerState: async () => peer2?.readState() ?? suspendedSourceOnNewLease,
+        resumeProviderSession: { driverSessionId: opened.thread.id, providerSessionId: opened.thread.sessionId },
+        readRunnerState: async () => box.peer2?.readState() ?? suspendedSourceOnNewLease,
         prepareExternalRunnerState: async () => undefined,
         archiveExternalRunnerState: async () => suspendedSourceOnNewLease,
         prepareLaunch: async (req) => makePreparedLaunch(req, "/workspace", `cfg-replacement-${req.identity.runId}`),
         controlPlaneRegistration: async (authority) => {
           harness.setAuthority(authority);
-          authority.setCheckpointPersistence(async (cp) => {
-            latestCheckpoint = cp;
-          });
+          authority.setCheckpointPersistence(async (cp) => { box.latestCheckpoint = cp; });
           return { connectUrl: harness.connectUrl, release: async () => undefined, checkpoint: async () => undefined };
         },
-        runnerProcessLauncher: (spec) => {
-          peer2 = startSimulatedPeer(harness.connectUrl, spec);
-          return peer2;
-        },
+        runnerProcessLauncher: (spec) => { box.peer2 = startSimulatedPeer(harness.connectUrl, spec); return box.peer2; },
       });
 
       await expect(replacementAttempt.transport.request("thread/read", {})).resolves.toMatchObject({
         thread: { id: opened.thread.id, sessionId: opened.thread.sessionId },
       });
     } finally {
-      peer1?.closeSocket();
-      peer2?.closeSocket();
+      box.peer1?.closeSocket();
+      box.peer2?.closeSocket();
       await replacementAttempt?.transport.close().catch(() => undefined);
       await unavailableAttempt?.transport.close().catch(() => undefined);
       await first.transport.close().catch(() => undefined);
@@ -647,11 +600,27 @@ describe("pre-activation control-plane checkpoint rollback", () => {
       provider: { kind: "codex", command: "/guest/codex", args: [], cwd: "/workspace" },
       authorizedTools: {},
     });
+    const baselineRequirements = runnerProviderLaunchRequirements(
+      { provider: "codex" },
+      sourceIdentity,
+      {},
+      null,
+      "",
+    );
+    const baselinePrepared = makePreparedLaunch(baselineRequirements, "/workspace", "cfg-baseline-run-1");
+    seededCore.persistPreparedLaunchConfiguration(
+      sourceIdentity,
+      baselinePrepared.configurationId,
+      preparedLaunchPolicy(baselineRequirements),
+    );
     const baselineTicketIds = Object.keys(seededCore.store.state.tickets);
     await seededCore.stop();
 
-    let latestCheckpoint: DurablePrpCheckpoint | null = null;
-    let peer2: ReturnType<typeof startSimulatedPeer> | null = null;
+    const box: {
+      latestCheckpoint: DurablePrpCheckpoint | null;
+      peer2: ReturnType<typeof startSimulatedPeer> | null;
+      resumeCalls: number;
+    } = { latestCheckpoint: null, peer2: null, resumeCalls: 0 };
 
     const adoptedAttempt = createCapabilityRunnerdCodexTransport({
       provider: "codex",
@@ -662,6 +631,8 @@ describe("pre-activation control-plane checkpoint rollback", () => {
       externallySandboxed: true,
       lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
       resumeProviderSession: { driverSessionId: "thread_codex_1", providerSessionId: "prov_codex_1" },
+      recoveryLaunch: { requirements: baselineRequirements },
+      prepareLaunch: async (req) => makePreparedLaunch(req, "/workspace", `cfg-adopted-${req.identity.runId}`),
       readRunnerState: async () => ({
         schema: "paperclip.runner.durable.state.v1",
         lifecycle: "ready",
@@ -676,7 +647,7 @@ describe("pre-activation control-plane checkpoint rollback", () => {
       },
       controlPlaneRegistration: async (authority) => {
         authority.setCheckpointPersistence(async (cp) => {
-          latestCheckpoint = cp;
+          box.latestCheckpoint = cp;
         });
         return {
           connection: { mode: "external" as const },
@@ -689,7 +660,13 @@ describe("pre-activation control-plane checkpoint rollback", () => {
       releaseResume: {
         releasedSource: sourceIdentity,
         release: async () => undefined,
-        resume: async () => "unavailable",
+        resume: async () => {
+          box.resumeCalls += 1;
+          if (box.resumeCalls === 1) {
+            throw new Error("transient_claim_rpc_error");
+          }
+          return "unavailable";
+        },
       },
       runnerProcessLauncher: () => {
         throw new Error("unexpected launch during adopted claim");
@@ -701,13 +678,15 @@ describe("pre-activation control-plane checkpoint rollback", () => {
       await expect(adoptedAttempt.transport.request("thread/read", {})).rejects.toThrow(
         "native_runner_reuse_unavailable",
       );
+      expect(box.resumeCalls).toBe(2);
       await adoptedAttempt.transport.close();
 
-      expect(latestCheckpoint).not.toBeNull();
-      const decodedHeader = JSON.parse(decodeDurablePrpCheckpoint(latestCheckpoint!.records).records.get("header")!) as {
+      expect(box.latestCheckpoint).not.toBeNull();
+      const decodedHeader = JSON.parse(decodeDurablePrpCheckpoint(box.latestCheckpoint!.records).records.get("header")!) as {
         state: { tickets: Record<string, unknown> };
       };
       expect(Object.keys(decodedHeader.state.tickets)).toEqual(baselineTicketIds);
+      await expect(readFile(join(harness.root, "launch-preparation.json"))).rejects.toMatchObject({ code: "ENOENT" });
 
       const controlPlaneFile = join(harness.root, "control-plane", "control-plane-state.json");
       const diskAfterUnavailable = JSON.parse(await readFile(controlPlaneFile, "utf8")) as Record<string, unknown>;
@@ -739,7 +718,7 @@ describe("pre-activation control-plane checkpoint rollback", () => {
         prpIdentity: claimantOnNewLease,
         lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
         resumeProviderSession: { driverSessionId: "thread_codex_1", providerSessionId: "prov_codex_1" },
-        readRunnerState: async () => peer2?.readState() ?? suspendedSourceOnNewLease,
+        readRunnerState: async () => box.peer2?.readState() ?? suspendedSourceOnNewLease,
         prepareExternalRunnerState: async () => undefined,
         archiveExternalRunnerState: async () => suspendedSourceOnNewLease,
         prepareLaunch: async (req) => makePreparedLaunch(req, "/workspace", `cfg-replacement-${req.identity.runId}`),
@@ -748,8 +727,8 @@ describe("pre-activation control-plane checkpoint rollback", () => {
           return { connectUrl: harness.connectUrl, release: async () => undefined, checkpoint: async () => undefined };
         },
         runnerProcessLauncher: (spec) => {
-          peer2 = startSimulatedPeer(harness.connectUrl, spec);
-          return peer2;
+          box.peer2 = startSimulatedPeer(harness.connectUrl, spec);
+          return box.peer2;
         },
       });
 
@@ -757,7 +736,7 @@ describe("pre-activation control-plane checkpoint rollback", () => {
         thread: { id: "thread_codex_1", sessionId: "prov_codex_1" },
       });
     } finally {
-      peer2?.closeSocket();
+      box.peer2?.closeSocket();
       await replacementAttempt?.transport.close().catch(() => undefined);
       await adoptedAttempt.transport.close().catch(() => undefined);
       await harness.cleanup();
@@ -783,7 +762,7 @@ describe("pre-activation control-plane checkpoint rollback", () => {
     let attachPhase = false;
     const run2Release = vi.fn(async () => undefined);
     const run1Release = vi.fn(async () => undefined);
-    let peer: ReturnType<typeof startSimulatedPeer> | null = null;
+    const box: { peer: ReturnType<typeof startSimulatedPeer> | null } = { peer: null };
     let persistenceBound = false;
 
     const bundle = createCapabilityRunnerdCodexTransport({
@@ -792,7 +771,7 @@ describe("pre-activation control-plane checkpoint rollback", () => {
       stateDirectory: harness.root,
       prpIdentity: identity1,
       lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
-      readRunnerState: async () => peer!.readState(),
+      readRunnerState: async () => box.peer!.readState(),
       authorizeRunnerAdoption: async () => undefined,
       canOverlapWarmHostPrepareWithAttach: (authority) => authority.supportsInPlaceWarmRotation(),
       prepareLaunch: async (req) => {
@@ -817,13 +796,14 @@ describe("pre-activation control-plane checkpoint rollback", () => {
         };
       },
       runnerProcessLauncher: (spec) => {
-        peer = startSimulatedPeer(harness.connectUrl, spec, {
+        box.peer = startSimulatedPeer(harness.connectUrl, spec, {
           inPlaceWarmTransition: true,
+          attachEventSpacingMs: 35,
           onRunAttachCompleted: (targetRunId) => {
             if (targetRunId === "run-2") releaseOverlappedPrepare();
           },
         });
-        return peer;
+        return box.peer;
       },
     });
 
@@ -847,7 +827,7 @@ describe("pre-activation control-plane checkpoint rollback", () => {
       await bundle.transport.close();
       expect(flushedByRunId.has("run-2")).toBe(false);
     } finally {
-      peer?.closeSocket();
+      box.peer?.closeSocket();
       await bundle.transport.close().catch(() => undefined);
       await harness.cleanup();
     }
@@ -866,7 +846,8 @@ describe("pre-activation control-plane checkpoint rollback", () => {
 
     const flushedByRunId = new Map<string, DurablePrpCheckpoint>();
     let attachPhase = false;
-    let peer: ReturnType<typeof startSimulatedPeer> | null = null;
+    let remainingRun2AttachFailures = 2;
+    const box: { peer: ReturnType<typeof startSimulatedPeer> | null } = { peer: null };
     let persistenceBound = false;
 
     const bundle = createCapabilityRunnerdCodexTransport({
@@ -875,7 +856,7 @@ describe("pre-activation control-plane checkpoint rollback", () => {
       stateDirectory: harness.root,
       prpIdentity: identity1,
       lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
-      readRunnerState: async () => peer!.readState(),
+      readRunnerState: async () => box.peer!.readState(),
       authorizeRunnerAdoption: async () => undefined,
       canOverlapWarmHostPrepareWithAttach: (authority) => authority.supportsInPlaceWarmRotation(),
       releaseResume: { release: async () => undefined, resume: async () => "unavailable" },
@@ -895,8 +876,18 @@ describe("pre-activation control-plane checkpoint rollback", () => {
         };
       },
       runnerProcessLauncher: (spec) => {
-        peer = startSimulatedPeer(harness.connectUrl, spec, { inPlaceWarmTransition: true });
-        return peer;
+        box.peer = startSimulatedPeer(harness.connectUrl, spec, {
+          inPlaceWarmTransition: true,
+          attachEventSpacingMs: 35,
+          shouldFailRunAttach: (targetRunId) => {
+            if (targetRunId === "run-2" && remainingRun2AttachFailures > 0) {
+              remainingRun2AttachFailures -= 1;
+              return true;
+            }
+            return false;
+          },
+        });
+        return box.peer;
       },
     });
 
@@ -910,18 +901,23 @@ describe("pre-activation control-plane checkpoint rollback", () => {
       await completeTurn(bundle.transport, "Turn 1");
 
       attachPhase = true;
-      await bundle.transport.attachRun!({ runId: "run-2", turnId: "turn-2", itemId: "item-2" });
+      await expect(
+        bundle.transport.attachRun!({ runId: "run-2", turnId: "turn-2", itemId: "item-2" }),
+      ).rejects.toThrow(/run\.attach|native_runner_prp_run_rotation_failed/);
+      expect(flushedByRunId.has("run-2")).toBe(false);
+
+      await bundle.transport.attachRun!({ runId: "run-2", turnId: "turn-2-retry", itemId: "item-2-retry" });
       await vi.waitFor(() => expect(flushedByRunId.has("run-2")).toBe(true));
       await completeTurn(bundle.transport, "Turn 2");
 
       const identity2: DurableRecoveryIdentity = {
         ...identity1,
         runId: "run-2",
-        turnId: "turn-2",
-        itemId: "item-2",
+        turnId: "turn-2-retry",
+        itemId: "item-2-retry",
       };
       expect(await bundle.transport.release!()).toEqual(identity2);
-      peer?.closeSocket();
+      box.peer?.closeSocket();
       await bundle.transport.retireReleasedController!();
       flushedByRunId.get("run-2")!.restoreSessionDirectory(harness.root);
 
@@ -973,7 +969,7 @@ describe("pre-activation control-plane checkpoint rollback", () => {
       expect(diskAfterIndeterminate.identity).toEqual(claimant3);
       expect(flushedByRunId.has("run-3")).toBe(true);
     } finally {
-      peer?.closeSocket();
+      box.peer?.closeSocket();
       await indeterminateAttempt?.transport.close().catch(() => undefined);
       await bundle.transport.close().catch(() => undefined);
       await harness.cleanup();

@@ -205,6 +205,15 @@ impl CredentialObserver {
         payload: &Value,
         host_file: Option<PathBuf>,
     ) -> Result<(), DurableRunnerError> {
+        self.configure_with_host_file_and_env(payload, host_file, |name| std::env::var(name).ok())
+    }
+
+    pub(crate) fn configure_with_host_file_and_env(
+        &mut self,
+        payload: &Value,
+        host_file: Option<PathBuf>,
+        env_var: impl Fn(&str) -> Option<String>,
+    ) -> Result<(), DurableRunnerError> {
         let observe = payload.get("observeCredentials") == Some(&Value::Bool(true));
         if !observe && host_file.is_none() {
             return Ok(());
@@ -270,12 +279,11 @@ impl CredentialObserver {
                         .ok()
                         .map(|(bytes, _)| bytes)
                 } else if name == "grok" || name == "antigravity" {
-                    std::env::var(if name == "grok" {
+                    env_var(if name == "grok" {
                         "PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET"
                     } else {
                         "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET"
                     })
-                    .ok()
                     .filter(|value| !value.trim().is_empty())
                     .map(String::into_bytes)
                 } else {
