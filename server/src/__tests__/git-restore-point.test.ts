@@ -78,6 +78,30 @@ describe("git restore points", () => {
     return target;
   }
 
+  it("finishes pending file checks before reporting a failed read", async () => {
+    await write(work, "first.txt", "a");
+    await write(work, "second.txt", "b");
+    const failure = new Error("failed read");
+    const original = fs.lstat;
+    let finished = false;
+    const stat = vi.spyOn(fs, "lstat").mockImplementation(async (file, options) => {
+      const name = path.basename(String(file));
+      if (name === "first.txt") throw failure;
+      const result = await original(file, options);
+      if (name === "second.txt") {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        finished = true;
+      }
+      return result;
+    });
+    try {
+      await expect(captureRestorePoint({ cwd: work, upstreamCommits: upstream() })).rejects.toBe(failure);
+      expect(finished).toBe(true);
+    } finally {
+      stat.mockRestore();
+    }
+  });
+
   it("returns nothing when the workspace is fully reproducible from the remote", async () => {
     await write(work, "node_modules/pkg/index.js", "ignored\n");
     expect(await captureRestorePoint({ cwd: work, upstreamCommits: upstream() })).toBeNull();
@@ -328,6 +352,36 @@ describe("git restore points", () => {
       await write(work, "node_modules/pkg/index.js", "regenerable\n");
       await write(work, ".env", "TOKEN=never-saved\n");
     }
+
+    it("checks ignored files in bounded groups and preserves their Git tree", async () => {
+      await write(work, ".gitignore", "evidence/\n");
+      const files = Array.from({ length: 270 }, (_, i) => "evidence/file-" + i);
+      await Promise.all(files.map(file => write(work, file, file)));
+      const original = fs.lstat;
+      let active = 0;
+      let peak = 0;
+      const stat = vi.spyOn(fs, "lstat").mockImplementation(async (file, options) => {
+        if (path.basename(path.dirname(String(file))) !== "evidence") return original(file, options);
+        peak = Math.max(peak, ++active);
+        try {
+          return await original(file, options);
+        } finally {
+          active--;
+        }
+      });
+      try {
+        const captured = await captureRestorePoint({ cwd: work, upstreamCommits: upstream() });
+        expect(peak).toBeGreaterThan(1);
+        expect(peak).toBeLessThan(files.length);
+        expect(active).toBe(0);
+        const restored = await freshClone("restored-batch");
+        const manifest = await importRestorePoint({ repositoryCwd: restored, payload: captured!.payload });
+        await applyRestorePoint({ cwd: restored, manifest });
+        expect(await read(restored, files.at(-1)!)).toBe(files.at(-1));
+      } finally {
+        stat.mockRestore();
+      }
+    });
 
     it("saves ignored files that are not regenerable, as a v2 payload", async () => {
       await ignoredWork();

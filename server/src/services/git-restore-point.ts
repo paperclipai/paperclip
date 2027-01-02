@@ -183,6 +183,19 @@ async function copyIndex(cwd: string, target: string) {
   });
 }
 
+async function* inspectPaths<T>(files: string[], inspect: (file: string) => Promise<T>, signal?: AbortSignal) {
+  const batchSize = 128;
+  for (let start = 0; start < files.length; start += batchSize) {
+    signal?.throwIfAborted();
+    const batch = files.slice(start, start + batchSize);
+    const results = await Promise.allSettled(batch.map(inspect));
+    for (const [index, result] of results.entries()) {
+      if (result.status === "rejected") throw result.reason;
+      yield [batch[index]!, result.value] as const;
+    }
+  }
+}
+
 async function scanChangedPaths(cwd: string, limits: RestorePointLimits, signal?: AbortSignal) {
   const changed = new Set([
     ...nulList(await git(cwd, ["ls-files", "-z", "--modified"], { signal })),
@@ -193,12 +206,13 @@ async function scanChangedPaths(cwd: string, limits: RestorePointLimits, signal?
   if (changed.size > limits.maxFiles) throw new RestorePointSkip("restore_point_too_large");
   let totalBytes = 0;
   const modes: Array<{ path: string; mode: number }> = [];
-  for (const relative of changed) {
+  for await (const [relative, stat] of inspectPaths([...changed], async relative => {
     if (relative.endsWith("/")) throw new RestorePointSkip("untracked_nested_repository");
-    const stat = await fs.lstat(path.join(cwd, relative)).catch((error: NodeJS.ErrnoException) => {
+    return fs.lstat(path.join(cwd, relative)).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") return null;
       throw error;
     });
+  }, signal)) {
     if (!stat) continue;
     if (stat.isDirectory()) throw new RestorePointSkip("untracked_nested_repository");
     if (!stat.isFile() && !stat.isSymbolicLink()) throw new RestorePointSkip("unsupported_special_file");
@@ -233,10 +247,11 @@ async function rawIgnoredTree(cwd: string, env: Record<string, string>, temporar
   if (files.length === 0) return null;
   const entries: string[] = [];
   const regular: string[] = [];
-  for (const file of files) {
+  for await (const [file, stat] of inspectPaths(files, async file => {
     if (file.endsWith("/")) throw new RestorePointSkip("untracked_nested_repository");
     if (/[\n\r]/.test(file)) throw new RestorePointSkip("unsupported_path");
-    const stat = await fs.lstat(path.join(cwd, file));
+    return fs.lstat(path.join(cwd, file));
+  }, signal)) {
     if (stat.isSymbolicLink()) {
       const blob = await gitText(cwd, ["hash-object", "-w", "--no-filters", "--stdin"], { env, signal,
         input: await fs.readlink(path.join(cwd, file), { encoding: "buffer" }) });
@@ -249,9 +264,10 @@ async function rawIgnoredTree(cwd: string, env: Record<string, string>, temporar
     const blobs = (await gitText(cwd, ["hash-object", "-w", "--no-filters", "--stdin-paths"], { env, signal,
       input: regular.map(quoteGitPath).join("\n") + "\n" })).split("\n");
     if (blobs.length !== regular.length || blobs.some(blob => !SHA.test(blob))) throw new RestorePointSkip("unsupported_path");
-    for (const [index, file] of regular.entries()) {
-      const mode = (await fs.lstat(path.join(cwd, file))).mode & 0o111 ? "100755" : "100644";
-      entries.push(`${mode} ${blobs[index]}\t${file}`);
+    let index = 0;
+    for await (const [file, stat] of inspectPaths(regular, file => fs.lstat(path.join(cwd, file)), signal)) {
+      const mode = stat.mode & 0o111 ? "100755" : "100644";
+      entries.push(`${mode} ${blobs[index++]}\t${file}`);
     }
   }
   const ignoredEnv = { ...env, GIT_INDEX_FILE: path.join(temporary, "ignored-index") };
@@ -270,8 +286,9 @@ async function writeIgnoredFiles(cwd: string, commit: string, signal?: AbortSign
     }
     return { mode: match[1]!, blob: match[2]!, size: Number(match[3]), target };
   });
-  for (const entry of entries) {
-    if (await fs.lstat(entry.target).then(() => true, () => false)) throw new RestorePointRestoreFailure("ignored_files_conflict");
+  const targets = entries.map(entry => entry.target);
+  for await (const [, exists] of inspectPaths(targets, target => fs.lstat(target).then(() => true, () => false), signal)) {
+    if (exists) throw new RestorePointRestoreFailure("ignored_files_conflict");
   }
   const contents = await git(cwd, ["cat-file", "--batch"], { signal, input: entries.map((entry) => entry.blob).join("\n") + "\n",
     maxBuffer: entries.reduce((total, entry) => total + entry.size + 128, 4096) });
