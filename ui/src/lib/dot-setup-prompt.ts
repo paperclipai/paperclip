@@ -50,14 +50,19 @@ export function dotVerificationTarget(
   return { companyId, agentId, userId, bindingId: binding.id, generation: binding.generation };
 }
 
-export function dotVerificationPrompt({ companyId, agentId, userId, bindingId, generation }: DotVerificationTarget) {
+export function dotVerificationPrompt({ companyId, agentId, userId, bindingId, generation }: DotVerificationTarget, manualSetup = false) {
   return [
-    "Finish event verification only on the attached Paperclip plugin. Keep prior instructions. Do not connect again, change permissions or start work. Skip avatar import even if the test response suggests it.",
+    manualSetup ? "Finish initial setup on the Paperclip plugin I connected and attached. Do not connect again, change permissions or start work."
+      : "Finish event verification only on the attached Paperclip plugin. Keep prior instructions. Do not connect again, change permissions or start work. Skip avatar import even if the test response suggests it.",
     `Check paperclip_dot_capabilities for provider=openai_dot, companyId=${companyId}, agentId=${agentId}, responsibleUser.id=${userId} and no assignment. If any check fails, stop and tell me. If already ready, report that and stop.`,
     `Call paperclip_dot_inbox from your last cursor for this exact binding and generation (after=0 if none). Require bindingId=${bindingId} and generation=${generation}. Stop on any mismatch or fence.`,
     `Reuse the active paperclip.dot.mailbox_updated subscription or subscribe with that company and binding ID and verify the callback. Renew before refreshBefore. On events, drain from your last cursor. ${dotScheduleInstructions}`,
     "Use paperclip_dot_confirm_event only for the newest readiness_challenge in the inbox for this exact binding and generation. Ignore older challenges, even if the cursor stays at 0. If the event expires or never arrives, ask me to choose Retry test event in the invitation or Test event delivery in Runtime. Then check for a new challenge.",
-    "After confirmation, check paperclip_dot_capabilities again and tell me whether the agent is ready or still preparing.",
+    ...(manualSetup ? [
+      "I authorize a one-time import of your current Dot profile picture during setup. After confirmation, if it returns avatarSetupInstructions, follow them with paperclip_dot_set_avatar. If you cannot import your real picture, keep the agent’s current Paperclip avatar.",
+      dotChatInstructions,
+      "Check paperclip_dot_capabilities again and report readiness and the avatar result. Use direct tools for lookups and edits I request in Dot. Use Runner for delegated work.",
+    ] : ["After confirmation, check paperclip_dot_capabilities again and tell me whether the agent is ready or still preparing."]),
   ].join("\n\n");
 }
 

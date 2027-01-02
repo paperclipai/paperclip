@@ -11,7 +11,7 @@ import { cn } from "../lib/utils";
 import { AgentSetupPrompt } from "./AgentSetupPrompt";
 
 export function DotConnectionPrompt({ purpose, target, align, className }: {
-  purpose: "verify" | "renew";
+  purpose: "verify" | "renew" | "manual-setup";
   target: DotVerificationTarget;
   align?: "end";
   className?: string;
@@ -26,14 +26,15 @@ export function DotConnectionPrompt({ purpose, target, align, className }: {
   if (!currentOperator) return null;
 
   const renewal = purpose === "renew";
+  const manualSetup = purpose === "manual-setup";
   return <div className={cn("min-w-0 space-y-2", className)}>
     <AgentSetupPrompt
-      label={renewal ? "Copy renewal prompt" : "Copy verification prompt"}
-      title={renewal ? "Restore Dot task updates" : "Verify task updates"}
+      label={renewal ? "Copy renewal prompt" : manualSetup ? "Copy manual setup prompt" : "Copy verification prompt"}
+      title={renewal ? "Restore Dot task updates" : manualSetup ? "Finish setup in Dot" : "Verify task updates"}
       description="Send this to your Dot with the connected plugin attached."
       align={align}
       agent={{ name: "Dot", src: "/brands/adapters/openai-dot.svg" }}
-      prompt={renewal ? dotSubscriptionRenewalPrompt(target) : dotVerificationPrompt(target)}
+      prompt={renewal ? dotSubscriptionRenewalPrompt(target) : dotVerificationPrompt(target, manualSetup)}
       validatePrompt={async () => {
         const state = await dotInvitationsApi.connection(companyId, agentId, undefined, true).catch(() => undefined);
         const current = renewal ? dotSubscriptionRenewalTarget(state, companyId, agentId, userId)
