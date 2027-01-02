@@ -835,6 +835,12 @@ export function filterZombieCoalesceTarget<
   return target && isZombieRun(target, tracked) ? null : target;
 }
 
+function isExternalChatWakeSource(source: unknown): boolean {
+  return CHAT_PROVIDERS.some(
+    (provider) => source === `chat:${provider}` || source === `chat:${provider}:recovery`,
+  );
+}
+
 export function shouldAutoCheckoutIssueForWake(input: {
   contextSnapshot: Record<string, unknown> | null | undefined;
   issueStatus: string | null;
@@ -848,25 +854,41 @@ export function shouldAutoCheckoutIssueForWake(input: {
   const executionState = parseIssueExecutionState(input.issueExecutionState);
   if (executionState?.status === "pending") return false;
 
-  const issueStatus = readNonEmptyString(input.issueStatus);
-  if (
-    issueStatus !== "todo" &&
-    issueStatus !== "backlog" &&
-    issueStatus !== "blocked" &&
-    issueStatus !== "in_progress"
-  ) {
-    return false;
-  }
-
   // A compaction run does no task work, so it never claims a parked task.
   if (isContextCompactionRun(input.contextSnapshot)) return false;
   const wakeReason = readNonEmptyString(input.contextSnapshot?.wakeReason);
   if (!wakeReason) return false;
+
+  const issueStatus = readNonEmptyString(input.issueStatus);
+  // An external chat wake keeps the task in review: the run must first prove its
+  // reviewed chat binding, and that check only applies while in review.
+  const startsWorkFromReview = issueStatus === "in_review" &&
+    !isExternalChatWakeSource(input.contextSnapshot?.source) &&
+    (wakeReason === "issue_commented" || wakeReason === "issue_assigned") &&
+    input.contextSnapshot?.reviewPathLost !== true;
+  if (
+    issueStatus !== "todo" &&
+    issueStatus !== "backlog" &&
+    issueStatus !== "blocked" &&
+    issueStatus !== "in_progress" &&
+    !startsWorkFromReview
+  ) {
+    return false;
+  }
   if (wakeReason === "issue_comment_mentioned") return false;
   if (wakeReason === "source_scoped_recovery_action") return false;
   if (wakeReason.startsWith("execution_")) return false;
 
   return true;
+}
+
+export function autoCheckoutExpectedStatuses(input: {
+  issueStatus: string | null;
+  workspaceReconstructionActionId: unknown;
+}) {
+  if (typeof input.workspaceReconstructionActionId === "string") return ["todo"];
+  if (input.issueStatus === "in_review") return ["todo", "backlog", "blocked", "in_review"];
+  return ["todo", "backlog", "blocked"];
 }
 
 export function resolvedInteractionCheckoutExpectedStatuses() {
@@ -3026,11 +3048,15 @@ export function heartbeatService(
               : undefined,
         });
         let checkedOutIssue: Awaited<ReturnType<typeof issuesSvc.checkout>> | null = null;
+        const expectedStatuses = autoCheckoutExpectedStatuses({
+          issueStatus: issueContext.status,
+          workspaceReconstructionActionId: context.workspaceReconstructionActionId,
+        });
         try {
           checkedOutIssue = await timePreparation("issue_checkout", () => issuesSvc.checkout(
             issueId,
             agent.id,
-            typeof context.workspaceReconstructionActionId === "string" ? ["todo"] : ["todo", "backlog", "blocked"],
+            expectedStatuses,
             run.id,
             { companyId: agent.companyId, includeLabels: false },
           ));
@@ -3054,11 +3080,7 @@ export function heartbeatService(
       if (
         issueId &&
         ((issueContext?.status === "in_review" &&
-          CHAT_PROVIDERS.some(
-            (provider) =>
-              context.source === `chat:${provider}` ||
-              context.source === `chat:${provider}:recovery`,
-          )) ||
+          isExternalChatWakeSource(context.source)) ||
           (context.source === "issue.interaction.respond" &&
             context.externalChatContinuation === true &&
             context.interactionKind === "ask_user_questions" &&
