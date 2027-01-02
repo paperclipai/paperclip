@@ -166,6 +166,8 @@ describe("aiConnectionDisplayLabel", () => {
   it("names a subscription by its provider and the signed-in account", () => {
     expect(aiConnectionDisplayLabel({ ...account, provider: "openai", name: "My OpenAI", accountLabel: "ada@example.com", ownerName: "Ada" }))
       .toBe("OpenAI subscription · ada@example.com");
+    expect(aiConnectionDisplayLabel({ ...account, name: "Work account", accountLabel: undefined, ownerName: "Ada" }))
+      .toBe("Claude subscription · Work account");
   });
   it("keeps the given name of an API key and says when it is shared", () => {
     expect(aiConnectionDisplayLabel({ ...account, method: "api_key", name: "Team Anthropic key", ownership: "shared", ownerName: "Ada" }))
