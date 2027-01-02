@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { agents, companies, createDb, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { issueService } from "./issues.js";
@@ -544,16 +544,33 @@ describeEmbeddedPostgres("issue effort override writes", () => {
   it("does not save an unchecked effort when an assignee appears concurrently", async () => {
     const [issue] = await db.insert(issues).values({ companyId, title: "Unassigned task" }).returning();
     let releaseLock!: () => void;
-    const lockHeld = new Promise<void>((resolve) => { releaseLock = resolve; });
+    let signalLockHeld!: () => void;
+    const lockHeld = new Promise<void>((resolve) => { signalLockHeld = resolve; });
+    const release = new Promise<void>((resolve) => { releaseLock = resolve; });
     const assigning = db.transaction(async (tx) => {
       await tx.select().from(issues).where(eq(issues.id, issue!.id)).for("update");
       await tx.update(issues).set({ assigneeAgentId: agentId }).where(eq(issues.id, issue!.id));
-      await lockHeld;
+      signalLockHeld();
+      await release;
     });
+    // Only start the update once the assigning transaction holds the row
+    // lock, so its pre-lock read still sees the unassigned issue.
+    await lockHeld;
     const updating = issueService(db).update(issue!.id, { assigneeAdapterOverrides: unsupported });
     const rejection = expect(updating).rejects.toMatchObject({ status: 409 });
-    // Let the update read the unassigned row and block on its lock.
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    // Wait until the update is actually blocked on the row lock instead of
+    // guessing with a sleep: poll pg_stat_activity for a lock waiter.
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      const rows = await db.execute(sql`
+        select count(*)::int as waiters from pg_stat_activity
+        where wait_event_type = 'Lock' and pid <> pg_backend_pid()
+      `);
+      const waiters = Number(Array.from(rows as unknown as Iterable<{ waiters: number }>)[0]?.waiters ?? 0);
+      if (waiters > 0) break;
+      if (Date.now() > deadline) throw new Error("update never blocked on the issue row lock");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
     releaseLock();
     await assigning;
     await rejection;
