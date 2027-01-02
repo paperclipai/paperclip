@@ -80,6 +80,23 @@ describe("resolveSkillListingAdapterConfig", () => {
     });
   });
 
+  it("normalizes OPENCODE_CONFIG_DIR and HOME for opencode_local", () => {
+    const adapter = findServerAdapter("opencode_local");
+    expect(adapter?.skillListingEnvKeys).toEqual(["OPENCODE_CONFIG_DIR", "HOME"]);
+    const result = resolveSkillListingAdapterConfig(adapter?.skillListingEnvKeys, {
+      env: {
+        OPENCODE_CONFIG_DIR: { type: "plain", value: "/tmp/opencode-config" },
+        HOME: "/tmp/home",
+        OPENAI_API_KEY: { type: "secret_ref", secretId: "sec-openai", version: "latest" },
+      },
+    });
+    expect(result.needsSecretResolution).toBe(false);
+    expect(result.config.env).toEqual({
+      OPENCODE_CONFIG_DIR: "/tmp/opencode-config",
+      HOME: "/tmp/home",
+    });
+  });
+
   it("falls back to secret resolution when skillListingEnvKeys is undefined (external overrides or unknown adapters)", () => {
     const result = resolveSkillListingAdapterConfig(undefined, {
       env: { SOME_CUSTOM_KEY: { type: "plain", value: "/tmp/custom" } },
@@ -230,5 +247,43 @@ describe("buildAgentSkillSnapshotPayload", () => {
         }),
       }),
     );
+  });
+
+  it("lists opencode_local skills from the agent's OPENCODE_CONFIG_DIR skills home", async () => {
+    const adapter = findServerAdapter("opencode_local");
+    mockConnectorRuntime.resolveConnectorAssignments.mockResolvedValue([]);
+    mockConnectorRuntime.applyConnectorSkills.mockImplementation(async (cfg) => cfg);
+    mockConnectorRuntime.annotateConnectorSkills.mockImplementation((snap) => snap);
+    const resolveSecrets = vi.fn();
+
+    const result = await buildAgentSkillSnapshotPayload({
+      db: {} as Db,
+      agent: {
+        id: "agent-3",
+        companyId: "company-1",
+        adapterType: "opencode_local",
+        adapterConfig: {
+          env: {
+            HOME: { type: "plain", value: "/tmp/paperclip-opencode-listing-home" },
+            OPENCODE_CONFIG_DIR: { type: "plain", value: "/tmp/paperclip-opencode-listing-config" },
+            OPENAI_API_KEY: { type: "secret_ref", secretId: "sec-openai", version: "latest" },
+          },
+        },
+      },
+      adapterListSkills: adapter!.listSkills!,
+      skillListingEnvKeys: adapter!.skillListingEnvKeys,
+      resolveSecrets,
+      getExperimentalSettings: vi.fn().mockResolvedValue({ enableBetaSkills: false }),
+      listReadOnlyRuntimeSkillEntries: vi.fn().mockResolvedValue([
+        { key: "org/skill-a", runtimeName: "skill-a", source: "/tmp/paperclip-opencode-listing-source/skill-a" },
+      ]),
+      withAssignedSkillVersions: (snap) => snap,
+    });
+
+    expect(resolveSecrets).not.toHaveBeenCalled();
+    expect(result.entries.find((entry) => entry.key === "org/skill-a")?.targetPath).toBe(
+      "/tmp/paperclip-opencode-listing-config/skills/skill-a",
+    );
+    expect(result.warnings).not.toContain("OpenCode currently uses the shared Claude skills home (~/.claude/skills).");
   });
 });
