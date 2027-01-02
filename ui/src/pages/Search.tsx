@@ -563,7 +563,7 @@ export function Search() {
   const isLoading = queryEnabled && !isQueryViewSettled(searchView.kind);
   usePageContentReady((Boolean(selectedCompanyId) || !companiesLoading) && !isLoading);
   const hasResults = !!data && totalResults > 0;
-  const isEmpty = !!data && !isFetching && totalResults === 0;
+  const isEmpty = !!data && !searchQuery.isPlaceholderData && totalResults === 0;
   const hasError = queryEnabled && searchView.kind === "error";
   const apiError = hasError ? shapeError(searchView.error) : null;
   const apiMessage = data?.results === undefined && data ? null : null;

@@ -275,6 +275,41 @@ describe("Search page scope tab dedup and preserved counts", () => {
     expect(readTabBadge("Tasks")).toBe("Tasks12");
   });
 
+  it("keeps the create task button through a refetch but hides it for a pending scope", async () => {
+    const empty = makeSearchResponse({
+      results: [],
+      countsByType: { issue: 0, comment: 0, document: 0, artifact: 0, agent: 0, project: 0 },
+    });
+    const pending = new Promise<never>(() => {});
+    let searches = 0;
+    vi.spyOn(api, "get").mockImplementation(async (path: string) => {
+      if (path.includes("/search")) return ++searches === 1 ? empty : pending;
+      return path.includes("/auth/get-session") ? null : [];
+    });
+
+    const client = await renderSearch();
+    const createButton = () => Array.from(container.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Create task from this query",
+    );
+    const button = createButton();
+    expect(button).toBeDefined();
+
+    await act(() => {
+      button!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+      void client.invalidateQueries({ queryKey: ["company-search"] });
+    });
+    await flushReact();
+    expect(searches).toBe(2);
+    expect(createButton()).toBe(button);
+    await act(() => button!.click());
+    expect(openNewIssueMock).toHaveBeenCalledExactlyOnceWith({ title: "performance" });
+
+    await act(() => clickTab("Tasks"));
+    await flushReact();
+    expect(searches).toBe(3);
+    expect(createButton()).toBeUndefined();
+  });
+
   it("aborts superseded in-flight search request on scope switch and skips focus/remount refetches within staleTime", async () => {
     const searchCalls: Array<{ path: string; signal?: AbortSignal }> = [];
     const pendingFirst = new Promise<never>(() => {});
