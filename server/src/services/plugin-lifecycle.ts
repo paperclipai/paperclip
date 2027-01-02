@@ -47,6 +47,7 @@ import { pluginLoader, type PluginLoader } from "./plugin-loader.js";
 import type { PluginWorkerManager, WorkerStartOptions } from "./plugin-worker-manager.js";
 import { notifyPluginAvailability } from "./delivery-work-notifications.js";
 import { badRequest, notFound } from "../errors.js";
+import { announcePluginTeardown, runWithPluginReloadLock } from "./plugin-reload-lock.js";
 import { logger } from "../middleware/logger.js";
 
 // ---------------------------------------------------------------------------
@@ -456,10 +457,7 @@ export function pluginLifecycleManager(
     }
   }
 
-  async function deactivatePluginRuntime(
-    pluginId: string,
-    pluginKey: string,
-  ): Promise<void> {
+  async function revokeProviderLeases(pluginId: string, pluginKey: string): Promise<void> {
     if (workerManager?.isRunning(pluginId)) {
       try {
         const { aiProviderPluginService } = await import("./ai-provider-plugin.js");
@@ -471,6 +469,13 @@ export function pluginLifecycleManager(
         );
       }
     }
+  }
+
+  async function deactivatePluginRuntime(
+    pluginId: string,
+    pluginKey: string,
+  ): Promise<void> {
+    await revokeProviderLeases(pluginId, pluginKey);
 
     const supportsRuntimeDeactivation =
       typeof pluginLoaderInstance.hasRuntimeServices === "function"
@@ -484,11 +489,56 @@ export function pluginLifecycleManager(
     await stopWorkerIfRunning(pluginId, pluginKey);
   }
 
+  const reloadLockOwner: object = workerManager ?? {};
+  function withReloadLock<T>(
+    pluginId: string,
+    operation: string,
+    run: () => Promise<T>,
+    onWait?: () => void,
+  ): Promise<T> {
+    return runWithPluginReloadLock(reloadLockOwner, pluginId, run, () => {
+      log.info(
+        { pluginId, operation },
+        "plugin lifecycle: waiting for another reload of this plugin to finish",
+      );
+      onWait?.();
+    });
+  }
+
+  function withTeardownLock<T>(
+    pluginId: string,
+    operation: string,
+    isAllowed: (status: PluginStatus) => boolean,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    let waiting = true;
+    let withdraw: (() => void) | undefined;
+    let earlyStop: Promise<void> | undefined;
+    const stopCurrentWorker = async () => {
+      const plugin = await registry.getById(pluginId);
+      if (!waiting || !plugin || !isAllowed(plugin.status)) return;
+      withdraw = announcePluginTeardown(reloadLockOwner, pluginId);
+      await revokeProviderLeases(pluginId, plugin.pluginKey);
+      if (waiting && workerManager?.getWorker(pluginId)) await workerManager.stopWorker(pluginId);
+    };
+    return withReloadLock(pluginId, operation, async () => {
+      waiting = false;
+      await earlyStop;
+      withdraw?.();
+      return run();
+    }, () => {
+      earlyStop = stopCurrentWorker().catch((err) => log.warn(
+        { pluginId, operation, err: err instanceof Error ? err.message : String(err) },
+        "plugin lifecycle: could not stop the worker of the reload in progress",
+      ));
+    });
+  }
+
   // -----------------------------------------------------------------------
   // Public API
   // -----------------------------------------------------------------------
 
-  return {
+  const manager: PluginLifecycleManager = {
     // -- load -------------------------------------------------------------
     /**
      * load — Transitions a plugin to 'ready' status and starts its worker.
@@ -897,5 +947,19 @@ export function pluginLifecycleManager(
     once(event, listener) {
       emitter.once(event, listener);
     },
+  };
+
+  return {
+    ...manager,
+    load: (pluginId) => withReloadLock(pluginId, "load", () => manager.load(pluginId)),
+    enable: (pluginId) => withReloadLock(pluginId, "enable", () => manager.enable(pluginId)),
+    disable: (pluginId, reason) =>
+      withTeardownLock(pluginId, "disable", (status) => status === "ready", () => manager.disable(pluginId, reason)),
+    unload: (pluginId, removeData) =>
+      withTeardownLock(pluginId, "unload", (status) => status !== "uninstalled", () => manager.unload(pluginId, removeData)),
+    upgrade: (pluginId, version) =>
+      withReloadLock(pluginId, "upgrade", () => manager.upgrade(pluginId, version)),
+    restartWorker: (pluginId) =>
+      withReloadLock(pluginId, "restartWorker", () => manager.restartWorker(pluginId)),
   };
 }

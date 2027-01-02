@@ -21,6 +21,13 @@ export class PluginWorkerUnavailableError extends Error {
   }
 }
 
+export class PluginWorkerStartOvertakenError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PluginWorkerStartOvertakenError";
+  }
+}
+
 /** Find a worker refusal through the orchestrator's error wrappers. */
 export function findPluginWorkerUnavailableError(error: unknown): PluginWorkerUnavailableError | null {
   for (let cause = error, depth = 0; cause && depth < 4; cause = (cause as { cause?: unknown }).cause, depth++) {

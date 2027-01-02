@@ -131,7 +131,7 @@ function createActivationRuntime(
         running.add(pluginId);
         return {} as never;
       }),
-      getWorker: vi.fn(() => undefined),
+      getWorker: vi.fn((pluginId: string) => (running.has(pluginId) ? { status: "running" } : undefined)),
       stopWorker: vi.fn(async (pluginId: string) => {
         if (overrides.stopWorker) {
           await overrides.stopWorker(pluginId);

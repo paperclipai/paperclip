@@ -71,7 +71,7 @@ function createRuntimeServices() {
     lifecycleManager: {
       markError: vi.fn(async () => createPluginRecord()),
     },
-    workerManager: {},
+    workerManager: { isRunning: vi.fn(() => false) },
     eventBus: {},
     jobScheduler: {},
     jobStore: {},
@@ -112,7 +112,7 @@ describe("pluginLoader.loadAll error retry", () => {
       expect(mockRegistry.updateStatusIf).toHaveBeenCalledTimes(1);
       clock.mockReturnValue(160_000);
       expect(loader.requestActivationTimeoutRecovery(timeout)).toBe("in_flight");
-      expect(mockRegistry.updateStatusIf).toHaveBeenCalledTimes(2);
+      await vi.waitFor(() => expect(mockRegistry.updateStatusIf).toHaveBeenCalledTimes(2));
       await loader.stopActivationTimeoutRecovery();
       expect(loader.requestActivationTimeoutRecovery(timeout)).toBe("unavailable");
     } finally {
