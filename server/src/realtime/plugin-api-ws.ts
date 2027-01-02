@@ -4,6 +4,33 @@ import type { Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import { validateHeaderName, validateHeaderValue } from "node:http";
 import type { Request, Response } from "express";
+import {
+  LOCAL_OPERATOR_SOCKET_PROTOCOL,
+  parseLocalOperatorSocketProtocols,
+} from "@paperclipai/shared/local-operator-constants";
+
+/**
+ * The browser's subprotocols to forward to the plugin's own server: every
+ * entry except the operator marker and the entry that carries the operator
+ * token, which only authenticates the socket to Paperclip.
+ */
+export function pluginUpstreamSocketProtocols(header: string | string[] | undefined): string | null {
+  const { others } = parseLocalOperatorSocketProtocols(header);
+  return others.length ? others.join(", ") : null;
+}
+
+/**
+ * The subprotocol to answer the browser with: the plugin server's choice, or
+ * the operator marker when the page offered it and the plugin chose none. A
+ * browser closes a socket whose offered protocols get no answer.
+ */
+export function pluginBrowserSocketProtocol(
+  browserHeader: string | string[] | undefined,
+  upstreamChoice: string | undefined,
+): string | null {
+  if (upstreamChoice) return upstreamChoice;
+  return parseLocalOperatorSocketProtocols(browserHeader).offeredMarker ? LOCAL_OPERATOR_SOCKET_PROTOCOL : null;
+}
 
 export const pluginApiUpgrade = Symbol("pluginApiUpgrade");
 type UpgradeRequest = IncomingMessage & {
@@ -54,9 +81,11 @@ export function proxyPluginApiWebSocket(
   }
   url.protocol = "https:";
   const headers: Record<string, string | string[]> = { ...target.headers, Connection: "Upgrade", Upgrade: "websocket" };
-  for (const name of ["sec-websocket-key", "sec-websocket-version", "sec-websocket-protocol", "sec-websocket-extensions"]) {
+  for (const name of ["sec-websocket-key", "sec-websocket-version", "sec-websocket-extensions"]) {
     if (req.headers[name]) headers[name] = req.headers[name]!;
   }
+  const upstreamProtocols = pluginUpstreamSocketProtocols(req.headers["sec-websocket-protocol"]);
+  if (upstreamProtocols) headers["sec-websocket-protocol"] = upstreamProtocols;
   let connected = false;
   let upstream: Duplex | undefined;
   const fail = () => {
@@ -87,10 +116,16 @@ export function proxyPluginApiWebSocket(
     // Express request accounting must observe the lifetime of the upgraded stream.
     socket.once("close", () => res.emit("close"));
     let handshake = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n";
-    for (const name of ["sec-websocket-accept", "sec-websocket-protocol", "sec-websocket-extensions"]) {
+    for (const name of ["sec-websocket-accept", "sec-websocket-extensions"]) {
       const value = response.headers[name];
       if (typeof value === "string") handshake += `${name}: ${value}\r\n`;
     }
+    const upstreamChoice = response.headers["sec-websocket-protocol"];
+    const protocol = pluginBrowserSocketProtocol(
+      req.headers["sec-websocket-protocol"],
+      typeof upstreamChoice === "string" ? upstreamChoice : undefined,
+    );
+    if (protocol) handshake += `sec-websocket-protocol: ${protocol}\r\n`;
     socket.write(handshake + "\r\n");
     if (remoteHead.length) socket.write(remoteHead);
     if (head.length) remote.write(head);
