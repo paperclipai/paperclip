@@ -1680,6 +1680,29 @@ export function routineService(
               and own_issue.origin_kind = 'routine_execution'
               and own_issue.origin_id = ${routine.id}
           )`,
+          sql`not exists (
+            select 1
+            from ${routineRuns} own_routine_run
+            inner join ${issues} own_issue
+              on own_issue.company_id = own_routine_run.company_id
+              and own_issue.id = own_routine_run.linked_issue_id
+              and own_issue.origin_run_id = own_routine_run.id
+            where own_routine_run.company_id = ${routine.companyId}
+              and own_routine_run.routine_id = ${routine.id}
+              and (
+                (${activityLog.entityType} = 'issue'
+                  and own_issue.id = ${safeUuidTextSql(sql`${activityLog.entityId}`)})
+                or (${activityLog.actorType} = 'system'
+                  and own_issue.id = ${safeUuidTextSql(sql`${activityLog.details} ->> 'sourceIssueId'`)})
+                or exists (
+                  select 1
+                  from ${heartbeatRuns} own_issue_run
+                  where own_issue_run.company_id = ${routine.companyId}
+                    and own_issue_run.id = ${activityLog.runId}
+                    and own_issue.id = ${safeUuidTextSql(sql`own_issue_run.context_snapshot ->> 'issueId'`)}
+                )
+              )
+          )`,
           sql`not (
             ${activityLog.actorType} = 'system'
             and exists (

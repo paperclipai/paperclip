@@ -988,6 +988,104 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     });
   });
 
+  it("excludes plugin-managed routine work and its system cleanup from the activity gate", async () => {
+    const { agentId, companyId, projectId, routine, svc } = await seedFixture();
+    const windowStart = new Date(Date.now() - 60_000);
+    const now = new Date();
+    const dispatch = await insertDispatchedRun({ companyId, routineId: routine.id, triggeredAt: windowStart });
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      projectId,
+      title: "Plugin routine execution",
+      originKind: "plugin:paperclipai.plugin-llm-wiki:operation",
+      originId: "routine:cursor-window-processing",
+      originRunId: dispatch.id,
+    });
+    await db.update(routineRuns).set({ linkedIssueId: issueId }).where(eq(routineRuns.id, dispatch.id));
+
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      status: "completed",
+      contextSnapshot: { issueId },
+    });
+    await db.insert(activityLog).values([
+      {
+        companyId,
+        actorType: "agent",
+        actorId: agentId,
+        agentId,
+        runId,
+        action: "issue.comment_added",
+        entityType: "issue",
+        entityId: issueId,
+        createdAt: new Date(windowStart.getTime() + 1_000),
+      },
+      {
+        companyId,
+        actorType: "system",
+        actorId: "workspace_terminality_reaper",
+        action: "execution_workspace.issue_terminal_archived",
+        entityType: "execution_workspace",
+        entityId: randomUUID(),
+        details: { sourceIssueId: issueId },
+        createdAt: new Date(windowStart.getTime() + 2_000),
+      },
+      {
+        companyId,
+        actorType: "system",
+        actorId: "cost-accounting",
+        runId,
+        action: "cost.reported",
+        entityType: "cost_event",
+        entityId: randomUUID(),
+        createdAt: new Date(windowStart.getTime() + 3_000),
+      },
+    ]);
+
+    await expect(svc.evaluateActivityGate(activityGateRow(routine), now)).resolves.toMatchObject({
+      fire: false,
+      windowStart,
+      matchedActivity: null,
+    });
+  });
+
+  it("does not exclude activity on an unrelated issue merely linked by a routine run", async () => {
+    const { agentId, companyId, projectId, routine, svc } = await seedFixture();
+    const windowStart = new Date(Date.now() - 60_000);
+    const now = new Date();
+    const dispatch = await insertDispatchedRun({ companyId, routineId: routine.id, triggeredAt: windowStart });
+    const reportedIssueId = randomUUID();
+    await db.insert(issues).values({
+      id: reportedIssueId,
+      companyId,
+      projectId,
+      title: "Existing issue referenced by a standing check",
+      originKind: "human",
+    });
+    await db.update(routineRuns).set({ linkedIssueId: reportedIssueId }).where(eq(routineRuns.id, dispatch.id));
+    await db.insert(activityLog).values({
+      companyId,
+      actorType: "agent",
+      actorId: agentId,
+      agentId,
+      action: "issue.comment_added",
+      entityType: "issue",
+      entityId: reportedIssueId,
+      createdAt: new Date(windowStart.getTime() + 1_000),
+    });
+
+    await expect(svc.evaluateActivityGate(activityGateRow(routine), now)).resolves.toMatchObject({
+      fire: true,
+      windowStart,
+      matchedActivity: { action: "issue.comment_added" },
+    });
+  });
+
   it("excludes system cleanup of the routine's own execution workspaces", async () => {
     const { companyId, projectId, routine, svc } = await seedFixture();
     const windowStart = new Date(Date.now() - 60_000);
