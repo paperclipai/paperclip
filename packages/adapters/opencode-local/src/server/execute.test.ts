@@ -145,6 +145,41 @@ describe("OpenCode local skill injection", () => {
     expect(prompts[1]).toContain("Connection tools:");
   });
 
+  it("does not restart with a fresh session when a failed run only printed session text in a tool result", async () => {
+    const commandPath = path.join(configHome, "fake-opencode-tool-output");
+    await fs.writeFile(commandPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const toolResult = JSON.stringify({
+      type: "tool_use",
+      sessionID: "previous",
+      part: {
+        type: "tool",
+        tool: "read",
+        state: { status: "completed", output: "if (!req.session) throw new Error(\"no session cookie\");" },
+      },
+    });
+    const apiError = JSON.stringify({
+      type: "error",
+      sessionID: "previous",
+      error: { name: "APIError", data: { message: "Rate limit exceeded", statusCode: 429 } },
+    });
+    runProcessMock
+      .mockReset()
+      .mockResolvedValueOnce(probeResult({ stdout: `${toolResult}\n${apiError}`, exitCode: 1 }))
+      .mockResolvedValueOnce(probeResult({ stdout: JSON.stringify({ type: "text", sessionID: "fresh", part: { text: "done" } }) }));
+    const result = await execute({
+      runId: "run-tool-output-session-text",
+      agent: { id: "agent-1", companyId: "company-1", name: "OpenCode", adapterType: "opencode_local", adapterConfig: {} },
+      runtime: { sessionId: "previous", sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: { command: commandPath, cwd: configHome, model: "openai/gpt-5", env: { OPENCODE_ALLOW_ALL_MODELS: "1" } },
+      context: createPromptContextFixture(),
+      onLog: async () => {},
+    });
+    expect(runProcessMock).toHaveBeenCalledTimes(1);
+    expect(result.exitCode).toBe(1);
+    expect(result.errorMessage).toBe("Rate limit exceeded");
+    expect(result.clearSession).toBe(false);
+  });
+
   it("injects runtime skills into the configured child HOME", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-opencode-configured-home-"));
     const processHome = path.join(root, "process-home");
