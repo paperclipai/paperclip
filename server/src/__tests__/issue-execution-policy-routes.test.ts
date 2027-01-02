@@ -25,7 +25,7 @@ const mockHeartbeatService = vi.hoisted(() => ({
   wakeup: vi.fn(async () => undefined),
   triggerIssueMonitor: vi.fn(async (): Promise<{ outcome: "triggered" } | { outcome: "skipped"; reason: string }> => ({ outcome: "triggered" })),
   reportRunActivity: vi.fn(async () => undefined),
-  getRun: vi.fn(async () => null),
+  getRun: vi.fn(async (): Promise<Record<string, unknown> | null> => null),
   getActiveRunForAgent: vi.fn(async () => null),
   getQueuedAssignmentRunForIssue: vi.fn(async () => null),
   cancelRun: vi.fn(async () => null),
@@ -219,6 +219,7 @@ describe("issue execution policy routes", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockHeartbeatService.getRun.mockResolvedValue(null);
     mockIssueService.assertCheckoutOwner.mockResolvedValue({ adoptedFromRunId: null });
     mockIssueService.getByIdForUpdate.mockImplementation(async () => mockIssueService.getById());
     mockIssueService.findMentionedAgents.mockResolvedValue([]);
@@ -1794,6 +1795,51 @@ describe("issue execution policy routes", () => {
       });
       return issue;
     };
+
+    it("keeps the reviewer running when a return adds an unresolved blocker", async () => {
+      const { agentId, runId, companyId } = assigneeAgentActor;
+      const blockerId = "88888888-8888-4888-8888-888888888888";
+      const participant = { type: "agent" as const, agentId, userId: null };
+      const pending = pendingHumanApprovalIssue();
+      const issue = {
+        ...pending,
+        assigneeAgentId: agentId,
+        assigneeUserId: null,
+        executionRunId: runId,
+        executionPolicy: normalizeIssueExecutionPolicy({
+          stages: [{ id: stage1Id, type: "review", participants: [participant] }],
+        }),
+        executionState: {
+          ...pending.executionState,
+          currentStageType: "review",
+          currentParticipant: participant,
+          returnAssignee: { type: "agent", agentId: "66666666-6666-4666-8666-666666666666", userId: null },
+        },
+      };
+      const run = { id: runId, agentId, companyId, status: "running", contextSnapshot: { issueId: issue.id } };
+      mockHeartbeatService.getRun.mockResolvedValue(run);
+      mockIssueService.getById.mockImplementation(async (id) =>
+        id === blockerId ? { id, companyId, status: "todo" } : issue);
+
+      const res = await request(await createApp(assigneeAgentActor))
+        .patch(`/api/issues/${issue.id}`)
+        .send({
+          status: "in_progress",
+          comment: "Please fix the prerequisite first",
+          blockedByIssueIds: [blockerId],
+          expectedExecutionStageId: stage1Id,
+          expectedExecutionStageAttemptId: attempt1Id,
+        });
+
+      expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
+      expect(mockRunnerGoalService.projection).not.toHaveBeenCalled();
+      expect(res.status).toBe(422);
+      expect(res.body.error).toBe("Issue is blocked by unresolved blockers");
+      expect(res.body.details.unresolvedBlockerIssueIds).toEqual([blockerId]);
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+      expect(mockIssueService.addComment).not.toHaveBeenCalled();
+      expect(mockDbInsertValues).not.toHaveBeenCalled();
+    });
 
     it("records a fenced approval decision and passes expectedExecutionStageId to svc.update", async () => {
       pendingHumanApprovalIssue();
