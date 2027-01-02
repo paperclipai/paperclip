@@ -84,6 +84,9 @@ export function callbacks(db: Db) {
     scheduleInteractionContinuationInfrastructureRetryIfEligible: vi.fn<
       Dependencies["scheduleInteractionContinuationInfrastructureRetryIfEligible"]
     >(async () => null),
+    scheduleTransientSpawnLikeFailureRetryIfEligible: vi.fn<
+      Dependencies["scheduleTransientSpawnLikeFailureRetryIfEligible"]
+    >(async () => null),
     timerClaimWasFirstHeartbeat: vi.fn<Dependencies["timerClaimWasFirstHeartbeat"]>(() => undefined),
     releaseIssueExecutionAndPromote: vi.fn<Dependencies["releaseIssueExecutionAndPromote"]>(
       async () => undefined,
