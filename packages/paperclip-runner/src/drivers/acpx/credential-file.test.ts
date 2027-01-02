@@ -15,7 +15,8 @@ describe("ACPX host credential file formats", () => {
     ["Grok login", validateGrokAuthDocument, json({ [identity]: { key: "key", refresh_token: "refresh" } }), true],
     ["Grok without refresh token", validateGrokAuthDocument, json({ [identity]: { key: "key" } }), false],
     ["Grok with two identities", validateGrokAuthDocument, json({ [identity]: { key: "key", refresh_token: "refresh" }, other: {} }), false],
-    ["Grok invalid identity", validateGrokAuthDocument, json({ "issuer::not-a-uuid": { key: "key", refresh_token: "refresh" } }), false],
+    ["Grok cursor session", validateGrokAuthDocument, json({ "cursor::session": { key: "key", refresh_token: "refresh" } }), true],
+    ["Grok invalid identity", validateGrokAuthDocument, json({ "issuer::": { key: "key", refresh_token: "refresh" } }), false],
     ["Grok not JSON", validateGrokAuthDocument, Buffer.from("not-json"), false],
   ] as const)("validates a %s document", (_name, validate, document, valid) => {
     if (valid) expect(() => validate(document)).not.toThrow();
