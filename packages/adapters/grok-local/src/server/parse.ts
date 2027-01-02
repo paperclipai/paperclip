@@ -4,6 +4,7 @@ import { applyTurnBoundary, createTurnBoundaryState } from "../shared/turn-bound
 export interface ParsedGrokJsonl {
   sessionId: string | null;
   summary: string;
+  lastMessage: string;
   thought: string;
   errorMessage: string | null;
   stopReason: string | null;
@@ -41,6 +42,7 @@ export function parseGrokJsonl(stdout: string): ParsedGrokJsonl {
   let costUsd: number | null = null;
   const thoughtParts: string[] = [];
   const textParts: string[] = [];
+  let messageStart = 0;
   const thoughtBoundary = createTurnBoundaryState();
 
   for (const rawLine of stdout.split(/\r?\n/)) {
@@ -51,6 +53,11 @@ export function parseGrokJsonl(stdout: string): ParsedGrokJsonl {
     if (!event) continue;
 
     const type = asString(event.type, "").trim();
+    // Text events are token deltas. A reasoning or tool turn separates messages.
+    if (type === "thought" || type === "tool_call" || type === "tool_result") {
+      messageStart = textParts.length;
+    }
+
     if (type === "thought") {
       const text = asString(event.data, "");
       if (text) thoughtParts.push(applyTurnBoundary(thoughtBoundary, text));
@@ -87,6 +94,7 @@ export function parseGrokJsonl(stdout: string): ParsedGrokJsonl {
   return {
     sessionId,
     summary: textParts.join("").trim(),
+    lastMessage: textParts.slice(messageStart).join("").trim(),
     thought: thoughtParts.join("").trim(),
     errorMessage,
     stopReason,

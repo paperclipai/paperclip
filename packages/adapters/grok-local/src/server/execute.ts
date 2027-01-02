@@ -676,6 +676,9 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
     ): AdapterExecutionResult => {
       const failed = attempt.proc.timedOut || (attempt.proc.exitCode ?? 0) !== 0;
       const parsedError = typeof attempt.parsed.errorMessage === "string" ? attempt.parsed.errorMessage.trim() : "";
+      const finalText = !failed && !parsedError && attempt.parsed.stopReason === "EndTurn"
+        ? attempt.parsed.lastMessage
+        : null;
       const stderrLine = firstNonEmptyLine(attempt.proc.stderr);
       const fallbackErrorMessage =
         parsedError ||
@@ -728,6 +731,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
           stopReason: attempt.parsed.stopReason,
           finalResponseRecorded: attempt.parsed.stopReason === "EndTurn" && Boolean(attempt.parsed.summary?.trim()),
           requestId: attempt.parsed.requestId,
+          ...(finalText ? { finalResponse: { disposition: "final", text: finalText } } : {}),
           ...(failed ? { stderr: attempt.proc.stderr } : {}),
         },
         summary: attempt.parsed.summary,

@@ -181,6 +181,29 @@ describe("grok_local execute", () => {
     expect((runProcessMock.mock.calls[0][3] as string[]).includes("--resume")).toBe(present);
     expect(result.sessionParams?.sessionId).toBe("next-session");
   });
+
+  it.each([
+    { scenario: "after progress", prefix: [
+      { type: "text", data: "I'll check the schedule." },
+      { type: "thought", data: "Read the calendar" },
+    ] },
+    { scenario: "without progress", prefix: [] },
+  ])("marks only the complete answer as final $scenario", async ({ prefix }) => {
+    const run = makeSuccessfulRunResult();
+    runProcessMock.mockResolvedValue({
+      ...run,
+      stdout: [
+        ...prefix.map((event) => JSON.stringify(event)),
+        JSON.stringify({ type: "text", data: "Monday" }),
+        JSON.stringify({ type: "text", data: " at noon." }),
+        run.stdout,
+      ].join("\n"),
+    });
+
+    const result = await execute(await makeCtx("chat-answer", await makeTempRoot()));
+    expect(result.resultJson?.finalResponse).toEqual({ disposition: "final", text: "Monday at noon." });
+  });
+
   it("resumes the conversation while rotating runtime tool access", async () => {
     const root = await makeTempRoot();
     runProcessMock.mockResolvedValue(makeSuccessfulRunResult({ sessionId: "existing-session" }));
