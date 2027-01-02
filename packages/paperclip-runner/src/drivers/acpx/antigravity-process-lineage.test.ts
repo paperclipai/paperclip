@@ -1,9 +1,12 @@
-import { spawn } from "node:child_process";
-import { describe, expect, it } from "vitest";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   LineageState, parseProcStat, parsePsTable, readProcessTable, trackAntigravityProcessLineage,
   type LineageEntry, type ProcessTableRead,
 } from "./antigravity-process-lineage.js";
+
+import * as lineageModule from "./antigravity-process-lineage.js";
+import { retireAntigravityProcess } from "./antigravity-process.js";
 
 const entry = (pid: number, ppid: number, pgid: number, started: number, extra: Partial<LineageEntry> = {}): LineageEntry =>
   ({ pid, ppid, pgid, sid: null, started, zombie: false, ...extra });
@@ -146,5 +149,44 @@ describe("Antigravity process lineage", () => {
     } finally {
       for (const pid of [grandchild, unrelated.pid!]) { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } }
     }
+  });
+});
+
+
+describe.skipIf(process.platform !== "linux")("retirement with an exited Linux launcher", () => {
+  afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
+
+  function retiredGroup(rows: LineageEntry[], unreadable: number[] = []) {
+    const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+    vi.spyOn(lineageModule, "readProcessTable").mockResolvedValue({ entries: [self(), ...rows], unreadable });
+    const child = { pid: 912345, stdin: { end() {} } } as ChildProcessWithoutNullStreams;
+    return { kill, retire: () => retireAntigravityProcess(child, Promise.resolve()) };
+  }
+
+  it("accepts only zombie group members as stopped without waiting for another parent to reap", async () => {
+    vi.useFakeTimers();
+    const group = retiredGroup([entry(912346, 1, 912345, 10, { zombie: true })]);
+    const result = group.retire();
+    void result.catch(() => {});
+    await vi.runAllTimersAsync();
+    await expect(result).resolves.toBeUndefined();
+    expect(group.kill.mock.calls.every(([, signal]) => signal === 0)).toBe(true);
+  });
+
+  it("still escalates and rejects when any group member can execute", async () => {
+    vi.useFakeTimers();
+    const group = retiredGroup([entry(912346, 1, 912345, 10)]);
+    const result = expect(group.retire()).rejects.toThrow("retirement could not be confirmed");
+    await vi.runAllTimersAsync();
+    await result;
+    expect(group.kill).toHaveBeenCalledWith(-912345, "SIGKILL");
+  });
+
+  it("does not treat an unreadable process table as proof of retirement", async () => {
+    vi.useFakeTimers();
+    const group = retiredGroup([], [912346]);
+    const result = expect(group.retire()).rejects.toThrow("retirement could not be confirmed");
+    await vi.runAllTimersAsync();
+    await result;
   });
 });
