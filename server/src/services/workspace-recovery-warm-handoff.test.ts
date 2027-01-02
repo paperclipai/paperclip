@@ -7,6 +7,7 @@ import * as nativeWorkspaceSync from "./native-runtime/native-workspace-sync.js"
 import { nativeWorkspaceSyncStateRoot, prepareNativeWorkspaceSync, resumeNativeWorkspaceSync } from "./native-runtime/native-workspace-sync.js";
 import { readSystemRecovery, createSystemRecovery, failSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure } from "./system-recovery-state.js";
 import { adoptSystemRecovery } from "./system-recovery.js";
+import { continueFromLastSavedWorkspace } from "./workspace-recovery-fallback.js";
 import { verifiedWorkspaceSnapshotReceipt } from "./workspace-recovery-snapshot.js";
 import { requestTaskRetry } from "./task-retry.js";
 import { readFreshWorkspaceReadiness } from "./fresh-workspace-continuation.js";
@@ -331,4 +332,32 @@ describe("automatic retained workspace recovery", () => {
   }, 30_000);
 
   });
+
+  it.each(["native_run_payload_too_large", "sandbox_disk_full", "provider_tool_definition_invalid"])(
+    "leaves the hold unchanged and starts no continuation after a %s failure",
+    async errorCode => {
+      const f = await seed();
+      await db.update(heartbeatRuns).set({ errorCode }).where(eq(heartbeatRuns.id, f.runId));
+      const exhausted = failSystemRecovery(reserveSystemRecoveryAttempt(createSystemRecovery(f.runId))!,
+        new SystemRecoveryFailure("source_binding_invalid", "service_required"));
+      const evidence = { ...(await action(f.actionId)).evidence, runId: f.runId,
+        automaticRecovery: { policy: "preserve_without_replay_v1", replay: "blocked", runId: f.runId },
+        systemRecovery: exhausted };
+      await db.update(issueRecoveryActions).set({ evidence }).where(eq(issueRecoveryActions.id, f.actionId));
+
+      const result = await continueFromLastSavedWorkspace({ ...f.input,
+        ownership: { token: randomUUID(), assertHeld: async () => {} } });
+
+      expect(result).toEqual({ kind: "ineligible", reason: "source_run_terminal_failure" });
+      const held = await action(f.actionId);
+      expect(held.status).toBe("active");
+      expect(held.resolvedAt).toBeNull();
+      expect(held.evidence).toEqual(evidence);
+      const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(issue!.status).toBe("blocked");
+      const runs = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId));
+      expect(runs).toHaveLength(1);
+    },
+  );
+
 });
