@@ -26,6 +26,7 @@ import * as environmentOrchestrator from "../services/environment-run-orchestrat
 import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
 import { legacyDispositionFingerprint, LEGACY_DISPOSITION_REPAIR_INSTRUCTION } from "../services/recovery/legacy-continuation.js";
 import * as controllerLeases from "../services/legacy-controller-lease.js";
+import { controllerLeaseLossCancellation } from "../services/run-cancellation.js";
 import * as instructionWorkingCopies from "../services/agent-instruction-working-copies.js";
 import * as runEvents from "../services/heartbeat-run-events.js";
 import { waitForPendingRunFailureReports } from "../services/run-failure-report.js";
@@ -1785,6 +1786,42 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       expect(comments.filter(c => c.authorType === "system" && c.metadata?.sourceRunId === runId)).toHaveLength(1);
       expect(mockAdapterExecute).not.toHaveBeenCalled();
     } finally { realize.mockRestore(); }
+  });
+
+  it.each([
+    { status: "ok", pending: false, allowed: true },
+    { status: "timeout", pending: false, allowed: false },
+    { status: "ok", pending: true, allowed: false },
+  ])("admits gateway Retry only with settled evidence and no outstanding tools ($status, $pending)", async ({ status, pending, allowed }) => {
+    const { agentId, issueId, runId, wakeupRequestId } = await seedQueuedIssueRunFixture();
+    const finishedAt = new Date();
+    await db.update(heartbeatRuns).set({
+      status: "cancelled", runtimeMode: "legacy", startedAt: new Date(finishedAt.getTime() - 1_000), finishedAt,
+      errorCode: "controller_lease_lost", controllerBootId: controllerLeases.legacyControllerBootId,
+      runnerProfileJson: { adapterDispatch: { adapterType: "openclaw_gateway" } },
+      resultJson: {
+        cancellation: controllerLeaseLossCancellation("renewal_deadline"),
+        gatewayExecution: { boundary: "settled", status, diagnostic: "not execution evidence" },
+        ...(pending ? { acpToolInventoryComplete: false, acpPendingToolCount: 1 } : {}),
+      },
+    }).where(eq(heartbeatRuns.id, runId));
+    await db.update(agentWakeupRequests).set({ status: "cancelled" }).where(eq(agentWakeupRequests.id, wakeupRequestId));
+    await db.update(issues).set({ status: "blocked", executionRunId: null, checkoutRunId: null }).where(eq(issues.id, issueId));
+    const heartbeat = heartbeatService(db);
+    try {
+      const retry = heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual",
+        reason: "retry_failed_run", failedRunId: runId, payload: { issueId }, contextSnapshot: { issueId },
+        requestedByActorType: "user", requestedByActorId: "responsible-user" });
+      if (allowed) {
+        const next = await retry;
+        expect(next).toHaveProperty("id");
+        expect(next?.id).not.toBe(runId);
+      } else {
+        await expect(retry).rejects.toThrow("The selected failed run cannot be retried for this task.");
+      }
+      expect((await heartbeat.getRun(runId, { includeExecutionEvidence: true }))?.resultJson?.gatewayExecution)
+        .toEqual({ boundary: "settled", status });
+    } finally { await heartbeat.drainActiveRunExecutions(); }
   });
 
   it.each(["missing_default", "credential_not_shared", "database_error", "unmarked_http_error", "unmarked_forbidden", "provider_error"] as const)(

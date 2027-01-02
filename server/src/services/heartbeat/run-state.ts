@@ -555,6 +555,11 @@ const heartbeatRunExecutionEvidenceColumn = sql<Record<string, unknown> | null>`
     'reassignmentStopRequested', ${heartbeatRuns.resultJson} -> 'reassignmentStopRequested',
     'conversationContinuation', ${heartbeatRuns.resultJson} -> 'conversationContinuation',
     'cancellation', ${heartbeatRuns.resultJson} -> 'cancellation',
+    'gatewayExecution', case when jsonb_typeof(${heartbeatRuns.resultJson} -> 'gatewayExecution') = 'object'
+      then jsonb_build_object(
+        'boundary', ${heartbeatRuns.resultJson} #> '{gatewayExecution,boundary}',
+        'status', ${heartbeatRuns.resultJson} #> '{gatewayExecution,status}')
+      else null end,
     'acpToolInventoryComplete', ${heartbeatRuns.resultJson} -> 'acpToolInventoryComplete',
     'acpPendingToolCount', ${heartbeatRuns.resultJson} -> 'acpPendingToolCount'
   ) end
