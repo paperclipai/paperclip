@@ -584,4 +584,51 @@ describe("failed native run owner release", () => {
       expect(await coordinator(runId)).toMatchObject({ phase: "observed", leaseOwner: expect.any(String) });
     }
   });
+
+  it("waits without a failed claim while a sibling routine execution holds the lane, then claims when it ends", async () => {
+    const routineId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const routine = { originKind: "routine_execution", originId: routineId, originFingerprint: "daily" };
+    await db.insert(issues).values({ id: issueId, companyId, title: "Waiting execution", status: "in_progress",
+      assigneeAgentId: agentId, workMode: "standard", ...routine });
+    await db.insert(heartbeatRuns).values({
+      id: runId, companyId, agentId, nativeIssueId: issueId, status: "failed", runtimeMode: "native",
+      runtimeModeResolvedAt: new Date(), contextSnapshot: { issueId },
+      startedAt: new Date(), finishedAt: new Date(), errorCode: "native_session_interrupted",
+      runnerProfileJson: {
+        mode: "native",
+        nativeExecutionInput: { schema: "paperclip.native-execution-input.v1", binding: { runId } },
+        sessionCheckpoint: { backendKind: "codex_app_server", sessionId: "persisted-session", identity: { runId },
+          providerSessionId: "provider-session", activeTurnId: "active-turn" },
+      },
+    });
+    await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId,
+      phase: "retryable_failure", attempt: 1, nextAttemptAt: new Date(0) });
+
+    // A later execution of the same routine already holds the lane.
+    const siblingIssueId = randomUUID();
+    const siblingRunId = randomUUID();
+    await db.insert(issues).values({ id: siblingIssueId, companyId, title: "Running execution", status: "in_progress",
+      assigneeAgentId: agentId, workMode: "standard", ...routine });
+    await db.insert(heartbeatRuns).values({ id: siblingRunId, companyId, agentId, status: "running",
+      contextSnapshot: { issueId: siblingIssueId } });
+    await db.update(issues).set({ executionRunId: siblingRunId }).where(eq(issues.id, siblingIssueId));
+
+    const now = new Date();
+    const onError = vi.fn();
+    const claims = await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId], now, onError });
+    expect(claims).toEqual([]);
+    expect(onError).not.toHaveBeenCalled();
+    const [coordinatorRow] = await db.select().from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, runId));
+    expect(coordinatorRow).toMatchObject({ phase: "retryable_failure", leaseOwner: null });
+    expect(coordinatorRow!.nextAttemptAt).toEqual(new Date(now.getTime() + 30_000));
+
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, siblingIssueId));
+    const later = new Date(now.getTime() + 31_000);
+    const recovered = await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId], now: later, onError });
+    expect(recovered).toEqual([{ runId, leaseOwner: expect.stringContaining("default:resume:"), attempt: 1 }]);
+    expect(onError).not.toHaveBeenCalled();
+  });
 });
