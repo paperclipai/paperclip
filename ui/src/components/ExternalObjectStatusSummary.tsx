@@ -17,11 +17,22 @@ interface ExternalObjectStatusSummaryProps {
   className?: string;
 }
 
-function dominantCategory(summary: ExternalObjectSummary): string {
-  // Prefer the first object that matches the highestSeverity tone, since the
-  // server has already ranked them server-side.
-  const match = summary.objects.find((object) => object.statusTone === summary.highestSeverity);
-  return match?.statusCategory ?? "unknown";
+function fallbackCategory(summary: ExternalObjectSummary): { category: string; count: number } {
+  if (summary.highestSeverity === "danger") {
+    if (summary.unreachableCount > 0) return { category: "unreachable", count: summary.unreachableCount };
+    if (summary.authRequiredCount > 0) return { category: "auth_required", count: summary.authRequiredCount };
+  }
+  if (summary.highestSeverity === "warning" && (summary.byLiveness.rate_limited ?? 0) > 0) {
+    return { category: "rate_limited", count: summary.byLiveness.rate_limited ?? 0 };
+  }
+  let category = "unknown";
+  let count = 0;
+  for (const [key, value] of Object.entries(summary.byStatusCategory) as Array<[string, number]>) {
+    if (key === "unknown" || value <= count) continue;
+    category = key;
+    count = value;
+  }
+  return { category, count: 0 };
 }
 
 function dominantObject(summary: ExternalObjectSummary) {
@@ -57,10 +68,11 @@ export function ExternalObjectStatusSummary({
   if (!summary || total === 0 || !tone) return null;
 
   const object = dominantObject(summary);
-  const category = object?.statusCategory ?? dominantCategory(summary);
+  const fallback = object ? null : fallbackCategory(summary);
+  const category = object?.statusCategory ?? fallback!.category;
   const Icon = externalObjectIconForKey(object?.statusIconKey) ?? externalObjectIconForCategory(category);
   const badgeClass = externalObjectStatusBadge[category] ?? externalObjectStatusBadgeDefault;
-  const dominantCount = externalObjectDominantCount(summary);
+  const dominantCount = object ? externalObjectDominantCount(summary) : fallback!.count;
   const title = buildBreakdownTitle(summary);
   const animateClass = category === "running" && !reducedMotion ? "animate-spin" : "";
 

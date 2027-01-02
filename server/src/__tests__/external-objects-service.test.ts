@@ -854,8 +854,45 @@ describeEmbeddedPostgres("externalObjectService", () => {
       total: 0,
       byStatusCategory: {},
       byLiveness: {},
-      highestSeverity: "neutral",
+      highestSeverity: "muted",
       objects: [],
+    });
+  });
+
+  it("reports a muted summary when every object is terminal and muted", async () => {
+    const { companyId, issueId } = await createIssue();
+    const canonical = canonicalizeExternalObjectUrl("https://github.com/acme/app/pull/42");
+    if (!canonical) throw new Error("expected canonical url");
+    const inserted = await db.insert(externalObjects).values({
+      companyId,
+      providerKey: "github",
+      objectType: "pull_request",
+      externalId: "acme/app#pull/42",
+      sanitizedCanonicalUrl: canonical.sanitizedCanonicalUrl,
+      canonicalIdentityHash: canonical.canonicalIdentityHash,
+      displayTitle: "acme/app#42",
+      statusKey: "closed",
+      statusLabel: "Closed",
+      statusCategory: "closed",
+      statusTone: "muted",
+      liveness: "fresh",
+      isTerminal: true,
+      nextRefreshAt: null,
+    }).returning();
+    await db.insert(externalObjectMentions).values({
+      companyId,
+      sourceIssueId: issueId,
+      sourceKind: "description",
+      objectId: inserted[0]!.id,
+    });
+    const svc = externalObjectService(db, { github: false });
+
+    const summary = await svc.getIssueSummary(issueId);
+
+    expect(summary).toMatchObject({
+      total: 1,
+      byStatusCategory: { closed: 1 },
+      highestSeverity: "muted",
     });
   });
 
