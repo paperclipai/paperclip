@@ -592,7 +592,8 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
   // publish_article puts a post live, Lovable's MCP server can spend build
   // credits, publish live apps, and execute arbitrary SQL against Lovable Cloud
   // databases, Higgsfield's MCP server deducts paid plan credits on every
-  // generation, and Greptile's dashboard API keys carry the organization ADMIN
+  // generation, SupaBird's mcp scope can schedule, publish and reply on connected
+  // social accounts, and Greptile's dashboard API keys carry the organization ADMIN
   // role and its writes post PR reviews, change org-wide review settings, and
   // invite members. Start write and destructive actions on Ask first on new
   // connections while keeping read actions immediately usable.
@@ -603,6 +604,7 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
     app.slug === "lovable" ||
     app.slug === "higgsfield" ||
     app.slug === "x" ||
+    app.slug === "supabird" ||
     app.slug === "greptile"
   ) {
     return {

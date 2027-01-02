@@ -6506,6 +6506,25 @@
       "liveProof": "2026-10-22: Real browser OAuth in an isolated Paperclip instance discovered 29 MCP tools. An actual process-agent gateway run listed organizations, obtained a zero-monthly-cost quote and confirmation, and created one disposable project that reached ACTIVE_HEALTHY. A read-only reconciliation found exactly one proof project. Dashboard cleanup deleted that project. Earlier harness parsing/duplicate-wake failures are documented in SUPABASE.md. MCP token authentication and all SQL/branch/storage capabilities were not live-tested."
     },
     {
+      "app": "supabird",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "mcp"
+      ],
+      "capability": "write",
+      "supportedActions": "Read the account's social sets, drafts, scheduled posts, posting slots, reports, saved ideas and comments, and public posts and profiles (54 read tools); write drafts and ideas, edit posts, upload media and manage searches, slots and styles (27 write tools); schedule, cross-post, reply, moderate comments, and cancel or delete items (13 destructive tools). Tools that can publish or change what other people see are classified as destructive.",
+      "evidence": [
+        "https://github.com/Farid18baku/supabird-mcp",
+        "https://api.supabird.io/.well-known/oauth-protected-resource/mcp",
+        "https://api.supabird.io/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2027-01-02",
+      "liveProof": "not-run",
+      "evidenceLimit": "Public OAuth metadata read on 2027-01-01, and tool names and hints read by the SupaBird team in the server source. mcp is the only advertised scope. The public tool reference lists 67 of the 94 tools. Other MCP clients received 94 tools from the live server on 2026-12-28. No Paperclip account connection, discovery, governed write or revocation was run."
+    },
+    {
       "app": "superagent",
       "method": "mcp-api-key",
       "auth": "api_key",
