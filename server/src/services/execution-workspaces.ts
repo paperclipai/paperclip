@@ -4988,10 +4988,16 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           // Only a claimed row stays away from the reaper. A dry run or an
           // early decline changed no row, so fall through to the usual
           // cooldown, delivery, and archive rules below. A live consumer, a
-          // busy lifecycle lock, or a changed row also stops here.
+          // busy lifecycle lock, or a changed row also stops here. So does a
+          // decline that found unique local data (ignored files, an original
+          // head, or reflog commits): the reaper's tracked/untracked checks
+          // cannot see ignored files, so falling through could delete them.
           if (expiration.claimed || expiration.expired || isClosedExecutionWorkspaceStatus(workspace.status)
             || expiration.skipReason === "live_or_unresolved_consumer"
             || expiration.skipReason === "lifecycle_busy"
+            || expiration.skipReason === "unique_ignored_files"
+            || expiration.skipReason === "unique_original_head"
+            || expiration.skipReason === "unique_reflog_commits"
             || expiration.skipReason === "workspace_changed") {
             if (expiration.candidate) result.eligible += 1;
             continue;
