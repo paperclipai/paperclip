@@ -513,14 +513,36 @@ export function buildRemoteCodexProjectConfigReadCommand(
     "      printf 'UNREADABLE %s\\n' \"$p\"",
     "      return 0",
     "    fi",
-    '    cfg_size=$(wc -c < "$cfg" | tr -d \' \')',
+    '    if ! raw_size=$(wc -c < "$cfg"); then',
+    "      p=$(printf '%s' \"$cfg\" | base64 | tr -d '\\r\\n')",
+    "      printf 'UNREADABLE %s\\n' \"$p\"",
+    "      return 0",
+    "    fi",
+    "    cfg_size=$(printf '%s' \"$raw_size\" | tr -d '[:space:]')",
     `    if [ "\${cfg_size:-0}" -gt ${maxBytes} ]; then`,
     "      p=$(printf '%s' \"$cfg\" | base64 | tr -d '\\r\\n')",
     "      printf 'OVERSIZED %s\\n' \"$p\"",
     "      return 0",
     "    fi",
     "    p=$(printf '%s' \"$cfg\" | base64 | tr -d '\\r\\n')",
-    `    c=$(head -c ${maxBytes} < "$cfg" | base64 | tr -d '\\r\\n')`,
+    "    pipe_rc=0",
+    "    c=$(",
+    "      exec 3>&1",
+    "      rcs=$(",
+    "        {",
+    `          { rc=0; head -c ${maxBytes + 1} < "$cfg" || rc=$?; printf '%s ' "$rc" >&4; } |`,
+    "          { rc=0; base64 || rc=$?; printf '%s ' \"$rc\" >&4; } |",
+    "          tr -d '\\r\\n' >&3",
+    "        } 4>&1",
+    "      )",
+    '      if [ "$rcs" != "0 0 " ] && [ "$rcs" != "0 0" ]; then',
+    "        exit 1",
+    "      fi",
+    "    ) || pipe_rc=$?",
+    '    if [ "$pipe_rc" -ne 0 ]; then',
+    "      printf 'UNREADABLE %s\\n' \"$p\"",
+    "      return 0",
+    "    fi",
     "    printf 'FILE %s %s\\n' \"$p\" \"$c\"",
     "  fi",
     "}",
@@ -603,9 +625,14 @@ export function parseRemoteCodexProjectConfigReadOutput(
       if (!configPath.startsWith("/")) return { ok: false };
       if (seenPaths.has(configPath)) continue;
       seenPaths.add(configPath);
+      const decoded = encodedContent ? Buffer.from(encodedContent, "base64") : Buffer.alloc(0);
+      if (decoded.length > MAX_CODEX_PROJECT_CONFIG_BYTES) {
+        oversizedPath ??= configPath;
+        continue;
+      }
       files.push({
         configPath,
-        content: encodedContent ? Buffer.from(encodedContent, "base64").toString("utf8") : "",
+        content: decoded.toString("utf8"),
       });
       continue;
     }

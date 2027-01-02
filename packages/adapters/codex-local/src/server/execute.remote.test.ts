@@ -294,7 +294,10 @@ describe("codex remote execution", () => {
     await writeFile(path.join(home, "auth.json"), auth("before", "2000-01-01T00:00:00Z"), { mode: 0o600 });
     const refreshed = auth("after", new Date().toISOString());
     runSshCommand.mockImplementation(async (_spec, command) => ({ stdout: command?.includes("mktemp -d")
-      ? "/tmp/paperclip-ssh-runtime.selected\n" : Buffer.from(refreshed).toString("base64"), stderr: "" }));
+      ? "/tmp/paperclip-ssh-runtime.selected\n"
+      : command?.includes("__PAPERCLIP_CODEX_PROJECT_CONFIG_START__")
+        ? "__PAPERCLIP_CODEX_PROJECT_CONFIG_START__\n__PAPERCLIP_CODEX_PROJECT_CONFIG_END__\n"
+        : Buffer.from(refreshed).toString("base64"), stderr: "" }));
     try {
       await execute({ runId: "selected", agent: { id: "agent-1", companyId: "company-1", name: "Selected agent", adapterType: "codex_local", adapterConfig: {} },
         runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },

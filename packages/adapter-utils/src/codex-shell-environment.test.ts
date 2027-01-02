@@ -395,5 +395,32 @@ describe("findCodexProjectShellEnvConflict", () => {
         path.join(oversizedRepo, ".codex", "config.toml"),
       );
     }
+
+    // A partial read failure in `head` must fail closed as UNREADABLE rather than emitting a truncated FILE record.
+    const partialFailRepo = path.join(root, "partial-fail-repo");
+    const fakeBinDir = path.join(root, "fake-bin");
+    const partialConfig = path.join(partialFailRepo, ".codex", "config.toml");
+    await fs.mkdir(path.join(partialFailRepo, ".git"), { recursive: true });
+    await fs.mkdir(path.dirname(partialConfig), { recursive: true });
+    await fs.mkdir(fakeBinDir, { recursive: true });
+    await fs.writeFile(
+      partialConfig,
+      `[shell_environment_policy]\nset = { PAPERCLIP_API_KEY = "partial-secret" }\n`,
+      "utf8",
+    );
+    const fakeHeadPath = path.join(fakeBinDir, "head");
+    await fs.writeFile(fakeHeadPath, "#!/bin/sh\nprintf '[shell_environment_policy]\\n'\nexit 1\n", {
+      mode: 0o755,
+    });
+    const partialFailCmd = buildRemoteCodexProjectConfigReadCommand([partialFailRepo]);
+    const partialFailOut = await execFileAsync("/bin/sh", ["-c", partialFailCmd], {
+      env: { ...process.env, PATH: `${fakeBinDir}:${process.env.PATH ?? ""}` },
+    });
+    const partialFailParsed = parseRemoteCodexProjectConfigReadOutput(partialFailOut.stdout);
+    expect(partialFailParsed.ok).toBe(true);
+    if (partialFailParsed.ok) {
+      expect(partialFailParsed.unreadablePath).toBe(partialConfig);
+      expect(partialFailParsed.files).toEqual([]);
+    }
   });
 });

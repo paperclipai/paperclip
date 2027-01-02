@@ -36,11 +36,13 @@ const {
     pid: 123,
     startedAt: new Date().toISOString(),
   })),
-  runAdapterExecutionTargetShellCommand: vi.fn(async () => ({
+  runAdapterExecutionTargetShellCommand: vi.fn(async (_runId?: string, _target?: unknown, command?: string) => ({
     exitCode: 0,
     signal: null,
     timedOut: false,
-    stdout: "",
+    stdout: command?.includes("__PAPERCLIP_CODEX_PROJECT_CONFIG_START__")
+      ? "__PAPERCLIP_CODEX_PROJECT_CONFIG_START__\n__PAPERCLIP_CODEX_PROJECT_CONFIG_END__\n"
+      : "",
     stderr: "",
     pid: null,
     startedAt: new Date().toISOString(),

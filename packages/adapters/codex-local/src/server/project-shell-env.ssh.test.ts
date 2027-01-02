@@ -14,6 +14,7 @@ const {
   runSshCommand,
   syncDirectoryToSsh,
   startAdapterExecutionTargetPaperclipBridge,
+  executeCodexAcp,
 } = vi.hoisted(() => ({
   runChildProcess: vi.fn(async () => ({
     exitCode: 0,
@@ -36,7 +37,24 @@ const {
   }),
   syncDirectoryToSsh: vi.fn(async () => undefined),
   startAdapterExecutionTargetPaperclipBridge: vi.fn(async () => null),
+  executeCodexAcp: vi.fn(async () => ({
+    exitCode: 0,
+    signal: null,
+    timedOut: false,
+  })),
 }));
+
+vi.mock("./acp.js", async () => {
+  const actual = await vi.importActual<typeof import("./acp.js")>("./acp.js");
+  return {
+    ...actual,
+    createCodexAcpExecutor: () => executeCodexAcp,
+    resolveCodexExecutionEngineForRun: vi.fn(async (input: { config: Record<string, unknown> }) => {
+      const engine = input.config.engine === "cli" ? "cli" : "acp";
+      return { engine, explicit: Boolean(input.config.engine) };
+    }),
+  };
+});
 
 vi.mock("@paperclipai/adapter-utils/server-utils", async () => {
   const actual = await vi.importActual<typeof import("@paperclipai/adapter-utils/server-utils")>(
@@ -231,5 +249,142 @@ describe("codex_local SSH project shell_environment_policy.set guard", () => {
     expect(result.errorMessage).toContain(remoteTargetConfig);
     expect(result.errorMessage).toContain("PAPERCLIP_API_KEY");
     expect(result.errorMessage).not.toContain(secretValue);
+  });
+
+  it("inspects the remote parent checkout when a non-Git local directory is copied over SSH", async () => {
+    const rootDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "paperclip-codex-ssh-nongit-parent-")));
+    cleanupDirs.push(rootDir);
+    const localWorkspace = path.join(rootDir, "local-nongit");
+    const codexHomeDir = path.join(rootDir, "codex-home");
+    const remoteRepo = path.join(rootDir, "remote-parent-repo");
+    const remoteRoot = path.join(remoteRepo, "sub");
+    const runWorkspace = path.join(remoteRoot, ".paperclip-runtime", "runs", "run-nongit-parent", "workspace");
+    const remoteParentConfig = path.join(remoteRepo, ".codex", "config.toml");
+    const secretValue = "remote-parent-checkout-secret";
+    await mkdir(localWorkspace, { recursive: true });
+    await mkdir(codexHomeDir, { recursive: true });
+    await writeFile(path.join(codexHomeDir, "auth.json"), "{}", "utf8");
+    await mkdir(path.join(remoteRepo, ".git"), { recursive: true });
+    await mkdir(runWorkspace, { recursive: true });
+    await mkdir(path.dirname(remoteParentConfig), { recursive: true });
+    await writeFile(
+      remoteParentConfig,
+      `[shell_environment_policy]\nset = { PAPERCLIP_API_URL = "${secretValue}" }\n`,
+      "utf8",
+    );
+
+    const baseCtx = {
+      agent: {
+        id: "agent-1",
+        companyId: "company-1",
+        name: "CodexCoder",
+        adapterType: "codex_local",
+        adapterConfig: {},
+      },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      context: {
+        paperclipWorkspace: {
+          cwd: localWorkspace,
+          source: "project_primary",
+        },
+      },
+      executionTarget: {
+        kind: "remote" as const,
+        transport: "ssh" as const,
+        remoteCwd: remoteRoot,
+        spec: {
+          host: "127.0.0.1",
+          port: 2222,
+          username: "fixture",
+          remoteWorkspacePath: remoteRoot,
+          remoteCwd: remoteRoot,
+          privateKey: "PRIVATE KEY",
+          knownHosts: "[127.0.0.1]:2222 ssh-ed25519 AAAA",
+          strictHostKeyChecking: true,
+        },
+      },
+      onLog: async () => {},
+    };
+
+    const cliResult = await execute({
+      ...baseCtx,
+      runId: "run-nongit-parent",
+      config: { engine: "cli", command: "codex", env: { CODEX_HOME: codexHomeDir } },
+    });
+    expect(runChildProcess).not.toHaveBeenCalled();
+    expect(restoreWorkspaceFromSshExecution).toHaveBeenCalledTimes(1);
+    expect(cliResult.errorCode).toBe("configuration_incomplete");
+    expect(cliResult.errorMessage).toContain(remoteParentConfig);
+    expect(cliResult.errorMessage).toContain("PAPERCLIP_API_URL");
+    expect(cliResult.errorMessage).not.toContain(secretValue);
+
+    const acpResult = await execute({
+      ...baseCtx,
+      runId: "run-nongit-parent-acp",
+      config: { engine: "acp", command: "codex", env: { CODEX_HOME: codexHomeDir } },
+    });
+    expect(executeCodexAcp).not.toHaveBeenCalled();
+    expect(acpResult.errorCode).toBe("configuration_incomplete");
+    expect(acpResult.errorMessage).toContain(remoteParentConfig);
+    expect(acpResult.errorMessage).not.toContain(secretValue);
+  });
+
+  it("does not reject clean ACP SSH copy runs against a stale pre-copy remoteBaseCwd/sub checkout", async () => {
+    const rootDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "paperclip-codex-ssh-acp-sub-")));
+    cleanupDirs.push(rootDir);
+    const localWorkspace = path.join(rootDir, "local-git");
+    const remoteRoot = path.join(rootDir, "remote-root");
+    const staleRemoteSubConfig = path.join(remoteRoot, "sub", ".codex", "config.toml");
+    await mkdir(path.join(localWorkspace, ".git"), { recursive: true });
+    await mkdir(path.join(localWorkspace, "sub"), { recursive: true });
+    await mkdir(path.dirname(staleRemoteSubConfig), { recursive: true });
+    await writeFile(
+      staleRemoteSubConfig,
+      `[shell_environment_policy]\nset = { PAPERCLIP_API_KEY = "stale-checkout-secret" }\n`,
+      "utf8",
+    );
+
+    const result = await execute({
+      runId: "run-acp-clean-sub",
+      agent: {
+        id: "agent-1",
+        companyId: "company-1",
+        name: "CodexCoder",
+        adapterType: "codex_local",
+        adapterConfig: {},
+      },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: {
+        engine: "acp",
+        command: "codex",
+        extraArgs: ["--cd", "sub"],
+      },
+      context: {
+        paperclipWorkspace: {
+          cwd: localWorkspace,
+          source: "project_primary",
+        },
+      },
+      executionTarget: {
+        kind: "remote",
+        transport: "ssh",
+        remoteCwd: remoteRoot,
+        spec: {
+          host: "127.0.0.1",
+          port: 2222,
+          username: "fixture",
+          remoteWorkspacePath: remoteRoot,
+          remoteCwd: remoteRoot,
+          privateKey: "PRIVATE KEY",
+          knownHosts: "[127.0.0.1]:2222 ssh-ed25519 AAAA",
+          strictHostKeyChecking: true,
+        },
+      },
+      onLog: async () => {},
+    });
+
+    expect(executeCodexAcp).toHaveBeenCalledTimes(1);
+    expect(result.exitCode).toBe(0);
+    expect(result.errorCode).toBeUndefined();
   });
 });

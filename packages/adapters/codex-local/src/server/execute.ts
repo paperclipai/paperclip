@@ -727,6 +727,10 @@ function splitRemoteCopyInspectionDirectories(input: {
   };
 }
 
+async function hasGitMarker(directory: string): Promise<boolean> {
+  return fs.lstat(path.join(directory, ".git")).then(() => true, () => false);
+}
+
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
   const rawConfig = parseObject(ctx.config);
@@ -758,6 +762,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   let remoteRelativeOverrides: string[] = [];
   let remoteBaseCwdMissing = false;
   let remoteBaseCwd = "";
+  let checkoutIsRemoteOnly = false;
   if (!executionTargetIsRemote) {
     localInspectionDirs = resolveCodexProjectInspectionDirectories(cwd, cliExtraArgs, "native");
   } else {
@@ -766,7 +771,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       : executionTarget?.kind === "remote"
         ? executionTarget.remoteCwd
         : "";
-    const checkoutIsRemoteOnly =
+    checkoutIsRemoteOnly =
       targetWorkspaceRealization?.mode === "in_place" || (!effectiveWorkspaceCwd && !configuredCwd);
     if (checkoutIsRemoteOnly) {
       if (remoteBaseCwd) {
@@ -821,13 +826,18 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         ctx.onLog,
       );
     }
-    const upfrontRemoteDirs = engineSelection.engine === "acp" && remoteRelativeOverrides.length > 0 && remoteBaseCwd
-      ? [
-          ...new Set([
-            ...remoteInspectionDirs,
-            ...remoteRelativeOverrides.map((override) => path.posix.resolve(remoteBaseCwd, override)),
-          ]),
-        ]
+    // ACP does not forward CLI `--cd` overrides and stages remote copy runs
+    // under `remoteBaseCwd/.paperclip-runtime/runs/<session-key>/workspace`.
+    // Only probe `remoteBaseCwd` for ACP copy runs when the local workspace has
+    // no `.git` marker, in which case Codex walks up into `remoteBaseCwd` and
+    // its ancestors.
+    const acpCopyInheritsRemoteAncestors =
+      engineSelection.engine === "acp"
+      && !checkoutIsRemoteOnly
+      && Boolean(remoteBaseCwd)
+      && !(await hasGitMarker(cwd));
+    const upfrontRemoteDirs = acpCopyInheritsRemoteAncestors
+      ? [...new Set([...remoteInspectionDirs, remoteBaseCwd])]
       : remoteInspectionDirs;
     const upfrontRemoteFailure = await inspectRemoteCodexProjectDirectories({
       runId: ctx.runId,
@@ -1208,18 +1218,24 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     let paperclipBridge: Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>> = null;
     let executionError: unknown = null;
     try {
-      if (executionTargetIsRemote && remoteRelativeOverrides.length > 0) {
-        const launchResolvedRemoteDirs = [
-          ...new Set(
-            remoteRelativeOverrides.map((override) =>
-              path.posix.resolve(effectiveExecutionCwd, override),
-            ),
-          ),
-        ];
+      const postPrepareRemoteDirs = executionTargetIsRemote
+        ? [
+            ...new Set([
+              // Always inspect the prepared remote launch CWD on copy runs so a
+              // non-Git local checkout copied under a remote Git parent cannot
+              // inherit a poisoned ancestor `.codex/config.toml`.
+              ...(!checkoutIsRemoteOnly ? [effectiveExecutionCwd] : []),
+              ...remoteRelativeOverrides.map((override) =>
+                path.posix.resolve(effectiveExecutionCwd, override),
+              ),
+            ]),
+          ]
+        : [];
+      if (postPrepareRemoteDirs.length > 0) {
         const postPrepareRemoteFailure = await inspectRemoteCodexProjectDirectories({
           runId,
           executionTarget: runtimeExecutionTarget ?? null,
-          directories: launchResolvedRemoteDirs,
+          directories: postPrepareRemoteDirs,
           onLog,
         });
         if (postPrepareRemoteFailure) {
