@@ -2,10 +2,10 @@ import { spawn } from "node:child_process";
 import { lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
-  REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT, REMOTE_RUNNER_PROCESS_STDERR_FILE, REMOTE_RUNNER_PROCESS_STDERR_MAX_BYTES,
-  REMOTE_RUNNER_PROCESS_STDERR_TRIM_BYTES,
+  REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT, REMOTE_RUNNER_LAUNCH_SCRIPT, REMOTE_RUNNER_PROCESS_STDERR_FILE,
+  REMOTE_RUNNER_PROCESS_STDERR_MAX_BYTES, REMOTE_RUNNER_PROCESS_STDERR_TRIM_BYTES,
 } from "./native-session-executor.js";
 
 /** Runs the launch writer as the remote launcher does, with a Node child standing in for runnerd. */
@@ -69,6 +69,80 @@ describe("remote runnerd stderr evidence", () => {
       expect(result.code).toBe(0);
       expect(await readFile(join(root, "target"), "utf8")).toBe("");
       expect((await lstat(join(root, "diagnostics", REMOTE_RUNNER_PROCESS_STDERR_FILE))).isSymbolicLink()).toBe(true);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it.each([
+    { callerUmask: "022", expectedFileMode: 0o644 },
+    { callerUmask: "027", expectedFileMode: 0o640 },
+  ])("restores caller umask ($callerUmask) before exec while keeping private launch files 0600/0700", async ({ callerUmask, expectedFileMode }) => {
+    const root = await mkdtemp(join(tmpdir(), "runner-launch-umask-"));
+    try {
+      await mkdir(join(root, "state"));
+      const workspaceFile = join(root, "workspace-file.txt");
+      const child = spawn(
+        "/bin/sh",
+        [
+          "-c",
+          `umask ${callerUmask}; exec /bin/sh -c "$1" paperclip-runner-child "$2" "$3" "$4" "$5" "$6" -e "$7" -- --runner-id "$4"`,
+          "umask-wrapper",
+          REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT,
+          join(root, "state", "identity"),
+          "nonce",
+          "runner-id",
+          join(root, "diagnostics"),
+          process.execPath,
+          `require("node:fs").writeFileSync(${JSON.stringify(workspaceFile)}, "hello\\n"); process.stderr.write("diag\\n");`,
+        ],
+        { stdio: ["ignore", "pipe", "pipe"] },
+      );
+      const code = await new Promise<number | null>(resolve => child.once("exit", resolve));
+      expect(code).toBe(0);
+      expect((await stat(workspaceFile)).mode & 0o777).toBe(expectedFileMode);
+      expect((await stat(join(root, "diagnostics"))).mode & 0o777).toBe(0o700);
+      expect((await stat(join(root, "diagnostics", REMOTE_RUNNER_PROCESS_STDERR_FILE))).mode & 0o077).toBe(0);
+      expect((await stat(join(root, "state", "identity"))).mode & 0o077).toBe(0);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it.each([
+    { callerUmask: "022", expectedFileMode: 0o644 },
+    { callerUmask: "027", expectedFileMode: 0o640 },
+  ])("restores caller umask ($callerUmask) across the outer and child launch scripts end to end", async ({ callerUmask, expectedFileMode }) => {
+    const root = await mkdtemp(join(tmpdir(), "runner-launch-chain-umask-"));
+    try {
+      const stateDir = join(root, "state");
+      const identityPath = join(stateDir, "identity");
+      const diagnosticsDir = join(root, "diagnostics");
+      const workspaceFile = join(root, "workspace-file.txt");
+      const doneFile = join(root, "done");
+      const launcher = spawn(
+        "/bin/sh",
+        [
+          "-c",
+          `umask ${callerUmask}; exec /bin/sh -c "$1" paperclip-runner-launch "$2" "$3" "$4" "$5" "$6" "$7" -e "$8" -- --runner-id "$4"`,
+          "outer-umask-wrapper",
+          REMOTE_RUNNER_LAUNCH_SCRIPT,
+          identityPath,
+          "nonce",
+          "runner-id",
+          REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT,
+          diagnosticsDir,
+          process.execPath,
+          `const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(workspaceFile)}, "hello\\n"); process.stderr.write("diag\\n"); fs.writeFileSync(${JSON.stringify(doneFile)}, "ok");`,
+        ],
+        { stdio: ["ignore", "pipe", "pipe"] },
+      );
+      const code = await new Promise<number | null>(resolve => launcher.once("exit", resolve));
+      expect(code).toBe(0);
+      await vi.waitFor(async () => {
+        expect(await readFile(doneFile, "utf8")).toBe("ok");
+      }, { timeout: 5_000 });
+      expect((await stat(workspaceFile)).mode & 0o777).toBe(expectedFileMode);
+      expect((await stat(stateDir)).mode & 0o777).toBe(0o700);
+      expect((await stat(diagnosticsDir)).mode & 0o777).toBe(0o700);
+      expect((await stat(join(diagnosticsDir, REMOTE_RUNNER_PROCESS_STDERR_FILE))).mode & 0o077).toBe(0);
+      expect((await stat(identityPath)).mode & 0o077).toBe(0);
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 });
