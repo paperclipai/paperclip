@@ -384,6 +384,9 @@ export function createIsolatedCodexAppServerArgs(
     ...(commandEnv.length > 0
       ? ["-c", `shell_environment_policy.set={${commandEnv}}`]
       : []),
+    ...(process.platform !== "darwin" || usesPreconfiguredHome(source) || externalRunnerSandbox
+      || typeof source.CODEX_HOME !== "string" || !isAbsolute(source.CODEX_HOME) || !existsSync(source.CODEX_HOME)
+      ? [] : ["-c", "allow_login_shell=false"]),
     // Codex ships its update_plan checklist tool disabled. Paperclip renders it
     // as the turn plan (`turn/plan/updated` -> `plan.updated`).
     "-c",
