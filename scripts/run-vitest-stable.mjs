@@ -122,6 +122,9 @@ const nativeRunnerSuites = [
   "server/src/services/native-runtime/native-ingress-bootstrap-retry-opencode.integration.test.ts",
   "server/src/__tests__/dot-runner.test.ts",
   "server/src/__tests__/dot-runner-part-2.test.ts",
+  "server/src/__tests__/dot-runner-part-3.test.ts",
+  "server/src/__tests__/dot-runner-part-4.test.ts",
+  "server/src/__tests__/dot-runner-part-5.test.ts",
   // These process cases otherwise skip in server shards without Runner binaries.
   "server/src/services/native-runtime/native-runner-restart-recovery.integration.test.ts",
   "server/src/services/native-runtime/native-runner-restart-lease-renewal.integration.test.ts",

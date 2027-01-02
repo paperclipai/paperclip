@@ -1,3 +1,6 @@
+import { context, trace } from "@opentelemetry/api";
+import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
+import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { applyPendingMigrations } from "@paperclipai/db";
 import { resolveExternalTestDatabaseUrl } from "./external-test-database.js";
 import { grokRoutineService } from "../../services/grok-bot/routine.js";
@@ -612,6 +615,25 @@ export function startExternalChatAssignment(
     shutdown.signal.throwIfAborted();
     return { f: fixtureState, heartbeat, issueId, assignment, assignmentId, acceptance, call, status, work, close, recordTiming };
   }
+}
+
+export function captureAgentCalls() {
+  const exporter = new InMemorySpanExporter();
+  const provider = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] });
+  const manager = new AsyncLocalStorageContextManager().enable();
+  const previousEndpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+  onTestFinished(async () => {
+    trace.disable();
+    context.disable();
+    manager.disable();
+    if (previousEndpoint === undefined) delete process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+    else process.env.OTEL_EXPORTER_OTLP_ENDPOINT = previousEndpoint;
+    await provider.shutdown();
+  });
+  process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://collector.test";
+  expect(context.setGlobalContextManager(manager)).toBe(true);
+  expect(trace.setGlobalTracerProvider(provider)).toBe(true);
+  return () => exporter.getFinishedSpans().filter(span => span.name === "mcp.agent.call");
 }
 
 export function grokChatReplyInput(assignmentId: string, requestId: string, reportRequestId: string,
