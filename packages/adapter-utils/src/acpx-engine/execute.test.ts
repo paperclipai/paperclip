@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { summarizeStartupReuse } from "../startup-reuse.js";
 import os from "node:os";
@@ -2240,8 +2241,9 @@ describe("shared ACPX engine runtime behavior", () => {
       paperclipRuntimeSkills: [], paperclipSkillSync: { desiredSkills: [] },
     };
     const context = { taskId: "issue-managed-codex" };
+    const relativeRollout = path.join("sessions", "rollout-fixture-backend-session.jsonl");
     let proxyGeneration = 0;
-    async function run(connection: string | null, previous?: Record<string, unknown> | null, envOverride = {}, projectEndpoint = "https://foundry.example.test/project") {
+    async function run(connection: string | null, previous?: Record<string, unknown> | null, envOverride = {}, projectEndpoint = "https://foundry.example.test/project", writeRollout = false) {
       const home = await fs.mkdtemp(path.join(root, "credential-"));
       const env = managedAiHomeEnvironment(home);
       await fs.mkdir(env.CODEX_HOME!);
@@ -2254,19 +2256,19 @@ describe("shared ACPX engine runtime behavior", () => {
         ...config, env: { ...env, ...proxy, ...envOverride },
         ...(connection ? { managedAiConnection: { identity: connection, sessionIdentity: connection } } : {}),
         managedAiRouting: { kind: "microsoft-foundry", auth: "api_key", foundry: { authMode: "entra_service_principal", projectEndpoint } },
-      }, { context, runtime: { sessionParams: previous } });
+      }, { context, runtime: { sessionParams: previous }, onStartTurn: writeRollout ? () => {
+        mkdirSync(path.join(env.CODEX_HOME!, "sessions"), { recursive: true });
+        writeFileSync(path.join(env.CODEX_HOME!, relativeRollout), "previous conversation");
+      } : undefined });
       return { ...result, home, codexHome: env.CODEX_HOME!, proxy };
     }
 
     const old = await run(null);
-    const first = await run("grant-a:shared:secret-a:1", old.result.sessionParams);
+    const first = await run("grant-a:shared:secret-a:1", old.result.sessionParams, undefined, undefined, true);
     expect(first.sessionInputs[0]?.resumeSessionId).toBeUndefined();
     expect(first.result.resultJson?.sessionReset).toMatchObject({ code: "acpx_session_identity_changed" });
     const sessionId = first.result.sessionParams?.acpSessionId;
     expect(sessionId).toBe("backend-session");
-    const relativeRollout = path.join("sessions", "rollout-fixture.jsonl");
-    await fs.mkdir(path.join(first.codexHome, "sessions"), { recursive: true });
-    await fs.writeFile(path.join(first.codexHome, relativeRollout), "previous conversation");
     await fs.rm(first.home, { recursive: true });
 
     const resumed = await run("grant-a:shared:secret-a:1", first.result.sessionParams);
@@ -2276,7 +2278,8 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(resumed.sessionInputs[0]?.resumeSessionId).toBe(sessionId);
     expect(resumed.result.sessionParams?.acpSessionId).toBe(sessionId);
     await expect(fs.readFile(path.join(resumed.codexHome, relativeRollout), "utf8")).resolves.toBe("previous conversation");
-    expect(await fs.readdir(path.dirname(await fs.realpath(path.join(resumed.codexHome, "sessions"))))).toEqual(["archived_sessions", "sessions"]);
+    expect(await fs.realpath(path.join(resumed.codexHome, "sessions"))).toBe(await fs.realpath(path.join(resumed.home, "provider", "sessions")));
+    await expect(fs.stat(path.join(config.stateDir, "managed-codex-sessions"))).rejects.toMatchObject({ code: "ENOENT" });
 
     const changed = await run("grant-b:shared:secret-b:1", resumed.result.sessionParams);
     expect(changed.sessionInputs[0]?.resumeSessionId).toBeUndefined();
@@ -2287,6 +2290,9 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(changedEnv.sessionInputs[0]?.resumeSessionId).toBeUndefined();
     const changedRoute = await run("grant-a:shared:secret-a:1", resumed.result.sessionParams, {}, "https://other.example.test/project");
     expect(changedRoute.sessionInputs[0]?.resumeSessionId).toBeUndefined();
+    const missing = await run("grant-a:shared:secret-a:1", { ...resumed.result.sessionParams, acpSessionId: "missing-session" });
+    expect(missing.sessionInputs[0]?.resumeSessionId).toBeUndefined();
+    expect(missing.result.resultJson?.sessionReset).toMatchObject({ code: "acpx_managed_codex_history_unavailable" });
   });
 
   it("starts local managed Codex without a POSIX session store on Windows", async () => {
