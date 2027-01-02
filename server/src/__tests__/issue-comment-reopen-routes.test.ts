@@ -3065,6 +3065,103 @@ describe("issue comment reopen routes", () => {
     expect(mockIssueService.addComment).not.toHaveBeenCalled();
   });
 
+  describe("agent status changes on an issue with an unresolved blocker", () => {
+    const blockerId = "33333333-3333-4333-8333-333333333333";
+    const issuePath = "/api/issues/11111111-1111-4111-8111-111111111111";
+
+    function mockBlockedIssue(overrides: Record<string, unknown> = {}) {
+      const issue = { ...makeIssue("blocked"), ...overrides };
+      mockIssueService.getById.mockResolvedValue(issue);
+      mockIssueService.getDependencyReadiness.mockResolvedValue({
+        issueId: issue.id,
+        blockerIssueIds: [blockerId],
+        unresolvedBlockerIssueIds: [blockerId],
+        unresolvedBlockerCount: 1,
+        allBlockersDone: false,
+        isDependencyReady: false,
+      });
+      mockIssueService.update.mockImplementation(
+        async (_id: string, patch: Record<string, unknown>) => ({
+          ...issue,
+          ...patch,
+        }),
+      );
+    }
+
+    it("lets the assignee cancel the issue without waking anyone", async () => {
+      mockBlockedIssue();
+
+      const res = await request(await installActor(createApp(), agentActor()))
+        .patch(issuePath)
+        .send({ status: "cancelled" });
+
+      expect(res.status).toBe(200);
+      expect(mockIssueService.update).toHaveBeenCalledTimes(1);
+      expect(mockIssueService.update.mock.calls[0]?.[1]).toMatchObject({
+        status: "cancelled",
+      });
+      expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+    });
+
+    it.each(["todo", "in_progress", "done"])(
+      "still rejects a change to %s",
+      async (status) => {
+        mockBlockedIssue();
+
+        const res = await request(await installActor(createApp(), agentActor()))
+          .patch(issuePath)
+          .send({ status });
+
+        expect(res.status).toBe(409);
+        expect(res.body.details.unresolvedBlockerIssueIds).toEqual([blockerId]);
+        expect(mockIssueService.update).not.toHaveBeenCalled();
+      },
+    );
+
+    it("still rejects a cancellation under an active pause hold", async () => {
+      mockBlockedIssue();
+      mockIssueTreeControlService.getActivePauseHoldGate.mockResolvedValue({
+        holdId: "hold-1",
+        rootIssueId: "root-1",
+        issueId: "11111111-1111-4111-8111-111111111111",
+        isRoot: false,
+        mode: "pause",
+        reason: "reviewing",
+        releasePolicy: null,
+      });
+
+      const res = await request(await installActor(createApp(), agentActor()))
+        .patch(issuePath)
+        .send({ status: "cancelled" });
+
+      expect(res.status).toBe(409);
+      expect(res.body.error).toBe(
+        "Issue follow-up blocked by active subtree pause hold",
+      );
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("still rejects a cancellation while a review stage is pending", async () => {
+      const reviewerAgentId = "44444444-4444-4444-8444-444444444444";
+      const reviewIssue = createReviewIssue(
+        (await createAgentReviewPolicy(reviewerAgentId))!,
+        reviewerAgentId,
+      );
+      mockBlockedIssue({
+        executionPolicy: reviewIssue.executionPolicy,
+        executionState: reviewIssue.executionState,
+      });
+
+      const res = await request(await installActor(createApp(), agentActor()))
+        .patch(issuePath)
+        .send({ status: "cancelled" });
+
+      expect(res.status).toBe(409);
+      expect(res.body.details.unresolvedBlockerIssueIds).toEqual([blockerId]);
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+  });
+
   it("honors explicit resume intent on cancelled issues", async () => {
     mockIssueService.getById.mockResolvedValue(makeIssue("cancelled"));
     mockIssueService.update.mockImplementation(
