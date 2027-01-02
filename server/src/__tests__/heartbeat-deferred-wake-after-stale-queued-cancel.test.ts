@@ -246,6 +246,27 @@ describeEmbeddedPostgres("deferred wake promotion after a queued holder is withd
     expect(await legacyExecutionNeedsReconciliationWithEvidence(db, holder!)).toBe(true);
   });
 
+  it("clears the reconciliation hold for a scheduled retry superseded before it started", async () => {
+    const { companyId, otherAgentId, issueId } = await seed();
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId: otherAgentId,
+      invocationSource: "automation",
+      triggerDetail: "system",
+      status: "cancelled",
+      errorCode: "scheduled_retry_superseded",
+      finishedAt: new Date(),
+      scheduledRetryAttempt: 1,
+      scheduledRetryReason: "issue_disposition_repair",
+      contextSnapshot: { issueId, taskId: issueId },
+      resultJson: {},
+    });
+    const run = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).then((r) => r[0]!);
+    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, run)).toBe(false);
+  });
+
   it("promotes an answered-question resume wake when the addressee's queued run is withdrawn after the answer", async () => {
     const { companyId, assigneeAgentId, otherAgentId, issueId, holderRunId } = await seed();
     const interactionId = randomUUID();
