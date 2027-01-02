@@ -8,6 +8,7 @@ import { useEffect, useReducer } from "react";
  * with no named hold is not starting, and saying "Working" would be untrue.
  */
 export const QUEUED_START_GRACE_MS = 30_000;
+export const DOT_PICKUP_HINT_GRACE_MS = 90_000;
 export const WAITING_TO_START_LABEL = "Waiting to start";
 
 /**

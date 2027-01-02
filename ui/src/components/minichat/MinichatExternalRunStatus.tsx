@@ -2,7 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { aiConnectionRouterBindingSchema, type Agent } from "@paperclipai/shared";
 import type { LiveRunForIssue } from "@/api/heartbeats";
 import { DotChatApprovalHint } from "@/components/DotRunPickup";
-import { useWaitingToStart, WAITING_TO_START_LABEL } from "@/components/task-chat/useWaitingToStart";
+import { DOT_PICKUP_HINT_GRACE_MS, useWaitingToStart, WAITING_TO_START_LABEL } from "@/components/task-chat/useWaitingToStart";
 import { useTaskRunLiveUpdates } from "@/context/LiveUpdatesProvider";
 import { externalAgentProvider } from "@/lib/external-agent-provider";
 import { issueLiveRunsQueryOptions } from "@/lib/issue-live-runs-query";
@@ -40,7 +40,7 @@ export function MinichatExternalRunStatus({ companyId, issueId, agent, href, onO
   const waitingForDot = directDot && run?.execution?.phase === "waiting_for_provider";
   const workingDot = directDot && run?.execution?.phase === "working";
   const pickupAt = run?.execution?.lastConfirmedActivityAt;
-  const delayedPickup = useWaitingToStart(waitingForDot, pickupAt ? Date.parse(pickupAt) : null);
+  const delayedPickup = useWaitingToStart(waitingForDot, pickupAt ? Date.parse(pickupAt) : null, DOT_PICKUP_HINT_GRACE_MS);
   const delayedWork = useWaitingToStart(workingDot, run?.startedAt ? Date.parse(run.startedAt) : null, 60_000);
 
   const fallback = runs.isError || runs.fetchStatus === "paused" ? "Chat status unavailable" : null;

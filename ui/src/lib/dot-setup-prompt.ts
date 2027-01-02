@@ -1,10 +1,13 @@
 import type { DotBinding, DotConnection } from "@paperclipai/shared";
+import { DOT_EVENT_INBOX_GUIDANCE } from "@paperclipai/shared/external-agent-guidance";
 
 export const dotSubscriptionRenewal = "Ask the Dot to subscribe again to paperclip.dot.mailbox_updated with the same company and binding ID. You do not need to pair it again.";
 export const dotExpiredSubscriptionHelp = "Renewal requires an idle agent and a valid authorization. If you paired this Dot and it still has access, ask it to renew paperclip.dot.mailbox_updated with the existing plugin and callback. If the plugin lost access, the pairing operator can reconnect it from Runtime.";
 export const dotReconnect = "This Dot’s authorization is no longer valid. To reconnect, choose Revoke connection, then Pair Dot in this agent’s Runtime settings.";
 
 const dotScheduleInstructions = "Reuse scheduled tasks for this exact binding. Use at most one listener and one renewal named for it. Never schedule inbox polling.";
+
+const dotListenerInstructions = `Give the listener only these instructions, with this binding’s ID and generation: "On each paperclip.dot.mailbox_updated event for this binding, check the inbox before anything else. ${DOT_EVENT_INBOX_GUIDANCE} Keep no other journal. Set includeAssignment true and assignmentView compact_direct_chat. For a direct chat that needs only a short text answer, call paperclip_dot_accept_and_reply, then end. For other offered work, accept it and follow its instructions and approvals. Apply items for work you already accepted. Confirm only the newest readiness_challenge, with paperclip_dot_confirm_event. Acknowledge a fence with paperclip_dot_control_ack and stop that work. If nothing is pending, end. Retry a lost response with the same IDs."`;
 
 export function dotTestExpired(binding?: DotBinding | null) {
   return binding?.status === "connected" && !!binding.challengeExpiresAt && !binding.hasPendingChallenge;
@@ -59,7 +62,7 @@ function dotVerificationInboxCheck({ bindingId, generation }: DotVerificationTar
 }
 
 const dotEventVerificationSteps = [
-  `Reuse the active paperclip.dot.mailbox_updated subscription or subscribe with that company and binding ID and verify the callback. Renew before refreshBefore. On events, drain from your last cursor. ${dotScheduleInstructions}`,
+  `Reuse the active paperclip.dot.mailbox_updated subscription or subscribe with that company and binding ID and verify the callback. Renew before refreshBefore. ${dotScheduleInstructions} ${dotListenerInstructions}`,
   "Use paperclip_dot_confirm_event only for the newest readiness_challenge in the inbox for this exact binding and generation. Ignore older challenges, even if the cursor stays at 0. If the event expires or never arrives, ask me to choose Retry test event in the invitation or Test event delivery in Runtime. Then check for a new challenge.",
 ];
 
@@ -116,7 +119,9 @@ Expires: ${expiresAt}
 
 Use a separate private OAuth plugin with CIMD for this agent. Use the code only on Paperclip’s consent page. Check the company, agent, and permissions before connecting.
 
-Get binding ID via paperclip_dot_inbox after=0. Reuse or subscribe to paperclip.dot.mailbox_updated for this company and binding. Verify the callback. Renew with the same arguments by refreshBefore or after expiry without a new pairing. Drain events from your cursor. ${dotScheduleInstructions}
+Get binding ID via paperclip_dot_inbox after=0. Reuse or subscribe to paperclip.dot.mailbox_updated for this company and binding. Verify the callback. Renew with the same arguments by refreshBefore or after expiry without a new pairing. ${dotScheduleInstructions}
+
+${dotListenerInstructions}
 
 Confirm via paperclip_dot_confirm_event. Import your real avatar via avatarSetupInstructions and paperclip_dot_set_avatar. On failure, keep the current avatar. Report readiness and avatar.
 

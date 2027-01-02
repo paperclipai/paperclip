@@ -209,6 +209,7 @@ export function TaskChatRunnerHeader({
   statusContent,
   waitAction,
   waitActionAtMs,
+  pickupGraceMs,
   reportedTasks,
   replyTo,
   fromTasks,
@@ -218,6 +219,7 @@ export function TaskChatRunnerHeader({
   statusContent?: ReactNode;
   waitAction?: ReactNode;
   waitActionAtMs?: number;
+  pickupGraceMs?: number;
   reportedTasks?: readonly TaskChatLinkedTask[];
   replyTo?: TaskChatReplyTarget;
   fromTasks?: readonly TaskChatLinkedTask[];
@@ -242,7 +244,7 @@ export function TaskChatRunnerHeader({
   const providerDelayed = useWaitingToStart(
     (providerPickupWait && !musePickupPaused) || workingWithAction || turnWait,
     turnWait ? waitActionAtMs : workingWithAction ? props.startedAtMs : pickupStartedAtMs,
-    turnWait ? 0 : workingWithAction ? 60_000 : undefined,
+    turnWait ? 0 : workingWithAction ? 60_000 : pickupGraceMs,
   );
   const museConnectionWait = props.status === "queued"
     && (props.execution?.cause === "muse_receiver_wait" || props.execution?.cause === "muse_stop_wait");

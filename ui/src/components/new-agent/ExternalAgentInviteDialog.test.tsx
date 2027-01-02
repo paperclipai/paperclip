@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { DOT_EVENT_INBOX_GUIDANCE } from "@paperclipai/shared/external-agent-guidance";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
 import { flushSync } from "react-dom";
@@ -415,6 +416,8 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     }
     expect(prompt).not.toMatch(/fake-code|pairing code|paperclip_dot_pair|https?:/i);
     expect(prompt).toContain("last cursor for this exact binding and generation (after=0 if none)");
+    expect(prompt).toContain(`${DOT_EVENT_INBOX_GUIDANCE} Keep no other journal.`);
+    expect(prompt).not.toContain("drain from your last cursor");
     expect(mocks.pairDot).toHaveBeenCalledOnce();
     mocks.getDotConnection.mockResolvedValue({ enabled: true, resourceUrl, canConfigureConnection: true,
       binding: { id: "pending-1", generation: 2, status: "connected", connected: true, subscriptionVerified: false, setupVerification: "operator_required" } });
