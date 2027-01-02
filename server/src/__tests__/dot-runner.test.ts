@@ -4595,7 +4595,7 @@ describe("durable Dot Runner integration", () => {
     } finally { await close(); }
   }, 70_000);
 
-  it.each(["first reply", "cross-replica reply", "slow connected acceptance", "slow connected report", "lost response", "settling replay",
+  it.each(["first reply", "cross-replica reply", "missed report hint", "slow connected acceptance", "slow connected report", "lost response", "settling replay",
     "settling finish replay", "revoked replay", "pending acceptance", "correction", "late correction", "Stop"] as const)(
     "accepts and replies to a compact Dot chat through MCP and Runner (%s)", async scenario => {
       const requestId = randomUUID(), reportRequestId = randomUUID();
@@ -4741,7 +4741,7 @@ describe("durable Dot Runner integration", () => {
           held.setDisconnected(false);
           if (!accepting) await correct();
         }
-        if (scenario === "cross-replica reply") {
+        if (scenario === "cross-replica reply" || scenario === "missed report hint") {
           const replica = createDb(externalUrl ?? temporary.connectionString);
           try {
             enableDatabaseWorkNotifications(replica);
@@ -4749,10 +4749,14 @@ describe("durable Dot Runner integration", () => {
             await replica.$client.listen(DATABASE_WORK_CHANNEL, payload => {
               if (!payload.includes(assignment.runId)) return;
               hints.push(payload);
+              if (scenario === "missed report hint" && hints.length === 2) return;
               receiveDatabaseWorkNotification(f.db, payload);
             });
             const remote = grokTestClient({ ...f, db: replica });
-            const [reply] = await Promise.all([remote(name, args), releaseDelayedOperation()]);
+            const [reply] = await Promise.all([
+              remote(name, args),
+              scenario === "cross-replica reply" && releaseDelayedOperation(),
+            ]);
             expect(reply).toMatchObject({ phase: "finish", status: "completed" });
             await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
             expect(hints).toHaveLength(3);
