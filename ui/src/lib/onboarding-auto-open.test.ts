@@ -9,6 +9,12 @@ describe("dashboard onboarding recovery", () => {
     expect(dashboardOnboardingOptions("company-1", [setup], draft)).toEqual({ companyId: "company-1", initialStep: 4 });
   });
 
+  it("returns to the naming step while the saved setup has no name", () => {
+    const naming = (agentName: string) => JSON.stringify({ createdCompanyId: "company-1", setupAgentId: "setup-1", step: 3, agentName });
+    expect(dashboardOnboardingOptions("company-1", [setup], naming(" "))).toEqual({ companyId: "company-1", initialStep: 3 });
+    expect(dashboardOnboardingOptions("company-1", [setup], naming("Ada"))).toEqual({ companyId: "company-1", initialStep: 4 });
+  });
+
   it("waits for agents and starts an empty company at the agent step", () => {
     expect(dashboardOnboardingOptions("company-1", undefined, draft)).toBeNull();
     expect(dashboardOnboardingOptions("company-1", [], null)).toEqual({ companyId: "company-1", initialStep: 3 });
