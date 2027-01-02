@@ -7240,7 +7240,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     } catch (error) {
       this.#closeFinished = true;
       this.#queue.close();
-      try { await this.#retireControllerForRecovery(fallbackDeadline); }
+      try {
+        await this.#retireControllerForRecovery(
+          fallbackDeadline,
+          this.#releaseEpisode ? "keep_task" : "detach",
+        );
+      }
       catch (retirementError) {
         this.#diagnostic(`controller retirement after failed close is unconfirmed: ${String(retirementError)}`);
       }
@@ -7333,7 +7338,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#pendingCloseCheckpointRetry = {
           checkpoint: async () => {
             if (retirementFailed) {
-              await this.#stopAndDrainAuthority(Date.now() + this.#effectiveCloseGraceMs());
+              await this.#retireControllerForRecovery(
+                Date.now() + this.#effectiveCloseGraceMs(),
+                "keep_task",
+              );
               retirementFailed = false;
             }
             if (checkpointFailed) {

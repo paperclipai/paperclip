@@ -386,10 +386,12 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+type SimulatedPeer = ReturnType<typeof startSimulatedPeer>;
+
 describe("RunnerdCodexTransport released runner close retry", () => {
   it("retries failed unsettled checkpoint after an unconfirmed warm release without detaching the task owner", async () => {
     const harness = await createWsHarness("released-close-retry-");
-    let peer: ReturnType<typeof startSimulatedPeer> | null = null;
+    const peers: SimulatedPeer[] = [];
     try {
       let leaseRotatedToSuccessor = false;
       let activeRetirementTransport = false;
@@ -413,8 +415,9 @@ describe("RunnerdCodexTransport released runner close retry", () => {
           ...sourceIdentity,
         }),
         runnerProcessLauncher: (spec) => {
-          peer = startSimulatedPeer(harness.connectUrl, spec);
-          return peer;
+          const started = startSimulatedPeer(harness.connectUrl, spec);
+          peers.push(started);
+          return started;
         },
         controlPlaneRegistration: async (authority) => {
           harness.setAuthority(authority);
@@ -425,7 +428,7 @@ describe("RunnerdCodexTransport released runner close retry", () => {
               if (leaseRotatedToSuccessor && !activeRetirementTransport) {
                 throw supersededError();
               }
-              peer?.stopPeer();
+              for (const started of peers) started.stopPeer();
             },
             release: async (reason) => {
               releaseReasons.push(reason);
@@ -463,14 +466,14 @@ describe("RunnerdCodexTransport released runner close retry", () => {
       await expect(bundle.transport.close()).resolves.toBeUndefined();
       expect(settlements).toEqual(["unsettled", "unsettled"]);
     } finally {
-      peer?.stopPeer();
+      for (const started of peers) started.stopPeer();
       await harness.cleanup();
     }
   });
 
   it("releases the control route without detach when closing a confirmed released warm runner", async () => {
     const harness = await createWsHarness("released-close-clean-");
-    let peer: ReturnType<typeof startSimulatedPeer> | null = null;
+    const peers: SimulatedPeer[] = [];
     try {
       const releaseReasons: Array<"detach" | undefined> = [];
       const settlements: Array<"settled" | "unsettled"> = [];
@@ -489,8 +492,9 @@ describe("RunnerdCodexTransport released runner close retry", () => {
           ...sourceIdentity,
         }),
         runnerProcessLauncher: (spec) => {
-          peer = startSimulatedPeer(harness.connectUrl, spec);
-          return peer;
+          const started = startSimulatedPeer(harness.connectUrl, spec);
+          peers.push(started);
+          return started;
         },
         controlPlaneRegistration: async (authority) => {
           harness.setAuthority(authority);
@@ -498,7 +502,7 @@ describe("RunnerdCodexTransport released runner close retry", () => {
             connectUrl: harness.connectUrl,
             checkpoint: async (settlement) => {
               settlements.push(settlement);
-              peer?.stopPeer();
+              for (const started of peers) started.stopPeer();
             },
             release: async (reason) => {
               releaseReasons.push(reason);
@@ -507,7 +511,7 @@ describe("RunnerdCodexTransport released runner close retry", () => {
         },
         releaseResume: {
           release: async () => {
-            peer?.stopPeer();
+            for (const started of peers) started.stopPeer();
           },
           resume: async () => "resumed",
         },
@@ -521,16 +525,18 @@ describe("RunnerdCodexTransport released runner close retry", () => {
       expect(settlements).toEqual(["unsettled"]);
       expect(releaseReasons).toEqual([undefined]);
     } finally {
-      peer?.stopPeer();
+      for (const started of peers) started.stopPeer();
       await harness.cleanup();
     }
   });
 
-  it("keeps retrying failed unsettled checkpoints across repeated close attempts and fails permanently when cleanup is absent", async () => {
+  it("keeps retrying failed unsettled checkpoints and controller drain across repeated close attempts", async () => {
     const harness = await createWsHarness("released-close-multi-retry-");
-    let peer: ReturnType<typeof startSimulatedPeer> | null = null;
+    const peers: SimulatedPeer[] = [];
     try {
       let checkpointAttempts = 0;
+      let drainAttempts = 0;
+      let registeredAuthority: DurablePrpControlPlane | null = null;
       const releaseReasons: Array<"detach" | undefined> = [];
 
       const bundle = createCapabilityRunnerdCodexTransport({
@@ -547,19 +553,21 @@ describe("RunnerdCodexTransport released runner close retry", () => {
           ...sourceIdentity,
         }),
         runnerProcessLauncher: (spec) => {
-          peer = startSimulatedPeer(harness.connectUrl, spec);
-          return peer;
+          const started = startSimulatedPeer(harness.connectUrl, spec);
+          peers.push(started);
+          return started;
         },
         controlPlaneRegistration: async (authority) => {
+          registeredAuthority = authority;
           harness.setAuthority(authority);
           return {
             connectUrl: harness.connectUrl,
             checkpoint: async () => {
               checkpointAttempts += 1;
-              if (checkpointAttempts < 3) {
+              if (checkpointAttempts < 2) {
                 throw new Error(`transient checkpoint failure #${checkpointAttempts}`);
               }
-              peer?.stopPeer();
+              for (const started of peers) started.stopPeer();
             },
             release: async (reason) => {
               releaseReasons.push(reason);
@@ -568,7 +576,7 @@ describe("RunnerdCodexTransport released runner close retry", () => {
         },
         releaseResume: {
           release: async () => {
-            peer?.stopPeer();
+            for (const started of peers) started.stopPeer();
           },
           resume: async () => "resumed",
         },
@@ -578,13 +586,22 @@ describe("RunnerdCodexTransport released runner close retry", () => {
       await completeTurn(bundle.transport, "Finish turn before multi-retry close");
       await expect(bundle.transport.release!()).resolves.toEqual(sourceIdentity);
 
+      const originalDrain = registeredAuthority!.drainPendingConnectionProcessing.bind(registeredAuthority!);
+      vi.spyOn(registeredAuthority!, "drainPendingConnectionProcessing").mockImplementation(async () => {
+        drainAttempts += 1;
+        if (drainAttempts <= 3) {
+          throw new Error("Controller journal drain timed out");
+        }
+        await originalDrain();
+      });
+
       await expect(bundle.transport.close("attempt 1")).rejects.toThrow("transient checkpoint failure #1");
-      await expect(bundle.transport.close("attempt 2")).rejects.toThrow("transient checkpoint failure #2");
+      await expect(bundle.transport.close("attempt 2")).rejects.toThrow("Controller journal drain timed out");
       await expect(bundle.transport.close("attempt 3")).resolves.toBeUndefined();
-      expect(checkpointAttempts).toBe(3);
+      expect(checkpointAttempts).toBe(2);
       expect(releaseReasons).toEqual([undefined]);
     } finally {
-      peer?.stopPeer();
+      for (const started of peers) started.stopPeer();
       await harness.cleanup();
     }
   });

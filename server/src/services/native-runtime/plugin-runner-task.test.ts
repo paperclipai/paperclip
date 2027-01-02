@@ -3584,6 +3584,74 @@ describe("sendStopOnce retry behavior", () => {
       rejectHungStatus?.(retryableStopError());
     }
   });
+
+  it("deduplicates concurrent retireSupersededTask calls and preserves detached guards if retirement fails", async () => {
+    const { task: predecessorTask } = provider();
+    const predecessorPerform = predecessorTask.getMockImplementation()!;
+    let failStop = true;
+    let releaseCredentials!: () => void;
+    const credentialsGate = new Promise<void>(resolve => {
+      releaseCredentials = resolve;
+    });
+    predecessorTask.mockImplementation(async operation => {
+      if (operation.kind === "stop" && failStop) {
+        throw new Error("fatal retirement stop failure");
+      }
+      if (operation.kind === "credentials") {
+        await credentialsGate;
+        return {
+          kind: "credentials",
+          taskId: "task",
+          credential: { type: "auth-file", provider: "codex", content: "{\"rotated\":true}" },
+        };
+      }
+      return predecessorPerform(operation);
+    });
+    const onCredentials = vi.fn(async () => undefined);
+    ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: async () => {} });
+    const owner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      projectAuthCheckVersion: 1,
+      task: predecessorTask,
+      projectIds: [],
+      harness: "codex",
+      warmTaskVersion: 1,
+      accountIdentity: "account",
+      onCredentials,
+      pollMs: 1,
+    });
+    await prepare(owner);
+    const registration = await owner.registration({} as never, "run");
+    const spec = launchSpec();
+    spec.nativeRunner!.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 300_000 };
+    const handle = owner.launcher(spec);
+    registration.activate();
+    await registration.ready();
+
+    await registration.release("detach");
+    await expect(owner.retireSupersededTask()).rejects.toThrow("fatal retirement stop failure");
+    expect(owner.isRetired()).toBe(false);
+
+    const stopCallsAfterFailedRetirement = predecessorTask.mock.calls.filter(([op]) => op.kind === "stop").length;
+    handle.child.kill("SIGKILL");
+    expect(predecessorTask.mock.calls.filter(([op]) => op.kind === "stop")).toHaveLength(
+      stopCallsAfterFailedRetirement,
+    );
+
+    failStop = false;
+    const firstRetire = owner.retireSupersededTask();
+    const secondRetire = owner.retireSupersededTask();
+    await vi.waitFor(() =>
+      expect(predecessorTask.mock.calls.filter(([op]) => op.kind === "credentials")).toHaveLength(1),
+    );
+    releaseCredentials();
+    await expect(Promise.all([firstRetire, secondRetire])).resolves.toEqual([true, true]);
+    await handle.completion;
+    expect(owner.isRetired()).toBe(true);
+    expect(predecessorTask.mock.calls.filter(([op]) => op.kind === "credentials")).toHaveLength(1);
+    expect(predecessorTask.mock.calls.filter(([op]) => op.kind === "complete")).toHaveLength(1);
+    expect(onCredentials).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("retireResumedPluginRunnerTask", () => {
