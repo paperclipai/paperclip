@@ -1,6 +1,7 @@
 import { assertSupportSessionMayMintCredentials, type SupportSessionActor } from "./cloud-support-session.js";
 import { collectIssueWorkspaceCommandPaths } from "../routes/workspace-command-authz.js";
 import { persistRoutineRevision } from "./routine-revision-writes.js";
+import { collectEnvSecretRefIds } from "./agent-secret-bindings.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { notifyApprovalWork } from "./approval-work-notifications.js";
@@ -3389,11 +3390,14 @@ export function routineService(
       assertAgentMayNotConfigureRoutineHostWorkspaceCommands(actor, {
         assigneeAdapterOverrides: input.assigneeAdapterOverrides,
       });
+      const routineSecretActor = { userId: actor.userId ?? null, agentId: actor.agentId ?? null };
       const env = input.env === undefined || input.env === null
         ? null
         : await secretsSvc.normalizeEnvBindingsForPersistence(companyId, input.env, {
             strictMode: process.env.PAPERCLIP_SECRETS_STRICT_MODE === "true",
             fieldPath: "env",
+            actor: routineSecretActor,
+            target: { targetType: "routine", isNewTarget: true },
           });
       const variables = syncRoutineVariablesWithTemplate(
         [input.title, input.description],
@@ -3472,7 +3476,7 @@ export function routineService(
             companyId,
             { targetType: "routine", targetId: routine.id },
             env,
-            { db: tx },
+            { db: tx, actor: routineSecretActor },
           );
         }
         return routine;
@@ -3507,6 +3511,8 @@ export function routineService(
       assertAgentMayNotConfigureRoutineHostWorkspaceCommands(actor, {
         assigneeAdapterOverrides: patch.assigneeAdapterOverrides,
       });
+      const routineSecretActor = { userId: actor.userId ?? null, agentId: actor.agentId ?? null };
+      const priorRoutineBoundSecretIds = collectEnvSecretRefIds(existing.env);
       const nextEnv = patch.env === undefined
         ? undefined
         : patch.env === null
@@ -3514,6 +3520,9 @@ export function routineService(
           : await secretsSvc.normalizeEnvBindingsForPersistence(existing.companyId, patch.env, {
               strictMode: process.env.PAPERCLIP_SECRETS_STRICT_MODE === "true",
               fieldPath: "env",
+              actor: routineSecretActor,
+              target: { targetType: "routine", targetId: existing.id },
+              previouslyBoundSecretIds: priorRoutineBoundSecretIds,
             });
       const requestedStatus = patch.status ?? existing.status;
       if (patch.status === "active") {
@@ -3701,7 +3710,7 @@ export function routineService(
                 locked.companyId,
                 { targetType: "routine", targetId: locked.id },
                 candidate.env,
-                { db: tx },
+                { db: tx, actor: routineSecretActor, previouslyBoundSecretIds: priorRoutineBoundSecretIds },
               );
             }
             return {
@@ -3752,7 +3761,7 @@ export function routineService(
             routine.companyId,
             { targetType: "routine", targetId: routine.id },
             routine.env,
-            { db: tx },
+            { db: tx, actor: routineSecretActor, previouslyBoundSecretIds: priorRoutineBoundSecretIds },
           );
         }
         return { ...routine, previousRevisionId, previousRevisionNumber };

@@ -1,6 +1,13 @@
 
 import { describe, expect, it } from "vitest";
-import type { CompanySecretProviderConfig, SecretProviderDescriptor } from "@paperclipai/shared";
+import {
+  createSecretSchema,
+  secretAccessMemberInputSchema,
+  secretTeamBindingInputSchema,
+  type CompanySecret,
+  type CompanySecretProviderConfig,
+  type SecretProviderDescriptor,
+} from "@paperclipai/shared";
 import {
   buildCreateVaultOptions,
   findCreateProviderReplacement,
@@ -10,6 +17,7 @@ import {
   getProviderConfigBlockReason,
   parseEnvAssignment,
 } from "./Secrets";
+import { formatSecretAccessSummary } from "./secrets/SecretAccessControls";
 import type { SecretProviderHealthResponse } from "../api/secrets";
 
 const awsProvider: SecretProviderDescriptor = {
@@ -309,5 +317,131 @@ describe("parseEnvAssignment", () => {
     expect(parseEnvAssignment("1BAD=value")).toBeNull();
     expect(parseEnvAssignment("EMPTY=")).toBeNull();
     expect(parseEnvAssignment('EMPTY=""')).toBeNull();
+  });
+});
+
+describe("Secret access permissions helpers & shared schemas", () => {
+  it("appends --{shortId} to AWS managed path preview when visibility is private", () => {
+    const health: SecretProviderHealthResponse = {
+      providers: [
+        {
+          provider: "aws_secrets_manager",
+          status: "ok",
+          message: "ok",
+          details: { prefix: "paperclip", deploymentId: "prod-us-1" },
+        },
+      ],
+    };
+    expect(
+      getAwsManagedPathPreview({
+        provider: awsProvider,
+        health,
+        companyId: "company-123",
+        secretKeySource: "X_API_TOKEN",
+        visibility: "private",
+      }),
+    ).toBe("paperclip/prod-us-1/company-123/x_api_token--{shortId}");
+  });
+
+  it("formats secret access badges for open, restricted, team-scoped, and orphaned secrets", () => {
+    const base = {
+      id: "s1",
+      companyId: "c1",
+      scope: "company",
+      ownerUserId: null,
+      userSecretDefinitionId: null,
+      key: "x_api_token",
+      name: "X_API_TOKEN",
+      provider: "local_encrypted",
+      managedMode: "paperclip_managed",
+      status: "active",
+      externalRef: null,
+      providerConfigId: null,
+      latestVersion: 1,
+      description: null,
+      providerMetadata: null,
+      lastRotatedAt: null,
+      lastResolvedAt: null,
+      createdByAgentId: null,
+      createdByUserId: "u1",
+      deletedAt: null,
+      createdAt: new Date("2026-01-01T00:00:00Z"),
+      updatedAt: new Date("2026-01-01T00:00:00Z"),
+    } satisfies CompanySecret;
+
+    expect(formatSecretAccessSummary({ ...base, visibility: "open" })).toEqual({
+      restricted: false,
+      orphaned: false,
+      label: "Open to company",
+    });
+
+    expect(
+      formatSecretAccessSummary({
+        ...base,
+        visibility: "private",
+        accessSummary: {
+          visibility: "private",
+          userCount: 2,
+          agentCount: 1,
+          teamCount: 1,
+          ownerTeamName: "Growth",
+        },
+      }),
+    ).toEqual({
+      restricted: true,
+      orphaned: false,
+      label: "Restricted · Growth · 2 people · 1 agent",
+    });
+
+    expect(
+      formatSecretAccessSummary({
+        ...base,
+        visibility: "private",
+        isOrphaned: true,
+      }),
+    ).toEqual({
+      restricted: true,
+      orphaned: true,
+      label: "Restricted · Orphaned",
+    });
+  });
+
+  it("validates secret ACL members (locking agents to 'use') and team env bindings", () => {
+    expect(
+      secretAccessMemberInputSchema.safeParse({
+        subjectType: "agent",
+        subjectId: "11111111-1111-4111-8111-111111111111",
+        accessLevel: "manage",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      secretAccessMemberInputSchema.safeParse({
+        subjectType: "agent",
+        subjectId: "11111111-1111-4111-8111-111111111111",
+        accessLevel: "use",
+      }).success,
+    ).toBe(true);
+
+    expect(
+      secretTeamBindingInputSchema.safeParse({
+        teamId: "22222222-2222-4222-8222-222222222222",
+        envKey: "X_API_TOKEN",
+      }).success,
+    ).toBe(true);
+
+    const parsedCreate = createSecretSchema.safeParse({
+      name: "X_API_TOKEN",
+      value: "x-secret-123",
+      visibility: "private",
+      accessMembers: [
+        { subjectType: "user", subjectId: "user-alice", accessLevel: "manage" },
+        { subjectType: "team", subjectId: "22222222-2222-4222-8222-222222222222", accessLevel: "use" },
+      ],
+      teamBindings: [
+        { teamId: "22222222-2222-4222-8222-222222222222", envKey: "X_API_TOKEN" },
+      ],
+    });
+    expect(parsedCreate.success).toBe(true);
   });
 });

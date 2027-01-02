@@ -1,5 +1,7 @@
 import { z } from "zod";
 import {
+  SECRET_ACCESS_LEVELS,
+  SECRET_ACCESS_SUBJECT_TYPES,
   SECRET_BINDING_TARGET_TYPES,
   SECRET_MANAGED_MODES,
   SECRET_PROJECTION_CLASSES,
@@ -7,6 +9,7 @@ import {
   SECRET_PROVIDERS,
   SECRET_SCOPES,
   SECRET_STATUSES,
+  SECRET_VISIBILITIES,
 } from "../constants.js";
 
 const secretKeySchema = z.string().trim().min(1).max(120).regex(/^[a-zA-Z0-9_.-]+$/);
@@ -15,13 +18,55 @@ const creatableSecretStatusSchema = z.enum(["active", "disabled", "archived"]);
 
 export const ENV_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
+export const FORBIDDEN_RUNTIME_ENV_BINDING_KEYS: ReadonlySet<string> = new Set([
+  "BASH_ENV",
+  "ZDOTDIR",
+  "GH_CONFIG_DIR",
+  "SHELLOPTS",
+  "PS4",
+  "NODE_OPTIONS",
+  "NODE_EXTRA_CA_CERTS",
+  "LD_PRELOAD",
+  "LD_AUDIT",
+  "LD_LIBRARY_PATH",
+  "DYLD_INSERT_LIBRARIES",
+  "DYLD_LIBRARY_PATH",
+  "PYTHONPATH",
+  "PYTHONSTARTUP",
+  "RUBYOPT",
+  "PERL5OPT",
+  "ENV",
+  "CDPATH",
+  "PAPERCLIP_CONFIGURED_ENV_KEYS",
+  "PAPERCLIP_SECRET_ENV_KEYS",
+  "PAPERCLIP_AGENT_KEY_ID",
+  "PAPERCLIP_AGENT_PUBLIC_KEY",
+  "PAPERCLIP_AGENT_PRIVATE_KEY",
+  "PAPERCLIP_RUNNER_NETWORK_ACCESS",
+  "PAPERCLIP_RUNNER_NETWORK_ROOTS",
+  "PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME",
+  "PAPERCLIP_ACPX_AUTH_JSON_FILE",
+  "PAPERCLIP_API_KEY",
+  "PAPERCLIP_GITHUB_AUTH_MODE",
+  "PAPERCLIP_GITHUB_HOST_HOME",
+  "PAPERCLIP_GIT_METADATA_ROOTS",
+  "PAPERCLIP_GITHUB_BROKER_TOKEN",
+  "PAPERCLIP_GITHUB_BROKER_URL",
+  "PAPERCLIP_GITHUB_BRIDGE_TOKEN",
+  "PAPERCLIP_GITHUB_LAUNCHER_DIR",
+]);
+
+export function isForbiddenRuntimeEnvBindingKey(key: string): boolean {
+  return FORBIDDEN_RUNTIME_ENV_BINDING_KEYS.has(key.trim().toUpperCase());
+}
+
 /** JSON path for a secret reference stored in editable runtime settings. */
 export function secretRuntimeBindingPath(targetType: string, configPath: string): string[] | null {
   if (configPath.startsWith("env.")) {
     const key = configPath.slice("env.".length);
     if (ENV_VAR_NAME_RE.test(key)) {
       if (targetType === "agent") return ["env", key];
-      if (["environment", "project", "routine"].includes(targetType)) return [key];
+      if (["environment", "project", "routine", "team"].includes(targetType)) return [key];
     }
   } else if (targetType === "agent" && configPath && configPath !== "env" && !configPath.startsWith("access.")) {
     return [configPath];
@@ -91,11 +136,57 @@ export const envBindingSchema = z.union([
 
 export const envConfigSchema = z.record(z.string(), envBindingSchema);
 
+export const secretVisibilitySchema = z.enum(SECRET_VISIBILITIES);
+export const secretAccessSubjectTypeSchema = z.enum(SECRET_ACCESS_SUBJECT_TYPES);
+export const secretAccessLevelSchema = z.enum(SECRET_ACCESS_LEVELS);
+
+export const secretAccessMemberInputSchema = z.object({
+  subjectType: secretAccessSubjectTypeSchema,
+  subjectId: z.string().trim().min(1).max(200),
+  accessLevel: secretAccessLevelSchema.optional().default("use"),
+}).superRefine((value, ctx) => {
+  if (value.subjectType === "agent" && value.accessLevel !== "use") {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["accessLevel"],
+      message: "Agents can only be granted 'use' access on secrets",
+    });
+  }
+});
+
+export type SecretAccessMemberInput = z.infer<typeof secretAccessMemberInputSchema>;
+
+export const secretTeamBindingInputSchema = z.object({
+  teamId: z.string().guid(),
+  envKey: z
+    .string()
+    .trim()
+    .regex(ENV_VAR_NAME_RE, "Invalid environment variable name")
+    .refine((key) => !looksLikeCredentialToken(key), SECRET_SHAPED_ENV_NAME_ERROR)
+    .refine(
+      (key) => !isForbiddenRuntimeEnvBindingKey(key),
+      "Reserved or unsafe runtime environment variable name cannot be bound",
+    ),
+});
+
+export type SecretTeamBindingInput = z.infer<typeof secretTeamBindingInputSchema>;
+
+export const addSecretAccessMemberSchema = secretAccessMemberInputSchema;
+export type AddSecretAccessMember = z.infer<typeof addSecretAccessMemberSchema>;
+
+export const updateSecretAccessMemberSchema = z.object({
+  accessLevel: secretAccessLevelSchema,
+});
+export type UpdateSecretAccessMember = z.infer<typeof updateSecretAccessMemberSchema>;
+
 export const createSecretSchema = z.object({
   name: z.string().min(1),
   key: secretKeySchema.optional(),
   scope: z.enum(SECRET_SCOPES).optional(),
+  visibility: secretVisibilitySchema.optional(),
   ownerTeamId: z.string().guid().optional().nullable(),
+  accessMembers: z.array(secretAccessMemberInputSchema).max(200).optional(),
+  teamBindings: z.array(secretTeamBindingInputSchema).max(100).optional(),
   provider: z.enum(SECRET_PROVIDERS).optional(),
   providerConfigId: z.string().guid().optional().nullable(),
   managedMode: z.enum(SECRET_MANAGED_MODES).optional(),
@@ -168,6 +259,7 @@ export type RotateSecret = z.infer<typeof rotateSecretSchema>;
 export const updateSecretSchema = z.object({
   name: z.string().min(1).optional(),
   key: secretKeySchema.optional(),
+  visibility: secretVisibilitySchema.optional(),
   ownerTeamId: z.string().guid().optional().nullable(),
   status: z.enum(SECRET_STATUSES).optional(),
   providerConfigId: z.string().guid().optional().nullable(),

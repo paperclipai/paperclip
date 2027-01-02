@@ -193,7 +193,8 @@ function registerModuleMocks() {
     secretService: () => mockSecretService,
   }));
 
-  vi.doMock("../services/agent-secret-bindings.js", () => ({
+  vi.doMock("../services/agent-secret-bindings.js", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("../services/agent-secret-bindings.js")>()),
     assertAgentAuthorizedSecretRefs: vi.fn(async () => undefined),
   }));
 

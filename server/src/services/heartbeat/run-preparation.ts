@@ -53,6 +53,7 @@ import {
   chatEndpoints,
   chatMessageLinks,
   companyMemberships,
+  companySecretBindings,
   companySkillTestRuns,
   companySkillVersions,
   companySkills as companySkillsTable,
@@ -129,6 +130,7 @@ import {
 } from "@paperclipai/shared";
 import { evaluateCodexCredentialReadiness } from "@paperclipai/adapter-codex-local/server";
 import { mergeExecutionEnv, readRoutineExecutionEnvironment } from "../execution-environment-bindings.js";
+import { getActorTeamIds } from "../authorization-read-scope.js";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 
 const EXTERNAL_ATTACHMENT_OMISSIONS_KEY = "externalAttachmentOmissions";
@@ -528,6 +530,96 @@ export async function resolveExecutionRunAdapterConfig(input: {
       secretKeys.add(key);
     }
   }
+  let teamEnvMerged: Record<string, string> = {};
+  const maybeResolveTeamEnv = (
+    input.secretsSvc as {
+      resolveTeamEnvBindingsForAgent?: (params: {
+        companyId: string;
+        agentId: string;
+        responsibleUserId?: string | null;
+        issueId?: string | null;
+        heartbeatRunId?: string | null;
+        allowedBindingIds?: string[] | null;
+      }) => Promise<{
+        env: Record<string, string>;
+        secretKeys: Set<string>;
+        manifest: typeof manifest;
+      }>;
+    }
+  ).resolveTeamEnvBindingsForAgent;
+  if (input.agentId && typeof maybeResolveTeamEnv === "function") {
+    const teamResolution = await maybeResolveTeamEnv({
+      companyId: input.companyId,
+      agentId: input.agentId,
+      responsibleUserId: input.responsibleUserId ?? null,
+      issueId: input.issueId ?? null,
+      heartbeatRunId: input.heartbeatRunId ?? null,
+      ...(lowTrustAllowedBindingIds !== undefined ? { allowedBindingIds: lowTrustAllowedBindingIds } : {}),
+    });
+    teamEnvMerged = teamResolution.env;
+    for (const key of teamResolution.secretKeys) {
+      secretKeys.add(key);
+    }
+    manifest.push(...teamResolution.manifest);
+  } else if (input.db && input.agentId && typeof (input.db as { select?: unknown }).select === "function") {
+    const agentTeamIds = (await getActorTeamIds(input.db, input.companyId, "agent", input.agentId)).sort();
+    if (agentTeamIds.length > 0) {
+      const teamBindingRows = await input.db
+        .select()
+        .from(companySecretBindings)
+        .where(
+          and(
+            eq(companySecretBindings.companyId, input.companyId),
+            eq(companySecretBindings.targetType, "team"),
+            inArray(companySecretBindings.targetId, agentTeamIds),
+          ),
+        )
+        .orderBy(asc(companySecretBindings.targetId), asc(companySecretBindings.configPath));
+      if (teamBindingRows.length > 0) {
+        const envByTeam = new Map<string, Record<string, unknown>>();
+        for (const row of teamBindingRows) {
+          if (!row.configPath.startsWith("env.")) continue;
+          const envKey = row.configPath.slice("env.".length);
+          if (!envKey) continue;
+          const current = envByTeam.get(row.targetId) ?? {};
+          current[envKey] = {
+            type: "secret_ref",
+            secretId: row.secretId,
+            version: row.versionSelector === "latest" ? "latest" : Number(row.versionSelector),
+          };
+          envByTeam.set(row.targetId, current);
+        }
+        for (const teamId of agentTeamIds) {
+          const sanitizedTeamEnvInput = stripForbiddenEnvBindings(
+            envByTeam.get(teamId),
+            input.managedGitHubCredentials,
+          );
+          if (!sanitizedTeamEnvInput) continue;
+          const teamResolution = await input.secretsSvc.resolveEnvBindings(
+            input.companyId,
+            sanitizedTeamEnvInput,
+            {
+              consumerType: "team",
+              consumerId: teamId,
+              actorType: "agent",
+              actorId: input.agentId,
+              responsibleUserId: input.responsibleUserId ?? null,
+              issueId: input.issueId ?? null,
+              heartbeatRunId: input.heartbeatRunId ?? null,
+              ...(lowTrustAllowedBindingIds !== undefined
+                ? { allowedBindingIds: lowTrustAllowedBindingIds }
+                : {}),
+            },
+          );
+          teamEnvMerged = { ...teamEnvMerged, ...teamResolution.env };
+          for (const key of teamResolution.secretKeys) {
+            secretKeys.add(key);
+          }
+          manifest.push(...teamResolution.manifest);
+        }
+      }
+    }
+  }
   const projectEnvResolution = projectEnv
     ? await input.secretsSvc.resolveEnvBindings(
         input.companyId,
@@ -578,10 +670,14 @@ export async function resolveExecutionRunAdapterConfig(input: {
       secretKeys.add(key);
     }
   }
-  if ([environmentEnvResolution, projectEnvResolution, routineEnvResolution]
-    .some(({ env }) => Object.keys(env).length > 0)) {
+  if (
+    Object.keys(teamEnvMerged).length > 0 ||
+    [environmentEnvResolution, projectEnvResolution, routineEnvResolution]
+      .some(({ env }) => Object.keys(env).length > 0)
+  ) {
     resolvedConfig.env = mergeExecutionEnv({
       environment: environmentEnvResolution.env,
+      team: teamEnvMerged,
       agent: parseObject(resolvedConfig.env),
       project: projectEnvResolution.env,
       routine: routineEnvResolution.env,

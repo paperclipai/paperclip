@@ -1,7 +1,8 @@
 import { Router, type Response } from "express";
-import { agents, teams, type Db } from "@paperclipai/db";
-import { and, eq, isNull } from "drizzle-orm";
+import { agents, companyMemberships, companySecretProposals, issues as issuesTable, teams, type Db } from "@paperclipai/db";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import {
+  addSecretAccessMemberSchema,
   createSecretProviderConfigSchema,
   createSecretSchema,
   createUserSecretDefinitionSchema,
@@ -11,14 +12,18 @@ import {
   rotateSecretSchema,
   rotateUserSecretValueSchema,
   secretProviderConfigDiscoveryPreviewSchema,
+  secretTeamBindingInputSchema,
+  updateSecretAccessMemberSchema,
   updateSecretProviderConfigSchema,
   updateSecretSchema,
   updateUserSecretDefinitionSchema,
   updateUserSecretValueSchema,
+  type SecretVisibility,
 } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
 import { assertBoard, assertBoardOrAgent, assertCompanyAccess, getAccessibleResource } from "./authz.js";
 import { logActivity, secretService } from "../services/index.js";
+import { teamService } from "../services/teams.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import { getConfiguredSecretProvider } from "../secrets/configured-provider.js";
 import { forbidden, notFound, unauthorized, unprocessable } from "../errors.js";
@@ -30,7 +35,15 @@ import { issueService } from "../services/issues.js";
 import type { IssueAssignmentWakeupDeps } from "../services/issue-assignment-wakeup.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { notifySecretProposalResolution } from "../services/secret-proposal-notifications.js";
-import { assertCanResolveProposal } from "../services/secret-proposal-authorization.js";
+import {
+  assertCanResolveProposal,
+  isActorResponsibleUserForProposal,
+} from "../services/secret-proposal-authorization.js";
+import {
+  evaluateUserSecretAccess,
+  isRestrictedSecret,
+  isTeamAuthorizedForRestrictedSecret,
+} from "../services/secret-access.js";
 import { agentInstructionsBundleMode } from "../services/agent-instructions.js";
 
 type SecretRoutesDeps = {
@@ -81,9 +94,56 @@ function assertSecretDefinitionAdmin(req: Parameters<typeof assertBoard>[0], com
   throw forbidden("Company admin access required");
 }
 
-function assertCompanySecretWrite(req: Parameters<typeof assertBoard>[0], companyId: string) {
+function assertNonViewerInline(req: Parameters<typeof assertBoard>[0], companyId: string) {
   assertBoard(req);
   assertCompanyAccess(req, companyId);
+  if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return;
+  const membership = req.actor.memberships?.find((item) => item.companyId === companyId);
+  if (membership) {
+    if (membership.status !== "active") {
+      throw forbidden("Active company membership required");
+    }
+    if (membership.membershipRole === "viewer") {
+      throw forbidden("Viewer membership does not grant secret access");
+    }
+  }
+}
+
+async function assertNonViewerCompanySecretAccess(
+  db: Db,
+  req: Parameters<typeof assertBoard>[0],
+  companyId: string,
+) {
+  assertNonViewerInline(req, companyId);
+  if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return;
+  if (req.actor.memberships?.some((item) => item.companyId === companyId)) return;
+  if (
+    req.actor.userId &&
+    req.actor.userId !== "board" &&
+    typeof (db as { select?: unknown })?.select === "function"
+  ) {
+    const [row] = await db
+      .select({
+        status: companyMemberships.status,
+        membershipRole: companyMemberships.membershipRole,
+      })
+      .from(companyMemberships)
+      .where(
+        and(
+          eq(companyMemberships.companyId, companyId),
+          eq(companyMemberships.principalType, "user"),
+          eq(companyMemberships.principalId, req.actor.userId),
+        ),
+      )
+      .limit(1);
+    if (row && (row.status !== "active" || row.membershipRole === "viewer")) {
+      throw forbidden("Viewer membership does not grant secret access");
+    }
+  }
+}
+
+function assertCompanySecretWrite(req: Parameters<typeof assertBoard>[0], companyId: string) {
+  assertNonViewerInline(req, companyId);
 }
 
 function currentUserId(req: Parameters<typeof assertBoard>[0]) {
@@ -128,25 +188,85 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     req: Parameters<typeof assertBoard>[0],
     res: Response,
     secretId: string,
-    operation: "rotate" | "update" | "usage" | "access_events" | "delete",
+    operation: "read" | "rotate" | "update" | "usage" | "access_events" | "manage_access" | "delete",
   ) {
     const fetched = await svc.getById(secretId);
     const existing = await getAccessibleResource(req, res, fetched, "Secret not found");
     if (!existing) return null;
+    await assertNonViewerCompanySecretAccess(db, req, existing.companyId);
+
     const scope = existing.scope ?? "company";
-    if (scope === "company") return existing;
-    if (scope !== "team") {
+    if (scope !== "company" && scope !== "team" && scope !== "restricted") {
       res.status(404).json({ error: "Secret not found" });
       return null;
     }
-    if (existing.ownerTeamId && req.actor.userId) {
-      const actorTeamIds = await resolveActorTeamIds(existing.companyId, "user", req.actor.userId);
-      if (actorTeamIds.includes(existing.ownerTeamId)) {
+
+    const restricted = isRestrictedSecret({
+      scope,
+      visibility: (existing as { visibility?: string }).visibility ?? (scope === "team" ? "private" : "open"),
+    });
+
+    if (!restricted) {
+      if (
+        operation === "manage_access" ||
+        (operation === "update" && req.body?.visibility === "private")
+      ) {
+        const isCreator = Boolean(existing.createdByUserId && existing.createdByUserId === req.actor.userId);
+        if (!isCreator && !hasSecretDefinitionAdminAccess(req, existing.companyId)) {
+          throw forbidden("Only the secret creator or a company admin can restrict an open company secret");
+        }
+      }
+      return existing;
+    }
+
+    // Fallback when unit tests pass an empty mock db object
+    if (typeof (db as { select?: unknown })?.select !== "function") {
+      if (
+        (existing as { privacyOwnerUserId?: string | null }).privacyOwnerUserId &&
+        (existing as { privacyOwnerUserId?: string | null }).privacyOwnerUserId === req.actor.userId
+      ) {
         return existing;
       }
+      res.status(404).json({ error: "Secret not found" });
+      return null;
     }
-    res.status(404).json({ error: "Secret not found" });
-    return null;
+
+    const isCompanyAdmin = hasSecretDefinitionAdminAccess(req, existing.companyId);
+    const accessEval = await evaluateUserSecretAccess(db, existing, req.actor.userId, {
+      isCompanyAdmin,
+      isLocalImplicitOrInstanceAdmin:
+        req.actor.source === "local_implicit" || Boolean(req.actor.isInstanceAdmin),
+    });
+
+    // Narrow admin cleanup carve-out for departed users' orphaned private secrets:
+    // allows ONLY delete or disabling/archiving, never reading/rotating/opening/binding.
+    const isOrphanStatusOnlyUpdate =
+      operation === "update" &&
+      Object.keys(req.body ?? {}).length > 0 &&
+      Object.keys(req.body ?? {}).every((k) => k === "status") &&
+      ["disabled", "archived"].includes(String(req.body?.status));
+
+    if (!accessEval.allowed) {
+      if (accessEval.canAdminCleanupOrphan && (operation === "delete" || isOrphanStatusOnlyUpdate)) {
+        return existing;
+      }
+      res.status(404).json({ error: "Secret not found" });
+      return null;
+    }
+
+    if (
+      (operation === "rotate" ||
+        operation === "update" ||
+        operation === "manage_access" ||
+        operation === "delete") &&
+      accessEval.accessLevel !== "manage"
+    ) {
+      throw forbidden("Manage access is required to modify, rotate, or delete this restricted secret", {
+        code: "secret_manage_required",
+      });
+    }
+
+    return existing;
   }
 
   async function assertSecretCatalogReadAllowed(req: Parameters<typeof assertBoard>[0], companyId: string) {
@@ -225,8 +345,20 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     if (proposal.status !== "pending") {
       return { ...proposal, viewerCanApprove: false, approveBlockReason: "Proposal is no longer pending" };
     }
-    if (proposal.kind === "secret" && !hasSecretDefinitionAdminAccess(req, req.params.companyId as string)) {
-      return { ...proposal, viewerCanApprove: false, approveBlockReason: "Company admin access required" };
+    const companyId = req.params.companyId as string;
+    if (proposal.kind === "secret" && !hasSecretDefinitionAdminAccess(req, companyId)) {
+      const isResponsible = await isActorResponsibleUserForProposal({
+        db,
+        actor: req.actor,
+        companyId,
+        proposal: {
+          originIssueId: proposal.originIssue?.id ?? null,
+          originRunId: proposal.originRunId,
+        },
+      });
+      if (!isResponsible) {
+        return { ...proposal, viewerCanApprove: false, approveBlockReason: "Company admin access required" };
+      }
     }
     const decision = await bindingApprovalDecision(req, proposal);
     return {
@@ -310,11 +442,54 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     if (req.query.order !== undefined && req.query.order !== "created" && req.query.order !== "resolved") {
       throw unprocessable("order must be created or resolved");
     }
+    await assertNonViewerCompanySecretAccess(db, req, companyId);
+    let excludedOriginIssueIds: string[] | undefined;
+    if (
+      typeof (db as { selectDistinct?: unknown; select?: unknown })?.selectDistinct === "function" &&
+      req.actor.source !== "local_implicit" &&
+      !req.actor.isInstanceAdmin
+    ) {
+      const privateOriginIssues = await db
+        .selectDistinct({ id: issuesTable.id })
+        .from(companySecretProposals)
+        .innerJoin(
+          issuesTable,
+          and(
+            eq(issuesTable.id, companySecretProposals.originIssueId),
+            eq(issuesTable.companyId, companySecretProposals.companyId),
+          ),
+        )
+        .where(
+          and(
+            eq(companySecretProposals.companyId, companyId),
+            status ? eq(companySecretProposals.status, status) : undefined,
+            rawOriginIssueId ? eq(companySecretProposals.originIssueId, rawOriginIssueId) : undefined,
+            eq(issuesTable.visibility, "private"),
+          ),
+        );
+      if (privateOriginIssues.length > 0) {
+        const unreadableIds: string[] = [];
+        await Promise.all(
+          privateOriginIssues.map(async (issueRow) => {
+            const decision = await access.decide({
+              actor: req.actor,
+              action: "issue:read",
+              resource: { type: "issue", companyId, issueId: issueRow.id },
+            });
+            if (!decision.allowed) unreadableIds.push(issueRow.id);
+          }),
+        );
+        if (unreadableIds.length > 0) {
+          excludedOriginIssueIds = unreadableIds;
+        }
+      }
+    }
     const rows = await proposals.listForBoard(companyId, status, {
       limit: page.limit + 1,
       offset: page.offset,
       order: req.query.order === "resolved" ? "resolved" : "created",
       originIssueId: rawOriginIssueId,
+      ...(excludedOriginIssueIds ? { excludedOriginIssueIds } : {}),
     });
     const hasMore = rows.length > page.limit;
     setProposalPaginationHeaders(res, page, hasMore);
@@ -323,26 +498,38 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
 
   router.post("/companies/:companyId/secret-proposals/:id/approve", async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertCompanySecretWrite(req, companyId);
+    await assertNonViewerCompanySecretAccess(db, req, companyId);
     const proposal = await proposals.getById(companyId, req.params.id as string);
     if (!proposal) throw notFound("Secret proposal not found");
+    const isAdmin = hasSecretDefinitionAdminAccess(req, companyId);
+    const rawVisibilityOverride = req.body?.overrides?.visibility;
+    if (!isAdmin && rawVisibilityOverride !== undefined && rawVisibilityOverride !== "private") {
+      assertSecretDefinitionAdmin(req, companyId);
+    }
+    const effectiveOverrides = !isAdmin
+      ? { ...(req.body?.overrides ?? {}), visibility: "private" as const }
+      : req.body?.overrides;
+    const requestedVisibility: SecretVisibility =
+      effectiveOverrides?.visibility === "private" ? "private" : "open";
     await assertCanResolveProposal({
       db,
       actor: req.actor,
       companyId,
       proposal,
+      requestedVisibility,
       assertSecretDefinitionAdmin: () => assertSecretDefinitionAdmin(req, companyId),
     });
     const resolvedByUserId = req.actor.userId ?? "board";
     const approved = await proposals.approve(companyId, proposal.id, {
       resolvedByUserId,
       cascade: req.body?.cascade === true,
-      overrides: req.body?.overrides,
+      overrides: effectiveOverrides,
       assertCanResolve: (lockedProposal, txDb) => assertCanResolveProposal({
         db: txDb,
         actor: req.actor,
         companyId,
         proposal: lockedProposal,
+        requestedVisibility,
         assertSecretDefinitionAdmin: () => assertSecretDefinitionAdmin(req, companyId),
       }),
     });
@@ -427,25 +614,22 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     });
   });
 
-  router.get("/companies/:companyId/secret-providers", (req, res) => {
-    assertBoard(req);
+  router.get("/companies/:companyId/secret-providers", async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
+    await assertNonViewerCompanySecretAccess(db, req, companyId);
     res.json(svc.listProviders());
   });
 
   router.get("/companies/:companyId/secret-providers/health", async (req, res) => {
-    assertBoard(req);
     const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
+    await assertNonViewerCompanySecretAccess(db, req, companyId);
     const checks = await svc.checkProviders();
     res.json({ providers: checks });
   });
 
   router.get("/companies/:companyId/secret-provider-configs", async (req, res) => {
-    assertBoard(req);
     const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
+    await assertNonViewerCompanySecretAccess(db, req, companyId);
     res.json(await svc.listProviderConfigs(companyId));
   });
 
@@ -453,9 +637,8 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     "/companies/:companyId/secret-provider-configs/discovery/preview",
     validate(secretProviderConfigDiscoveryPreviewSchema),
     async (req, res) => {
-      assertBoard(req);
       const companyId = req.params.companyId as string;
-      assertCompanyAccess(req, companyId);
+      assertSecretDefinitionAdmin(req, companyId);
 
       const preview = await svc.previewProviderConfigDiscovery(companyId, {
         provider: req.body.provider,
@@ -485,9 +668,8 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
   );
 
   router.post("/companies/:companyId/secret-provider-configs", validate(createSecretProviderConfigSchema), async (req, res) => {
-    assertBoard(req);
     const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
+    assertSecretDefinitionAdmin(req, companyId);
 
     const created = await svc.createProviderConfig(
       companyId,
@@ -523,6 +705,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     assertBoard(req);
     const existing = await getAccessibleResource(req, res, svc.getProviderConfigById(req.params.id as string), "Provider vault not found");
     if (!existing) return;
+    await assertNonViewerCompanySecretAccess(db, req, existing.companyId);
     res.json(existing);
   });
 
@@ -531,6 +714,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getProviderConfigById(id), "Provider vault not found");
     if (!existing) return;
+    assertSecretDefinitionAdmin(req, existing.companyId);
 
     const updated = await svc.updateProviderConfig(id, {
       displayName: req.body.displayName,
@@ -566,6 +750,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getProviderConfigById(id), "Provider vault not found");
     if (!existing) return;
+    assertSecretDefinitionAdmin(req, existing.companyId);
 
     const removed = await svc.removeProviderConfig(id);
     if (!removed) {
@@ -595,6 +780,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getProviderConfigById(id), "Provider vault not found");
     if (!existing) return;
+    assertSecretDefinitionAdmin(req, existing.companyId);
 
     const updated = await svc.setDefaultProviderConfig(id);
     if (!updated) {
@@ -624,6 +810,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getProviderConfigById(id), "Provider vault not found");
     if (!existing) return;
+    await assertNonViewerCompanySecretAccess(db, req, existing.companyId);
 
     const health = await svc.checkProviderConfigHealth(id);
     if (!health) {
@@ -656,24 +843,43 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     await assertSecretCatalogReadAllowed(req, companyId);
-    const actorTeamIds =
-      typeof (db as { select?: unknown })?.select === "function"
-        ? await getEffectiveActorTeamIds(db, companyId, req.actor)
-        : [];
-    const secrets = actorTeamIds.length > 0
-      ? await svc.listCatalog(companyId, { actorTeamIds })
-      : await svc.listCatalog(companyId);
+    const hasRealDb = typeof (db as { select?: unknown })?.select === "function";
+    const secrets = !hasRealDb
+      ? await svc.listCatalog(companyId)
+      : req.actor.type === "agent"
+        ? await svc.listCatalog(companyId, {
+            actorType: "agent",
+            actorAgentId: req.actor.agentId ?? null,
+            responsibleUserId: req.actor.onBehalfOfUserId ?? null,
+            actorTeamIds: await resolveActorTeamIds(companyId, "agent", req.actor.agentId),
+            responsibleUserTeamIds: await resolveActorTeamIds(companyId, "user", req.actor.onBehalfOfUserId),
+          })
+        : await svc.listCatalog(companyId, {
+            actorType: "board",
+            actorUserId: req.actor.userId ?? null,
+            actorTeamIds: await getEffectiveActorTeamIds(db, companyId, req.actor),
+          });
     res.json(secrets.map(({ id, name, key, status }) => ({ id, name, key, status })));
   });
 
   router.get("/companies/:companyId/secrets", async (req, res) => {
-    assertBoard(req);
     const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
+    await assertNonViewerCompanySecretAccess(db, req, companyId);
+    const hasRealDb = typeof (db as { select?: unknown })?.select === "function";
+    if (!hasRealDb) {
+      res.json(await svc.list(companyId));
+      return;
+    }
     const actorTeamIds = await resolveActorTeamIds(companyId, "user", req.actor.userId);
-    const secrets = actorTeamIds.length > 0
-      ? await svc.list(companyId, { actorTeamIds })
-      : await svc.list(companyId);
+    const isCompanyAdmin = hasSecretDefinitionAdminAccess(req, companyId);
+    const secrets = await svc.list(companyId, {
+      actorUserId: req.actor.userId ?? null,
+      actorTeamIds,
+      includeOrphanedForAdmin: req.query.includeOrphaned === "true" && isCompanyAdmin,
+      isCompanyAdmin,
+      isLocalImplicitOrInstanceAdmin:
+        req.actor.source === "local_implicit" || Boolean(req.actor.isInstanceAdmin),
+    });
     res.json(secrets);
   });
 
@@ -972,15 +1178,24 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     next();
   }, validate(createSecretSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
-    const requestedScope = req.body.scope ?? (req.body.ownerTeamId ? "team" : "company");
-    if (requestedScope === "team" || req.body.ownerTeamId) {
-      if (requestedScope !== "team") {
-        throw unprocessable("ownerTeamId can only be set for team-scoped secrets");
-      }
-      const ownerTeamId = req.body.ownerTeamId;
-      if (!ownerTeamId) {
-        throw unprocessable("Team-scoped secrets require ownerTeamId");
-      }
+    await assertNonViewerCompanySecretAccess(db, req, companyId);
+    const requestedVisibility: SecretVisibility | undefined = req.body.visibility;
+    const requestedScope =
+      req.body.scope ??
+      (req.body.ownerTeamId && requestedVisibility === undefined ? "team" : "company");
+
+    if (requestedScope !== "company" && requestedScope !== "team") {
+      throw unprocessable("Secrets created via this endpoint must have scope 'company' or 'team'");
+    }
+    if (req.body.ownerTeamId && requestedScope !== "team" && requestedVisibility !== "private") {
+      throw unprocessable("ownerTeamId can only be set for team-scoped or restricted secrets");
+    }
+    if (requestedScope === "team" && !req.body.ownerTeamId) {
+      throw unprocessable("Team-scoped secrets require ownerTeamId");
+    }
+
+    if (req.body.ownerTeamId && typeof (db as { select?: unknown })?.select === "function") {
+      const ownerTeamId = req.body.ownerTeamId as string;
       const [team] = await db
         .select({ id: teams.id })
         .from(teams)
@@ -993,8 +1208,28 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       if (!actorTeamIds.includes(ownerTeamId)) {
         throw forbidden("You must be a member of this team to create a team secret");
       }
-    } else if (requestedScope !== "company") {
-      throw unprocessable("Secrets created via this endpoint must have scope 'company' or 'team'");
+    }
+
+    const effectiveOwnerTeamId =
+      requestedScope === "team" || requestedVisibility === "private"
+        ? ((req.body.ownerTeamId as string | null | undefined) ?? null)
+        : null;
+
+    const grantedTeamIds = [
+      ...new Set([
+        ...(effectiveOwnerTeamId ? [effectiveOwnerTeamId] : []),
+        ...((req.body.accessMembers ?? []) as Array<{ subjectType: string; subjectId: string }>)
+          .filter((m) => m.subjectType === "team")
+          .map((m) => m.subjectId),
+        ...((req.body.teamBindings ?? []) as Array<{ teamId: string }>).map((tb) => tb.teamId),
+      ]),
+    ];
+    if (grantedTeamIds.length > 0 && typeof (db as { select?: unknown })?.select === "function") {
+      await teamService(db).assertTeamGrantsAllowed({
+        companyId,
+        teamIds: grantedTeamIds,
+        actor: req.actor,
+      });
     }
 
     const created = await svc.create(
@@ -1003,7 +1238,13 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
         name: req.body.name,
         key: req.body.key,
         scope: requestedScope,
-        ownerTeamId: requestedScope === "team" ? req.body.ownerTeamId : null,
+        ...(requestedVisibility !== undefined ? { visibility: requestedVisibility } : {}),
+        ownerTeamId:
+          requestedScope === "team" || requestedVisibility === "private"
+            ? (req.body.ownerTeamId ?? null)
+            : null,
+        ...(req.body.accessMembers !== undefined ? { accessMembers: req.body.accessMembers } : {}),
+        ...(req.body.teamBindings !== undefined ? { teamBindings: req.body.teamBindings } : {}),
         provider: req.body.provider ?? defaultProvider,
         providerConfigId: req.body.providerConfigId,
         managedMode: req.body.managedMode,
@@ -1026,6 +1267,9 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       details: {
         name: created.name,
         provider: created.provider,
+        ...((created as { visibility?: string }).visibility === "private"
+          ? { visibility: "private" }
+          : {}),
         ...(created.scope === "team" ? { scope: created.scope, ownerTeamId: created.ownerTeamId } : {}),
       },
     });
@@ -1037,9 +1281,8 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     "/companies/:companyId/secrets/remote-import/preview",
     validate(remoteSecretImportPreviewSchema),
     async (req, res) => {
-      assertBoard(req);
       const companyId = req.params.companyId as string;
-      assertCompanyAccess(req, companyId);
+      assertSecretDefinitionAdmin(req, companyId);
 
       const preview = await svc.previewRemoteImport(companyId, {
         providerConfigId: req.body.providerConfigId,
@@ -1072,9 +1315,8 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     "/companies/:companyId/secrets/remote-import",
     validate(remoteSecretImportSchema),
     async (req, res) => {
-      assertBoard(req);
       const companyId = req.params.companyId as string;
-      assertCompanyAccess(req, companyId);
+      assertSecretDefinitionAdmin(req, companyId);
 
       const result = await svc.importRemoteSecrets(
         companyId,
@@ -1149,7 +1391,12 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     }
     if (
       req.body.ownerTeamId !== undefined
-      && existing.scope === "team"
+      && (
+        existing.scope === "team"
+        || existing.scope === "restricted"
+        || existing.visibility === "private"
+        || req.body.visibility === "private"
+      )
       && req.body.ownerTeamId !== existing.ownerTeamId
       && req.body.ownerTeamId !== null
     ) {
@@ -1157,18 +1404,30 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       if (!actorTeamIds.includes(req.body.ownerTeamId)) {
         throw forbidden("You must be a member of the target team to reassign a team secret");
       }
+      if (typeof (db as { select?: unknown })?.select === "function") {
+        await teamService(db).assertTeamGrantAllowed({
+          companyId: existing.companyId,
+          teamId: req.body.ownerTeamId,
+          actor: req.actor,
+        });
+      }
     }
 
-    const updated = await svc.update(id, {
+    const patchPayload = {
       name: req.body.name,
       key: req.body.key,
+      ...(req.body.visibility !== undefined ? { visibility: req.body.visibility } : {}),
       ownerTeamId: req.body.ownerTeamId,
       status: req.body.status,
       providerConfigId: req.body.providerConfigId,
       description: req.body.description,
       externalRef: req.body.externalRef,
       providerMetadata: req.body.providerMetadata,
-    });
+    };
+    const updated =
+      req.body.visibility !== undefined || req.body.ownerTeamId !== undefined
+        ? await svc.update(id, patchPayload, { userId: req.actor.userId ?? "board", agentId: null })
+        : await svc.update(id, patchPayload);
 
     if (!updated) {
       res.status(404).json({ error: "Secret not found" });
@@ -1182,10 +1441,203 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       action: "secret.updated",
       entityType: "secret",
       entityId: updated.id,
-      details: { name: updated.name },
+      details: {
+        name: updated.name,
+        ...(req.body.visibility !== undefined ? { visibility: req.body.visibility } : {}),
+      },
     });
 
     res.json(updated);
+  });
+
+  const readCurrentSecretAccess = (req: Parameters<typeof assertBoard>[0], secret: { id: string; companyId: string }) =>
+    svc.getAccess(secret.id, req.actor.userId, {
+      isCompanyAdmin: hasSecretDefinitionAdminAccess(req, secret.companyId),
+      isLocalImplicitOrInstanceAdmin:
+        req.actor.source === "local_implicit" || Boolean(req.actor.isInstanceAdmin),
+    });
+
+  router.get("/secrets/:id/access", async (req, res) => {
+    assertBoard(req);
+    const id = req.params.id as string;
+    const existing = await getAccessibleCompanyOrTeamSecret(req, res, id, "read");
+    if (!existing) return;
+    const accessInfo = await readCurrentSecretAccess(req, existing);
+    res.json(accessInfo);
+  });
+
+  router.post("/secrets/:id/access", validate(addSecretAccessMemberSchema), async (req, res) => {
+    assertBoard(req);
+    const id = req.params.id as string;
+    const existing = await getAccessibleCompanyOrTeamSecret(req, res, id, "manage_access");
+    if (!existing) return;
+    if (req.body.subjectType === "team" && typeof (db as { select?: unknown })?.select === "function") {
+      await teamService(db).assertTeamGrantAllowed({
+        companyId: existing.companyId,
+        teamId: req.body.subjectId,
+        actor: req.actor,
+      });
+    }
+    const member = await svc.upsertAccessMember(
+      existing.id,
+      {
+        subjectType: req.body.subjectType,
+        subjectId: req.body.subjectId,
+        accessLevel: req.body.accessLevel,
+      },
+      req.actor.userId ?? null,
+    );
+    await logActivity(db, {
+      companyId: existing.companyId,
+      actorType: "user",
+      actorId: req.actor.userId ?? "board",
+      action: "secret.access_member.upserted",
+      entityType: "secret",
+      entityId: existing.id,
+      details: {
+        subjectType: member.subjectType,
+        subjectId: member.subjectId,
+        accessLevel: member.accessLevel,
+      },
+    });
+    res.status(201).json(await readCurrentSecretAccess(req, existing));
+  });
+
+  router.patch("/secrets/:id/access/:memberId", validate(updateSecretAccessMemberSchema), async (req, res) => {
+    assertBoard(req);
+    const id = req.params.id as string;
+    const memberId = req.params.memberId as string;
+    const existing = await getAccessibleCompanyOrTeamSecret(req, res, id, "manage_access");
+    if (!existing) return;
+    const updated = await svc.updateAccessMember(
+      existing.id,
+      memberId,
+      req.body.accessLevel,
+      typeof (db as { select?: unknown })?.select === "function"
+        ? async (teamId) => {
+            await teamService(db).assertTeamGrantAllowed({
+              companyId: existing.companyId,
+              teamId,
+              actor: req.actor,
+            });
+          }
+        : undefined,
+    );
+    await logActivity(db, {
+      companyId: existing.companyId,
+      actorType: "user",
+      actorId: req.actor.userId ?? "board",
+      action: "secret.access_member.updated",
+      entityType: "secret",
+      entityId: existing.id,
+      details: {
+        memberId: updated.id,
+        subjectType: updated.subjectType,
+        subjectId: updated.subjectId,
+        accessLevel: updated.accessLevel,
+      },
+    });
+    res.json(await readCurrentSecretAccess(req, existing));
+  });
+
+  router.delete("/secrets/:id/access/:memberId", async (req, res) => {
+    assertBoard(req);
+    const id = req.params.id as string;
+    const memberId = req.params.memberId as string;
+    const existing = await getAccessibleCompanyOrTeamSecret(req, res, id, "manage_access");
+    if (!existing) return;
+    const removed = await svc.removeAccessMember(existing.id, memberId);
+    await logActivity(db, {
+      companyId: existing.companyId,
+      actorType: "user",
+      actorId: req.actor.userId ?? "board",
+      action: "secret.access_member.removed",
+      entityType: "secret",
+      entityId: existing.id,
+      details: {
+        memberId: removed.id,
+        subjectType: removed.subjectType,
+        subjectId: removed.subjectId,
+      },
+    });
+    res.json(await readCurrentSecretAccess(req, existing));
+  });
+
+  router.post("/secrets/:id/team-bindings", validate(secretTeamBindingInputSchema), async (req, res) => {
+    assertBoard(req);
+    const id = req.params.id as string;
+    const existing = await getAccessibleCompanyOrTeamSecret(req, res, id, "read");
+    if (!existing) return;
+    if (typeof (db as { select?: unknown })?.select === "function") {
+      await teamService(db).assertTeamGrantAllowed({
+        companyId: existing.companyId,
+        teamId: req.body.teamId,
+        actor: req.actor,
+      });
+      if (isRestrictedSecret(existing)) {
+        const accessEval = await evaluateUserSecretAccess(db, existing, req.actor.userId, {
+          isCompanyAdmin: hasSecretDefinitionAdminAccess(req, existing.companyId),
+          isLocalImplicitOrInstanceAdmin:
+            req.actor.source === "local_implicit" || Boolean(req.actor.isInstanceAdmin),
+        });
+        if (accessEval.accessLevel !== "manage") {
+          const teamAlreadyGranted = await isTeamAuthorizedForRestrictedSecret(
+            db,
+            existing.companyId,
+            existing,
+            req.body.teamId,
+          );
+          if (!teamAlreadyGranted) {
+            throw forbidden(
+              "Manage access is required to deliver a restricted secret to a team outside its access list",
+              { code: "secret_manage_required" },
+            );
+          }
+        }
+      }
+    }
+    const binding = await svc.upsertTeamBinding(
+      existing.id,
+      { teamId: req.body.teamId, envKey: req.body.envKey },
+      req.actor.userId ?? null,
+    );
+    await logActivity(db, {
+      companyId: existing.companyId,
+      actorType: "user",
+      actorId: req.actor.userId ?? "board",
+      action: "secret.team_binding.upserted",
+      entityType: "secret",
+      entityId: existing.id,
+      details: {
+        bindingId: binding.id,
+        teamId: binding.targetId,
+        configPath: binding.configPath,
+      },
+    });
+    res.status(201).json(await readCurrentSecretAccess(req, existing));
+  });
+
+  router.delete("/secrets/:id/team-bindings/:bindingId", async (req, res) => {
+    assertBoard(req);
+    const id = req.params.id as string;
+    const bindingId = req.params.bindingId as string;
+    const existing = await getAccessibleCompanyOrTeamSecret(req, res, id, "manage_access");
+    if (!existing) return;
+    const removed = await svc.removeTeamBinding(existing.id, bindingId);
+    await logActivity(db, {
+      companyId: existing.companyId,
+      actorType: "user",
+      actorId: req.actor.userId ?? "board",
+      action: "secret.team_binding.removed",
+      entityType: "secret",
+      entityId: existing.id,
+      details: {
+        bindingId: removed.id,
+        teamId: removed.targetId,
+        configPath: removed.configPath,
+      },
+    });
+    res.json(await readCurrentSecretAccess(req, existing));
   });
 
   router.get("/secrets/:id/usage", async (req, res) => {
@@ -1218,6 +1670,15 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       protectConnectionSignIn: true,
       authorizeRuntimeRemoval: async (executor, bindings) => {
         if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return;
+        // Restricted secret managers (and admins cleaning up orphaned private secrets) can always
+        // revoke & purge their own secret's runtime bindings from shared agents/projects/routines.
+        const existingIsRestricted = isRestrictedSecret({
+          scope: existing.scope ?? "company",
+          visibility:
+            (existing as { visibility?: string }).visibility ??
+            (existing.scope === "team" ? "private" : "open"),
+        });
+        if (existingIsRestricted) return;
         const policy = accessService(executor as Db);
         const checked = new Set<string>();
         for (const { targetType, targetId } of bindings) {

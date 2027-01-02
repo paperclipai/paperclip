@@ -54,6 +54,10 @@ export async function removeSecretRuntimeBindings(
       }
       continue;
     }
+    if (targetType === "team") {
+      removed.push(binding);
+      continue;
+    }
     const [envKey] = path;
     // Match the saved ref in the UPDATE itself. The indexed binding can be
     // stale if the variable was edited while deletion was in progress.

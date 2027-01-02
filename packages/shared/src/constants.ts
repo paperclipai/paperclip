@@ -1297,8 +1297,17 @@ export type SecretProviderConfigHealthStatus =
 export const SECRET_STATUSES = ["active", "disabled", "archived", "deleted"] as const;
 export type SecretStatus = (typeof SECRET_STATUSES)[number];
 
-export const SECRET_SCOPES = ["company", "user", "instance", "team"] as const;
+export const SECRET_SCOPES = ["company", "user", "instance", "team", "restricted"] as const;
 export type SecretScope = (typeof SECRET_SCOPES)[number];
+
+export const SECRET_VISIBILITIES = ["open", "private"] as const;
+export type SecretVisibility = (typeof SECRET_VISIBILITIES)[number];
+
+export const SECRET_ACCESS_SUBJECT_TYPES = ["user", "agent", "team"] as const;
+export type SecretAccessSubjectType = (typeof SECRET_ACCESS_SUBJECT_TYPES)[number];
+
+export const SECRET_ACCESS_LEVELS = ["use", "manage"] as const;
+export type SecretAccessLevel = (typeof SECRET_ACCESS_LEVELS)[number];
 
 export const SECRET_MANAGED_MODES = ["paperclip_managed", "external_reference"] as const;
 export type SecretManagedMode = (typeof SECRET_MANAGED_MODES)[number];
@@ -1314,6 +1323,7 @@ export type SecretVersionStatus = (typeof SECRET_VERSION_STATUSES)[number];
 
 export const SECRET_BINDING_TARGET_TYPES = [
   "agent",
+  "team",
   "project",
   "environment",
   "routine",

@@ -1,6 +1,6 @@
 {
-  "id": "8fcc9396-d1c6-44da-8d37-0ee2a24c13a8",
-  "prevId": "6f702034-d402-443d-b553-75054e036239",
+  "id": "3758bd94-9fb1-4ece-a1f3-ca92322e8a48",
+  "prevId": "40c8bf3b-4aeb-427e-9363-a30fcb639472",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -4997,6 +4997,34 @@
           ],
           "isUnique": false,
           "where": "\"agent_wakeup_requests\".\"idempotency_key\" IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "agent_wakeup_requests_external_work_key_idx": {
+          "name": "agent_wakeup_requests_external_work_key_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "lower(\"idempotency_key\")",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"agent_wakeup_requests\".\"idempotency_key\" LIKE 'muse-work:%' OR \"agent_wakeup_requests\".\"idempotency_key\" LIKE 'dot-work:%'",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -20382,6 +20410,167 @@
       },
       "isRLSEnabled": false
     },
+    "public.company_secret_access_members": {
+      "name": "company_secret_access_members",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "secret_id": {
+          "name": "secret_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "subject_type": {
+          "name": "subject_type",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "subject_id": {
+          "name": "subject_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "access_level": {
+          "name": "access_level",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'use'"
+        },
+        "created_by_user_id": {
+          "name": "created_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "company_secret_access_members_secret_subject_uq": {
+          "name": "company_secret_access_members_secret_subject_uq",
+          "columns": [
+            {
+              "expression": "secret_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subject_type",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subject_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "company_secret_access_members_subject_lookup_idx": {
+          "name": "company_secret_access_members_subject_lookup_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subject_type",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subject_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "secret_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "company_secret_access_members_company_id_companies_id_fk": {
+          "name": "company_secret_access_members_company_id_companies_id_fk",
+          "tableFrom": "company_secret_access_members",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "company_secret_access_members_secret_id_company_secrets_id_fk": {
+          "name": "company_secret_access_members_secret_id_company_secrets_id_fk",
+          "tableFrom": "company_secret_access_members",
+          "tableTo": "company_secrets",
+          "columnsFrom": [
+            "secret_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "company_secret_access_members_subject_type_check": {
+          "name": "company_secret_access_members_subject_type_check",
+          "value": "\"company_secret_access_members\".\"subject_type\" in ('user', 'agent', 'team')"
+        },
+        "company_secret_access_members_access_level_check": {
+          "name": "company_secret_access_members_access_level_check",
+          "value": "\"company_secret_access_members\".\"access_level\" in ('use', 'manage') and (\"company_secret_access_members\".\"subject_type\" <> 'agent' or \"company_secret_access_members\".\"access_level\" = 'use')"
+        }
+      },
+      "isRLSEnabled": false
+    },
     "public.company_secret_bindings": {
       "name": "company_secret_bindings",
       "schema": "",
@@ -20641,6 +20830,12 @@
         },
         "proposed_description": {
           "name": "proposed_description",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "self_env_var_name": {
+          "name": "self_env_var_name",
           "type": "text",
           "primaryKey": false,
           "notNull": false
@@ -21461,6 +21656,19 @@
           "notNull": true,
           "default": "'company'"
         },
+        "visibility": {
+          "name": "visibility",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'open'"
+        },
+        "privacy_owner_user_id": {
+          "name": "privacy_owner_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "system_purpose": {
           "name": "system_purpose",
           "type": "text",
@@ -21653,6 +21861,27 @@
           ],
           "isUnique": false,
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "company_secrets_company_visibility_idx": {
+          "name": "company_secrets_company_visibility_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "visibility",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
           "method": "btree",
           "with": {}
         },
@@ -21873,6 +22102,118 @@
           "method": "btree",
           "with": {}
         },
+        "company_secrets_private_team_name_uq": {
+          "name": "company_secrets_private_team_name_uq",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "owner_team_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "name",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"company_secrets\".\"scope\" = 'restricted' and \"company_secrets\".\"visibility\" = 'private' and \"company_secrets\".\"owner_team_id\" is not null and \"company_secrets\".\"deleted_at\" is null",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "company_secrets_private_team_key_uq": {
+          "name": "company_secrets_private_team_key_uq",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "owner_team_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"company_secrets\".\"scope\" = 'restricted' and \"company_secrets\".\"visibility\" = 'private' and \"company_secrets\".\"owner_team_id\" is not null and \"company_secrets\".\"deleted_at\" is null",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "company_secrets_private_owner_name_uq": {
+          "name": "company_secrets_private_owner_name_uq",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "privacy_owner_user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "name",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"company_secrets\".\"scope\" = 'restricted' and \"company_secrets\".\"visibility\" = 'private' and \"company_secrets\".\"owner_team_id\" is null and \"company_secrets\".\"privacy_owner_user_id\" is not null and \"company_secrets\".\"deleted_at\" is null",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "company_secrets_private_owner_key_uq": {
+          "name": "company_secrets_private_owner_key_uq",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "privacy_owner_user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"company_secrets\".\"scope\" = 'restricted' and \"company_secrets\".\"visibility\" = 'private' and \"company_secrets\".\"owner_team_id\" is null and \"company_secrets\".\"privacy_owner_user_id\" is not null and \"company_secrets\".\"deleted_at\" is null",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "company_secrets_user_definition_owner_uq": {
           "name": "company_secrets_user_definition_owner_uq",
           "columns": [
@@ -22016,9 +22357,13 @@
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {
+        "company_secrets_visibility_check": {
+          "name": "company_secrets_visibility_check",
+          "value": "\"company_secrets\".\"visibility\" in ('open', 'private')"
+        },
         "company_secrets_scope_shape_check": {
           "name": "company_secrets_scope_shape_check",
-          "value": "(\n        \"company_secrets\".\"scope\" = 'company'\n        and \"company_secrets\".\"owner_user_id\" is null\n        and \"company_secrets\".\"user_secret_definition_id\" is null\n        and \"company_secrets\".\"owner_agent_id\" is null and \"company_secrets\".\"owner_project_id\" is null and \"company_secrets\".\"owner_plugin_id\" is null and \"company_secrets\".\"owner_team_id\" is null\n      ) or (\n        \"company_secrets\".\"scope\" = 'user'\n        and \"company_secrets\".\"owner_user_id\" is not null\n        and \"company_secrets\".\"user_secret_definition_id\" is not null\n        and \"company_secrets\".\"owner_agent_id\" is null and \"company_secrets\".\"owner_project_id\" is null and \"company_secrets\".\"owner_plugin_id\" is null and \"company_secrets\".\"owner_team_id\" is null\n      ) or (\n        \"company_secrets\".\"scope\" = 'instance'\n        and \"company_secrets\".\"owner_user_id\" is null and \"company_secrets\".\"user_secret_definition_id\" is null\n        and (\"company_secrets\".\"owner_agent_id\" is not null) <> (\"company_secrets\".\"owner_project_id\" is not null)\n        and \"company_secrets\".\"owner_plugin_id\" is not null and \"company_secrets\".\"owner_team_id\" is null\n      ) or (\n        \"company_secrets\".\"scope\" = 'team'\n        and \"company_secrets\".\"owner_user_id\" is null\n        and \"company_secrets\".\"user_secret_definition_id\" is null\n        and \"company_secrets\".\"owner_agent_id\" is null and \"company_secrets\".\"owner_project_id\" is null and \"company_secrets\".\"owner_plugin_id\" is null\n      )"
+          "value": "(\n        \"company_secrets\".\"scope\" = 'company'\n        and \"company_secrets\".\"visibility\" = 'open'\n        and \"company_secrets\".\"owner_user_id\" is null\n        and \"company_secrets\".\"user_secret_definition_id\" is null\n        and \"company_secrets\".\"owner_agent_id\" is null and \"company_secrets\".\"owner_project_id\" is null and \"company_secrets\".\"owner_plugin_id\" is null and \"company_secrets\".\"owner_team_id\" is null\n      ) or (\n        \"company_secrets\".\"scope\" = 'restricted'\n        and \"company_secrets\".\"visibility\" = 'private'\n        and \"company_secrets\".\"owner_user_id\" is null\n        and \"company_secrets\".\"user_secret_definition_id\" is null\n        and \"company_secrets\".\"owner_agent_id\" is null and \"company_secrets\".\"owner_project_id\" is null and \"company_secrets\".\"owner_plugin_id\" is null\n      ) or (\n        \"company_secrets\".\"scope\" = 'user'\n        and \"company_secrets\".\"owner_user_id\" is not null\n        and \"company_secrets\".\"user_secret_definition_id\" is not null\n        and \"company_secrets\".\"owner_agent_id\" is null and \"company_secrets\".\"owner_project_id\" is null and \"company_secrets\".\"owner_plugin_id\" is null and \"company_secrets\".\"owner_team_id\" is null\n      ) or (\n        \"company_secrets\".\"scope\" = 'instance'\n        and \"company_secrets\".\"owner_user_id\" is null and \"company_secrets\".\"user_secret_definition_id\" is null\n        and (\"company_secrets\".\"owner_agent_id\" is not null) <> (\"company_secrets\".\"owner_project_id\" is not null)\n        and \"company_secrets\".\"owner_plugin_id\" is not null and \"company_secrets\".\"owner_team_id\" is null\n      ) or (\n        \"company_secrets\".\"scope\" = 'team'\n        and \"company_secrets\".\"owner_user_id\" is null\n        and \"company_secrets\".\"user_secret_definition_id\" is null\n        and \"company_secrets\".\"owner_agent_id\" is null and \"company_secrets\".\"owner_project_id\" is null and \"company_secrets\".\"owner_plugin_id\" is null\n      )"
         }
       },
       "isRLSEnabled": false
@@ -32647,6 +32992,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "record_id": {
+          "name": "record_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "document_id": {
           "name": "document_id",
           "type": "uuid",
@@ -32909,6 +33260,21 @@
           "concurrently": false,
           "method": "gin",
           "with": {}
+        },
+        "document_annotation_comments_record_idx": {
+          "name": "document_annotation_comments_record_idx",
+          "columns": [
+            {
+              "expression": "record_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -32970,6 +33336,19 @@
           "tableTo": "cases",
           "columnsFrom": [
             "case_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "document_annotation_comments_record_id_records_id_fk": {
+          "name": "document_annotation_comments_record_id_records_id_fk",
+          "tableFrom": "document_annotation_comments",
+          "tableTo": "records",
+          "columnsFrom": [
+            "record_id"
           ],
           "columnsTo": [
             "id"
@@ -33075,7 +33454,7 @@
       "checkConstraints": {
         "document_annotation_comments_exactly_one_owner_chk": {
           "name": "document_annotation_comments_exactly_one_owner_chk",
-          "value": "num_nonnulls(\"document_annotation_comments\".\"issue_id\", \"document_annotation_comments\".\"routine_id\", \"document_annotation_comments\".\"case_id\") = 1"
+          "value": "num_nonnulls(\"document_annotation_comments\".\"issue_id\", \"document_annotation_comments\".\"routine_id\", \"document_annotation_comments\".\"case_id\", \"document_annotation_comments\".\"record_id\") = 1"
         }
       },
       "isRLSEnabled": false
@@ -33111,6 +33490,12 @@
         },
         "case_id": {
           "name": "case_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "record_id": {
+          "name": "record_id",
           "type": "uuid",
           "primaryKey": false,
           "notNull": false
@@ -33448,6 +33833,21 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "document_annotation_threads_record_idx": {
+          "name": "document_annotation_threads_record_idx",
+          "columns": [
+            {
+              "expression": "record_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -33496,6 +33896,19 @@
           "tableTo": "cases",
           "columnsFrom": [
             "case_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "document_annotation_threads_record_id_records_id_fk": {
+          "name": "document_annotation_threads_record_id_records_id_fk",
+          "tableFrom": "document_annotation_threads",
+          "tableTo": "records",
+          "columnsFrom": [
+            "record_id"
           ],
           "columnsTo": [
             "id"
@@ -33575,7 +33988,7 @@
       "checkConstraints": {
         "document_annotation_threads_exactly_one_owner_chk": {
           "name": "document_annotation_threads_exactly_one_owner_chk",
-          "value": "num_nonnulls(\"document_annotation_threads\".\"issue_id\", \"document_annotation_threads\".\"routine_id\", \"document_annotation_threads\".\"case_id\") = 1"
+          "value": "num_nonnulls(\"document_annotation_threads\".\"issue_id\", \"document_annotation_threads\".\"routine_id\", \"document_annotation_threads\".\"case_id\", \"document_annotation_threads\".\"record_id\") = 1"
         }
       },
       "isRLSEnabled": false
@@ -33802,6 +34215,12 @@
         "created_by_user_id": {
           "name": "created_by_user_id",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "contributor_user_ids": {
+          "name": "contributor_user_ids",
+          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         },
@@ -53937,6 +54356,28 @@
           ],
           "isUnique": false,
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "issues_external_intake_key_idx": {
+          "name": "issues_external_intake_key_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "lower(\"origin_id\")",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issues\".\"origin_id\" LIKE 'dot-intake:%'",
+          "concurrently": true,
           "method": "btree",
           "with": {}
         },

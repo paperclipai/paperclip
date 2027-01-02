@@ -10,7 +10,7 @@ export type ResourceEntityType = "user" | "agent" | "team";
 
 export type TeamMemberTrustLevel = "standard" | "low_trust_review";
 
-export type ResourceAccessLevel = "view" | "edit" | "manage";
+export type ResourceAccessLevel = "view" | "edit" | "manage" | "use";
 
 export type TeamResourceKind =
   | "project"
@@ -102,6 +102,7 @@ export interface ResourceAccessEntity {
   appearance?: AgentAppearance | null;
   memberCount?: number;
   isLowTrustPod?: boolean;
+  isSharedAgent?: boolean;
   isOwner?: boolean;
   /** Optional label for inherited/non-removable access rows (defaults to "Owner"). */
   ownerLabel?: string;

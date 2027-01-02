@@ -1,4 +1,5 @@
 import { projectEnvironmentOptions } from "../services/project-environments.js";
+import { collectEnvSecretRefIds } from "../services/agent-secret-bindings.js";
 import { listProtectedEnvironmentKeyHolders, protectedEnvironmentKeyWarnings } from "../services/protected-environment-keys.js";
 import { projectGitAuthorizationService } from "../services/project-git-authorization.js";
 import { skillAccessRequestContext } from "../services/skill-access.js";
@@ -1055,7 +1056,7 @@ export function projectRoutes(db: Db, storage?: StorageService) {
       const createdWorkspace = workspace ? await service.createWorkspace(project.id, workspace) : null;
       if (workspace && !createdWorkspace) throw unprocessable("Invalid project workspace payload");
       if (project.env) await secretsSvc.syncEnvBindingsForTarget?.(
-        companyId, { targetType: "project", targetId: project.id }, project.env, { db: tx },
+        companyId, { targetType: "project", targetId: project.id }, project.env, { db: tx, actor: req.actor },
       );
       const gitPublication = gitAuthorizationGrantId ? await projectGitAuthorizationService(tx as unknown as Db)
         .setInTransaction(companyId, project.id, req.actor.userId!, gitAuthorizationGrantId) : null;
@@ -1153,11 +1154,14 @@ export function projectRoutes(db: Db, storage?: StorageService) {
     if (typeof body.archivedAt === "string") {
       body.archivedAt = new Date(body.archivedAt);
     }
+    const priorProjectBoundSecretIds = collectEnvSecretRefIds(existing.env);
     if (body.env !== undefined) {
       body.env = await secretsSvc.normalizeEnvBindingsForPersistence(existing.companyId, body.env, {
         strictMode: strictSecretsMode,
         fieldPath: "env",
         actor: req.actor,
+        target: { targetType: "project", targetId: existing.id },
+        previouslyBoundSecretIds: priorProjectBoundSecretIds,
       });
     }
     const configurationWarnings = body.env !== undefined
@@ -1194,7 +1198,10 @@ export function projectRoutes(db: Db, storage?: StorageService) {
           ? await projectService(tx as unknown as Db).update(id, body, updateOpts)
           : await projectService(tx as unknown as Db).update(id, body);
         if (updated && body.env !== undefined) await secretsSvc.syncEnvBindingsForTarget?.(
-          updated.companyId, { targetType: "project", targetId: updated.id }, updated.env, { db: tx },
+          updated.companyId,
+          { targetType: "project", targetId: updated.id },
+          updated.env,
+          { db: tx, actor: req.actor, previouslyBoundSecretIds: priorProjectBoundSecretIds },
         );
         if (updated && becomingOpen) {
           // Opening a private project only exposes tasks whose own visibility is

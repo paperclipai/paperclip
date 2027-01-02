@@ -159,15 +159,22 @@ Query parameters for `GET /api/companies/{companyId}/secret-proposals`:
 - `order`: optional sort order, `created` (default) or `resolved`. Other values return `422 Unprocessable Entity`.
 - `limit` / `offset`: optional pagination bounds (returned with `X-Pagination-*` headers).
 
-Responses return non-secret metadata only (never raw secret values), including provenance (`proposedByAgentId`, `originIssueId`, `originIssueIdentifier`, `originIssueTitle`, `selfEnvVarName`, and responsible user metadata). Approving or rejecting a `secret`-kind proposal requires company admin access; when a `secret`-kind proposal also requests self-access (`selfEnvVarName`), approving additionally requires `agent_config:update` permission on the proposing agent. Resolving a `binding`-kind proposal requires `agent_config:update` permission on the target agent.
+Responses return non-secret metadata only (never raw secret values), including provenance (`proposedByAgentId`, `originIssueId`, `originIssueIdentifier`, `originIssueTitle`, `selfEnvVarName`, and responsible user metadata). Proposals originating from `visibility: "private"` issues are omitted for board members who cannot read that issue.
+
+Approving or rejecting a `secret`-kind proposal as an open company secret (`visibility: "open"`) requires company admin access (`owner` or `admin`). A non-admin board member (`operator`) who is the active responsible user of the proposal's origin run/issue may approve a `secret`-kind proposal as a restricted secret (`visibility: "private"`), which automatically restricts the created secret to `{ responsibleUser: "manage", proposingAgent: "use" }` (attempts by non-admins to pass `overrides.visibility: "open"` return `403`). When a `secret`-kind proposal also requests self-access (`selfEnvVarName`), approving additionally requires `agent_config:update` permission on the proposing agent. Resolving a `binding`-kind proposal requires `agent_config:update` permission on the target agent.
 
 ## List Secrets
 
 ```
 GET /api/companies/{companyId}/secrets
+GET /api/companies/{companyId}/secrets?includeOrphaned=true
 ```
 
-Returns secret metadata (not decrypted values).
+Returns secret metadata (not decrypted values) visible to the signed-in non-viewer board user (`owner`, `admin`, `operator`; `viewer` memberships receive `403`).
+
+- `visibility: "open"` (`scope: "company"`): visible to all active non-viewer board members in the company.
+- `visibility: "private"` (`scope: "restricted"` or legacy `scope: "team"`): visible only to active members granted `use` or `manage` access directly or through an active team (non-granted users, including company admins, do not see private secrets and receive a concealed `404` by ID).
+- `includeOrphaned=true` (company admins only): also includes orphaned restricted secrets (where zero active human managers remain) with `isOrphaned: true` and `canCleanupOrphan: true`, enabling cleanup-only actions (`PATCH /api/secrets/{id}` with `status: "disabled" | "archived"` or `DELETE /api/secrets/{id}`) without granting read, rotate, share, or open capabilities.
 
 ## Create Secret
 
@@ -175,11 +182,45 @@ Returns secret metadata (not decrypted values).
 POST /api/companies/{companyId}/secrets
 {
   "name": "anthropic-api-key",
-  "value": "sk-ant-..."
+  "value": "sk-ant-...",
+  "visibility": "private",
+  "accessMembers": [
+    { "subjectType": "user", "subjectId": "user-123", "accessLevel": "manage" },
+    { "subjectType": "agent", "subjectId": "11111111-1111-4111-8111-111111111111", "accessLevel": "use" },
+    { "subjectType": "team", "subjectId": "22222222-2222-4222-8222-222222222222", "accessLevel": "use" }
+  ],
+  "teamBindings": [
+    { "teamId": "22222222-2222-4222-8222-222222222222", "envKey": "ANTHROPIC_API_KEY" }
+  ]
 }
 ```
 
 The value is encrypted at rest. Only the secret ID and metadata are returned.
+
+Optional access fields on create:
+
+- `visibility`: `"open"` (company-wide default for API callers) or `"private"` (stored with `scope: "restricted"`, accessible only to explicitly granted subjects; the creating user automatically receives `"manage"`).
+- `ownerTeamId`: optional owning team UUID for restricted/team secrets.
+- `accessMembers`: initial grants for `"user"`, `"agent"`, or `"team"` subjects with `"use"` or `"manage"` access (`"agent"` subjects are always `"use"`).
+- `teamBindings`: optional team-wide runtime environment bindings (`targetType: "team"`, `configPath: "env.<ENV_KEY>"`) that inject the environment variable for active agents in the team when executing on behalf of an authorized responsible user (`environment < team < agent < project < routine` precedence). When a restricted secret is bound to a shared agent or team and an unauthorized user runs that agent, Paperclip cleanly omits the restricted variable at boot (`not_allowed` access event) rather than failing agent startup.
+
+## Secret Access & Team Delivery Endpoints
+
+Manage explicit human, agent, and team permissions and team-wide environment bindings on a stored secret:
+
+```
+GET    /api/secrets/{secretId}/access
+POST   /api/secrets/{secretId}/access
+PATCH  /api/secrets/{secretId}/access/{memberId}
+DELETE /api/secrets/{secretId}/access/{memberId}
+POST   /api/secrets/{secretId}/team-bindings
+DELETE /api/secrets/{secretId}/team-bindings/{bindingId}
+```
+
+- `GET /api/secrets/{secretId}/access` returns `{ visibility, canManage, isOrphaned, members, teamBindings }` for callers with `"use"` or `"manage"` access (concealed `404` otherwise).
+- `POST /api/secrets/{secretId}/access` accepts `{ subjectType: "user" | "agent" | "team", subjectId, accessLevel?: "use" | "manage" }`. Calling it on an `"open"` secret atomically restricts the secret (`visibility: "private"`, `scope: "restricted"`), seeds the owner with `"manage"`, and adds the member (requires creator or company admin when transitioning from `"open"`).
+- `PATCH /api/secrets/{secretId}/access/{memberId}` updates `{ accessLevel: "use" | "manage" }`; `DELETE /api/secrets/{secretId}/access/{memberId}` revokes the grant (and removes any non-owner team binding for a removed team). Restricted secrets must retain at least one active human or active team manager (`409 Conflict` if the last manager would be removed or downgraded).
+- `POST /api/secrets/{secretId}/team-bindings` accepts `{ teamId, envKey }` to bind `env.<envKey>` across all agents in `teamId` (`DELETE /api/secrets/{secretId}/team-bindings/{bindingId}` removes the team binding).
 
 To link a provider-owned secret without copying the value into Paperclip, create
 an external-reference secret:

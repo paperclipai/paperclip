@@ -13,7 +13,7 @@ import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
 import { enqueueNativeRuntimeResponse } from "../services/native-runtime/native-runtime-response-delivery.js";
 import { agentConfigurationSpec } from "@paperclipai/shared";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
-import { assertAgentAuthorizedSecretRefs } from "../services/agent-secret-bindings.js";
+import { assertAgentAuthorizedSecretRefs, collectAdapterSecretRefIds } from "../services/agent-secret-bindings.js";
 import {
   CEO_HIRING_DENIAL_KEY,
   assertHumanOnlyRecordDatabasePermissionGrant,
@@ -2720,6 +2720,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
     adapterConfig: Record<string, unknown>;
     constraintAdapterConfig?: Record<string, unknown>;
     setupOnly?: boolean;
+    actor?: { userId?: string | null; agentId?: string | null };
+    targetAgentId?: string | null;
+    isNewTarget?: boolean;
+    existingAdapterConfig?: unknown;
   }): Promise<Record<string, unknown>> {
     const normalizedAdapterConfig = await secretsSvc.normalizeAdapterConfigForPersistence(
       input.companyId,
@@ -2727,6 +2731,19 @@ function inlineAgentFileMimeType(filename: string): string | null {
       {
         strictMode: strictSecretsMode,
         adapterType: input.adapterType ?? null,
+        ...(input.actor ? { actor: input.actor } : {}),
+        ...(input.targetAgentId !== undefined || input.isNewTarget !== undefined
+          ? {
+              target: {
+                targetType: "agent" as const,
+                targetId: input.targetAgentId ?? null,
+                isNewTarget: input.isNewTarget,
+              },
+            }
+          : {}),
+        ...(input.existingAdapterConfig !== undefined
+          ? { previouslyBoundSecretIds: collectAdapterSecretRefIds(input.existingAdapterConfig) }
+          : {}),
       },
     );
     const incompleteModelSetup = input.setupOnly && input.adapterType === "paperclip_runner"
@@ -4117,7 +4134,17 @@ function inlineAgentFileMimeType(filename: string): string | null {
       const normalizedAdapterConfig = await secretsSvc.normalizeAdapterConfigForPersistence(
         companyId,
         adapterConfigForSecretResolution,
-        { strictMode: strictSecretsMode, adapterType: type },
+        {
+          strictMode: strictSecretsMode,
+          adapterType: type,
+          actor: { userId: req.actor.userId ?? null, agentId: req.actor.agentId ?? null },
+          ...(savedAgent
+            ? {
+                target: { targetType: "agent" as const, targetId: savedAgent.id },
+                previouslyBoundSecretIds: collectAdapterSecretRefIds(savedAgent.adapterConfig),
+              }
+            : {}),
+        },
       );
       // Prospective, non-persisted config: resolve the acting user's own user
       // secrets in owner_scoped mode (no declaration rows exist for this config).
@@ -5552,6 +5579,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
       companyId,
       adapterType: hireInput.adapterType,
       adapterConfig: desiredSkillAssignment.adapterConfig,
+      actor: { userId: req.actor.userId ?? null, agentId: req.actor.agentId ?? null },
+      isNewTarget: true,
     });
     const normalizedRuntimeConfig = await normalizeCreatedAgentRuntimeConfig(req, companyId, hireInput.adapterType, normalizedAdapterConfig, hireInput.runtimeConfig);
     const normalizedHireInput = {
@@ -5961,6 +5990,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
       adapterType: createInput.adapterType,
       adapterConfig: desiredSkillAssignment.adapterConfig,
       setupOnly: Boolean(setupId),
+      actor: { userId: req.actor.userId ?? null, agentId: req.actor.agentId ?? null },
+      targetAgentId: agentId,
+      isNewTarget: !setupId,
     });
     const normalizedRuntimeConfig = await normalizeCreatedAgentRuntimeConfig(req, companyId, createInput.adapterType, normalizedAdapterConfig, createInput.runtimeConfig);
     await assertAgentEnvironmentSelection(companyId, createInput.adapterType, createInput.defaultEnvironmentId);
@@ -6247,7 +6279,13 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const normalizedAdapterConfig = await secretsSvc.normalizeAdapterConfigForPersistence(
       existing.companyId,
       syncedAdapterConfig,
-      { strictMode: strictSecretsMode, adapterType: existing.adapterType },
+      {
+        strictMode: strictSecretsMode,
+        adapterType: existing.adapterType,
+        actor: { userId: req.actor.userId ?? null, agentId: req.actor.agentId ?? null },
+        target: { targetType: "agent", targetId: existing.id },
+        previouslyBoundSecretIds: collectAdapterSecretRefIds(existing.adapterConfig),
+      },
     );
     const actor = getActorInfo(req);
     const agent = await svc.update(
@@ -6325,7 +6363,13 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const normalizedAdapterConfig = await secretsSvc.normalizeAdapterConfigForPersistence(
       existing.companyId,
       adapterConfig,
-      { strictMode: strictSecretsMode, adapterType: existing.adapterType },
+      {
+        strictMode: strictSecretsMode,
+        adapterType: existing.adapterType,
+        actor: { userId: req.actor.userId ?? null, agentId: req.actor.agentId ?? null },
+        target: { targetType: "agent", targetId: existing.id },
+        previouslyBoundSecretIds: collectAdapterSecretRefIds(existing.adapterConfig),
+      },
     );
     await svc.update(
       id,
@@ -6477,7 +6521,13 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const normalizedAdapterConfig = await secretsSvc.normalizeAdapterConfigForPersistence(
       existing.companyId,
       result.adapterConfig,
-      { strictMode: strictSecretsMode, adapterType: existing.adapterType },
+      {
+        strictMode: strictSecretsMode,
+        adapterType: existing.adapterType,
+        actor: { userId: req.actor.userId ?? null, agentId: req.actor.agentId ?? null },
+        target: { targetType: "agent", targetId: existing.id },
+        previouslyBoundSecretIds: collectAdapterSecretRefIds(existing.adapterConfig),
+      },
     );
     await svc.update(
       id,
@@ -6971,6 +7021,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
         adapterType: requestedAdapterType,
         adapterConfig: effectiveAdapterConfig,
         setupOnly: existing.lifecycleHolds?.includes("setup"),
+        actor: { userId: req.actor.userId ?? null, agentId: req.actor.agentId ?? null },
+        targetAgentId: existing.id,
+        existingAdapterConfig: existing.adapterConfig,
       });
       patchData.adapterConfig = syncInstructionsBundleConfigFromFilePath(existing, normalizedEffectiveAdapterConfig);
       await assertProposedInstructionsAllowed(req, {

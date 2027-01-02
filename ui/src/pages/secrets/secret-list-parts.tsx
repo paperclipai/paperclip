@@ -1,10 +1,11 @@
 import type { ReactNode } from "react";
-import type { Agent } from "@paperclipai/shared";
-import { Building2, ChevronRight, CircleHelp, Users } from "lucide-react";
+import type { Agent, CompanySecret } from "@paperclipai/shared";
+import { AlertTriangle, Building2, ChevronRight, CircleHelp, Lock, Users } from "lucide-react";
 import { AgentAvatar } from "../../components/AgentAvatar";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { cn } from "../../lib/utils";
 import type { SecretOriginGroup } from "./secret-origin";
+import { formatSecretAccessSummary } from "./SecretAccessControls";
 
 /** Which agents hold the secret; falls back to other places it is set, then to "Not used yet". */
 export function SecretUsedBy({ agents, otherUseCount = 0 }: { agents: readonly Agent[]; otherUseCount?: number }) {
@@ -29,16 +30,42 @@ export function SecretUsedBy({ agents, otherUseCount = 0 }: { agents: readonly A
   );
 }
 
-/** Who supplies the value: the organization, or each user (with how many have). */
-export function SecretProvidedBy({ perUser, coverage }: { perUser: boolean; coverage?: ReactNode }) {
-  const Icon = perUser ? Users : Building2;
-  return (
-    <span className="flex min-w-0 items-center gap-1.5 text-sm text-muted-foreground">
-      <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden />
-      <span className="truncate">
-        {perUser ? "Each user" : "Organization"}
-        {perUser && coverage ? <> · {coverage}</> : null}
+/** Who can access or supplies the value: Open to company, Restricted (people/agents/teams), or Each user. */
+export function SecretProvidedBy({
+  perUser,
+  secret,
+  coverage,
+}: {
+  perUser: boolean;
+  secret?: CompanySecret;
+  coverage?: ReactNode;
+}) {
+  if (perUser) {
+    return (
+      <span className="flex min-w-0 items-center gap-1.5 text-sm text-muted-foreground">
+        <Users className="h-3.5 w-3.5 shrink-0" aria-hidden />
+        <span className="truncate">
+          Each user
+          {coverage ? <> · {coverage}</> : null}
+        </span>
       </span>
+    );
+  }
+
+  const summary = secret
+    ? formatSecretAccessSummary(secret)
+    : { restricted: false, orphaned: false, label: "Open to company" };
+  const Icon = summary.orphaned ? AlertTriangle : summary.restricted ? Lock : Building2;
+
+  return (
+    <span
+      className={cn(
+        "flex min-w-0 items-center gap-1.5 text-sm",
+        summary.orphaned ? "text-warning" : "text-muted-foreground",
+      )}
+    >
+      <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden />
+      <span className="truncate">{summary.label}</span>
     </span>
   );
 }
@@ -54,11 +81,11 @@ export function HowSecretsWork() {
       </PopoverTrigger>
       <PopoverContent align="start" className="w-80 text-sm">
         <ol className="flex list-decimal flex-col gap-2 pl-4 text-muted-foreground">
-          <li>Add a secret once. The organization provides one shared value, or each user adds their own.</li>
-          <li>Choose which agents can use it, here or in an agent&apos;s settings. A project can set it for every task in that project.</li>
+          <li>Add a secret once — restricted to specific people, agents, or teams, open to the company, or requested from each user.</li>
+          <li>Choose which agents or teams receive it here, or bind it on an agent, project, or routine.</li>
           <li>
-            When a run starts, the agent finds it as an environment variable, such as{" "}
-            <code className="font-mono text-foreground">GITHUB_TOKEN</code>. The value is never shown again.
+            When a run starts for an authorized person, the agent receives it as an environment variable such as{" "}
+            <code className="font-mono text-foreground">X_API_TOKEN</code>. The value is never shown again.
           </li>
         </ol>
       </PopoverContent>

@@ -1,6 +1,8 @@
 import type { AgentAppearance } from "../agent-appearance.js";
 import type {
+  SecretAccessLevel,
   SecretAccessOutcome,
+  SecretAccessSubjectType,
   SecretBindingTargetType,
   SecretManagedMode,
   SecretProvider,
@@ -10,10 +12,13 @@ import type {
   SecretScope,
   SecretStatus,
   SecretVersionStatus,
+  SecretVisibility,
 } from "../constants.js";
 
 export type {
+  SecretAccessLevel,
   SecretAccessOutcome,
+  SecretAccessSubjectType,
   SecretBindingTargetType,
   SecretManagedMode,
   SecretProvider,
@@ -23,6 +28,7 @@ export type {
   SecretScope,
   SecretStatus,
   SecretVersionStatus,
+  SecretVisibility,
 };
 
 export type SecretVersionSelector = number | "latest";
@@ -53,10 +59,55 @@ export type EnvBinding = string | EnvPlainBinding | EnvSecretRefBinding | EnvUse
 
 export type AgentEnvConfig = Record<string, EnvBinding>;
 
+export interface SecretAccessSummary {
+  visibility: SecretVisibility;
+  userCount: number;
+  agentCount: number;
+  teamCount: number;
+  ownerUserName?: string | null;
+  ownerTeamName?: string | null;
+  hasSharedAgent?: boolean;
+}
+
+export interface SecretAccessMember {
+  id: string;
+  companyId: string;
+  secretId: string;
+  subjectType: SecretAccessSubjectType;
+  subjectId: string;
+  accessLevel: SecretAccessLevel;
+  createdByUserId: string | null;
+  createdAt: Date | string;
+  displayName?: string | null;
+  subtitle?: string | null;
+  avatarUrl?: string | null;
+  appearance?: AgentAppearance | null;
+  icon?: string | null;
+  color?: string | null;
+  memberCount?: number | null;
+  isLowTrustPod?: boolean;
+  isSharedAgent?: boolean;
+  isOwner?: boolean;
+}
+
+export interface SecretAccessResponse {
+  secretId: string;
+  companyId: string;
+  visibility: SecretVisibility;
+  privacyOwnerUserId: string | null;
+  ownerTeamId: string | null;
+  canManage: boolean;
+  isOrphaned: boolean;
+  members: SecretAccessMember[];
+  teamBindings: CompanySecretUsageBinding[];
+}
+
 export interface CompanySecret {
   id: string;
   companyId: string;
   scope: SecretScope;
+  visibility?: SecretVisibility;
+  privacyOwnerUserId?: string | null;
   ownerUserId: string | null;
   ownerTeamId?: string | null;
   userSecretDefinitionId: string | null;
@@ -76,6 +127,12 @@ export interface CompanySecret {
   createdByAgentId: string | null;
   createdByUserId: string | null;
   referenceCount?: number;
+  viewerAccessLevel?: SecretAccessLevel | null;
+  canManage?: boolean;
+  canManageAccess?: boolean;
+  canCleanupOrphan?: boolean;
+  isOrphaned?: boolean;
+  accessSummary?: SecretAccessSummary | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -458,11 +515,12 @@ export interface SecretProposalView {
 export interface ApproveSecretProposalInput {
   /** Approve a pending dependency secret proposal in the same transaction. */
   cascade?: boolean;
-  /** Re-folder / rename / re-provider a secret-kind proposal before it lands. */
+  /** Re-folder / rename / re-provider / scope visibility of a secret-kind proposal before it lands. */
   overrides?: {
     name?: string;
     description?: string | null;
     providerConfigId?: string | null;
+    visibility?: SecretVisibility;
   };
 }
 

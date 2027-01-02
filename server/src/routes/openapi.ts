@@ -1,4 +1,4 @@
-import { createAgentSetupProgressSchema, createComputerFileUploadSessionSchema, setAgentSetupChecklistSchema, submitAgentSetupDiscordBotSchema, submitAgentSetupGitHubAppSchema, submitAgentSetupOAuthClientSchema, updateAgentSetupItemSchema, finishAgentSetupSchema } from "@paperclipai/shared";
+import { createAgentSetupProgressSchema, createComputerFileUploadSessionSchema, setAgentSetupChecklistSchema, submitAgentSetupDiscordBotSchema, submitAgentSetupGitHubAppSchema, submitAgentSetupOAuthClientSchema, updateAgentSetupItemSchema, finishAgentSetupSchema, addSecretAccessMemberSchema, updateSecretAccessMemberSchema, secretTeamBindingInputSchema } from "@paperclipai/shared";
 import {
   agentIdentityPolicySchema,
   BatchCreateIssuesSchema,
@@ -1679,6 +1679,12 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "POST /api/companies/{companyId}/secrets/remote-import/preview",
   "GET /api/secrets/{id}/usage",
   "GET /api/secrets/{id}/access-events",
+  "GET /api/secrets/{id}/access",
+  "POST /api/secrets/{id}/access",
+  "PATCH /api/secrets/{id}/access/{memberId}",
+  "DELETE /api/secrets/{id}/access/{memberId}",
+  "POST /api/secrets/{id}/team-bindings",
+  "DELETE /api/secrets/{id}/team-bindings/{bindingId}",
   "POST /api/health/dev-server/restart",
   "POST /api/issues/{issueId}/file-resources/availability",
   "GET /api/issues/{issueId}/file-resources/content",
@@ -1796,6 +1802,8 @@ const CREATED_OPERATIONS = new Set([
   "POST /api/companies/{companyId}/folders/ensure-my",
   "POST /api/routines/{id}/triggers",
   "POST /api/companies/{companyId}/secrets",
+  "POST /api/secrets/{id}/access",
+  "POST /api/secrets/{id}/team-bindings",
   "POST /api/companies/{companyId}/user-secret-definitions",
   "POST /api/companies/{companyId}/me/user-secrets",
   "POST /api/companies/{companyId}/skills",
@@ -6801,6 +6809,103 @@ registry.registerPath({
   summary: "Delete a secret",
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/secrets/{id}/access",
+  tags: ["secrets"],
+  summary: "Get secret access members and team bindings",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/secrets/{id}/access",
+  tags: ["secrets"],
+  summary: "Add or update a secret access member",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: jsonBody(addSecretAccessMemberSchema),
+  },
+  responses: {
+    201: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  method: "patch",
+  path: "/api/secrets/{id}/access/{memberId}",
+  tags: ["secrets"],
+  summary: "Update a secret access member level",
+  request: {
+    params: z.object({ id: z.string(), memberId: z.string() }),
+    body: jsonBody(updateSecretAccessMemberSchema),
+  },
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/secrets/{id}/access/{memberId}",
+  tags: ["secrets"],
+  summary: "Remove a secret access member",
+  request: { params: z.object({ id: z.string(), memberId: z.string() }) },
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/secrets/{id}/team-bindings",
+  tags: ["secrets"],
+  summary: "Bind a secret to a team environment variable",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: jsonBody(secretTeamBindingInputSchema),
+  },
+  responses: {
+    201: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/secrets/{id}/team-bindings/{bindingId}",
+  tags: ["secrets"],
+  summary: "Remove a team environment variable binding for a secret",
+  request: { params: z.object({ id: z.string(), bindingId: z.string() }) },
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
 });
 
 registry.registerPath({

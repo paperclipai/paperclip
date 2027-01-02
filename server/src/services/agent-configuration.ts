@@ -22,6 +22,7 @@ import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } fro
 import type { ActivityPublication } from "../types/activity-publication.js";
 import { logActivity } from "./activity-log.js";
 import { secretService, assertClaudeOAuthBindingInvariant } from "./secrets.js";
+import { collectAdapterSecretRefIds } from "./agent-secret-bindings.js";
 import { agentCredentialService } from "./agent-credentials.js";
 import { clearPrimaryAgent } from "./primary-agent.js";
 import { budgetServiceInTransaction } from "./budgets.js";
@@ -111,10 +112,22 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
     Object.prototype.hasOwnProperty.call(normalizedPatch, "adapterConfig") &&
     isPlainRecord(normalizedPatch.adapterConfig)
   ) {
+    const configActor =
+      options?.recordRevision?.createdByUserId || options?.recordRevision?.createdByAgentId
+        ? {
+            userId: options?.recordRevision?.createdByUserId ?? null,
+            agentId: options?.recordRevision?.createdByAgentId ?? null,
+          }
+        : undefined;
     const normalizedAdapterConfig = await secretService(db).normalizeAdapterConfigForPersistence(
       existing.companyId,
       normalizedPatch.adapterConfig,
-      { adapterType: (normalizedPatch.adapterType ?? existing.adapterType) as string },
+      {
+        adapterType: (normalizedPatch.adapterType ?? existing.adapterType) as string,
+        ...(configActor ? { actor: configActor } : {}),
+        target: { targetType: "agent", targetId: existing.id },
+        previouslyBoundSecretIds: collectAdapterSecretRefIds(existing.adapterConfig),
+      },
     );
     normalizedPatch.adapterConfig = normalizePaperclipRunnerAdapterConfig(
       (normalizedPatch.adapterType ?? existing.adapterType) as string,

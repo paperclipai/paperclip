@@ -749,6 +749,7 @@ export const queryKeys = {
     providerConfigs: (companyId: string) =>
       ["secret-provider-configs", companyId] as const,
     usage: (secretId: string) => ["secrets", "usage", secretId] as const,
+    access: (secretId: string) => ["secrets", "access", secretId] as const,
     accessEvents: (secretId: string) =>
       ["secrets", "access-events", secretId] as const,
     userDefinitions: (companyId: string) =>

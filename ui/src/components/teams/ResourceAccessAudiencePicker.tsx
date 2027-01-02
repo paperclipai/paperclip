@@ -35,7 +35,17 @@ const ACCESS_LEVEL_LABELS: Record<ResourceAccessLevel, string> = {
   view: "Can view",
   edit: "Can edit",
   manage: "Can manage",
+  use: "Can use",
 };
+
+const DEFAULT_ACCESS_LEVEL_OPTIONS: ReadonlyArray<{
+  value: ResourceAccessLevel;
+  label: string;
+}> = [
+  { value: "edit", label: "Can edit" },
+  { value: "view", label: "Can view" },
+  { value: "manage", label: "Can manage" },
+];
 
 function entitySubtitle(entity: ResourceAccessEntity): string {
   if (entity.entityType === "agent") return "Agent";
@@ -84,8 +94,22 @@ export interface ResourceAccessAudiencePickerProps {
   onChange: (next: ResourceAccessValue) => void;
   /** Whether each row has Can edit / Can view / Can manage controls (default true). */
   showAccessLevels?: boolean;
+  /** Custom access level choices (e.g. Can use / Can manage for secrets). */
+  accessLevelOptions?: ReadonlyArray<{ value: ResourceAccessLevel; label: string }>;
+  /** Default invite level when adding a principal. */
+  defaultInviteLevel?: ResourceAccessLevel;
+  /** When set, agent principals are locked to this access level (e.g. "use"). */
+  lockAgentAccessLevel?: ResourceAccessLevel;
+  /** When false, omits "team" from picker placeholder copy (e.g. when Teams flag is off). */
+  includeTeamsInCopy?: boolean;
+  /** Custom warning shown when a shared agent is selected or granted access on a private resource. */
+  sharedAgentWarning?: ReactNode;
+  /** Optional extra controls rendered below an access row (e.g. team-wide env delivery toggle). */
+  renderEntityExtra?: (entity: ResourceAccessEntity) => ReactNode;
   /** Hide the Private / Open to company toggle strip for always-scoped resources (e.g. connectors, secrets). */
   hideVisibilityToggle?: boolean;
+  /** Show the add-member selector while Open to company so adding the first entity restricts and adds in one step. */
+  allowDirectAddWhenOpen?: boolean;
   /** Can the current actor manage access (default true). */
   canManage?: boolean;
   planEnforcement?: TeamPlanEnforcement;
@@ -104,16 +128,26 @@ export function ResourceAccessAudiencePicker({
   value,
   onChange,
   showAccessLevels = true,
+  accessLevelOptions = DEFAULT_ACCESS_LEVEL_OPTIONS,
+  defaultInviteLevel,
+  lockAgentAccessLevel,
+  includeTeamsInCopy = true,
+  sharedAgentWarning,
+  renderEntityExtra,
   hideVisibilityToggle = false,
+  allowDirectAddWhenOpen = false,
   canManage = true,
   planEnforcement = { status: "active" },
   disabled = false,
   className,
 }: ResourceAccessAudiencePickerProps) {
   const [selection, setSelection] = useState("");
-  const [inviteLevel, setInviteLevel] = useState<ResourceAccessLevel>("edit");
+  const [inviteLevel, setInviteLevel] = useState<ResourceAccessLevel>(
+    defaultInviteLevel ?? accessLevelOptions[0]?.value ?? "edit",
+  );
 
   const isReadOnlyDowngraded = planEnforcement.status === "read_only_downgraded";
+  const showTeamsCopy = includeTeamsInCopy && !isReadOnlyDowngraded;
   const isPrivate = hideVisibilityToggle || value.visibility === "private";
   const controlsDisabled = disabled || !canManage;
 
@@ -203,8 +237,17 @@ export function ResourceAccessAudiencePicker({
   );
 
   const sharingWithSharedAgent = Boolean(
-    isPrivate && selectedCandidate?.entityType === "agent" && selectedCandidate.isSharedAgent,
+    isPrivate &&
+      ((selectedCandidate?.entityType === "agent" && selectedCandidate.isSharedAgent) ||
+        value.entities.some(
+          (entity) => entity.entityType === "agent" && entity.isSharedAgent,
+        )),
   );
+
+  const effectiveInviteLevel =
+    selectedCandidate?.entityType === "agent" && lockAgentAccessLevel
+      ? lockAgentAccessLevel
+      : inviteLevel;
 
   const visibilityToggleLocked = controlsDisabled || isReadOnlyDowngraded;
 
@@ -227,7 +270,8 @@ export function ResourceAccessAudiencePicker({
       appearance: selectedCandidate.appearance,
       memberCount: selectedCandidate.memberCount,
       isLowTrustPod: selectedCandidate.isLowTrustPod,
-      accessLevel: inviteLevel,
+      isSharedAgent: selectedCandidate.isSharedAgent,
+      accessLevel: effectiveInviteLevel,
     };
     onChange({
       ...value,
@@ -273,7 +317,9 @@ export function ResourceAccessAudiencePicker({
             </div>
             <div className="text-xs text-muted-foreground">
               {isPrivate
-                ? "Only invited people, agents, and teams"
+                ? showTeamsCopy
+                  ? "Only invited people, agents, and teams"
+                  : "Only invited people and agents"
                 : "Everyone in the company can access"}
             </div>
           </div>
@@ -313,7 +359,7 @@ export function ResourceAccessAudiencePicker({
         </div>
       )}
 
-      {isPrivate ? (
+      {isPrivate || allowDirectAddWhenOpen ? (
         <div className="space-y-3">
           {canManage && !disabled ? (
             <div className="flex items-center gap-1.5">
@@ -323,24 +369,24 @@ export function ResourceAccessAudiencePicker({
                 renderValue={(option) =>
                   option
                     ? renderAccessIdentity(option)
-                    : isReadOnlyDowngraded
+                    : !showTeamsCopy
                       ? "Add a person or agent"
                       : "Add a person, agent, or team"
                 }
                 renderOption={renderAccessIdentity}
                 onValueChange={setSelection}
                 placeholder={
-                  isReadOnlyDowngraded
+                  !showTeamsCopy
                     ? "Add a person or agent"
                     : "Add a person, agent, or team"
                 }
                 triggerAriaLabel={
-                  isReadOnlyDowngraded
+                  !showTeamsCopy
                     ? "Add a person or agent"
                     : "Add a person, agent, or team"
                 }
                 searchPlaceholder={
-                  isReadOnlyDowngraded
+                  !showTeamsCopy
                     ? "Search people and agents"
                     : "Search people, agents, and teams"
                 }
@@ -351,13 +397,18 @@ export function ResourceAccessAudiencePicker({
               {showAccessLevels && (
                 <NativeSelect
                   aria-label="Invite access level"
-                  value={inviteLevel}
+                  value={effectiveInviteLevel}
+                  disabled={Boolean(
+                    selectedCandidate?.entityType === "agent" && lockAgentAccessLevel,
+                  )}
                   onChange={(e) => setInviteLevel(e.target.value as ResourceAccessLevel)}
                   className="h-9 w-auto shrink-0 py-1 text-base whitespace-nowrap md:text-xs"
                 >
-                  <option value="edit">Can edit</option>
-                  <option value="view">Can view</option>
-                  <option value="manage">Can manage</option>
+                  {accessLevelOptions.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
                 </NativeSelect>
               )}
               <Button
@@ -374,8 +425,8 @@ export function ResourceAccessAudiencePicker({
 
           {sharingWithSharedAgent && (
             <p className="rounded-md border border-border bg-muted px-3 py-2 text-xs text-foreground">
-              This shared agent can retain private context in its memory and workspace for later
-              runs. Removing access cannot erase what it has already learned.
+              {sharedAgentWarning ??
+                "This shared agent can retain private context in its memory and workspace for later runs. Removing access cannot erase what it has already learned."}
             </p>
           )}
 
@@ -383,73 +434,90 @@ export function ResourceAccessAudiencePicker({
             aria-label={`${resourceName} access members`}
             className="divide-y divide-border/60"
           >
-            {owners.map((owner) => (
-              <div key={owner.id} className="flex items-center justify-between gap-3 py-2">
-                <div className="flex min-w-0 flex-1 items-center gap-2">
-                  <EntityRowAvatar entity={owner} />
-                  <div className="min-w-0">
-                    <div className="truncate text-sm text-foreground">{owner.displayName}</div>
-                    <div className="text-xs text-muted-foreground">{entitySubtitle(owner)}</div>
+            {owners.map((owner) => {
+              const extra = renderEntityExtra?.(owner);
+              return (
+                <div key={owner.id} className="py-2">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                      <EntityRowAvatar entity={owner} />
+                      <div className="min-w-0">
+                        <div className="truncate text-sm text-foreground">{owner.displayName}</div>
+                        <div className="text-xs text-muted-foreground">{entitySubtitle(owner)}</div>
+                      </div>
+                    </div>
+                    <span className="shrink-0 text-xs text-muted-foreground">
+                      {owner.ownerLabel ?? "Owner"}
+                    </span>
                   </div>
+                  {extra}
                 </div>
-                <span className="shrink-0 text-xs text-muted-foreground">
-                  {owner.ownerLabel ?? "Owner"}
-                </span>
-              </div>
-            ))}
+              );
+            })}
 
             {visibleMembers.map((entity) => {
               const rowReadOnly =
                 controlsDisabled || (isReadOnlyDowngraded && entity.entityType === "team");
+              const levelLocked = Boolean(
+                entity.entityType === "agent" && lockAgentAccessLevel,
+              );
+              const extra = renderEntityExtra?.(entity);
 
               return (
-                <div
-                  key={entity.id}
-                  className="flex items-center justify-between gap-2 py-2"
-                >
-                  <div className="flex min-w-0 flex-1 items-center gap-2">
-                    <EntityRowAvatar entity={entity} />
-                    <div className="min-w-0">
-                      <div className="truncate text-sm text-foreground">
-                        {entity.displayName}
-                      </div>
-                      <div className="text-xs text-muted-foreground">
-                        {entitySubtitle(entity)}
+                <div key={entity.id} className="py-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                      <EntityRowAvatar entity={entity} />
+                      <div className="min-w-0">
+                        <div className="truncate text-sm text-foreground">
+                          {entity.displayName}
+                        </div>
+                        <div className="text-xs text-muted-foreground">
+                          {entitySubtitle(entity)}
+                        </div>
                       </div>
                     </div>
-                  </div>
 
-                  {!rowReadOnly ? (
-                    <div className="flex shrink-0 items-center gap-1">
-                      {showAccessLevels && (
-                        <NativeSelect
-                          aria-label={`Access level for ${entity.displayName}`}
-                          value={entity.accessLevel}
-                          onChange={(e) =>
-                            handleChangeLevel(entity.id, e.target.value as ResourceAccessLevel)
-                          }
-                          className="h-7 w-auto shrink-0 py-0.5 text-base whitespace-nowrap md:text-xs"
+                    {!rowReadOnly ? (
+                      <div className="flex shrink-0 items-center gap-1">
+                        {showAccessLevels &&
+                          (levelLocked ? (
+                            <span className="px-1.5 text-xs text-muted-foreground">
+                              {ACCESS_LEVEL_LABELS[entity.accessLevel]}
+                            </span>
+                          ) : (
+                            <NativeSelect
+                              aria-label={`Access level for ${entity.displayName}`}
+                              value={entity.accessLevel}
+                              onChange={(e) =>
+                                handleChangeLevel(entity.id, e.target.value as ResourceAccessLevel)
+                              }
+                              className="h-7 w-auto shrink-0 py-0.5 text-base whitespace-nowrap md:text-xs"
+                            >
+                              {accessLevelOptions.map((option) => (
+                                <option key={option.value} value={option.value}>
+                                  {option.label}
+                                </option>
+                              ))}
+                            </NativeSelect>
+                          ))}
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-xs"
+                          aria-label={`Remove ${entity.displayName}`}
+                          onClick={() => handleRemoveEntity(entity.id)}
                         >
-                          <option value="edit">Can edit</option>
-                          <option value="view">Can view</option>
-                          <option value="manage">Can manage</option>
-                        </NativeSelect>
-                      )}
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-xs"
-                        aria-label={`Remove ${entity.displayName}`}
-                        onClick={() => handleRemoveEntity(entity.id)}
-                      >
-                        <Trash2 className="size-3.5" aria-hidden="true" />
-                      </Button>
-                    </div>
-                  ) : showAccessLevels ? (
-                    <span className="shrink-0 text-xs text-muted-foreground">
-                      {ACCESS_LEVEL_LABELS[entity.accessLevel]}
-                    </span>
-                  ) : null}
+                          <Trash2 className="size-3.5" aria-hidden="true" />
+                        </Button>
+                      </div>
+                    ) : showAccessLevels ? (
+                      <span className="shrink-0 text-xs text-muted-foreground">
+                        {ACCESS_LEVEL_LABELS[entity.accessLevel]}
+                      </span>
+                    ) : null}
+                  </div>
+                  {extra}
                 </div>
               );
             })}

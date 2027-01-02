@@ -17,12 +17,20 @@ interface AgentSecretBindingSyncService {
       projectionClass?: SecretProjectionClass;
       projectionAllowlistKey?: string | null;
     }>,
-    options?: { replaceAll?: boolean },
+    options?: {
+      replaceAll?: boolean;
+      actor?: { userId?: string | null; agentId?: string | null };
+      previouslyBoundSecretIds?: ReadonlySet<string>;
+    },
   ) => Promise<unknown>;
   syncEnvBindingsForTarget?: (
     companyId: string,
     target: { targetType: "agent"; targetId: string; pathPrefix?: string },
     envValue: unknown,
+    options?: {
+      actor?: { userId?: string | null; agentId?: string | null };
+      previouslyBoundSecretIds?: ReadonlySet<string>;
+    },
   ) => Promise<unknown>;
   syncUserSecretDeclarationsForTarget?: (
     companyId: string,
@@ -149,18 +157,43 @@ export function collectUserSecretRefs(adapterConfig: unknown): Array<{
   return refs;
 }
 
+export function collectAdapterSecretRefIds(adapterConfig: unknown): Set<string> {
+  return new Set(collectSecretRefs(adapterConfig).map((ref) => ref.secretId.trim().toLowerCase()));
+}
+
+export function collectEnvSecretRefIds(envValue: unknown): Set<string> {
+  const record = asRecord(envValue);
+  if (!record) return new Set();
+  const ids = new Set<string>();
+  for (const rawBinding of Object.values(record)) {
+    const parsed = envBindingSchema.safeParse(rawBinding);
+    if (!parsed.success) continue;
+    const binding = parsed.data;
+    if (typeof binding === "object" && binding !== null && binding.type === "secret_ref") {
+      ids.add(binding.secretId.trim().toLowerCase());
+    }
+  }
+  return ids;
+}
+
 export async function syncAgentAdapterEnvBindings(input: {
   secretsSvc: AgentSecretBindingSyncService;
   companyId: string;
   agentId: string;
   adapterConfig: unknown;
+  actor?: { userId?: string | null; agentId?: string | null };
+  previouslyBoundSecretIds?: ReadonlySet<string>;
 }) {
   if (input.secretsSvc.syncSecretRefsForTarget) {
     await input.secretsSvc.syncSecretRefsForTarget(
       input.companyId,
       { targetType: "agent", targetId: input.agentId },
       collectSecretRefs(input.adapterConfig),
-      { replaceAll: true },
+      {
+        replaceAll: true,
+        ...(input.actor ? { actor: input.actor } : {}),
+        ...(input.previouslyBoundSecretIds ? { previouslyBoundSecretIds: input.previouslyBoundSecretIds } : {}),
+      },
     );
     await input.secretsSvc.syncUserSecretDeclarationsForTarget?.(
       input.companyId,
@@ -175,6 +208,12 @@ export async function syncAgentAdapterEnvBindings(input: {
     input.companyId,
     { targetType: "agent", targetId: input.agentId },
     envValue,
+    input.actor || input.previouslyBoundSecretIds
+      ? {
+          ...(input.actor ? { actor: input.actor } : {}),
+          ...(input.previouslyBoundSecretIds ? { previouslyBoundSecretIds: input.previouslyBoundSecretIds } : {}),
+        }
+      : undefined,
   );
 }
 

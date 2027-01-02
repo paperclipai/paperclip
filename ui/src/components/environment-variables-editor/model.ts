@@ -255,7 +255,7 @@ export function computeRowHealth(row: EnvRow, secrets: readonly CompanySecret[])
     return {
       level: "error",
       kind: "missing",
-      message: "This secret no longer exists — runs will fail until you rebind.",
+      message: "This secret no longer exists or is restricted to authorized members. Rebind if needed.",
     };
   }
   if (secret.status !== "active") {

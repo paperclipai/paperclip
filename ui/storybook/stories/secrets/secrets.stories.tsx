@@ -80,9 +80,30 @@ const storybookUserSecretCoverage: Record<string, UserSecretCoverageSummary> = {
 
 const baseSecret = storybookSecrets[0]!;
 
-// Secrets Paperclip saved on someone's behalf, plus team secrets inside a folder.
+// Secrets Paperclip saved on someone's behalf, plus restricted personal/team secrets and folder secrets.
 const storybookSecretInventory: CompanySecret[] = [
   ...storybookSecrets,
+  {
+    ...baseSecret,
+    id: "secret-x-api-token",
+    key: "x-api-token",
+    name: "X_API_TOKEN",
+    visibility: "private",
+    privacyOwnerUserId: "user-board",
+    canManage: true,
+    viewerAccessLevel: "manage",
+    isOrphaned: false,
+    accessSummary: {
+      visibility: "private",
+      userCount: 1,
+      agentCount: 1,
+      teamCount: 1,
+      ownerTeamName: "Growth",
+      hasSharedAgent: true,
+    },
+    description: "Personal + Growth team X posting credential",
+    referenceCount: 2,
+  },
   { ...baseSecret, id: "secret-staging-db", key: "staging-database-url", name: "staging/DATABASE_URL", description: null, referenceCount: 0 },
   { ...baseSecret, id: "secret-staging-stripe", key: "staging-stripe-key", name: "staging/STRIPE_TEST_KEY", description: null, referenceCount: 2 },
   { ...baseSecret, id: "secret-neon-access", key: "tool_app.500df1ea-4b23-4c24-93a4-c9802c893448.oauth_access_token", name: "Neon for the organization OAuth access token 80255b18", description: null, referenceCount: 1 },
@@ -124,6 +145,77 @@ function StorybookSecretsFixtures({ children }: { children: ReactNode }) {
       summary,
     );
   }
+  queryClient.setQueryData(queryKeys.secrets.access("secret-x-api-token"), {
+    secretId: "secret-x-api-token",
+    companyId: COMPANY_ID,
+    visibility: "private",
+    privacyOwnerUserId: "user-board",
+    ownerTeamId: null,
+    canManage: true,
+    isOrphaned: false,
+    members: [
+      {
+        id: "owner:user:user-board",
+        companyId: COMPANY_ID,
+        secretId: "secret-x-api-token",
+        subjectType: "user",
+        subjectId: "user-board",
+        accessLevel: "manage",
+        createdByUserId: "user-board",
+        createdAt: new Date("2026-06-01T00:00:00.000Z"),
+        displayName: "Dotta (you)",
+        isOwner: true,
+      },
+      {
+        id: "member-team-growth",
+        companyId: COMPANY_ID,
+        secretId: "secret-x-api-token",
+        subjectType: "team",
+        subjectId: "team-growth",
+        accessLevel: "use",
+        createdByUserId: "user-board",
+        createdAt: new Date("2026-06-01T00:00:00.000Z"),
+        displayName: "Growth",
+        memberCount: 4,
+      },
+      {
+        id: "member-agent-0",
+        companyId: COMPANY_ID,
+        secretId: "secret-x-api-token",
+        subjectType: "agent",
+        subjectId: storybookSecretAgents[0]!.id,
+        accessLevel: "use",
+        createdByUserId: "user-board",
+        createdAt: new Date("2026-06-01T00:00:00.000Z"),
+        displayName: storybookSecretAgents[0]!.name,
+        isSharedAgent: true,
+      },
+    ],
+    teamBindings: [
+      {
+        id: "binding-team-growth-x",
+        companyId: COMPANY_ID,
+        secretId: "secret-x-api-token",
+        targetType: "team",
+        targetId: "team-growth",
+        configPath: "env.X_API_TOKEN",
+        versionSelector: "latest",
+        required: true,
+        label: null,
+        projectionClass: "env_only",
+        projectionAllowlistKey: null,
+        createdAt: new Date("2026-06-01T00:00:00.000Z"),
+        updatedAt: new Date("2026-06-01T00:00:00.000Z"),
+        target: {
+          type: "team",
+          id: "team-growth",
+          label: "Growth",
+          href: null,
+          status: "active",
+        },
+      },
+    ],
+  });
 
   const { selectedCompanyId, setSelectedCompanyId } = useCompany();
   useEffect(() => {
@@ -223,7 +315,13 @@ export const NewSecret: Story = {
     await userEvent.click(dialog.getByRole("button", { name: "Create secret" }));
     await expect(await dialog.findByText("Give the secret a name.")).toBeVisible();
     await expect(dialog.getByRole("radio", { name: /Organization/ })).toHaveAttribute("aria-checked", "true");
+    await expect(dialog.getByRole("radio", { name: /Restricted/ })).toHaveAttribute("aria-checked", "true");
   },
+};
+
+export const RestrictedSecretDetails: Story = {
+  parameters: { initialEntries: ["/PAP/company/settings/secrets?secret=secret-x-api-token"] },
+  render: () => <SecretsPage />,
 };
 
 export const NewSecretEachUser: Story = {

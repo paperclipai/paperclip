@@ -119,8 +119,10 @@ export interface SecretProviderVaultRuntimeConfig {
 
 export interface SecretProviderWriteContext {
   companyId: string;
+  secretId?: string;
   secretKey: string;
   secretName: string;
+  visibility?: "open" | "private";
   version: number;
 }
 
