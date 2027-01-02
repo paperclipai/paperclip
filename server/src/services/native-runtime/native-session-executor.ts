@@ -13371,6 +13371,7 @@ function classifyNativeSessionFailure(
   if (error instanceof NativeGovernedWaitSettlementPendingError) return "native_governed_wait_settlement_pending";
   if (error instanceof NativeProviderStateIncompatibleError) return NATIVE_PROVIDER_STATE_INCOMPATIBLE;
   if (error instanceof NativeProviderSideEffectPendingError) return NATIVE_PROVIDER_SIDE_EFFECT_PENDING;
+  if (error instanceof NativeRunnerSourceReconciliationRequiredError) return NATIVE_PROVIDER_SIDE_EFFECT_PENDING;
   if (error instanceof NativeProviderTerminalFailure) {
     if (error.providerCode === "approval_required") return "native_provider_approval_required";
     if (error.providerCode === ACPX_STALLED_TOOL_ERROR_CODE || isAcpxStalledToolMessage(error.message)) {
@@ -27539,6 +27540,17 @@ async function createRunnerdBackendWithinSessionClaim(
     codexTransportFactory: (recoveryContext) => {
       const bundle = createRunnerdCodexTransport({
         ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
+        get authorityRunId() {
+          return input.remoteWarmRecovery && !stagedRecovery && !retainedTransition
+            ? (sessionToolAuthorityEpochs.get(sessionScopeId) ?? authorityEpoch).runId
+            : undefined;
+        },
+        ...(settledWarmRelaunch && !adoptedProcess && input.execution.provider.kind === "codex"
+          ? { codexSourceRecoveryVersion: 1 as const }
+          : {}),
+        ...(settledWarmRelaunch && !adoptedProcess && input.execution.provider.kind === "acpx"
+          ? { acpxSourceRecoveryVersion: 1 as const }
+          : {}),
         measureOperation: measureAttachOperation,
         recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,
         // Remote launchers record their own stage and launch spans.
