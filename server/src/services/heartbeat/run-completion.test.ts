@@ -1350,7 +1350,7 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(hold.state).toBe("held");
   }, 30_000);
 
-  it("lets a completed Stop advance its budget delivery metadata", async () => {
+  it.each(["delivered", "stale", "other policy"])("keeps the current native Stop and budget delivery metadata (%s)", async mode => {
     const f = await fixture({ runtimeMode: "native" });
     const [issue] = await db.insert(issues).values({ companyId: f.run.companyId, title: "Budget Stop delivery" }).returning();
     const intentAuditId = randomUUID(), acknowledgementAuditId = randomUUID();
@@ -1364,16 +1364,25 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       scope: "run", reasonCode: "cancellation_run_only", intentAuditId, acknowledgementAuditId, dispatched: true, dispatchState: "acknowledged" };
     const startupCancellation = { requestedAt: new Date().toISOString(), beforeNativeSelection: false,
       budgetEnforcement: { companyId: f.run.companyId, scopeType: "agent", scopeId: f.agent.id, policyId: randomUUID(), version: 1 } };
-    await db.update(heartbeatRuns).set({ nativeIssueId: issue.id, resultJson: { nativeCancellation, startupCancellation } })
+    const executionCancellation = { state: "acknowledged", acknowledgedAt: new Date().toISOString() };
+    await db.update(heartbeatRuns).set({ nativeIssueId: issue.id, resultJson: { nativeCancellation, startupCancellation, executionCancellation } })
       .where(eq(heartbeatRuns.id, f.run.id));
     const deliveredAt = new Date().toISOString();
+    const delivery = { ...startupCancellation.budgetEnforcement, deliveredAt };
+    if (mode === "other policy") delivery.policyId = randomUUID();
     const outcome = await f.deps.setRunStatusFromLive(f.run.id, "cancelled", ["running"], {
-      finishedAt: new Date(), resultJson: { nativeCancellation, startupCancellation: {
-        ...startupCancellation, budgetEnforcement: { ...startupCancellation.budgetEnforcement, deliveredAt } } },
+      finishedAt: new Date(), resultJson: mode === "stale" ? {
+        nativeCancellation: { ...nativeCancellation, dispatchState: "pending", dispatched: false },
+        executionCancellation: { state: "requested" },
+        startupCancellation: { requestedAt: startupCancellation.requestedAt, beforeNativeSelection: false },
+      } : { nativeCancellation, startupCancellation: { ...startupCancellation, budgetEnforcement: delivery } },
     });
     expect(outcome.updated).toBe(true);
-    expect(await read(f.run.id)).toMatchObject({ status: "cancelled", resultJson: {
-      nativeCancellation, startupCancellation: { budgetEnforcement: { deliveredAt } } } });
+    const saved = await read(f.run.id);
+    expect(saved.resultJson?.nativeCancellation).toEqual(nativeCancellation);
+    expect(saved.resultJson?.executionCancellation).toEqual(executionCancellation);
+    expect(saved.resultJson?.startupCancellation).toEqual(mode === "delivered"
+      ? { ...startupCancellation, budgetEnforcement: delivery } : startupCancellation);
   });
 
   it("retains the default branch needed to repair an unresolved workspace base ref", async () => {

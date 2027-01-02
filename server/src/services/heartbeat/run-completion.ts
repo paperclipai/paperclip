@@ -335,6 +335,7 @@ export interface FailHeartbeatRunInput extends RunCompletionInput {
   nativeRestartRecovery?: NativeRestartRecoveryClaim;
   nativeLeaseOwner?: string;
   nativeResumeClaim?: { leaseOwner: string; attempt: number };
+  preparingNativeResume?: boolean;
   goalCheckpointSession: { current: { params: Record<string, unknown>; displayId: string } | null };
   previousSessionDisplayId: string | null;
   taskSession: TaskSession;
@@ -349,6 +350,7 @@ export interface FailHeartbeatRunSetupInput {
   signal: AbortSignal;
   /** True once a legacy adapter or native dispatch began provider work. */
   providerDispatchStarted: boolean;
+  preparingNativeResume?: boolean;
   /** See FailHeartbeatRunInput.nativeDispatchMayHaveStarted. */
   nativeDispatchMayHaveStarted?: boolean;
   identityRedactor: Pick<ReturnType<typeof createAgentIdentityRedactor>, "redact">;
@@ -2071,6 +2073,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       deferFailedStatusBroadcast
         ? setRunStatusIfRunning(run.id, failureOutcome, failedRunPatch, failedRunReportOptions, {
             deferLiveStatusBroadcast: true,
+            preparingNativeResume: input.preparingNativeResume,
           })
         : setRunStatusIfRunning(run.id, failureOutcome, failedRunPatch, failedRunReportOptions),
     );
@@ -2776,7 +2779,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(runnerRevisionRetry ? { runnerRevisionRetry: "pending" as const } : {}),
       ...(environmentProviderRetry ? { environmentProviderRetry: "pending" as const } : {}),
       ...(remoteWorkspaceRestoreRetry ? { remoteWorkspaceRestoreRetry: "pending" as const } : {}),
-    }, { setupFailure: true, deferLiveStatusBroadcast: true }).catch(() => ({ run: null, updated: false as const }));
+    }, { setupFailure: true, deferLiveStatusBroadcast: true, preparingNativeResume: input.preparingNativeResume })
+      .catch(() => ({ run: null, updated: false as const }));
     let setupRetryScheduled = false;
     let broadcastSetupRun: Run | null = setupFailureWrite.updated ? setupFailureWrite.run : null;
     try {
