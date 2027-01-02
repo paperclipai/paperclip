@@ -178,6 +178,7 @@ describe("launchd lifecycle", () => {
     const calls: string[] = [];
     const runner: CommandRunner = async (command, args) => {
       calls.push([command, ...args].join(" "));
+      if (args[0] === "print") throw new Error("Could not find service");
       return { stdout: "", stderr: "" };
     };
     const manager = new LaunchdServiceManager("team-a", runner, path.join(userHome, ".paperclip"), path.join(userHome, ".local/bin/paperclipai"), userHome);
@@ -185,6 +186,42 @@ describe("launchd lifecycle", () => {
     await manager.uninstall();
 
     expect(calls).toContain(`launchctl disable gui/${process.getuid?.() ?? 0}/ing.paperclip.paperclipai.team-a`);
+  });
+
+  it("waits for launchd to finish unloading the job before uninstall returns", async () => {
+    const userHome = await temporaryDirectory();
+    let printsAfterBootout = 0;
+    let bootedOut = false;
+    const runner: CommandRunner = async (_command, args) => {
+      if (args[0] === "bootout") bootedOut = true;
+      if (args[0] === "print" && bootedOut) {
+        printsAfterBootout += 1;
+        if (printsAfterBootout > 2) throw new Error("Could not find service");
+        return { stdout: "state = running\n\tpid = 4242\n", stderr: "" };
+      }
+      return { stdout: "", stderr: "" };
+    };
+    const manager = new LaunchdServiceManager("team-a", runner, path.join(userHome, ".paperclip"), path.join(userHome, ".local/bin/paperclipai"), userHome, { unloadPollIntervalMs: 1 });
+
+    await manager.uninstall();
+    const status = await manager.status();
+
+    expect(printsAfterBootout).toBeGreaterThan(2);
+    expect(status.installed).toBe(false);
+    expect(status.active).toBe(false);
+  });
+
+  it("stops waiting for launchd once the unload timeout passes", async () => {
+    const userHome = await temporaryDirectory();
+    const runner: CommandRunner = async (_command, args) => {
+      if (args[0] === "print") return { stdout: "state = running\n\tpid = 4242\n", stderr: "" };
+      return { stdout: "", stderr: "" };
+    };
+    const manager = new LaunchdServiceManager("team-a", runner, path.join(userHome, ".paperclip"), path.join(userHome, ".local/bin/paperclipai"), userHome, { unloadPollIntervalMs: 1, unloadTimeoutMs: 20 });
+
+    await manager.uninstall();
+
+    expect((await manager.status()).active).toBe(true);
   });
 });
 
