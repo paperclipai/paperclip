@@ -47,6 +47,7 @@ import {
 import { classifyChatPublicationError } from "../../chat-publication-errors.js";
 
 import type { EndpointRecord } from "../runtime-types.js";
+import { SLACK_NATIVE_STATUS_PROGRESS } from "../progress-reasons.js";
 
 type SlackSessionStatusOptions = {
   endpointRecord: (id: string) => Promise<EndpointRecord | null>;
@@ -237,14 +238,20 @@ export function createSlackSessionStatus(db: Db, options: SlackSessionStatusOpti
                   eq(chatPublications.companyId, endpoint.companyId),
                   eq(chatPublications.endpointId, endpoint.id),
                   eq(chatPublications.conversationId, conversation.id),
-                  eq(chatPublications.state, "published"),
+                  or(
+                    eq(chatPublications.state, "published"),
+                    and(
+                      eq(chatPublications.state, "cancelled"),
+                      eq(chatPublications.redactedError, SLACK_NATIVE_STATUS_PROGRESS),
+                    ),
+                  ),
                   sql`${chatPublications.idempotencyKey} not like 'explicit%'`,
                   sql`${chatPublications.idempotencyKey} not like 'control:status:%'`,
                   sql`${chatPublications.idempotencyKey} not like 'wake:%'`,
                 ),
               )
               .orderBy(
-                desc(chatPublications.publishedAt),
+                desc(sql`coalesce(${chatPublications.publishedAt}, ${chatPublications.updatedAt})`),
                 desc(chatPublications.createdAt),
                 desc(chatPublications.id),
               )

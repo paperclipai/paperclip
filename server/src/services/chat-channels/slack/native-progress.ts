@@ -1,9 +1,9 @@
-import { and, desc, eq, lt, sql, type SQLWrapper } from "drizzle-orm";
+import { and, desc, eq, inArray, lt, sql, type SQLWrapper } from "drizzle-orm";
 import { heartbeatRunEvents, type Db } from "@paperclipai/db";
 import { publicNativeChatProgressText } from "../../safe-native-chat-progress.js";
 import { createRunSecretRedactionRegistry } from "../../run-secret-redaction.js";
 import { isNativePublicProgressKey, type NativeProgressPolicy } from "../../chat-native-progress-policy.js";
-import { CONTEXTUAL_FAST_RESPONSE_ACKNOWLEDGEMENT } from "../progress-reasons.js";
+import { CONTEXTUAL_FAST_RESPONSE_ACKNOWLEDGEMENT, SLACK_NATIVE_STATUS_PROGRESS } from "../progress-reasons.js";
 
 export function publicProgressEvent(event: { eventType: SQLWrapper; payload: SQLWrapper; runId: SQLWrapper }) {
   return sql<boolean>`coalesce((${event.eventType} = 'item.completed'
@@ -37,9 +37,18 @@ async function latestPublicProgress(db: Pick<Db, "select">, scope: { companyId: 
 export const slackNativeProgressPolicy = {
   latestPublicNote: latestPublicProgress,
   additionalBaseEligibility: (base: { state: SQLWrapper; redactedError: SQLWrapper }) =>
-    and(eq(base.state, "cancelled"), eq(base.redactedError, CONTEXTUAL_FAST_RESPONSE_ACKNOWLEDGEMENT)),
-  acceptsBase: (base, hasPublicNote) => ["pending", "retry", "streaming", "published"].includes(base.state) ||
-    (hasPublicNote && base.state === "cancelled" && base.redactedError === CONTEXTUAL_FAST_RESPONSE_ACKNOWLEDGEMENT),
+    and(
+      eq(base.state, "cancelled"),
+      inArray(base.redactedError, [
+        CONTEXTUAL_FAST_RESPONSE_ACKNOWLEDGEMENT,
+        SLACK_NATIVE_STATUS_PROGRESS,
+      ]),
+    ),
+  acceptsBase: (base, hasPublicNote) =>
+    ["pending", "retry", "streaming", "published"].includes(base.state) ||
+    (base.state === "cancelled" &&
+      (base.redactedError === SLACK_NATIVE_STATUS_PROGRESS ||
+        (hasPublicNote && base.redactedError === CONTEXTUAL_FAST_RESPONSE_ACKNOWLEDGEMENT))),
   nextDelivery: ({ base, previous, now, hasPublicNote }) => {
     if (previous.some(row => ["pending", "retry", "streaming", "delivery_unknown"].includes(row.state)) ||
       !["published", "cancelled"].includes(base.state)) return { ready: false };

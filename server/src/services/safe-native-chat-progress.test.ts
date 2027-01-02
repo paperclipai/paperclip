@@ -6,6 +6,7 @@ import {
   publicNativeChatProgressText,
 } from "./safe-native-chat-progress.js";
 import { slackNativeProgressPolicy } from "./chat-channels/slack/native-progress.js";
+import { SLACK_NATIVE_STATUS_PROGRESS } from "./chat-channels/progress-reasons.js";
 
 describe("safe native chat progress", () => {
   it.each([
@@ -119,6 +120,16 @@ describe("safe native chat progress", () => {
 describe("slack native progress cadence", () => {
   const baseCreatedAt = new Date("2026-12-11T12:00:00.000Z");
   const base = { createdAt: baseCreatedAt, state: "published", redactedError: null };
+
+  it("accepts a Slack native-status cancelled base for both tool phases and public notes", () => {
+    const statusBase = {
+      createdAt: baseCreatedAt,
+      state: "cancelled",
+      redactedError: SLACK_NATIVE_STATUS_PROGRESS,
+    };
+    expect(slackNativeProgressPolicy.acceptsBase(statusBase, false)).toBe(true);
+    expect(slackNativeProgressPolicy.acceptsBase(statusBase, true)).toBe(true);
+  });
 
   it("publishes the first public progress note immediately without waiting 10 seconds", () => {
     expect(

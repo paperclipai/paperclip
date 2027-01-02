@@ -145,10 +145,26 @@ describeEmbeddedPostgres("chat channels: slack ingress and threads", () => {
     }
   });
 
-  it("updates Slack native progress across repeated tool phase transitions and delivers the first public note immediately", async () => {
+  it("routes generic Slack progress and tool phases to native thread status without posting placeholders, delivers public notes, and clears status on final reply", async () => {
     await instanceSettingsService(db).updateExperimental({ enableChatConnectors: true });
     const fixture = await seedCompany();
-    const { callbacks, endpoint, runtime, service } = await configuredSlackEndpoint(fixture);
+    const baseFetch = fakeSlackFetch();
+    const assistantStatuses: string[] = [];
+    const sessionStatuses: string[] = [];
+    const recordingFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://slack.com/api/assistant.threads.setStatus") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { status?: string };
+        assistantStatuses.push(body.status ?? "");
+      } else if (url === "https://slack.com/api/agents.sessions.setStatus") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { status?: string };
+        sessionStatuses.push(body.status ?? "");
+      }
+      return baseFetch(input, init);
+    };
+    const { callbacks, endpoint, runtime, service } = await configuredSlackEndpoint(fixture, {
+      fetch: recordingFetch,
+    });
     await db.update(chatEndpoints).set({ status: "active" }).where(eq(chatEndpoints.id, endpoint.id));
     const channel = makeThread({ channelId: "CPROG", id: "slack:CPROG:9100.1", name: "progress phases" });
     await deliverMessage({ callbacks, endpointId: endpoint.id, thread: channel.thread,
@@ -170,10 +186,14 @@ describeEmbeddedPostgres("chat channels: slack ingress and threads", () => {
       payload: { text: "Maya is working…", progressState: "working" }, state: "pending", createdAt: new Date(t0),
     });
     await service.processPendingPublications();
+    await service.processPendingSlackSessionSyncs();
     const slack = runtime.endpoints.get(endpoint.id)!;
-    expect(slack.posts).toHaveLength(1);
+    // Generic placeholder is never posted; native Slack status shows live progress instead.
+    expect(slack.posts).toHaveLength(0);
+    expect(sessionStatuses.at(-1)).toBe("processing");
+    expect(assistantStatuses.at(-1)).toBe("Maya is working…");
 
-    // 1. Read tool phase publishes after the 5s grace period.
+    // 1. Read tool phase updates native status after 5s grace period without posting a message.
     await db.insert(heartbeatRunEvents).values({
       companyId: fixture.companyId, agentId: fixture.assignedAgentId, runId, seq: 1,
       eventType: "tool.execution.started",
@@ -183,9 +203,12 @@ describeEmbeddedPostgres("chat channels: slack ingress and threads", () => {
     now.mockReturnValue(t0 + 5_500);
     expect(await enqueueSafeNativeChatProgress(db, { scope: { companyId: fixture.companyId, issueId: conversation.issueId } })).toBe(1);
     await service.processPendingPublications();
-    expect(slack.edits.at(-1)?.text).toBe("Maya is reading files…");
+    await service.processPendingSlackSessionSyncs();
+    expect(slack.posts).toHaveLength(0);
+    expect(slack.edits).toHaveLength(0);
+    expect(assistantStatuses.at(-1)).toBe("Maya is reading files…");
 
-    // 2. Edit tool phase publishes after 15s cadence.
+    // 2. Edit tool phase updates native status after 15s cadence.
     await db.insert(heartbeatRunEvents).values({
       companyId: fixture.companyId, agentId: fixture.assignedAgentId, runId, seq: 2,
       eventType: "tool.execution.started",
@@ -195,9 +218,11 @@ describeEmbeddedPostgres("chat channels: slack ingress and threads", () => {
     now.mockReturnValue(t0 + 21_000);
     expect(await enqueueSafeNativeChatProgress(db, { scope: { companyId: fixture.companyId, issueId: conversation.issueId } })).toBe(1);
     await service.processPendingPublications();
-    expect(slack.edits.at(-1)?.text).toBe("Maya is editing files…");
+    await service.processPendingSlackSessionSyncs();
+    expect(slack.posts).toHaveLength(0);
+    expect(assistantStatuses.at(-1)).toBe("Maya is editing files…");
 
-    // 3. Returning to read phase still updates (latest-only deduplication).
+    // 3. Returning to read phase still updates native status (latest-only deduplication).
     await db.insert(heartbeatRunEvents).values({
       companyId: fixture.companyId, agentId: fixture.assignedAgentId, runId, seq: 3,
       eventType: "tool.execution.started",
@@ -207,9 +232,11 @@ describeEmbeddedPostgres("chat channels: slack ingress and threads", () => {
     now.mockReturnValue(t0 + 37_000);
     expect(await enqueueSafeNativeChatProgress(db, { scope: { companyId: fixture.companyId, issueId: conversation.issueId } })).toBe(1);
     await service.processPendingPublications();
-    expect(slack.edits.at(-1)?.text).toBe("Maya is reading files…");
+    await service.processPendingSlackSessionSyncs();
+    expect(slack.posts).toHaveLength(0);
+    expect(assistantStatuses.at(-1)).toBe("Maya is reading files…");
 
-    // 4. First public progress note publishes immediately without waiting 15s.
+    // 4. First real public progress note publishes immediately as a visible message.
     await db.insert(heartbeatRunEvents).values({
       companyId: fixture.companyId, agentId: fixture.assignedAgentId, runId, seq: 4,
       eventType: "item.completed",
@@ -220,7 +247,32 @@ describeEmbeddedPostgres("chat channels: slack ingress and threads", () => {
     now.mockReturnValue(t0 + 38_500);
     expect(await enqueueSafeNativeChatProgress(db, { scope: { companyId: fixture.companyId, issueId: conversation.issueId } })).toBe(1);
     await service.processPendingPublications();
-    expect(slack.edits.at(-1)?.text).toContain("I've cloned the repo and found the root cause.");
+    expect(slack.posts).toHaveLength(1);
+    expect(slack.posts[0]?.text).toContain("I've cloned the repo and found the root cause.");
+
+    // 5. Final answer posts fresh, clears native Slack status EVEN WHILE the run row
+    //    is still "running" (proving coalesce(publishedAt, updatedAt) beats NULLS FIRST),
+    //    and enqueues ZERO "Response sent." clutter.
+    await addSelectedChatFinal({
+      companyId: fixture.companyId,
+      agentId: fixture.assignedAgentId,
+      issueId: conversation.issueId,
+      runId,
+      body: "Patched the root cause and verified.",
+    });
+    await service.processPendingPublications();
+    await service.processPendingSlackSessionSyncs();
+    expect(slack.posts).toHaveLength(2);
+    expect(slack.posts[1]?.text).toBe("Patched the root cause and verified.");
+    expect(slack.edits).toHaveLength(0);
+    expect(sessionStatuses.at(-1)).toBe("active");
+    expect(assistantStatuses.at(-1)).toBe("");
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(t0 + 40_000) }).where(eq(heartbeatRuns.id, runId));
+    const completionRows = await db
+      .select()
+      .from(chatPublications)
+      .where(eq(chatPublications.conversationId, conversation.id));
+    expect(completionRows.some((row) => row.payload.text === "Response sent.")).toBe(false);
   });
 
   it("mirrors Paperclip messages with user attribution and returns only the selected Slack reply", async () => {
