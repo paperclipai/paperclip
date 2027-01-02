@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getConnectableAppDefinition, type Agent, type ToolApplication, type ToolConnection } from "@paperclipai/shared";
+import { APP_STORE_DEFINITIONS, getConnectableAppDefinition, type Agent, type ToolApplication, type ToolConnection } from "@paperclipai/shared";
 import { toolsApi } from "@/api/tools";
 import { chatEndpointsApi } from "@/api/chatEndpoints";
 import { agentsApi } from "@/api/agents";
@@ -277,5 +277,71 @@ describe("Browse agent-filtered Apps tab", () => {
 
     expect(host.textContent).toContain("No connectors are installed on Plain Support yet.");
     expect(host.textContent).not.toContain("No connectors match");
+  });
+
+  it("surfaces an error with Retry instead of falling back to Installed when agent lookup fails", async () => {
+    vi.mocked(agentsApi.list)
+      .mockRejectedValueOnce(new Error("Agents service unavailable"))
+      .mockResolvedValueOnce([makeAgent()]);
+
+    await renderBrowse("/APP/apps?source=installed&agent=plain-support");
+
+    const installedTab = Array.from(host.querySelectorAll<HTMLButtonElement>("button.canonical-tab"))
+      .find((tab) => tab.textContent?.trim() === "Installed")!;
+    expect(installedTab.getAttribute("data-state")).not.toBe("on");
+    expect(host.querySelector('[role="list"][aria-label="Connector list"]')).toBeNull();
+    expect(host.textContent).toContain("load every connector");
+
+    const retryButton = Array.from(host.querySelectorAll<HTMLButtonElement>("button"))
+      .find((button) => /retry|try again/i.test(button.textContent ?? ""));
+    expect(retryButton).toBeDefined();
+
+    await act(async () => {
+      retryButton!.click();
+    });
+    await flushReact();
+
+    const agentTab = Array.from(host.querySelectorAll<HTMLButtonElement>("button.canonical-tab"))
+      .find((tab) => tab.textContent?.trim() === "Installed on Plain Support");
+    expect(agentTab).toBeDefined();
+    expect(agentTab!.getAttribute("data-state")).toBe("on");
+    const connectorList = host.querySelector('[role="list"][aria-label="Connector list"]');
+    expect(connectorList?.textContent).toContain("Plain");
+    expect(connectorList?.textContent).not.toContain("GitHub");
+  });
+
+  it("filters a realistic large catalog and connection set in linear time without redundant lookups", async () => {
+    const shippedApps = APP_STORE_DEFINITIONS.slice(0, 60);
+    const applications: ToolApplication[] = [];
+    const connections: ToolConnection[] = [];
+    for (let i = 0; i < shippedApps.length; i += 1) {
+      const def = shippedApps[i]!;
+      applications.push(makeApplication(`app-${i}`, def.name, def.slug));
+      for (let j = 0; j < 3; j += 1) {
+        connections.push(makeConnection(`conn-${i}-${j}`, `app-${i}`, `${def.name} Account ${j + 1}`, def.slug));
+      }
+    }
+
+    vi.mocked(toolsApi.listGallery).mockResolvedValue({ apps: shippedApps } as never);
+    vi.mocked(toolsApi.listApplications).mockResolvedValue({ applications } as never);
+    vi.mocked(toolsApi.listConnections).mockResolvedValue({ connections } as never);
+    vi.mocked(toolsApi.getEffectiveProfileConnectionsForAgent).mockResolvedValue({
+      agentId: "agent-plain",
+      profileIds: ["profile-1"],
+      allowedConnectionIds: ["conn-0-0", "conn-1-2"],
+      installedConnections: [],
+    } as never);
+
+    await renderBrowse("/APP/apps?source=installed&agent=plain-support");
+
+    expect(agentsApi.list).toHaveBeenCalledTimes(1);
+    expect(toolsApi.getEffectiveProfileConnectionsForAgent).toHaveBeenCalledTimes(1);
+
+    const connectorList = host.querySelector('[role="list"][aria-label="Connector list"]');
+    expect(connectorList).not.toBeNull();
+    expect(connectorList!.textContent).toContain(shippedApps[0]!.name);
+    expect(connectorList!.textContent).toContain(shippedApps[1]!.name);
+    expect(connectorList!.textContent).not.toContain(shippedApps[2]!.name);
+    expect(connectorList!.textContent).not.toContain(shippedApps[10]!.name);
   });
 });

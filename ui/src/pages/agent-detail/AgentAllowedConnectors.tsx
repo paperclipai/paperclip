@@ -5,7 +5,6 @@ import {
   getAppDefinitionForApplicationKey,
   getCatalogAppStoreDefinition,
   getCatalogConnectableAppDefinition,
-  type ToolConnection,
 } from "@paperclipai/shared";
 import { toolsApi } from "@/api/tools";
 import { AgentPanel } from "@/components/agent-detail/AgentPanels";
@@ -52,7 +51,7 @@ export function AgentAllowedConnectors({
       const connection = connectionById.get(connectionId);
       const application = connection ? appById.get(connection.applicationId) : undefined;
       if (!application || seen.has(application.id)) continue;
-      const connectionSlug = appConnectionSourceSlug(connection as ToolConnection);
+      const connectionSlug = appConnectionSourceSlug(connection);
       const applicationSlug = appApplicationSourceSlug(application);
       const definition =
         getAppDefinitionForApplicationKey(application.applicationKey) ??
