@@ -13,7 +13,13 @@ import { ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
 export interface AgentSetupPromptProps {
   /** The complete text to preview and copy; never truncated on the clipboard. */
   prompt: string;
-  pairingCode?: boolean;
+  copyLabels?: {
+    preview: string;
+    button: string;
+    failed: string;
+    helper: string;
+    copiedAnnouncement: string;
+  };
   title?: string;
   description?: string;
   label?: string;
@@ -70,7 +76,7 @@ function readLogoPositions(group: HTMLSpanElement | null) {
 /** A small handoff to the user's agent, with an inspectable prompt and local copy feedback. */
 export function AgentSetupPrompt({
   prompt,
-  pairingCode = false,
+  copyLabels,
   title = "Agent setup",
   description = "Paste this into your agent to take care of setup.",
   label = "Set up with an agent",
@@ -86,7 +92,7 @@ export function AgentSetupPrompt({
 }: AgentSetupPromptProps) {
   const agents = agent ? [agent] : defaultAgents;
   const recipient = agent ? `your ${agent.name}` : "your agent";
-  const previewLabel = pairingCode ? "Pairing code" : "Setup prompt";
+  const previewLabel = copyLabels?.preview ?? "Setup prompt";
   const id = useId();
   const reducedMotion = usePrefersReducedMotion();
   const [open, setOpen] = useState(false);
@@ -272,7 +278,7 @@ export function AgentSetupPrompt({
 
           <div className="flex flex-col gap-2">
             {status === "failed" && !checkingPrompt && (
-              <p role="alert" className="text-xs text-destructive">Could not copy automatically. Select and copy the {pairingCode ? "code" : "prompt"} above, or try again.</p>
+              <p role="alert" className="text-xs text-destructive">{copyLabels?.failed ?? "Could not copy automatically. Select and copy the prompt above, or try again."}</p>
             )}
             <Button
               ref={copyButton}
@@ -284,15 +290,15 @@ export function AgentSetupPrompt({
               onClick={() => { if (prompt.trim()) void copyPrompt(); }}
             >
               {status === "copied" ? <Check className="agent-setup-check size-4" /> : <Copy className="size-4" />}
-              {checkingPrompt ? "Checking…" : status === "copied" ? "Copied to clipboard" : status === "copying" ? "Copying…" : status === "failed" ? "Try copying again" : pairingCode ? "Copy code" : "Copy prompt"}
+              {checkingPrompt ? "Checking…" : status === "copied" ? "Copied to clipboard" : status === "copying" ? "Copying…" : status === "failed" ? "Try copying again" : (copyLabels?.button ?? "Copy prompt")}
             </Button>
             <p className="text-center text-xs text-muted-foreground">
-              {pairingCode ? "Use the code on Paperclip’s authorization page." : status === "copied" ? `Ready to paste into ${recipient}.` : agent ? `Give this prompt to ${recipient}.` : "Works with Codex, ChatGPT, Claude, and more."}
+              {copyLabels?.helper ?? (status === "copied" ? `Ready to paste into ${recipient}.` : agent ? `Give this prompt to ${recipient}.` : "Works with Codex, ChatGPT, Claude, and more.")}
             </p>
           </div>
         </PopoverContent>
       </Popover>
-      <span role="status" className="sr-only">{status === "copied" ? pairingCode ? "Pairing code copied." : `Setup prompt copied. Ready to paste into ${recipient}.` : ""}</span>
+      <span role="status" className="sr-only">{status === "copied" ? (copyLabels?.copiedAnnouncement ?? `Setup prompt copied. Ready to paste into ${recipient}.`) : ""}</span>
       {flight && createPortal(
         <span ref={flyingLogos} className="agent-setup-flight-layer" aria-hidden="true">
           {agents.map((agent, index) => (

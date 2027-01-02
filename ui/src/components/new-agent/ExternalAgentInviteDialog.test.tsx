@@ -416,6 +416,8 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
       "includeAssignment:true", "get any approval required", "Never schedule inbox polling"]) {
       expect(prompt).toContain(value);
     }
+    expect(prompt.indexOf("I also authorize checking task status")).toBeGreaterThan(prompt.indexOf("generation=2"));
+    expect(prompt.indexOf("I also authorize checking task status")).toBeLessThan(prompt.indexOf("If already ready"));
     expect(prompt).not.toMatch(/first-code|One-use pairing code|paperclip_dot_pair|https?:/i);
     expect(mocks.createDotInvite).toHaveBeenCalledOnce();
     expect(mocks.pairDot).toHaveBeenCalledOnce();

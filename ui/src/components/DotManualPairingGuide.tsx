@@ -1,9 +1,15 @@
 import type { DotVerification } from "../lib/dot-setup-prompt";
+import { AgentSetupPrompt } from "./AgentSetupPrompt";
 import { CopyText } from "./CopyText";
 import { DotConnectionPrompt } from "./DotConnectionPrompt";
 
+export type DotManualPairingCode = {
+  code: string;
+  validate: () => Promise<boolean>;
+};
+
 export function DotManualPairingGuide({ resourceUrl, connected, verification, pairingCode }: {
-  resourceUrl: string; connected: boolean; verification?: DotVerification; pairingCode?: React.ReactNode;
+  resourceUrl: string; connected: boolean; verification?: DotVerification; pairingCode?: DotManualPairingCode;
 }) {
   if (verification === "operator_required") {
     return <p className="text-sm text-muted-foreground">Ask the person who paired this Dot to finish verification in their ChatGPT conversation.</p>;
@@ -23,7 +29,19 @@ export function DotManualPairingGuide({ resourceUrl, connected, verification, pa
         </li>
         <li>
           Connect the plugin. {pairingCode ? "Enter this one-use code on Paperclip’s authorization page." : "Enter the one-use code from the setup prompt preview on Paperclip’s authorization page."}
-          {pairingCode && <div className="my-2">{pairingCode}</div>}
+          {pairingCode && <div className="my-2"><AgentSetupPrompt
+            prompt={pairingCode.code}
+            validatePrompt={pairingCode.validate}
+            label="Copy pairing code"
+            title="One-use pairing code"
+            description="Review the company, agent, and permissions before allowing access."
+            agent={{ name: "Dot", src: "/brands/adapters/openai-dot.svg" }}
+            copyLabels={{
+              preview: "Pairing code", button: "Copy code", copiedAnnouncement: "Pairing code copied.",
+              helper: "Use the code on Paperclip’s authorization page.",
+              failed: "Could not copy automatically. Select and copy the code above, or try again.",
+            }}
+          /></div>}
           Review the company, agent, and permissions before choosing <strong>Allow agent connection</strong>.
         </li>
       </ol>}

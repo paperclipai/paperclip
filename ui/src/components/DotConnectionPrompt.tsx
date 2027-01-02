@@ -4,7 +4,7 @@ import { useAccountIdentity } from "../api/companies-query";
 import { dotInvitationsApi } from "../api/dotInvitations";
 import { dotConnectionKey } from "../lib/dot-connection-query";
 import {
-  dotSubscriptionRenewalPrompt, dotSubscriptionRenewalTarget, dotTestExpired,
+  dotManualSetupPrompt, dotSubscriptionRenewalPrompt, dotSubscriptionRenewalTarget, dotTestExpired,
   dotVerificationPrompt, dotVerificationTarget, type DotVerificationTarget,
 } from "../lib/dot-setup-prompt";
 import { cn } from "../lib/utils";
@@ -34,7 +34,7 @@ export function DotConnectionPrompt({ purpose, target, align, className }: {
       description="Send this to your Dot with the connected plugin attached."
       align={align}
       agent={{ name: "Dot", src: "/brands/adapters/openai-dot.svg" }}
-      prompt={renewal ? dotSubscriptionRenewalPrompt(target) : dotVerificationPrompt(target, manualSetup)}
+      prompt={renewal ? dotSubscriptionRenewalPrompt(target) : manualSetup ? dotManualSetupPrompt(target) : dotVerificationPrompt(target)}
       validatePrompt={async () => {
         const state = await dotInvitationsApi.connection(companyId, agentId, undefined, true).catch(() => undefined);
         const current = renewal ? dotSubscriptionRenewalTarget(state, companyId, agentId, userId)

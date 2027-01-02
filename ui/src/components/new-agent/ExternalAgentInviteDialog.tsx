@@ -319,9 +319,10 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
         dotAccountPending={preset === "dot" && !dotIdentityReady}
         dotVerification={verification === "reconnect" ? undefined : verification}
         dotRenewal={renewal}
-        dotManualSetup={!!manualBindingId && binding?.id === manualBindingId}
-        dotPairingCode={canPreparePairing && hasCurrentPrompt && !state.error ? pairing.pairingCode : undefined}
-        validateDotPairingCode={() => validateDotPrompt(true)}
+        dotManualSetup={binding?.connected && binding.id === manualBindingId ? { phase: "finish" }
+          : canPreparePairing && hasCurrentPrompt && !state.error
+            ? { phase: "pairing", pairingCode: { code: pairing.pairingCode, validate: () => validateDotPrompt(true) } }
+            : undefined}
         dotReconnectAgentId={verification === "reconnect" ? invitation?.agent.id : undefined}
         onSelect={kind => { if (kind === "dot" && dotDisabledReason) return; setPreset(kind); if (kind !== "muse" && kind !== "grok_bot" && kind !== "claude_duet" && (kind === "dot" ? !invitation : !genericPrompt)) generate.mutate(kind); }}
         onBack={backFromInvite} onClose={preset ? () => {
