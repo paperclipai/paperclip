@@ -3491,9 +3491,10 @@ describe("durable Dot Runner integration", () => {
         .resolves.toMatchObject({ status: "pending", requestId });
       const unresolved = (state: "reserved" | "admitted") => ({
         outcome: "completed",
-        result: { status: state, requestId, ...(provider === "grok_bot" ? {} : {
-          assignmentId, message: expect.stringMatching(new RegExp(`only paperclip_${prefix}_operation_status.*same assignmentId and requestId`)),
-        }) },
+        result: {
+          status: state, assignmentId, requestId,
+          message: expect.stringMatching(new RegExp(`only paperclip_${prefix}_operation_status.*same assignmentId and requestId`)),
+        },
       });
       await expect(status()).resolves.toEqual(unresolved("reserved"));
       const disconnect = await port.attach(async () => {}, undefined, true);

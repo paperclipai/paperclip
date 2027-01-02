@@ -2228,7 +2228,7 @@ export function createDotRunnerMcpTools(
         try {
           if (name === "paperclip_dot_read") return { outcome: "completed", result: await broker.read(principal, assignmentId) };
           const receipt = await broker.operationStatus(principal, assignmentId, String(input.requestId));
-          if ((provider === "openai_dot" || provider === "claude_duet") && (receipt.status === "reserved" || receipt.status === "admitted")) {
+          if (receipt.status === "reserved" || receipt.status === "admitted") {
             return { outcome: "completed", result: {
               ...receipt, assignmentId,
               message: `This operation is still pending. Wait briefly and repeat only ${definition.name} with the same assignmentId and requestId. Do not repeat the operation or claim success while waiting.`,
