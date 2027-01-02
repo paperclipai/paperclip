@@ -80,6 +80,7 @@ import {
   type AiConnectionBinding,
 } from "@paperclipai/shared";
 import { instanceSettingsService } from "./instance-settings.js";
+import { loadPluginAppCatalog } from "./plugin-app-catalog.js";
 import { createNativeConnectorYield } from "./connection-native-yield.js";
 import { HttpError, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import type { RuntimeToolsTokenClaims } from "../runtime-tools-token.js";
@@ -578,7 +579,7 @@ function createConnectionIntentService(db: Db) {
     const usable = (connection: ToolConnection | undefined) => connection
       && installedIds.has(connection.id) && permittedIds.has(connection.id)
       && connection.status === "active" && connection.enabled
-      && (["mcp_remote", "local_stdio"].includes(connection.transport) || Boolean(restConnectorFor(connection)))
+      && (["mcp_remote", "local_stdio", "plugin"].includes(connection.transport) || Boolean(restConnectorFor(connection)))
       && !isToolConnectionAttentionHealth(connection.healthStatus) ? connection : null;
     if (input.serviceSlug === "github") {
       const selection = await resolveManagedGitHubIdentitySelection(db, input.companyId, {
@@ -909,7 +910,10 @@ function createConnectionIntentService(db: Db) {
     const explicit = explicitAggregatorQuery(query);
     const serviceQuery = explicit?.serviceQuery ?? query;
     const preparedQuery = prepareConnectionSearch(serviceQuery);
-    const inventory = await connectionInventory(run.companyId);
+    const [inventory, pluginApps] = await Promise.all([
+      connectionInventory(run.companyId),
+      loadPluginAppCatalog(db),
+    ]);
     const userId = run.responsibleUserId!;
     const candidates: Array<{ item: ConnectionSearchResultItem; score: number; nameScore: number }> = [];
     // New setup of these native services is offered through aggregators instead.
@@ -926,7 +930,7 @@ function createConnectionIntentService(db: Db) {
       if (matching) matching.push(connection);
       else connectionsByService.set(slug, [connection]);
     }
-    const services = [...APP_STORE_DEFINITIONS.filter(app => isConnectorFeatureEnabled(app, settings)
+    const services = [...[...APP_STORE_DEFINITIONS, ...pluginApps.definitions].filter(app => isConnectorFeatureEnabled(app, settings)
       && discoveryMethods(app).length).map((app) => app.slug),
       ...[...connectionsByService.keys()].filter(service => service.startsWith("connection:"))];
     const serviceConnections = new Map(services.map(service => {
