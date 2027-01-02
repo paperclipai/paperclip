@@ -25,7 +25,7 @@ export type LocalBrowserLoginState = {
 // Node has no built-in PTY API. Python's standard-library pty module supplies
 // the terminal required by both CLIs. The Docker image already includes
 // python3. This bridge forwards only bytes; provider output is never logged.
-const PYTHON_PTY_BRIDGE = String.raw`
+export const PYTHON_PTY_BRIDGE = String.raw`
 import errno, os, pty, select, signal, sys
 signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
 pid, master = pty.fork()
@@ -55,7 +55,7 @@ while True:
         if not data: break
         os.write(1, data)
 _, status = os.waitpid(pid, 0)
-sys.exit(os.waitstatus_to_exitcode(status))
+sys.exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else (-os.WTERMSIG(status) if os.WIFSIGNALED(status) else 1))
 `;
 
 /** Run the same browser-code login used by sandbox connections on the local host. */
