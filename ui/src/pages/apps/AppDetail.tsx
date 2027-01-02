@@ -14,6 +14,7 @@ import { EmailConnectionInboxes } from "./chat/EmailEndpointSetup";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Check, ExternalLink, Loader2, Pencil } from "lucide-react";
 import type {
+  Agent,
   ToolCatalogRefreshResult,
   ToolConnection,
   ToolPolicy,
@@ -25,6 +26,7 @@ import {
   humanizeConnectionDisplayName,
   aiSubscriptionNeedsIsolatedLogin,
   GITHUB_REPOSITORY_ADVISORY_ACTION,
+  isAgentStatusAssignableToWork,
   isHostedGitHubToolsetConnection,
   isToolConnectionAttentionHealth as isAttentionHealthStatus,
 } from "@paperclipai/shared";
@@ -106,6 +108,7 @@ import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 const APP_OAUTH_OUTCOME_CHANNEL = "paperclip.app-oauth-outcome";
 const OAUTH_POLL_TIMEOUT_MS = 5 * 60 * 1000;
 const OAUTH_MAX_CONSECUTIVE_POLL_ERRORS = 3;
+const EMPTY_AGENTS: Agent[] = [];
 
 type PendingOAuthAttempt =
   | { kind: "activate_connection"; startedAt: number }
@@ -436,17 +439,21 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   const askFirstIds = permissionDraft?.askFirst ?? savedAskFirstIds;
   const access = permissionDraft?.access ?? savedAccess;
   const managesRemoteMcpAccess = isRemoteMcpConnectorMethod(connection?.config?.sourceTemplateKey, connection?.config?.connectionMethodKey);
-  const agents = agentsQuery.data ?? [];
+  const agents = agentsQuery.data ?? EMPTY_AGENTS;
   const canConfigureConnection = grantsQuery.data?.capabilities.canConfigure === true;
   const editableAgentIds = grantsQuery.data?.capabilities.editableAgentIds;
-  const editableAgentIdSet = useMemo(() => editableAgentIds ? new Set(editableAgentIds) : null, [editableAgentIds]);
-  const scopedAdvisoryAgents = scopedAdvisoryEntry ? agents.filter((agent) => (
-    agent.status !== "terminated" && agent.status !== "pending_approval"
-    && (!editableAgentIdSet || editableAgentIdSet.has(agent.id))
-    && (access.mode === "specific"
-      ? access.agentIds.has(agent.id)
-      : getTrustPreset(agent.permissions) !== "low_trust_review" || install.agentIds.has(agent.id))
-  )) : [];
+  const canConfigureScopedAdvisory = hasGitHubToolsets && canConfigureConnection && scopedAdvisoryEntry !== undefined;
+  const scopedAdvisoryAgents = useMemo(() => {
+    if (!canConfigureScopedAdvisory) return EMPTY_AGENTS;
+    const editableAgentIdSet = editableAgentIds ? new Set(editableAgentIds) : null;
+    return agents.filter((agent) => (
+      isAgentStatusAssignableToWork(agent.status)
+      && (!editableAgentIdSet || editableAgentIdSet.has(agent.id))
+      && (access.mode === "specific"
+        ? access.agentIds.has(agent.id)
+        : getTrustPreset(agent.permissions) !== "low_trust_review" || install.agentIds.has(agent.id))
+    ));
+  }, [canConfigureScopedAdvisory, agents, editableAgentIds, access, install.agentIds]);
   const extraApprovalById = useMemo(
     () => formattedExtraApprovalsByCatalogId({
       connectionId, applicationId: connection?.applicationId, catalog: active,
@@ -1065,7 +1072,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
       }}
     />
   ) : undefined;
-  const scopedAdvisoryControls = scopedAdvisoryEntry && hasGitHubToolsets && canConfigureConnection ? (
+  const scopedAdvisoryControls = canConfigureScopedAdvisory ? (
     <GitHubAdvisoryActionControls
       entry={scopedAdvisoryEntry}
       connectionId={connectionId}

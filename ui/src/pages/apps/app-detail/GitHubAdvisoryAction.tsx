@@ -1,4 +1,4 @@
-import { useId, useState, type ReactNode } from "react";
+import { useId, useMemo, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { githubAdvisoryAccessSchema, type Agent, type GitHubAdvisoryAccess, type ToolCatalogEntry } from "@paperclipai/shared";
 import { describeError } from "@/api/errors";
@@ -18,6 +18,7 @@ import { ActionTestDialog } from "./ActionTestDialog";
 import { actionLabel } from "./action-permissions";
 
 const off: GitHubAdvisoryAccess = { mode: "off", agentId: null, repository: null };
+const AGENT_PAGE_SIZE = 12;
 type AdvisoryAccessDraft = {
   mode: GitHubAdvisoryAccess["mode"];
   agentId: string | null;
@@ -32,6 +33,81 @@ const permissionModes = [
 
 function permissionLabel(mode: GitHubAdvisoryAccess["mode"]) {
   return permissionModes.find((option) => option.value === mode)?.title ?? "Off";
+}
+
+function AdvisoryAgentPicker({
+  agents,
+  selectedAgent,
+  disabled,
+  onSelect,
+}: {
+  agents: readonly Agent[];
+  selectedAgent: Agent | undefined;
+  disabled: boolean;
+  onSelect: (agentId: string) => void;
+}) {
+  const [search, setSearch] = useState("");
+  const [requestedPage, setRequestedPage] = useState(0);
+  const normalizedSearch = search.trim().toLowerCase();
+  const searchableAgents = useMemo(() => agents.map((agent) => ({ agent, name: agent.name.toLowerCase() })), [agents]);
+  const matches = useMemo(() => normalizedSearch
+    ? searchableAgents.flatMap(({ agent, name }) => name.includes(normalizedSearch) ? [agent] : [])
+    : agents, [agents, normalizedSearch, searchableAgents]);
+  const lastPage = Math.max(0, Math.ceil(matches.length / AGENT_PAGE_SIZE) - 1);
+  const page = Math.min(requestedPage, lastPage);
+  const pageStart = page * AGENT_PAGE_SIZE;
+  const visibleAgents = matches.slice(pageStart, pageStart + AGENT_PAGE_SIZE);
+  if (!normalizedSearch && selectedAgent && !visibleAgents.some(({ id }) => id === selectedAgent.id)) {
+    visibleAgents.unshift(selectedAgent);
+  }
+  const options = visibleAgents.map((agent) => ({
+    value: agent.id,
+    title: agent.name,
+    description: getTrustPreset(agent.permissions) === "low_trust_review" ? "Low Trust" : undefined,
+    accessibleLabel: agent.name,
+  }));
+
+  return (
+    <>
+      {agents.length > AGENT_PAGE_SIZE || search ? (
+        <Input
+          type="search"
+          aria-label="Search agents"
+          placeholder="Search agents…"
+          value={search}
+          disabled={disabled}
+          onChange={(event) => {
+            setSearch(event.target.value);
+            setRequestedPage(0);
+          }}
+        />
+      ) : null}
+      {options.length > 0 ? (
+        <RadioCardGroup
+          key={`${page}:${normalizedSearch}`}
+          ariaLabel="Agent"
+          className="max-h-56 overflow-y-auto p-1"
+          options={options}
+          value={selectedAgent?.id ?? ""}
+          disabled={disabled}
+          onValueChange={onSelect}
+        />
+      ) : (
+        <p role="status" className="text-label text-muted-foreground">No agents match.</p>
+      )}
+      {lastPage > 0 ? (
+        <div className="flex items-center justify-between gap-2">
+          <Button type="button" size="sm" variant="ghost" aria-label="Previous agents" disabled={disabled || page === 0}
+            onClick={() => setRequestedPage(page - 1)}>Previous</Button>
+          <span aria-live="polite" className="text-xs text-muted-foreground">
+            {pageStart + 1}–{Math.min(pageStart + AGENT_PAGE_SIZE, matches.length)} of {matches.length}
+          </span>
+          <Button type="button" size="sm" variant="ghost" aria-label="Next agents" disabled={disabled || page === lastPage}
+            onClick={() => setRequestedPage(page + 1)}>Next</Button>
+        </div>
+      ) : null}
+    </>
+  );
 }
 
 export function GitHubAdvisoryActionReview({ entry, controls }: { entry: ToolCatalogEntry; controls: ReactNode }) {
@@ -78,7 +154,9 @@ export function GitHubAdvisoryActionControls({
   const [testOpen, setTestOpen] = useState(false);
   const grant = access.data?.grant;
   const assigned = grant && grant.mode !== "off" ? grant : null;
-  const assignedName = agents.find((agent) => agent.id === assigned?.agentId)?.name;
+  const agentsById = useMemo(() => new Map(agents.map((agent) => [agent.id, agent])), [agents]);
+  const assignedName = assigned ? agentsById.get(assigned.agentId)?.name : undefined;
+  const selectedAgent = draft?.agentId ? agentsById.get(draft.agentId) : undefined;
   const title = actionLabel(entry);
   const save = useMutation({
     mutationFn: (input: GitHubAdvisoryAccess) => toolsApi.saveGitHubAdvisoryAccess(connectionId, entry.id, input),
@@ -96,12 +174,6 @@ export function GitHubAdvisoryActionControls({
       setDraft(null);
     },
   });
-  const candidateAgents = agents.map((agent) => ({
-    value: agent.id,
-    title: agent.name,
-    description: getTrustPreset(agent.permissions) === "low_trust_review" ? "Low Trust" : undefined,
-    accessibleLabel: agent.name,
-  }));
   const parsedDraft = githubAdvisoryAccessSchema.safeParse(draft?.mode === "off" ? off : draft);
   const [owner, repo] = assigned?.repository?.split("/") ?? [];
 
@@ -147,16 +219,14 @@ export function GitHubAdvisoryActionControls({
                   <>
                     <section className="space-y-2">
                       <h3 className="text-label font-semibold">Agent</h3>
-                      {candidateAgents.length === 0 ? (
+                      {agents.length === 0 ? (
                         <p className="text-label text-muted-foreground">Assign the connection to an agent from Permissions first.</p>
                       ) : (
-                        <RadioCardGroup
-                          ariaLabel="Agent"
-                          className="max-h-56 overflow-y-auto p-1"
-                          options={candidateAgents}
-                          value={draft.agentId ?? ""}
+                        <AdvisoryAgentPicker
+                          agents={agents}
+                          selectedAgent={selectedAgent}
                           disabled={save.isPending}
-                          onValueChange={(agentId) => setDraft({ ...draft, agentId })}
+                          onSelect={(agentId) => setDraft({ ...draft, agentId })}
                         />
                       )}
                     </section>
@@ -183,9 +253,7 @@ export function GitHubAdvisoryActionControls({
                   <Button
                     type="button"
                     size="sm"
-                    disabled={save.isPending || !parsedDraft.success || (draft.mode !== "off" && (
-                      !candidateAgents.some((agent) => agent.value === draft.agentId)
-                    ))}
+                    disabled={save.isPending || !parsedDraft.success || (draft.mode !== "off" && !selectedAgent)}
                     onClick={() => { if (parsedDraft.success) save.mutate(parsedDraft.data); }}
                   >
                     {save.isPending ? "Saving…" : "Save access"}

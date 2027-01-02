@@ -177,7 +177,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
 
     return {
       connection: toConnection(published.updatedConnection),
-      catalog: published.updatedEntries,
+      catalog: [...published.updatedEntries, ...published.disabledGitHubEntries],
       discoveredCount: published.updatedEntries.length,
       quarantinedCount: published.quarantinedCount,
     };
@@ -486,7 +486,10 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
         actor,
       }, tx));
     }
-    return { updatedConnection, updatedEntries, quarantinedCount };
+    const disabledGitHubEntries = refreshOptions.githubToolsets
+      ? blockedGitHubEntries.map(entry => toCatalogEntry({ ...entry, status: "disabled", quarantineReason: null, quarantinedAt: null }))
+      : [];
+    return { updatedConnection, updatedEntries, quarantinedCount, disabledGitHubEntries };
   }
   return refreshCatalog;
 }

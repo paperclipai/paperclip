@@ -123,11 +123,15 @@ export function createToolCatalogReader(db: Db, options: { catalogCacheTtlMs?: n
       // Even failed discovery must not keep retired native tools visible.
       // Their database rows remain available to historical invocation records.
       return rows
-        .filter(row => !isHostedGitHubOrgAdvisoryAction(connection, row.toolName))
         .filter((row) => !nativeRest || (row.status !== "removed" && (
           nativeProvider ? nativeProvider.isToolName(row.toolName) : restConnector!.tools.some(tool => tool.name === row.toolName)
         )))
-        .map((row) => toCatalogEntryForConnection(row, connection));
+        .map((row) => toCatalogEntryForConnection(
+          isHostedGitHubOrgAdvisoryAction(connection, row.toolName)
+            ? { ...row, status: "disabled", quarantineReason: null, quarantinedAt: null }
+            : row,
+          connection,
+        ));
     }
   };
 }
