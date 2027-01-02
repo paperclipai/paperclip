@@ -5,7 +5,7 @@ import { responsibilitiesOffGuidance } from "../responsibilities-disabled.js";
 import { publicChatTaskUrl } from "../chat-task-url.js";
 import { slackChatAgentGuidance } from "../connectors/slack/agent-guidance.js";
 import type { ConversationConfirmationContext } from "../conversation-confirmation-context.js";
-import { TASK_QUESTION_GUIDANCE } from "../issue-question-context.js";
+import { TASK_QUESTION_GUIDANCE, TASK_QUESTION_GUIDANCE_POINTER } from "../issue-question-context.js";
 import { routineSuggestionAgentGuidance } from "@paperclipai/shared";
 import { GOALS_INTERVIEW_DIRECTIVE, ONBOARDING_CAPABILITIES_DIRECTIVE, ONBOARDING_CHAT_DIRECTIVE, ONBOARDING_CHAT_GREETING_DIRECTIVE } from "../onboarding-chat-prompt.js";
 
@@ -276,9 +276,10 @@ export function buildPaperclipTaskMarkdown(input: {
       );
     }
   } else if (issue) {
+    // Native runs do not load the paperclip skill, so they keep the full rule.
     lines.push("", "Task question guidance:", compactGrokChatOffer
       ? "Use current answers as context. Do not repeat answered questions, confuse a saved question with a current blocker, or treat clarification as approval. Read the full assignment before opening or acting on a question or confirmation card."
-      : TASK_QUESTION_GUIDANCE);
+      : input.nativeRunner ? TASK_QUESTION_GUIDANCE : TASK_QUESTION_GUIDANCE_POINTER);
     if (input.nativeRunner && !issue.conversationAgentId) {
       lines.push(
         "",

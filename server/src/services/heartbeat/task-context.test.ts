@@ -8,6 +8,7 @@ import * as workspacePreferencesModule from "../workspace-preferences.js";
 import * as executionContinuationModule from "../execution-continuation.js";
 import * as continuationSummaryModule from "../issue-continuation-summary.js";
 import * as taskPlanContextModule from "../task-plan-context.js";
+import * as connectionGuidanceModule from "./connection-guidance.js";
 import { prepareHeartbeatTaskContext } from "./task-context.js";
 import { ConfigurationIncompleteFailure } from "./run-preparation.js";
 import { REDACTED_EVENT_VALUE } from "../../redaction.js";
@@ -135,6 +136,9 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
         }),
       } as never);
     const getAncestors = vi.fn().mockResolvedValue([]);
+    const connectionCardSpy = vi
+      .spyOn(connectionGuidanceModule, "issueHasConnectionCard")
+      .mockResolvedValue(false);
 
     try {
       const context: Record<string, unknown> = {
@@ -170,7 +174,11 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
       expect(String((context.paperclipWakeComment as { body?: string } | undefined)?.body ?? "")).not.toContain(
         "sk-live-secret-token-1234",
       );
+      // The task text mentions a secret, so the wake keeps the connection block.
+      expect(connectionCardSpy).toHaveBeenCalledWith({}, issueContext.id);
+      expect(String(context.paperclipConnectionGuidance ?? "")).toContain("Connection tools:");
     } finally {
+      connectionCardSpy.mockRestore();
       wakeCommentsSpy.mockRestore();
       wakePayloadSpy.mockRestore();
       confirmationsSpy.mockRestore();
@@ -187,6 +195,7 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
     const issueContext = makeIssueContext({
       conversationAgentId: agentId,
       parentId,
+      description: "Rename the settings button",
     });
 
     const wakeCommentsSpy = vi
@@ -205,6 +214,14 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
       .spyOn(runSecretRedactionModule, "createRunSecretRedactionRegistry")
       .mockReturnValue({ redactionValuesForIssue: vi.fn().mockResolvedValue([]) } as never);
     const getAncestors = vi.fn().mockResolvedValue([]);
+    const connectionCardSpy = vi
+      .spyOn(connectionGuidanceModule, "issueHasConnectionCard")
+      .mockResolvedValue(false);
+    // A key left from an earlier wake must not survive an ordinary wake.
+    const context: Record<string, unknown> = {
+      issueId: issueContext.id,
+      paperclipConnectionGuidance: "stale",
+    };
 
     try {
       await prepareHeartbeatTaskContext({} as Db, {
@@ -213,7 +230,7 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
         task: {
           issueRef: issueContext as never,
           issueContext: issueContext as never,
-          context: { issueId: issueContext.id },
+          context,
           taskSession: null,
         },
         policy: {
@@ -228,7 +245,9 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
 
       expect(getAncestors).toHaveBeenCalledTimes(1);
       expect(getAncestors).toHaveBeenCalledWith(issueContext.id, { parentId });
+      expect(context).not.toHaveProperty("paperclipConnectionGuidance");
     } finally {
+      connectionCardSpy.mockRestore();
       wakeCommentsSpy.mockRestore();
       wakePayloadSpy.mockRestore();
       confirmationsSpy.mockRestore();
@@ -336,6 +355,9 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
     const redactionSpy = vi
       .spyOn(runSecretRedactionModule, "createRunSecretRedactionRegistry")
       .mockReturnValue({ redactionValuesForIssue: vi.fn().mockResolvedValue([]) } as never);
+    const connectionCardSpy = vi
+      .spyOn(connectionGuidanceModule, "issueHasConnectionCard")
+      .mockResolvedValue(false);
     try {
       const offContext: Record<string, unknown> = { issueId: issueContext.id };
       await prepareHeartbeatTaskContext({} as Db, {
@@ -410,6 +432,7 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
       wakePayloadSpy.mockRestore();
       continuationSpy.mockRestore();
       redactionSpy.mockRestore();
+      connectionCardSpy.mockRestore();
     }
   });
 });

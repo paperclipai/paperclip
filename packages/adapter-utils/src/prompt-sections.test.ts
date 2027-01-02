@@ -53,4 +53,19 @@ describe("task and event section ownership", () => {
     expect(sections.taskContextNote).toBe("");
     expect(sections.wakePrompt).toContain(context.paperclipWake.issue.description);
   });
+
+  it("carries the connection block on resumed wake turns, where adapters skip the prompt template", () => {
+    const context = createPromptContextFixture();
+    // A resumed session that started on ordinary work, then woke for a connection.
+    const resumed = selectSections(context, { resumedSession: true });
+    expect(resumed.wakePrompt).toContain("Connection tools:");
+    expect(resumed.wakePrompt.indexOf('"id":"comment-second"')).toBeLessThan(resumed.wakePrompt.indexOf("Connection tools:"));
+    // Fresh turns render the block through the prompt template instead.
+    expect(selectSections(context, { resumedSession: false }).wakePrompt).not.toContain("Connection tools:");
+    // An ordinary wake on the resumed session gets no block.
+    const { paperclipConnectionGuidance: _omitted, ...ordinary } = context;
+    expect(selectSections(ordinary, { resumedSession: true }).wakePrompt).not.toContain("Connection tools:");
+    // No wake prompt means the adapter renders the template, which carries the block.
+    expect(selectSections({ paperclipConnectionGuidance: context.paperclipConnectionGuidance }, { resumedSession: true }).wakePrompt).toBe("");
+  });
 });

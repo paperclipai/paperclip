@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
+import { CONNECTION_INTENT_AGENT_GUIDANCE, type ExecutionContinuationEnvelope } from "@paperclipai/shared";
 
 /** Credential-free semantic input shared by actual adapter-boundary tests. */
 export function createPromptContextFixture() {
@@ -38,6 +38,8 @@ export function createPromptContextFixture() {
     paperclipTaskMarkdownAssignment: `## Owned assignment\n\n${description}\n\nPlan revision: approved-revision-2`,
     paperclipTaskMarkdownAssignmentCompact: "## Compact assignment\n\nPlan revision: approved-revision-2",
     paperclipTaskCommunicationGuidance: "Explain the next step before starting work.",
+    // The server sets this on wakes that may need connection tools.
+    paperclipConnectionGuidance: CONNECTION_INTENT_AGENT_GUIDANCE,
     paperclipTurnContext: {
       version: 1,
       assignment: { owner: "task_markdown", description: { id: "issue-1", revision } },
