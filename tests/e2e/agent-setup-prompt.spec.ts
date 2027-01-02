@@ -4,19 +4,27 @@ test.use({
   viewport: { width: 390, height: 744 },
   isMobile: true,
   hasTouch: true,
-  reducedMotion: "reduce",
   serviceWorkers: "block",
 });
 
-test("a setup prompt keeps manual copy and retry in view on a phone", async ({ page, request }) => {
+test("a setup prompt keeps manual copy and retry reachable on a phone", async ({ page, request, browserName }) => {
+  test.skip(browserName !== "chromium", "Uses Chromium touch input");
   const response = await request.post("/api/companies", { data: { name: `Setup prompt ${Date.now()}` } });
   expect(response.ok()).toBe(true);
   const company = await response.json();
 
   try {
+    await page.emulateMedia({ reducedMotion: "reduce" });
     await page.addInitScript(() => {
+      let denied = true;
       Object.defineProperty(navigator, "clipboard", {
-        value: { writeText: async () => { throw new DOMException("Denied", "NotAllowedError"); } },
+        value: {
+          async writeText() {
+            if (!denied) return;
+            denied = false;
+            throw new DOMException("Denied", "NotAllowedError");
+          },
+        },
       });
       document.execCommand = () => false;
     });
@@ -44,12 +52,32 @@ test("a setup prompt keeps manual copy and retry in view on a phone", async ({ p
 
     await page.setViewportSize({ width: 320, height: 568 });
     await trigger.evaluate((button) => button.scrollIntoView({ block: "center" }));
-    await expect(dialog).toHaveCSS("overflow-y", /^(auto|scroll)$/);
-    await expect.poll(() => dialog.evaluate((panel) => {
-      panel.scrollTop = panel.scrollHeight;
-      return panel.scrollTop;
-    })).toBeGreaterThan(0);
+    await expect.poll(() => dialog.evaluate((panel) => panel.scrollHeight > panel.clientHeight)).toBe(true);
+    const { x, y } = await dialog.evaluate((panel) => {
+      const bounds = panel.getBoundingClientRect();
+      return { x: bounds.left + 8, y: bounds.bottom - 20 };
+    });
+    const session = await page.context().newCDPSession(page);
+    try {
+      await session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+      for (let step = 1; step <= 8; step++) {
+        await session.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: y - step * 16 }] });
+      }
+      await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    } finally {
+      await session.detach();
+    }
+    await expect.poll(() => dialog.evaluate((panel) => panel.scrollTop)).toBeGreaterThan(0);
     await expect(retry).toBeInViewport({ ratio: 1 });
+
+    const text = await prompt.inputValue();
+    await retry.tap();
+    const preview = dialog.locator("pre");
+    await expect(preview).toHaveText(text);
+    await page.setViewportSize({ width: 320, height: 400 });
+    await trigger.evaluate((button) => button.scrollIntoView({ block: "center" }));
+    await expect.poll(() => dialog.evaluate((panel) => panel.scrollHeight > panel.clientHeight)).toBe(true);
+    await expect.poll(() => preview.evaluate((element) => element.clientHeight)).toBeGreaterThanOrEqual(48);
     await page.keyboard.press("Escape");
     await expect(trigger).toBeFocused();
   } finally {
