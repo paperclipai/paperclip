@@ -1760,11 +1760,19 @@ function createSandboxEnvironmentDriver(
       return { state: "missing" as const, resolved: null };
     }
 
-    if (installed.plugin.status !== "ready") {
+    const recovering = installed.plugin.status !== "ready";
+    if (recovering) {
       const recovery = pluginWorkerManager?.requestActivationTimeoutRecovery?.(installed.plugin);
-      return recovery === "in_flight" || (input.operation === "acquire" && recovery === "cooldown")
-        ? { state: "worker_unavailable" as const, resolved: installed }
-        : { state: "not_ready" as const, resolved: installed };
+      if (recovery !== "in_flight") {
+        return input.operation === "acquire" && recovery === "cooldown"
+          ? { state: "worker_unavailable" as const, resolved: installed }
+          : { state: "not_ready" as const, resolved: installed };
+      }
+      // A fresh acquisition can use the same readiness wait as a worker
+      // starting at boot. Existing leases must keep their recorded provider.
+      if (input.operation !== "acquire" || input.pluginId) {
+        return { state: "worker_unavailable" as const, resolved: installed };
+      }
     }
 
     if (input.pluginId) {
@@ -1779,14 +1787,18 @@ function createSandboxEnvironmentDriver(
 
     const deadline = Date.now() + Math.max(0, pluginWorkerReadyTimeoutMs);
     while (Date.now() < deadline) {
-      const retried = await resolvePluginSandboxProviderDriverByKey({
-        db,
-        driverKey: input.provider,
-        workerManager: pluginWorkerManager,
-        requireRunning: true,
-      });
-      if (retried) {
-        return { state: "running" as const, resolved: retried };
+      // Poll recovery in memory. Check the current installation and worker
+      // together before dispatch, even if activation just succeeded.
+      if (!recovering || pluginWorkerManager.isRunning(installed.plugin.id)) {
+        const retried = await resolvePluginSandboxProviderDriverByKey({
+          db,
+          driverKey: input.provider,
+          workerManager: pluginWorkerManager,
+          requireRunning: true,
+        });
+        if (retried) {
+          return { state: "running" as const, resolved: retried };
+        }
       }
       await delay(Math.max(1, pluginWorkerReadyPollMs));
     }

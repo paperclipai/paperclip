@@ -202,6 +202,11 @@ authorize the replacement connection.
    the admitted assignment across calls. Honor Stop and revocation before
    late effects. Record exactly which remote actions can still be running.
 
+When a sandbox plugin is recovering from a startup timeout, a new lease
+request waits for the plugin to be ready and its worker to be running.
+It uses the normal worker startup window (five seconds by default).
+This wait does not spend an additional chat retry.
+
 If the sandbox plugin worker is unavailable before dispatch, Paperclip can
 retry setup for a single direct chat message to Dot, Muse or Claude Duet.
 The usual limit is two retries. Paperclip must confirm the original message
