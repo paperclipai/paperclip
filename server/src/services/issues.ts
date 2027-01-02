@@ -14133,8 +14133,9 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       // Check before the row lock. Under the lock, a changed assignee that
       // this request did not set is a conflict, because the check above ran
       // against the earlier assignee.
+      const effortOverrideSupplied = issueData.assigneeAdapterOverrides !== undefined;
       const effortOverrideCheckedAssigneeId =
-        issueData.assigneeAdapterOverrides !== undefined && nextAssigneeAgentId
+        effortOverrideSupplied && nextAssigneeAgentId
           ? nextAssigneeAgentId
           : null;
       if (effortOverrideCheckedAssigneeId) {
@@ -14243,7 +14244,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           .for("update")
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!receiptExisting) return null;
-        if (effortOverrideCheckedAssigneeId
+        if (effortOverrideSupplied
           && issueData.assigneeAgentId === undefined
           && receiptExisting.assigneeAgentId !== effortOverrideCheckedAssigneeId) {
           throw conflict("The task assignee changed while the effort override was checked. Read the task again and retry.", {
