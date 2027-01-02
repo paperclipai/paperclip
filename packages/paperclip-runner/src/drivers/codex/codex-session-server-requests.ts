@@ -310,7 +310,13 @@ async function handleServerRequestBody(
       prompt: runtimeRequestPrompt(requestKind, request.params),
       details: record(redactCodexValue(boundedCodexValue(request.params))),
       ...(input !== null ? { input } : {}),
-      origin: isAcpxCanonicalInputMethod(request.method) || request.method === "session/request_permission" ? {
+      origin: request.method === "session/request_permission"
+        && record(request.params.origin).adapter === "opencode-server"
+        && record(request.params.origin).provider === "opencode" ? {
+        adapter: "opencode-server",
+        provider: "opencode",
+        method: text(record(request.params.origin).method, "permission.asked"),
+      } : isAcpxCanonicalInputMethod(request.method) || request.method === "session/request_permission" ? {
         adapter: "acpx-runtime-sidecar",
         provider: text(record(request.params.origin).provider, "acpx"),
         method: request.method,

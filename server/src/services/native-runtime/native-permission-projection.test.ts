@@ -26,8 +26,21 @@ function permissionEvent(): PrpEvent {
 }
 
 describe("native permission projection", () => {
-  it.each(["acpx", "codex"])("admits %s permissions without a human-only question mutation", async (provider) => {
+  it.each(["acpx", "codex", "opencode"])("admits %s permissions without a human-only question mutation", async (provider) => {
     const event = permissionEvent();
+    if (provider === "opencode") {
+      Object.assign(event.payload.request as object, {
+        prompt: "OpenCode requests permission for bash.",
+        choices: [
+          { key: "accept", label: "Allow once" },
+          { key: "accept_for_session", label: "Allow for session" },
+          { key: "decline", label: "Deny" },
+          { key: "cancel", label: "Cancel" },
+        ],
+        details: { id: "permission-1", permission: "bash", patterns: ["git status"] },
+        origin: { adapter: "opencode-server", provider: "opencode", method: "permission.asked" },
+      });
+    }
     if (provider === "codex") {
       Object.assign(event.payload.request as object, {
         details: { threadId: "provider-thread", turnId: "provider-turn", itemId: "provider-item",
