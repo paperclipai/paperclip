@@ -1547,6 +1547,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   );
   const {
     data: liveRuns,
+    dataUpdatedAt: liveRunsUpdatedAt,
     isFetched: liveRunsFetched,
     isError: liveRunsError,
     refetch: refetchLiveRuns,
@@ -1562,6 +1563,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     !!executionRunId || issueStatus === "in_progress";
   const {
     data: activeRun = null,
+    dataUpdatedAt: activeRunUpdatedAt,
     isFetched: activeRunFetched,
     isError: activeRunError,
     refetch: refetchActiveRun,
@@ -1583,10 +1585,11 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       issueQueryRef,
     ),
   });
+  const fresherRunRead = activeRunUpdatedAt === liveRunsUpdatedAt ? undefined : activeRunUpdatedAt > liveRunsUpdatedAt ? "active" : "live";
   const reportedActiveRun = useMemo(
     () =>
-      resolveIssueActiveRun({ status: issueStatus, executionRunId }, activeRun, liveRuns),
-    [activeRun, executionRunId, issueStatus, liveRuns],
+      resolveIssueActiveRun({ status: issueStatus, executionRunId }, activeRun, liveRuns, fresherRunRead),
+    [activeRun, executionRunId, issueStatus, liveRuns, fresherRunRead],
   );
   const assigneeUsesPaperclipRunner = Boolean(
     issueAssigneeAgentId &&
@@ -1703,9 +1706,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const { activeRun: resolvedActiveRun, liveRuns: resolvedLiveRuns } = useMemo(
     () => {
       const cached = Array.isArray(alternateHistory) ? alternateHistory : knownRecentIssueRuns(alternateHistory);
-      return excludeSettledIssueRuns(reportedActiveRun, liveRuns, cached.length ? [...knownRecentRuns, ...cached] : knownRecentRuns);
+      return excludeSettledIssueRuns(reportedActiveRun, liveRuns, cached.length ? [...knownRecentRuns, ...cached] : knownRecentRuns, fresherRunRead);
     },
-    [reportedActiveRun, liveRuns, knownRecentRuns, alternateHistory],
+    [reportedActiveRun, liveRuns, knownRecentRuns, alternateHistory, fresherRunRead],
   );
   const loadedRecentRunIds = useMemo(
     () => new Set(knownRecentRuns.map((run) => run.runId)),

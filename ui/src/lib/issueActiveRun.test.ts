@@ -33,6 +33,36 @@ describe("issueActiveRun", () => {
     expect(resolveIssueActiveRun(makeIssue({ status: "done" }), initialRun, [refreshedRun])).toBeNull();
   });
 
+  it.each(["duet_assignment_unavailable", "duet_task_access", "duet_offer_expired"])(
+    "keeps %s over stale pickup and distinguishes a fresh read of the same offer", cause => {
+    const issue = makeIssue({ status: "in_progress" });
+    const at = "2026-12-01T03:29:00.000Z";
+    const offer = { id: "run-1", status: "running", execution: {
+      phase: "waiting_for_provider", lastConfirmedActivityAt: at, manualPickup: "claude_duet",
+    } } as LiveRunForIssue;
+    const lost = { ...offer, execution: {
+      phase: "waiting_for_provider", lastConfirmedActivityAt: at, cause,
+    } } as LiveRunForIssue;
+    expect(resolveIssueActiveRun(issue, lost, [offer])).toBe(lost);
+    expect(resolveIssueActiveRun(issue, offer, [lost])).toBe(lost);
+    expect(excludeSettledIssueRuns(lost, [offer], []).liveRuns[0]?.execution).toBe(lost.execution);
+    const restored = cause === "duet_offer_expired" ? lost : offer;
+    expect(resolveIssueActiveRun(issue, lost, [offer], "live")).toBe(restored);
+    expect(resolveIssueActiveRun(issue, offer, [lost], "active")).toBe(restored);
+    expect(excludeSettledIssueRuns(lost, [offer], [], "live").liveRuns[0]?.execution).toBe(restored.execution);
+    expect(excludeSettledIssueRuns(offer, [lost], [], "active").liveRuns[0]?.execution).toBe(restored.execution);
+    const queued = { ...offer, status: "queued", execution: { ...offer.execution!, phase: "queued" as const, lastConfirmedActivityAt: null } };
+    expect(resolveIssueActiveRun(issue, lost, [queued])).toBe(lost);
+    const active = { ...lost, startedAt: new Date(at) };
+    expect(excludeSettledIssueRuns(active, [queued], []).liveRuns[0]).toMatchObject({
+      status: "running", startedAt: at, execution: lost.execution,
+    });
+    const later = { ...offer, execution: { ...offer.execution!, lastConfirmedActivityAt: "2026-12-01T03:30:00.000Z" } };
+    expect(resolveIssueActiveRun(issue, lost, [later])).toBe(later);
+    const stopping = { ...lost, execution: { ...lost.execution!, cause: "duet_stopping" } };
+    expect(resolveIssueActiveRun(issue, lost, [stopping])).toBe(stopping);
+  });
+
   it("keeps a pending Muse Stop over a stale offer for the same run until settlement", () => {
     const issue = makeIssue({ status: "in_progress", executionRunId: "run-1" });
     const stopping = { id: "run-1", status: "running", execution: { cause: "muse_stopping", phase: "finishing" } } as ActiveRunForIssue;

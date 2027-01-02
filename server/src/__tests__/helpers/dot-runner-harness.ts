@@ -264,7 +264,7 @@ export async function offeredWork(f: Awaited<ReturnType<typeof fixture>>, includ
   return { run: run!, assignment: assignment! };
 }
 
-export async function offeredNativeReview(provider: "grok_bot" | "openai_dot", database = db) {
+export async function offeredNativeReview(provider: "grok_bot" | "openai_dot" | "claude_duet", database = db) {
   const f = await fixture({ provider }, database);
   const { db } = f;
   const companyId = f.company.id;
@@ -286,8 +286,12 @@ export async function offeredNativeReview(provider: "grok_bot" | "openai_dot", d
     payload: { version: 1, prompt: "Review the completed work.", target: { type: "custom", key: "native_completion_review", revisionId: decision!.id } } }).returning();
   const { run, assignment } = await offeredWork(f);
   const contextSnapshot = { issueId, nativeReviewInteractionId: interaction!.id, nativeReviewDecisionId: decision!.id };
+  if (provider === "claude_duet") {
+    await db.update(heartbeatRuns).set({ issueId }).where(eq(heartbeatRuns.id, run.id));
+    await f.broker.collectDuetWork(f.principal, run.id);
+  }
   await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId, nativeSessionId: assignment.normalizedSessionId,
-    driverKind: provider === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp", contextSnapshot }).where(eq(heartbeatRuns.id, run.id));
+    driverKind: `${provider}_mcp`, contextSnapshot }).where(eq(heartbeatRuns.id, run.id));
   await db.update(issues).set({ lastStatusDecisionId: decision!.id, executionRunId: run.id, checkoutRunId: source!.id }).where(eq(issues.id, issueId));
   await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId, issueId, phase: "observed", controllerGeneration: assignment.controllerGeneration, leaseExpiresAt: new Date(Date.now() + 60_000) });
   return { f, companyId, issueId, worker, interaction, run, assignment, contextSnapshot };

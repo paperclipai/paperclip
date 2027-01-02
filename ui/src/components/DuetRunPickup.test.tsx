@@ -92,6 +92,20 @@ describe("Duet pickup", () => {
     expect(link.textContent).toContain("claude.ai/duet");
   });
 
+  it("replaces the open prompt with run guidance when an offer loses ownership", async () => {
+    const offer = { ...run, status: "running", execution: { ...run.execution, phase: "waiting_for_provider" as const } };
+    act(() => root.render(<DuetRunPickup activeRun={offer} />));
+    await act(async () => button("Copy pickup prompt").click());
+    expect(document.querySelector('[aria-label="Setup prompt"]')).not.toBeNull();
+    const nextAction = "This assignment is no longer current. Wait for the run to end or use Stop.";
+    const lost = { ...offer, execution: { ...offer.execution, manualPickup: undefined, cause: "duet_assignment_unavailable", nextAction } };
+    act(() => root.render(<DuetRunPickup activeRun={lost} />));
+    expect(container.textContent).toContain(nextAction);
+    expect(button("Copy pickup prompt")).toBeUndefined();
+    expect(document.querySelector('[aria-label="Setup prompt"]')).toBeNull();
+    expect(container.querySelector("a")?.getAttribute("href")).toBe("/agents/leo/runs/queued-one");
+  });
+
   it("closes the open preview at the offer deadline without waiting for a refresh", async () => {
     vi.useFakeTimers();
     try {

@@ -7,6 +7,10 @@ import { nativeRunHasStopRequest } from "../../services/native-runtime/native-to
 import type { ExternalAdmissionTransaction } from "./admission.js";
 import { connectionActivity } from "./connection-activity.js";
 
+export function isTerminalOrStoppingNativePhase(phase: string | null) {
+  return phase === "terminal_failure" || phase === "turn_stopping" || phase === "turn_stopped";
+}
+
 // The run can still be running while a remote controller is processing Stop.
 export function assignmentStopRequested(result: typeof heartbeatRuns.$inferSelect.resultJson) {
   return Boolean(result?.startupCancellation || result?.cancellation) || nativeRunHasStopRequest(result);

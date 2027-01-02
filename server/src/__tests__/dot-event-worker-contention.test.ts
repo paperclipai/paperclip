@@ -70,7 +70,8 @@ async function offer(f: Awaited<ReturnType<typeof fixture>>) {
   };
 }
 
-it.each(["current", "stopped", "Stop requested", "lost checkout", "reassigned", "hidden", "expired", "turn_stopping"] as const)(
+it.each(["current", "checkout only", "execution only", "stopped", "Stop requested", "lost checkout", "reassigned",
+  "hidden", "expired", "turn_stopping"] as const)(
   "rechecks Dot work before retry after the first callback fails (%s)",
   async state => {
     const f = await fixture({}, db);
@@ -95,6 +96,12 @@ it.each(["current", "stopped", "Stop requested", "lost checkout", "reassigned", 
       expect(calls).toHaveLength(1);
 
       switch (state) {
+        case "checkout only":
+          await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, work.issueId));
+          break;
+        case "execution only":
+          await db.update(issues).set({ checkoutRunId: null }).where(eq(issues.id, work.issueId));
+          break;
         case "stopped":
           await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, work.runId));
           break;
@@ -119,10 +126,19 @@ it.each(["current", "stopped", "Stop requested", "lost checkout", "reassigned", 
           await db.update(heartbeatRuns).set({ nativePhase: "turn_stopping" }).where(eq(heartbeatRuns.id, work.runId));
           break;
       }
+      const stillOwned = state === "current" || state === "checkout only" || state === "execution only";
+      if (stillOwned || state === "lost checkout" || state === "reassigned") {
+        const [assignment] = await db.select({ id: dotRunnerAssignments.id }).from(dotRunnerAssignments)
+          .where(eq(dotRunnerAssignments.runId, work.runId));
+        const read = f.broker.read(f.principal, assignment!.id);
+        if (stillOwned) await expect(read).resolves.toMatchObject({ assignmentId: assignment!.id });
+        else await expect(read).rejects.toThrow("no longer owns this task");
+      }
+
       now += 2_000;
       await worker.tick();
 
-      if (state === "current") {
+      if (stillOwned) {
         expect(calls).toEqual([calls[0], calls[0]]);
         expect(await work.deliveries()).toEqual([{ attempts: 2, outcome: "delivered_waiting_for_pickup" }]);
       } else {

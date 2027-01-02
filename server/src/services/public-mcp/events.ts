@@ -5,7 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, asc, count, getTableColumns, inArray, eq, gt, gte, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { companies, activityLog, issueComments, heartbeatRuns, dotMailboxItems, dotAgentBindings, dotRunnerAssignments, mcpEventAdmissions as admissions, mcpEventDeliveries as deliveries, mcpEventSubscriptions as subscriptions, mcpOauthGrants, type Db } from "@paperclipai/db";
-import { dotRunnerBroker } from "../../modules/external-agents/index.js";
+import { dotRunnerBroker, readDotCallbackWork } from "../../modules/external-agents/index.js";
 import { beforePendingChatResetCondition } from "../current-chat-message.js";
 import { ISSUE_STATUSES } from "@paperclipai/shared";
 import { createLocalEncryptedCipher, localEncryptedProvider } from "../../secrets/local-encrypted-provider.js";
@@ -16,7 +16,6 @@ import type { DeadlineReconciliationSnapshot } from "../deadline-reconciliation.
 import { type ApiDispatch } from "./capabilities.js";
 import { PublicMcpDisabledError, type McpPrincipal, type PublicMcpOAuth } from "./oauth.js";
 import { boundedJson, callbackUrl, eventFetch, McpEventError, postEvent, signingKey, verifyCallback, type EventFetch } from "./event-webhooks.js";
-import { readDotCallbackWork } from "./dot-callback-work.js";
 import { waitingForDotPickup } from "./idle-event-schedule.js";
 import { dotCallbackTracingEnabled, traceDotCallback, type DotCallbackTrace } from "./dot-callback-timing.js";
 

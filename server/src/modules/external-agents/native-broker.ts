@@ -1,7 +1,7 @@
 import { externalChatRetryIsCurrent, EXTERNAL_CHAT_RETRY_CHANGED } from "./chat-preparation-retry.js";
 import { collectedDuetRuns } from "./duet-pickup.js";
 import { duetCanReadRun } from "./duet-authority.js";
-import { assignmentStopFieldsSql, assignmentStopRequested } from "./dot-assignment-fencing.js";
+import { assignmentStopFieldsSql, assignmentStopRequested, isTerminalOrStoppingNativePhase } from "./dot-assignment-fencing.js";
 import { observeDuetReceipt } from "./duet-receipt-access.js";
 import { publishLiveEvent } from "../../services/live-events.js";
 import { createReceiptSignals } from "./receipt-signals.js";
@@ -155,7 +155,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     );
     const requireCurrentRun = <T extends Pick<typeof heartbeatRuns.$inferSelect, "nativeSessionId" | "nativePhase">>(run: T | undefined): T => {
       if (!run || run.nativeSessionId !== a.normalizedSessionId ||
-          ["terminal_failure", "turn_stopping", "turn_stopped"].includes(run.nativePhase ?? "")) {
+          isTerminalOrStoppingNativePhase(run.nativePhase)) {
         throw forbidden("Native controller no longer owns this exact assignment.");
       }
       return run;

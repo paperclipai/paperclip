@@ -3145,6 +3145,26 @@ describe("durable Dot Runner integration", () => {
     await f.events.unsubscribe(principal, f.subscription); await f.events.stop();
   }, 30000);
 
+  it("keeps Duet pickup scoped to the admitted reviewer while the worker owns checkout", async () => {
+    const { f, companyId, issueId, interaction, run, assignment } = await offeredNativeReview("claude_duet");
+    try {
+      const project = async () => (await executionProjectionsForRuns(db, companyId, [run.id])).get(run.id);
+      const pickup = () => f.broker.collectDuetWork(f.principal, run.id);
+      const current = { runId: run.id, assignment: { id: assignment.id, status: "offered" } };
+      expect(await pickup()).toMatchObject(current);
+      expect(await project()).toMatchObject({ manualPickup: "claude_duet" });
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+      expect(await project()).toMatchObject({ cause: "duet_assignment_unavailable" });
+      await expect(pickup()).rejects.toMatchObject({ code: "access_denied" });
+      await db.update(issueThreadInteractions).set({ status: "accepted", resolvedByAgentId: f.agent.id, resolvedByRunId: run.id })
+        .where(eq(issueThreadInteractions.id, interaction!.id));
+      expect(await pickup()).toMatchObject(current);
+      expect(await project()).toMatchObject({ manualPickup: "claude_duet" });
+    } finally {
+      await f.events.stop();
+    }
+  }, 30_000);
+
   it("shows a Grok reviewer reconnecting only while it still holds the review", async () => {
     const { f, companyId, issueId, interaction, run, assignment, contextSnapshot } = await offeredNativeReview("grok_bot");
     try {
@@ -3210,7 +3230,7 @@ describe("durable Dot Runner integration", () => {
     await f.events.unsubscribe(f.principal, f.subscription); await f.events.stop();
   }, 30000);
 
-  it.each(["openai_dot", "claude_duet"] as const)("refreshes chat once per committed %s offer and acceptance", async provider => {
+  async function prepareOffer(provider: "openai_dot" | "claude_duet") {
     const f = await fixture({ provider });
     const companyId = f.company.id, agentId = f.agent.id;
     const [task] = await db.insert(issues).values({
@@ -3230,6 +3250,71 @@ describe("durable Dot Runner integration", () => {
     const binding = { ...f.snapshot, runId, normalizedSessionId, turnId: randomUUID(), assignmentRevision: 1 };
     const offer = { sourceEventId: randomUUID(), payload: { binding, tools: [],
       acceptByUnixMs: Date.now() + 60_000, expiresAtUnixMs: Date.now() + 120_000 } };
+    return { f, companyId, agentId, issueId, runId, port, binding, offer };
+  }
+
+  it.each(["checkout loss", "turn_stopping", "terminal_failure", "session replacement", "controller replacement"] as const)(
+    "withdraws Duet pickup after %s with an active lease", async change => {
+    const { f, companyId, agentId, issueId, runId, port, offer } = await prepareOffer("claude_duet");
+    try {
+      const tools = createDotRunnerMcpTools(db);
+      const pickup = () => tools.callTool(f.principal, "paperclip_duet_pick_up", { runId });
+      const capabilities = () => tools.callTool(f.principal, "paperclip_duet_capabilities", {});
+      const project = async () => (await executionProjectionsForRuns(db, companyId, [runId])).get(runId);
+      expect(await pickup()).toMatchObject({ result: { runId, status: "running", assignment: null } });
+      await port.dispatch(offer);
+      const [assignment] = await db.select({ id: dotRunnerAssignments.id }).from(dotRunnerAssignments)
+        .where(eq(dotRunnerAssignments.runId, runId));
+      const assignmentId = assignment!.id;
+      const offered = { id: assignmentId, status: "offered" };
+      expect(await pickup()).toMatchObject({ result: { runId, assignment: offered } });
+      expect(await capabilities()).toMatchObject({ result: { ready: true, assignment: { ...offered, runId } } });
+      expect(await project()).toMatchObject({ manualPickup: "claude_duet" });
+      if (change === "checkout loss") {
+        await db.update(issues).set({ checkoutRunId: null, executionRunId: null }).where(eq(issues.id, issueId));
+      } else if (change === "session replacement") {
+        await db.update(heartbeatRuns).set({ nativeSessionId: randomUUID() }).where(eq(heartbeatRuns.id, runId));
+      } else if (change === "controller replacement") {
+        await db.update(nativeRunFinalizations).set({ controllerGeneration: 2 }).where(eq(nativeRunFinalizations.runId, runId));
+      } else {
+        await db.update(heartbeatRuns).set({ nativePhase: change }).where(eq(heartbeatRuns.id, runId));
+      }
+      expect(await f.broker.tasks(f.principal)).toContainEqual(expect.objectContaining({ id: issueId }));
+      await expect(f.broker.read(f.principal, assignmentId)).rejects.toThrow("execution authority");
+      await expect(f.broker.operation(f.principal, assignmentId, randomUUID(), "accept", {})).rejects.toThrow("execution authority");
+      const projection = await project();
+      expect(projection?.manualPickup).toBeUndefined();
+      expect(projection?.manualPickupExpiresAt).toBeUndefined();
+      expect(projection).toMatchObject(change === "turn_stopping"
+        ? { phase: "finishing", cause: "duet_stopping", canStop: false }
+        : { phase: "waiting_for_provider", cause: "duet_assignment_unavailable", canStop: true });
+      expect(await capabilities()).toMatchObject({ result: { ready: false, assignment: null } });
+      await expect(pickup()).rejects.toMatchObject({ code: "access_denied" });
+      expect(await f.broker.canStartNewWork(companyId, agentId, f.snapshot.bindingId, "claude_duet")).toBe(false);
+      if (change === "turn_stopping") {
+        await db.update(dotRunnerAssignments).set({ status: "fenced" }).where(eq(dotRunnerAssignments.id, assignmentId));
+        await expect(pickup()).rejects.toMatchObject({ code: "access_denied" });
+      } else if (change === "checkout loss") {
+        await db.update(issues).set({ checkoutRunId: runId }).where(eq(issues.id, issueId));
+        expect(await pickup()).toMatchObject({ result: { runId, assignment: offered } });
+        expect(await project()).toMatchObject({ manualPickup: "claude_duet" });
+      } else if (change === "controller replacement") {
+        await db.update(nativeRunFinalizations).set({ recoveryState: "awaiting_runner_reattach",
+          recoveryHistory: [{ disposition: "reattach_remote_runner", at: new Date().toISOString() }],
+        }).where(eq(nativeRunFinalizations.runId, runId));
+        expect(await project()).toMatchObject({ phase: "reconnecting" });
+        expect(await pickup()).toMatchObject({ result: { runId, status: "running", assignment: null } });
+        expect(await capabilities()).toMatchObject({ result: { assignment: { id: assignmentId, runId } } });
+        expect(await tools.callTool(f.principal, "paperclip_duet_read", { assignmentId }))
+          .toMatchObject({ result: { status: "pending", phase: "reconnecting" } });
+      }
+    } finally {
+      await f.events.stop();
+    }
+  }, 30_000);
+
+  it.each(["openai_dot", "claude_duet"] as const)("refreshes chat once per committed %s offer and acceptance", async provider => {
+    const { f, companyId, agentId, issueId, runId, port, binding, offer } = await prepareOffer(provider);
     const updates: Array<Promise<string | undefined>> = [];
     const unsubscribe = subscribeCompanyLiveEvents(companyId, event => {
       if (event.type !== "heartbeat.run.progress" || event.payload.executionProjectionChanged !== true) return;
@@ -4376,6 +4461,7 @@ describe("durable Dot Runner integration", () => {
       await startExternalChatAssignment("claude_duet", "Return a synthetic progress note.", "task", undefined, false, true, 25_000);
     try {
       expect(await f.broker.read(f.principal, assignmentId)).toMatchObject({ text: expect.stringContaining("synthetic") });
+      expect(await f.broker.capabilities(f.principal)).toMatchObject({ ready: true, assignment: { id: assignmentId, status: "accepted" } });
       if (change === "Stop requested") {
         // Stop has durably fenced execution, but its controller is still draining.
         const run = await heartbeat.getRun(assignment.runId);
@@ -4392,6 +4478,7 @@ describe("durable Dot Runner integration", () => {
         expect(await f.broker.tasks(f.principal)).toEqual([]);
       }
       await expect(f.broker.read(f.principal, assignmentId)).rejects.toThrow();
+      expect(await f.broker.capabilities(f.principal)).toMatchObject({ ready: false, assignment: null });
       await expect(f.broker.collectDuetWork(f.principal, assignment.runId)).rejects.toThrow();
       const requestId = randomUUID();
       const late = await call.send("paperclip_duet_progress", { assignmentId, requestId, text: "Late update" });
