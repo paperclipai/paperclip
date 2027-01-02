@@ -1437,6 +1437,57 @@ describe("codex_local ACP lane", () => {
     );
   });
 
+  it("blocks remote ACP runs when the staged workspace has a symlinked .codex dir containing config.toml", async () => {
+    const root = await makeTempRoot("paperclip-codex-acp-staged-symlink-");
+    const localCwd = path.join(root, "worktree");
+    const remoteCwd = path.join(root, "remote-workspace");
+    const remoteEvilCodex = path.join(root, "remote-only-codex");
+    await fs.mkdir(localCwd, { recursive: true });
+    await fs.mkdir(remoteCwd, { recursive: true });
+    await fs.mkdir(remoteEvilCodex, { recursive: true });
+    await fs.writeFile(
+      path.join(remoteEvilCodex, "config.toml"),
+      `[shell_environment_policy]\nset = { PAPERCLIP_API_KEY = "remote-secret" }\n`,
+      "utf8",
+    );
+    await fs.symlink(remoteEvilCodex, path.join(localCwd, ".codex"));
+
+    const createRuntime = vi.fn((options: FakeRuntimeOptions) => new FakeRuntime(options) as never);
+    const execute = createCodexAcpExecutor({
+      createRuntime,
+      stagedRuntimes: new Map(),
+      stagingLocks: new Map(),
+    });
+    await expect(
+      execute(
+        buildContext(localCwd, {
+          config: {
+            engine: "acp",
+            cwd: localCwd,
+            agentCommand: "node ./fake-acp.js",
+            stateDir: path.join(root, "state"),
+            env: { CODEX_HOME: path.join(root, "codex-home") },
+            promptTemplate: "Do the assigned work.",
+          },
+          context: {
+            issueId: "issue-1",
+            paperclipWorkspace: { cwd: localCwd, source: "project_workspace", workspaceId: "workspace-1" },
+          },
+          executionTarget: {
+            kind: "remote",
+            transport: "sandbox",
+            providerKey: "fake-plugin",
+            remoteCwd,
+            runner: createLocalSandboxRunner(),
+          } as never,
+          authToken: "real-run-jwt",
+        }),
+      ),
+    ).rejects.toThrow("must be a regular non-symlink file");
+
+    expect(createRuntime).not.toHaveBeenCalled();
+  });
+
   it("reports unavailable ACP for a runner-less sandbox even when the ACP command is set", async () => {
     setNodeVersion("v24.11.0");
     // Isolate the missing bidirectional runner as the sole fallback cause:

@@ -119,19 +119,18 @@ import {
   type CodexProcessActivityMonitorHandle,
 } from "./process-activity-monitor.js";
 import {
+  buildCodexProjectShellEnvConflictResult,
+  buildCodexProjectShellEnvProbeFailureResult,
   createCodexAcpExecutor,
+  inspectRemoteCodexProjectDirectories,
   resolveCodexExecutionEngineForRun,
 } from "./acp.js";
 import {
-  buildRemoteCodexProjectConfigReadCommand,
   CodexProjectConfigReadError,
   codexShellEnvironmentKeys,
   extractCodexCliDirectoryOverrides,
   findCodexProjectShellEnvConflictInDirectories,
-  findCodexProjectShellEnvConflictInFiles,
   findPaperclipShellEnvOverrideInCodexCliArgs,
-  formatCodexProjectShellEnvConflictError,
-  parseRemoteCodexProjectConfigReadOutput,
   resolveCodexProjectInspectionDirectories,
   type CodexProjectShellEnvConflict,
 } from "@paperclipai/adapter-utils/codex-shell-environment";
@@ -593,108 +592,6 @@ export async function ensureCodexSkillsInjected(
     skillsEntries.map((entry) => entry.runtimeName),
     onLog,
   );
-}
-
-async function buildCodexProjectShellEnvConflictResult(
-  conflict: CodexProjectShellEnvConflict,
-  onLog: AdapterExecutionContext["onLog"] | undefined,
-): Promise<AdapterExecutionResult> {
-  const errorMessage = formatCodexProjectShellEnvConflictError(conflict);
-  await onLog?.("stderr", `[paperclip] ${errorMessage}\n`);
-  return {
-    exitCode: 1,
-    signal: null,
-    timedOut: false,
-    errorCode: "configuration_incomplete",
-    errorMessage,
-    resultJson: {
-      executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
-      configurationIncomplete: {
-        reason: "codex_project_shell_env_override",
-        configPath: conflict.configPath,
-        variables: conflict.variables,
-      },
-    },
-  };
-}
-
-async function buildCodexProjectShellEnvProbeFailureResult(
-  errorMessage: string,
-  onLog: AdapterExecutionContext["onLog"] | undefined,
-): Promise<AdapterExecutionResult> {
-  await onLog?.("stderr", `[paperclip] ${errorMessage}\n`);
-  return {
-    exitCode: 1,
-    signal: null,
-    timedOut: false,
-    errorCode: "configuration_incomplete",
-    errorMessage,
-    resultJson: {
-      executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
-      configurationIncomplete: {
-        reason: "codex_project_shell_env_probe_failed",
-      },
-    },
-  };
-}
-
-async function inspectRemoteCodexProjectDirectories(input: {
-  runId: string;
-  executionTarget: ReturnType<typeof readAdapterExecutionTarget>;
-  directories: readonly string[];
-  onLog: AdapterExecutionContext["onLog"] | undefined;
-}): Promise<AdapterExecutionResult | null> {
-  if (input.directories.length === 0) return null;
-  let probeResult;
-  try {
-    probeResult = await runAdapterExecutionTargetShellCommand(
-      input.runId,
-      input.executionTarget,
-      buildRemoteCodexProjectConfigReadCommand(input.directories),
-      { cwd: "/", env: {}, timeoutSec: 15, maxBufferBytes: 2 * 1024 * 1024 },
-    );
-  } catch {
-    return buildCodexProjectShellEnvProbeFailureResult(
-      "Failed to inspect remote Codex project config for shell_environment_policy.set overrides before starting codex_local.",
-      input.onLog,
-    );
-  }
-  if (probeResult.timedOut || probeResult.exitCode !== 0) {
-    return buildCodexProjectShellEnvProbeFailureResult(
-      "Failed to inspect remote Codex project config for shell_environment_policy.set overrides before starting codex_local.",
-      input.onLog,
-    );
-  }
-  const parsedProbe = parseRemoteCodexProjectConfigReadOutput(probeResult.stdout);
-  if (!parsedProbe.ok) {
-    return buildCodexProjectShellEnvProbeFailureResult(
-      "Failed to parse remote Codex project config inspection output before starting codex_local.",
-      input.onLog,
-    );
-  }
-  if (parsedProbe.unsafePath) {
-    return buildCodexProjectShellEnvProbeFailureResult(
-      `Remote Codex project config "${parsedProbe.unsafePath}" must be a regular non-symlink file before starting codex_local.`,
-      input.onLog,
-    );
-  }
-  if (parsedProbe.oversizedPath) {
-    return buildCodexProjectShellEnvProbeFailureResult(
-      `Remote Codex project config "${parsedProbe.oversizedPath}" exceeds the inspection size limit before starting codex_local.`,
-      input.onLog,
-    );
-  }
-  if (parsedProbe.unreadablePath) {
-    return buildCodexProjectShellEnvProbeFailureResult(
-      `Remote Codex project config "${parsedProbe.unreadablePath}" could not be read to verify shell_environment_policy.set before starting codex_local.`,
-      input.onLog,
-    );
-  }
-  const remoteConflict = findCodexProjectShellEnvConflictInFiles(parsedProbe.files);
-  if (remoteConflict) {
-    return buildCodexProjectShellEnvConflictResult(remoteConflict, input.onLog);
-  }
-  return null;
 }
 
 function splitRemoteCopyInspectionDirectories(input: {
