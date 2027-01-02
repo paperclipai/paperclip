@@ -169,11 +169,23 @@ export async function captureTaskChat(input: {
     catch { complete = false; evidence.missing.push("interactions"); }
     try {
       const thread = projectTaskChatThread(issue, comments, interactions, names);
+      const runs: TaskChatRun[] = [];
       try {
-        const runs = await get<TaskChatRun[]>(`/api/issues/${issue.id}/runs`);
-        rows(runs);
+        const seenRuns = new Set<string>();
+        for (let page = 0, before = ""; ; page++) {
+          if (page === 100) throw new Error("Run capture exceeded page bound");
+          const batch = await get<TaskChatRun[]>(`/api/issues/${issue.id}/runs?limit=100${before ? `&before=${encodeURIComponent(before)}` : ""}`);
+          rows(batch);
+          if (batch.length > 100) throw new Error("Oversized run page");
+          for (const run of batch) {
+            if (!text(run.runId) || seenRuns.has(run.runId)) throw new Error("Repeated run page");
+            seenRuns.add(run.runId); runs.push(run); before = run.runId;
+          }
+          if (batch.length < 100) break;
+        }
+      } catch { complete = false; evidence.missing.push("progress"); }
+      try {
         for (const run of runs.filter(run => run.runtimeMode === "native")) {
-          if (!text(run.runId)) throw new Error("Native task run has no runId");
           const events = await collectRunEvents((afterSeq, limit) => get(`/api/heartbeat-runs/${encodeURIComponent(run.runId)}/events?afterSeq=${afterSeq}&limit=${limit}`));
           thread.messages.push(...taskChatProgress(run.runId, events, names.get(run.agentId) ?? "Agent"));
         }

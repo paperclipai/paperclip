@@ -12,6 +12,7 @@ import {
   recentIssueActivityQueryKey,
 } from "@/lib/issue-chat-history-queries";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "@/lib/issueChatBootstrapCache";
+import { firstHistoryPagePublisher } from "@/lib/issue-history-query";
 import { queryKeys } from "@/lib/queryKeys";
 
 export const ISSUE_ACTIVITY_STALE_TIME_MS = 30_000;
@@ -87,16 +88,13 @@ export async function fetchIssueActivity(
     }
   }
 
+  const publishFirstPage = firstHistoryPagePublisher<ActivityEvent>(queryClient, key);
   const requestOptions = options?.signal ? { signal: options.signal } : undefined;
   return fetchWithAliasInFlightDedupe(
     queryClient,
     getInFlightIssueActivityMap(queryClient),
     issueRef,
-    async () => {
-      return requestOptions
-        ? await activityApi.forIssue(issueRef, requestOptions)
-        : await activityApi.forIssue(issueRef);
-    },
+    () => activityApi.forIssue(issueRef, requestOptions, publishFirstPage),
     {
       signal: options?.signal,
       extraAliases: options?.extraAliases,

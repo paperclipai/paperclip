@@ -127,6 +127,24 @@ export async function queryActivityInputFactsForIssues(
   return result;
 }
 
+export function issueActivityBeforeCondition(companyPredicate: SQL, issueId: string, beforeActivityId: string) {
+  const cursorSource = sql`
+    from ${activityLog}
+    where ${activityLog.id} = ${beforeActivityId}::uuid
+      and ${companyPredicate}
+      and (
+        (${activityLog.entityType} = 'issue' and ${activityLog.entityId} = ${issueId})
+        or (
+          ${activityLog.entityType} in ('project', 'company_skill', 'record', 'routine')
+          and ${activityLog.details} ->> 'sourceIssueId' = ${issueId}
+        )
+      )`;
+  return sql`(${activityLog.createdAt}, ${activityLog.id}) < (
+    (select ${activityLog.createdAt} ${cursorSource}),
+    (select ${activityLog.id} ${cursorSource})
+  )`;
+}
+
 function sourceIssueActivityTypeAndActionSql() {
   return sql`entity_type in ('project', 'company_skill', 'record', 'routine')
     and (

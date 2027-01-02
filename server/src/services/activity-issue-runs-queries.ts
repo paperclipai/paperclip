@@ -21,6 +21,28 @@ function activityIssueConversationPredicateSql(isConversationExpr: SQL, issueIdT
   )`;
 }
 
+function beforeRunFilterSql(companyId: string, issueId: string, beforeRunId: string) {
+  const cursorSource = sql`
+    from ${heartbeatRuns} cursor_run
+    where cursor_run.id = ${beforeRunId}::uuid
+      and cursor_run.company_id = ${companyId}::uuid
+      and (
+        cursor_run.issue_id = ${issueId}::uuid
+        or exists (
+          select 1
+          from ${activityLog} cursor_activity
+          where cursor_activity.company_id = ${companyId}::uuid
+            and cursor_activity.run_id = cursor_run.id
+            and cursor_activity.entity_type = 'issue'
+            and cursor_activity.entity_id = ${issueId}::text
+        )
+      )`;
+  return sql` and (hr2.created_at, hr2.id) < (
+    (select cursor_run.created_at ${cursorSource}),
+    (select cursor_run.id ${cursorSource})
+  )`;
+}
+
 function buildMatchedRunsUnionSql(input: {
   companyId: string;
   issueIdUuidExpr: SQL;
@@ -29,6 +51,7 @@ function buildMatchedRunsUnionSql(input: {
   limitPerIssue?: number;
   limitClause: SQL;
   selectedFilter: SQL;
+  beforeFilter: SQL;
   hasSelectedRunIds: boolean;
 }) {
   const {
@@ -39,6 +62,7 @@ function buildMatchedRunsUnionSql(input: {
     limitPerIssue,
     limitClause,
     selectedFilter,
+    beforeFilter,
     hasSelectedRunIds,
   } = input;
   const directConversationPredicate = directIssueConversationPredicateSql(isConversationExpr, issueIdTextExpr);
@@ -49,7 +73,7 @@ function buildMatchedRunsUnionSql(input: {
       from ${heartbeatRuns} hr2
       inner join ${agents} ag2
         on ag2.id = hr2.agent_id and coalesce(ag2.company_id, ag2.company_id) = hr2.company_id
-      where coalesce(hr2.company_id, hr2.company_id) = ${companyId}::uuid${selectedFilter}
+      where coalesce(hr2.company_id, hr2.company_id) = ${companyId}::uuid${selectedFilter}${beforeFilter}
         and (
           (
             hr2.issue_id = ${issueIdUuidExpr}
@@ -94,7 +118,7 @@ function buildMatchedRunsUnionSql(input: {
         where hr2.company_id = ${companyId}::uuid
           and hr2.issue_id = ${issueIdUuidExpr}
           and coalesce(hr2.agent_id, hr2.agent_id) = any((select agent_ids from company_agents)::uuid[])
-          and ${directConversationPredicate}
+          and ${directConversationPredicate}${beforeFilter}
         order by hr2.created_at desc, hr2.id desc
         limit ${limitLiteral}
       ),
@@ -138,7 +162,7 @@ function buildMatchedRunsUnionSql(input: {
           and case
             when hr2.issue_id is distinct from ${issueIdUuidExpr} then ${activityConversationPredicate}
             else false
-          end
+          end${beforeFilter}
         offset 0
       ),
       early_top_runs as (
@@ -236,7 +260,7 @@ function buildMatchedRunsUnionSql(input: {
                 and case
                   when hr2.issue_id is distinct from ${issueIdUuidExpr} then ${activityConversationPredicate}
                   else false
-                end
+                end${beforeFilter}
               offset 0
             ) pqr
           ) page_qual
@@ -307,7 +331,7 @@ function buildMatchedRunsUnionSql(input: {
                 and case
                   when hr2.issue_id is distinct from ${issueIdUuidExpr} then ${activityConversationPredicate}
                   else false
-                end
+                end${beforeFilter}
               offset 0
             ) fb_hr
           ) combined_fallback
@@ -330,7 +354,7 @@ function buildMatchedRunsUnionSql(input: {
     from ${heartbeatRuns} hr2
     where hr2.company_id = ${companyId}::uuid
       and hr2.issue_id = ${issueIdUuidExpr}
-      and ${directConversationPredicate}
+      and ${directConversationPredicate}${beforeFilter}
     union
     select hr2.id as run_id
     from (
@@ -351,7 +375,7 @@ function buildMatchedRunsUnionSql(input: {
     where case
       when hr2.issue_id is distinct from ${issueIdUuidExpr} then ${activityConversationPredicate}
       else false
-    end
+    end${beforeFilter}
   `;
 }
 
@@ -387,6 +411,7 @@ export function buildMatchedRunsForIssuesSubquery(input: {
   limitPerIssue?: number;
   conversationIssueIds?: ReadonlySet<string>;
   selectedRunIds?: readonly string[];
+  beforeRunId?: string;
 }) {
   const { companyId, validIssueIds, conversationIssueIds } = input;
   const uniqueSelectedRunIds = input.selectedRunIds ? [...new Set(input.selectedRunIds)] : undefined;
@@ -400,8 +425,11 @@ export function buildMatchedRunsForIssuesSubquery(input: {
       ? sql` and hr2.id = any(${sql.param(uniqueSelectedRunIds!)}::uuid[])`
       : sql``;
 
+  if (input.beforeRunId && validIssueIds.length !== 1) throw new Error("beforeRunId requires exactly one issue");
+
   if (validIssueIds.length === 1) {
     const singleIssueId = validIssueIds[0]!;
+    const beforeFilter = input.beforeRunId ? beforeRunFilterSql(companyId, singleIssueId, input.beforeRunId) : sql``;
     const isConversationExpr = conversationIssueIds
       ? conversationIssueIds.has(singleIssueId)
         ? sql`true`
@@ -423,6 +451,7 @@ export function buildMatchedRunsForIssuesSubquery(input: {
         limitPerIssue: input.limitPerIssue,
         limitClause,
         selectedFilter,
+        beforeFilter,
         hasSelectedRunIds,
       })}) single_runs
     ) as matched_runs`;
@@ -459,6 +488,7 @@ export function buildMatchedRunsForIssuesSubquery(input: {
       limitPerIssue: input.limitPerIssue,
       limitClause,
       selectedFilter,
+      beforeFilter: sql``,
       hasSelectedRunIds,
     })}) top_runs
   ) as matched_runs`;

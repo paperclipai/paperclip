@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import { normalizeIssueIdentifier } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
-import { activityService, normalizeActivityLimit } from "../services/activity.js";
+import { activityService, normalizeActivityLimit, normalizeIssueHistoryLimit } from "../services/activity.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import {
   accessService,
@@ -120,6 +120,11 @@ const createActivitySchema = z.object({
 
 const companyActivityQuerySchema = z.object({
   agentId: z.preprocess((value) => (value === "" ? undefined : value), z.string().guid().optional()),
+});
+
+const issueHistoryQuerySchema = z.object({
+  limit: z.coerce.number().int().optional(),
+  before: z.string().uuid().optional(),
 });
 
 const agentActionAuditActorScopeSchema = z.enum(["agents", "all"]);
@@ -435,7 +440,12 @@ export function activityRoutes(db: Db) {
       res.json(inputFacts);
       return;
     }
-    const rows = await (req.query.view === "recent" ? svc.forIssue(issue.id, 50, issue.companyId) : svc.forIssue(issue.id, undefined, issue.companyId));
+    const parsedQuery = issueHistoryQuerySchema.safeParse(req.query);
+    if (!parsedQuery.success) throw badRequest("Invalid issue activity query", parsedQuery.error.issues);
+    const rows = await svc.forIssue(issue.id, {
+      limit: normalizeIssueHistoryLimit(parsedQuery.data.limit ?? (req.query.view === "recent" ? 50 : undefined)),
+      before: parsedQuery.data.before,
+    }, issue.companyId);
     if (rows.length === 0) {
       res.json([]);
       return;
@@ -475,6 +485,8 @@ export function activityRoutes(db: Db) {
         return found;
       });
       if (!issue) return;
+      const parsedQuery = issueHistoryQuerySchema.safeParse(req.query);
+      if (!parsedQuery.success) throw badRequest("Invalid issue runs query", parsedQuery.error.issues);
 
       const hasConversationField = "conversationAgentId" in issue;
       const isConversation = hasConversationField
@@ -516,9 +528,10 @@ export function activityRoutes(db: Db) {
           },
         },
         () =>
-          view === "recent"
-            ? svc.runsForIssue(issue.companyId, issue.id, viewerUserId, 2, undefined, { skipLivenessBackfill: true })
-            : svc.runsForIssue(issue.companyId, issue.id, viewerUserId),
+          svc.runsForIssue(issue.companyId, issue.id, viewerUserId, {
+            limit: parsedQuery.data.limit ?? (view === "recent" ? 2 : undefined),
+            before: parsedQuery.data.before,
+          }, undefined, { skipLivenessBackfill: view === "recent" }),
       );
       const redacted = await timing.time("redact", () =>
         withoutGoogleRunContentForSupportSession(db, req.actor, issue.companyId, result, (run) => run.runId),

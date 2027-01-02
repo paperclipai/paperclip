@@ -237,6 +237,7 @@ import {
   shouldTrackIssueActiveRun,
 } from "../lib/issueActiveRun";
 import { prefetchIssueThread } from "../lib/issue-thread-queries";
+import { fetchIssueRuns } from "../lib/issue-history-query";
 import { getIssueCoreQueryOptions, getIssueDetailQueryOptions, isColdIssueChat } from "../lib/issueDetailCache";
 import {
   recordIssueDetailReadiness,
@@ -1672,8 +1673,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     refetch: refetchLinkedRuns,
   } = useQuery<RunForIssue[] | RecentIssueRunWindow>({
     queryKey: linkedRunsKey,
-    queryFn: () => historyExpanded
-      ? activityApi.runsForIssue(issueQueryRef)
+    queryFn: ({ signal }) => historyExpanded
+      ? fetchIssueRuns(queryClient, issueQueryRef, { signal })
       : fetchRecentIssueRunWindow(queryClient, issueQueryRef, { conversationMode }),
     enabled: !!issueId,
     ...(historyExpanded ? {} : { staleTime: ISSUE_CHAT_BOOTSTRAP_FRESH_MS }),
