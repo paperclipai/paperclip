@@ -313,6 +313,7 @@ function assertLowTrustEnvConfigAllowed(envValue: unknown, source: string) {
 export async function resolveExecutionRunAdapterConfig(input: {
   db?: Db;
   managedAiCredentials?: boolean;
+  useSshHostAuth?: boolean;
   companyId: string;
   agentId?: string | null;
   adapterType?: string | null;
@@ -624,7 +625,8 @@ export async function resolveExecutionRunAdapterConfig(input: {
   // remains the authority there; it probes the sandbox before failing.
   if (
     !input.managedAiCredentials && (input.adapterType ?? null) === "codex_local" &&
-    (input.environmentDriver ?? null) !== "sandbox"
+    (input.environmentDriver ?? null) !== "sandbox" &&
+    !(input.environmentDriver === "ssh" && input.useSshHostAuth)
   ) {
     const resolvedEnv = parseObject(resolvedConfig.env);
     const readiness = await evaluateCodexCredentialReadiness({
