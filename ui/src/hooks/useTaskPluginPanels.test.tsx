@@ -230,7 +230,11 @@ it("does no availability polling or Launcher discovery until this run activates 
   expect(get).toHaveBeenCalledTimes(1);
 });
 it("restores an activation from durable run history after reload", async () => {
-  await render(); expect(current).toHaveLength(1);
+  await render();
+  await vi.waitFor(async () => {
+    await act(async () => {});
+    expect(current).toHaveLength(1);
+  });
   expect(history).toHaveBeenCalledWith("run", { signal: expect.any(AbortSignal), cache: "no-store" });
 });
 it("reconciles activation history and availability after reconnect", async () => {
