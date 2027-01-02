@@ -9,7 +9,6 @@ import {
   agents,
   channels,
   companies,
-  issueComments,
   issues,
   issueThreadInteractions,
   projects,
@@ -40,6 +39,7 @@ import { badRequest, conflict, forbidden, notFound, unprocessable } from "../err
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { prepareIssueCommentInsert } from "./issue-comment-writes.js";
 import { ensureChannel } from "./headless-channels.js";
 import { heartbeatService } from "./heartbeat.js";
 import { listIssueDependencyReadinessMap } from "./issues.js";
@@ -325,8 +325,8 @@ export async function askOnIssue(
       ],
     };
 
-    const [comment] = await tx
-      .insert(issueComments)
+    const insertComment = await prepareIssueCommentInsert(tx, issue.companyId);
+    const [comment] = await insertComment
       .values({
         companyId: issue.companyId,
         issueId: issue.id,
@@ -553,8 +553,8 @@ export async function confirmOnIssue(
       allowDeclineReason: true,
     };
 
-    const [comment] = await tx
-      .insert(issueComments)
+    const insertComment = await prepareIssueCommentInsert(tx, issue.companyId);
+    const [comment] = await insertComment
       .values({
         companyId: issue.companyId,
         issueId: issue.id,
@@ -877,8 +877,8 @@ async function resolveInteractionOnIssue(
           ? `Rejected: ${resolutionText}`
           : "Rejected";
 
-    const [comment] = await tx
-      .insert(issueComments)
+    const insertComment = await prepareIssueCommentInsert(tx, issue.companyId);
+    const [comment] = await insertComment
       .values({
         companyId: issue.companyId,
         issueId: issue.id,
@@ -1570,12 +1570,8 @@ export function createScheduledBoardPostsWorker(
                 channelPath = ch?.path ?? null;
               }
 
-              if (!dotWakeCompanies.has(row.companyId)) {
-                await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `company:${row.companyId}`);
-                dotWakeCompanies.add(row.companyId);
-              }
-              const [comment] = await tx
-                .insert(issueComments)
+              const insertComment = await prepareIssueCommentInsert(tx, row.companyId, dotWakeCompanies);
+              const [comment] = await insertComment
                 .values({
                   companyId: row.companyId,
                   issueId: issue.id,

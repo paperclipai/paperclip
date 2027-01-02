@@ -3,7 +3,6 @@ import type { Db } from "@paperclipai/db";
 import {
   activityLog,
   channels,
-  issueComments,
   issueRelations,
   issues,
 } from "@paperclipai/db";
@@ -16,6 +15,7 @@ import {
 import { badRequest, conflict, notFound } from "../errors.js";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { prepareIssueCommentInsert } from "./issue-comment-writes.js";
 import {
   allowsUnchanneledScope,
   appendBoardEvent,
@@ -468,7 +468,8 @@ export async function mutateTaskDependencies(
     }
 
     if (input.comment?.trim()) {
-      await tx.insert(issueComments).values({
+      const insertComment = await prepareIssueCommentInsert(tx, issue.companyId);
+      await insertComment.values({
         companyId: issue.companyId,
         issueId: issue.id,
         body: input.comment.trim(),
