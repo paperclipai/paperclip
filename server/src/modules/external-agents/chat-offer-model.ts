@@ -58,8 +58,6 @@ function isMaskedLine(admitted: string, original: string) {
  * handoff before the prompt, and it masks credential examples, such as the sample
  * Authorization header in the chat connector guides. Every other line must match.
  * The result keeps the Runner's masked text and never restores the original.
- * Pass maskNote when the note itself has a known credential example. The admitted
- * note must then be unchanged or equal its masked form, and the replacement gets the same mask.
  */
 export function replaceAdmittedPromptNote(input: {
   admittedPrompt: string; prompt: string; noteStart: number; noteEnd: number; note: string;
@@ -81,7 +79,6 @@ export function replaceAdmittedPromptNote(input: {
   const originalNote = prompt.slice(noteStart, noteEnd);
   const admittedNote = admitted.slice(handoffLines + noteLine, handoffLines + afterNote).join("\n");
   const noteMasked = admittedNote !== originalNote;
-  // The replacement note has not been through the Runner, so an unknown mask keeps the full offer.
   if (noteMasked && admittedNote !== maskNote?.(originalNote)) return undefined;
   for (const [index, line] of original.entries()) {
     if (index >= noteLine && index < afterNote) continue;
