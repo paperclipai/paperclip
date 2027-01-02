@@ -113,7 +113,7 @@ import {
   createClaudeAcpExecutor,
   resolveClaudeExecutionEngineForRun,
 } from "./acp.js";
-import { resolveManagedApiKeyBilling } from "./acp-billing.js";
+import { labelServedProvider, resolveManagedApiKeyBilling } from "./acp-billing.js";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const executeClaudeAcp = createClaudeAcpExecutor();
@@ -424,6 +424,12 @@ export async function runClaudeLogin(input: {
 export { filterRuntimeMcpServersForExecutionTarget };
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
+  const { onUsage } = ctx;
+  const result = await executeClaude(onUsage ? { ...ctx, onUsage: (receipt) => onUsage(labelServedProvider(receipt)) } : ctx);
+  return labelServedProvider(result);
+}
+
+async function executeClaude(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
   const engineSelection = await resolveClaudeExecutionEngineForRun(ctx);
   if (engineSelection.unavailableReason) {
