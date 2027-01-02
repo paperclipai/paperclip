@@ -95,6 +95,8 @@ import { microsoftTeamsToolsForSession } from "./connectors/microsoft-teams-cata
 import { discordToolsForSession } from "./connectors/discord-catalog.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { executeSlackTool } from "./connectors/slack.js";
+import { BUFFER_MCP_ENDPOINT } from "./connectors/buffer-file-upload.js";
+import { isBufferTaskUpload, prepareBufferTaskUpload } from "./connectors/buffer-task-attachment.js";
 import { executeMicrosoftTeamsTool } from "./connectors/microsoft-teams.js";
 import { executeDiscordTool } from "./connectors/discord.js";
 import { telegramToolsForSession } from "./connectors/telegram-catalog.js";
@@ -10492,6 +10494,8 @@ export function createToolGatewayService(
     }
     const endpoint = workspaceTarget?.serverUrl ?? await resolvedRemoteEndpoint(session, connection, grant);
     const upstreamToolName = workspaceTarget?.upstreamName ?? entry.toolName;
+    const bufferArguments = sourceTemplateKey === "buffer" && endpoint === BUFFER_MCP_ENDPOINT && upstreamToolName === "upload_asset"
+      && isBufferTaskUpload(parameters) ? parameters : null;
     // Method-defined headers are trusted catalog configuration. Treat them as
     // managed headers so callers cannot override the scope that was reviewed
     // during tools/list. Credentials remain authoritative on collisions.
@@ -10524,7 +10528,9 @@ export function createToolGatewayService(
     const deadlineAt = Date.now() + ms;
     const timer = setTimeout(() => controller.abort(), ms);
     timer.unref?.();
-    const progressReporter = toolCallProgressReporterFor(session, tool, invocationId);
+    let managedUpload: Awaited<ReturnType<typeof prepareBufferTaskUpload>> | undefined;
+    const bufferSignal = AbortSignal.any([controller.signal, ...[taskSignals.run, taskSignals.caller].filter((signal): signal is AbortSignal => !!signal)]);
+    const progressReporter = bufferArguments ? undefined : toolCallProgressReporterFor(session, tool, invocationId);
     // The cached MCP session this call used, so a failure resets only this
     // identity's session and leaves other agents on the connection alone.
     let mcpSession: { scope: string; headers: Record<string, string>; sessionId: string } | undefined;
@@ -10798,10 +10804,23 @@ export function createToolGatewayService(
           await cancel();
         }
       };
+      if (bufferArguments) {
+        try {
+          managedUpload = await prepareBufferTaskUpload({
+            db, companyId: session.companyId, issueId: session.issueId, runId: session.runId,
+            agentId: session.agentId, actorType: session.actorType, parameters: bufferArguments, signal: bufferSignal,
+          });
+        } catch (error) {
+          if (error instanceof HttpError) {
+            throw new ToolGatewayHttpError(error.status, error.message, "buffer_invalid_attachment_source");
+          }
+          throw error;
+        }
+      }
       let callRequestId = requestId;
       let callParams: Record<string, unknown> = {
         name: upstreamToolName,
-        arguments: parameters,
+        arguments: managedUpload?.arguments ?? parameters,
         ...(elicitationClaim
           ? { inputResponses: elicitationClaim.responses, ...(elicitationClaim.requestState !== null ? { requestState: elicitationClaim.requestState } : {}) }
           : continuation ? { requestState: continuation.requestState } : {}),
@@ -10811,7 +10830,7 @@ export function createToolGatewayService(
       // onto a loopback or metadata address between validation and dispatch
       // (PAP-17098).
       // MCP Tasks are off unless the experimental setting is on; off, the call is exactly as before.
-      const tasksOn = await mcpTasksEnabled();
+      const tasksOn = !managedUpload && await mcpTasksEnabled();
       const toolCallInit = (): RequestInit => ({
         ...mcpHttpRequestInit(requestHeaders, { id: callRequestId, method: "tools/call", params: callParams }, {
           toolInputSchema: entry.inputSchema ?? undefined,
@@ -11243,6 +11262,23 @@ export function createToolGatewayService(
       return await completeRemoteMcpCall(payloadRecord.result);
       // A provider's final tool result, whether it came back directly or from a task.
       async function completeRemoteMcpCall(callResult: unknown): Promise<RemoteHttpExecutionResult> {
+        if (managedUpload) {
+          callResult = await managedUpload.complete({
+            result: callResult,
+            request: async (url, init) => {
+              await resolveConnectionGrant(session, connection);
+              return options.remoteHttpRequest ? options.remoteHttpRequest(url, init)
+                : guardedRemoteHttpFetch(url, init, { ...remoteHttpFetchOptions(), allowPrivateNetwork: false });
+            },
+            readResponse: async (response) => {
+              try {
+                return await readBoundedRemoteResponse(response, undefined, 64 * 1024);
+              } finally {
+                await response.body?.cancel().catch(() => undefined);
+              }
+            },
+          });
+        }
         const resultElicitation = extractMcpElicitationRequest(callResult);
         if (resultElicitation) {
           await requestElicitationForRecordedToolCall({

@@ -13,7 +13,9 @@ import { deleteCompany } from "../services/company-deletion.js";
 import { subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import type { RequestConfirmationPayload } from "@paperclipai/shared";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { Readable } from "node:stream";
+import * as storage from "../storage/index.js";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,6 +25,8 @@ import {
   activityLog,
   agentWakeupRequests,
   toolActionDeliveries,
+  assets,
+  issueAttachments,
   agents,
   approvals,
   companies,
@@ -783,6 +787,75 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: remote errors and eli
       .filter((payload) => payload.method === "tools/call");
     expect(calls).toHaveLength(1);
     expect(calls[0].params).toEqual({ name: "search_messages", arguments: parameters, _meta: { progressToken: expect.stringMatching(/^paperclip-progress-/) } });
+  });
+
+  it("uploads a Buffer task attachment without returning or storing the reservation token", async () => {
+    const { company, agent, issue, run } = await createRunFixture(db);
+    const { connection, catalogEntry } = await createRemoteMcpToolFixture(db, company.id);
+    await db.update(toolConnections).set({
+      config: { ...connection.config, url: "https://mcp.buffer.com/mcp", sourceTemplateKey: "buffer" },
+    }).where(eq(toolConnections.id, connection.id));
+    await db.update(toolCatalogEntries).set({
+      name: "upload_asset", toolName: "upload_asset", description: "Upload a Buffer asset.",
+      riskLevel: "write", isReadOnly: false,
+      inputSchema: { type: "object", properties: { organizationId: { type: "string" }, file: { type: "object" } } },
+    }).where(eq(toolCatalogEntries.id, catalogEntry.id));
+    await db.insert(toolPolicies).values({
+      companyId: company.id, name: "Allow Buffer test upload", policyType: "allow", selectors: { riskLevel: "write" },
+    });
+    const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+    const [asset] = await db.insert(assets).values({
+      companyId: company.id, provider: "local_disk", objectKey: `${company.id}/fixture.png`,
+      originalFilename: "fixture.png", contentType: "image/png", byteSize: bytes.length,
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+    }).returning();
+    const [attachment] = await db.insert(issueAttachments).values({
+      companyId: company.id, issueId: issue.id, assetId: asset!.id, issueLevel: true,
+    }).returning();
+    const storageService = storage.getStorageService();
+    const read = vi.spyOn(storageService, "getObject").mockImplementation(async () => ({ stream: Readable.from([bytes]) }));
+    const token = "synthetic-buffer-reservation-credential";
+    const url = `https://uploads.buffer.com/uploads/asset_1?token=${token}`;
+    const provider = vi.fn(async (target: string, init: RequestInit) => {
+      if (init.method === "PUT") {
+        expect(target).toBe(url);
+        expect(init.redirect).toBe("manual");
+        expect(Buffer.from(init.body as Uint8Array)).toEqual(bytes);
+        expect(new Headers(init.headers).has("authorization")).toBe(false);
+        return Response.json({ id: "asset_1", status: "ready", echoedUrl: url });
+      }
+      const payload = JSON.parse(String(init.body));
+      if (payload.method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (payload.method === "initialize") return Response.json({
+        jsonrpc: "2.0", id: payload.id, result: {
+          protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "buffer-fixture", version: "1" },
+        },
+      });
+      expect(payload.params.arguments).toEqual({
+        organizationId: "org_1", file: { name: "fixture.png", size: bytes.length },
+      });
+      return Response.json({ jsonrpc: "2.0", id: payload.id, result: {
+        content: [{ type: "text", text: JSON.stringify({ id: "asset_1", status: "processing", upload: { method: "PUT", url } }) }],
+      } });
+    });
+    const gateway = createTestToolGatewayService(db, { remoteHttpRequest: provider });
+    const session = await gateway.createSession(runSessionInput(company, agent, run));
+    const tool = (await gateway.listToolsForSession(session.token)).find((candidate) => candidate.upstreamToolName === "upload_asset")!;
+    try {
+      expect(tool.parametersSchema.properties).toHaveProperty("taskAttachmentId");
+      const result = await gateway.executeTool({
+        sessionToken: session.token, tool: tool.name,
+        parameters: { organizationId: "org_1", taskAttachmentId: attachment!.id },
+      });
+      expect(result).toMatchObject({ status: "completed", result: { data: { structuredContent: { id: "asset_1", status: "ready" } } } });
+      expect(provider.mock.calls.filter(([, init]) => init.method === "PUT")).toHaveLength(1);
+      expect(JSON.stringify(result)).not.toContain(token);
+      const events = await db.select().from(toolCallEvents).where(eq(toolCallEvents.invocationId, result.invocationId));
+      expect(JSON.stringify(events)).not.toContain(token);
+    } finally {
+      read.mockRestore();
+      await db.delete(assets).where(eq(assets.id, asset!.id));
+    }
   });
 
   it("delivers validated Notion file upload grants live while keeping durable invocations, call events, and activity logs redacted", async () => {

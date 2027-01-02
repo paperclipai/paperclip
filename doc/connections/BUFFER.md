@@ -185,6 +185,18 @@ tool is quarantined on catalog refresh until reviewed. Operators can switch any
 action (such as `create_post` or `delete_post`) to **Ask first** or **Off** on
 the connection's Permissions screen.
 
+### Upload media from a Paperclip task
+
+For a local workspace file, use `call_api` with the current task's
+`POST /api/companies/{companyId}/issues/{issueId}/attachments` operation and
+`files: [{ path: "media.png" }]`. Pass the returned attachment ID as
+`taskAttachmentId` to Buffer's `upload_asset` with the Buffer organization ID.
+This uses the existing upload action's connection permissions and approval rules.
+Paperclip checks access to the task, verifies the stored file's size and digest,
+and sends the bytes to Buffer. The temporary upload token stays in Paperclip.
+The managed transfer uses Paperclip's buffered attachment limit (at most 10 MiB).
+Check `list_assets` if Buffer reports that the asset is still processing.
+
 ## Standing agent instructions
 
 `buffer.json` ships a reviewed `agentInstructions` template (`buffer-default-v1`,
