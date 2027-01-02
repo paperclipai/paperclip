@@ -168,7 +168,7 @@ export const SHOWN_EXECUTION_FIELDS: ReadonlySet<string> = new Set(["canStop", "
 
 /** The same for an activity or audit entry. */
 export const SHOWN_ACTIVITY_FIELDS: ReadonlySet<string> = new Set(["id", "companyId", "actorType", "actorId", "actorName", "action",
-  "entityType", "entityId", "agentId", "runId", "responsibleUserId", "createdAt"]);
+  "entityType", "entityId", "agentId", "runId", "apiKeyId", "responsibleUserId", "createdAt"]);
 
 function onlyFields<T extends object>(row: T, shown: ReadonlySet<string>): Partial<T> {
   return Object.fromEntries(Object.entries(row).filter(([field]) => shown.has(field))) as Partial<T>;

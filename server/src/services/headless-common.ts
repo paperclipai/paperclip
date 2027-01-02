@@ -555,6 +555,7 @@ export async function resolveHeadlessActor(
     agentRole: null,
     actorProfile: effectiveProfile,
     scopes,
+    keyId: req.actor.keyId ?? null,
     isInstanceAdmin: Boolean(req.actor.isInstanceAdmin),
     responsibleUserId:
       req.actor.userId && req.actor.userId !== "local-board"

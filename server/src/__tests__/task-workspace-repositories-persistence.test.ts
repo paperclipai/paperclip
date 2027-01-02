@@ -8,9 +8,10 @@ import path from "node:path";
 import { constants as fsConstants } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
-import { agents, companies, createDb, executionWorkspaces, executionWorkspaceRepositories, heartbeatRuns, issues } from "@paperclipai/db";
+import { activityLog, agents, companies, createDb, executionWorkspaces, executionWorkspaceRepositories, heartbeatRuns, issues } from "@paperclipai/db";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { executionWorkspaceRepositoryService } from "../services/execution-workspace-repositories.js";
+import { withRequestActor } from "../services/request-actor-context.js";
 import * as remoteWorkspaces from "../services/remote-workspaces.js";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { listLocalProjectRepositories } from "@paperclipai/adapter-utils/ssh";
@@ -203,7 +204,8 @@ const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPos
         mode: "shared_workspace", strategyType: "task_directory" }).returning();
       const [task] = await db.insert(issues).values({ companyId, title: "Missing ref", executionWorkspaceId: workspace.id }).returning();
       const repository = { kind: "catalog" as const, id: "123" };
-      const intent = await service.request({ companyId, issueId: task.id, actor, request: { repository, ref: "main", requestKey: "missing-ref" } });
+      const requester = { ...actor, keyId: randomUUID() };
+      const intent = await withRequestActor(requester, () => service.request({ companyId, issueId: task.id, actor: requester, request: { repository, ref: "main", requestKey: "missing-ref" } }));
       const checkout = path.join(taskRoot, intent.repository.relativePath);
       const admission = () => prepareForAdmission({ companyId, issueId: task.id, workspaceId: workspace.id, cwd: taskRoot,
         agentId, runId: randomUUID(), responsibleUserId: "local-board" });
@@ -229,7 +231,14 @@ const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPos
       const pending = admission();
       try {
         await vi.waitFor(async () => expect(await lstat(stagingIgnore).catch(() => null)).not.toBeNull());
-        const corrected = await service.request({ companyId, issueId: task.id, actor, request: { repository, ref: "master", requestKey: "corrected-ref" } });
+        const keyed = { ...actor, keyId: randomUUID() };
+        const corrected = await withRequestActor(keyed, () => service.request({ companyId, issueId: task.id, actor: keyed, request: { repository, ref: "master", requestKey: "corrected-ref" } }));
+        const activity = await db.select({ action: activityLog.action, apiKeyId: activityLog.apiKeyId }).from(activityLog)
+          .where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityId, workspace.id)));
+        expect(activity).toEqual(expect.arrayContaining([
+          { action: "workspace.repository.requested", apiKeyId: requester.keyId },
+          { action: "workspace.repository.ref_corrected", apiKeyId: keyed.keyId },
+        ]));
         expect(corrected.operationId).toBe(intent.operationId);
         expect(await receipt()).toMatchObject({ requestedRef: "master", state: "pending", failureCode: null, pinnedCommit: null });
         expect((await receipt()).requestKeys.sort()).toEqual(["corrected-ref", "missing-ref"]);

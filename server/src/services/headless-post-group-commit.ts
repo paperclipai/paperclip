@@ -268,7 +268,7 @@ async function runCoalescedChannelPostsBatch(
               companyId,
               candidate.entry.item.actor,
               { path: missingPath },
-              { publications },
+              { publications, requestApiKeyId: candidate.entry.item.actor.keyId ?? null },
             );
             channelByPath.set(missingPath, createdCh);
           } catch (err) {
@@ -448,6 +448,7 @@ async function runCoalescedChannelPostsBatch(
               ? item.actor.agentId!
               : (item.actor.userId ?? "local-board"),
           agentId: item.actor.agentId,
+          apiKeyId: item.actor.keyId ?? null,
           issueId: pi.newIssueId,
           responsibleUserIdOverride: item.actor.responsibleUserId,
           action:
@@ -467,6 +468,7 @@ async function runCoalescedChannelPostsBatch(
 
       await logActivitiesBatch(tx as unknown as Db, activityInputs, publications, {
         redactor: activityRedactor,
+        requestApiKeyId: null,
       });
 
       const eventInputs: AppendBoardEventInput[] = [];
