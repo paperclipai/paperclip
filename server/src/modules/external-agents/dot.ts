@@ -1359,7 +1359,7 @@ function createBroker(db: Db) {
       if (assignment.status !== "settled") {
         const acceptance = await nativeBroker.operation(principal, assignmentId, acceptRequestId, "accept", {}, undefined, {
           deadline,
-          waitForConnectedDotReply: true,
+          waitForDotReply: true,
           beforeReserve: async tx => {
             const query = tx as unknown as Db;
             const live = await authorizeAssignment(principal, assignmentId, false, query);
@@ -1471,7 +1471,7 @@ function createBroker(db: Db) {
       try {
         return await nativeBroker.operation(principal, assignmentId, requestId, action, input, undefined, {
           deadline: replyDeadline ?? Infinity,
-          waitForConnectedDotReply: replyDeadline !== undefined,
+          waitForDotReply: replyDeadline !== undefined,
           beforeReserve: async tx => {
             const query = tx as unknown as Db;
             const live = await authorizeAssignment(principal, assignmentId, false, query);

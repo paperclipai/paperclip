@@ -43,7 +43,7 @@ type Database=Db|ExternalAdmissionTransaction;
 export const CONNECTED_RECEIPT_WAIT_MS = 12_000;
 export type NativeOperationOptions = {
   deadline?: number;
-  waitForConnectedDotReply?: boolean;
+  waitForDotReply?: boolean;
   beforeReserve?: (tx: ExternalAdmissionTransaction) => Promise<void>;
 };
 interface Binding extends Record<string,unknown> {id:string;companyId:string;agentId:string;generation:number;operatorId:string;status:string;revokedAt:Date|null;grantId:string|null;providerKind:"openai_dot"|"grok_bot"|"claude_duet"|null;clientVersion:string|null}
@@ -417,21 +417,19 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     const command:ExternalProviderOperation={requestId,bindingId:b.id,bindingGeneration:b.generation,runId:a.runId,normalizedSessionId:a.normalizedSessionId,turnId:a.turnId,assignmentRevision:a.revision,action,input,digest:externalOperationDigest(action,input)};
     const {reserved, inserted}=await reserveNativeOperation(subject,authority,command,proof,options?.beforeReserve);
     if (inserted && provider === "muse" && action === "accept") recordMuseHandoff("claim", a.runId, a.offeredAt ?? a.createdAt);
-    // The attached native controller is process-local. A request on another
-    // replica relies on the owner's commit hint or periodic recovery. Only
-    // Muse extends its wait and backs off reads to cover a missed hint.
-    const localController=ports.has(authority.assignment.runId);
-    const crossReplicaMuseWait=provider==="muse"&&!localController;
+    const localController = ports.has(a.runId);
+    const dotReply = provider === "openai_dot" && b.providerKind === "openai_dot" &&
+      options?.waitForDotReply === true;
+    const crossReplicaWait = !localController && (provider === "muse" || dotReply);
     if(localController && store.replay.some(status=>status===reserved.status))void forward(reserved).catch(()=>{});
     const localMuseWait = provider === "muse" && localController;
     const runnerConnected = () => ports.get(a.runId)?.isRunnerConnected?.() === true;
     const grokWait = provider === "openai_dot" && b.providerKind === "grok_bot" &&
       (action === "accept" || action === "tool" || (action === "finish" && options?.deadline !== undefined)) && runnerConnected();
-    const dotReplyWait = provider === "openai_dot" && b.providerKind === "openai_dot" &&
-      options?.waitForConnectedDotReply === true && runnerConnected();
-    const connectedReceiptWait = grokWait || dotReplyWait;
+    const connectedReceiptWait = grokWait || (dotReply && runnerConnected());
+    const checkAtDeadline = connectedReceiptWait || (crossReplicaWait && dotReply);
     const waitStartedAt = performance.now();
-    const deadline = Math.min(waitStartedAt + (connectedReceiptWait ? CONNECTED_RECEIPT_WAIT_MS : crossReplicaMuseWait ? 2_500 : 1_500),
+    const deadline = Math.min(waitStartedAt + (connectedReceiptWait ? CONNECTED_RECEIPT_WAIT_MS : crossReplicaWait ? 2_500 : 1_500),
       options?.deadline ?? Infinity);
     // Subscribe before the first read. Signals only wake readers. Each one
     // still checks the durable outcome and current authority on return.
@@ -457,13 +455,13 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
         }
         const now = performance.now();
         if (now >= deadline || (connectedReceiptWait && !runnerConnected())) break;
-        const interval = localMuseWait ? 250 : crossReplicaMuseWait ? replicaDelay
+        const interval = localMuseWait ? 250 : crossReplicaWait ? replicaDelay
           : connectedReceiptWait && now - waitStartedAt >= 400 ? 550 : 50;
         const delay = Math.min(interval, deadline - now);
         if (observer) await observer.wait(delay);
         else await new Promise(resolve => setTimeout(resolve, delay));
-        if (crossReplicaMuseWait) replicaDelay = Math.min(replicaDelay * 2, 250);
-        if (!connectedReceiptWait && performance.now() >= deadline) break;
+        if (crossReplicaWait) replicaDelay = Math.min(replicaDelay * 2, 250);
+        if (!checkAtDeadline && performance.now() >= deadline) break;
       }
     } finally {
       observer?.close();

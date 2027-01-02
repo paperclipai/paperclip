@@ -271,9 +271,10 @@ any other action. Existing permission and approval requirements apply.
 Pass the assignment ID, the completed `paperclip_finish` report for
 the exact completion contract, a stable `reportRequestId` and a distinct
 finish `requestId`. Paperclip binds acceptance to that exact proposal.
-Runner records acceptance, the report and finish separately. When the Runner
-is connected to the server handling the request, Paperclip shares one
-12-second receipt wait budget across all three phases.
+Runner records acceptance, the report and finish separately. These phases
+share a 12-second receipt wait budget. If the server handling the request
+has no local controller, it waits up to 2.5 seconds per phase within this
+budget. This gives the owning server time to recover a missed notification.
 After a lost response, repeat the same call with identical arguments.
 If the original finishes during the retry, Paperclip checks the pairing
 and returns the saved result only for the same request IDs and report.
@@ -289,10 +290,10 @@ Dot can call `paperclip_dot_finish` once after explicit acceptance if the
 tool schema supports `report`. Pass the
 `paperclip_finish` name and arguments as `report`, a stable `reportRequestId`,
 and a distinct stable finish `requestId`. Paperclip validates the report and
-passes its canonical result to Runner to finish the turn. When Runner is
-connected to the server handling the request, the report and finish share one
-12-second receipt wait budget. If a retry overlaps completion, the same
-pairing, request IDs and report recover the saved result.
+passes its canonical result to Runner to finish the turn. The report and
+finish share the same 12-second wait budget. The 2.5-second limit per
+phase applies when the server has no local controller. If a retry overlaps
+completion, the same pairing, request IDs and report recover the saved result.
 Use this path for simple replies that require no evidence, files, verification,
 or continuation.
 

@@ -4612,7 +4612,7 @@ describe("durable Dot Runner integration", () => {
       });
       const { f, heartbeat, assignment, assignmentId, issueId, work, call, status, close } =
         await startExternalChatAssignment("openai_dot", "Reply with ten plus one.", "paperclip", explicitId, true, separate, 25_000,
-          slowConnected || pendingFallback || settling ? held.install : undefined);
+          slowConnected || pendingFallback || settling || scenario === "cross-replica reply" ? held.install : undefined);
       const name = separate ? "paperclip_dot_finish" : "paperclip_dot_accept_and_reply";
       const input = (summary: string) => ({
         assignmentId,
@@ -4688,12 +4688,14 @@ describe("durable Dot Runner integration", () => {
         const service = issueService(f.db);
         const correct = () => service.addComment(issueId, "Use ten plus two.", { userId: f.userId }, { clientRequestId: randomUUID() });
         const deliver = async () => deliverConversationComments(f.db, (await service.getById(issueId))!, heartbeat.wakeup);
-        if (slowConnected) {
-          const reply = call(name, args);
+        const releaseDelayedOperation = async () => {
           await held.waitForForward();
           await delay(1_650); // test-budget:allow-sleep: Hold a connected Runner past the original production receipt deadline.
           held.release();
-          expect(await reply).toMatchObject({ phase: "finish", status: "completed" });
+        };
+        if (slowConnected) {
+          const [reply] = await Promise.all([call(name, args), releaseDelayedOperation()]);
+          expect(reply).toMatchObject({ phase: "finish", status: "completed" });
           await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
           expect(await receipts()).toEqual(expect.arrayContaining([acceptId, reportRequestId, requestId]
             .map(id => ({ requestId: id, status: "completed" }))));
@@ -4750,7 +4752,8 @@ describe("durable Dot Runner integration", () => {
               receiveDatabaseWorkNotification(f.db, payload);
             });
             const remote = grokTestClient({ ...f, db: replica });
-            expect(await remote(name, args)).toMatchObject({ phase: "finish", status: "completed" });
+            const [reply] = await Promise.all([remote(name, args), releaseDelayedOperation()]);
+            expect(reply).toMatchObject({ phase: "finish", status: "completed" });
             await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
             expect(hints).toHaveLength(3);
             expect(await remote(name, args)).toMatchObject({ phase: "finish", status: "completed" });
