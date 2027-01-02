@@ -60,7 +60,7 @@ export function museInvitationService(db: Db) {
         }
         const svc = agentService(database);
         const environmentId = existing ? undefined : await resolveExternalRunnerEnvironmentId(database, companyId, "muse");
-        let created = existing ?? await createAgentLifecycle(database).requestHire(companyId, {
+        const hired = existing ?? await createAgentLifecycle(database).requestHire(companyId, {
           name: input.name, role: input.role, adapterType: "paperclip_runner",
           ...(environmentId ? { defaultEnvironmentId: environmentId } : {}),
           adapterConfig: { provider: "muse", lifecycleMode: "per_turn", allowUnmeteredProvider: true,
@@ -69,9 +69,9 @@ export function museInvitationService(db: Db) {
           status: company.requireBoardApprovalForNewAgents ? "pending_approval" : "idle",
           metadata: { museInvitation: { operatorId } },
         }, { createdByUserId: operatorId });
-        const bundle = await agentInstructionsService(database).materializeManagedBundle(created,
+        const bundle = await agentInstructionsService(database).materializeManagedBundle(hired,
           await loadDefaultAgentInstructionsBundle("default"), { entryFile: "AGENTS.md", replaceExisting: false });
-        created = (await svc.update(created.id, { adapterConfig: bundle.adapterConfig }, { allowPendingApprovalConfigUpdate: true }))!;
+        const created = (await svc.update(hired.id, { adapterConfig: bundle.adapterConfig }, { allowPendingApprovalConfigUpdate: true }))!;
         await database.transaction(async tx => {
           const txDb = tx as unknown as Db;
           const access = accessService(txDb);

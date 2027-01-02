@@ -259,6 +259,10 @@ it.each(["openai_dot", "grok_bot", "muse", "claude_duet"] as const)(
       const activity = () => db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId),
         eq(activityLog.action, "agent.hire_created")));
       const companyAgents = () => db.select().from(agents).where(eq(agents.companyId, f.companyId));
+      await db.update(agents).set({ visibility: "private", privacyOwnerUserId: other.userId }).where(eq(agents.id, agentId));
+      expect(await service.resume(f.companyId, f.userId)).toBeNull();
+      await db.update(agents).set({ visibility: "open", privacyOwnerUserId: null }).where(eq(agents.id, agentId));
+
       for (const lifecycleState of ["terminating", "cleaning_up"] as const) {
         await db.update(agents).set({ lifecycleState, status: "terminated" }).where(eq(agents.id, agentId));
         const [resumed, retried] = await Promise.all([service.resume(f.companyId, f.userId), create()]);

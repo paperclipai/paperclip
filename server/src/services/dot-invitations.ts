@@ -35,7 +35,7 @@ export function dotInvitationService(db: Db, provider: keyof typeof invitationPr
           and ${activityLog.action} = 'agent.hire_created' and ${activityLog.details}->>'source' = ${source}))`)).orderBy(desc(agents.createdAt));
     const unfinished = rows.filter(row => row.binding?.status !== "ready" || row.agent.lifecycleState !== "ready")
       .map(row => row.agent);
-    return firstReadablePersonalInvitation(database, companyId, operatorId, unfinished, provider === "claude_duet");
+    return firstReadablePersonalInvitation(database, companyId, operatorId, unfinished);
   }
   async function describe(agent: Pick<typeof agents.$inferSelect, "id" | "name" | "companyId" | "status" | "role" | "reportsTo" | "metadata">, database: Db = db) {
     const approval = await approvalService(database).findOpenHireApprovalForAgent(agent.companyId, agent.id);
