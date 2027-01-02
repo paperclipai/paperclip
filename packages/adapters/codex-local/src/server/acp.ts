@@ -290,6 +290,13 @@ export async function inspectRemoteCodexProjectDirectories(input: {
   return null;
 }
 
+class CodexProjectConfigInspectionError extends Error {
+  constructor(readonly result: AdapterExecutionResult) {
+    super(result.errorMessage ?? "Remote Codex project config inspection failed.");
+    this.name = "CodexProjectConfigInspectionError";
+  }
+}
+
 async function assertStagedRemoteCodexWorkspaceSafe(
   input: AcpxRemoteManagedHomeContext,
   stagedRuntime: AcpxRemoteManagedHomeResult["stagedRuntime"],
@@ -304,7 +311,7 @@ async function assertStagedRemoteCodexWorkspaceSafe(
     onLog: input.onLog,
   });
   if (failure) {
-    throw new Error(failure.errorMessage ?? "Remote Codex project config inspection failed.");
+    throw new CodexProjectConfigInspectionError(failure);
   }
 }
 
@@ -525,11 +532,18 @@ export function createCodexAcpExecutor(options: CodexAcpExecutorOptions = {}): C
       currentExecutor = createAcpxEngineExecutor(withCodexAcpDefaults(options));
       executor = currentExecutor;
     }
-    const result = await currentExecutor({
-      ...ctx,
-      config: buildCodexAcpConfig(ctx.config),
-    });
-    return withCodexAuthRefreshFailureClassification(result);
+    try {
+      const result = await currentExecutor({
+        ...ctx,
+        config: buildCodexAcpConfig(ctx.config),
+      });
+      return withCodexAuthRefreshFailureClassification(result);
+    } catch (error) {
+      if (error instanceof CodexProjectConfigInspectionError) {
+        return error.result;
+      }
+      throw error;
+    }
   };
 }
 

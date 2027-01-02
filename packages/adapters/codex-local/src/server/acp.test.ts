@@ -1458,34 +1458,43 @@ describe("codex_local ACP lane", () => {
       stagedRuntimes: new Map(),
       stagingLocks: new Map(),
     });
-    await expect(
-      execute(
-        buildContext(localCwd, {
-          config: {
-            engine: "acp",
-            cwd: localCwd,
-            agentCommand: "node ./fake-acp.js",
-            stateDir: path.join(root, "state"),
-            env: { CODEX_HOME: path.join(root, "codex-home") },
-            promptTemplate: "Do the assigned work.",
-          },
-          context: {
-            issueId: "issue-1",
-            paperclipWorkspace: { cwd: localCwd, source: "project_workspace", workspaceId: "workspace-1" },
-          },
-          executionTarget: {
-            kind: "remote",
-            transport: "sandbox",
-            providerKey: "fake-plugin",
-            remoteCwd,
-            runner: createLocalSandboxRunner(),
-          } as never,
-          authToken: "real-run-jwt",
-        }),
-      ),
-    ).rejects.toThrow("must be a regular non-symlink file");
+    const result = await execute(
+      buildContext(localCwd, {
+        config: {
+          engine: "acp",
+          cwd: localCwd,
+          agentCommand: "node ./fake-acp.js",
+          stateDir: path.join(root, "state"),
+          env: { CODEX_HOME: path.join(root, "codex-home") },
+          promptTemplate: "Do the assigned work.",
+        },
+        context: {
+          issueId: "issue-1",
+          paperclipWorkspace: { cwd: localCwd, source: "project_workspace", workspaceId: "workspace-1" },
+        },
+        executionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          providerKey: "fake-plugin",
+          remoteCwd,
+          runner: createLocalSandboxRunner(),
+        } as never,
+        authToken: "real-run-jwt",
+      }),
+    );
 
     expect(createRuntime).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      exitCode: 1,
+      errorCode: "configuration_incomplete",
+      errorMessage: expect.stringContaining("must be a regular non-symlink file"),
+      resultJson: {
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        configurationIncomplete: {
+          reason: "codex_project_shell_env_probe_failed",
+        },
+      },
+    });
   });
 
   it("reports unavailable ACP for a runner-less sandbox even when the ACP command is set", async () => {
