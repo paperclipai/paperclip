@@ -18,6 +18,7 @@ import { grokRoutineFixture } from "./helpers/grok-routine-fixture.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { createGrokRoutineDispatcher } from "../services/grok-bot/dispatcher.js";
+import { startEarlyGrokChatWake } from "../services/grok-bot/early-wake.js";
 import { grokRoutineService } from "../services/grok-bot/routine.js";
 import { grokWorkspaceRecoveryPending } from "../services/grok-bot/eligibility.js";
 import * as secretModule from "../services/secrets.js";
@@ -68,6 +69,138 @@ async function acceptance(f: Awaited<ReturnType<typeof fixture>>, work: typeof d
     acceptByUnixMs: work.acceptBy.getTime(), expiresAtUnixMs: work.expiresAt.getTime() } } });
   return () => port.settle({ sourceEventId: randomUUID(), payload: { requestId, binding, outcome: { status: "accepted" } } });
 }
+
+describe("early Grok chat wake", () => {
+  async function started() {
+    const f = await fixture();
+    const admitted = await f.admitWork("offered");
+    // The run is preparing: take the offer away until the test makes it.
+    await db.delete(dotRunnerAssignments).where(eq(dotRunnerAssignments.id, admitted.work.id));
+    f.delivery.mockClear();
+    const early = (await f.service.reserveEarlyChatWake(admitted.run, f.pairing.bindingId))!;
+    const offer = async () => {
+      await db.insert(dotRunnerAssignments).values(admitted.work);
+      return f.service.reserve({ companyId: f.company.id, agentId: f.agent.id, bindingId: f.pairing.bindingId,
+        sourceEventId: `offer:${admitted.run.id}`, kind: "mailbox_updated", assignmentId: admitted.work.id, runId: admitted.run.id });
+    };
+    const ack = { correlationId: early.id, bindingId: early.bindingId, bindingGeneration: early.bindingGeneration };
+    return { ...f, ...admitted, early, offer, ack, send: () => f.service.send(f.company.id, f.agent.id, early.id) };
+  }
+
+  it("wakes the Bot before the offer and hands it the work in the same acknowledgement", async () => {
+    const f = await started();
+    await f.send();
+    expect(f.delivery).toHaveBeenCalledTimes(1);
+    expect(Object.keys(f.delivery.mock.calls[0]![1]).sort()).toEqual(["after", "bindingGeneration", "bindingId", "correlationId", "kind", "schema"]);
+    const acknowledged = f.service.acknowledge(f.principal, f.ack);
+    await new Promise(resolve => setTimeout(resolve, 300));
+    expect((await f.offer()).id).toBe(f.early.id);
+    expect(await acknowledged).toMatchObject({ offerAvailable: true, assignmentId: f.work.id });
+    // A replayed offer event does not start a second routine.
+    expect((await f.service.reserve({ companyId: f.company.id, agentId: f.agent.id, bindingId: f.pairing.bindingId,
+      sourceEventId: `offer:${f.run.id}`, kind: "mailbox_updated", assignmentId: f.work.id, runId: f.run.id })).id).toBe(f.early.id);
+  });
+
+  it("sends the filled wake once when the offer arrives before delivery", async () => {
+    const f = await started();
+    expect((await f.offer()).id).toBe(f.early.id);
+    await f.send();
+    await f.send();
+    expect(f.delivery).toHaveBeenCalledTimes(1);
+    expect(await f.service.acknowledge(f.principal, f.ack)).toMatchObject({ offerAvailable: true, assignmentId: f.work.id });
+  });
+
+  it("offers nothing when the run ends first, and a later offer gets its own wake", async () => {
+    const f = await started();
+    await f.send();
+    await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, f.run.id));
+    const receipt = await f.service.acknowledge(f.principal, f.ack);
+    expect(receipt).toMatchObject({ offerAvailable: false });
+    expect(receipt).not.toHaveProperty("assignmentId");
+    expect(await f.service.recoveryNeeded(f.company.id, f.agent.id)).toBe(false);
+    await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, f.run.id));
+    const normal = await f.offer();
+    expect(normal).toMatchObject({ assignmentId: f.work.id, status: "prepared" });
+    expect(normal.id).not.toBe(f.early.id);
+  });
+
+  it("does not send for an ended run or hold the connection after an uncertain empty wake", async () => {
+    const ended = await started();
+    await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, ended.run.id));
+    await expect(ended.send()).rejects.toThrow("has ended");
+    expect(ended.delivery).not.toHaveBeenCalled();
+
+    const uncertain = await started();
+    uncertain.delivery.mockResolvedValueOnce({ delivery: "unknown", httpStatus: null });
+    await uncertain.send();
+    expect(await uncertain.service.recoveryNeeded(uncertain.company.id, uncertain.agent.id)).toBe(false);
+    expect((await uncertain.offer()).id).not.toBe(uncertain.early.id);
+  });
+
+  it("allows new routine credentials once an empty wake's run has ended", async () => {
+    const f = await started();
+    await f.send();
+    const replace = () => f.service.configure({ ...f.config, expectedRevision: 1, webhookKey: "replacement-sender-key" });
+    await expect(replace()).rejects.toThrow("before replacing routine credentials");
+    await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, f.run.id));
+    expect(await replace()).toMatchObject({ verified: false });
+    await expect(f.service.acknowledge(f.principal, f.ack)).rejects.toThrow("authority changed");
+  });
+
+  it("starts early only for a new direct chat that Grok will answer", async () => {
+    const f = await started();
+    await db.delete(grokBotDispatches).where(eq(grokBotDispatches.id, f.early.id));
+    const chat = { ...f.run, contextSnapshot: { source: "issue.comment", conversationMode: true } };
+    const agent = { ...f.agent, adapterConfig: { provider: "grok_bot", externalBindingId: f.pairing.bindingId } };
+    const early = () => db.select().from(grokBotDispatches).where(and(eq(grokBotDispatches.bindingId, f.pairing.bindingId),
+      eq(grokBotDispatches.kind, "mailbox_updated")));
+    await startEarlyGrokChatWake(db, chat, { ...agent, runtimeConfig: { aiConnection: { mode: "router", connectionId: randomUUID() } } });
+    await startEarlyGrokChatWake(db, { ...chat, retryOfRunId: randomUUID() }, agent);
+    await startEarlyGrokChatWake(db, { ...chat, contextSnapshot: { source: "issue.update" } }, agent);
+    await startEarlyGrokChatWake(db, { ...chat, contextSnapshot: { ...chat.contextSnapshot, conversationMode: false } }, agent);
+    await startEarlyGrokChatWake(db, { ...chat, contextSnapshot: { ...chat.contextSnapshot, grokProactiveRequest: { bindingId: f.pairing.bindingId } } }, agent);
+    await startEarlyGrokChatWake(db, chat, { ...agent, adapterConfig: { provider: "grok_bot" } });
+    expect(await early()).toEqual([]);
+    await startEarlyGrokChatWake(db, chat, agent);
+    expect(await early()).toMatchObject([{ status: "prepared", assignmentId: null }]);
+  });
+
+  it("stops waiting for a slow offer, which then gets its own wake", async () => {
+    const f = await started();
+    await f.send();
+    const service = grokRoutineService(db, f.delivery, { earlyOfferWaitMs: 300 });
+    expect(await service.acknowledge(f.principal, f.ack)).toMatchObject({ offerAvailable: false });
+    const normal = await f.offer();
+    expect(normal.id).not.toBe(f.early.id);
+    await f.service.send(f.company.id, f.agent.id, normal.id);
+    expect(await service.acknowledge(f.principal, { ...f.ack, correlationId: normal.id })).toMatchObject({ offerAvailable: true, assignmentId: f.work.id });
+  });
+
+  it("explains that a rejected early wake needs no retry", async () => {
+    const f = await started();
+    f.delivery.mockResolvedValueOnce({ delivery: "rejected", httpStatus: 429 });
+    await f.send();
+    await expect(f.service.retryRejected(f.company.id, f.agent.id, f.config.operatorId, f.early.id)).rejects.toThrow("needs no retry");
+    expect((await f.offer()).id).not.toBe(f.early.id);
+  });
+
+  it("keeps the recovery hold when a wake that carries work has an uncertain delivery", async () => {
+    const f = await started();
+    await f.offer();
+    f.delivery.mockResolvedValueOnce({ delivery: "unknown", httpStatus: null });
+    await f.send();
+    expect(await f.service.recoveryNeeded(f.company.id, f.agent.id)).toBe(true);
+  });
+
+  it("refuses another connection's acknowledgement and skips an unverified routine", async () => {
+    const f = await started();
+    const other = await fixture();
+    await f.send();
+    await expect(other.service.acknowledge(other.principal, f.ack)).rejects.toThrow("outside this connection");
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: other.company.id, agentId: other.agent.id, status: "running" }).returning();
+    expect(await other.service.reserveEarlyChatWake(run!, other.pairing.bindingId)).toBeNull();
+  });
+});
 
 describe("durable Grok routine qualification", () => {
   it("reads the current Grok routine and its last exchange in one statement before checking recovery", async () => {

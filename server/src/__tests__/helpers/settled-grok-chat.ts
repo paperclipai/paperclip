@@ -113,3 +113,23 @@ export function grokSleepAssertions(inspect: (grok?: boolean, catalog?: boolean)
   };
   return { held, quiet };
 }
+
+/** An early wake without work holds sleep only until its run ends and its delivery settles or expires. */
+export async function checkEarlyWakeSleep(db: Db, runId: string, dt: Date, { held, quiet }: ReturnType<typeof grokSleepAssertions>) {
+  await quiet();
+  const early = eq(grokBotDispatches.sourceEventId, `early-chat-run:${runId}`);
+  await db.update(grokBotDispatches).set({ sourceEventId: `early-chat-run:${runId}`, assignmentId: null })
+    .where(eq(grokBotDispatches.kind, "mailbox_updated"));
+  await quiet();
+  await db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(heartbeatRuns.id, runId));
+  await held("grok_bot_dispatches");
+  await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: dt }).where(eq(heartbeatRuns.id, runId));
+  for (const status of ["sending", "accepted", "unknown"] as const) {
+    await db.update(grokBotDispatches).set({ status, acknowledgedAt: null, expiresAt: new Date("2099-01-01") }).where(early);
+    await held("grok_bot_dispatches");
+    await db.update(grokBotDispatches).set({ expiresAt: new Date(0) }).where(early);
+    await quiet();
+  }
+  await db.update(grokBotDispatches).set({ status: "prepared" }).where(early);
+  await held("grok_bot_dispatches");
+}

@@ -163,6 +163,10 @@ describe("durable Dot Runner integration (part 2)", () => {
     const { f, heartbeat, issueId, assignment, assignmentId, call, work, close } =
       await startGrokChatAssignment("What is 19 plus 23?", { includeAssignment: "default", accept: false });
     try {
+      // The chat reserved its wake at run start, and the offer filled that wake.
+      expect(await db.select({ source: grokBotDispatches.sourceEventId, assignmentId: grokBotDispatches.assignmentId })
+        .from(grokBotDispatches).where(and(eq(grokBotDispatches.bindingId, assignment.bindingId), eq(grokBotDispatches.kind, "mailbox_updated"))))
+        .toEqual([{ source: `early-chat-run:${assignment.runId}`, assignmentId }]);
       const input = { ...work.replyCall, assignmentId: assignmentId.toUpperCase(),
         requestId: "aBcDEf12-3456-4789-ABcD-ef1234567890", arguments: { ...work.replyCall.arguments, summary: "42" } };
       const requestId = input.requestId.toLowerCase();

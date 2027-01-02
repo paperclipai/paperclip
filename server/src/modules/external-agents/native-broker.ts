@@ -671,7 +671,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
           if (provider === "muse" && !old) await publishDeferredMuseChatFeedback(tx, binding, a);
           if (grokWake) await grokWake.reserve({
             companyId: binding.companyId, agentId: binding.agentId, bindingId: binding.id,
-            assignmentId: a.id, sourceEventId: event.sourceEventId, kind: "mailbox_updated",
+            assignmentId: a.id, runId, sourceEventId: event.sourceEventId, kind: "mailbox_updated",
           });
           return old ? undefined : { providerKind: binding.providerKind };
         }));

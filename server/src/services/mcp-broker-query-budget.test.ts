@@ -23,7 +23,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
-import { checkGrokHistoryBudget, grokSleepAssertions, seedGrokSleepBinding } from "../__tests__/helpers/settled-grok-chat.js";
+import { checkEarlyWakeSleep, checkGrokHistoryBudget, grokSleepAssertions, seedGrokSleepBinding } from "../__tests__/helpers/settled-grok-chat.js";
 import { meterDatabaseStatements } from "../__tests__/helpers/database-statement-meter.js";
 import {
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
@@ -692,7 +692,7 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
 
   it("holds Grok sleep during uncertain delivery, missing receipts and pending accounting", async () => {
     const { dt, held, quiet, chat } = await grokSleepFixture();
-    const { operations, mailbox } = await chat();
+    const { runId, operations, mailbox } = await chat();
     await quiet();
     for (const status of ["prepared", "sending", "accepted", "unknown"] as const) {
       await db.update(grokBotDispatches).set({ status, acknowledgedAt: null }).where(mailbox);
@@ -717,7 +717,7 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
     await db.update(heartbeatRuns).set({ costAccountingPending: true });
     await held("dot_runner_assignments");
     await db.update(heartbeatRuns).set({ costAccountingPending: false });
-    await quiet();
+    await checkEarlyWakeSleep(db, runId, dt, { held, quiet });
   });
 
   it("holds Grok sleep for workspace recovery and retired routines", async () => {

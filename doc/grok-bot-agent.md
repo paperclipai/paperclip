@@ -254,6 +254,11 @@ For a mailbox wake, set `includeAssignment` to true when the tool supports it
 to request an inline offer. A verified direct message from the pairing operator
 can include a compact offer even when this field is omitted. Set it to false
 to request a receipt without the offer. The webhook carries only references.
+For a person's new chat message, Paperclip sends this wake when the run starts,
+before the offer exists. The acknowledgment then waits up to twelve seconds for
+that run to offer its work, so keep the call open. If the work is not ready in
+that time, `offerAvailable` is false and the run sends another wake when it has
+work to offer. Retries use the normal wake.
 If the run loses the task or starts stopping during the inbox lookup, the
 acknowledgment can succeed with `offerAvailable: false`. Stop without starting
 work, even if an earlier response included the assignment.

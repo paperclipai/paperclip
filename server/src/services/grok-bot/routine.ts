@@ -1,10 +1,11 @@
+import { inUuidArray } from "../../database-id-filter.js";
 import { hasGrokChatOfferMarkdown } from "../../lib/task-markdown-context.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { and, asc, desc, eq, gt, inArray, isNull, isNotNull, lte, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, isNotNull, lte, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { companies, dotAgentBindings as bindings, dotRunnerAssignments as assignments,
-  grokBotRoutines as routines, grokBotDispatches as dispatches, mcpOauthGrants, type Db } from "@paperclipai/db";
+  grokBotRoutines as routines, grokBotDispatches as dispatches, heartbeatRuns, mcpOauthGrants, type Db } from "@paperclipai/db";
 import { authorizeExternalBotBinding, authorizeExternalBotOperator, grokGrantAccessIsCurrent } from "../external-bot-authority.js";
 import { McpOAuthError, type McpPrincipal } from "../public-mcp/oauth.js";
 import { secretService } from "../secrets.js";
@@ -12,6 +13,7 @@ import { scheduleAgentLifecycle } from "../agent-lifecycle.js";
 import { logActivity } from "../activity-log.js";
 import { deliverGrokRoutineWake, validateGrokRoutineCredential, type GrokRoutineDelivery, type GrokRoutineWake } from "./webhook.js";
 
+import { GROK_EARLY_WAKE_PREFIX, unfilledEarlyWakeRunId } from "./early-wake-source.js";
 import { grokWorkspaceInspectionCandidates, inspectGrokWorkspaceObligations } from "./workspace-inspection.js";
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -37,8 +39,24 @@ export async function lockGrokRoutineAcceptance(database: Db, bindingId: string)
   await database.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`grok-routine-acceptance:${bindingId}`}, 0))`);
 }
 
+const EARLY_WAKE_OFFER_WAIT_MS = 12_000;
+const EARLY_WAKE_OFFER_POLL_MS = 200;
+
 /** Existing shared agent grants and assignments own authority; routines only wake the Bot. */
-export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutineWake) {
+export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutineWake, { earlyOfferWaitMs = EARLY_WAKE_OFFER_WAIT_MS } = {}) {
+  // An early wake that never received an assignment offered no work, so an
+  // uncertain delivery of it leaves nothing to inspect.
+  const offeredWork = or(ne(dispatches.kind, "mailbox_updated"), isNotNull(dispatches.assignmentId));
+
+  async function anyRunIsCurrent(database: Db, companyId: string, agentId: string, runIds: string[]) {
+    if (!runIds.length) return false;
+    const [run] = await database.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "running"), inUuidArray(heartbeatRuns.id, runIds))).limit(1);
+    return !!run;
+  }
+  const earlyRunIsCurrent = (database: Db, companyId: string, agentId: string, runId: string) =>
+    anyRunIsCurrent(database, companyId, agentId, [runId]);
+
   async function current(database: Db, companyId: string, agentId: string, bindingId: string, lock = false, allowPaused = false) {
     const query = database.select().from(bindings).where(and(eq(bindings.id, bindingId), eq(bindings.companyId, companyId),
       eq(bindings.agentId, agentId), eq(bindings.providerKind, "grok_bot"), isNull(bindings.revokedAt)));
@@ -60,7 +78,7 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
 
   async function recoveryNeeded(companyId: string, agentId: string) {
     const uncertain = db.select({ id: dispatches.id }).from(dispatches).where(and(
-      eq(dispatches.companyId, companyId), eq(dispatches.routineId, routines.id),
+      eq(dispatches.companyId, companyId), eq(dispatches.routineId, routines.id), offeredWork,
       or(eq(dispatches.status, "unknown"),
         and(eq(dispatches.status, "sending"), lte(dispatches.updatedAt, new Date(Date.now() - 30_000))),
         and(eq(dispatches.status, "accepted"), lte(dispatches.expiresAt, new Date()))),
@@ -133,7 +151,10 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
       const { binding } = await current(database, input.companyId, input.agentId, input.bindingId, true);
       const [active] = await tx.select({ id: assignments.id }).from(assignments).where(and(eq(assignments.bindingId, binding.id), inArray(assignments.status, ["offered", "accepted"])));
       const [old] = await tx.select().from(routines).where(eq(routines.bindingId, binding.id)).for("update");
-      const [pending] = old ? await tx.select({ id: dispatches.id }).from(dispatches).where(and(eq(dispatches.routineId, old.id), eq(dispatches.routineRevision, old.revision), inArray(dispatches.status, ["prepared", "sending", "accepted", "unknown"]))) : [];
+      const unsettled = old ? await tx.select().from(dispatches).where(and(eq(dispatches.routineId, old.id), eq(dispatches.routineRevision, old.revision), inArray(dispatches.status, ["prepared", "sending", "accepted", "unknown"]))) : [];
+      // An early wake whose run ended never offered work, so there is nothing to recover.
+      const earlyRunIds = unsettled.flatMap(row => unfilledEarlyWakeRunId(row) ?? []);
+      const pending = earlyRunIds.length < unsettled.length || await anyRunIsCurrent(database, input.companyId, input.agentId, earlyRunIds);
       if (active || pending || old?.recoveryRequiredAt) throw fail("Inspect and recover existing Paperclip work before replacing routine credentials.");
       if ((old?.revision ?? 0) !== input.expectedRevision) throw fail("Routine configuration changed. Reload before replacing it.");
       const revision = (old?.revision ?? 0) + 1;
@@ -156,7 +177,7 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
   }
 
   async function reserve(input: { companyId: string; agentId: string; bindingId: string; sourceEventId: string;
-    kind: GrokRoutineWake["kind"]; assignmentId?: string; after?: number;
+    kind: GrokRoutineWake["kind"]; assignmentId?: string; runId?: string; after?: number;
     expectedAuthority?: { grantId: string; generation: number; routineRevision: number } }) {
     if (await recoveryNeeded(input.companyId, input.agentId)) throw fail("Inspect and recover remote work before another delivery.");
     return db.transaction(async tx => {
@@ -172,6 +193,21 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
       const [old] = await tx.select().from(dispatches).where(and(eq(dispatches.bindingId, binding.id),
         eq(dispatches.bindingGeneration, binding.generation), eq(dispatches.routineRevision, routine.revision), eq(dispatches.sourceEventId, input.sourceEventId)));
       if (old) return old;
+      if (input.kind === "mailbox_updated" && input.assignmentId && input.runId) {
+        // The Bot is already starting for this run. Give that wake the work
+        // instead of starting a second routine. An answered or failed early
+        // wake cannot carry it, so those fall through to a normal wake.
+        const [early] = await tx.select().from(dispatches).where(and(eq(dispatches.companyId, input.companyId),
+          eq(dispatches.bindingId, binding.id), eq(dispatches.bindingGeneration, binding.generation), eq(dispatches.grantId, grant.id),
+          eq(dispatches.routineRevision, routine.revision), eq(dispatches.sourceEventId, GROK_EARLY_WAKE_PREFIX + input.runId))).for("update");
+        // A replayed offer event finds the wake it already filled.
+        if (early?.assignmentId === input.assignmentId) return early;
+        if (early && !early.assignmentId && ["prepared", "sending", "accepted"].includes(early.status) && early.expiresAt > new Date()) {
+          const [filled] = await tx.update(dispatches).set({ assignmentId: input.assignmentId, updatedAt: new Date() })
+            .where(eq(dispatches.id, early.id)).returning();
+          return filled!;
+        }
+      }
       const [active] = input.kind === "verify" ? await tx.select({ id: assignments.id }).from(assignments).where(and(eq(assignments.bindingId, binding.id), inArray(assignments.status, ["offered", "accepted"]))) : [];
       if (active) throw fail("Finish or stop current Paperclip work before verifying the routine again.");
       const [pending] = input.kind === "verify" ? await tx.select({ id: dispatches.id }).from(dispatches).where(and(eq(dispatches.routineId, routine.id), eq(dispatches.routineRevision, routine.revision), eq(dispatches.kind, "verify"), inArray(dispatches.status, ["prepared", "sending", "accepted", "unknown"]))) : [];
@@ -196,6 +232,17 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
     });
   }
 
+  /** Start the Bot while the Runner prepares a direct chat. Skips quietly unless the routine is ready for work. */
+  async function reserveEarlyChatWake(run: { id: string; companyId: string; agentId: string }, bindingId: string) {
+    const [ready] = await db.select({ id: routines.id }).from(routines)
+      .innerJoin(bindings, and(eq(bindings.id, routines.bindingId), eq(bindings.companyId, routines.companyId)))
+      .where(and(eq(routines.companyId, run.companyId), eq(routines.agentId, run.agentId), eq(routines.bindingId, bindingId),
+        isNotNull(routines.verifiedAt), isNull(routines.recoveryRequiredAt), eq(bindings.status, "ready"), isNull(bindings.revokedAt)));
+    if (!ready || await recoveryNeeded(run.companyId, run.agentId)) return null;
+    return reserve({ companyId: run.companyId, agentId: run.agentId, bindingId,
+      sourceEventId: GROK_EARLY_WAKE_PREFIX + run.id, kind: "mailbox_updated" });
+  }
+
   async function send(companyId: string, agentId: string, correlationId: string) {
     const intent = await db.transaction(async tx => {
       const database = tx as unknown as Db;
@@ -206,7 +253,10 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
       if (!routine || routine.agentId !== agentId || row.grantId !== binding.grantId || row.bindingGeneration !== binding.generation
         || row.routineRevision !== routine.revision || routine.recoveryRequiredAt) throw fail("Dispatch authority changed.");
       if (row.status !== "prepared") return null;
-      if (row.kind === "mailbox_updated") {
+      const earlyRunId = unfilledEarlyWakeRunId(row);
+      if (earlyRunId) {
+        if (!await earlyRunIsCurrent(database, companyId, agentId, earlyRunId)) throw fail("The run for this early wake has ended.");
+      } else if (row.kind === "mailbox_updated") {
         if (!row.assignmentId) throw fail("Work wake requires an admitted assignment.");
         const { dotRunnerBroker } = await import("../dot-runner-broker.js");
         await dotRunnerBroker(database).assertWakeAuthority(companyId, agentId, row.bindingId, row.assignmentId, { requireOffered: true });
@@ -227,18 +277,27 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
       const secret = await secretService(db).resolveSecretValue(companyId, intent.routine.secretId, intent.routine.secretVersion,
         { accessContext: { consumerType: "agent", consumerId: agentId, configPath: "grok.routine", actorType: "system", actorId: "grok-dispatch" } });
       const handoff = async (database: Db) => {
+        // An early wake can receive its assignment while credentials resolve.
+        const [latest] = unfilledEarlyWakeRunId(intent.row)
+          ? await database.select().from(dispatches).where(eq(dispatches.id, correlationId)) : [intent.row];
+        const assignmentId = latest?.assignmentId;
         // Acceptance may have committed while credentials were resolving. An
         // obsolete, unsent wake is cancellation, not a provider rejection.
-        if (intent.row.kind === "mailbox_updated") {
+        if (assignmentId && intent.row.kind === "mailbox_updated") {
           const [assignment] = await database.select({ status: assignments.status }).from(assignments)
-            .where(and(eq(assignments.id, intent.row.assignmentId!), eq(assignments.bindingId, intent.row.bindingId)));
+            .where(and(eq(assignments.id, assignmentId), eq(assignments.bindingId, intent.row.bindingId)));
           if (assignment && assignment.status !== "offered") return { delivery: "cancelled" as const, httpStatus: null };
         }
         // Recheck after acquiring the acceptance lock and resolving credentials.
         await current(database, companyId, agentId, intent.row.bindingId);
         if (intent.row.kind === "mailbox_updated") {
-          const { dotRunnerBroker } = await import("../dot-runner-broker.js");
-          await dotRunnerBroker(database).assertWakeAuthority(companyId, agentId, intent.row.bindingId, intent.row.assignmentId!, { requireOffered: true });
+          const earlyRunId = latest && unfilledEarlyWakeRunId(latest);
+          if (earlyRunId) {
+            if (!await earlyRunIsCurrent(database, companyId, agentId, earlyRunId)) return { delivery: "cancelled" as const, httpStatus: null };
+          } else {
+            const { dotRunnerBroker } = await import("../dot-runner-broker.js");
+            await dotRunnerBroker(database).assertWakeAuthority(companyId, agentId, intent.row.bindingId, assignmentId!, { requireOffered: true });
+          }
         }
         // Recovery and credential rotation can complete while the sender is
         // loading credentials. Match the durable intent immediately before
@@ -265,7 +324,7 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
       const [changed] = await tx.update(dispatches).set({ status: outcome.delivery, httpStatus: outcome.httpStatus, updatedAt: new Date() })
         .where(and(eq(dispatches.id, correlationId), eq(dispatches.status, "sending"))).returning();
       // A matching authenticated reply can win this race and reconcile delivery.
-      if (changed?.status === "unknown") await tx.update(routines).set({ recoveryRequiredAt: new Date(), recoveryReason: "dispatch", updatedAt: new Date() })
+      if (changed?.status === "unknown" && !unfilledEarlyWakeRunId(changed)) await tx.update(routines).set({ recoveryRequiredAt: new Date(), recoveryReason: "dispatch", updatedAt: new Date() })
         .where(and(eq(routines.id, intent.routine.id), eq(routines.revision, intent.routine.revision),
           or(isNull(routines.recoveryReason), eq(routines.recoveryReason, "dispatch"))));
     });
@@ -281,6 +340,7 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
     const { binding } = await current(db, companyId, agentId, row.dispatch.bindingId);
     if (row.dispatch.grantId !== binding.grantId || row.dispatch.bindingGeneration !== binding.generation
       || row.dispatch.routineRevision !== row.routine.revision) throw fail("Rejected delivery authority changed.");
+    if (unfilledEarlyWakeRunId(row.dispatch)) throw fail("This early wake carried no work, so it needs no retry. Paperclip sends another wake when the run offers its work.");
     if (row.dispatch.kind === "mailbox_updated") {
       if (!row.dispatch.assignmentId) throw fail("Work wake requires an admitted assignment.");
       const { dotRunnerBroker } = await import("../dot-runner-broker.js");
@@ -307,7 +367,7 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
       eq(dispatches.bindingId, bindingId), eq(dispatches.assignmentId, assignmentId), eq(dispatches.kind, "mailbox_updated"),
       inArray(dispatches.status, ["prepared", "sending", "accepted", "unknown"])));
     const [uncertain] = await db.select({ id: dispatches.id }).from(dispatches).where(and(eq(dispatches.companyId, companyId),
-      eq(dispatches.bindingId, bindingId), or(eq(dispatches.status, "unknown"),
+      eq(dispatches.bindingId, bindingId), offeredWork, or(eq(dispatches.status, "unknown"),
         and(eq(dispatches.status, "sending"), lte(dispatches.updatedAt, new Date(Date.now() - 30_000))),
         and(eq(dispatches.status, "accepted"), lte(dispatches.expiresAt, new Date()))))).limit(1);
     // A canonical finish closes this session; it never proves a webhook ACK or
@@ -316,10 +376,24 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
       .where(and(eq(routines.companyId, companyId), eq(routines.bindingId, bindingId), eq(routines.recoveryReason, "dispatch")));
   }
 
+  /** Holds no lock, so the run can offer its work while the Bot waits. */
+  async function waitForEarlyWakeOffer(binding: typeof bindings.$inferSelect, grantId: string, correlationId: string) {
+    const deadline = performance.now() + earlyOfferWaitMs;
+    for (;;) {
+      const [row] = await db.select().from(dispatches).where(and(eq(dispatches.id, correlationId), eq(dispatches.companyId, binding.companyId),
+        eq(dispatches.bindingId, binding.id), eq(dispatches.grantId, grantId)));
+      const runId = row && unfilledEarlyWakeRunId(row);
+      if (!runId || !["sending", "accepted", "unknown"].includes(row.status) || performance.now() >= deadline
+        || !await earlyRunIsCurrent(db, binding.companyId, binding.agentId, runId)) return;
+      await new Promise(resolve => setTimeout(resolve, EARLY_WAKE_OFFER_POLL_MS));
+    }
+  }
+
   async function acknowledgeWithOfferHint(principal: McpPrincipal, raw: Ack) {
     const input = grokWakeAcknowledgementSchema.parse(raw);
     const binding = await authorizeExternalBotBinding(db, principal, { provider: "grok_bot", requireReady: false, allowPaused: true });
     if (input.bindingId !== binding.id || input.bindingGeneration !== binding.generation) throw fail("Wake is outside this connection.");
+    await waitForEarlyWakeOffer(binding, principal.grant.id, input.correlationId);
     const result = await db.transaction(async tx => {
       const database = tx as unknown as Db;
       const { binding: currentBinding } = await current(database, binding.companyId, binding.agentId, binding.id, true, true);
@@ -335,6 +409,10 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
         if (row.status === "cancelled") throw fail("Verification was cancelled.");
         await authorizeExternalBotBinding(database, principal, { provider: "grok_bot", requireReady: false });
         if (!input.challenge || !row.challengeHash || !timingSafeEqual(Buffer.from(digest(input.challenge)), Buffer.from(row.challengeHash))) throw fail("Verification challenge does not match.");
+      } else if (unfilledEarlyWakeRunId(row)) {
+        // No work arrived for this wake. The run sends a normal wake if it still offers some.
+        if (input.challenge) throw fail("This wake is not a verification challenge.");
+        if (row.status === "cancelled") throw fail("Wake was cancelled.");
       } else {
         if (input.challenge) throw fail("This wake is not a verification challenge.");
         const [assignment] = row.assignmentId ? await tx.select().from(assignments).where(and(eq(assignments.id, row.assignmentId),
@@ -363,7 +441,7 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
       await tx.update(routines).set({ lastContactAt: new Date(), updatedAt: new Date(),
         ...(row.kind === "verify" ? { verifiedAt: new Date(), verifiedGrantId: principal.grant.id } : {}) }).where(eq(routines.id, routine.id));
       if (row.kind !== "authority_revoked") {
-        const [other] = await tx.select({ id: dispatches.id }).from(dispatches).where(and(eq(dispatches.routineId, routine.id),
+        const [other] = await tx.select({ id: dispatches.id }).from(dispatches).where(and(eq(dispatches.routineId, routine.id), offeredWork,
           or(eq(dispatches.status, "unknown"), and(eq(dispatches.status, "sending"), lte(dispatches.updatedAt, new Date(Date.now() - 30_000))),
             and(eq(dispatches.status, "accepted"), lte(dispatches.expiresAt, new Date()))))).limit(1);
         if (!other) await tx.update(routines).set({ recoveryRequiredAt: null, recoveryReason: null })
@@ -382,5 +460,5 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
   async function acknowledge(principal: McpPrincipal, raw: Ack) {
     return (await acknowledgeWithOfferHint(principal, raw)).receipt;
   }
-  return { state, configure, reserve, send, acknowledge, acknowledgeWithOfferHint, settleWorkNotifications, recoveryNeeded, recover, retryRejected };
+  return { state, configure, reserve, reserveEarlyChatWake, send, acknowledge, acknowledgeWithOfferHint, settleWorkNotifications, recoveryNeeded, recover, retryRejected };
 }

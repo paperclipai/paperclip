@@ -1,3 +1,4 @@
+import { unfilledEarlyWakeSql } from "../../services/grok-bot/early-wake-source.js";
 import { finishedIdleRun } from "../../services/idle-work-proof.js";
 
 function grokCompletionReceipts(alias: string) {
@@ -69,6 +70,10 @@ function mailboxCheck(provider: "dot" | "muse") {
           AND b.status = 'revoked' AND b.revoked_at IS NOT NULL)))) IS NOT TRUE` };
 }
 
+// A wake that started the Bot before its run offered work. Without an assignment
+// it gave the Bot nothing to do, so it leaves nothing to wait for once its run ends.
+const emptyEarlyWake = unfilledEarlyWakeSql("d");
+
 export const idleExternalAgentHistoryChecks = [
   { reason: "dot_agent_bindings", query: `SELECT 1 FROM dot_agent_bindings b WHERE (
     b.provider_kind = 'openai_dot' AND b.status = 'revoked' AND b.revoked_at IS NOT NULL AND b.pairing_code_hash IS NULL
@@ -82,12 +87,16 @@ export const idleExternalAgentHistoryChecks = [
       WHERE r.id = d.routine_id AND r.binding_id = d.binding_id AND r.binding_generation = d.binding_generation
         AND r.company_id = d.company_id AND r.verified_grant_id = d.grant_id
         AND d.routine_revision > 0 AND d.routine_revision <= r.revision)
-    AND ((d.status = 'acknowledged' AND d.sent_at IS NOT NULL AND d.acknowledged_at IS NOT NULL)
-      OR (d.status IN ('rejected', 'cancelled') AND d.acknowledged_at IS NULL))
-    AND ((d.kind = 'verify' AND d.assignment_id IS NULL) OR (d.kind = 'mailbox_updated' AND EXISTS (
+    AND (((d.status = 'acknowledged' AND d.sent_at IS NOT NULL AND d.acknowledged_at IS NOT NULL)
+      OR (d.status IN ('rejected', 'cancelled') AND d.acknowledged_at IS NULL)
+      OR (${emptyEarlyWake.matches} AND d.status IN ('sending', 'accepted', 'unknown') AND d.expires_at <= now()))
+    AND ((d.kind = 'verify' AND d.assignment_id IS NULL) OR (${emptyEarlyWake.matches} AND NOT EXISTS (
+      SELECT 1 FROM heartbeat_runs run WHERE run.company_id = d.company_id AND run.status IN ('queued', 'running')
+        AND run.id = ${emptyEarlyWake.runId}))
+      OR (d.kind = 'mailbox_updated' AND EXISTS (
       SELECT 1 FROM dot_runner_assignments a WHERE a.id = d.assignment_id AND a.company_id = d.company_id
         AND a.binding_id = d.binding_id AND a.binding_generation = d.binding_generation
-        AND a.status = 'settled' AND a.settled_at IS NOT NULL)))) IS NOT TRUE` },
+        AND a.status = 'settled' AND a.settled_at IS NOT NULL))))) IS NOT TRUE` },
   { reason: "muse_agent_bindings", query: `SELECT 1 FROM muse_agent_bindings b WHERE (
     b.status = 'revoked' AND b.revoked_at IS NOT NULL AND b.ticket_hash IS NULL AND b.challenge_hash IS NULL
     AND ((b.qualification_id IS NULL AND b.detector_removal_requested_at IS NULL)
