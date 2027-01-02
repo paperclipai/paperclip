@@ -10,10 +10,11 @@ import {
   type TaskModelOverrideInput,
   type TaskReasoningEffort,
 } from "@paperclipai/shared";
-import { codexLocalReasoningEffortsForModel } from "@paperclipai/adapter-codex-local";
-import { claudeLocalReasoningEffortsForModel } from "@paperclipai/adapter-claude-local";
-import { grokLocalReasoningEffortsForModel } from "@paperclipai/adapter-grok-local";
+import { codexLocalReasoningEffortsForModel, DEFAULT_CODEX_LOCAL_MODEL } from "@paperclipai/adapter-codex-local";
+import { claudeLocalReasoningEffortsForModel, resolveClaudeModel } from "@paperclipai/adapter-claude-local";
+import { grokLocalReasoningEffortsForModel, DEFAULT_GROK_LOCAL_MODEL } from "@paperclipai/adapter-grok-local";
 import { listAdapterModels } from "../adapters/registry.js";
+import { unprocessable } from "../errors.js";
 
 export interface AgentModelRuntimeTarget {
   adapterType: string;
@@ -122,6 +123,103 @@ function supportedEffortsForCatalogAdapter(
   if (catalogAdapter === "claude_local") return claudeLocalReasoningEffortsForModel(model);
   if (catalogAdapter === "grok_local") return grokLocalReasoningEffortsForModel(model);
   return null;
+}
+
+const ISSUE_EFFORT_OVERRIDE_KEYS = ["modelReasoningEffort", "reasoningEffort", "thinkingEffort", "effort"] as const;
+/** Runner task projection reads these aliases, in this order. */
+const RUNNER_EFFORT_ALIAS_KEYS = ["modelReasoningEffort", "reasoningEffort", "effort"] as const;
+
+function plainEnvBindings(config: Record<string, unknown>): Record<string, unknown> {
+  const env = asConfigRecord(config.env as Record<string, unknown> | null);
+  const plain: Record<string, unknown> = {};
+  for (const [key, binding] of Object.entries(env)) {
+    if (typeof binding === "string") plain[key] = binding;
+    else if (binding && typeof binding === "object" && "type" in binding
+      && (binding as { type?: unknown }).type === "plain"
+      && typeof (binding as { value?: unknown }).value === "string") {
+      plain[key] = (binding as unknown as { value: string }).value;
+    }
+  }
+  return plain;
+}
+
+/** The model the run will use, following the harness runtime rules. */
+function resolveIssueEffortModel(
+  adapterType: string,
+  catalogAdapter: string,
+  agentConfig: Record<string, unknown>,
+  overrideConfig: Record<string, unknown>,
+): string | null {
+  const model = readTrimmedString(overrideConfig.model) ?? readTrimmedString(agentConfig.model);
+  if (catalogAdapter === "grok_local") {
+    // Runner Grok runs grok-4.7 when the model is unset or grok-build.
+    if (adapterType === "paperclip_runner" && (!model || model === DEFAULT_GROK_LOCAL_MODEL)) return "grok-4.7";
+    return model ?? DEFAULT_GROK_LOCAL_MODEL;
+  }
+  if (catalogAdapter === "claude_local") {
+    // ANTHROPIC_MODEL in the agent env decides when no model is set.
+    return resolveClaudeModel(model, plainEnvBindings(agentConfig)) || null;
+  }
+  return model ?? DEFAULT_CODEX_LOCAL_MODEL;
+}
+
+/**
+ * Refuse an issue effort override that the assignee's harness does not read,
+ * or whose value the run model does not support. Without this check the
+ * override is stored and the error, or the silent ignore, shows only at run
+ * time. Adapters that publish no effort list keep the current behavior.
+ * The harness comes from the agent config only: a task cannot change the
+ * Runner provider, so a provider field in the override is ignored here too.
+ */
+export function assertIssueEffortOverrideSupported(
+  agent: AgentModelRuntimeTarget,
+  overrides: unknown,
+): void {
+  const overrideConfig = asConfigRecord(
+    asConfigRecord(overrides as Record<string, unknown> | null).adapterConfig as Record<string, unknown> | null,
+  );
+  const presentKeys = ISSUE_EFFORT_OVERRIDE_KEYS.filter((key) => {
+    const value = overrideConfig[key];
+    return value !== undefined && value !== null && value !== "";
+  });
+  if (presentKeys.length === 0) return;
+
+  const agentConfig = asConfigRecord(agent.adapterConfig);
+  const catalogAdapter = resolveCatalogAdapterType(agent.adapterType, agentConfig);
+  if (!["codex_local", "claude_local", "grok_local"].includes(catalogAdapter)) return;
+
+  const acceptedKey = resolveEffortConfigKey(agent.adapterType, agentConfig);
+  if (!acceptedKey) return;
+  const model = resolveIssueEffortModel(agent.adapterType, catalogAdapter, agentConfig, overrideConfig);
+  if (!model) return;
+  const supported = supportedEffortsForCatalogAdapter(catalogAdapter, model, acceptedKey) ?? [];
+
+  const fail = (message: string) => {
+    throw unprocessable(message, {
+      code: "issue_effort_override_unsupported",
+      acceptedEffortKey: acceptedKey,
+      supportedReasoningEfforts: supported,
+      model,
+    });
+  };
+
+  // Runner accepts the alias keys and reads the first one present.
+  const isRunner = agent.adapterType === "paperclip_runner";
+  const effectiveKey = isRunner
+    ? RUNNER_EFFORT_ALIAS_KEYS.find((key) => presentKeys.includes(key))
+    : presentKeys.includes(acceptedKey as typeof ISSUE_EFFORT_OVERRIDE_KEYS[number]) ? acceptedKey : undefined;
+  const wrongKeys = presentKeys.filter((key) => isRunner
+    ? !(RUNNER_EFFORT_ALIAS_KEYS as readonly string[]).includes(key)
+    : key !== acceptedKey);
+  if (wrongKeys.length > 0 || !effectiveKey) {
+    fail(`assigneeAdapterOverrides.adapterConfig.${wrongKeys[0] ?? presentKeys[0]} is not read by the assignee's ${catalogAdapter} harness; use ${acceptedKey} with one of: ${supported.join(", ") || "(no supported effort for this model)"}`);
+  }
+  const value = overrideConfig[effectiveKey!];
+  // A padded value is stored unchanged and rejected by the harness at run
+  // time, so refuse it here instead of comparing the trimmed form.
+  if (typeof value !== "string" || value !== value.trim() || !supported.includes(value)) {
+    fail(`assigneeAdapterOverrides.adapterConfig.${effectiveKey} value ${JSON.stringify(value)} is not supported for model ${model}; accepted values: ${supported.join(", ") || "(none)"}`);
+  }
 }
 
 async function listCatalogModelsForAgent(

@@ -1,5 +1,11 @@
-import { describe, expect, it, vi } from "vitest";
+import { randomUUID } from "node:crypto";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { eq, sql } from "drizzle-orm";
+import { agents, companies, createDb, issues } from "@paperclipai/db";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
+import { issueService } from "./issues.js";
 import {
+  assertIssueEffortOverrideSupported,
   resolveTaskAssigneeAdapterOverrides,
   summarizeAgentModelRuntime,
 } from "./task-model-override.js";
@@ -422,5 +428,153 @@ describe("resolveTaskAssigneeAdapterOverrides", () => {
   it("returns null when no override or modelTier=default is requested", async () => {
     expect(await resolveTaskAssigneeAdapterOverrides(null, {})).toBeNull();
     expect(await resolveTaskAssigneeAdapterOverrides(null, { modelTier: "default" })).toBeNull();
+  });
+});
+
+describe("assertIssueEffortOverrideSupported", () => {
+  it("refuses an effort value the assignee model does not support", () => {
+    expect(() => assertIssueEffortOverrideSupported(
+      { adapterType: "claude_local", adapterConfig: { model: "claude-haiku-4-5" } },
+      { adapterConfig: { effort: "high" } },
+    )).toThrowError(expect.objectContaining({ status: 422 }));
+  });
+
+  it("refuses an effort key the assignee harness does not read", () => {
+    expect(() => assertIssueEffortOverrideSupported(
+      { adapterType: "codex_local", adapterConfig: { model: "gpt-6-luna", modelReasoningEffort: "medium" } },
+      { adapterConfig: { effort: "low" } },
+    )).toThrowError(expect.objectContaining({ status: 422 }));
+  });
+
+  it("accepts the canonical key with a supported value for the override model", () => {
+    expect(() => assertIssueEffortOverrideSupported(
+      { adapterType: "claude_local", adapterConfig: { model: "claude-haiku-4-5" } },
+      { adapterConfig: { model: "claude-sonnet-4-6", effort: "max" } },
+    )).not.toThrow();
+  });
+
+  it("does not check adapters that publish no effort list", () => {
+    expect(() => assertIssueEffortOverrideSupported(
+      { adapterType: "process", adapterConfig: {} },
+      { adapterConfig: { effort: "high" } },
+    )).not.toThrow();
+  });
+
+  it("accepts Runner effort aliases the task projection reads", () => {
+    for (const key of ["effort", "reasoningEffort", "modelReasoningEffort"]) {
+      expect(() => assertIssueEffortOverrideSupported(
+        { adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6" } },
+        { adapterConfig: { [key]: "high" } },
+      )).not.toThrow();
+    }
+  });
+
+  it("ignores a task provider field Runner does not honor", () => {
+    expect(() => assertIssueEffortOverrideSupported(
+      { adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-haiku-4-5" } },
+      { adapterConfig: { provider: "opencode", effort: "high" } },
+    )).toThrowError(expect.objectContaining({ status: 422 }));
+  });
+
+  it("checks Grok Runner effort against the grok-4.7 runtime model", () => {
+    for (const adapterConfig of [
+      { provider: "acpx", acpxAgent: "grok" },
+      { provider: "acpx", acpxAgent: "grok", model: "grok-build" },
+    ]) {
+      expect(() => assertIssueEffortOverrideSupported(
+        { adapterType: "paperclip_runner", adapterConfig },
+        { adapterConfig: { reasoningEffort: "xhigh" } },
+      )).not.toThrow();
+    }
+  });
+
+  it("checks Claude effort against ANTHROPIC_MODEL when no model is set", () => {
+    expect(() => assertIssueEffortOverrideSupported(
+      { adapterType: "claude_local", adapterConfig: { env: { ANTHROPIC_MODEL: "claude-haiku-4-5" } } },
+      { adapterConfig: { effort: "high" } },
+    )).toThrowError(expect.objectContaining({ status: 422 }));
+  });
+
+  it("refuses a padded effort value the harness would reject unchanged", () => {
+    expect(() => assertIssueEffortOverrideSupported(
+      { adapterType: "codex_local", adapterConfig: { model: "gpt-6.1-sol" } },
+      { adapterConfig: { modelReasoningEffort: " high " } },
+    )).toThrowError(expect.objectContaining({ status: 422 }));
+  });
+});
+
+const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
+
+describeEmbeddedPostgres("issue effort override writes", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  const companyId = randomUUID();
+  const agentId = randomUUID();
+  const unsupported = { adapterConfig: { effort: "high" } };
+
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("paperclip-effort-override-");
+    db = createDb(database.connectionString);
+    await db.insert(companies).values({ id: companyId, name: "Effort override", issuePrefix: "EO" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Haiku agent",
+      adapterType: "claude_local", adapterConfig: { model: "claude-haiku-4-5" }, status: "idle" });
+  }, 90_000);
+  afterAll(async () => { await database?.cleanup(); });
+
+  it("refuses a create whose effort the assignee model does not support", async () => {
+    await expect(issueService(db).create(companyId, {
+      title: "Unsupported effort", assigneeAgentId: agentId, assigneeAdapterOverrides: unsupported,
+    })).rejects.toMatchObject({ status: 422 });
+  });
+
+  it("refuses an update that sets an unsupported effort", async () => {
+    const issue = await issueService(db).create(companyId, { title: "Plain task", assigneeAgentId: agentId });
+    await expect(issueService(db).update(issue.id, { assigneeAdapterOverrides: unsupported }))
+      .rejects.toMatchObject({ status: 422 });
+  });
+
+  it("keeps unrelated updates working when a stored override is unsupported", async () => {
+    const [issue] = await db.insert(issues).values({ companyId, title: "Stored override",
+      assigneeAgentId: agentId, assigneeAdapterOverrides: unsupported }).returning();
+    const updated = await issueService(db).update(issue!.id, { title: "Renamed task" });
+    expect(updated?.title).toBe("Renamed task");
+  });
+
+  it("does not save an unchecked effort when an assignee appears concurrently", async () => {
+    const [issue] = await db.insert(issues).values({ companyId, title: "Unassigned task" }).returning();
+    let releaseLock!: () => void;
+    let signalLockHeld!: () => void;
+    const lockHeld = new Promise<void>((resolve) => { signalLockHeld = resolve; });
+    const release = new Promise<void>((resolve) => { releaseLock = resolve; });
+    const assigning = db.transaction(async (tx) => {
+      await tx.select().from(issues).where(eq(issues.id, issue!.id)).for("update");
+      await tx.update(issues).set({ assigneeAgentId: agentId }).where(eq(issues.id, issue!.id));
+      signalLockHeld();
+      await release;
+    });
+    // Only start the update once the assigning transaction holds the row
+    // lock, so its pre-lock read still sees the unassigned issue.
+    await lockHeld;
+    const updating = issueService(db).update(issue!.id, { assigneeAdapterOverrides: unsupported });
+    const rejection = expect(updating).rejects.toMatchObject({ status: 409 });
+    // Wait until the update is actually blocked on the row lock instead of
+    // guessing with a sleep: poll pg_stat_activity for a lock waiter.
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      const rows = await db.execute(sql`
+        select count(*)::int as waiters from pg_stat_activity
+        where wait_event_type = 'Lock' and pid <> pg_backend_pid()
+      `);
+      const waiters = Number(Array.from(rows as unknown as Iterable<{ waiters: number }>)[0]?.waiters ?? 0);
+      if (waiters > 0) break;
+      if (Date.now() > deadline) throw new Error("update never blocked on the issue row lock");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    releaseLock();
+    await assigning;
+    await rejection;
+    const [after] = await db.select().from(issues).where(eq(issues.id, issue!.id));
+    expect(after?.assigneeAdapterOverrides).toBeNull();
   });
 });
