@@ -891,7 +891,7 @@ const support = await getEmbeddedPostgresTestSupport();
     });
   }
 
-  it.each(["release", "abort"] as const)("registers a relaunch writer before authentication without publishing the held run (%s)", async outcome => {
+  it.each(["release", "abort", "takeover"] as const)("registers a relaunch writer before authentication without publishing the held run (%s)", async outcome => {
     const dir = mkdtempSync(resolve(tmpdir(), "checkpoint-relaunch-"));
     const f = await fixture(new Date(Date.now() + 3_600_000));
     const core = checkpointAuthority(dir, f);
@@ -906,9 +906,15 @@ const support = await getEmbeddedPostgresTestSupport();
       await registration;
       expect(await parts(f.runId)).toEqual([]);
       expect(flushed).toBe(false);
-      if (outcome === "release") hold.release();
-      else hold.abort({ permanent: true });
-      await pending;
+      if (outcome === "takeover") {
+        await db.update(nativeRunFinalizations)
+          .set({ leaseOwner: randomUUID(), controllerGeneration: 2 })
+          .where(eq(nativeRunFinalizations.runId, f.runId));
+      }
+      if (outcome === "abort") hold.abort({ permanent: true });
+      else hold.release();
+      if (outcome === "takeover") await expect(pending).rejects.toThrow("native_runner_checkpoint_owner_lost");
+      else await pending;
       if (outcome === "release") expect(await parts(f.runId)).toContain("header");
       else expect(await parts(f.runId)).toEqual([]);
     } finally {
