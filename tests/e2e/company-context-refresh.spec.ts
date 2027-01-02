@@ -15,6 +15,8 @@ test.beforeAll(async () => {
     configFile: false,
     resolve: { alias: { "@": path.join(uiRoot, "src") } },
     esbuild: { jsx: "automatic" },
+    // Scan this fixture graph instead of the unrelated full application.
+    optimizeDeps: { entries: ["src/context/CompanyContext.tsx"], include: ["react-dom/client"] },
     server: { host: "127.0.0.1", port: 0 },
     plugins: [{
       name: "company-context-regression",
