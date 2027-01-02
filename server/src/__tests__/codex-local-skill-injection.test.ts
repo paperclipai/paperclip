@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { materializePaperclipSkillCopy } from "@paperclipai/adapter-utils/server-utils";
 import { ensureCodexSkillsInjected } from "@paperclipai/adapter-codex-local/server";
 
 async function makeTempDir(prefix: string): Promise<string> {
@@ -38,6 +39,74 @@ describe("codex local adapter skill injection", () => {
   afterEach(async () => {
     await Promise.all(Array.from(cleanupDirs).map((dir) => fs.rm(dir, { recursive: true, force: true })));
     cleanupDirs.clear();
+  });
+
+  it("replaces an ACPX copy and reads later published source edits", async () => {
+    const currentRepo = await makeTempDir("paperclip-codex-current-");
+    const skillsHome = await makeTempDir("paperclip-codex-home-");
+    cleanupDirs.add(currentRepo);
+    cleanupDirs.add(skillsHome);
+    await createPaperclipRepoSkill(currentRepo, "paperclip");
+    const source = path.join(currentRepo, "skills", "paperclip");
+    const target = path.join(skillsHome, "paperclip");
+    await materializePaperclipSkillCopy(source, target);
+    await fs.writeFile(path.join(source, "SKILL.md"), "published revision\n");
+    const logs: string[] = [];
+    const options = { skillsHome, skillsEntries: [{ key: paperclipKey, runtimeName: "paperclip", source }] };
+    await ensureCodexSkillsInjected(async (_stream, chunk) => { logs.push(chunk); }, options);
+    expect((await fs.lstat(target)).isSymbolicLink()).toBe(true);
+    expect(await fs.realpath(target)).toBe(await fs.realpath(source));
+    expect(logs.join("")).toContain('Repaired Codex skill "paperclip"');
+    await fs.writeFile(path.join(source, "SKILL.md"), "next published revision\n");
+    await ensureCodexSkillsInjected(async () => {}, options);
+    expect(await fs.readFile(path.join(target, "SKILL.md"), "utf8")).toBe("next published revision\n");
+    expect(await fs.readdir(skillsHome)).toEqual(["paperclip"]);
+  });
+
+  it.each(["absent", "malformed", "symlink"])("preserves a user directory with %s sentinel", async (sentinel) => {
+    const currentRepo = await makeTempDir("paperclip-codex-current-");
+    const skillsHome = await makeTempDir("paperclip-codex-home-");
+    cleanupDirs.add(currentRepo);
+    cleanupDirs.add(skillsHome);
+    await createPaperclipRepoSkill(currentRepo, "paperclip");
+    const target = path.join(skillsHome, "paperclip");
+    await fs.mkdir(target);
+    await fs.writeFile(path.join(target, "SKILL.md"), "user skill\n");
+    const marker = path.join(target, ".paperclip-materialized-skill.json");
+    if (sentinel === "malformed") await fs.writeFile(marker, "{broken");
+    if (sentinel === "symlink") {
+      const external = path.join(skillsHome, "external.json");
+      await fs.writeFile(external, JSON.stringify({ version: 1, sourceFingerprint: "synthetic" }));
+      await fs.symlink(external, marker);
+    }
+    const logs: string[] = [];
+    await ensureCodexSkillsInjected(async (_stream, chunk) => { logs.push(chunk); }, {
+      skillsHome,
+      skillsEntries: [{ key: paperclipKey, runtimeName: "paperclip", source: path.join(currentRepo, "skills", "paperclip") }],
+    });
+    expect((await fs.lstat(target)).isDirectory()).toBe(true);
+    expect(await fs.readFile(path.join(target, "SKILL.md"), "utf8")).toBe("user skill\n");
+    expect(logs.join("")).not.toContain("Repaired Codex skill");
+  });
+
+  it("restores the managed copy when link creation fails", async () => {
+    const currentRepo = await makeTempDir("paperclip-codex-current-");
+    const skillsHome = await makeTempDir("paperclip-codex-home-");
+    cleanupDirs.add(currentRepo);
+    cleanupDirs.add(skillsHome);
+    await createPaperclipRepoSkill(currentRepo, "paperclip");
+    const source = path.join(currentRepo, "skills", "paperclip");
+    const target = path.join(skillsHome, "paperclip");
+    await materializePaperclipSkillCopy(source, target);
+    const logs: string[] = [];
+    await ensureCodexSkillsInjected(async (_stream, chunk) => { logs.push(chunk); }, {
+      skillsHome, skillsEntries: [{ key: paperclipKey, runtimeName: "paperclip", source }],
+      linkSkill: async () => { throw new Error("synthetic link failure"); },
+    });
+    expect((await fs.lstat(target)).isDirectory()).toBe(true);
+    expect(await fs.readFile(path.join(target, "SKILL.md"), "utf8")).toBe(await fs.readFile(path.join(source, "SKILL.md"), "utf8"));
+    expect(logs.join("")).toContain("synthetic link failure");
+    expect(await fs.readdir(skillsHome)).toEqual(["paperclip"]);
   });
 
   it("repairs a Codex Paperclip skill symlink that still points at another live checkout", async () => {

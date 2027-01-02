@@ -6,6 +6,7 @@ import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provid
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
@@ -537,6 +538,33 @@ export async function ensureCodexSkillsInjected(
 
     try {
       const existing = await fs.lstat(target).catch(() => null);
+      if (existing?.isDirectory()) {
+        const sentinel = path.join(target, ".paperclip-materialized-skill.json");
+        const sentinelStat = await fs.lstat(sentinel).catch(() => null);
+        const metadata = sentinelStat?.isFile()
+          ? await fs.readFile(sentinel, "utf8").then((text) => parseObject(JSON.parse(text))).catch(() => null)
+          : null;
+        if (metadata?.version === 1 && typeof metadata.sourceFingerprint === "string") {
+          const backup = `${target}.materialized-${randomUUID()}`;
+          await fs.rename(target, backup);
+          try {
+            if (linkSkill) {
+              await linkSkill(entry.source, target);
+            } else {
+              await fs.symlink(entry.source, target);
+            }
+          } catch (err) {
+            await fs.rename(backup, target);
+            throw err;
+          }
+          await fs.rm(backup, { recursive: true, force: true });
+          await onLog(
+            "stdout",
+            `[paperclip] Repaired Codex skill "${entry.runtimeName}" into ${skillsHome}\n`,
+          );
+          continue;
+        }
+      }
       if (existing?.isSymbolicLink()) {
         const linkedPath = await fs.readlink(target).catch(() => null);
         const resolvedLinkedPath = linkedPath
