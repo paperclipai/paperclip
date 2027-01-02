@@ -57,10 +57,10 @@ authenticated reply before choosing **Done**. This creates no task. Use
 
 Only **Copy routine instructions** supplies text for the saved webhook routine.
 **Copy connection instructions** and **Copy tool refresh prompt** are separate
-one-time chat requests. In Grok Desktop **Activity**, a saved routine paragraph
-can appear cut off after 512 characters. If a sentence looks incomplete,
-compare it with the full routine prompt in Paperclip. A shortened preview
-does not tell you which instructions Grok ran.
+one-time chat requests. In Grok Desktop **Activity**, long paragraphs in the
+saved routine can appear cut off. If a sentence looks incomplete, compare it
+with the full routine prompt in Paperclip. A shortened preview does not tell
+you which instructions Grok ran.
 
 Manage the Bot from its agent's **Runtime** settings. This shows connection
 health, routine configuration, and verification. Model selection, local paths,
