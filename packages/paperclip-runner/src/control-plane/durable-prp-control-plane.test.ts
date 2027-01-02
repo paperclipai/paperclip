@@ -8485,7 +8485,13 @@ describe("host-tool callback orphaned by a server restart", () => {
       });
       const ack = await receiveSecure(reconnected);
       expect(ack?.kind).toBe("command_result_ack");
-      const ackReceipt = (ack?.payload as { warmTransition?: { commandFingerprint: string } })?.warmTransition;
+      const ackReceipt = (ack?.payload as {
+        warmTransition?: {
+          transitionId: string;
+          commandFingerprint: string;
+          oldAckedSourceSeq: number;
+        };
+      })?.warmTransition;
       expect(ackReceipt).toBeDefined();
       const expectedFingerprint = createHash("sha256")
         .update(
@@ -8497,6 +8503,49 @@ describe("host-tool callback orphaned by a server restart", () => {
         )
         .digest("hex");
       expect(ackReceipt!.commandFingerprint).toBe(expectedFingerprint);
+
+      // Warm-transition recovery (inspectWarmRunTransition & bootstrap ticket
+      // issuance) must match runnerd's sanitized pending.command against the
+      // controller's raw stored warmTransition.command.
+      const runnerState = {
+        schema: "paperclip.runner.durable.state.warm-transition.v1",
+        ...identity,
+        ackedSourceSeq: ackReceipt!.oldAckedSourceSeq,
+        nextSourceSeq: Number(ackReceipt!.oldAckedSourceSeq) + 1,
+        outbox: [],
+        pendingTerminalDelivery: null,
+        warmTransition: {
+          receipt: ackReceipt,
+          phase: "prepared",
+          command: { ...wireAttach, deadlineAt: null, precondition: null },
+          result: {
+            commandId: "cmd_staged_surrogate_attach",
+            commandType: "run.attach",
+            controllerSeq: attachCmd.controllerSeq,
+            status: "completed",
+            result: { ok: true },
+          },
+        },
+      };
+      expect(
+        inspectWarmRunTransition({
+          controlPlaneState: restored.store.state,
+          runnerState,
+          expectedNewIdentity: target,
+          expectedRunnerVersion,
+          expectedRunnerDigest,
+        }),
+      ).toMatchObject({
+        receipt: ackReceipt,
+        runnerIdentity: identity,
+        controllerIdentity: identity,
+        phase: "prepared",
+      });
+      const bootstrapTicket = restored.issueWarmTransitionBootstrapTicket({
+        transitionId: ackReceipt!.transitionId,
+        runnerState,
+      });
+      expect(bootstrapTicket).toEqual(expect.any(String));
       reconnected.socket.destroy();
     } finally {
       await core.stop();

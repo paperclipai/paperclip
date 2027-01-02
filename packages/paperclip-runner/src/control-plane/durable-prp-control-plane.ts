@@ -2488,7 +2488,7 @@ function warmTransitionRecoveryProof(input: WarmTransitionInspectionInput): {
       pending.phase === "prepared"
         ? transition.receipt.oldIdentity
         : transition.receipt.newIdentity;
-    const { status: _status, result: _result, ...wire } = transition.command;
+    const wire = wireCommand(transition.command);
     if (
       (pending.phase === "prepared" && transition.phase === "activated") ||
       (pending.phase === "activating" &&
