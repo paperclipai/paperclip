@@ -61,7 +61,7 @@ design target. Discover the connected account's actual tools and test them.
 | --- | --- | --- |
 | [Grok Bot](grok-bot-agent.md#asking-grok-about-paperclip) | Agent MCP can search and read tasks, read a document, list agents, people and projects, and create, comment on or update tasks. | A verified routine webhook wakes Grok. Grok calls back on `/mcp/runner` to acknowledge and retrieve the offer. |
 | [Dot](openai-dot-runner.md#using-paperclip-from-a-dot-conversation) | Agent MCP can list assigned tasks, search and read visible tasks and documents, find people, agents and projects, and create, comment on or update tasks. | A signed MCP Event prompts Dot to check its mailbox on `/mcp/runner`. |
-| [Claude Duet](#claude-duet) | The named agent can read visible tasks and documents, find people, agents and projects, and create, comment on or edit tasks. | Manual pickup. The operator asks Duet to check its Paperclip inbox. Only a request from the authorized connector releases that run to Runner. |
+| [Claude Duet](#claude-duet) | The named agent can read visible tasks and documents, find people, agents and projects, and create, comment on or edit tasks. | Manual pickup. The operator sends Duet the selected run's pickup prompt. Only a request from the authorized connector releases that run to Runner. |
 | [Muse](muse-personal-agent.md) | The authenticated receiver supports task list, search, details, history, document reads, unassigned task creation and comments. | A detector signals available work. The authenticated worker retrieves the mailbox and accepts work. |
 
 Keep provider discovery, wake verification, credentials and payloads in the
