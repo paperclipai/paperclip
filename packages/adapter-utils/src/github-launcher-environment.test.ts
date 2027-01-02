@@ -338,6 +338,24 @@ describe("managed GitHub launcher environment", () => {
     expect(await readdir(env.GH_CONFIG_DIR!)).toEqual([]);
   });
 
+  it("passes commit date overrides through the managed launcher scrub", async () => {
+    const fixture = await sandbox("usr/bin");
+    await rm(path.join(fixture.bin, "git"));
+    const env = await prepareGitHubOperationLaunchers({
+      runId: "dated-commit", target: fixture.target, cwd: fixture.root,
+      env: githubBrokerEnvironment({}, { url: "", token: "" }),
+    });
+    const result = await fixture.runner.execute({
+      command: "bash",
+      args: ["--noprofile", "--norc", "-c",
+        "git init -q && printf 'dated\\n' > work.txt && git add work.txt && git commit -qm dated && git log -1 --format='%aI %cI %an <%ae>'"],
+      env: { ...env, GIT_AUTHOR_DATE: "2020-01-02T03:04:05+00:00", GIT_COMMITTER_DATE: "2021-02-03T04:05:06+00:00" },
+    });
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(result.stdout.trim()).toMatch(
+      /^2020-01-02T03:04:05(?:\+00:00|Z) 2021-02-03T04:05:06(?:\+00:00|Z) Paperclip <noreply@paperclip\.ing>$/);
+  });
+
   it("keeps task-only startup free of command probes and host credentials", async () => {
     const target = { kind: "remote" as const, transport: "sandbox" as const, providerKey: "plugin", remoteCwd: "/project", runnerTask: async () => ({}) };
     await expect(prepareGitHubExecutionEnvironment({ target, cwd: "/absent-controller-path", env: {}, hostCredentials: false, networkAccess: true }))
