@@ -6923,12 +6923,12 @@ describe("Remembrance remote MCP connector", () => {
     ]);
   });
 
-  it("reviews all 11 discovered tools and starts writes on Ask first", () => {
+  it("reviews all 9 discovered tools and starts writes on Ask first", () => {
     const remembrance = getConnectableAppDefinition("remembrance")!;
     expect(remembrance.reviewedTools).toMatchObject({ unlisted: "write", quarantineNewEntries: true });
     expect(remembrance.reviewedTools?.read).toEqual([
-      "query_skills", "list_skills", "get_skill", "invoke_skill", "get_resource",
-      "get_value_proof", "run_connection_doctor", "get_connection_status",
+      "query_skills", "list_skills", "get_skill", "invoke_skill",
+      "run_connection_doctor", "get_connection_status",
     ]);
     expect(remembrance.reviewedTools?.write).toEqual(["submit_query_feedback", "submit_feedback", "report_task_outcome"]);
     expect(remembrance.reviewedTools?.destructive ?? []).toEqual([]);

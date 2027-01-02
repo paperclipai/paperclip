@@ -122,8 +122,8 @@ describe("reviewed connector risk dispatch", () => {
       expect(classifyRisk({ name }, "remembrance")).toBe("write");
       expect(classifyRisk({ name, annotations: { readOnlyHint: true } }, "remembrance")).toBe("write");
     }
-    for (const name of ["query_skills", "list_skills", "get_skill", "invoke_skill", "get_resource",
-      "get_value_proof", "run_connection_doctor", "get_connection_status"]) {
+    for (const name of ["query_skills", "list_skills", "get_skill", "invoke_skill",
+      "run_connection_doctor", "get_connection_status"]) {
       expect(classifyRisk({ name }, "remembrance")).toBe("read");
       expect(classifyRisk({ name, annotations: { readOnlyHint: true } }, "remembrance")).toBe("read");
     }
