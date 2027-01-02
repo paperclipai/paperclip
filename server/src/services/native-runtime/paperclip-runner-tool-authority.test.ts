@@ -626,6 +626,40 @@ describe("PaperclipRunnerToolAuthority", () => {
     await expect(authority.recover(call)).resolves.toMatchObject({ result: failure, isError: true });
   });
 
+  it("settles a disabled Dot API discovery read live and on recovery without granting API access", async () => {
+    const binding = { companyId, agentId, issueId, runId, dotRuntime: true };
+    const authority = new PaperclipRunnerToolAuthority(db, binding);
+    const call = { tool: "search_api", callId: "disabled-dot-api-discovery", arguments: { query: "projects" } };
+    const failure = { outcome: "failed", code: "paperclip_runner_tool_not_advertised" };
+
+    expect(authority.definitions().map(tool => tool.name)).toContain("search_api");
+    await expect(authority.execute({ ...call, callId: "enabled-dot-api-discovery" })).resolves.not.toMatchObject({ outcome: "failed" });
+    vi.stubEnv("PAPERCLIP_RUNNER_API_TOOLS_ENABLED", "false");
+    expect(authority.definitions().map(tool => tool.name)).not.toContain("search_api");
+    await expect(authority.execute(call)).resolves.toMatchObject(failure);
+    await expect(authority.recover(call)).resolves.toMatchObject({ result: failure, isError: true });
+    const write = { tool: "call_api", callId: "disabled-dot-api-write", arguments: {
+      operationId: "POST /api/companies/{companyId}/projects", body: { name: "Must not be created" },
+    } };
+    await expect(authority.execute(write)).rejects.toThrow("paperclip_runner_tool_not_advertised");
+    await expect(authority.recover(write)).resolves.toBeNull();
+    const hire = { tool: "hire_agent", callId: "disabled-dot-hire", arguments: {} };
+    await expect(authority.execute(hire)).rejects.toThrow("paperclip_runner_tool_not_advertised");
+    await expect(authority.recover(hire)).resolves.toBeNull();
+    await expect(new PaperclipRunnerToolAuthority(db, { ...binding, dotRuntime: false }).execute(call))
+      .rejects.toThrow("paperclip_runner_tool_not_advertised");
+  });
+
+  it("does not settle a disabled Dot API discovery read after authority is revoked", async () => {
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId,
+      dotRuntime: true, apiToolsEnabled: false,
+      assertBridgeAuthority: async () => { throw new Error("synthetic_authority_revoked"); },
+    });
+    const call = { tool: "search_api", callId: "revoked-dot-api-discovery", arguments: { query: "projects" } };
+    await expect(authority.execute(call)).rejects.toThrow("synthetic_authority_revoked");
+    await expect(authority.recover(call)).rejects.toThrow("synthetic_authority_revoked");
+  });
+
   it("reads current tool authority without transferring saved profiles or output", async () => {
     const binding = { companyId, agentId, issueId, runId };
     const authority = new PaperclipRunnerToolAuthority(db, binding);

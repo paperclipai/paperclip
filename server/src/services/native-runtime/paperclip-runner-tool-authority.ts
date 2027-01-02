@@ -1312,6 +1312,12 @@ export class PaperclipRunnerToolAuthority {
       ) &&
       ["search_api", "call_api", "hire_agent"].includes(call.tool)
     ) {
+      if (this.binding.dotRuntime && call.tool === "search_api") {
+        await this.binding.assertBridgeAuthority?.();
+        await this.#boundContext({ tool: call.tool });
+        return { outcome: "failed", code: "paperclip_runner_tool_not_advertised",
+          message: "API discovery is disabled for this turn. Use the dedicated tools instead." };
+      }
       throw new Error("paperclip_runner_tool_not_advertised");
     }
     const input = record(call.arguments);
