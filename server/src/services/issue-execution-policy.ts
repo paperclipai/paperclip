@@ -784,6 +784,14 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       throw unprocessable(`No eligible ${activeStage.type} participant is configured for this issue`);
     }
 
+    const previousPolicy = input.previousPolicy ?? normalizeIssueExecutionPolicy(input.issue.executionPolicy ?? null);
+    const transitionRequested =
+      requestedStatus !== undefined ||
+      requestedAssigneePatchProvided ||
+      input.reviewRequest !== undefined ||
+      JSON.stringify(stripMonitorFromExecutionPolicy(input.policy)) !==
+        JSON.stringify(stripMonitorFromExecutionPolicy(previousPolicy));
+
     // An escalated review is deliberately held by a human who is not in the
     // stage's configured participants. Re-selecting a configured (agent)
     // participant would silently undo the escalation on the next unrelated
@@ -806,7 +814,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         throw unprocessable("Only the escalated reviewer can advance the current execution stage");
       }
       const holdDrifted =
-        input.issue.status !== "in_review" ||
+        (transitionRequested && input.issue.status !== "in_review") ||
         !principalsEqual(currentAssignee, currentParticipant);
       if (holdDrifted) {
         patch.status = "in_review";
@@ -823,7 +831,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       }
       return { patch };
     }
-    if (!escalatedHold && !stageHasParticipant(activeStage, currentParticipant)) {
+    if (transitionRequested && !escalatedHold && !stageHasParticipant(activeStage, currentParticipant)) {
       const participant = selectStageParticipant(activeStage, {
         preferred: explicitAssignee ?? existingState?.currentParticipant ?? null,
         exclude: existingState?.returnAssignee ?? null,
@@ -1014,7 +1022,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       throw unprocessable("Only the active reviewer or approver can advance the current execution stage");
     }
 
-    if (stageStateDrifted) {
+    if (stageStateDrifted && transitionRequested) {
       buildPendingStagePatch({
         patch,
         previous: existingState,

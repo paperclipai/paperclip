@@ -1097,6 +1097,70 @@ describe("issue execution policy transitions", () => {
       });
     });
 
+    it.each(["in_progress", "blocked"])(
+      "preserves a drifted %s issue on a metadata-only update with a pending stage",
+      (status) => {
+        const result = applyIssueExecutionPolicyTransition({
+          issue: {
+            status,
+            assigneeAgentId: coderAgentId,
+            assigneeUserId: null,
+            executionPolicy: policy,
+            executionState: {
+              status: "pending",
+              currentStageId: reviewStageId,
+              currentStageIndex: 0,
+              currentStageType: "review",
+              currentParticipant: { type: "agent", agentId: qaAgentId },
+              returnAssignee: { type: "agent", agentId: coderAgentId },
+              completedStageIds: [],
+              lastDecisionId: null,
+              lastDecisionOutcome: null,
+            },
+          },
+          policy,
+          previousPolicy: policy,
+          requestedAssigneePatch: {},
+          actor: { userId: boardUserId },
+          allowBoardOverride: true,
+        });
+
+        expect(result.patch).toEqual({});
+        expect(result.workflowControlledAssignment).toBeUndefined();
+      },
+    );
+
+    it("preserves a pending stage with an ineligible participant on a metadata-only update", () => {
+      const removedAgentId = "44444444-4444-4444-8444-444444444444";
+      const result = applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "in_review",
+          assigneeAgentId: removedAgentId,
+          assigneeUserId: null,
+          executionPolicy: policy,
+          executionState: {
+            status: "pending",
+            currentStageId: reviewStageId,
+            currentStageIndex: 0,
+            currentStageType: "review",
+            currentParticipant: { type: "agent", agentId: removedAgentId },
+            returnAssignee: { type: "agent", agentId: coderAgentId },
+            completedStageIds: [],
+            lastDecisionId: null,
+            lastDecisionOutcome: null,
+          },
+        },
+        policy,
+        previousPolicy: policy,
+        requestedAssigneePatch: {},
+        actor: { userId: boardUserId },
+        allowBoardOverride: true,
+      });
+
+      expect(result.patch).toEqual({});
+      expect(result.workflowControlledAssignment).toBeUndefined();
+    });
+
     it("no policy and no state is a no-op", () => {
       const result = applyIssueExecutionPolicyTransition({
         issue: {
@@ -2158,6 +2222,24 @@ describe("review round circuit breaker", () => {
 
     expect(result.patch.executionState).toBeUndefined();
     expect(result.patch.assigneeAgentId).toBeUndefined();
+  });
+
+  it("preserves a status-drifted escalated hold on a metadata-only update", () => {
+    const result = applyIssueExecutionPolicyTransition({
+      issue: reviewPendingIssue(
+        { status: "blocked", assigneeAgentId: null, assigneeUserId: boardUserId },
+        {
+          currentParticipant: { type: "user", userId: boardUserId },
+          changesRequestedCount: 3,
+        },
+      ),
+      policy,
+      previousPolicy: policy,
+      requestedAssigneePatch: {},
+      actor: { agentId: coderAgentId },
+    });
+
+    expect(result.patch).toEqual({});
   });
 
   it("rejects a non-escalated actor advancing the stage during the hold", () => {
