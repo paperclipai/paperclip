@@ -484,13 +484,6 @@ export function classifyTaskWatchdogSubtree(input: TaskWatchdogClassifierInput):
     }
   }
 
-  const includedChildrenByParentId = new Map<string, string[]>();
-  for (const issue of included) {
-    if (!issue.parentId || !includedIdSet.has(issue.parentId)) continue;
-    const list = includedChildrenByParentId.get(issue.parentId) ?? [];
-    list.push(issue.id);
-    includedChildrenByParentId.set(issue.parentId, list);
-  }
   const blockersByIssueId = new Map<string, string[]>();
   for (const relation of input.blockers ?? []) {
     if (relation.companyId !== input.watchdog.companyId) continue;
@@ -516,10 +509,10 @@ export function classifyTaskWatchdogSubtree(input: TaskWatchdogClassifierInput):
       .sort((left, right) => left.id.localeCompare(right.id))] as const)
     .filter(([, waits]) => waits.length > 0));
 
-  const leaves = included
-    .filter((issue) => (includedChildrenByParentId.get(issue.id) ?? []).length === 0)
-    .filter((issue) => !isTerminalIssueStatus(issue.status))
-    .sort((left, right) => left.id.localeCompare(right.id))
+  // Completed children must not hide a parent that still needs attention.
+  const openParentIds = new Set(nonTerminalIssues.map((issue) => issue.parentId));
+  const leaves = nonTerminalIssues
+    .filter((issue) => !openParentIds.has(issue.id))
     .map((issue) => ({
       issueId: issue.id,
       identifier: issue.identifier,
