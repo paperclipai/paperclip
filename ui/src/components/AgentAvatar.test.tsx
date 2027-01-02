@@ -93,3 +93,21 @@ it("uses shaded portraits even in small slots while retaining uploads, poses and
     settings.uiRefresh = false;
   }
 });
+
+it("falls back from a failed upload to the palette character, then to initials", () => {
+  const appearance = appearanceForPalette("deep-tide");
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    const custom = { ...appearance, customAvatarAssetId: "33333333-3333-4333-8333-333333333333" };
+    flushSync(() => root.render(<AgentAvatar appearance={custom} name="Codex Coder" />));
+    expect(container.querySelector("img")!.getAttribute("src")).toBe(agentAvatarUrl(custom, 24, 1));
+    flushSync(() => container.querySelector("img")!.dispatchEvent(new Event("error")));
+    expect(container.querySelector("img")!.getAttribute("src")).toBe(agentAvatarUrl(appearance, 24, 1));
+    flushSync(() => container.querySelector("img")!.dispatchEvent(new Event("error")));
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.textContent).toBe("CC");
+  } finally {
+    root.unmount();
+  }
+});

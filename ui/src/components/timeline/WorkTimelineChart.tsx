@@ -1,5 +1,6 @@
 import { staticAgentAvatar } from "@/lib/static-agent-avatar";
 import { resolveAgentAppearance } from "@paperclipai/shared";
+import { useUploadedAvatarFallback } from "@/components/AgentAvatar";
 /**
  * Work Timeline — custom-SVG Gantt (board-locked Direction C, PAP-12422).
  *
@@ -168,6 +169,14 @@ function svgFragmentId(value: string): string {
   return value.replace(/[^a-zA-Z0-9_-]/g, "-");
 }
 
+function AgentGlyph({ actor, cx, cy, size }: { actor: WorkTimelineActor; cx: number; cy: number; size: 16 | 24 }) {
+  const uploaded = useUploadedAvatarFallback(resolveAgentAppearance(actor.appearance, actor.id.replace(/^agent:/, "")));
+  const { src, transform } = staticAgentAvatar(uploaded.appearance, size, 2);
+  return <image data-testid="timeline-agent-icon" href={src}
+    style={transform ? { transform, transformBox: "fill-box", transformOrigin: "center" } : undefined}
+    x={cx - size / 2} y={cy - size / 2} width={size} height={size} preserveAspectRatio="xMidYMid meet" onError={uploaded.onError} />;
+}
+
 /** An SVG avatar glyph: agents use their configured sidebar icon, humans use their avatar image. */
 function ActorGlyph({
   actor,
@@ -182,14 +191,7 @@ function ActorGlyph({
   r: number;
   clipId: string;
 }) {
-  if (actor.type === "agent") {
-    const size = r > 10 ? 24 : 16;
-    const appearance = resolveAgentAppearance(actor.appearance, actor.id.replace(/^agent:/, ""));
-    const { src, transform } = staticAgentAvatar(appearance, size, 2);
-    return <image data-testid="timeline-agent-icon" href={src}
-      style={transform ? { transform, transformBox: "fill-box", transformOrigin: "center" } : undefined}
-      x={cx - size / 2} y={cy - size / 2} width={size} height={size} preserveAspectRatio="xMidYMid meet" />;
-  }
+  if (actor.type === "agent") return <AgentGlyph actor={actor} cx={cx} cy={cy} size={r > 10 ? 24 : 16} />;
 
   const stroke = "var(--color-foreground)";
   const fill = actor.type === "system" ? "var(--color-muted)" : "var(--color-card)";
