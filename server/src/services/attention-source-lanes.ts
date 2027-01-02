@@ -51,7 +51,8 @@ import {
 import {
   activeIssueInteractionCondition,
   deferrableInteractionCondition,
-  reviewCoverageInteractionCondition,
+  reviewCoverageCandidateCondition,
+  undeliveredAgentQuestionCondition,
 } from "./issue-question-context.js";
 import { loadSharedAttentionLivenessFacts, type InteractionFact } from "./issue-review-attention-queries.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
@@ -224,7 +225,7 @@ export async function loadInteractionLane(
         createdAt: issueThreadInteractions.createdAt,
         updatedAt: issueThreadInteractions.updatedAt,
         active: sql<boolean>`coalesce(${activeIssueInteractionCondition()}, false)`,
-        reviewCovering: sql<boolean>`coalesce(${reviewCoverageInteractionCondition()}, false)`,
+        reviewCovering: sql<boolean>`coalesce(${reviewCoverageCandidateCondition()}, false)`,
         required: sql<boolean>`coalesce(not (${deferrableInteractionCondition()}), true)`,
         isDashboardIssue: sql<boolean>`exists (select 1 from ${issues} dashboard_issue where dashboard_issue.id = ${issueThreadInteractions.issueId} and dashboard_issue.origin_kind = ${RESPONSIBILITY_DASHBOARD_ORIGIN_KIND})`,
       })
@@ -244,8 +245,23 @@ export async function loadInteractionLane(
       (row.kind === "request_confirmation" || row.active) &&
       !row.isDashboardIssue,
   );
+  // Only reviews use delivery evidence. Keep the task question list and feeds
+  // with no addressed questions independent of run history. Batch all other IDs.
+  const addressedIds = questionIssueIds ? [] : rows
+    .filter((row) => row.reviewCovering && row.kind === "ask_user_questions" && row.addresseeAgentId)
+    .map((row) => row.id);
+  const undelivered = addressedIds.length === 0 ? [] : await timing.time("lane_interactions", () =>
+    readDb.select({ id: issueThreadInteractions.id })
+      .from(issueThreadInteractions)
+      .where(and(
+        eq(issueThreadInteractions.companyId, companyId),
+        inUuidArray(issueThreadInteractions.id, addressedIds),
+        undeliveredAgentQuestionCondition(),
+      )),
+  );
+  const undeliveredIds = new Set(undelivered.map((row) => row.id));
   const pendingInteractionFacts: InteractionFact[] = rows
-    .filter((row) => row.reviewCovering)
+    .filter((row) => row.reviewCovering && !undeliveredIds.has(row.id))
     .map((row) => ({
     id: row.id,
     companyId,
