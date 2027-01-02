@@ -49,6 +49,7 @@ import type {
   AdapterLoginTimeoutPolicy,
 } from "@paperclipai/adapter-utils";
 import { loadExternalAdapterPackage, getUiParserSource, getOrExtractUiParserSource, reloadExternalAdapter } from "../adapters/plugin-loader.js";
+import { runNpm } from "../lib/npm-command.js";
 import { logger } from "../middleware/logger.js";
 import { badRequest, forbidden, HttpError } from "../errors.js";
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
@@ -450,7 +451,7 @@ export function adapterRoutes(options: {
 
         logger.info({ spec, pluginsDir }, "Installing adapter package via npm");
 
-        await execFileAsync("npm", ["install", "--no-save", spec], {
+        await runNpm(["install", "--no-save", spec], {
           cwd: pluginsDir,
           timeout: 120_000,
         });
@@ -698,7 +699,7 @@ export function adapterRoutes(options: {
     if (externalRecord.packageName && !externalRecord.localPath) {
       try {
         const pluginsDir = getAdapterPluginsDir();
-        await execFileAsync("npm", ["uninstall", externalRecord.packageName], {
+        await runNpm(["uninstall", externalRecord.packageName], {
           cwd: pluginsDir,
           timeout: 60_000,
         });
@@ -815,7 +816,7 @@ export function adapterRoutes(options: {
 
       logger.info({ type, packageName: record.packageName }, "Reinstalling adapter package via npm");
 
-      await execFileAsync("npm", ["install", "--no-save", record.packageName], {
+      await runNpm(["install", "--no-save", record.packageName], {
         cwd: pluginsDir,
         timeout: 120_000,
       });

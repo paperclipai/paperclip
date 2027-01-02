@@ -83,6 +83,7 @@ const FIXED = [
 const ELSEWHERE = [
   "packages/adapter-utils/src/github-launcher.ts",
   "packages/adapter-utils/src/local-process-sandbox.ts",
+  "server/src/lib/npm-command.ts",
   "server/src/routes/adapters.ts",
   "server/src/services/plugin-loader.ts",
   "server/src/services/plugin-worker-manager.ts",
