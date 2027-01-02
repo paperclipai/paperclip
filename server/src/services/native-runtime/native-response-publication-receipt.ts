@@ -74,7 +74,7 @@ export async function recordNativeResponsePublicationAttempt(db: Db, input: {
     const [run] = await tx.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, resultJson: heartbeatRuns.resultJson })
       .from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))
-      .for("update");
+      .for("no key update");
     if (!run) return null;
     const previous = readReceipt(run.resultJson);
     if (previous?.state === "failed") return { state: "failed" as const };
