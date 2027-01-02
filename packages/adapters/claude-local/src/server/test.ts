@@ -260,10 +260,6 @@ export async function testEnvironment(
       (!hasBedrock || isBedrockModelId(configuredModel))
       ? minimumClaudeCliVersionForModel(configuredModel)
       : null;
-    // A wrapper command can carry its own readiness check. The operator opt-in
-    // is honored for local and remote targets alike, so a deployment that
-    // launches claude through its own launcher can attest readiness without the
-    // managed probes ever running a binary it did not configure.
     const selfManagedReadiness = asBoolean(config.selfManagedReadiness, false);
     const versionProbeCommand = localProbe?.command ?? (targetIsRemote ? command : null);
     const versionProbeMatchesRuntime = targetIsRemote || localExecutablesMatch(

@@ -78,7 +78,7 @@ Core fields:
 - maxTurnsPerRun (number, optional): max turns for one run
 - dangerouslySkipPermissions (boolean, optional, default true): allow non-interactive Claude runs to proceed without approval prompts. Local and remote targets receive --dangerously-skip-permissions for all built-in and connected tools. Managed sandbox targets also identify themselves to Claude so root container launches support bypass. Non-sandbox root processes must run Claude as a non-root user; Paperclip does not silently downgrade the requested mode.
 - command (string, optional): defaults to "claude"
-- selfManagedReadiness (boolean, optional, default false): declare that a custom command (for example a sandbox launcher wrapping claude) runs its own readiness check. When true, the CLI-lane Test and agent harness verification skip the managed CLI version and hello probes and count the operator's declaration as verified readiness. Leave unset to keep managed probing.
+- selfManagedReadiness (boolean, optional, default false): declare that a custom command (for example a sandbox launcher wrapping claude) runs its own readiness check. When true, the CLI-lane Test, managed connection adoption, and agent harness verification skip the managed CLI version and hello probes and count the operator's declaration as verified readiness. Leave unset to keep managed probing.
 - extraArgs (string[], optional): additional CLI args
 - env (object, optional): KEY=VALUE environment variables
 - workspaceStrategy (object, optional): execution workspace strategy; currently supports { type: "git_worktree", baseRef?, branchTemplate?, worktreeParentDir? }
