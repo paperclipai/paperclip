@@ -1137,10 +1137,7 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
       return false;
     }
     if (op === "decodeBase64Utf8") {
-      // This operation takes a raw string to avoid JSON copies before the size check.
       if (typeof payloadJson !== "string" || payloadJson.length > 2 * 1024 * 1024) return null;
-      // Return only primitives across the VM boundary. Buffer accepts malformed input,
-      // so require a canonical round trip after removing line wrapping.
       try {
         const encoded = payloadJson.replace(/[ \\t\\r\\n]/g, "");
         const bytes = Buffer.from(encoded, "base64");
