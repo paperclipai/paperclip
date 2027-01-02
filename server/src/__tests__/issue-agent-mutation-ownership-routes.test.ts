@@ -374,6 +374,7 @@ function createRunContextDb(
   chatBindings: Array<{ id: string; companyId: string; issueId: string; state: string }> = [],
   emptyWakeQueue = false,
   humanInboxFixture?: { userId: string },
+  pendingInteractions: Array<{ id: string }> = [],
 ) {
   const chatBindingQueries: ReturnType<PgDialect["sqlToQuery"]>[] = [];
   const runRows = Array.isArray(runAgentOrRows)
@@ -458,7 +459,7 @@ function createRunContextDb(
           return buildQuery({}, false, true);
         }
         if (getTableName(table) === "issue_thread_interactions") {
-          return { where: vi.fn(() => ({ limit: vi.fn(async () => []) })) };
+          return { where: vi.fn(() => ({ limit: vi.fn(async () => pendingInteractions) })) };
         }
         if (getTableName(table) === "issues" && "conversationAgentId" in selection) {
           return buildQuery(selection, false, false, "issues");
@@ -3085,11 +3086,16 @@ describe("agent issue mutation checkout ownership", () => {
     });
   });
 
-  describe("retrying an escalated disposition repair", () => {
+  describe.each(["deliberate_wait_without_target", "missing_disposition"] as const)("retrying an escalated %s disposition repair", kind => {
     function seedRetry() {
-      mockIssueService.getById.mockResolvedValue(makeIssue({ status: "blocked", assigneeAgentId: ownerAgentId }));
+      const sourceIssue = makeIssue({ status: "blocked", assigneeAgentId: ownerAgentId });
+      mockIssueService.getById.mockResolvedValue(sourceIssue);
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+        ...sourceIssue,
+        ...patch,
+      }));
       mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue({
-        id: recoveryActionId, status: "active", kind: "deliberate_wait_without_target",
+        id: recoveryActionId, status: "active", kind,
         ownerType: "board", ownerAgentId: null, returnOwnerAgentId: ownerAgentId,
         wakePolicy: { type: "board_escalation" },
       });
@@ -3119,6 +3125,32 @@ describe("agent issue mutation checkout ownership", () => {
       expect(mockIssueService.update).not.toHaveBeenCalled();
       expect(mockIssueRecoveryActionService.resolveActiveForIssue).not.toHaveBeenCalled();
       expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+    });
+    it("rejects a stale page retry when a new pending question or confirmation exists", async () => {
+      seedRetry();
+      const db = createRunContextDb({}, ownerAgentId, ownerRunId, [], false, undefined, [
+        { id: "99999999-9999-4999-8999-999999999999" },
+      ]);
+      const res = await request(await createApp(boardActor(), db)).post(`/api/issues/${issueId}/recovery-actions/resolve`)
+        .send({ actionId: recoveryActionId, outcome: "restored", sourceIssueStatus: "todo" });
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.details?.code).toBe("disposition_recovery_interaction_pending");
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+      expect(mockIssueRecoveryActionService.resolveActiveForIssue).not.toHaveBeenCalled();
+      expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+    });
+    it("allows retrying when no pending interaction or gate blocks the task", async () => {
+      seedRetry();
+      const res = await request(await createApp(boardActor())).post(`/api/issues/${issueId}/recovery-actions/resolve`)
+        .send({ actionId: recoveryActionId, outcome: "restored", sourceIssueStatus: "todo" });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockIssueService.update).toHaveBeenCalledWith(
+        issueId,
+        expect.objectContaining({ status: "todo" }),
+        expect.anything(),
+        expect.anything(),
+      );
+      expect(mockIssueRecoveryActionService.resolveActiveForIssue).toHaveBeenCalledTimes(1);
     });
   });
 

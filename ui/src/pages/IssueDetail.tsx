@@ -60,7 +60,10 @@ function isPreviousServerStopCause(cause: string | null | undefined) {
     cause === "ownership_owner_unprovable"
   );
 }
-import { DispositionRecoveryProvider } from "../components/DispositionRecoveryNotice";
+import {
+  DispositionRecoveryProvider,
+  readDispositionRecoverySnapshot,
+} from "../components/DispositionRecoveryNotice";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { mergeComposerRunSettings, type ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
 import { AgentIdentity } from "@/components/AgentIdentity";
@@ -4445,13 +4448,20 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   const threadComments = useMemo(
     () =>
       mergeIssueComments(comments ?? [], optimisticComments)
-      .filter(comment => !(comment.authorType === "system" && comment.metadata?.recoveryResponsibility === "system"))
+      .filter(
+        comment =>
+          !(
+            comment.authorType === "system" &&
+            comment.metadata?.recoveryResponsibility === "system" &&
+            !readDispositionRecoverySnapshot(comment.metadata, issue?.activeRecoveryAction)
+          ),
+      )
       .map((comment) => {
         if ("clientId" in comment && comment.clientId) return comment;
         const clientId = commentRenderKeys.current.get(comment.id);
         return clientId ? { ...comment, clientId } : comment;
       }),
-    [comments, optimisticComments],
+    [comments, optimisticComments, issue?.activeRecoveryAction],
   );
   const animateTaskHeader = uiRefresh && !isMobile && streamlinedTaskDetailEnabled &&
     !isAgentChatRoute && !issue?.conversationAgentId && (isEmbeddedPanel || sourceBreadcrumb.label === "Tasks");
