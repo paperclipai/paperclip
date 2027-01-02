@@ -2071,7 +2071,7 @@ describe("createClaudeAcpCompactionLoopGuard", () => {
   const running = chunk("Compacting...");
   const unexplained = chunk("\n\nCompacting failed: summarization produced empty response");
   const progress = chunk("Reading the file.");
-  const toolCall = { type: "tool_call" as const, name: "Read" };
+  const toolCall = { type: "tool_call" as const, text: "Read" };
 
   it("lets the turn retry after one unexplained failure and trips on the second in a row", () => {
     const guard = createClaudeAcpCompactionLoopGuard();
