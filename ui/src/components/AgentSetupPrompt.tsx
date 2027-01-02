@@ -259,7 +259,7 @@ export function AgentSetupPrompt({
             </Button>
           </div>
 
-          <div className="agent-setup-preview-wrap relative pt-2">
+          <div className={cn("relative pt-2", !checkingPrompt && "agent-setup-preview-wrap")}>
             <div className="agent-setup-preview-logos absolute right-3 top-0 z-10"><AgentLogos agents={agents} ref={previewLogos} hidden={Boolean(flight)} /></div>
             {checkingPrompt ? (
               <p role="status" className="text-sm text-muted-foreground">Checking prompt availability…</p>

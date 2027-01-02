@@ -46,44 +46,174 @@ type FactRow = {
   blockers: TaskGroupFacts["openBlockers"] | null; assignee: TaskGroupFacts["assignee"]; ever_ran: boolean;
 };
 
-async function loadFacts(db: Connection, companyId: string, taskIds: readonly string[], viewerUserId: string | null, readable: SQL, withSubtasks: boolean) {
+async function loadFacts(
+  db: Connection,
+  companyId: string,
+  taskIds: readonly string[],
+  viewerUserId: string | null,
+  readable: SQL,
+  withSubtasks: boolean,
+  skipTerminalNonRequestFacts: boolean,
+) {
   if (!taskIds.length) return [];
+  const requestedIdsParam = uuidArrayParam(taskIds);
+  const activeTaskFilter = skipTerminalNonRequestFacts
+    ? sql`where vt.status not in ('done', 'cancelled') and pr.request_kind is null`
+    : sql``;
+  const stateProbeFilter = skipTerminalNonRequestFacts
+    ? sql`where ar.run_status is null
+        and not coalesce(ar.has_scheduled_retry, false)
+        and not coalesce(rec.retrying, false)
+        and not coalesce(rec.stopped, false)`
+    : sql``;
   const rows = await db.execute(sql`
-    select task.id, task.parent_id, task.status,
-      (select ${issueThreadInteractions.kind} from ${issueThreadInteractions}
-        where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = task.id
-          and ${pendingRequestCondition(viewerUserId)}
-        order by ${issueThreadInteractions.kind} = 'ask_user_questions' limit 1) as request_kind,
-      (select run.status from heartbeat_runs run
-        where run.company_id = ${companyId} and run.issue_id = task.id and run.status in ('running', 'queued')
-        order by run.status = 'running' desc limit 1) as run_status,
-      exists (select 1 from issue_recovery_actions action
-        where action.company_id = ${companyId} and action.source_issue_id = task.id
-          and action.status in ('active', 'escalated') and action.owner_type = 'board') as stopped,
-      (exists (select 1 from issue_recovery_actions action
-        where action.company_id = ${companyId} and action.source_issue_id = task.id
-          and action.status in ('active', 'escalated') and action.owner_type <> 'board')
-        or exists (select 1 from heartbeat_runs run
-          where run.company_id = ${companyId} and run.issue_id = task.id and run.status = 'scheduled_retry')) as retrying,
-      case when task.execution_policy->'monitor' is not null
-        and coalesce(task.execution_state#>>'{monitor,status}', 'scheduled') = 'scheduled'
-        then task.monitor_next_check_at end as next_check_at,
-      (task.execution_state->>'status' = 'pending'
-        and task.execution_state#>>'{currentParticipant,type}' = 'agent') is true as agent_review,
-      (select json_agg(json_build_object('identifier', case when ${readable} then ${issues.identifier} end, 'cancelled', ${issues.status} = 'cancelled') order by ${issues.createdAt})
-        from issue_relations relation join issues on ${issues.id} = relation.issue_id
-        where relation.company_id = ${companyId} and relation.related_issue_id = task.id and relation.type = 'blocks'
-          and ${issues.status} <> 'done') as blockers,
-      case when task.assignee_user_id is not null then
-          case when task.assignee_user_id = ${viewerUserId}::text then 'viewer' else 'other_person' end
-        when task.assignee_agent_id is not null then 'agent' end as assignee,
-      exists (select 1 from heartbeat_runs run
-        where run.company_id = ${companyId} and run.issue_id = task.id) as ever_ran
-    from issues task
-    where task.company_id = ${companyId} and task.hidden_at is null
-      and ${withSubtasks ? sql`(task.id = any(${uuidArrayParam(taskIds)}) or (task.parent_id = any(${uuidArrayParam(taskIds)})
-          and exists (select 1 from issues where ${issues.id} = task.id and ${readable})))`
-        : sql`task.id = any(${uuidArrayParam(taskIds)})`}
+    with visible_tasks as materialized (
+      select
+        ${issues.id} as id,
+        ${issues.parentId} as parent_id,
+        ${issues.status} as status,
+        ${issues.assigneeUserId} as assignee_user_id,
+        ${issues.assigneeAgentId} as assignee_agent_id,
+        ${issues.monitorNextCheckAt} as monitor_next_check_at
+      from ${issues}
+      where ${issues.companyId} = ${companyId}
+        and ${issues.hiddenAt} is null
+        and ${issues.id} = any(${requestedIdsParam})
+      ${withSubtasks ? sql`
+      union all
+      select
+        ${issues.id} as id,
+        ${issues.parentId} as parent_id,
+        ${issues.status} as status,
+        ${issues.assigneeUserId} as assignee_user_id,
+        ${issues.assigneeAgentId} as assignee_agent_id,
+        ${issues.monitorNextCheckAt} as monitor_next_check_at
+      from ${issues}
+      where ${issues.companyId} = ${companyId}
+        and ${issues.hiddenAt} is null
+        and ${issues.parentId} = any(${requestedIdsParam})
+        and not (${issues.id} = any(${requestedIdsParam}))
+        and ${readable}
+      ` : sql``}
+    ),
+    pending_requests as materialized (
+      select distinct on (${issueThreadInteractions.issueId})
+        ${issueThreadInteractions.issueId} as issue_id,
+        ${issueThreadInteractions.kind} as request_kind
+      from ${issueThreadInteractions}
+      where ${issueThreadInteractions.companyId} = ${companyId}
+        and ${issueThreadInteractions.issueId} = any(array(select id from visible_tasks))
+        and ${pendingRequestCondition(viewerUserId)}
+      order by ${issueThreadInteractions.issueId}, (${issueThreadInteractions.kind} = 'ask_user_questions') asc
+    ),
+    active_task_ids as materialized (
+      select vt.id
+      from visible_tasks vt
+      left join pending_requests pr on pr.issue_id = vt.id
+      ${activeTaskFilter}
+    ),
+    active_runs as materialized (
+      select
+        run.issue_id,
+        case
+          when bool_or(run.status = 'running') then 'running'
+          when bool_or(run.status = 'queued') then 'queued'
+        end as run_status,
+        bool_or(run.status = 'scheduled_retry') as has_scheduled_retry
+      from heartbeat_runs run
+      where run.company_id = ${companyId}
+        and run.issue_id = any(array(select id from active_task_ids))
+        and run.status in ('running', 'queued', 'scheduled_retry')
+      group by run.issue_id
+    ),
+    active_recovery as materialized (
+      select
+        action.source_issue_id as issue_id,
+        bool_or(action.owner_type = 'board') as stopped,
+        bool_or(action.owner_type <> 'board') as retrying
+      from issue_recovery_actions action
+      where action.company_id = ${companyId}
+        and action.source_issue_id = any(array(select id from active_task_ids))
+        and action.status in ('active', 'escalated')
+      group by action.source_issue_id
+    ),
+    open_blockers as materialized (
+      select
+        relation.related_issue_id as issue_id,
+        json_agg(
+          json_build_object(
+            'identifier', case when ${readable} then ${issues.identifier} end,
+            'cancelled', ${issues.status} = 'cancelled'
+          )
+          order by ${issues.createdAt}
+        ) as blockers
+      from issue_relations relation
+      join ${issues} on ${issues.id} = relation.issue_id
+      where relation.company_id = ${companyId}
+        and relation.related_issue_id = any(array(select id from active_task_ids))
+        and relation.type = 'blocks'
+        and ${issues.status} <> 'done'
+      group by relation.related_issue_id
+    ),
+    state_facts as materialized (
+      select
+        vt.id,
+        case
+          when vt.monitor_next_check_at is not null
+            and s.execution_policy->'monitor' is not null
+            and coalesce(es.val#>>'{monitor,status}', 'scheduled') = 'scheduled'
+          then vt.monitor_next_check_at
+        end as next_check_at,
+        (es.val->>'status' = 'pending'
+          and es.val#>>'{currentParticipant,type}' = 'agent') is true as agent_review
+      from visible_tasks vt
+      join active_task_ids ati on ati.id = vt.id
+      left join active_runs ar on ar.issue_id = vt.id
+      left join active_recovery rec on rec.issue_id = vt.id
+      join ${issues} s on s.id = vt.id
+      cross join lateral (select s.execution_state as val offset 0) es
+      ${stateProbeFilter}
+    )
+    select
+      vt.id,
+      vt.parent_id,
+      vt.status,
+      pr.request_kind,
+      ar.run_status,
+      coalesce(rec.stopped, false) as stopped,
+      (coalesce(rec.retrying, false) or coalesce(ar.has_scheduled_retry, false)) as retrying,
+      sf.next_check_at,
+      coalesce(sf.agent_review, false) as agent_review,
+      ob.blockers,
+      case
+        when vt.assignee_user_id is not null then
+          case when vt.assignee_user_id = ${viewerUserId}::text then 'viewer' else 'other_person' end
+        when vt.assignee_agent_id is not null then 'agent'
+      end as assignee,
+      case
+        when ati.id is null then false
+        when ar.issue_id is not null then true
+        ${skipTerminalNonRequestFacts
+          ? sql`when vt.status not in ('todo', 'in_progress')
+              or coalesce(rec.stopped, false)
+              or coalesce(rec.retrying, false)
+              or ob.blockers is not null
+              or sf.next_check_at is not null
+              or coalesce(sf.agent_review, false)
+            then false`
+          : sql``}
+        else exists (
+          select 1 from heartbeat_runs run
+          where run.company_id = ${companyId} and run.issue_id = vt.id
+        )
+      end as ever_ran
+    from visible_tasks vt
+    left join pending_requests pr on pr.issue_id = vt.id
+    left join active_task_ids ati on ati.id = vt.id
+    left join active_runs ar on ar.issue_id = vt.id
+    left join active_recovery rec on rec.issue_id = vt.id
+    left join open_blockers ob on ob.issue_id = vt.id
+    left join state_facts sf on sf.id = vt.id
   `);
   return Array.from(rows as unknown as Iterable<FactRow>);
 }
@@ -100,12 +230,12 @@ function factsFrom(row: FactRow): TaskGroupFacts {
 }
 
 export async function loadTaskGroupFacts(db: Connection, input: { companyId: string; taskIds: readonly string[]; viewerUserId?: string | null }) {
-  const rows = await loadFacts(db, input.companyId, input.taskIds, input.viewerUserId ?? null, sql`false`, false);
+  const rows = await loadFacts(db, input.companyId, input.taskIds, input.viewerUserId ?? null, sql`false`, false, false);
   return new Map(rows.map(row => [row.id, factsFrom(row)]));
 }
 
 export async function loadTaskGroups(db: Connection, input: { companyId: string; taskIds: readonly string[]; viewerUserId: string; readable: SQL }) {
-  const rows = await loadFacts(db, input.companyId, input.taskIds, input.viewerUserId, input.readable, true);
+  const rows = await loadFacts(db, input.companyId, input.taskIds, input.viewerUserId, input.readable, true, true);
   const subtasks = new Map<string, TaskGroupState[]>();
   for (const row of rows) {
     if (row.parent_id) subtasks.set(row.parent_id, [...subtasks.get(row.parent_id) ?? [], deriveTaskGroup(factsFrom(row))]);

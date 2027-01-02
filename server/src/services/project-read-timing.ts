@@ -55,7 +55,28 @@ export type ProjectListSpanAttributes = Readonly<{
 
 export type ProjectListPhaseDurations = ReadonlyArray<readonly [ProjectListPhase, number]>;
 
-type AnyProjectSpanAttributes = ProjectReadSpanAttributes | ProjectListSpanAttributes;
+export type ProjectChatTasksPhase =
+  | "access"
+  | "linked"
+  | "issues"
+  | "asking"
+  | "groups";
+
+export type ProjectChatTasksSpanAttributes = Readonly<{
+  "paperclip.project_chat_tasks.has_cursor"?: boolean;
+  "paperclip.project_chat_tasks.has_search"?: boolean;
+  "paperclip.project_chat_tasks.linked_count"?: number;
+  "paperclip.project_chat_tasks.count"?: number;
+}>;
+
+export type ProjectChatTasksPhaseDurations = ReadonlyArray<
+  readonly [ProjectChatTasksPhase, number]
+>;
+
+type AnyProjectSpanAttributes =
+  | ProjectReadSpanAttributes
+  | ProjectListSpanAttributes
+  | ProjectChatTasksSpanAttributes;
 
 export function isProjectReadOtelEnabled(): boolean {
   return Boolean(process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim());
@@ -267,6 +288,96 @@ export function createProjectListTiming(options: {
       return [
         `paperclip_projects;dur=${(performance.now() - start).toFixed(1)}`,
         ...ordered.map(([phase, duration]) => `projects_${phase};dur=${duration.toFixed(1)}`),
+      ].join(", ");
+    },
+  };
+}
+
+export interface ProjectChatTasksTiming {
+  run<T>(work: () => Promise<T>): Promise<T>;
+  time<T>(
+    phase: ProjectChatTasksPhase,
+    read: () => Promise<T>,
+    extraAttributes?: ProjectChatTasksSpanAttributes,
+  ): Promise<T>;
+  setAttributes(attributes: ProjectChatTasksSpanAttributes): void;
+  phases(): ProjectChatTasksPhaseDurations;
+  header(): string;
+}
+
+export function createProjectChatTasksTiming(options: {
+  hasCursor: boolean;
+  hasSearch: boolean;
+}): ProjectChatTasksTiming {
+  const start = performance.now();
+  const durations = new Map<ProjectChatTasksPhase, number>();
+  let rootSpan: Span | undefined;
+  const baseAttributes: ProjectChatTasksSpanAttributes = {
+    "paperclip.project_chat_tasks.has_cursor": options.hasCursor,
+    "paperclip.project_chat_tasks.has_search": options.hasSearch,
+  };
+  let pendingRootAttributes: ProjectChatTasksSpanAttributes = { ...baseAttributes };
+
+  const setSpanAttributes = (
+    span: Span | undefined,
+    attributes: ProjectChatTasksSpanAttributes,
+  ) => {
+    if (!span) return;
+    for (const [key, value] of Object.entries(attributes)) {
+      if (value === undefined) continue;
+      try {
+        span.setAttribute(key, value);
+      } catch {
+        void 0;
+      }
+    }
+  };
+
+  return {
+    run<T>(work: () => Promise<T>): Promise<T> {
+      return runObservedProjectReadPhase(
+        "project.chat_tasks",
+        async (span) => {
+          rootSpan = span;
+          try {
+            return await work();
+          } finally {
+            rootSpan = undefined;
+          }
+        },
+        pendingRootAttributes,
+      );
+    },
+    time<T>(
+      phase: ProjectChatTasksPhase,
+      read: () => Promise<T>,
+      extraAttributes?: ProjectChatTasksSpanAttributes,
+    ): Promise<T> {
+      return runObservedProjectReadPhase(
+        `project.chat_tasks.${phase}`,
+        async () => {
+          const phaseStart = performance.now();
+          try {
+            return await read();
+          } finally {
+            durations.set(phase, (durations.get(phase) ?? 0) + (performance.now() - phaseStart));
+          }
+        },
+        extraAttributes ? { ...baseAttributes, ...extraAttributes } : baseAttributes,
+      );
+    },
+    setAttributes(attributes: ProjectChatTasksSpanAttributes) {
+      pendingRootAttributes = { ...pendingRootAttributes, ...attributes };
+      setSpanAttributes(rootSpan, attributes);
+    },
+    phases(): ProjectChatTasksPhaseDurations {
+      return [...durations];
+    },
+    header(): string {
+      const ordered = [...durations.entries()].sort((left, right) => right[1] - left[1]);
+      return [
+        `paperclip_project_chat_tasks;dur=${(performance.now() - start).toFixed(1)}`,
+        ...ordered.map(([phase, duration]) => `pct_${phase};dur=${duration.toFixed(1)}`),
       ].join(", ");
     },
   };

@@ -4065,6 +4065,14 @@ export class DurablePrpControlPlane {
     };
   }
 
+  /** A relaunched Runner must finish registration before it can authenticate.
+   * Its hold flushes on release, or discards the provisional run on refusal. */
+  flushCheckpointOnRegistration(): Promise<void> {
+    const hold = this.#checkpointHolds.get(checkpointRunId(this.#store.state));
+    if (hold?.releaseOnAuthentication && !hold.settled) return this.#persistenceTail;
+    return this.flushCheckpoint();
+  }
+
   flushCheckpoint(): Promise<void> {
     const currentRunId = checkpointRunId(this.#store.state);
     if (this.#suppressedCheckpointRuns.has(currentRunId)) {

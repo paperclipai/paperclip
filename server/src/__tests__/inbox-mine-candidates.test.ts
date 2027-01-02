@@ -2619,6 +2619,21 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       },
     ]);
 
+    await ctx.db.execute(sql`
+      INSERT INTO ${activityLog} (id, company_id, actor_type, actor_id, action, entity_type, entity_id, details, created_at)
+      SELECT
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        'user',
+        ${userId}::text,
+        'issue.updated',
+        'issue',
+        u.id,
+        jsonb_build_object('payload', repeat(md5(u.id), 750)),
+        timestamptz '2026-10-02T00:15:00Z'
+      FROM unnest(${sql.param(userIssueIds.slice(0, 120))}::text[]) AS u(id)
+    `);
+
     const singleConnDb = createDb(ctx.connectionString, { maxConnections: 1 });
     try {
       await singleConnDb.$client.unsafe(
@@ -2747,6 +2762,39 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       expect(legacyMultiLoopReadStateScans.length).toBeGreaterThan(0);
       expect(setBasedMultiLoopReadStateScans).toEqual([]);
       expect(setBasedGenericBuffers).toBeLessThan(legacyGenericBuffers);
+
+      const setBasedNodes = collectPlanNodes(setBasedGenericPlan);
+      const misroutedClientRequestScans = setBasedNodes.filter(
+        (n) => n["Index Name"] === "issue_comments_agent_client_request_uq",
+      );
+      expect(misroutedClientRequestScans).toEqual([]);
+      const unreadCommentLimitSubplan = setBasedNodes.find((n) => {
+        if (n["Node Type"] !== "Limit" || Number(n["Actual Loops"] ?? 0) < 100) return false;
+        return collectPlanNodes(n).some(
+          (child) => child["Index Name"] === "issue_comments_company_issue_created_at_idx",
+        );
+      });
+      expect(unreadCommentLimitSubplan).toBeDefined();
+      const unreadCommentSubplanNodes = collectPlanNodes(unreadCommentLimitSubplan!);
+      expect(unreadCommentSubplanNodes.filter((n) => n["Node Type"] === "Sort")).toEqual([]);
+      expect(Number(unreadCommentLimitSubplan!["Actual Rows"] ?? 0)).toBeLessThanOrEqual(1);
+
+      const setBasedNoSeqPlan = await explainGenericPlanTree(singleConnDb, setBasedQuery, {
+        disableSeqScan: true,
+      });
+      const setBasedNoSeqNodes = collectPlanNodes(setBasedNoSeqPlan);
+      expect(
+        setBasedNoSeqNodes.some((n) => n["Index Name"] === "activity_log_company_handled_for_created_idx"),
+      ).toBe(true);
+      expect(
+        setBasedNoSeqNodes.some((n) =>
+          [
+            "activity_log_company_user_mine_participation_idx",
+            "activity_log_company_user_participation_idx",
+            "activity_log_company_user_issue_actor_idx",
+          ].includes(String(n["Index Name"] ?? "")),
+        ),
+      ).toBe(true);
     } finally {
       await singleConnDb.$client.end({ timeout: 1 });
     }
