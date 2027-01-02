@@ -192,7 +192,7 @@ describe("GitHub external object provider rate-limit and inaccessible-repo backo
       expect(fetch).toHaveBeenCalledTimes(1);
 
       const mergeDetails = await mergeDetailsResolver("co-1", { host: "github.com", owner: "paperclipai", repo: "paperclip", number: 27030 });
-      expect(mergeDetails).toEqual({ state: "unknown", headRef: null, headSha: null });
+      expect(mergeDetails).toEqual({ state: "unknown", headRef: null, headSha: null, retryAtMs: baseNow + 240_000 });
       expect(fetch).toHaveBeenCalledTimes(1);
     } finally {
       nowSpy.mockRestore();
