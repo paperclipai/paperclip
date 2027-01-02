@@ -60,8 +60,16 @@ describe("issuesApi.list", () => {
     mockApi.get.mockResolvedValueOnce(firstPage).mockResolvedValueOnce([{ id: "last-task" }]);
     const result = await issuesApi.listAll("company-1", { createdFromIssueId: "source-1" });
     expect(result).toHaveLength(501);
-    expect(mockApi.get).toHaveBeenNthCalledWith(1, "/companies/company-1/issues?createdFromIssueId=source-1&limit=500&sortField=id&sortDir=asc");
-    expect(mockApi.get).toHaveBeenNthCalledWith(2, "/companies/company-1/issues?createdFromIssueId=source-1&limit=500&sortField=id&sortDir=asc&afterId=task-499");
+    expect(mockApi.get).toHaveBeenNthCalledWith(
+      1,
+      "/companies/company-1/issues?createdFromIssueId=source-1&limit=500&sortField=id&sortDir=asc",
+      { signal: expect.any(AbortSignal) },
+    );
+    expect(mockApi.get).toHaveBeenNthCalledWith(
+      2,
+      "/companies/company-1/issues?createdFromIssueId=source-1&limit=500&sortField=id&sortDir=asc&afterId=task-499",
+      { signal: expect.any(AbortSignal) },
+    );
   });
 
   it("passes parentId through to the company issues endpoint", async () => {
@@ -72,6 +80,7 @@ describe("issuesApi.list", () => {
 
     expect(mockApi.get).toHaveBeenCalledWith(
       "/companies/company-1/issues?parentId=issue-parent-1&limit=25",
+      { signal: expect.any(AbortSignal) },
     );
   });
 
@@ -154,6 +163,7 @@ describe("issuesApi.list", () => {
 
     expect(mockApi.get).toHaveBeenCalledWith(
       "/companies/company-1/issues?descendantOf=issue-root-1&includeBlockedBy=true&limit=25",
+      { signal: expect.any(AbortSignal) },
     );
   });
 
@@ -165,6 +175,7 @@ describe("issuesApi.list", () => {
 
     expect(mockApi.get).toHaveBeenCalledWith(
       "/companies/company-1/issues?workspaceId=workspace-1&limit=1000",
+      { signal: expect.any(AbortSignal) },
     );
   });
 
@@ -173,6 +184,7 @@ describe("issuesApi.list", () => {
 
     expect(mockApi.get).toHaveBeenCalledWith(
       "/companies/company-1/issues?limit=500&offset=1500",
+      { signal: expect.any(AbortSignal) },
     );
   });
 
@@ -185,6 +197,7 @@ describe("issuesApi.list", () => {
 
     expect(mockApi.get).toHaveBeenCalledWith(
       "/companies/company-1/issues?limit=500&sortField=updated&sortDir=desc",
+      { signal: expect.any(AbortSignal) },
     );
   });
 
@@ -199,6 +212,7 @@ describe("issuesApi.list", () => {
 
     expect(mockApi.get).toHaveBeenCalledWith(
       "/companies/company-1/issues?touchedByUserId=me&includeLiveDescendantSummary=true&limit=100&sortField=updated&sortDir=desc&view=compact",
+      { signal: expect.any(AbortSignal) },
     );
   });
 
@@ -207,6 +221,7 @@ describe("issuesApi.list", () => {
 
     expect(mockApi.get).toHaveBeenCalledWith(
       "/companies/company-1/issues?hasPlanDocument=false&limit=25",
+      { signal: expect.any(AbortSignal) },
     );
   });
 
@@ -218,6 +233,7 @@ describe("issuesApi.list", () => {
 
     expect(mockApi.get).toHaveBeenCalledWith(
       "/companies/company-1/issues?includeLiveDescendantSummary=true&limit=25",
+      { signal: expect.any(AbortSignal) },
     );
   });
 
@@ -396,7 +412,11 @@ describe("issuesApi.updateKvLabels", () => {
   });
 
   it("forwards view=index when listAll is called with projection index", async () => {
-    mockApi.get.mockResolvedValueOnce([]);
+    let forwardedSignal: AbortSignal | undefined;
+    mockApi.get.mockImplementationOnce((_url: string, opts?: { signal?: AbortSignal }) => {
+      forwardedSignal = opts?.signal;
+      return Promise.resolve([]);
+    });
     const controller = new AbortController();
 
     await issuesApi.listAll(
@@ -418,6 +438,17 @@ describe("issuesApi.updateKvLabels", () => {
     expect(params.get("projectId")).toBe("project-1");
     expect(params.get("includeRoutineExecutions")).toBe("true");
     expect(params.get("includeAgentCreatedTasks")).toBe("true");
-    expect(options).toEqual({ signal: controller.signal });
+    expect(options?.signal).toBeInstanceOf(AbortSignal);
+    expect(forwardedSignal?.aborted).toBe(false);
+
+    mockApi.get.mockImplementationOnce(() => new Promise(() => {}));
+    const abortController = new AbortController();
+    const pending = issuesApi.list("company-1", { projectId: "project-1" }, { signal: abortController.signal });
+    await Promise.resolve();
+    const pendingSignal = mockApi.get.mock.calls[1]?.[1]?.signal as AbortSignal | undefined;
+    expect(pendingSignal?.aborted).toBe(false);
+    abortController.abort();
+    expect(pendingSignal?.aborted).toBe(true);
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
   });
 });
