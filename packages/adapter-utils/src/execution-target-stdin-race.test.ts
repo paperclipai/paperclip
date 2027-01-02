@@ -1383,9 +1383,12 @@ describe("deterministic remote process-session wrapper shutdown (PAP-5316)", () 
 
   it("T1 exits within a bounded time when its session directory disappears with no message ever sent", async () => {
     const wrapper = await startWrapperProcess({ outputToStdout: false, terminateGraceMs: 200 });
-    // Let the poll loop run a few cycles before the directory disappears.
-    await delay(150);
-    await rm(wrapper.sessionDir, { recursive: true, force: true });
+    const pollProbe = path.join(wrapper.stdinDir, "000000000000.json");
+    await writeFile(pollProbe, "{}", "utf8");
+    await waitFor(async () => await lstat(pollProbe).then(() => false, () => true));
+    const movedDir = `${wrapper.sessionDir}.moved`;
+    await rename(wrapper.sessionDir, movedDir);
+    cleanupDirs.push(movedDir);
     await Promise.race([
       wrapper.exited,
       delay(4_000).then(() => {
