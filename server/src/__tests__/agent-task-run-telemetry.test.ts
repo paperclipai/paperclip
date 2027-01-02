@@ -130,8 +130,22 @@ describeEmbeddedPostgres("emitAgentTaskRun", () => {
     expect(mockTrackAgentTaskRun).toHaveBeenCalledTimes(3);
   });
 
-  it("skips agent.task_run for a scheduled predecessor-retirement retry and still emits for unscheduled failures", async () => {
+  it("skips agent.task_run for pending or scheduled predecessor-retirement retries while preserving the run trace and still emits for unscheduled failures", async () => {
     await seedCompanyAndAgent({ adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } });
+    const spans = captureRunSpans();
+    const [pendingRun] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId,
+      status: "failed",
+      runtimeMode: "native",
+      nativePhase: "observed",
+      errorCode: "native_predecessor_retirement_unproven",
+      createdAt: new Date(1_000),
+      finishedAt: new Date(2_000),
+      resultJson: {
+        predecessorRetirementRetry: "pending",
+      },
+    }).returning();
     const [scheduledRun] = await db.insert(heartbeatRuns).values({
       companyId,
       agentId,
@@ -139,6 +153,8 @@ describeEmbeddedPostgres("emitAgentTaskRun", () => {
       runtimeMode: "native",
       nativePhase: "observed",
       errorCode: "native_predecessor_retirement_unproven",
+      createdAt: new Date(3_000),
+      finishedAt: new Date(4_000),
       resultJson: {
         predecessorRetirementRetry: "scheduled",
         predecessorRetirementFallback: {
@@ -156,7 +172,10 @@ describeEmbeddedPostgres("emitAgentTaskRun", () => {
       runtimeMode: "native",
       nativePhase: "observed",
       errorCode: "native_predecessor_retirement_unproven",
+      createdAt: new Date(5_000),
+      finishedAt: new Date(6_000),
       resultJson: {
+        predecessorRetirementRetry: "not_scheduled",
         continuationScheduling: "refused",
         predecessorRetirementFallback: {
           version: 1,
@@ -167,9 +186,15 @@ describeEmbeddedPostgres("emitAgentTaskRun", () => {
       },
     }).returning();
 
+    await emitAgentTaskRunById(db, { companyId, runId: pendingRun.id });
     await emitAgentTaskRun(db, scheduledRun);
     await emitAgentTaskRunById(db, { companyId, runId: scheduledRun.id });
     expect(mockTrackAgentTaskRun).not.toHaveBeenCalled();
+    expect(
+      spans()
+        .filter((span) => span.name === "Process task run")
+        .map((span) => span.attributes["paperclip.task.run.outcome"]),
+    ).toEqual(["failed", "failed", "failed"]);
 
     await emitAgentTaskRun(db, unscheduledRun);
     await emitAgentTaskRunById(db, { companyId, runId: unscheduledRun.id });

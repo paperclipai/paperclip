@@ -58,20 +58,23 @@ export function isPendingNativeRetry(run: RunFailureTransitionState): boolean {
   return run.status === "failed" && run.runtimeMode === "native" && run.nativePhase === "retryable_failure";
 }
 
+export const PREDECESSOR_RETIREMENT_RETRY_KEY = "predecessorRetirementRetry";
+export type PredecessorRetirementRetryDecision = "pending" | "scheduled" | "not_scheduled";
+
 /**
  * A failed pre-turn probe run whose predecessor on a reused sandbox could not
- * be retired and whose fresh-sandbox replacement retry has been scheduled.
- * Zero provider work ran under this run, and the replacement run emits the
- * task's actual terminal `agent.task_run` telemetry.
+ * be retired and whose fresh-sandbox replacement retry is pending or has been
+ * scheduled. Zero provider work ran under this run, and the replacement run
+ * emits the task's actual terminal `agent.task_run` telemetry.
  */
 export function isScheduledPredecessorRetirementRetry(
   run: Pick<TelemetryRun, "status" | "errorCode" | "resultJson">,
 ): boolean {
-  return (
-    run.status === "failed" &&
-    run.errorCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE &&
-    parseObject(run.resultJson).predecessorRetirementRetry === "scheduled"
-  );
+  if (run.status !== "failed" || run.errorCode !== NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE) {
+    return false;
+  }
+  const decision = parseObject(run.resultJson)[PREDECESSOR_RETIREMENT_RETRY_KEY];
+  return decision === "pending" || decision === "scheduled";
 }
 
 /**
@@ -456,14 +459,16 @@ export async function emitAgentTaskRun(db: Db, run: TelemetryRun, before?: RunFa
       status: run.status,
       runtimeMode: run.runtimeMode ?? "legacy",
       nativePhase: run.nativePhase ?? null,
-    }) ||
-    isScheduledPredecessorRetirementRetry(run)
+    })
   ) {
     return;
   }
   const wasTerminal = before && isHeartbeatRunTerminalStatus(before.status) && !isPendingNativeRetry(before);
   if (!wasTerminal && isHeartbeatRunTerminalStatus(run.status)) finishRunTrace(run);
   void reportFinalizedRunDiagnostics(db, run);
+  if (isScheduledPredecessorRetirementRetry(run)) {
+    return;
+  }
   try {
     const client = getTelemetryClient();
     if (!client) return;
@@ -581,7 +586,7 @@ export async function emitAgentTaskRunById(
             'provider', ${heartbeatRuns.resultJson}->'connectionFailure'->'provider',
             'reason', ${heartbeatRuns.resultJson}->'connectionFailure'->'reason'
           ),
-          'predecessorRetirementRetry', ${heartbeatRuns.resultJson}->'predecessorRetirementRetry'
+          ${sql.raw(`'${PREDECESSOR_RETIREMENT_RETRY_KEY}'`)}, ${heartbeatRuns.resultJson}->${sql.raw(`'${PREDECESSOR_RETIREMENT_RETRY_KEY}'`)}
         )`,
       })
       .from(heartbeatRuns)
