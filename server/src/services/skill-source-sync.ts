@@ -25,6 +25,31 @@ import { loadConfig } from '../config.js';
 export const SKILL_SOURCE_REFRESH_MS = 5 * 60_000;
 type Setup = { companyId: string; refreshUserId: string | null; refreshAgentId: string | null;
   refreshLocalTrusted: boolean; refreshGrantId: string | null; connectionId: string | null };
+export type BindingSourceCandidate = Pick<typeof companySkillSources.$inferSelect, 'trackingRef' | 'accessScope' | 'enabled'>;
+
+function isDefaultBranchRef(trackingRef: string, defaultBranch: string) {
+  return Boolean(defaultBranch) && (trackingRef === 'HEAD' || trackingRef === defaultBranch);
+}
+
+export function matchesBindingSourceRef(source: BindingSourceCandidate, bindingTrackingRef: string, defaultBranch: string) {
+  if (source.trackingRef === bindingTrackingRef) return true;
+  return source.enabled
+    && source.accessScope === 'company'
+    && isDefaultBranchRef(bindingTrackingRef, defaultBranch)
+    && isDefaultBranchRef(source.trackingRef, defaultBranch);
+}
+
+export function selectBindingSource<T extends BindingSourceCandidate>(candidates: readonly T[], bindingTrackingRef: string, defaultBranch: string): T | undefined {
+  const exact = candidates.find(candidate => candidate.trackingRef === bindingTrackingRef);
+  if (exact) return exact;
+  return candidates.find(candidate => matchesBindingSourceRef(candidate, bindingTrackingRef, defaultBranch));
+}
+
+function bindingSourceTrackingRefs(bindingTrackingRef: string, defaultBranch: string): string[] {
+  if (!isDefaultBranchRef(bindingTrackingRef, defaultBranch)) return [bindingTrackingRef];
+  const alternate = bindingTrackingRef === 'HEAD' ? defaultBranch : 'HEAD';
+  return alternate === bindingTrackingRef ? [bindingTrackingRef] : [bindingTrackingRef, alternate];
+}
 
 export async function projectSkillRepositories(db: Db, companyId: string, actor: AuthorizationActor): Promise<ProjectSkillRepository[]> {
   const rows = await db.select({ workspace: projectWorkspaces, project: projects }).from(projectWorkspaces)
@@ -193,6 +218,20 @@ export function skillSourceSyncService(db: Db, options: { context?: (setup: Setu
     return updated ?? (await db.select().from(companySkillSources).where(eq(companySkillSources.id, source.id)))[0]!;
   }
 
+  async function findBindingSource(companyId: string, repositoryUrl: string, bindingTrackingRef: string, defaultBranch: string) {
+    const refs = bindingSourceTrackingRefs(bindingTrackingRef, defaultBranch);
+    const refCondition = refs.length === 1
+      ? eq(companySkillSources.trackingRef, refs[0]!)
+      : inArray(companySkillSources.trackingRef, refs);
+    const candidates = await db.select().from(companySkillSources).where(and(
+      eq(companySkillSources.companyId, companyId),
+      eq(companySkillSources.repositoryUrl, repositoryUrl),
+      refCondition,
+      isNull(companySkillSources.removedAt),
+    ));
+    return selectBindingSource(candidates, bindingTrackingRef, defaultBranch);
+  }
+
   async function importBinding(binding: typeof projectSkillSources.$inferSelect, now: Date) {
     const token = randomUUID();
     const [claimed] = await db.update(projectSkillSources).set({ leaseToken: token, leaseExpiresAt: new Date(now.getTime() + 10 * 60_000) })
@@ -209,8 +248,7 @@ export function skillSourceSyncService(db: Db, options: { context?: (setup: Setu
       await reserveInitialSkillWork(db, binding, token, now);
       const reader = context.read(binding.connectionId);
       const scan = await scanGitHubSkillsWithPackageFallback({ repositoryUrl: binding.repositoryUrl, trackingRef: binding.trackingRef, packageMode: 'repository' }, reader, { signal: shutdown.signal });
-      const [existing] = await db.select().from(companySkillSources).where(and(eq(companySkillSources.companyId, binding.companyId),
-        eq(companySkillSources.repositoryUrl, scan.repositoryUrl), eq(companySkillSources.trackingRef, binding.trackingRef), isNull(companySkillSources.removedAt)));
+      const existing = await findBindingSource(binding.companyId, scan.repositoryUrl, binding.trackingRef, scan.defaultBranch);
       let sourceId: string;
       if (existing) {
         await context.authorize('skills.import', { sourceType: 'git', sourceLocator: existing.repositoryUrl });
@@ -223,7 +261,7 @@ export function skillSourceSyncService(db: Db, options: { context?: (setup: Setu
           sourceId = result.source.id;
         } catch (error) {
           if (!(error instanceof Error && 'status' in error && error.status === 409)) throw error;
-          const [concurrent] = await db.select().from(companySkillSources).where(and(eq(companySkillSources.companyId, binding.companyId), eq(companySkillSources.repositoryUrl, scan.repositoryUrl), eq(companySkillSources.trackingRef, binding.trackingRef), isNull(companySkillSources.removedAt)));
+          const concurrent = await findBindingSource(binding.companyId, scan.repositoryUrl, binding.trackingRef, scan.defaultBranch);
           if (!concurrent) throw error;
           sourceId = concurrent.id;
         }
@@ -234,7 +272,7 @@ export function skillSourceSyncService(db: Db, options: { context?: (setup: Setu
         const [source] = await tx.select().from(companySkillSources).where(and(
           eq(companySkillSources.companyId, binding.companyId), eq(companySkillSources.id, sourceId))).for('update');
         if (!source || source.removedAt) throw conflict('Source was removed during import. Retry to start independent tracking.');
-        if (source.trackingRef !== binding.trackingRef || source.repositoryUrl.toLowerCase() !== scan.repositoryUrl.toLowerCase()
+        if (!matchesBindingSourceRef(source, binding.trackingRef, scan.defaultBranch) || source.repositoryUrl.toLowerCase() !== scan.repositoryUrl.toLowerCase()
           || (source.repositoryId && source.repositoryId !== scan.repositoryId)) {
           throw conflict('Source repository or branch changed during import. Retry from Skills.');
         }

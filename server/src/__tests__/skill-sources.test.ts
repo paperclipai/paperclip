@@ -10,12 +10,13 @@ import { promisify } from 'node:util';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { activityLog, agents, folders, companySkillSources, companySkillSourceEntries, companies, companySkills, companySkillVersions, companySkillRepositorySnapshots, heartbeatRuns, resourceLifecycleEvents, createDb, type Db } from '@paperclipai/db';
+import { activityLog, agents, folders, companySkillSources, companySkillSourceEntries, companies, companySkills, companySkillVersions, companySkillRepositorySnapshots, heartbeatRuns, projects, projectSkillSources, projectWorkspaces, resourceLifecycleEvents, teamMembers, teams, teamSkillSources, createDb, type Db } from '@paperclipai/db';
 import { persistActivity, type ActivityPublication } from '../services/activity-log.js';
 import { and, eq, sql } from 'drizzle-orm';
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from './helpers/embedded-postgres.js';
-import { unprocessable } from '../errors.js';
+import { conflict, unprocessable } from '../errors.js';
 import { githubFixture } from './helpers/github-skills.js';
+import { enqueueProjectSkillSource } from '../services/project-skill-source-bindings.js';
 import { skillSourceService, type SkillSourceContext } from '../services/skill-sources.js';
 import { skillSourceSyncService } from '../services/skill-source-sync.js';
 import { companySkillService } from '../services/company-skills.js';
@@ -1047,6 +1048,229 @@ describe.skipIf(!support.supported)('skill source persistence', () => {
     expect(await refreshing).toBeInstanceOf(Error);
     await expect(service.detail(companyId, created.source.id)).rejects.toThrow(/not found/);
     for (const skill of created.imported) expect(await skills.getById(companyId, skill.id)).toBeNull();
+  });
+
+  it('reuses an enabled company source on the default branch for a HEAD project binding', async () => {
+    const temporaryCompany = randomUUID();
+    await db.insert(companies).values({ id: temporaryCompany, name: 'Default branch reuse', issuePrefix: `D${temporaryCompany.slice(0, 6).toUpperCase()}` });
+    const repoFiles = { 'one/SKILL.md': md('one') };
+    const localContext: SkillSourceContext = { ...context, read: () => githubFixture(repoFiles, {}, sha) };
+    const service = skillSourceService(db);
+    const worker = skillSourceSyncService(db, { context: async () => localContext });
+    try {
+      const created = await service.create(temporaryCompany, { repositoryUrl: 'https://github.com/acme/skills',
+        commitSha: sha, selectedPaths: ['one/SKILL.md'] }, localContext);
+      expect(created.source.trackingRef).toBe('main');
+      expect(created.source.accessScope).toBe('company');
+      const [project] = await db.insert(projects).values({ companyId: temporaryCompany, name: 'Default workspace' }).returning();
+      const [workspace] = await db.insert(projectWorkspaces).values({ companyId: temporaryCompany, projectId: project!.id,
+        name: 'Primary', repoUrl: 'https://github.com/acme/skills', defaultRef: null }).returning();
+      await enqueueProjectSkillSource(db, workspace!, { refreshUserId: null, refreshAgentId: null, refreshLocalTrusted: true, connectionId: null, refreshGrantId: null });
+      await worker.tick();
+      const [binding] = await db.select().from(projectSkillSources).where(eq(projectSkillSources.workspaceId, workspace!.id));
+      expect(binding).toMatchObject({ trackingRef: 'HEAD', sourceId: created.source.id, status: 'ready', lastError: null });
+      const allSources = await db.select().from(companySkillSources).where(eq(companySkillSources.companyId, temporaryCompany));
+      expect(allSources.map(source => source.id)).toEqual([created.source.id]);
+      const allSkills = await db.select().from(companySkills).where(eq(companySkills.companyId, temporaryCompany));
+      expect(allSkills.map(skill => skill.id)).toEqual([created.imported[0]!.id]);
+    } finally {
+      await worker.stop();
+      await deleteCompany(db, temporaryCompany);
+    }
+  });
+
+  it('reuses an enabled company source on HEAD for an explicit default-branch project binding', async () => {
+    const temporaryCompany = randomUUID();
+    await db.insert(companies).values({ id: temporaryCompany, name: 'Head company reuse', issuePrefix: `H${temporaryCompany.slice(0, 6).toUpperCase()}` });
+    const repoFiles = { 'one/SKILL.md': md('one') };
+    const localContext: SkillSourceContext = { ...context, read: () => githubFixture(repoFiles, {}, sha) };
+    const service = skillSourceService(db);
+    const worker = skillSourceSyncService(db, { context: async () => localContext });
+    try {
+      const created = await service.create(temporaryCompany, { repositoryUrl: 'https://github.com/acme/skills',
+        commitSha: sha, selectedPaths: ['one/SKILL.md'] }, localContext);
+      const headSource = await service.settings(temporaryCompany, created.source.id,
+        { revision: created.source.revision, trackingRef: 'HEAD' }, localContext);
+      expect(headSource.trackingRef).toBe('HEAD');
+      expect(headSource.accessScope).toBe('company');
+      const [project] = await db.insert(projects).values({ companyId: temporaryCompany, name: 'Explicit default' }).returning();
+      const [workspace] = await db.insert(projectWorkspaces).values({ companyId: temporaryCompany, projectId: project!.id,
+        name: 'Primary', repoUrl: 'https://github.com/acme/skills', defaultRef: 'main' }).returning();
+      await enqueueProjectSkillSource(db, workspace!, { refreshUserId: null, refreshAgentId: null, refreshLocalTrusted: true, connectionId: null, refreshGrantId: null });
+      await worker.tick();
+      const [binding] = await db.select().from(projectSkillSources).where(eq(projectSkillSources.workspaceId, workspace!.id));
+      expect(binding).toMatchObject({ trackingRef: 'main', sourceId: created.source.id, status: 'ready', lastError: null });
+      const allSources = await db.select().from(companySkillSources).where(eq(companySkillSources.companyId, temporaryCompany));
+      expect(allSources.map(source => source.id)).toEqual([created.source.id]);
+      const allSkills = await db.select().from(companySkills).where(eq(companySkills.companyId, temporaryCompany));
+      expect(allSkills.map(skill => skill.id)).toEqual([created.imported[0]!.id]);
+    } finally {
+      await worker.stop();
+      await deleteCompany(db, temporaryCompany);
+    }
+  });
+
+  it('prefers an exact ref match over an enabled company default-branch source', async () => {
+    const temporaryCompany = randomUUID();
+    await db.insert(companies).values({ id: temporaryCompany, name: 'Exact match priority', issuePrefix: `X${temporaryCompany.slice(0, 6).toUpperCase()}` });
+    const repoFiles = { 'one/SKILL.md': md('one') };
+    const localContext: SkillSourceContext = { ...context, read: () => githubFixture(repoFiles, {}, sha) };
+    const service = skillSourceService(db);
+    const worker = skillSourceSyncService(db, { context: async () => localContext });
+    const setup = { refreshUserId: null, refreshAgentId: null, refreshLocalTrusted: true, connectionId: null, refreshGrantId: null };
+    try {
+      const [project] = await db.insert(projects).values({ companyId: temporaryCompany, name: 'Priority project' }).returning();
+      const [firstHead] = await db.insert(projectWorkspaces).values({ companyId: temporaryCompany, projectId: project!.id,
+        name: 'Initial HEAD', repoUrl: 'https://github.com/acme/skills', defaultRef: null }).returning();
+      await enqueueProjectSkillSource(db, firstHead!, setup);
+      await worker.tick();
+      const [firstHeadBinding] = await db.select().from(projectSkillSources).where(eq(projectSkillSources.workspaceId, firstHead!.id));
+      const headSourceId = firstHeadBinding!.sourceId!;
+      const companyCreated = await service.create(temporaryCompany, { repositoryUrl: 'https://github.com/acme/skills',
+        trackingRef: 'release', commitSha: sha, selectedPaths: ['one/SKILL.md'] }, localContext);
+      await service.settings(temporaryCompany, companyCreated.source.id,
+        { revision: companyCreated.source.revision, trackingRef: 'main' }, localContext);
+      const [secondHead] = await db.insert(projectWorkspaces).values({ companyId: temporaryCompany, projectId: project!.id,
+        name: 'Second HEAD', repoUrl: 'https://github.com/acme/skills', defaultRef: null }).returning();
+      const [explicitMain] = await db.insert(projectWorkspaces).values({ companyId: temporaryCompany, projectId: project!.id,
+        name: 'Explicit main', repoUrl: 'https://github.com/acme/skills', defaultRef: 'main' }).returning();
+      await enqueueProjectSkillSource(db, secondHead!, setup);
+      await enqueueProjectSkillSource(db, explicitMain!, setup);
+      await worker.tick();
+      const [secondHeadBinding] = await db.select().from(projectSkillSources).where(eq(projectSkillSources.workspaceId, secondHead!.id));
+      const [explicitMainBinding] = await db.select().from(projectSkillSources).where(eq(projectSkillSources.workspaceId, explicitMain!.id));
+      expect(secondHeadBinding!.sourceId).toBe(headSourceId);
+      expect(explicitMainBinding!.sourceId).toBe(companyCreated.source.id);
+    } finally {
+      await worker.stop();
+      await deleteCompany(db, temporaryCompany);
+    }
+  });
+
+  it.each(['disabled', 'projects', 'teams', 'non-default'] as const)('does not cross-match a %s source across HEAD and default branch', async scenario => {
+    const temporaryCompany = randomUUID();
+    await db.insert(companies).values({ id: temporaryCompany, name: `No reuse ${scenario}`, issuePrefix: `N${temporaryCompany.slice(0, 6).toUpperCase()}` });
+    const repoFiles = { 'one/SKILL.md': md('one') };
+    const localContext: SkillSourceContext = { ...context, read: () => githubFixture(repoFiles, {}, sha) };
+    const service = skillSourceService(db);
+    const worker = skillSourceSyncService(db, { context: async () => localContext });
+    const setup = { refreshUserId: null, refreshAgentId: null, refreshLocalTrusted: true, connectionId: null, refreshGrantId: null };
+    try {
+      const [project] = await db.insert(projects).values({ companyId: temporaryCompany, name: `Project ${scenario}` }).returning();
+      let existingSourceId: string;
+      if (scenario === 'projects') {
+        const [mainWorkspace] = await db.insert(projectWorkspaces).values({ companyId: temporaryCompany, projectId: project!.id,
+          name: 'Explicit main', repoUrl: 'https://github.com/acme/skills', defaultRef: 'main' }).returning();
+        await enqueueProjectSkillSource(db, mainWorkspace!, setup);
+        await worker.tick();
+        const [mainBinding] = await db.select().from(projectSkillSources).where(eq(projectSkillSources.workspaceId, mainWorkspace!.id));
+        existingSourceId = mainBinding!.sourceId!;
+      } else if (scenario === 'teams') {
+        const [team] = await db.insert(teams).values({ companyId: temporaryCompany, slug: 'core', name: 'Core' }).returning();
+        await db.insert(teamMembers).values({ companyId: temporaryCompany, teamId: team!.id, subjectType: 'user', subjectId: 'board', role: 'lead' });
+        const created = await service.create(temporaryCompany, { repositoryUrl: 'https://github.com/acme/skills',
+          commitSha: sha, selectedPaths: ['one/SKILL.md'], accessScope: 'teams', teamIds: [team!.id] }, localContext);
+        existingSourceId = created.source.id;
+      } else {
+        const created = await service.create(temporaryCompany, { repositoryUrl: 'https://github.com/acme/skills',
+          commitSha: sha, selectedPaths: ['one/SKILL.md'] }, localContext);
+        existingSourceId = created.source.id;
+        if (scenario === 'disabled') {
+          await db.update(companySkillSources).set({ enabled: false }).where(eq(companySkillSources.id, existingSourceId));
+        }
+      }
+      const [workspace] = await db.insert(projectWorkspaces).values({ companyId: temporaryCompany, projectId: project!.id,
+        name: 'Candidate workspace', repoUrl: 'https://github.com/acme/skills',
+        defaultRef: scenario === 'non-default' ? 'release' : null }).returning();
+      await enqueueProjectSkillSource(db, workspace!, setup);
+      await worker.tick();
+      const [binding] = await db.select().from(projectSkillSources).where(eq(projectSkillSources.workspaceId, workspace!.id));
+      expect(binding!.status).toBe('ready');
+      expect(binding!.sourceId).not.toBeNull();
+      expect(binding!.sourceId).not.toBe(existingSourceId);
+      const allSources = await db.select().from(companySkillSources).where(eq(companySkillSources.companyId, temporaryCompany));
+      expect(allSources).toHaveLength(2);
+    } finally {
+      await worker.stop();
+      await deleteCompany(db, temporaryCompany);
+    }
+  });
+
+  it('reuses an enabled company default-branch source after a 409 conflict during creation', async () => {
+    const temporaryCompany = randomUUID();
+    await db.insert(companies).values({ id: temporaryCompany, name: 'Conflict reuse', issuePrefix: `C${temporaryCompany.slice(0, 6).toUpperCase()}` });
+    const repoFiles = { 'one/SKILL.md': md('one') };
+    const localContext: SkillSourceContext = { ...context, read: () => githubFixture(repoFiles, {}, sha) };
+    const service = skillSourceService(db);
+    let companySourceId: string | undefined;
+    const worker = skillSourceSyncService(db, { context: async () => ({ ...localContext, authorize: async (action, resource) => {
+      if (action === 'skills.import' && resource.skillKey && !companySourceId) {
+        const created = await service.create(temporaryCompany, { repositoryUrl: 'https://github.com/acme/skills',
+          commitSha: sha, selectedPaths: ['one/SKILL.md'] }, localContext);
+        companySourceId = created.source.id;
+        throw conflict('This repository and branch are already in Sources. Manage its skills there.');
+      }
+    } }) });
+    try {
+      const [project] = await db.insert(projects).values({ companyId: temporaryCompany, name: 'Conflict project' }).returning();
+      const [workspace] = await db.insert(projectWorkspaces).values({ companyId: temporaryCompany, projectId: project!.id,
+        name: 'Primary', repoUrl: 'https://github.com/acme/skills', defaultRef: null }).returning();
+      await enqueueProjectSkillSource(db, workspace!, { refreshUserId: null, refreshAgentId: null, refreshLocalTrusted: true, connectionId: null, refreshGrantId: null });
+      await worker.tick();
+      expect(companySourceId).toBeTruthy();
+      const [binding] = await db.select().from(projectSkillSources).where(eq(projectSkillSources.workspaceId, workspace!.id));
+      expect(binding).toMatchObject({ trackingRef: 'HEAD', sourceId: companySourceId, status: 'ready', lastError: null });
+      const allSources = await db.select().from(companySkillSources).where(eq(companySkillSources.companyId, temporaryCompany));
+      expect(allSources.map(source => source.id)).toEqual([companySourceId]);
+    } finally {
+      await worker.stop();
+      await deleteCompany(db, temporaryCompany);
+    }
+  });
+
+  it.each(['disabled', 'projects', 'teams', 'branch'] as const)('rechecks a matched company default-branch source when it changes (%s) before locking', async mutation => {
+    const temporaryCompany = randomUUID();
+    await db.insert(companies).values({ id: temporaryCompany, name: `Lock race ${mutation}`, issuePrefix: `L${temporaryCompany.slice(0, 6).toUpperCase()}` });
+    const repoFiles = { 'one/SKILL.md': md('one') };
+    const localContext: SkillSourceContext = { ...context, read: () => githubFixture(repoFiles, {}, sha) };
+    const service = skillSourceService(db);
+    let importChecks = 0;
+    let sourceId = '';
+    let revision = 0;
+    const worker = skillSourceSyncService(db, { context: async () => ({ ...localContext, authorize: async action => {
+      if (action === 'skills.import' && ++importChecks === 2) {
+        if (mutation === 'disabled') {
+          await db.update(companySkillSources).set({ enabled: false }).where(eq(companySkillSources.id, sourceId));
+        } else if (mutation === 'projects') {
+          await db.update(companySkillSources).set({ accessScope: 'projects' }).where(eq(companySkillSources.id, sourceId));
+        } else if (mutation === 'teams') {
+          const [team] = await db.insert(teams).values({ companyId: temporaryCompany, slug: 'race-team', name: 'Race team' }).returning();
+          await db.insert(teamSkillSources).values({ companyId: temporaryCompany, teamId: team!.id, skillSourceId: sourceId });
+          await db.update(companySkillSources).set({ accessScope: 'teams' }).where(eq(companySkillSources.id, sourceId));
+        } else {
+          await service.settings(temporaryCompany, sourceId, { revision, trackingRef: 'release' }, localContext);
+        }
+      }
+    } }) });
+    try {
+      const created = await service.create(temporaryCompany, { repositoryUrl: 'https://github.com/acme/skills',
+        commitSha: sha, selectedPaths: ['one/SKILL.md'] }, localContext);
+      sourceId = created.source.id;
+      revision = created.source.revision;
+      const [project] = await db.insert(projects).values({ companyId: temporaryCompany, name: `Race ${mutation}` }).returning();
+      const [workspace] = await db.insert(projectWorkspaces).values({ companyId: temporaryCompany, projectId: project!.id,
+        name: 'Primary', repoUrl: 'https://github.com/acme/skills', defaultRef: null }).returning();
+      await enqueueProjectSkillSource(db, workspace!, { refreshUserId: null, refreshAgentId: null, refreshLocalTrusted: true, connectionId: null, refreshGrantId: null });
+      await worker.tick();
+      expect(importChecks).toBe(2);
+      const [blocked] = await db.select().from(projectSkillSources).where(eq(projectSkillSources.workspaceId, workspace!.id));
+      expect(blocked!.sourceId).toBeNull();
+      expect(blocked!.status).toBe('error');
+      expect(blocked!.lastError).toContain('branch changed');
+    } finally {
+      await worker.stop();
+      await deleteCompany(db, temporaryCompany);
+    }
   });
 
 });
