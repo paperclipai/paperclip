@@ -44,7 +44,10 @@ async function fixture(action, options = {}) {
     if (req.method === "GET" && req.url.endsWith("/muse-binding")) return send(200, model.connection);
     if (req.method === "GET" && req.url === "/api/heartbeat-runs/" + runId) return send(model.runFailureStatus || 200, model.run);
     if (req.method === "GET" && req.url === "/api/issues/" + issueId) return send(200, { status: model.issueStatus });
-    if (req.method === "GET" && req.url === "/api/issues/" + issueId + "/documents/report") return send(200, { body: model.document });
+    if (req.method === "GET" && req.url === "/api/issues/" + issueId + "/documents/report") {
+      if (model.documentStatus === "disconnect") return res.destroy();
+      return send(model.documentStatus ?? 200, { body: model.document });
+    }
     if (req.method === "POST" && req.url === `/api/companies/${companyId}/issues`) {
       const issue = issues.get(body.idempotencyKey) ?? { id: "40000000-0000-4000-8000-" + String(issues.size + 1).padStart(12, "0"),
         createdAt: new Date().toISOString(), key: body.idempotencyKey };
@@ -334,33 +337,67 @@ test("retaining one failed slot still fails the unchanged grader after twenty la
   assert.ok(report.reasons.includes("insufficient_unattended_native_document_samples"));
 });
 
-for (const matches of [true, false]) test("finalized native report with " + (matches ? "the correct" : "another") + " sample marker", async () => {
+async function seedFinalizedSample(context) {
+  const prior = await seedFailedSample(context), offered = Date.parse(prior.assignment.offeredAt);
+  Object.assign(context.model.assignments[0], { status: "settled", claimedAt: new Date(offered + 1000).toISOString(),
+    nativeAcceptedAt: new Date(offered + 2000).toISOString(), acceptedResultAt: new Date(offered + 3000).toISOString(),
+    finalizedAt: new Date(offered + 4000).toISOString() });
+  context.model.run.status = "succeeded"; context.model.run.finishedAt = context.model.assignments[0].finalizedAt;
+  context.model.issueStatus = "done";
+  return createHash("sha256").update(prior.state.qualificationId + ":0").digest("hex").slice(0, 12);
+}
+
+for (const [name, body, matches] of [
+  ["the correct marker", marker => "Synthetic sample report MUSE-0-" + marker, true],
+  ["another marker", marker => "Synthetic sample report MUSE-1-" + marker, false],
+  ["an empty body", () => "", false],
+  ["only whitespace", () => " \t\n ", false],
+]) test("finalized native report with " + name, async () => {
   await fixture(async context => {
-    const prior = await seedFailedSample(context), offered = Date.parse(prior.assignment.offeredAt);
-    Object.assign(context.model.assignments[0], { status: "settled", claimedAt: new Date(offered + 1000).toISOString(),
-      nativeAcceptedAt: new Date(offered + 2000).toISOString(), acceptedResultAt: new Date(offered + 3000).toISOString(),
-      finalizedAt: new Date(offered + 4000).toISOString() });
-    context.model.run.status = "succeeded"; context.model.run.finishedAt = context.model.assignments[0].finalizedAt;
-    context.model.issueStatus = "done";
-    const marker = createHash("sha256").update(prior.state.qualificationId + ":0").digest("hex").slice(0, 12);
-    context.model.document = "Synthetic sample report MUSE-" + (matches ? "0" : "1") + "-" + marker;
+    const marker = await seedFinalizedSample(context);
+    const original = body(marker);
+    context.model.document = original;
     const result = await context.run("check"); assert.equal(result.code, 0, result.stderr);
     const state = JSON.parse(await readFile(context.statePath, "utf8"));
-    assert.deepEqual(state.samples.map(sample => sample.slot), [0, 5]);
     if (!matches) {
-      assert.equal(state.samples[0].documentMarkerVerified, false);
-      assert.equal(state.samples[0].verdict, "terminal_failure");
-      assert.equal(JSON.parse(result.stdout).successfulNativeTasks, 0);
       context.model.document = "Later correction MUSE-0-" + marker;
       const retry = await context.run("check"); assert.equal(retry.code, 0, retry.stderr);
       assert.equal(JSON.parse(retry.stdout).successfulNativeTasks, 0);
-      return;
+      assert.deepEqual(JSON.parse(await readFile(context.statePath, "utf8")).samples[0], state.samples[0]);
+      assert.equal(state.samples[0].terminalFailureAt, context.model.assignments[0].finalizedAt);
+      assert.equal(state.samples[0].documentMarkerVerified, false);
+      assert.equal(state.samples[0].verdict, "terminal_failure");
+      assert.equal(JSON.parse(result.stdout).successfulNativeTasks, 0);
+    } else {
+      assert.equal(state.samples[0].documentMarkerVerified, true);
+      assert.equal(state.samples[0].nativeSucceeded, true); assert.equal(state.samples[0].verdict, "succeeded");
+      assert.equal(state.samples[0].terminalFailureAt, undefined);
+      assert.equal(JSON.parse(result.stdout).successfulNativeTasks, 1);
     }
-    assert.equal(state.samples[0].documentMarkerVerified, true);
-    assert.equal(state.samples[0].nativeSucceeded, true); assert.equal(state.samples[0].verdict, "succeeded");
-    assert.match(state.samples[0].documentSha256, /^[a-f0-9]{64}$/); assert.equal(state.samples[0].terminalFailureAt, undefined);
+    assert.deepEqual(state.samples.map(sample => sample.slot), [0, 5]);
+    assert.equal(state.samples[0].documentSha256, createHash("sha256").update(original).digest("hex"));
+    assert.equal(context.requests.filter(item => item.path.endsWith("/documents/report")).length, 1);
+  }, { hour: 5, lostCreate: false });
+});
+
+test("unavailable or malformed reports leave the sample pending until a valid read", async () => {
+  await fixture(async context => {
+    const marker = await seedFinalizedSample(context);
+    for (const [status, body] of [["disconnect", ""], [404, ""], [503, ""], [204, undefined], [200, undefined], [200, null], [200, 42]]) {
+      context.model.documentStatus = status;
+      context.model.document = body;
+      const result = await context.run("check");
+      assert.equal(result.code, status === "disconnect" || status >= 400 ? 1 : 0, result.stderr);
+      const { samples } = JSON.parse(await readFile(context.statePath, "utf8"));
+      assert.equal(samples.length, 1);
+      assert.equal(samples[0].documentSha256, undefined);
+      assert.equal(samples[0].terminalFailureAt, undefined);
+      assert.equal(samples[0].documentMarkerVerified, undefined);
+    }
+    context.model.documentStatus = 200;
+    context.model.document = "First valid report MUSE-0-" + marker;
+    const result = await context.run("check"); assert.equal(result.code, 0, result.stderr);
     assert.equal(JSON.parse(result.stdout).successfulNativeTasks, 1);
-    assert.ok(context.requests.some(item => item.path.endsWith("/documents/report")));
   }, { hour: 5, lostCreate: false });
 });
 for (const field of ["id", "runId"]) {
