@@ -13,7 +13,7 @@ import {
   nativeRunFinalizations,
   type Db,
 } from "@paperclipai/db";
-import type { ExecutionProjection } from "@paperclipai/shared";
+import { MUSE_ASLEEP_GUIDANCE, type ExecutionProjection } from "@paperclipai/shared";
 import { EXECUTION_CONTROL_DEADLINE_MS } from "./execution-control-deadline.js";
 import { executionFailureRetryCount } from "./execution-recovery-attempt.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
@@ -1021,7 +1021,7 @@ export function projectExecution(
           projection.cause = "muse_receiver_wait";
           if (museProbablyAsleep(receiverContactAt, now.getTime())) {
             projection.museAsleep = true;
-            projection.nextAction = "Muse is probably asleep. It usually checks for work within 10 minutes. You can leave this page.";
+            projection.nextAction = MUSE_ASLEEP_GUIDANCE;
             return set("waiting_for_provider", museAsleepLabel);
           }
           projection.nextAction = "Muse has not accepted this assignment. Check the connection in Runtime and the detector in Muse.";
@@ -1099,7 +1099,7 @@ export function projectExecution(
     if (museWait === "silent" || museWait === "asleep") projection.museDetectorOverdue = true;
     if (museWait === "asleep") projection.museAsleep = true;
     projection.nextAction = museWait === "asleep"
-      ? "Muse is probably asleep. It usually checks for work within 10 minutes. Your request is queued, and you can leave this page."
+      ? MUSE_ASLEEP_GUIDANCE
       : museWait === "silent"
       ? "Paperclip hasn’t offered this request to Muse. Check the background detector’s last run and errors in Muse."
       : "Check the Muse connection on the agent's Runtime page. Paperclip keeps this run queued.";

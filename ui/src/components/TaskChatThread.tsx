@@ -29,7 +29,7 @@ import {
   useScheduleIssueDetailContentPaint,
 } from "@/lib/issue-detail-performance";
 import { markAgentChatPainted } from "@/hooks/useChatInitialLoadSettled";
-import { aiConnectionRouterBindingSchema, hasWorkspaceRestoreFailure } from "@paperclipai/shared";
+import { aiConnectionRouterBindingSchema, hasWorkspaceRestoreFailure, MUSE_ASLEEP_GUIDANCE } from "@paperclipai/shared";
 import { workspaceRestoreMarkerDetail } from "@/lib/workspace-restore-marker";
 import { credentialAccessNotice } from "@/lib/credential-access-notice";
 import type { ActivityEvent, Issue, IssueQueuedCommentQueue, IssueTimer, TaskBrowser } from "@paperclipai/shared";
@@ -3231,7 +3231,6 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const stoppingTail = !!liveRun && liveRun.id === stoppingRunId;
   const musePickupClosed = waitingForProvider
     && (liveRun?.execution?.cause === "muse_offer_expiring" || liveRun?.execution?.cause === "muse_claimed");
-  const museAsleepHint = "Muse is probably asleep. It usually checks for work within 10 minutes. No need to resend.";
   const delayedExternalPickup = waitingForProvider && !!externalProvider && !musePickupClosed;
   const musePause = musePickupPauseReason(liveRun?.execution?.cause);
   const workingGrok = externalProvider === "grok_bot" && tailStatus === "running" && liveRun?.execution?.phase === "working";
@@ -3262,7 +3261,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
         {queuedMuseConnection && liveRun?.execution?.cause === "muse_receiver_wait" && (
           <span className="text-xs text-muted-foreground">
             {liveRun.execution.museAsleep
-              ? museAsleepHint
+              ? `${MUSE_ASLEEP_GUIDANCE} No need to resend.`
               : "Paperclip hasn’t offered this request to Muse yet. Check the connection for details."}
           </span>
         )}
@@ -3278,7 +3277,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
             issueUpdatedAtMs={toMs(props.issueUpdatedAt)} conversationMode={conversationMode} />
         )}
         {externalProvider === "muse" && delayedExternalPickup && !stoppingTail && liveRun?.execution?.museAsleep && (
-          <span className="text-xs text-muted-foreground">{museAsleepHint}</span>
+          <span className="text-xs text-muted-foreground">{MUSE_ASLEEP_GUIDANCE} No need to resend.</span>
         )}
         {externalProvider === "muse" && delayedExternalPickup && !stoppingTail && !liveRun?.execution?.museAsleep && (
           <span className="text-xs text-muted-foreground">

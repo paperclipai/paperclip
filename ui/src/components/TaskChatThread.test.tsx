@@ -3132,7 +3132,7 @@ describe("TaskChatThread runtime transcript selection", () => {
       agentMap: new Map([[muse.id, muse]]), activeRun: { ...run, status: queued ? "queued" : "running",
         startedAt: queued ? null : startedAt, createdAt: startedAt, execution } });
     expect(container.textContent).toContain("Waiting for Muse to wake");
-    expect(container.textContent).toContain("usually checks for work within 10 minutes");
+    expect(container.textContent).toContain("If its paperclip-wake schedule is on");
     expect(container.textContent).not.toMatch(/Check the connection for details|pickup --brief|main chat/);
   });
 

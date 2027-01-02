@@ -88,6 +88,8 @@ export const MUSE_MAX_BODY_BYTES = 256 * 1024;
  * it about every eight minutes, so silence up to two missed runs is normal. */
 export const MUSE_WAKE_INTERVAL_MINUTES = 8 as const;
 export const MUSE_ASLEEP_LIMIT_MS = 20 * 60_000;
+/** Paperclip cannot see the schedule, so the time is conditional on it. */
+export const MUSE_ASLEEP_GUIDANCE = "Muse is probably asleep. Waiting work stays in Paperclip until Muse wakes. If its paperclip-wake schedule is on, that usually takes less than 10 minutes.";
 export const MUSE_TICKET_TTL_MS = 10 * 60_000;
 export const MUSE_ACCESS_TTL_MS = 15 * 60_000;
 export const MUSE_REFRESH_INACTIVITY_MS = 30 * 24 * 60 * 60_000;

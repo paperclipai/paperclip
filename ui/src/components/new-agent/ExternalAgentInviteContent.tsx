@@ -1,5 +1,5 @@
 import { useId } from "react";
-import { AGENT_ROLES, AGENT_ROLE_LABELS, type AgentLifecycleState } from "@paperclipai/shared";
+import { AGENT_ROLES, AGENT_ROLE_LABELS, MUSE_ASLEEP_GUIDANCE, type AgentLifecycleState } from "@paperclipai/shared";
 import { agentConnectionLifecycleGuidance } from "@/lib/agent-connection-lifecycle";
 import type { MuseInvitationDraft } from "@/lib/muse-invitation-draft";
 import { Input } from "../ui/input";
@@ -167,7 +167,7 @@ export function MuseConnectionChecks({ state, setupBlocked = false }: { state: M
     </ol>
     <div role="status" aria-live="polite" className="space-y-2 text-sm leading-relaxed">
       {state.receiverContactStale && state.receiverAsleep && <p className="text-muted-foreground">
-        Muse is probably asleep. It usually checks for work within 10 minutes. Queued requests stay in Paperclip until then.
+        {MUSE_ASLEEP_GUIDANCE}
       </p>}
       {state.receiverContactStale && !state.receiverAsleep && <p className="text-warning">
         Muse’s background detector hasn’t checked in recently.
@@ -250,7 +250,7 @@ export function ExternalAgentInviteContent({
         {provider && <AdapterMark type={provider.adapter} className="size-10" />}
         <div className="space-y-2">
           <DialogTitle className="text-xl font-semibold tracking-tight">
-            {!provider ? "Invite an external agent" : showLifecycle ? "Agent setup unavailable" : muse ? ready ? "Muse is connected" : museDetails || museAwaitingInvitation ? "Invite your Muse" : museStopPending ? "Review previous Muse work" : museReceiverStale && !museConnection?.receiverAsleep ? "Check your Muse connection" : "Connect your Muse" : dot ? expired ? "Task updates expired" : ready ? "Your Dot is connected" : "Connect your Dot" : preset === "hermes" ? "Invite your Hermes agent" : "Invite your agent"}
+            {!provider ? "Invite an external agent" : showLifecycle ? "Agent setup unavailable" : muse ? ready ? "Muse is connected" : museDetails || museAwaitingInvitation ? "Invite your Muse" : museStopPending ? "Review previous Muse work" : museReceiverStale && !museConnection?.receiverAsleep ? "Check your Muse connection" : museReceiverStale && museConnection?.backgroundReplyVerified ? "Muse is paired and probably asleep" : "Connect your Muse" : dot ? expired ? "Task updates expired" : ready ? "Your Dot is connected" : "Connect your Dot" : preset === "hermes" ? "Invite your Hermes agent" : "Invite your agent"}
           </DialogTitle>
           <DialogDescription className="text-sm leading-relaxed" role={showLifecycle ? "status" : undefined}>
             {showLifecycle ? lifecycleOffline ? "Connection updates paused. Use Check status to refresh." : agentConnectionLifecycleGuidance(blockedLifecycle) : !provider ? `Bring an agent you already use into ${companyName}.`
