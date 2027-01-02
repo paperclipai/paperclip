@@ -322,7 +322,12 @@ export async function openAntigravitySwarmRuntime(
     const sessionParams: Json = {
       cwd: options.cwd,
       mcpServers: [{ type: "http", name: ANTIGRAVITY_SWARM_MCP_SERVER, url: bridge.url, headers: [{ name: "Authorization", value: `Bearer ${bridge.bearerToken}` }] }],
-      _meta: { antigravity: { systemPrompt: { append: instructions } } },
+      _meta: {
+        antigravity: {
+          systemPrompt: { append: instructions },
+          eagerMcpServers: [ANTIGRAVITY_SWARM_MCP_SERVER],
+        },
+      },
     };
     guard.sessionRequest(sessionParams);
     let opened: Json;

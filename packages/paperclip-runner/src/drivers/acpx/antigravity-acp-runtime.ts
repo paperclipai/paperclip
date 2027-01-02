@@ -355,8 +355,13 @@ export async function openAntigravityAcpRuntime(
     emitBootSpan("acpx.initialize", initializeStartedAtMs);
 
     const sessionOpenStartedAtMs = performance.now();
-    const sessionMeta = options.systemInstructions
-      ? { antigravity: { systemPrompt: { append: options.systemInstructions } } }
+    const eagerMcpServers = [...runnerOwnedMcpServerNames].filter(name => name.length > 0);
+    const antigravityMeta: Json = {
+      ...(options.systemInstructions ? { systemPrompt: { append: options.systemInstructions } } : {}),
+      ...(eagerMcpServers.length > 0 ? { eagerMcpServers } : {}),
+    };
+    const sessionMeta = Object.keys(antigravityMeta).length > 0
+      ? { antigravity: antigravityMeta }
       : undefined;
     let opened: Json;
     let savedSession: SavedAntigravitySession | null = null;
@@ -464,6 +469,7 @@ export async function openAntigravityAcpRuntime(
 
   const runTurn = async (input: AcpxRuntimeTurnInput, events: AntigravityAcpEventQueue, started: () => void): Promise<AcpRuntimeTurnResult> => {
     let cancelled = false;
+    let promptDispatched = false;
     let wake: (() => void) | null = null;
     const turn = active!;
     const reads = new SteeredInputReads();
@@ -479,7 +485,7 @@ export async function openAntigravityAcpRuntime(
     turn.cancel = async () => {
       cancelled = true;
       prompts.cancel();
-      connection.notify("session/cancel", { sessionId });
+      if (promptDispatched) connection.notify("session/cancel", { sessionId });
       wake?.();
     };
     status.lastRequestId = input.requestId;
@@ -584,9 +590,14 @@ export async function openAntigravityAcpRuntime(
     let retireFailure: unknown;
     try {
       if (modeDriftError) throw modeDriftError;
+      if (cancelled || input.signal?.aborted) {
+        return { status: "cancelled", stopReason: "cancelled" };
+      }
+      if (connection.lost) throw connection.lost;
       dispatch?.markDispatched();
       reads.start();
       prompts.start(input.text);
+      promptDispatched = true;
       const response = prompts.result;
       turn.prompts = prompts;
       started();
@@ -651,6 +662,7 @@ export async function openAntigravityAcpRuntime(
         },
       };
     } finally {
+      promptDispatched = false;
       turn.prompts = null;
       prompts.cancel();
       updateListener = null;
